@@ -240,8 +240,16 @@ even when the source addresses stay the same.
 
 Scalar accesses check up to two slot indices against the full page base
 and live permission. A crossing checks both pages before copying the two
-spans and retains the pair in guest order. On a miss, image memory searches
-its sorted table and ordinary memory follows the tree below.
+spans and retains the pair in guest order.
+
+A single-page miss checks a 16-entry cache of evicted slots indexed by
+the low four bits of the page number. Each entry holds the full 32-bit
+page base and a 32-bit index of a materialized slot. The descriptor grows
+from 64 to 192 bytes on 64-bit targets. Both constructors clear all entries.
+A hit checks the current slot permission. On a miss, image memory searches
+its sorted table and ordinary memory follows the tree below. Only successful
+single-page fills save the older hint in the cache. Crossings still preflight
+both pages together.
 
 Each slot stores two 32-bit child indices alongside its payload. Empty
 initialization sets the used count to zero without clearing the pool.
