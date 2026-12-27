@@ -10,11 +10,12 @@ host. Use a system linker, stable Rust and Cargo (PolkaVM requires Rust
 1.86 or newer), and network access to GitHub and crates.io on first use.
 
 ```sh
-make setup
-XLLC=build/xllc verification/pvm/run.sh
+make verify-pvm
 ```
 
-The optional runner builds one optimized xllc object and uses Cargo
+The target runs setup and passes `XLLC` to [run.sh](run.sh). The
+[verification workflow](../../.github/workflows/verify-pvm.yml) runs only
+on pushes to master. The optional runner builds one optimized xllc object and uses Cargo
 `--locked` with its own cache and target under `build/verification/pvm/`.
 A failed build, unavailable backend, budget overrun or unexpected comparison
 fails the command. Ordinary setup and PR checks need no Rust installation.
@@ -87,6 +88,31 @@ adds 22 final opcodes × 3 operand lengths × 2 reachability conditions.
 All 132 are locally valid. Only trap and the four unconditional jumps pass
 reference admission in every permutation. The other 102 differences are
 GP-PVM-004, in addition to the two single-opcode examples.
+
+## Recorded results
+
+The [first driver run](https://github.com/jacogr/ragnarox/commit/494d95ced8913874e06ad3560664ac39239a8d76)
+on macOS arm64 matched 2,634 snapshots. The [first Linux run](https://github.com/jacogr/ragnarox/actions/runs/52096108433)
+reproduced that result before the frozen cases were added.
+
+At [a3e1aba](https://github.com/jacogr/ragnarox/commit/a3e1abad05c01147e8b5e3c602a909a89eebf327),
+local macOS arm64 (Rust 1.99.0) and the [Ubuntu verification job](https://github.com/jacogr/ragnarox/actions/runs/52096427970)
+(Rust 1.100.1) both used xllc 0.0.261226.2301-a95ee16 and the locked
+PolkaVM 0.37.0 interpreter. The [ordinary checks](https://github.com/jacogr/ragnarox/actions/runs/52096427923)
+also passed on that commit.
+
+| Comparison | Cases | Result |
+| --- | ---: | --- |
+| Single-opcode admission | 4 | 2 agreements and 2 GP-PVM-004 differences |
+| Final terminator matrix | 132 | 30 agreements and 102 GP-PVM-004 differences |
+| Fixed executions | 6 | All 10 interrupt snapshots matched |
+| Frozen JamV1 executions | 10 | All 10 snapshots matched both references |
+| Generated executions | 2,624 | All 2,624 snapshots matched |
+
+There were no unexpected differences. The 104 expected differences all
+concern admission. They have no reference execution to compare. The 2,644
+matched snapshots represent 2,640 executions, counting host and page
+suspensions separately from their subsequent exits.
 
 ## Limits
 
