@@ -418,3 +418,28 @@ Register 0 holds the halt sentinel, register 1 the stack top, register 7
 the argument base and register 8 the argument length. The other registers
 start at zero. The [layout tests](../tests/pvm/standard.xlls) also check
 malformed lengths, empty regions and large declarations with a tiny pool.
+
+## Argument invocation
+
+`@invoke` from `<rx-pvm:invoke>` runs one fresh standard program with the
+container, byte PC, gas, arguments, callback, context, page pool, output
+slice and step count. Keep the inputs live and unchanged and supply disjoint
+mutable context, page pool and output storage. The returned `%Result`
+contains the gas consumed, an outcome and a read-only output view into
+the caller's buffer. Reusing the page pool does not invalidate this view.
+
+- Malformed setup or an invalid raw program returns Panic with zero gas
+  consumed. Guest panic and page fault return Panic with actual consumption.
+  An out-of-gas exit returns OutOfGas.
+- Halt returns Output. Registers 7 and 8 select a natural start and length,
+  with no wrapping. An unreadable interval returns empty output, including
+  when it exceeds local capacity. Readable data is copied only after the
+  entire range and destination capacity pass, as in
+  [Ragnarök's capture rules](https://github.com/jacogr/ragnarok/blob/master/src/pvm/output.nim).
+- Local failures use `%Limit`. Steps indicates an exhausted attempt budget.
+  Resources means insufficient page or output storage. InvalidGas indicates
+  that the final balance exceeded the initial gas and unsigned consumption
+  would underflow. Host mutations before a local failure are not rolled back.
+
+The [invocation examples](../tests/pvm/invoke.xlls) include a two-byte
+`jump_ind r0` program that immediately returns its arguments for 22 gas.

@@ -1,0 +1,50 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, Argument Invocation Definition (Psi_M).
+; The caller supplies live inputs, disjoint page and output scratch, and
+; an exclusive host context. Returned bytes borrow only the output buffer.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-pvm:machine> {
+	%Limit, &Limit::Resources, &Limit::InvalidGas, &Reason::Halt, &Reason::OutOfGas
+}
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:memory> { %Page, @memory.capture }
+&import <rx-pvm:standard> { %Initial, @standard.decode, @standard.init }
+&import <rx-pvm:host> { %Host, @host.run }
+
+%Outcome = &enum i8 { Panic, OutOfGas, Output }
+%Result = &struct { outcome: %Outcome, consumed: i64, bytes: %Bytes }
+
+; Start one fresh invocation. Setup failure and malformed programs panic
+; with zero consumption. A local refusal uses the separate failure channel.
+define<T> !(%Limit)%Result @invoke(%Bytes %container, i64 %pc, i64 %gas,
+		%Bytes %args, %Host(T) %call, &ref T ~context, %Slice(%Page) %pool,
+		%Slice(i8) %output, i64 %steps) {
+	~result: %Result = zeroinitializer
+	~result/outcome = &Outcome::Panic
+	; Validate both framings before reserving scratch or invoking the host.
+	&if %image = @standard.decode(%container, %args) {
+		; Only a validated program can enter the interpreter.
+		&if %program = @program.validate(%image/blob) {
+			%initial = &try @standard.init(%image, %pc, %gas, %pool)
+			~s: %Initial = %initial
+			~budget: i64 = %steps
+			%exit = &try @host.run(%program, ~s/machine, ~s/ram, ~budget, %call, ~context)
+			; The host must leave a representable unsigned consumption.
+			&if icmp ugt i64 %exit/gas, %gas { &ret(failure) &Limit::InvalidGas }
+			~result/consumed = sub i64 %gas, %exit/gas
+			; Out-of-gas has a distinct result from panic and page fault.
+			&if icmp eq i8 %exit/reason, &Reason::OutOfGas {
+				~result/outcome = &Outcome::OutOfGas
+			}
+			; Only regular halt captures the final r7/r8 range.
+			&if icmp eq i8 %exit/reason, &Reason::Halt {
+				%len = &try(&Limit::Resources) @memory.capture(~s/ram, ~s/machine/regs[7], ~s/machine/regs[8], %output)
+				~result/bytes = @slice.from<&const i8>(%output/data, %len)
+				~result/outcome = &Outcome::Output
+			}
+		}
+	}
+	&ret ~result
+}
