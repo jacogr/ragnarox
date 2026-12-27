@@ -112,3 +112,36 @@ takes the low nibble of the destination byte before saturation. In
 This agrees with PolkaVM and Ragnarök's JAM profile. The older v0.8.0
 raw profile saturated the whole destination byte to r12, as documented
 in [GP-PVM-009](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md#gp-pvm-009-three-register-destination-byte-high-bits).
+
+## Machine state and exits
+
+`@machine.init(pc, gas)` in `<rx-pvm:machine>` starts with 13 zeroed 64-bit
+registers and an uncharged block. PC counts code bytes. Initialization accepts
+any PC so the invocation layer can handle invalid entries. Gas uses the full
+unsigned 64-bit domain in [definitions.tex](../vendor/graypaper/text/definitions.tex).
+[GP-PVM-010](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md#gp-pvm-010-positive-gas-domain-and-signed-host-aware-output)
+records the signed PolkaVM API limit. This interface preserves the upper half
+of the range, including across host suspension.
+
+The caller owns the mutable `%Machine`. Copying it duplicates the registers,
+PC, gas and charged flag. RAM is a separate exclusive mutable argument and
+requires separate storage for independent runs. Machines may share an
+unchanged validated program while its backing bytes are live.
+
+`@step.result(reason, detail)` describes one step. The machine retains the
+updated scalar state. `@machine.finish` applies the outer invocation rules
+to that state and returns an optional `%Invocation` snapshot of reason,
+detail, PC, gas and charged flag. Gas and registers are preserved throughout
+this conversion. Use the interrupting PC for resumable results.
+
+| Step reason | Detail | Invocation result |
+| --- | --- | --- |
+| Continue | zero | None, continue stepping |
+| Halt or Panic | zero | Same reason, PC zero and charged false |
+| OutOfGas | zero | Retry PC and the step's uncharged state |
+| Fault | page base | Retry PC and charge status |
+| Host | host index | Calling PC and charge status before the host reply |
+
+A bounded runner can return `!(%Limit)%Invocation`. Step-budget exhaustion
+and local resource refusal use the failure channel. Neither consumes a guest
+exit code or implies that the machine ran out of gas.
