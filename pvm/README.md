@@ -530,7 +530,8 @@ between them preserves the block charge. Resuming at the branch reads the
 current registers. Direct entry at that PC pays for the containing block.
 
 On a miss, prepare up to sixteen consecutive instructions, stopping at
-a terminator or host call. Each instruction has its own directory entry.
+a terminator. Preparation can continue past a host call because the
+program stays immutable. Each instruction has its own directory entry.
 Within a run the next cell is adjacent, even when a collision replaces
 its directory entry. A cut record at the length limit returns to checked
 fetch without spending an attempt or charging the block again. If a
@@ -571,6 +572,14 @@ with an uncharged machine. When retrying after a fault or local step stop,
 reuse the existing machine, RAM and context. Each guest attempt spends one
 step from the same budget, including each ecalli. Callback work itself is
 the caller's responsibility.
+
+Prepared ecalli suspends at its own PC. The automatic runner keeps the
+causing cell in its invocation frame across the callback. A continuing
+reply advances to the decoded next PC even if the local budget is now
+zero. With another attempt available, it dispatches the adjacent cell
+or reaches a cut. A manual suspension retains no continuation after
+return. Local execution and arena fallback use the checked instruction
+mask to advance. Reentrant calls require disjoint owners and live state.
 
 Pass a non-null `%Host(T)` callback and disjoint mutable context of type T.
 The callback receives the unsigned index, then exclusive references to gas,
