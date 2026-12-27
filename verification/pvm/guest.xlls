@@ -1,0 +1,379 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Guest snapshot bridge. Host contract and event format follow Ragnarök
+; 9f14fa22954fa2b0d755dae2f731d9084982a26a, tests/performance/polkavm_doom/src/main.rs.
+; Single-threaded, non-reentrant. The caller supplies live disjoint buffers.
+; Only the immutable program wire is borrowed beyond a call, until next prepare.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:endian> { @load.le32, @store.le32 }
+&import <string.h> { @memcmp }
+&import <rx-pvm:program> { %Program, @program.validate }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt }
+&import <rx-pvm:memory> {
+	%Memory, %Page, %Access, @memory.init, @memory.map, @memory.capture,
+	&Access::Read, &Access::Write, @llvm.memcpy.p0.p0.i64
+}
+&import <rx-pvm:host> { %Reply, @host.run, &Reply::Continue, &Reply::Panic }
+
+%Guest = &struct { program: %Program, ready: i1, halted: i1, count: i64, slots: [16384 x %Page] }
+@guest = private global %Guest zeroinitializer
+%Context = &struct {
+	hosts: ptr(&const i32), rom: %Bytes, events: %Slice(i8), used: i64, calls: i64
+}
+
+; Reject reuse of either the old program or its results after a failed prepare.
+define i64 @rx_guest_prepare(ptr(&const i8) %wire, i64 %len) {
+	~g: ptr(%Guest) = @guest
+	~g[0]/ready = false
+	~g[0]/halted = false
+	; Only a validated wire may reach the interpreter.
+	&if %p = @program.validate(&(@slice.from(%wire, %len))) {
+		~g[0]/program = %p
+		~g[0]/ready = true
+		&ret 0
+	}
+	&ret 1
+}
+
+; Each 4101-byte record contains an unaligned little-endian page number,
+; one permission byte and a full page image. Sorted input fixes slot order.
+define private i1 @restore(&ref %Memory ~ram, ptr(&const i8) %pages, i64 %count) {
+	~previous: i64 = 0
+	~i: i64 = 0
+	; Build a fresh map including read-only initial contents.
+	&while icmp ult i64 ~i, %count {
+		%at = mul i64 ~i, 4101
+		%number = zext i32 &(@load.le32(&addr(%pages[%at]))) to i64
+		&try icmp ugt i64 %number, ~previous
+		~previous = %number
+		%access = %pages[&(add i64 %at, 4)]
+		~permission: %Access = &Access::Read
+		; Decode only the two explicit mapped permissions.
+		&if icmp eq i8 %access, &Access::Write {
+			~permission = &Access::Write
+		} &else {
+			&try icmp eq i8 %access, &Access::Read
+		}
+		; Mapping checks the low guard and the 32-bit address limit.
+		&if @memory.map(~ram, &(shl i64 %number, 12), ~permission) {} &else %err { &ret false }
+		%src = &addr(%pages[&(add i64 %at, 5)])
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~ram/pages/data[~i]/bytes[0]), ptr %src, i64 4096, i1 false)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Locate the first slot of a host write by lower bound in the sorted pool.
+; Neither guest instructions nor the five host operations change the map.
+define private i64 @lower(&const %Memory ~ram, i64 %base) {
+	~lo: i64 = 0
+	~hi: i64 = ~ram/used
+	; Discard half the remaining candidate slots on every comparison.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = lshr i64 &(add i64 ~lo, ~hi), 1
+		; A smaller page cannot be the first destination.
+		&if icmp ult i64 ~ram/pages/data[%mid]/base, %base {
+			~lo = add i64 %mid, 1
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret ~lo
+}
+
+; Read ROM[offset..offset+len] into a nonwrapping guest interval.
+define private i1 @read.rom(&ref %Memory ~ram, %Bytes %rom, i64 %offset, i64 %len, i64 %address) {
+	&try icmp ule i64 %offset, %rom/len
+	&try icmp ule i64 %len, &(sub i64 %rom/len, %offset)
+	; Empty writes need no mapping or live ROM data pointer.
+	&if icmp eq i64 %len, 0 { &ret true }
+	&try icmp ule i64 %len, &(sub i64 4294967296, %address)
+	%end = add i64 %address, %len
+	~base: i64 = and i64 %address, 4294963200
+	%first = @lower(~ram, ~base)
+	~slot: i64 = %first
+	; Prove every page present and writable before touching any bytes.
+	&while icmp ult i64 ~base, %end {
+		&try icmp ult i64 ~slot, ~ram/used
+		&try icmp eq i64 ~ram/pages/data[~slot]/base, ~base
+		&try icmp eq i8 ~ram/pages/data[~slot]/access, &Access::Write
+		~base = add i64 ~base, 4096
+		~slot = add i64 ~slot, 1
+	}
+	~slot = %first
+	~pos: i64 = %address
+	; Copy one contiguous fragment per page, including partial ends.
+	&while icmp ult i64 ~pos, %end {
+		%within = and i64 ~pos, 4095
+		%room = sub i64 4096, %within
+		%left = sub i64 %end, ~pos
+		%n = select i1 &(icmp ult i64 %left, %room), i64 %left, i64 %room
+		%src = add i64 %offset, &(sub i64 ~pos, %address)
+		%dst = &addr(~ram/pages/data[~slot]/bytes[%within])
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(%rom/data[%src]), i64 %n, i1 false)
+		~pos = add i64 ~pos, %n
+		~slot = add i64 ~slot, 1
+	}
+	&ret true
+}
+
+; Append kind, little-endian u32 length and an owned copy of the payload.
+define private i1 @emit(&const %Memory ~ram, &ref %Context ~ctx, i64 %kind,
+		i64 %address, i64 %b, i64 %c) {
+	~length: i64 = %b
+	; Audio counts four-byte samples. Check the bound before multiplying.
+	&if icmp eq i64 %kind, 0 {
+		&try icmp ule i64 %b, 262144
+		~length = shl i64 %b, 2
+	; Video has exactly one accepted geometry. Stdout uses the byte length.
+	} &else &if icmp eq i64 %kind, 1 {
+		&try icmp eq i64 %b, 640
+		&try icmp eq i64 %c, 400
+		~length = 1024000
+	}
+	&try icmp ule i64 ~length, 1048576
+	%frame = add i64 ~length, 5
+	&try icmp ule i64 %frame, &(sub i64 ~ctx/events/len, ~ctx/used)
+	%payload = add i64 ~ctx/used, 5
+	; The empty event still has a header, with no guest address lookup.
+	&if icmp ne i64 ~length, 0 {
+		%dst = @slice.from(&addr(~ctx/events/data[%payload]), ~length)
+		; Capture checks every readable page before copying.
+		&if %n = @memory.capture(~ram, %address, ~length, %dst) {
+			&try icmp eq i64 %n, ~length
+		} &else {
+			&ret false
+		}
+	}
+	~ctx/events/data[~ctx/used] = trunc i64 %kind to i8
+	@store.le32(&addr(~ctx/events/data[&(add i64 ~ctx/used, 1)]), &(trunc i64 ~length to i32))
+	~ctx/used = add i64 ~ctx/used, %frame
+	&ret true
+}
+
+; Match the first of five supplied host indices. Unknown imports, host
+; limits and invalid arguments leave the runner's default panic intact.
+define private void @reply(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref %Context ~ctx, &ref %Reply ~result) {
+	; A null host table disallows all external calls.
+	&if icmp eq ptr ~ctx/hosts, null { &ret }
+	; Reserve one of the reference's 4096 interrupts for the final halt.
+	&if icmp uge i64 ~ctx/calls, 4095 { &ret }
+	~ctx/calls = add i64 ~ctx/calls, 1
+	~kind: i64 = 0
+	; Resolve by table position even for nonconsecutive identifiers.
+	&while icmp ult i64 ~kind, 5 {
+		; The first match selects the host behavior.
+		&if icmp eq i64 &(zext i32 ~ctx/hosts[~kind] to i64), %id { &break }
+		~kind = add i64 ~kind, 1
+	}
+	; Every call checks A0 as a guest address, including ROM size.
+	&if icmp ugt i64 ~regs[7], 4294967295 { &ret }
+	; Reject an unrecognized index before processing any output.
+	&if icmp eq i64 ~kind, 5 { &ret }
+	; ROM reads have no event record or register result.
+	&if icmp eq i64 ~kind, 2 {
+		; Fail on any invalid source or destination range.
+		&if !@read.rom(~ram, ~ctx/rom, ~regs[8], ~regs[9], ~regs[7]) { &ret }
+	; ROM size returns its byte length.
+	} &else &if icmp eq i64 ~kind, 3 {
+		~regs[7] = ~ctx/rom/len
+	} &else {
+		; Only a complete output event may resume the guest.
+		&if !@emit(~ram, ~ctx, ~kind, ~regs[7], ~regs[8], ~regs[9]) { &ret }
+		; Stdout reports the byte count in A0.
+		&if icmp eq i64 ~kind, 4 { ~regs[7] = ~regs[8] }
+	}
+	~result = &Reply::Continue
+	&ret
+}
+
+; Restore one complete snapshot, then run to halt. Seed and out contain
+; 13 and 15 u64 words. Hosts is null or five u32 indices in reference order.
+; Events has capacity bytes. Only a successful halt publishes scalar results.
+define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
+		ptr(&const i8) %pages, i64 %count, ptr(&const i32) %hosts,
+		ptr(&const i8) %rom, i64 %rom_len, ptr(i8) %events, i64 %capacity, ptr(i64) %out) {
+	~g: ptr(%Guest) = @guest
+	~g[0]/halted = false
+	; Never execute an unvalidated or stale program.
+	&if icmp eq i1 ~g[0]/ready, false { &ret 1 }
+	; Bound both slot use and packed record arithmetic.
+	&if icmp ugt i64 %count, 16384 { &ret 2 }
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~g[0]/slots[0]), 16384)))
+	; Reject malformed or incomplete maps before starting the guest.
+	&if !@restore(~ram, %pages, %count) { &ret 2 }
+	~m: %Machine = @machine.init(%pc, %gas)
+	~i: i64 = 0
+	; Restore all registers, including the caller's return sentinel.
+	&while icmp ult i64 ~i, 13 {
+		~m/regs[~i] = %seed[~i]
+		~i = add i64 ~i, 1
+	}
+	~ctx: %Context = zeroinitializer
+	~ctx/hosts = %hosts
+	~ctx/rom = @slice.from(%rom, %rom_len)
+	%limit = select i1 &(icmp ult i64 %capacity, 4194304), i64 %capacity, i64 4194304
+	~ctx/events = @slice.from(%events, %limit)
+	~steps: i64 = 10000000000
+	; Charge and resume real guest instructions through the public runner.
+	&if %exit = @host.run(~g[0]/program, ~m, ~ram, ~steps, @reply, ~ctx) {
+		; A fault, exhausted gas or panic invalidates the run.
+		&if icmp ne i8 %exit/reason, &Reason::Halt { &ret 3 }
+		~i = 0
+		; Materialize the final registers before the caller stops timing.
+		&while icmp ult i64 ~i, 13 {
+			%out[~i] = ~m/regs[~i]
+			~i = add i64 ~i, 1
+		}
+		%out[13] = %exit/gas
+		%out[14] = ~ctx/used
+		~g[0]/count = ~ram/used
+		~g[0]/halted = true
+		&ret 0
+	} &else %exhausted {
+		&ret 4
+	}
+}
+
+; Compare the last halted map against the original packed headers and
+; count consecutive 4096-byte expected images outside the timed call.
+define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %expected) {
+	~g: ptr(%Guest) = @guest
+	; Only the latest complete successful invocation can be checked.
+	&if icmp eq i1 ~g[0]/halted, false { &ret 1 }
+	; The count must exactly cover the initialized pool prefix.
+	&if icmp ne i64 %count, ~g[0]/count { &ret 2 }
+	~i: i64 = 0
+	; Sorted unique mapping makes slot order identical to record order.
+	&while icmp ult i64 ~i, %count {
+		%at = mul i64 ~i, 4101
+		%number = zext i32 &(@load.le32(&addr(%pages[%at]))) to i64
+		; A missing or relocated mapping fails before comparing bytes.
+		&if icmp ne i64 ~g[0]/slots[~i]/base, &(shl i64 %number, 12) { &ret 2 }
+		; Even a permission-only difference invalidates the snapshot.
+		&if icmp ne i8 ~g[0]/slots[~i]/access, %pages[&(add i64 %at, 4)] { &ret 2 }
+		%data = &addr(~g[0]/slots[~i]/bytes[0])
+		%image = &addr(%expected[&(shl i64 ~i, 12)])
+		; Check all bytes, including unchanged read-only regions.
+		&if icmp ne i32 &(@memcmp(%data, %image, 4096)), 0 { &ret 3 }
+		~i = add i64 ~i, 1
+	}
+	&ret 0
+}
+
+&test "a ROM read crosses two writable pages and stdout captures the new bytes" {
+	; Call ROM read at index 7, stdout at 9 and halt via r0.
+	~wire: %Bytes = &s"\00\00\06\0A\07\0A\09\32\00\15"
+	~rom: %Bytes = &s"abcd"
+	~hosts: [5 x i32] = zeroinitializer
+	~hosts[2] = 7
+	~hosts[4] = 9
+	~seed: [13 x i64] = zeroinitializer
+	~seed[0] = 4294901760
+	~seed[7] = 69631
+	~seed[8] = 2
+	~seed[9] = 2
+	~pages: [8202 x i8] = zeroinitializer
+	~pages[0] = 16
+	~pages[4] = 2
+	~pages[4101] = 17
+	~pages[4105] = 2
+	~expected: [8192 x i8] = zeroinitializer
+	~expected[4095] = 99
+	~expected[4096] = 100
+	~events: [7 x i8]
+	~out: [15 x i64]
+	%regs = &addr(~seed[0])
+	%map = &addr(~pages[0])
+	%ids = &addr(~hosts[0])
+	%dst = &addr(~events[0])
+	%result = &addr(~out[0])
+	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 108, %regs, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
+	&try icmp eq i64 ~out[7], 2
+	&try icmp eq i64 ~out[13], 7
+	&try icmp eq i64 ~out[14], 7
+	&try icmp eq i8 ~events[0], 4
+	&try icmp eq i32 &(@load.le32(&addr(~events[1]))), 2
+	&try icmp eq i8 ~events[5], 99
+	&try icmp eq i8 ~events[6], 100
+	&try icmp eq i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
+	~expected[8191] = 1
+	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
+	~expected[8191] = 0
+	~pages[4105] = 1
+	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
+	; Refuse a write to the read-only second page, invalidating the old result.
+	&try icmp ne i64 &(@rx_guest_run(0, 108, %regs, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
+	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
+	; Resume at stdout on a fresh snapshot. Read-only data remains readable.
+	&try icmp eq i64 &(@rx_guest_run(2, 108, %regs, %map, 2, %ids, null, 0, %dst, 7, %result)), 0
+	&try icmp eq i8 ~events[5], 0
+	&try icmp eq i8 ~events[6], 0
+	&try icmp ne i64 &(@rx_guest_run(2, 108, %regs, %map, 2, %ids, null, 0, %dst, 6, %result)), 0
+	~pages[4101] = 16
+	&try icmp ne i64 &(@rx_guest_run(4, 108, %regs, %map, 2, null, null, 0, null, 0, %result)), 0
+}
+
+&test "hostless runs and failed preparation never reuse earlier state" {
+	~wire: %Bytes = &s"\00\00\04\0A\03\32\00\05"
+	~seed: [13 x i64] = zeroinitializer
+	~seed[0] = 4294901760
+	~out: [15 x i64]
+	%regs = &addr(~seed[0])
+	%result = &addr(~out[0])
+	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
+	&try icmp ne i64 &(@rx_guest_run(0, 100, %regs, null, 0, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_run(2, 100, %regs, null, 0, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 ~out[14], 0
+	&try icmp eq i64 &(@rx_guest_check(null, 0, null)), 0
+	&try icmp ne i64 &(@rx_guest_prepare(~wire/data, 1)), 0
+	&try icmp ne i64 &(@rx_guest_check(null, 0, null)), 0
+	&try icmp ne i64 &(@rx_guest_run(2, 100, %regs, null, 0, null, null, 0, null, 0, %result)), 0
+}
+
+&test "host validation reserves the last interrupt and bounds audio and video" {
+	~ctx: %Context = zeroinitializer
+	~ids: [5 x i32] = zeroinitializer
+	~ids[0] = 4
+	~ids[1] = 5
+	~ids[3] = 7
+	~ctx/hosts = &addr(~ids[0])
+	~rom: %Bytes = &s"abc"
+	~ctx/rom = ~rom
+	~ram: %Memory = zeroinitializer
+	~regs: [13 x i64] = zeroinitializer
+	~gas: i64 = 10
+	~result: %Reply = &Reply::Panic
+	~ctx/calls = 4094
+	@reply(7, ~gas, ~regs, ~ram, ~ctx, ~result)
+	&try icmp eq i8 ~result, &Reply::Continue
+	&try icmp eq i64 ~regs[7], 3
+	~result = &Reply::Panic
+	@reply(7, ~gas, ~regs, ~ram, ~ctx, ~result)
+	&try icmp eq i8 ~result, &Reply::Panic
+	&try icmp eq i64 ~ctx/calls, 4095
+	~ctx/calls = 0
+	~regs[7] = 4294967296
+	@reply(7, ~gas, ~regs, ~ram, ~ctx, ~result)
+	&try icmp eq i8 ~result, &Reply::Panic
+	~regs[7] = 0
+	~header: [5 x i8]
+	~ctx/events = @slice.from(&addr(~header[0]), 5)
+	; Multiplication by four would wrap this sample count to zero.
+	~regs[8] = 4611686018427387904
+	@reply(4, ~gas, ~regs, ~ram, ~ctx, ~result)
+	&try icmp eq i8 ~result, &Reply::Panic
+	~regs[8] = 0
+	@reply(5, ~gas, ~regs, ~ram, ~ctx, ~result)
+	&try icmp eq i8 ~result, &Reply::Panic
+	&try icmp eq i64 ~ctx/used, 0
+	; Empty audio is valid and still consumes one complete event header.
+	@reply(4, ~gas, ~regs, ~ram, ~ctx, ~result)
+	&try icmp eq i8 ~result, &Reply::Continue
+	&try icmp eq i64 ~ctx/used, 5
+	&try icmp eq i8 ~header[0], 0
+	&try icmp eq i32 &(@load.le32(&addr(~header[1]))), 0
+}
