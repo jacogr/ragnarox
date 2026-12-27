@@ -145,3 +145,48 @@ this conversion. Use the interrupting PC for resumable results.
 A bounded runner can return `!(%Limit)%Invocation`. Step-budget exhaustion
 and local resource refusal use the failure channel. Neither consumes a guest
 exit code or implies that the machine ran out of gas.
+
+## Sparse guest memory
+
+`<rx-pvm:memory>` uses an exclusive caller-supplied slice of `%Page` slots.
+`@memory.init` starts with no mappings. Keep the slots live and disjoint
+from the machine, program, memory descriptor and load output. Copying a
+`%Memory` descriptor aliases the slots. Use one mutable descriptor per pool.
+
+`@memory.map` takes an aligned 32-bit byte address and a permission.
+`Write` permits reads and writes, `Read` permits reads alone, and `Absent`
+denies both. The low 64 KiB cannot be mapped. First use clears a 4096-byte
+page. Changing access preserves bytes and retains the slot, even while
+inaccessible. Lookup scans the initialized slots. Capacity exhaustion and
+invalid mapping requests return local `%MapError` failures.
+
+`@memory.load` and `@memory.store` accept unaligned addresses. Widths other
+than 1, 2, 4 and 8 return `none`. For supported widths a `Continue` step
+indicates success. Loads zero-extend little-endian bytes and stores take
+the low bytes of the value. Failure leaves the output and memory untouched.
+The [memory definition](../vendor/graypaper/text/overview.tex) gives each
+page one permission. The [single-step rule](../vendor/graypaper/text/pvm.tex)
+checks all requested bytes before committing an effect.
+
+### How memory exceptions are ordered
+
+We interpret the minimum in the v0.8.1 equation as the first inaccessible
+byte in unreduced access order, then reduce its address modulo 2³². The prose
+could instead give a protected low byte priority anywhere in the span.
+For a two-byte access at 0xffffffff the [tests](../tests/pvm/memory.xlls)
+distinguish the following outcomes.
+
+| Final page | Load | Store |
+| --- | --- | --- |
+| Missing | Fault 0xfffff000 | Fault 0xfffff000 |
+| Read-only | Panic at wrapped zero | Fault 0xfffff000 |
+| Writable | Panic at wrapped zero | Panic at wrapped zero |
+
+[Ragnarök's PolkaVM comparisons](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md)
+document three relevant differences. GP-PVM-001 reports a trap on a wrapping
+store to a present read-only final page. GP-PVM-002 reports a trap even for
+a single mapped final byte because the exclusive end overflows. Here a
+one-byte access at 0xffffffff succeeds with sufficient permission.
+GP-PVM-008 reports a missing second page taking priority over a read-only
+first page. Here a two-byte store at 0x10fff with that layout faults at
+0x10000 and leaves both bytes unchanged.

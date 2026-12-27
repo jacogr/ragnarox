@@ -1,0 +1,133 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 overview.tex eq:pvmmemory and pvm.tex single-step
+; memory exception rule. Only allocated pages occupy the caller's pool.
+&import <lib:slice> { %Slice }
+&import <rx-pvm:machine> {
+	%Step, @step.result, &Reason::Continue, &Reason::Panic, &Reason::Fault
+}
+
+%Access = &enum i8 { Absent, Read, Write }
+%MapError = &enum i8 { Invalid, Capacity }
+%Page = &struct { base: i64, access: %Access, bytes: [4096 x i8] }
+%Memory = &struct { pages: %Slice(%Page), used: i64 }
+
+; Borrow exclusive page slots. Only the initialized prefix is searchable.
+define %Memory @memory.init(%Slice(%Page) %pages) {
+	~ram: %Memory = zeroinitializer
+	~ram/pages = %pages
+	&ret ~ram
+}
+
+; Sparse lookup by aligned byte address. An inaccessible page may still
+; have a slot so that changing permissions preserves its contents.
+define private ?i64 @memory.find(&const %Memory ~ram, i64 %base) {
+	~i: i64 = 0
+	; Search only pages already installed by the caller.
+	&while icmp ult i64 ~i, ~ram/used {
+		; Every installed page has a unique base.
+		&if icmp eq i64 ~ram/pages/data[~i]/base, %base { &ret ~i }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Set one page permission. Refusing a mapping is a local setup error,
+; independent of any guest memory access or its exit reason.
+define !(%MapError)void @memory.map(&ref %Memory ~ram, i64 %base, %Access %access) {
+	; The bottom 64 KiB must always stay inaccessible.
+	&if icmp ult i64 %base, 65536 { &ret(failure) &MapError::Invalid }
+	; Require a page base in the 32-bit domain, without implicit truncation.
+	&if icmp ne i64 &(and i64 %base, 4294963200), %base { &ret(failure) &MapError::Invalid }
+	; Existing mappings only change permission.
+	&if %slot = @memory.find(~ram, %base) {
+		~ram/pages/data[%slot]/access = %access
+		&ret
+	}
+	; Inaccessible memory is the implicit default.
+	&if icmp eq i8 %access, &Access::Absent { &ret }
+	; Refuse before touching an unallocated slot.
+	&if icmp uge i64 ~ram/used, ~ram/pages/len { &ret(failure) &MapError::Capacity }
+	~ram/pages/data[~ram/used] = zeroinitializer
+	~ram/pages/data[~ram/used]/base = %base
+	~ram/pages/data[~ram/used]/access = %access
+	~ram/used = add i64 ~ram/used, 1
+	&ret
+}
+
+; The scalar widths used by the PVM have at most eight byte addresses.
+%Locations = &struct { bytes: [8 x ptr(i8)] }
+
+; Resolve every required byte in unreduced access order before any transfer.
+; Return none for unsupported API widths, distinct from a guest exception.
+define private ?%Step @memory.resolve(&ref %Memory ~ram, i64 %address, i64 %width,
+		i1 %write, &ref %Locations ~locations) {
+	; Only guest scalar lengths 1, 2, 4 and 8 are supported.
+	&if icmp eq i64 %width, 0 { &ret(none) }
+	; Bound the storage used for byte pointers.
+	&if icmp ugt i64 %width, 8 { &ret(none) }
+	; Reject non-power-of-two lengths.
+	&if icmp ne i64 &(and i64 %width, &(sub i64 %width, 1)), 0 { &ret(none) }
+	~i: i64 = 0
+	; The first inaccessible index decides between panic and fault.
+	&while icmp ult i64 ~i, %width {
+		%addr = and i64 &(add i64 %address, ~i), 4294967295
+		; A wrapped low byte panics only if all preceding bytes passed.
+		&if icmp ult i64 %addr, 65536 { &ret @step.result(&Reason::Panic, 0) }
+		%base = and i64 %addr, 4294963200
+		; Both reads and writes require an installed, accessible page.
+		&if %slot = @memory.find(~ram, %base) {
+			%writable = icmp eq i8 ~ram/pages/data[%slot]/access, &Access::Write
+			%readonly = icmp eq i8 ~ram/pages/data[%slot]/access, &Access::Read
+			%readable = and i1 %readonly, &(xor i1 %write, true)
+			; Save only pointers with sufficient permission for this operation.
+			&if or i1 %writable, %readable {
+				%offset = sub i64 %addr, %base
+				~locations/bytes[~i] = &addr(~ram/pages/data[%slot]/bytes[%offset])
+				~i = add i64 ~i, 1
+				&continue
+			}
+		}
+		; Missing and insufficiently permitted pages fault at the same base.
+		&ret @step.result(&Reason::Fault, %base)
+	}
+	&ret @step.result(&Reason::Continue, 0)
+}
+
+; Read an unsigned little-endian scalar. Keep the output unchanged on
+; failure. The caller supplies an output slot disjoint from RAM.
+define ?%Step @memory.load(&ref %Memory ~ram, i64 %address, i64 %width, &ref i64 ~out) {
+	~locations: %Locations = zeroinitializer
+	%s = &try @memory.resolve(~ram, %address, %width, false, ~locations)
+	; Never consume partially resolved pointers.
+	&if icmp ne i8 %s/reason, &Reason::Continue { &ret %s }
+	~value: i64 = 0
+	~i: i64 = %width
+	; Fold the most significant byte first, including across page boundaries.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		%byte = zext i8 ~locations/bytes[~i][0] to i64
+		~value = or i64 &(shl i64 ~value, 8), %byte
+	}
+	~out = ~value
+	&ret %s
+}
+
+; Store the low width bytes. Permission checks finish before the first
+; store so even a fault on the final byte cannot leave a partial update.
+define ?%Step @memory.store(&ref %Memory ~ram, i64 %address, i64 %width, i64 %value) {
+	~locations: %Locations = zeroinitializer
+	%s = &try @memory.resolve(~ram, %address, %width, true, ~locations)
+	; Guest faults and panics leave every byte untouched.
+	&if icmp ne i8 %s/reason, &Reason::Continue { &ret %s }
+	~remaining: i64 = %value
+	~i: i64 = 0
+	; Consume low bytes first for little-endian memory.
+	&while icmp ult i64 ~i, %width {
+		~locations/bytes[~i][0] = trunc i64 ~remaining to i8
+		~remaining = lshr i64 ~remaining, 8
+		~i = add i64 ~i, 1
+	}
+	&ret %s
+}
