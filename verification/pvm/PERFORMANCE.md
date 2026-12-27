@@ -105,7 +105,12 @@ therefore differ. This series changes the restoration boundary from the
 sorted page images used through d3c5906. Compare revisions accordingly.
 
 Each call must halt with the expected registers, gas, mapped memory and
-ordered audio, video and stdout bytes. I/O, linking, snapshot preparation
+ordered audio, video and stdout bytes. Both timed paths write event headers
+and payloads directly into separate 4 MiB buffers allocated before timing.
+Each invocation starts at offset zero. The PolkaVM driver uses
+`read_memory_into` for the payload. Earlier runs allocated a temporary
+vector for each PolkaVM event and copied it into the output buffer.
+I/O, linking, snapshot preparation
 and comparisons are untimed. Schema 3 uses `rx` and `polkavm` as the engine keys
 in both the synthetic and compiled guest rounds. The top-level `polkavm`
 field identifies the pinned source revision.

@@ -79,7 +79,8 @@ fn enter(vm: &mut RawInstance, c: &Call) {
 }
 
 // Execute a checked guest or the five import DOOM ABI, retaining ordered output.
-fn run(vm: &mut RawInstance, c: &Call, events: &mut Vec<u8>, capture: bool) -> [u64; 15] {
+fn run(vm: &mut RawInstance, c: &Call, mut events: Option<&mut [u8]>) -> [u64; 15] {
+    let mut used = 0;
     // The last interrupt must halt within the same bound as the xllc bridge.
     for _ in 0..4096 {
         // Unknown imports, faults, traps and gas exhaustion invalidate the sample.
@@ -91,7 +92,7 @@ fn run(vm: &mut RawInstance, c: &Call, events: &mut Vec<u8>, capture: bool) -> [
                     *v = vm.reg(Reg::from_raw(i as u32).unwrap());
                 }
                 out[13] = vm.gas().try_into().unwrap();
-                out[14] = events.len() as u64;
+                out[14] = used as u64;
                 return out;
             }
             InterruptKind::Ecalli(id) => {
@@ -116,13 +117,18 @@ fn run(vm: &mut RawInstance, c: &Call, events: &mut Vec<u8>, capture: bool) -> [
                             _ => b,
                         };
                         assert!(len <= 1 << 20);
-                        let bytes = vm.read_memory(addr, len as u32).unwrap();
-                        // Warmup may emit more frames than the measured event budget.
-                        if capture {
-                            assert!(events.len() + 5 + len <= LIMIT);
-                            events.push(kind as u8);
-                            events.extend((len as u32).to_le_bytes());
-                            events.extend(bytes);
+                        // Both timed engines write directly into a fixed event buffer.
+                        if let Some(dst) = events.as_deref_mut() {
+                            let payload = used + 5;
+                            let end = payload + len;
+                            assert!(end <= dst.len());
+                            dst[used] = kind as u8;
+                            dst[used + 1..payload].copy_from_slice(&(len as u32).to_le_bytes());
+                            vm.read_memory_into(addr, &mut dst[payload..end]).unwrap();
+                            used = end;
+                        } else {
+                            // Untimed warmup still checks each guest read without retaining it.
+                            vm.read_memory(addr, len as u32).unwrap();
                         }
                         // stdout returns the number of bytes accepted.
                         if kind == 4 {
@@ -240,8 +246,9 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
         pages.extend(source.read_memory(addr, 4096).unwrap());
     }
     enter(source, c);
-    let mut expected_events = Vec::new();
-    let expected = run(source, c, &mut expected_events, true);
+    let mut expected_events = vec![0u8; LIMIT];
+    let expected = run(source, c, Some(&mut expected_events));
+    expected_events.truncate(expected[14] as usize);
     // Check independent results in addition to the complete interpreter snapshot.
     if let Some(value) = answer {
         assert_eq!(expected[7], value);
@@ -256,14 +263,13 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
         memory.extend(source.read_memory(addr, 4096).unwrap());
     }
     let mut retained = None;
-    let mut events = Vec::with_capacity(LIMIT);
+    let mut events = vec![0u8; LIMIT];
     let mut rx_events = vec![0u8; LIMIT];
     let hosts = c.hosts.as_ref().map_or(std::ptr::null(), |h| h.as_ptr());
     // Alternate engine order and retain two warmups after the cold sample.
     for sample in 0..13 {
         // Both engines run sequentially on the same thread.
         for rx in [sample % 2 == 0, sample % 2 != 0] {
-            events.clear();
             let mut out = [0u64; 15];
             let mut restored = 0u64;
             let before = cpu();
@@ -324,7 +330,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                     }
                 }
                 enter(vm, c);
-                out = run(vm, c, &mut events, true);
+                out = run(vm, c, Some(&mut events));
             }
             let wall = start.elapsed().as_nanos();
             let elapsed = cpu() - before;
@@ -349,7 +355,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                 );
                 "rx"
             } else {
-                assert!(events == expected_events);
+                assert!(events[..out[14] as usize] == expected_events[..]);
                 let vm = retained.as_mut().unwrap();
                 // Every mapped byte must match the independent preparation instance.
                 for (&(addr, _), image) in layout.iter().zip(memory.chunks_exact(4096)) {
@@ -414,7 +420,7 @@ fn guest(name: &str, raw: &[u8], rom: &[u8], limit: u64, answer: Option<u64>) {
         // The upstream golden identifies the next tick after exactly 1320 transitions.
         for _ in 0..1320 {
             enter(&mut vm, &c);
-            run(&mut vm, &c, &mut Vec::new(), false);
+            run(&mut vm, &c, None);
         }
         measure(&c, &m, &mut vm, None);
     } else {
@@ -432,7 +438,7 @@ fn guest(name: &str, raw: &[u8], rom: &[u8], limit: u64, answer: Option<u64>) {
             let checked = c.pc;
             c.pc = entry("initialize");
             enter(&mut vm, &c);
-            run(&mut vm, &c, &mut Vec::new(), false);
+            run(&mut vm, &c, None);
             c.pc = checked;
         }
         measure(&c, &m, &mut vm, answer);
