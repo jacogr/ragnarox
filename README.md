@@ -27,6 +27,9 @@ imports.
 
 ## PVM verification
 
+Ragnaröx and PolkaVM are independent PVM implementations. We use the Gray
+Paper to resolve differences in behavior.
+
 On `master`, run `make verify-pvm` to compare the xllc interpreter with the
 pinned PolkaVM interpreter. This target runs setup and requires stable Rust,
 Cargo and a native linker. The first run downloads the locked reference
@@ -35,7 +38,8 @@ dependencies. Build output and the Cargo cache stay in `build/verification/pvm/`
 The separate [PVM workflow](.github/workflows/verify-pvm.yml) runs only on
 pushes to `master`. Pull requests and `make check` do not require Rust.
 
-Run `make bench-pvm` on `master` for the [interpreter performance comparison](verification/pvm/PERFORMANCE.md) against Parity. CI publishes separate ARM64 and x86-64 reports.
+Run `make bench-pvm` on `master` to [compare interpreter timings](verification/pvm/PERFORMANCE.md)
+on identical workloads. CI publishes separate ARM64 and x86-64 reports.
 
 ## Import roots
 

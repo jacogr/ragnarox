@@ -175,7 +175,7 @@ fn cpu_ns() -> u64 {
 // Run one engine per process and print only fully checked observations.
 fn main() {
     let engine = std::env::args().nth(1).unwrap();
-    assert!(matches!(engine.as_str(), "rx" | "parity"));
+    assert!(matches!(engine.as_str(), "rx" | "polkavm"));
     let rx = engine == "rx";
     let cases: Vec<_> = include_str!("micro.txt")
         .lines()
@@ -211,7 +211,7 @@ fn main() {
                     );
                 }
             } else {
-                // Retain the Parity instance and its lowered code for subsequent calls.
+                // Retain the PolkaVM instance and its lowered code for subsequent calls.
                 if sample == 0 {
                     vm = Some(prepare(c));
                 }

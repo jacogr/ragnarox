@@ -277,7 +277,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                 let vm = retained.as_mut().unwrap();
                 // Only the two post-initialization calls override default writable data.
                 if c.initialized {
-                    // Do not impose an extra memory copy on ordinary Parity calls.
+                    // Do not impose an extra memory copy on ordinary PolkaVM calls.
                     for (&(addr, perm), record) in layout.iter().zip(pages.chunks_exact(4101)) {
                         // The public write API cannot alter read-only pages.
                         if perm == 2 {
@@ -307,7 +307,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                 for (&(addr, _), image) in layout.iter().zip(memory.chunks_exact(4096)) {
                     assert!(vm.read_memory(addr, 4096).unwrap() == image);
                 }
-                "parity"
+                "polkavm"
             };
             println!("{engine},{},{sample},{elapsed},{wall}", c.name);
         }

@@ -10,6 +10,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 - After the initial commit, make all changes on a separate branch and submit them through a pull request. Never push directly to `master`.
 - Work only in your assigned folders. Use the assigned checkout as your working repository; do not substitute a temporary checkout or an unassigned worktree. Keep build output, scratch files, logs, and current delivery records in that checkout's `build/` directory.
 
+## PVM comparisons
+
+Use the implementation names Ragnaröx and PolkaVM in documentation, issues,
+pull requests and reports. Describe performance differences with workload
+names, timings and ratios. Use the Gray Paper to resolve differences in behavior.
+
 ## Import roots
 
 Use `rx-<component>` for Ragnaröx modules, for example `-I rx-codecs=codecs`
