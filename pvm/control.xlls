@@ -1,0 +1,136 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, sjump, branch and eq:jumptablealignment.
+; These are single-step PC mutations. Invocation and charging are separate.
+&import <rx-pvm:machine> {
+	%Machine, %Step, @step.result, &Reason::Continue, &Reason::Host,
+	&Reason::Panic, &Reason::Halt
+}
+&import <rx-pvm:program> { %Program, @program.block }
+&import <rx-pvm:frame> { @frame.jump }
+&import <rx-pvm:instruction> { %Instruction }
+
+; Invalid transfers preserve the causing PC, including negative offsets.
+define private %Step @jump(%Program %program, &ref %Machine ~m, i64 %target) {
+	; Resumable interior PCs are not legal jump targets.
+	&if !@program.block(%program, %target) { &ret @step.result(&Reason::Panic, 0) }
+	~m/pc = %target
+	&ret @step.result(&Reason::Continue, 0)
+}
+
+; Dynamic addresses are aligned, one-based table positions in bytes.
+define private %Step @dynamic(%Program %program, &ref %Machine ~m, i64 %sum) {
+	%addr = and i64 %sum, 4294967295
+	; The return sentinel takes precedence over table bounds.
+	&if icmp eq i64 %addr, 4294901760 { &ret @step.result(&Reason::Halt, 0) }
+	; Position zero has no ordinal.
+	&if icmp eq i64 %addr, 0 { &ret @step.result(&Reason::Panic, 0) }
+	; Alignment is two, independent of the encoded table width.
+	&if icmp ne i64 &(and i64 %addr, 1), 0 { &ret @step.result(&Reason::Panic, 0) }
+	%index = sub i64 &(lshr i64 %addr, 1), 1
+	; Logical zero-width entries resolve to PC zero too.
+	&if %target = @frame.jump(%program/frame, %index) {
+		&ret @jump(%program, ~m, %target)
+	}
+	; Missing ordinals preserve the causing PC.
+	&ret @step.result(&Reason::Panic, 0)
+}
+
+; The immediate and register tables share six comparison predicates.
+define private i1 @taken(i8 %op, i64 %a, i64 %b) {
+	switch i8 %op, label %invalid [
+		i8 81, label %eq
+		i8 82, label %ne
+		i8 83, label %ltu
+		i8 84, label %leu
+		i8 85, label %geu
+		i8 86, label %gtu
+		i8 87, label %lts
+		i8 88, label %les
+		i8 89, label %ges
+		i8 90, label %gts
+		i8 170, label %eq
+		i8 171, label %ne
+		i8 172, label %ltu
+		i8 173, label %lts
+		i8 174, label %geu
+		i8 175, label %ges
+	]
+invalid:
+	unreachable
+eq:
+	&ret icmp eq i64 %a, %b
+ne:
+	&ret icmp ne i64 %a, %b
+ltu:
+	&ret icmp ult i64 %a, %b
+leu:
+	&ret icmp ule i64 %a, %b
+geu:
+	&ret icmp uge i64 %a, %b
+gtu:
+	&ret icmp ugt i64 %a, %b
+lts:
+	&ret icmp slt i64 %a, %b
+les:
+	&ret icmp sle i64 %a, %b
+ges:
+	&ret icmp sge i64 %a, %b
+gts:
+	&ret icmp sgt i64 %a, %b
+}
+
+; Supply the instruction decoded at the machine PC. Save that PC before
+; calling if the outer invocation needs the host suspension location.
+define ?%Step @control.apply(%Program %program, &ref %Machine ~m, %Instruction %i) {
+	%next = add i64 ~m/pc, &(add i64 %i/skip, 1)
+	; Trap overrides only the exit reason, leaving the default next PC.
+	&if icmp eq i8 %i/op, 0 {
+		~m/pc = %next
+		&ret @step.result(&Reason::Panic, 0)
+	}
+	; Fallthrough is an explicit static jump and must stay in the code.
+	&if icmp eq i8 %i/op, 1 { &ret @jump(%program, ~m, %next) }
+	; Unlikely changes pricing but has no additional execution effect.
+	&if icmp eq i8 %i/op, 2 {
+		~m/pc = %next
+		&ret @step.result(&Reason::Continue, 0)
+	}
+	; ecalli reports X and uses the default single-step successor.
+	&if icmp eq i8 %i/op, 10 {
+		~m/pc = %next
+		&ret @step.result(&Reason::Host, %i/x)
+	}
+	; A static offset has already been added to the byte PC.
+	&if icmp eq i8 %i/op, 40 { &ret @jump(%program, ~m, %i/x) }
+	; Indirect jump uses A plus X modulo the address width.
+	&if icmp eq i8 %i/op, 50 {
+		%address = add i64 ~m/regs[%i/a], %i/x
+		&ret @dynamic(%program, ~m, %address)
+	}
+	; The paired write survives even an invalid static jump.
+	&if icmp eq i8 %i/op, 80 {
+		~m/regs[%i/a] = %i/x
+		&ret @jump(%program, ~m, %i/y)
+	}
+	; Read the old base before writing A, even on halt or panic.
+	&if icmp eq i8 %i/op, 180 {
+		%base = add i64 ~m/regs[%i/b], %i/y
+		~m/regs[%i/a] = %i/x
+		&ret @dynamic(%program, ~m, %base)
+	}
+	%imm = icmp ule i8 &(sub i8 %i/op, 81), 9
+	%reg = icmp ule i8 &(sub i8 %i/op, 170), 5
+	; Other opcode families leave this handler without any mutation.
+	&if icmp eq i1 &(or i1 %imm, %reg), false { &ret(none) }
+	%target = select i1 %imm, i64 %i/y, i64 %i/x
+	; Both successors must begin blocks even if the predicate is known.
+	&if !@program.block(%program, %target) { &ret @step.result(&Reason::Panic, 0) }
+	; A final conditional has no legal implicit successor.
+	&if !@program.block(%program, %next) { &ret @step.result(&Reason::Panic, 0) }
+	%right = select i1 %imm, i64 %i/x, i64 ~m/regs[%i/b]
+	%take = @taken(%i/op, ~m/regs[%i/a], %right)
+	~m/pc = select i1 %take, i64 %target, i64 %next
+	&ret @step.result(&Reason::Continue, 0)
+}

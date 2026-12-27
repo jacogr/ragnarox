@@ -266,3 +266,23 @@ uses unsigned magnitudes for signed division. Here explicit guards precede
 64-bit division and remainder. Widening 32-bit operands makes the signed
 overflow case representable until the final truncation. Both approaches
 give the [paper's results](../vendor/graypaper/text/pvm.tex).
+
+## Control flow
+
+Pass the instruction decoded at the current byte PC to `@control.apply`
+from `<rx-pvm:control>`. It handles opcodes 0–2, 10, 40, 50, 80–90, 170–175
+and 180. Other families return `none`. Gas and charged state are unchanged.
+Save the causing PC before stepping. The [paper](../vendor/graypaper/text/pvm.tex)
+distinguishes the step PC from the outer invocation PC.
+
+- Trap and ecalli advance the single-step PC by one plus skip. At the outer
+  boundary panic resets the PC to zero and host suspension reports the
+  causing PC. PolkaVM's trap API reports the causing instruction directly.
+- A jump to an invalid block panics at the causing PC. Conditional transfers
+  check both target and fallthrough even when the predicate is false.
+- Dynamic addresses reduce to 32 bits. Address 0xffff0000 halts at the
+  causing PC. Otherwise an even nonzero address selects ordinal
+  `address / 2 - 1`. Its entry must name a block start.
+- Both load-and-jump forms write X even on panic or halt. An aliased base
+  uses its original value, matching the
+  [Ragnarök control witnesses](https://github.com/jacogr/ragnarok/blob/master/spec/pvm-load-jump-reference.md).
