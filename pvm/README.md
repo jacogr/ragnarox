@@ -578,18 +578,19 @@ the selected destination by its exact byte PC.
 Each conditional operand record carries the signed comparison immediate
 in the low word of X, the taken index in its high word and the fallthrough
 index in Y. Direct jumps use Y for the only link, preserving X for any
-register write. The arena bound (131,071) denotes an unresolved link.
-A resolved link holds the destination charge index, including zero.
-Equal successors share one resolution. A conditional switches to its
-resolved handler once both indices are published. Until then it checks
-only the selected index. Direct jumps, load-and-jump and fallthrough
-switch after their sole link is published. A failed reservation leaves
-the handler unchanged. Rebinding discards the links and handlers.
+register write. An unresolved link identifies the taken, fallthrough
+or direct edge. Each predicate returns its selected link. Dispatch
+fetches only the requested destination and replaces the link with its
+charge index, including zero. Equal successors share one resolution.
+A failed reservation leaves the link unresolved. Rebinding discards
+the links and handlers.
 
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
 by two select a cache word. Its upper half holds the full nonzero address
-and its lower half holds the stable cell index. A successful jump with
+and its lower half holds the stable cell index. On a miss the handler
+saves the wrapped address in the frame’s detail field for dispatch.
+A host call or fault supplies its own detail. A successful jump with
 steps left can cache its destination after checked fetch. A matching
 address then reaches that cell even if a directory collision has displaced
 its PC. With no steps left, the jump resolves the guest PC without
@@ -622,7 +623,10 @@ retries go straight to the operation. Unlikely uses an ordinary
 operation handler and spends one attempt. Resolving a destination spends
 no guest step.
 
-Handlers return the next index or the arena bound for a pause or exit.
+Results below the arena bound (131,071) are indices. The bound signals
+a pause or exit. Larger results identify a static edge or a dynamic miss.
+Dispatch resolves these using the source slot without repeating the
+operation.
 The invocation frame carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
@@ -638,7 +642,7 @@ branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
 The dispatch loop keeps the remaining attempt count locally and publishes
-it to the invocation frame before each call. Successful charge handlers
+it to the invocation frame only on resolution or exit. Charge handlers
 share the reserved attempt with the next operation. Only a continuing
 guest operation reserves a new attempt. A failed charge exits with the
 current attempt spent, including at the maximum unsigned budget.
