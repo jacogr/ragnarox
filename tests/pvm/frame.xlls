@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <pvm:frame> { %Frame, @frame.decode, @frame.jump }
+&import <codecs:bits> { @bits.at }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+; Handwritten bytes keep the oracle independent of the codec writers.
+&test "borrow table, code and nine mask bits from the same live buffer" {
+	~buf: [18 x i8] = c"\02\02\09\34\12\CD\ABabcdefghi\81\01"
+	%blob = @slice.from<&const i8>(&addr(~buf[0]), 18)
+	%f = &try @frame.decode(%blob)
+	&try icmp eq i64 %f/count, 2
+	&try icmp eq i64 %f/width, 2
+	&try icmp eq ptr %f/table/data, &addr(~buf[3])
+	&try icmp eq ptr %f/code/data, &addr(~buf[7])
+	&try icmp eq ptr %f/mask/bytes/data, &addr(~buf[16])
+	&try @str.equal(%f/table, &s"\34\12\CD\AB")
+	&try @str.equal(%f/code, &s"abcdefghi")
+	&try @str.equal(%f/mask/bytes, &s"\81\01")
+	&try icmp eq i64 %f/mask/len, 9
+	&try(success = true) @bits.at(%f/mask, 8)
+	&try(success = 4660) @frame.jump(%f, 0)
+	&try(success = 43981) @frame.jump(%f, 1)
+	&try(none) @frame.jump(%f, 2)
+	&try(none) @frame.jump(%f, -1)
+
+	; Every proper prefix loses a required field or part of one.
+	~n: i64 = 0
+	&while icmp ult i64 ~n, 18 {
+		%prefix = @slice.from<&const i8>(%blob/data, ~n)
+		&try(none) @frame.decode(%prefix)
+		~n = add i64 ~n, 1
+	}
+}
+
+&test "empty code and unmarked opcodes are framing successes only" {
+	%empty = &try @frame.decode(&s"\00\00\00")
+	&try icmp eq i64 %empty/code/len, 0
+	&try icmp eq i64 %empty/mask/bytes/len, 0
+	&try(none) @frame.jump(%empty, 0)
+	%raw = &try @frame.decode(&s"\00\04\01\FF\00")
+	&try(success = false) @bits.at(%raw/mask, 0)
+}
+
+&test "entries are unsigned and little endian at each remaining width" {
+	%one = &try @frame.decode(&s"\01\01\00\FF")
+	&try(success = 255) @frame.jump(%one, 0)
+	%three = &try @frame.decode(&s"\01\03\00\01\00\80")
+	&try(success = 8388609) @frame.jump(%three, 0)
+	%four = &try @frame.decode(&s"\01\04\00\01\00\00\80")
+	&try(success = 2147483649) @frame.jump(%four, 0)
+}
+
+&test "2^24 zero-width entries borrow no bytes and preserve the last ordinal" {
+	%f = &try @frame.decode(&s"\E1\00\00\00\00\01\00\01")
+	&try icmp eq i64 %f/count, 16777216
+	&try icmp eq i64 %f/table/len, 0
+	&try(success = 0) @frame.jump(%f, 16777215)
+	&try(none) @frame.jump(%f, 16777216)
+	&try(none) @frame.decode(&s"\E1\01\00\00\00\01\00\01")
+}
+
+&test "reject overlong counts, excessive widths and impossible extents" {
+	&try(none) @frame.decode(&s"\80\00\00\00")
+	&try(none) @frame.decode(&s"\00\00\80\00")
+	&try(none) @frame.decode(&s"\00\05\00")
+	&try(none) @frame.decode(&s"\00\FF\00")
+	&try(none) @frame.decode(&s"\00\00\E2\01\00\00")
+	&try(none) @frame.decode(&s"\FF\FF\FF\FF\FF\FF\FF\FF\FF\00\00")
+}
+
+&test "reject nonzero padding and trailing octets even for empty code" {
+	&try(none) @frame.decode(&s"\00\00\01\00\03")
+	&try(none) @frame.decode(&s"\00\00\09abcdefghi\01\02")
+	&try(none) @frame.decode(&s"\00\00\01\00\01\00")
+	&try(none) @frame.decode(&s"\00\00\00\00")
+}
