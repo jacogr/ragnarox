@@ -2,10 +2,10 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
-&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run, @interpreter.step }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
 &import <rx-pvm:machine> {
-	%Machine, @machine.init, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Reason::Fault, &Limit::Steps
+	%Machine, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Reason::Fault, &Limit::Steps
 }
 &import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write }
 &import <rx-pvm:program> { @program.validate }
@@ -284,4 +284,103 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i8 %stop/reason, &Reason::Panic
 	&try icmp eq i64 %stop/gas, 0
 	&try icmp eq i64 ~budget, 0
+}
+
+&test "prepared arithmetic keeps distinct sources and destinations on every warm step limit" {
+	; Seven immediate operations read r2. The last two read r1 and r2.
+	; Destinations r3..r11 preserve all results up to the final trap.
+	%p = &try @program.validate(&s"\00\00\1C\83\23\05\84\24\0F\85\25\33\8B\26\04\95\27\FB\97\28\09\98\29\03\C6\21\0A\C8\21\0B\00\49\92\24\09")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[1] = -2147483645
+	~seed/regs[2] = 4294967303
+	~oracle: %Machine = ~seed
+	~n: i64 = 1
+	; Each prefix reuses all handlers filled by the previous prefix.
+	&while icmp ule i64 ~n, 9 {
+		%step = @interpreter.step(%p, ~oracle, ~ram)
+		&try icmp eq i8 %step/reason, &Reason::Continue
+		~m: %Machine = ~seed
+		~left: i64 = ~n
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i64 ~left, 0
+		&try icmp eq i64 ~m/pc, ~oracle/pc
+		&try icmp eq i64 ~m/gas, ~oracle/gas
+		&try icmp eq i1 ~m/charged, ~oracle/charged
+		~r: i64 = 0
+		; Compare written and untouched registers.
+		&while icmp ult i64 ~r, 13 {
+			&try icmp eq i64 ~m/regs[~r], ~oracle/regs[~r]
+			~r = add i64 ~r, 1
+		}
+		~n = add i64 ~n, 1
+	}
+}
+
+&test "prepared predicates match direct stepping for signed, unsigned and equal operands" {
+	; Both formats branch to PC 5 or fall through to PC 4.
+	~wire: [10 x i8] = c"\00\00\06\51\11\01\05\00\00\31"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 10)
+	~s: ptr(%Prepared) = @prepared.storage
+	~ram: %Memory = zeroinitializer
+	~op: i8 = 81
+	; Cover all ten immediate and six register branch opcodes.
+	&while icmp ule i8 ~op, 175 {
+		; Switch formats after the last immediate branch.
+		&if icmp eq i8 ~op, 91 {
+			~op = 170
+			~wire[4] = 33
+			~wire[5] = 5
+			~wire[6] = 0
+		}
+		~wire[3] = ~op
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~lhs: i64 = -1
+		; Use values on both sides of 1, including an unsigned maximum.
+		&while icmp sle i64 ~lhs, 2 {
+			~m: %Machine = @machine.init(0, 100)
+			~m/regs[1] = ~lhs
+			~m/regs[2] = 1
+			~oracle: %Machine = ~m
+			%step = @interpreter.step(%p, ~oracle, ~ram)
+			&try icmp eq i8 %step/reason, &Reason::Continue
+			~left: i64 = 1
+			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+			&try icmp eq i64 ~m/pc, ~oracle/pc
+			&try icmp eq i64 ~m/gas, ~oracle/gas
+			&try icmp eq i1 ~m/charged, false
+			~lhs = add i64 ~lhs, 1
+		}
+		~op = add i8 ~op, 1
+	}
+}
+
+&test "prepared indirect widths respect live bases, narrow stores and signed loads" {
+	; Write and read 64, 32 and 8 bits at the same address in r2.
+	%p = &try @program.validate(&s"\00\00\0D\7B\21\82\23\7A\24\81\25\78\26\7C\27\00\55\15")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~base: i64 = 65537
+	; First use an odd same-page address, then cross the page boundary.
+	&while icmp ule i64 ~base, 69631 {
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[1] = -2
+		~m/regs[2] = ~base
+		~m/regs[4] = 2147483651
+		~m/regs[6] = 511
+		~left: i64 = 6
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i64 ~m/regs[3], -2
+		&try icmp eq i64 ~m/regs[5], -2147483645
+		&try icmp eq i64 ~m/regs[7], 255
+		&try icmp eq i64 ~m/pc, 12
+		~base = add i64 ~base, 4094
+	}
 }
