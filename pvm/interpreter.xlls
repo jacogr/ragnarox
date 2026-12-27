@@ -498,6 +498,63 @@ define private void @thread.mode(&ref %Thread ~t) {
 	&ret
 }
 
+; Preserve the typed predicate when the final destination becomes available.
+define private %Handler @branch.handler(i8 %op, i1 %resolved) {
+	; Only validated conditional opcodes reach this selector.
+	switch i8 %op, label %invalid [
+		i8 81, label %pred.eq
+		i8 82, label %pred.ne
+		i8 83, label %pred.ltu
+		i8 84, label %pred.leu
+		i8 85, label %pred.geu
+		i8 86, label %pred.gtu
+		i8 87, label %pred.lts
+		i8 88, label %pred.les
+		i8 89, label %pred.ges
+		i8 90, label %pred.gts
+		i8 170, label %pred.eq.reg
+		i8 171, label %pred.ne.reg
+		i8 172, label %pred.ltu.reg
+		i8 173, label %pred.lts.reg
+		i8 174, label %pred.geu.reg
+		i8 175, label %pred.ges.reg
+	]
+invalid:
+	unreachable
+pred.eq:
+	&ret select i1 %resolved, ptr @thread.resolved.eq, ptr @thread.eq
+pred.ne:
+	&ret select i1 %resolved, ptr @thread.resolved.ne, ptr @thread.ne
+pred.ltu:
+	&ret select i1 %resolved, ptr @thread.resolved.ltu, ptr @thread.ltu
+pred.leu:
+	&ret select i1 %resolved, ptr @thread.resolved.leu, ptr @thread.leu
+pred.geu:
+	&ret select i1 %resolved, ptr @thread.resolved.geu, ptr @thread.geu
+pred.gtu:
+	&ret select i1 %resolved, ptr @thread.resolved.gtu, ptr @thread.gtu
+pred.lts:
+	&ret select i1 %resolved, ptr @thread.resolved.lts, ptr @thread.lts
+pred.les:
+	&ret select i1 %resolved, ptr @thread.resolved.les, ptr @thread.les
+pred.ges:
+	&ret select i1 %resolved, ptr @thread.resolved.ges, ptr @thread.ges
+pred.gts:
+	&ret select i1 %resolved, ptr @thread.resolved.gts, ptr @thread.gts
+pred.eq.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.eq.reg, ptr @thread.eq.reg
+pred.ne.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.ne.reg, ptr @thread.ne.reg
+pred.ltu.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.ltu.reg, ptr @thread.ltu.reg
+pred.lts.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.lts.reg, ptr @thread.lts.reg
+pred.geu.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.geu.reg, ptr @thread.geu.reg
+pred.ges.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.ges.reg, ptr @thread.ges.reg
+}
+
 ; Cold selection uses the program and current RAM mode. Invalid static transfers
 ; use the ordinary control handler so gas and paired writes keep priority.
 define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i1 %standard) {
@@ -510,59 +567,7 @@ define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i
 		%next = add i64 %pc, &(add i64 %i/skip, 1)
 		; A final conditional has no legal fallthrough.
 		&if !@branch.valid(~p, %target, %next) { &ret @thread.control }
-		; Both destinations are legal. Select the predicate once per fill.
-		switch i8 %op, label %invalid [
-			i8 81, label %pred.eq
-			i8 82, label %pred.ne
-			i8 83, label %pred.ltu
-			i8 84, label %pred.leu
-			i8 85, label %pred.geu
-			i8 86, label %pred.gtu
-			i8 87, label %pred.lts
-			i8 88, label %pred.les
-			i8 89, label %pred.ges
-			i8 90, label %pred.gts
-			i8 170, label %pred.eq.reg
-			i8 171, label %pred.ne.reg
-			i8 172, label %pred.ltu.reg
-			i8 173, label %pred.lts.reg
-			i8 174, label %pred.geu.reg
-			i8 175, label %pred.ges.reg
-		]
-invalid:
-		unreachable
-pred.eq:
-		&ret @thread.eq
-pred.ne:
-		&ret @thread.ne
-pred.ltu:
-		&ret @thread.ltu
-pred.leu:
-		&ret @thread.leu
-pred.geu:
-		&ret @thread.geu
-pred.gtu:
-		&ret @thread.gtu
-pred.lts:
-		&ret @thread.lts
-pred.les:
-		&ret @thread.les
-pred.ges:
-		&ret @thread.ges
-pred.gts:
-		&ret @thread.gts
-pred.eq.reg:
-		&ret @thread.eq.reg
-pred.ne.reg:
-		&ret @thread.ne.reg
-pred.ltu.reg:
-		&ret @thread.ltu.reg
-pred.lts.reg:
-		&ret @thread.lts.reg
-pred.geu.reg:
-		&ret @thread.geu.reg
-pred.ges.reg:
-		&ret @thread.ges.reg
+		&ret @branch.handler(%op, false)
 	}
 	; Fallthrough and direct jumps have one static successor.
 	&if or i1 &(icmp eq i8 %op, 1), &(icmp eq i8 %op, 40) {
@@ -1031,28 +1036,31 @@ define private i64 @thread.bind(&ref %Thread ~t, i64 %pos, i1 %taken, i1 %branch
 		&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
 			%header = @thread.enter(%cell)
 			%a = &addr(~t/table/hot[%pos])
-			; A shared branch destination fills both indices at once.
-			&if and i1 %branch, &(icmp eq i32 %dest, %e[0]/target) {
+			; Direct transfers need only the single published link in Y.
+			&if !%branch {
+				%a[0]/y = trunc i64 %header to i32
+				%write = icmp eq i8 %a[0]/op, 80
+				~t/table/handlers[%pos] = select i1 %write, ptr @thread.resolved.write.jump, ptr @thread.resolved.jump
+				&ret %header
+			}
+			; Preserve the comparison immediate when publishing the taken arm.
+			&if icmp eq i32 %dest, %e[0]/target {
 				%low = and i64 %a[0]/x, 4294967295
 				%a[0]/x = or i64 %low, &(shl i64 %header, 32)
 			}
-			; Direct transfers and branch fallthrough both use Y.
-			&if or i1 &(xor i1 %branch, true), &(icmp eq i32 %dest, %e[0]/next) {
+			; Equal destinations publish both arms on the same fetch.
+			&if icmp eq i32 %dest, %e[0]/next {
 				%a[0]/y = trunc i64 %header to i32
+			}
+			%target = lshr i64 %a[0]/x, 32
+			; Header zero is valid. Only the arena bound denotes an empty arm.
+			&if and i1 &(icmp ne i64 %target, 131071), &(icmp ne i32 %a[0]/y, 131071) {
+				~t/table/handlers[%pos] = @branch.handler(%a[0]/op, true)
 			}
 			&ret %header
 		}
 	}
 	&ret @thread.pause(~t, %pc)
-}
-
-; A resolved transfer returns its charge index directly. The dispatch
-; loop handles the last attempt before it can call that handler.
-define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %cell, i1 %taken, i1 %branch) {
-	; The arena bound cannot name a charge, including the one at zero.
-	&if icmp ne i64 %cell, 131071 { &ret %cell }
-	%r = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %taken, i1 %branch)
-	&ret %r
 }
 
 ; A short balance leaves gas untouched, even after a paid predecessor.
@@ -1577,109 +1585,209 @@ define private %Successor @thread.region.store.offset64(&ref %Thread ~t, i64 %po
 
 ; Both resolved charge indices reside in the compact arguments.
 ; Immediate comparisons restore their signed 32-bit operand from X.
-define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate) alwaysinline {
+define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate, i1 %resolved) alwaysinline {
 	%a = &addr(~t/table/hot[%pos])
 	%imm = icmp ult i8 %predicate, 170
 	%value = sext i32 &(trunc i64 %a[0]/x to i32) to i64
 	%rhs = select i1 %imm, i64 %value, i64 ~t/machine/regs[%a[0]/b]
 	%take = call i1 @taken(i8 %predicate, i64 ~t/machine/regs[%a[0]/a], i64 %rhs)
 	%cell = select i1 %take, i64 &(lshr i64 %a[0]/x, 32), i64 &(zext i32 %a[0]/y to i64)
-	&ret @thread.link(~t, %pos, %cell, %take, true)
+	; A resolved handler always returns the selected charge index directly.
+	&if %resolved { &ret %cell }
+	; The selected arm may be warm before the other arm has ever run.
+	&if icmp ne i64 %cell, 131071 { &ret %cell }
+	&ret call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %take, i1 true)
 }
 
 ; Compare A with X using eq.
 define private %Successor @thread.eq(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both eq destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.eq(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using ne.
 define private %Successor @thread.ne(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ne destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ne(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using ltu.
 define private %Successor @thread.ltu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ltu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ltu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using leu.
 define private %Successor @thread.leu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both leu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.leu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using geu.
 define private %Successor @thread.geu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both geu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.geu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using gtu.
 define private %Successor @thread.gtu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both gtu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.gtu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using lts.
 define private %Successor @thread.lts(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both lts destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.lts(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using les.
 define private %Successor @thread.les(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both les destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.les(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using ges.
 define private %Successor @thread.ges(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ges destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ges(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using gts.
 define private %Successor @thread.gts(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both gts destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.gts(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using eq.
 define private %Successor @thread.eq.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both eq.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.eq.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using ne.
 define private %Successor @thread.ne.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ne.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ne.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using ltu.
 define private %Successor @thread.ltu.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ltu.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ltu.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using lts.
 define private %Successor @thread.lts.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both lts.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.lts.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using geu.
 define private %Successor @thread.geu.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both geu.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.geu.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174, i1 true)
 	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using ges.
 define private %Successor @thread.ges.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ges.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ges.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175, i1 true)
 	&ret @successor(%next, 1)
 }
 
@@ -1707,7 +1815,14 @@ define private %Successor @thread.control(&ref %Thread ~t, i64 %pos) {
 define private %Successor @thread.write.jump(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	~t/machine/regs[%s[0]/a] = %s[0]/x
-	&ret @successor(&(@thread.link(~t, %pos, &(zext i32 %s[0]/y to i64), true, false)), 1)
+	&ret @thread.jump(~t, %pos)
+}
+
+; A warm load-and-jump still writes the immediate on its last attempt.
+define private %Successor @thread.resolved.write.jump(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	~t/machine/regs[%s[0]/a] = %s[0]/x
+	&ret @thread.resolved.jump(~t, %pos)
 }
 
 ; Resolve a new address through the single-step checks. The caller has
@@ -1767,7 +1882,13 @@ define private %Successor @thread.write.indirect(&ref %Thread ~t, i64 %pos) {
 
 ; Direct jumps and fallthrough were checked at fill time.
 define private %Successor @thread.jump(&ref %Thread ~t, i64 %pos) {
-	&ret @successor(&(@thread.link(~t, %pos, &(zext i32 ~t/table/hot[%pos]/y to i64), true, false)), 1)
+	%next = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 true, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Dispatch owns the final attempt check before entering this charge header.
+define private %Successor @thread.resolved.jump(&ref %Thread ~t, i64 %pos) {
+	&ret @successor(&(zext i32 ~t/table/hot[%pos]/y to i64), 1)
 }
 
 ; Copy the current source register.

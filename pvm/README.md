@@ -578,8 +578,11 @@ in the low word of X, the taken index in its high word and the fallthrough
 index in Y. Direct jumps use Y for the only link, preserving X for any
 register write. The arena bound (131,071) denotes an unresolved link.
 A resolved link holds the destination charge index, including zero.
-Equal successors share one resolution.
-Rebinding discards all links along with the arena.
+Equal successors share one resolution. A conditional switches to its
+resolved handler once both indices are published. Until then it checks
+only the selected index. Direct jumps, load-and-jump and fallthrough
+switch after their sole link is published. A failed reservation leaves
+the handler unchanged. Rebinding discards the links and handlers.
 
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
