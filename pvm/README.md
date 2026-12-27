@@ -190,3 +190,26 @@ one-byte access at 0xffffffff succeeds with sufficient permission.
 GP-PVM-008 reports a missing second page taking priority over a read-only
 first page. Here a two-byte store at 0x10fff with that layout faults at
 0x10000 and leaves both bytes unchanged.
+
+## Instruction costs
+
+`@cost.at(program, pc)` from `<rx-pvm:cost>` returns a `%Cost` for one marked
+instruction or `none` for an invalid PC. It uses no mutable machine state.
+`cycles` is execution latency and `slots` is the decode budget required.
+`units` counts ALU, load, store, multiply and divide units. A whole-block
+scheduler uses these fields to compute the gas charge.
+
+Bit *n* in `reads` or `writes` denotes register *n*. Conditional moves read
+their destinations. Host calls have empty masks. Register shifts and rotates
+only discount decode slots when A aliases D. The general overlap rule
+considers all sources. The [fixed table checks](../tests/pvm/cost.xlls)
+use the [pinned instruction equations and cost tables](../vendor/graypaper/text/pvm.tex)
+for all 139 opcodes with distinct and aliased register descriptors.
+
+A conditional branch costs one cycle if either successor byte is trap or
+unlikely, otherwise 20. Pricing inspects even unmarked bytes. The paper
+defines a zero suffix beyond code and leaves negative indices unspecified.
+For [GP-PVM-003](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md#gp-pvm-003-branch-gas-for-a-negative-target)
+we treat a negative target as a missing byte for pricing, giving latency 1.
+This local interpretation agrees with the reported PolkaVM prediction hit.
+The target stays signed and must still pass the execution-time jump check.
