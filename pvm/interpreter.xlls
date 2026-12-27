@@ -1064,9 +1064,6 @@ define private i64 @thread.debit(&ref %Thread ~t, i64 %pos) {
 		~t/reason = &Reason::OutOfGas
 		&ret 131071
 	}
-	; Restore the attempt for the following operation. Entry already
-	; reserved one, so even the maximum public budget leaves room.
-	~t/remaining = add i64 ~t/remaining, 1
 	&ret add i64 %pos, 1
 }
 
@@ -1088,21 +1085,25 @@ define private %Reason @thread.dispatch(&ref %Thread ~t, &ref %Machine ~m, i64 %
 		i64 %remaining) {
 	~index: i64 = %first
 	~t/machine = &addr(~m)
-	~t/remaining = %remaining
-	; Follow returned indices until a handler signals a pause or exit.
+	~left: i64 = %remaining
+	; Publish the budget for unresolved transfers and exits. Handlers
+	; never change the counter, so dispatch can retain its local value.
 	&while true {
+		~t/remaining = ~left
 		%fn = ~t/table/handlers[~index]
 		%next = %fn(~t, ~index)
-		; An exit or pause has published the exact remaining budget.
+		; An exit spends the reserved attempt even on a failed charge.
 		&if icmp eq i64 %next, 131071 { &ret ~t/reason }
+		; A successful debit shares its attempt with the operation.
+		%cost = zext i1 &(icmp ne ptr %fn, @thread.debit) to i64
 		; Only a resolved transfer can return a charge index. A stop
 		; there leaves the new block unpaid. Sequential stops stay paid.
-		&if icmp eq i64 ~t/remaining, 0 {
+		&if icmp ult i64 ~left, %cost {
 			~m/charged = icmp ne ptr ~t/table/handlers[%next], @thread.debit
 			~m/pc = zext i32 ~t/table/entries[%next]/pc to i64
 			&ret &Reason::Continue
 		}
-		~t/remaining = sub i64 ~t/remaining, 1
+		~left = sub i64 ~left, %cost
 		~index = %next
 	}
 	unreachable
