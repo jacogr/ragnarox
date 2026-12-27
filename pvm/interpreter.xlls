@@ -74,16 +74,21 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; this instruction has not been used for an uncharged entry yet.
 %DecodedSlot = &struct { pc: i64, price: i64, ins: %Instruction }
 %Decoded = &struct { valid: i64, slots: [16 x %DecodedSlot] }
-; Only execution operands survive preparation. The two width fields used
-; by the decoder make room for a typed handler and a sequential PC.
+; A directory replacement never moves a live run. Keep one previous
+; index plus one so two colliding PCs can reuse both decoded runs.
+%Directory = &struct { pc: i64, index: i32, previous: i32 }
+; A validated byte PC fits in 25 bits. The next PC also gives the skip.
 %Hot = &struct {
-	pc: i64, price: i64, handler: %Handler, next: i64,
-	op: i8, a: i8, b: i8, d: i8, skip: i64, x: i64, y: i64
+	handler: %Handler, next: i64, price: i64,
+	pc: i32, op: i8, a: i8, b: i8, d: i8, x: i64, y: i64
 }
 ; The fifth argument carries the sequential PC for the matched slot.
 ; Its exact current PC remains in the slot for faults and control exits.
 %Handler = &alias ptr(%Reason (&ref %Thread, &ref %Machine, &ref %Hot, i64, i64, i1))
-%Table = &struct { valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Hot), jumps: ptr(i64) }
+%Table = &struct {
+	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Hot), jumps: ptr(i64),
+	directory: ptr(%Directory), used: ptr(i64)
+}
 %Thread = &struct {
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, remaining: i64, detail: i64
 }
@@ -92,7 +97,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; one runner and keep the validated program bytes immutable until rebind.
 %Prepared = &struct {
 	program: %Program, prices: %BlockPrices,
-	valid: [2048 x i64], slots: [131072 x %Hot], jumps: [256 x i64]
+	valid: [2048 x i64], slots: [131072 x %Directory], jumps: [256 x i64],
+	used: i64, cells: [131071 x %Hot]
 }
 
 ; Bind a validated program without reading any old owner state. Clear only
@@ -100,6 +106,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; before touching the bitmap, including after a long-to-short replacement.
 define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/program = %program
+	~owner/used = 0
 	~owner/prices = zeroinitializer
 	; Zero cannot name a successful dynamic address, even for target PC zero.
 	~owner/jumps = zeroinitializer
@@ -119,7 +126,9 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
 	~view/valid = &addr(~owner/valid[0])
-	~view/hot = &addr(~owner/slots[0])
+	~view/hot = &addr(~owner/cells[0])
+	~view/directory = &addr(~owner/slots[0])
+	~view/used = &addr(~owner/used)
 	~view/jumps = &addr(~owner/jumps[0])
 	&ret ~view
 }
@@ -495,7 +504,7 @@ remaining:
 define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinline {
 	; Admission alone does not establish that a caller supplied a marked PC.
 	&if %i = @instruction.decode(~p, %pc) {
-		~s/pc = %pc
+		~s/pc = trunc i64 %pc to i32
 		~s/price = 0
 		~s/handler = @handler(~p, %pc, %i)
 		~s/next = add i64 %pc, &(add i64 %i/skip, 1)
@@ -503,7 +512,6 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinli
 		~s/a = %i/a
 		~s/b = %i/b
 		~s/d = %i/d
-		~s/skip = %i/skip
 		~s/x = %i/x
 		~s/y = %i/y
 		&ret true
@@ -524,7 +532,7 @@ define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
 	; The sentinel cannot equal an in-range byte PC. Leave validity clear
 	; until fetch installs a decoded instruction, handler and price slot.
 	&if icmp eq i64 &(and i64 %table/valid[%word], %bit), 0 {
-		%table/hot[%index]/pc = -1
+		%table/directory[%index]/pc = -1
 	}
 	&ret
 }
@@ -532,8 +540,7 @@ define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
 ; Initialize static successor tags before calling the handler.
 ; A dynamic destination gains its guard at the first successful resolution.
 define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
-	; Every nonterminator has a successor by program validation. Conditional
-	; branches and explicit fallthrough also use this address.
+	; Conditional branches and explicit fallthrough can use this address.
 	@thread.guard(%table, ~s/next, %len)
 	%reg = icmp ult i8 &(sub i8 ~s/op, 170), 6
 	; Direct jumps and register branches carry their destination in X.
@@ -546,28 +553,96 @@ define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
 	&ret
 }
 
-; Direct callers can supply arbitrary PCs. Validate bounds before consulting
-; any bitmap word and publish a new handler only after the fill succeeds.
+; Leave room for sixteen instruction cells and one cut in 131071 cells.
+define private i1 @thread.full(%Table %table) {
+	&ret icmp ugt i64 %table/used[0], 131054
+}
+
+; Prepare at most sixteen independent instructions. A cut record after
+; the last ordinary instruction returns to fetch without spending a step.
+; All cells remain stable until rebind, even if a directory tag changes.
+define private ?ptr(%Hot) @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) {
+	; An exhausted arena leaves its published mappings intact.
+	&if @thread.full(%table) { &ret(none) }
+	%first = %table/used[0]
+	~at: i64 = %pc
+	~cell: i64 = %first
+	; An exclusive owner cannot be observed until this fill returns.
+	&while icmp ult i64 ~cell, &(add i64 %first, 16) {
+		%slot = &addr(%table/hot[~cell])
+		%ok = call i1 @thread.fill(ptr &addr(~p), i64 ~at, ptr %slot)
+		; Invalid direct entries must not evict any valid mapping.
+		&if icmp eq i1 %ok, false {
+			; A validated nonterminator always has a decodable successor.
+			&if icmp ne i64 ~cell, %first { unreachable }
+			&ret(none)
+		}
+		%index = and i64 ~at, 131071
+		%word = lshr i64 %index, 6
+		%bit = shl i64 1, &(and i64 %index, 63)
+		%valid = %table/valid[%word]
+		%dir = &addr(%table/directory[%index])
+		~previous: i32 = 0
+		; Never read an unpublished directory payload.
+		&if icmp ne i64 &(and i64 %valid, %bit), 0 {
+			~previous = add i32 %dir[0]/index, 1
+		}
+		%dir[0]/previous = ~previous
+		%dir[0]/index = trunc i64 ~cell to i32
+		%dir[0]/pc = ~at
+		%table/valid[%word] = or i64 %valid, %bit
+		~cell = add i64 ~cell, 1
+		; Only transfers need full-tag successor guards. A host suspends
+		; at its causing PC before the host loop advances to a fresh fetch.
+		&if @opcode.terminates(%slot[0]/op) {
+			@thread.edges(%table, %slot[0], ~p/frame/code/len)
+			%table/used[0] = ~cell
+			&ret &addr(%table/hot[%first])
+		}
+		; Do not prepare across a callback.
+		&if icmp eq i8 %slot[0]/op, 10 {
+			%table/used[0] = ~cell
+			&ret &addr(%table/hot[%first])
+		}
+		~at = %slot[0]/next
+	}
+	%table/hot[~cell]/handler = @thread.cut
+	%table/hot[~cell]/next = ~at
+	%table/used[0] = add i64 ~cell, 1
+	&ret &addr(%table/hot[%first])
+}
+
+; Direct callers can supply arbitrary PCs. Check bounds before narrowing
+; or consulting any bitmap word, including after a shorter rebind.
 define private ?ptr(%Hot) @thread.fetch(&const %Program ~p, i64 %pc, %Table %table) {
-	; Shorter bindings can leave unreachable bitmap words uncleared.
+	; A wide PC cannot alias a validated cell.
 	&if icmp uge i64 %pc, ~p/frame/code/len { &ret(none) }
 	%index = and i64 %pc, 131071
 	%word = lshr i64 %index, 6
 	%bit = shl i64 1, &(and i64 %index, 63)
-	%valid = %table/valid[%word]
-	%slot = &addr(%table/hot[%index])
+	%dir = &addr(%table/directory[%index])
 	; Only a published slot can be used by an arbitrary caller.
-	&if icmp ne i64 &(and i64 %valid, %bit), 0 {
+	&if icmp ne i64 &(and i64 %table/valid[%word], %bit), 0 {
 		; Compare the full PC even at slot zero.
-		&if icmp eq i64 %slot[0]/pc, %pc { &ret %slot }
+		&if icmp eq i64 %dir[0]/pc, %pc {
+			&ret &addr(%table/hot[&(zext i32 %dir[0]/index to i64)])
+		}
+		%previous = %dir[0]/previous
+		; A colliding run can be promoted without decoding it again.
+		&if icmp ne i32 %previous, 0 {
+			%old = sub i32 %previous, 1
+			%slot = &addr(%table/hot[&(zext i32 %old to i64)])
+			; Only the exact validated entry can replace the current tag.
+			&if icmp eq i64 &(zext i32 %slot[0]/pc to i64), %pc {
+				%dir[0]/previous = add i32 %dir[0]/index, 1
+				%dir[0]/index = %old
+				%dir[0]/pc = %pc
+				&ret %slot
+			}
+		}
 	}
-	%ok = call i1 @thread.fill(ptr &addr(~p), i64 %pc, ptr %slot)
-	; An unmarked operand must panic before pricing.
-	&if icmp eq i1 %ok, false { &ret(none) }
-	; Mark this slot before visiting edges, including a self-loop.
-	%table/valid[%word] = or i64 %valid, %bit
-	@thread.edges(%table, %slot[0], ~p/frame/code/len)
-	&ret %slot
+	%prepared = &try @thread.prepare(~p, %pc, %table)
+	&ret %prepared
 }
 
 ; Shared fallback handlers consume execution operands only. Operand widths
@@ -578,7 +653,7 @@ define private %Instruction @thread.operands(&const %Hot ~s) {
 	~i/a = ~s/a
 	~i/b = ~s/b
 	~i/d = ~s/d
-	~i/skip = ~s/skip
+	~i/skip = sub i64 &(sub i64 ~s/next, &(zext i32 ~s/pc to i64)), 1
 	~i/x = ~s/x
 	~i/y = ~s/y
 	&ret ~i
@@ -594,6 +669,13 @@ define private %Reason @thread.pause(&ref %Thread ~t, &ref %Machine ~m, i64 %rem
 	&ret &Reason::Continue
 }
 
+; A cut is metadata. Undo the dispatcher debit and resume the paid
+; successor at the same budget, without executing a guest instruction.
+define private %Reason @thread.cut(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	&ret @thread.pause(~t, ~m, &(add i64 %remaining, 1), %seq, false)
+}
+
 ; All handlers use the same ABI. Only the run frame and caller-owned data
 ; cross a mandatory tail call. The budget already excludes the current step.
 ; The slot argument belongs to the departing handler. Only this dispatcher
@@ -604,27 +686,31 @@ define private %Reason @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot
 	&if icmp eq i64 %remaining, 0 {
 		&ret @thread.pause(~t, ~m, %remaining, %pc, %entry)
 	}
-	; Every possible successor here is in range and has a readable tag
-	; from static fill or dynamic resolution. Eviction replaces one tag with
-	; another. Rebinding clears validity and requires fresh edge setup.
-	%index = and i64 %pc, 131071
-	%slot = &addr(~t/table/hot[%index])
-	; The entire PC must match even when the low bits collide.
-	&if icmp ne i64 %slot[0]/pc, %pc {
-		&ret @thread.pause(~t, ~m, %remaining, %pc, %entry)
-	}
-	; A transfer needs a fresh debit before executing its successor.
+	~slot: ptr(%Hot) = &addr(~prior)
+	; Every transfer destination has a readable tag from static fill
+	; or dynamic resolution. Rebinding requires fresh edge setup.
 	&if %entry {
-		%price = %slot[0]/price
+		%index = and i64 %pc, 131071
+		%dir = &addr(~t/table/directory[%index])
+		; A collision must resume through checked fetch.
+		&if icmp ne i64 %dir[0]/pc, %pc {
+			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
+		}
+		~slot = &addr(~t/table/hot[&(zext i32 %dir[0]/index to i64)])
+		%price = ~slot[0]/price
 		; Defer first charges and short balances to the normal charge path.
 		&if or i1 &(icmp eq i64 %price, 0), &(icmp ult i64 ~m/gas, %price) {
 			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
 		}
 		~m/gas = sub i64 ~m/gas, %price
+	; A sequential edge stays within its immutable run or reaches its cut.
+	} &else {
+		%prior = &addr(~prior)
+		~slot = &addr(%prior[1])
 	}
 	; Read the adjacent handler and sequential PC only after admission.
-	%fn: %Handler = load ptr, ptr &addr(%slot[0]/handler)
-	%r = musttail call i8 %fn(ptr &addr(~t), ptr &addr(~m), ptr %slot, i64 &(sub i64 %remaining, 1), i64 %slot[0]/next, i1 false)
+	%fn: %Handler = load ptr, ptr &addr(~slot[0]/handler)
+	%r = musttail call i8 %fn(ptr &addr(~t), ptr &addr(~m), ptr ~slot, i64 &(sub i64 %remaining, 1), i64 ~slot[0]/next, i1 false)
 	ret i8 %r
 }
 
@@ -647,6 +733,14 @@ define private !(%Limit)%Invocation @thread.run(&const %Program ~p, &ref %Machin
 				~reason = %slot[0]/handler(~t, ~m, %slot[0], ~remaining, %slot[0]/next, false)
 				~remaining = ~t/remaining
 			}
+		; If no new run fits, give this attempt back to the checked
+		; interpreter. Its local table shares the existing block prices.
+		} &else &if @thread.full(%table) {
+			~remaining = add i64 ~remaining, 1
+			~local: %Decoded
+			%fallback = @local.table(~local)
+			%checked = &try @interpreter.resume(~p, ~m, ~ram, ~remaining, ~prices, %fallback)
+			&ret %checked
 		}
 		; Normalize terminal results once at the public invocation boundary.
 		&if %exit = @machine.finish(~m, @step.result(~reason, ~t/detail)) { &ret %exit }
@@ -704,7 +798,7 @@ define private %Reason @thread.access(&ref %Thread ~t, &ref %Machine ~m, &ref %H
 		&if %read = @load.scalar(~t/ram[0], ~addr, %load, ~m/regs[~s/a]) {
 			; Leave a failed load at the paid PC.
 			&if icmp ne i8 %read/reason, &Reason::Continue {
-				&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %read)
+				&ret @thread.fault(~t, ~m, &(zext i32 ~s/pc to i64), %remaining, %read)
 			}
 		} &else { unreachable }
 	} &else {
@@ -713,7 +807,7 @@ define private %Reason @thread.access(&ref %Thread ~t, &ref %Machine ~m, &ref %H
 		&if %write = @store.scalar(~t/ram[0], ~addr, %store, ~m/regs[~s/a]) {
 			; Leave a failed store at the paid PC.
 			&if icmp ne i8 %write/reason, &Reason::Continue {
-				&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %write)
+				&ret @thread.fault(~t, ~m, &(zext i32 ~s/pc to i64), %remaining, %write)
 			}
 		} &else { unreachable }
 	}
@@ -820,7 +914,7 @@ define private %Reason @thread.scalar(&ref %Thread ~t, &ref %Machine ~m, &ref %H
 	&if %access = @scalar.borrow(~t/ram[0], ~m, ~ins) {
 		; Restore the causing PC before reporting a fault or panic.
 		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
+			&ret @thread.fault(~t, ~m, &(zext i32 ~s/pc to i64), %remaining, %access)
 		}
 	} &else { unreachable }
 	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
@@ -971,13 +1065,13 @@ define private %Reason @thread.ges.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %
 ; Use the ordinary checked handler for remaining control operations.
 define private %Reason @thread.control(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	~m/pc = ~s/pc
+	~m/pc = zext i32 ~s/pc to i64
 	~t/remaining = %remaining
 	~ins: %Instruction = @thread.operands(~s)
 	; Every continuing control operation here starts a new block.
 	&if %step = @control.borrow(~t/program[0], ~m, ~ins) {
 		; A host suspension exposes the causing PC at invocation scope.
-		&if icmp eq i8 %step/reason, &Reason::Host { ~m/pc = ~s/pc }
+		&if icmp eq i8 %step/reason, &Reason::Host { ~m/pc = zext i32 ~s/pc to i64 }
 		; Failed transfers and suspensions preserve their paid status.
 		&if icmp eq i8 %step/reason, &Reason::Continue { ~m/charged = false }
 		~t/detail = %step/detail
@@ -999,7 +1093,7 @@ define private %Reason @thread.write.jump(&ref %Thread ~t, &ref %Machine ~m, &re
 define private %Reason @thread.resolve(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %address, i1 %entry) {
 	~t/remaining = %remaining
-	~m/pc = ~s/pc
+	~m/pc = zext i32 ~s/pc to i64
 	%step = @control.dynamic(~t/program[0], ~m, %address)
 	; Halt, invalid ordinals and invalid block starts never publish a mapping.
 	&if icmp eq i8 %step/reason, &Reason::Continue {
