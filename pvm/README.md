@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # PVM blob framing
 
-Import `%Frame`, `@frame.decode` and `@frame.jump` from `<pvm:frame>`.
+Import `%Frame`, `@frame.decode` and `@frame.jump` from `<rx-pvm:frame>`.
 Supply a live read-only byte slice containing exactly one blob. The returned
 table, code and packed mask point into that slice. Keep its storage alive and
 unchanged until the last use of the frame or any view copied from it.
@@ -31,3 +31,11 @@ This example makes no claim about valid instructions or jump targets.
   reports that PolkaVM treats this table as empty. We retain the paper's
   count. Unlike [Ragnarök's owned program](https://github.com/jacogr/ragnarok/blob/master/src/pvm/program.nim),
   the frame borrows the original bytes and has no execution profile.
+
+## Standalone tests
+
+After `make setup`, run the PVM tests from the repository root.
+
+```sh
+build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
+```

@@ -23,8 +23,17 @@ compiler without contacting the nightly service, run `make check XLLC=/path/to/x
 
 `make check` includes setup and runs all tests under `tests/` at both `-O0` and
 `-O2`. Linux CI runs the same command. The toolchain test exercises both library
-imports. When `codecs/` is present, tests can use `&import <codecs:fixed>` with
-a list of symbols through `-I codecs=codecs`.
+imports.
+
+## Import roots
+
+Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
+`&import <rx-codecs:fixed> { @fixed.read }` available. The PVM uses
+`-I rx-pvm=pvm` and depends on the codecs. Both use xllc-lib through
+`-I lib=vendor/xllc-lib/lib`. See the [codec guide](codecs/README.md) and
+[PVM framing guide](pvm/README.md) for standalone examples.
+
+## Specification updates
 
 Use the released sources under `vendor/graypaper/text/` for protocol decisions.
 Advance the submodule to each new release in a reviewed change that accounts for

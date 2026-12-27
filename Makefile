@@ -4,10 +4,10 @@
 XLLC ?= build/xllc
 IMPORTS = -I lib=vendor/xllc-lib/lib -I vendor/xllc-bindings-libc/bindings
 ifneq ($(wildcard codecs),)
-IMPORTS += -I codecs=codecs
+IMPORTS += -I rx-codecs=codecs
 endif
 ifneq ($(wildcard pvm),)
-IMPORTS += -I pvm=pvm
+IMPORTS += -I rx-pvm=pvm
 endif
 
 .PHONY: check setup
