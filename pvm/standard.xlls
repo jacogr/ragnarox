@@ -1,0 +1,119 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, Y and Psi_M. The container and arguments
+; are borrowed unchanged until installation. Raw code stays borrowed.
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.read.variable }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:slice> { %Bytes, %Slice }
+&import <rx-pvm:machine> {
+	%Machine, @machine.init, %Limit, &Limit::Resources
+}
+&import <rx-pvm:memory> {
+	%Memory, %Page, %Access, &Access::Read, &Access::Write,
+	@memory.init, @memory.map
+}
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+%Image = &struct {
+	ro: %Bytes, rw: %Bytes, args: %Bytes, blob: %Bytes,
+	rwBase: i64, rwSize: i64, stackSize: i64, pages: i64
+}
+%Initial = &struct { machine: %Machine, ram: %Memory }
+
+; Width-limited input lengths and extra pages total less than 2^30.
+; Both rounding operations therefore have ample headroom in i64.
+define private i64 @page.round(i64 %n) {
+	&ret and i64 &(add i64 %n, 4095), -4096
+}
+
+; Major zones reserve address space, independently of page permissions.
+define private i64 @zone.round(i64 %n) {
+	&ret and i64 &(add i64 %n, 65535), -65536
+}
+
+; Decode exactly one JAM container. Opaque metadata is skipped. The
+; embedded blob still requires its own PVM validation.
+define ?%Image @standard.decode(%Bytes %container, %Bytes %args) {
+	; The fixed argument zone admits at most 2^24 bytes.
+	&if icmp ugt i64 %args/len, 16777216 { &ret(none) }
+	~r: %Reader = @reader.from(%container)
+	%metadata = &try @bytes.read.variable(~r, %container/len)
+	%roLen = &try @fixed.read(~r, 3)
+	%rwLen = &try @fixed.read(~r, 3)
+	%extra = &try @fixed.read(~r, 2)
+	%stack = &try @fixed.read(~r, 3)
+	%ro = &try @bytes.read.fixed(~r, %roLen)
+	%rw = &try @bytes.read.fixed(~r, %rwLen)
+	%size = &try @fixed.read(~r, 4)
+	%blob = &try @bytes.read.fixed(~r, %size)
+	; The final fixed-length blob must exhaust the container.
+	&if icmp ne i64 ~r/pos, %container/len { &ret(none) }
+
+	%extraBytes = shl i64 %extra, 12
+	%roZone = @zone.round(%roLen)
+	%rwZone = @zone.round(&(add i64 %rwLen, %extraBytes))
+	%zones = add i64 %roZone, &(add i64 %rwZone, &(@zone.round(%stack)))
+	; Reserve five guard zones and the full argument zone before mapping.
+	%span = add i64 %zones, 17104896
+	&if icmp ugt i64 %span, 4294967296 { &ret(none) }
+
+	~image: %Image = zeroinitializer
+	~image/ro = %ro
+	~image/rw = %rw
+	~image/args = %args
+	~image/blob = %blob
+	~image/rwBase = add i64 131072, %roZone
+	~image/rwSize = add i64 &(@page.round(%rwLen)), %extraBytes
+	~image/stackSize = @page.round(%stack)
+	%read = add i64 &(@page.round(%roLen)), &(@page.round(%args/len))
+	%write = add i64 ~image/rwSize, ~image/stackSize
+	~image/pages = lshr i64 &(add i64 %read, %write), 12
+	&ret ~image
+}
+
+; Each disjoint region appends fresh zeroed slots. Populate the caller's
+; pool before exposing the RAM, leaving padding and extra pages clear.
+define private void @region(&ref %Memory ~ram, i64 %base, i64 %size, %Access %access, %Bytes %src) {
+	~offset: i64 = 0
+	; Empty regions install no pages.
+	&while icmp ult i64 ~offset, %size {
+		~slot: i64 = ~ram/used
+		; Decode established alignment and disjointness. Capacity is preflighted.
+		&if @memory.map(~ram, &(add i64 %base, ~offset), %access) {
+			; The stack and any extra heap pages have no source bytes.
+			&if icmp ult i64 ~offset, %src/len {
+				%left = sub i64 %src/len, ~offset
+				%n = select i1 &(icmp ult i64 %left, 4096), i64 %left, i64 4096
+				call void @llvm.memcpy.p0.p0.i64(ptr &addr(~ram/pages/data[~slot]/bytes[0]), ptr &addr(%src/data[~offset]), i64 %n, i1 false)
+			}
+		; No valid preflighted region can fail to install.
+		} &else %error {
+			unreachable
+		}
+		~offset = add i64 ~offset, 4096
+	}
+	&ret
+}
+
+; Use an unchanged decoded image and disjoint exclusive page pool.
+; Initialize the prescribed register values independently of entry validity.
+define !(%Limit)%Initial @standard.init(%Image %image, i64 %pc, i64 %gas, %Slice(%Page) %pool) {
+	; Local capacity refusal leaves every caller slot untouched.
+	&if icmp ugt i64 %image/pages, %pool/len { &ret(failure) &Limit::Resources }
+	~state: %Initial = zeroinitializer
+	~state/machine = @machine.init(%pc, %gas)
+	~state/machine/regs[0] = 4294901760
+	~state/machine/regs[1] = 4278059008
+	~state/machine/regs[7] = 4278124544
+	~state/machine/regs[8] = %image/args/len
+	~state/ram = @memory.init(%pool)
+	@region(~state/ram, 65536, &(@page.round(%image/ro/len)), &Access::Read, %image/ro)
+	@region(~state/ram, %image/rwBase, %image/rwSize, &Access::Write, %image/rw)
+	%bottom = sub i64 4278059008, %image/stackSize
+	@region(~state/ram, %bottom, %image/stackSize, &Access::Write, zeroinitializer)
+	@region(~state/ram, 4278124544, &(@page.round(%image/args/len)), &Access::Read, %image/args)
+	&ret ~state
+}

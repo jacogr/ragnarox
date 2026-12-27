@@ -385,3 +385,36 @@ cannot change the PC or charge flag through this interface.
 The [deterministic stub](../tests/pvm/host.xlls) handles two calls, debits
 gas, updates a register and writes checked memory. It also demonstrates a
 page repair that neither invokes the host again nor prepays the block twice.
+
+## Standard initialization
+
+`@standard.decode(container, args)` in `<rx-pvm:standard>` checks the
+[standard Y format](../vendor/graypaper/text/pvm.tex). After a variable
+metadata blob, the fixed little-endian lengths are three bytes for
+read-only data, three for writable data, two for extra heap pages and
+three for stack bytes. The two data segments follow, then a four-byte
+length and exactly that many raw program bytes. Metadata is ignored.
+Arguments are a separate input of at most 2²⁴ bytes.
+
+The decoded `%Image` borrows both inputs. Use only an unchanged decoded
+image with `@standard.init(image, pc, gas, pool)`. Supply a disjoint
+exclusive pool of at least `image/pages` slots. Insufficient capacity
+returns a local resource failure before any slot changes. The resulting
+`%Initial` owns its scalar machine and borrows the pool. Once installation
+finishes, RAM contains copies. Keep the raw blob live and unchanged if
+using its separately validated program.
+
+| Region | Location | Access |
+| --- | --- | --- |
+| Read-only data | 0x10000 | Read |
+| Writable data and extra heap | 0x20000 plus read-only length rounded up to 64 KiB | Read and write |
+| Stack | Ends just before 0xfefe0000 | Read and write |
+| Arguments | 0xfeff0000 | Read |
+
+Map actual lengths rounded up to 4096 bytes, with zero padding, as in
+[Ragnarök's initializer](https://github.com/jacogr/ragnarok/blob/master/src/pvm/initialize.nim).
+Extra heap pages and the stack begin zeroed. All gaps are inaccessible.
+Register 0 holds the halt sentinel, register 1 the stack top, register 7
+the argument base and register 8 the argument length. The other registers
+start at zero. The [layout tests](../tests/pvm/standard.xlls) also check
+malformed lengths, empty regions and large declarations with a tiny pool.
