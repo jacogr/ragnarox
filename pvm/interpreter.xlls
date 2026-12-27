@@ -96,13 +96,13 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args),
 	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
 	used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo),
-	standard: ptr(i1)
+	standard: ptr(i1), gasOnly: i1
 }
 ; Keep the live register file at the frame base for indexed access.
 %Thread = &struct {
 	machine: %Machine,
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table,
-	remaining: i64, detail: i64, cause: %Target, checked: i1, reason: %Reason, gasOnly: i1
+	remaining: i64, detail: i64, cause: %Target, checked: i1, reason: %Reason
 }
 
 ; Caller-owned storage. Allocate outside the stack, lend exclusively to
@@ -111,7 +111,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	program: %Program, prices: %BlockPrices,
 	offsets: [524288 x i32], workspace: %Slice(i32),
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
-	standard: i1, mapped: i1, fallback: i1
+	standard: i1, mapped: i1, fallback: i1, gasOnly: i1
 }
 
 ; Forget all published offsets and external storage without reading old state.
@@ -123,6 +123,7 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/workspace = zeroinitializer
 	~owner/mapped = false
 	~owner/fallback = false
+	~owner/gasOnly = false
 	&ret
 }
 
@@ -142,8 +143,15 @@ define i1 @prepared.init.with_map(&ref %Prepared ~owner, %Program %program, %Sli
 }
 
 ; Build short-lived views rather than storing self-pointers in the owner.
-define internal %Table @prepared.table(&ref %Prepared ~owner) {
+define internal %Table @prepared.table(&ref %Prepared ~owner, i1 %gasOnly) {
+	; Switching layouts invalidates every published offset and patched link.
+	&if and i1 ~owner/mapped, &(icmp ne i1 ~owner/gasOnly, %gasOnly) {
+		~owner/mapped = false
+		~owner/used = 0
+	}
+	~owner/gasOnly = %gasOnly
 	~view: %Table = zeroinitializer
+	~view/gasOnly = %gasOnly
 	~view/mapped = &addr(~owner/mapped)
 	~view/fallback = &addr(~owner/fallback)
 	~view/offsets = ~owner/workspace/data
@@ -282,7 +290,9 @@ define internal void @thread.save(&ref %Machine ~caller, &const %Machine ~state)
 ; Preserve only the prepared code and price data across public calls.
 define !(%Limit)%Invocation @prepared.run(&ref %Prepared ~owner, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining) {
-	%table = @prepared.table(~owner)
+	; A zero budget leaves the current layout untouched.
+	&if icmp eq i64 ~remaining, 0 { &ret(failure) &Limit::Steps }
+	%table = @prepared.table(~owner, false)
 	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
 	~t/machine = ~m
 	&defer @thread.save(~m, ~t/machine)
@@ -292,7 +302,7 @@ define !(%Limit)%Invocation @prepared.run(&ref %Prepared ~owner, &ref %Machine ~
 
 ; Run until the next guest interrupt with gas as the only execution bound.
 define %Invocation @prepared.run.gas(&ref %Prepared ~owner, &ref %Machine ~m, &ref %Memory ~ram) {
-	%table = @prepared.table(~owner)
+	%table = @prepared.table(~owner, true)
 	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
 	~t/machine = ~m
 	&defer @thread.save(~m, ~t/machine)
@@ -953,18 +963,27 @@ define private %Args @args.make(%Instruction %i, %Handler %fn, &const %CellInfo 
 }
 
 ; Fill one unpublished slot and report whether it ends the block.
-define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
-		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter, i1 %standard) noinline {
-	; Admission alone does not establish that a caller supplied a marked PC.
-	&if %i = @instruction.decode(~p, %pc) {
-		@gas.push(~meter, ~p/frame/code, %pc, %i)
-		~e/pc = trunc i64 %pc to i32
-		~fn = @handler(~p, %pc, %i, %standard)
-		~e/next = trunc i64 &(add i64 %pc, &(add i64 %i/skip, 1)) to i32
-		~s = @args.make(%i, ~fn, ~e)
-		&ret @opcode.terminates(%i/op)
+define private i1 @thread.fill(&const %Program ~p, i64 %start, &ref %Args ~s,
+		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter, i1 %standard, i1 %gasOnly) noinline {
+	~at: i64 = %start
+	; Every validated block ends with an emitted terminator.
+	&while true {
+		%pc = ~at
+		; Decode each original instruction before deciding whether to emit it.
+		&if %i = @instruction.decode(~p, %pc) {
+			@gas.push(~meter, ~p/frame/code, %pc, %i)
+			~at = add i64 %pc, &(add i64 %i/skip, 1)
+			; Only bounded execution needs a separate attempt for unlikely.
+			&if and i1 %gasOnly, &(icmp eq i8 %i/op, 2) { &continue }
+			~e/pc = trunc i64 %pc to i32
+			~fn = @handler(~p, %pc, %i, %standard)
+			~e/next = trunc i64 ~at to i32
+			~s = @args.make(%i, ~fn, ~e)
+			&ret @opcode.terminates(%i/op)
+		}
+		; Every instruction reached from a validated block start is marked.
+		unreachable
 	}
-	; Every instruction reached from a validated block start is marked.
 	unreachable
 }
 
@@ -987,7 +1006,7 @@ define private i1 @thread.prepare(&const %Program ~p, i64 %start, %Table %table)
 		%slot = &addr(%table/hot[~cell])
 		%last = call i1 @thread.fill(ptr &addr(~p), i64 ~at, ptr %slot,
 			ptr &addr(%table/entries[~cell]), ptr &addr(%table/handlers[~cell]),
-			ptr &addr(~meter), i1 %table/standard[0])
+			ptr &addr(~meter), i1 %table/standard[0], i1 %table/gasOnly)
 		%table/entries[~cell]/debit = trunc i64 %header to i32
 		~at = zext i32 %table/entries[~cell]/next to i64
 		~cell = add i64 ~cell, 1
@@ -1010,16 +1029,25 @@ define private i1 @thread.prepare(&const %Program ~p, i64 %start, %Table %table)
 		call void @llvm.memset.p0.i64(ptr %table/offsets, i8 0, i64 %bytes, i1 false)
 		%table/mapped[0] = true
 	}
-	; Reserve zero for absence. Only the block start names a debit handler.
-	%tagged = or i32 &(trunc i64 %header to i32), 2147483648
-	%table/offsets[%start] = add i32 %tagged, 1
-	~i: i64 = add i64 %first, 1
+	~i: i64 = %first
+	~cursor: i64 = %start
 	; Interior PCs name operations directly and cannot be jump targets.
 	&while icmp ult i64 ~i, ~cell {
 		%pc = zext i32 %table/entries[~i]/pc to i64
-		%table/offsets[%pc] = add i32 &(trunc i64 ~i to i32), 1
+		%word = add i32 &(trunc i64 ~i to i32), 1
+		; Omitted markers share the next operation without changing its PC.
+		&while icmp ult i64 ~cursor, %pc {
+			; Operand bytes between markers remain absent.
+			&if @program.entry(~p, ~cursor) { %table/offsets[~cursor] = %word }
+			~cursor = add i64 ~cursor, 1
+		}
+		%table/offsets[%pc] = %word
+		~cursor = zext i32 %table/entries[~i]/next to i64
 		~i = add i64 ~i, 1
 	}
+	; Only the block start names a debit, even for a leading marker.
+	%tagged = or i32 &(trunc i64 %header to i32), 2147483648
+	%table/offsets[%start] = add i32 %tagged, 1
 	&ret true
 }
 
@@ -1074,7 +1102,7 @@ define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 
 ; Only the bounded loop can stop a transfer before successor preparation.
 define private i1 @thread.has.next(&const %Thread ~t) {
-	&ret or i1 ~t/gasOnly, &(icmp ne i64 ~t/remaining, 0)
+	&ret or i1 ~t/table/gasOnly, &(icmp ne i64 ~t/remaining, 0)
 }
 
 ; Publish both charge indices together. If either block cannot fit, keep
@@ -1264,7 +1292,6 @@ define private %Invocation @thread.fallback.gas(&ref %Thread ~t, &ref %BlockPric
 ; Enter at the live byte PC. A valid capacity pause can point to an
 ; already published block, so repeat lookup before choosing fallback.
 define internal %Invocation @thread.run.gas(&ref %Thread ~t, &ref %BlockPrices ~prices) {
-	~t/gasOnly = true
 	; Stay checked through replies after an incomplete block reservation.
 	&if ~t/checked { &ret @thread.fallback.gas(~t, ~prices) }
 	; A continuing callback can change the live memory backend.

@@ -542,7 +542,8 @@ Binding resets the arena cursor and two-entry price FIFO.
 The first complete block clears exactly the active map prefix before
 publication. A zero word means absent. Subtract one from a nonzero word
 to recover the legal jump bit (bit 31) and stable index (bits 0–30).
-A block start names its debit handler. An interior PC names its operation.
+A block start names its debit handler. An interior PC names the next
+operation at or after that PC.
 Arbitrary entry accepts either kind. A paid retry at a block start skips
 the debit. Jumps and fallthrough require a legal start. The interpreter
 checks caller PCs at full width before indexing and rejects the end word.
@@ -607,7 +608,7 @@ self-loop always targets a separate charge and spends an attempt.
 
 If either block cannot fit, the predicate still selects a byte PC.
 The handler retains both byte PCs and skips further two-arm resolution
-until rebind because the arena cannot regain space. Subsequent visits
+until rebind or a layout change resets the arena. Subsequent visits
 fetch only the chosen successor. Any complete block remains available.
 A final attempt selects the byte PC without preparing either arm.
 
@@ -643,7 +644,7 @@ A fault reports the causing instruction.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a step limit or fault. On 64-bit
-targets the machine occupies 128 bytes and the frame occupies 248 bytes.
+targets the machine occupies 128 bytes and the frame occupies 256 bytes.
 These two copies cover all registers, PC, gas and the charged flag.
 Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.
@@ -684,7 +685,13 @@ retry its own patched slot. Returning 0xffffffff ends dispatch with the
 stored interrupt. The loop never counts attempts. Transfers can always
 prepare a successor while capacity permits. A capacity pause resumes at
 the selected byte PC, using checked execution if that block cannot fit.
-Both modes share the prepared owner and handlers.
+Both modes share the prepared owner and handler functions.
+
+Switching between bounded and gas-only calls discards published slots,
+patched links and map entries together. The next complete block clears
+the active map prefix before publishing its new indices. The program,
+borrowed workspace, price FIFO and fallback diagnostic survive the switch.
+A bounded call with zero attempts leaves the layout untouched.
 
 ### Interpreter comparison
 
@@ -703,9 +710,13 @@ share the reserved attempt with the next operation. Only a continuing
 guest operation reserves a new attempt. A failed charge exits with the
 current attempt spent, including at the maximum unsigned budget.
 
-PolkaVM omits unlikely in its default release
-interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
-entry separately and advance the natural charge index by one.
+Gas-only preparation follows PolkaVM's
+[`Compiler::unlikely`](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4905).
+Each `unlikely` contributes to pricing and emits no slot. A leading
+marker still names the debit. Interior markers map to the next emitted
+operation. A failed charge reports the requested PC. After payment a
+fault reports the operation's own PC. Operand bytes stay unmapped.
+Bounded preparation retains a slot and an attempt for every marker.
 
 Both interpreters price each block as they prepare it. Ragnaröx feeds each
 original instruction into the same scheduler as `@gas.block` before lowering
