@@ -3,8 +3,9 @@
 
 ; Gray Paper v0.8.1 pvm.tex, Gas Cost Model. Simulate one whole block
 ; without modifying machine state or retaining program storage.
-&import <rx-pvm:program> { %Program, @program.block, @program.skip, @opcode.terminates }
-&import <rx-pvm:cost> { %Cost, %Units, @cost.at }
+&import <rx-pvm:program> { %Program, @program.block, @opcode.terminates }
+&include "cost.xlls"
+&import <rx-pvm:instruction> { @instruction.decode }
 
 %BlockGas = &struct { cycles: i64, gas: i64 }
 %Phase = &enum i8 { Decoding, Waiting, Executing, Finished }
@@ -201,6 +202,11 @@ define ?%BlockGas @gas.block(%Program %program, i64 %start) {
 	~p/free/div = 1
 	~pc: i64 = %start
 	~pending: i1 = true
+	; A row that needs more slots waits unchanged at the same PC.
+	~deferred: i1 = false
+	~row: %Cost = zeroinitializer
+	~op: i8 = 0
+	~next: i64 = 0
 	~price: %BlockGas = zeroinitializer
 	; Drain outstanding work after decoding the block terminator.
 	&while or i1 ~pending, &(icmp ne i64 ~p/count, 0) {
@@ -208,15 +214,25 @@ define ?%BlockGas @gas.block(%Program %program, i64 %start) {
 		~slots: i8 = 4
 		; Even a frontend move waits for room under the live entry cap.
 		&while and i1 ~pending, &(icmp ult i64 ~p/count, 32) {
-			%row = &try @cost.at(%program, ~pc)
-			; The next row must fit wholly in this cycle.
-			&if icmp ugt i8 %row/slots, ~slots { &break }
-			~slots = sub i8 ~slots, %row/slots
-			%op = load i8, ptr &addr(%program/frame/code/data[~pc])
-			@decode(~p, %row, &(icmp eq i8 %op, 100))
-			~pending = xor i1 &(@opcode.terminates(%op)), true
-			%skip = &try @program.skip(%program, ~pc)
-			~pc = add i64 ~pc, &(add i64 %skip, 1)
+			; Every instruction needs at least one decode slot.
+			&if icmp eq i8 ~slots, 0 { &break }
+			; Only immutable instruction data survives a cycle boundary.
+			&if !~deferred {
+				%i = &try @instruction.decode(%program, ~pc)
+				~row = @cost.decoded(%program/frame/code, ~pc, %i)
+				~op = %i/op
+				~next = add i64 ~pc, &(add i64 %i/skip, 1)
+			}
+			; Do not publish dependencies until the complete row fits.
+			&if icmp ugt i8 ~row/slots, ~slots {
+				~deferred = true
+				&break
+			}
+			~deferred = false
+			~slots = sub i8 ~slots, ~row/slots
+			@decode(~p, ~row, &(icmp eq i8 ~op, 100))
+			~pending = xor i1 &(@opcode.terminates(~op)), true
+			~pc = ~next
 		}
 		%started = @issue(~p)
 		; A frontend move changes PC without occupying an entry. Require
