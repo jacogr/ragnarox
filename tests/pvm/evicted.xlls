@@ -1,0 +1,96 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:memory> {
+	%Page, %ImagePage, %Memory, @memory.init, @memory.init.image, @memory.map,
+	@memory.load, @memory.store, &Access::Read, &Access::Write, &Access::Absent
+}
+&import <rx-pvm:machine> { &Reason::Continue, &Reason::Fault, &Reason::Panic }
+
+; Distinct payloads expose a wrong slot even if both permissions allow access.
+define private i1 @read.byte(&ref %Memory ~ram, i64 %addr, i64 %expected) {
+	~value: i64 = -1
+	; A width of one must be accepted and the page must be readable.
+	&if %step = @memory.load(~ram, %addr, 1, ~value) {
+		&try icmp eq i8 %step/reason, &Reason::Continue
+		&ret icmp eq i64 ~value, %expected
+	}
+	&ret false
+}
+
+&test "evicted pages compare full keys before replacing a colliding slot" {
+	~pages: [3 x %Page]
+	%pool = @slice.from(&addr(~pages[0]), 3)
+	~ram: %Memory = @memory.init(%pool)
+	; Page numbers 16 and 32 share an index. The third page evicts 16.
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 131072, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%a = &try @memory.store(~ram, 65536, 1, 11)
+	%b = &try @memory.store(~ram, 131072, 1, 22)
+	%c = &try @memory.store(~ram, 69632, 1, 33)
+	&try icmp eq i8 %a/reason, &Reason::Continue
+	&try icmp eq i8 %b/reason, &Reason::Continue
+	&try icmp eq i8 %c/reason, &Reason::Continue
+	; An absent colliding key cannot use the older entry or change the output.
+	~out: i64 = 77
+	%missing = &try @memory.load(~ram, 196608, 1, ~out)
+	&try icmp eq i8 %missing/reason, &Reason::Fault
+	&try icmp eq i64 %missing/detail, 196608
+	&try icmp eq i64 ~out, 77
+	; Read the old entry before overwriting its index with page 32.
+	&try @read.byte(~ram, 4295032832, 11)
+	&try @read.byte(~ram, 131072, 22)
+	&try @read.byte(~ram, 69632, 33)
+	; Reuse the pool with no mappings. Old private slots are now inaccessible.
+	~ram = @memory.init(%pool)
+	%empty = &try @memory.load(~ram, 65536, 1, ~out)
+	&try icmp eq i8 %empty/reason, &Reason::Fault
+	&try icmp eq i64 ~out, 77
+	%guard = &try @memory.store(~ram, 0, 1, 1)
+	&try icmp eq i8 %guard/reason, &Reason::Panic
+}
+
+&test "evicted image pages observe remaps and reset before materializing again" {
+	~pages: [3 x %Page]
+	~entries: [3 x %ImagePage] = zeroinitializer
+	~source: [4096 x i8] = zeroinitializer
+	~source[0] = 51
+	~i: i64 = 0
+	; All pages have the same immutable source and distinct private payloads.
+	&while icmp ult i64 ~i, 3 {
+		~entries[~i]/base = add i64 65536, &(shl i64 ~i, 12)
+		~entries[~i]/access = &Access::Write
+		~entries[~i]/source = @slice.from<&const i8>(&addr(~source[0]), 4096)
+		~i = add i64 ~i, 1
+	}
+	%pool = @slice.from(&addr(~pages[0]), 3)
+	%image = @slice.from(&addr(~entries[0]), 3)
+	%initial = &try @memory.init.image(%pool, %image)
+	~ram: %Memory = %initial
+	%write = &try @memory.store(~ram, 65536, 1, 91)
+	&try icmp eq i8 %write/reason, &Reason::Continue
+	&try @read.byte(~ram, 69632, 51)
+	&try @read.byte(~ram, 73728, 51)
+	; Neither a denied read nor a denied write may restore the source bytes.
+	&try @memory.map(~ram, 65536, &Access::Absent)
+	~out: i64 = 42
+	%hidden = &try @memory.load(~ram, 65536, 1, ~out)
+	&try icmp eq i8 %hidden/reason, &Reason::Fault
+	&try icmp eq i64 ~out, 42
+	&try @memory.map(~ram, 65536, &Access::Read)
+	%denied = &try @memory.store(~ram, 65536, 1, 99)
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	&try icmp eq i64 %denied/detail, 65536
+	&try @read.byte(~ram, 65536, 91)
+	; Evict the modified page once more before resetting the same pool.
+	&try @read.byte(~ram, 69632, 51)
+	&try @read.byte(~ram, 73728, 51)
+	%reset = &try @memory.init.image(%pool, %image)
+	~ram = %reset
+	&try icmp eq i1 ~entries[0]/loaded, false
+	&try @read.byte(~ram, 65536, 51)
+	&try icmp eq i1 ~entries[0]/loaded, true
+	&try icmp eq i1 ~entries[1]/loaded, false
+}

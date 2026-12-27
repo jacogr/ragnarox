@@ -23,7 +23,13 @@
 ; Keys and slots never move. Zero is protected, so a zero base cannot hit.
 ; Cache the full key beside its slot to avoid probing either payload on a miss.
 %Hint = &struct { base: i64, slot: i64 }
-%Memory = &struct { pages: %Slice(%Page), used: i64, hot: %Hint, other: %Hint, image: ptr(%ImagePage) }
+; A victim records only an evicted materialized slot and its full page base.
+; Both fit in 32 bits. Empty entries cannot match a legal guest page.
+%Victim = &struct { base: i32, slot: i32 }
+%Memory = &struct {
+	pages: %Slice(%Page), used: i64, hot: %Hint, other: %Hint, image: ptr(%ImagePage),
+	victims: [16 x %Victim]
+}
 
 ; Borrow exclusive page slots. Only the initialized prefix is searchable.
 define %Memory @memory.init(%Slice(%Page) %pages) {
@@ -221,16 +227,31 @@ define private i1 @memory.allowed(%Access %access, i1 %write) {
 ; Keep both index searches and the potential page copy off the hot path.
 ; No page slot can equal the all-ones miss sentinel in the 20-bit domain.
 define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinline {
-	%path = @memory.find(~ram, %base)
-	; A missing key must not use the parent returned for insertion.
-	&if !%path/found { &ret -1 }
-	; Leave the previous hint intact on denied transfers.
-	&if !@memory.allowed(&(@memory.access(~ram, %path/slot)), %write) { &ret -1 }
-	@memory.materialize(~ram, %path/slot)
+	%index = and i64 &(lshr i64 %base, 12), 15
+	~slot: i64 = 0
+	; The caller already masked the address and rejected the protected region.
+	&if icmp eq i64 &(zext i32 ~ram/victims[%index]/base to i64), %base {
+		~slot = zext i32 ~ram/victims[%index]/slot to i64
+		; Permission changes also update materialized image pages.
+		&if !@memory.allowed(~ram/pages/data[~slot]/access, %write) { &ret -1 }
+	} &else {
+		%path = @memory.find(~ram, %base)
+		; A missing key must not use the parent returned for insertion.
+		&if !%path/found { &ret -1 }
+		~slot = %path/slot
+		; Leave both hints and all victims intact on denied transfers.
+		&if !@memory.allowed(&(@memory.access(~ram, ~slot)), %write) { &ret -1 }
+		@memory.materialize(~ram, ~slot)
+	}
+	; Snapshot the older hint after consuming a potentially colliding victim.
+	; During initial fill the empty hint simply stores another zero entry.
+	%evicted = and i64 &(lshr i64 ~ram/other/base, 12), 15
+	~ram/victims[%evicted]/base = trunc i64 ~ram/other/base to i32
+	~ram/victims[%evicted]/slot = trunc i64 ~ram/other/slot to i32
 	~ram/other = ~ram/hot
 	~ram/hot/base = %base
-	~ram/hot/slot = %path/slot
-	&ret %path/slot
+	~ram/hot/slot = ~slot
+	&ret ~slot
 }
 
 ; Alternating stack and heap accesses can use either slot without a refill.
