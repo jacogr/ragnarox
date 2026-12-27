@@ -88,19 +88,18 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; 32-bit values. The upper word preserves wide targets and resolved links.
 %Args = &struct { x: i64, y: i32, op: i8, a: i8, b: i8, d: i8 }
 %CellInfo = &struct { next: i64, debit: i64, pc: i32, upper: i32 }
-; A handler receives the remaining budget after its attempt, the sequential
-; PC word and the current index. It returns a cell index or the arena bound
-; after recording a pause or exit in the invocation frame.
+; The invocation frame and index select the live machine and operands.
+; The arena bound signals a pause or exit in the invocation frame.
 ; A static destination keeps its byte PC in the low word and a resolved
 ; cell index plus one in the high word.
 ; Its exact current PC remains in the metadata for faults and control exits.
-%Handler = &alias ptr(i64 (&ref %Thread, &ref %Machine, &ref %Args, i64, i64, i64))
+%Handler = &alias ptr(i64 (&ref %Thread, i64))
 %Table = &struct {
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args), jumps: ptr(i64),
 	directory: ptr(%Directory), used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo)
 }
 %Thread = &struct {
-	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table,
+	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, machine: ptr(%Machine),
 	remaining: i64, detail: i64, cause: i64, checked: i1, target: i64, reason: %Reason
 }
 
@@ -693,11 +692,9 @@ define private %Instruction @thread.operands(&const %Args ~s, &const %CellInfo ~
 
 ; Return to the outer loop before attempting the successor. A transfer
 ; has ended the previous charge even when the remaining budget is zero.
-define private i64 @thread.pause(&ref %Thread ~t, &ref %Machine ~m, i64 %remaining,
-		i64 %pc, i1 %entry) {
-	~t/remaining = %remaining
-	~m/pc = %pc
-	~m/charged = xor i1 %entry, true
+define private i64 @thread.pause(&ref %Thread ~t, i64 %pc) {
+	~t/machine[0]/pc = %pc
+	~t/machine[0]/charged = false
 	~t/reason = &Reason::Continue
 	&ret 131071
 }
@@ -727,17 +724,7 @@ define private i64 @thread.bind(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s
 		}
 		&ret @thread.next(~t, ~m, ~s, %remaining, %packed, %pos)
 	}
-	&ret @thread.pause(~t, ~m, %remaining, %pc, true)
-}
-
-; Return an already paid successor without advancing past a budget stop.
-define private i64 @thread.advance(&ref %Thread ~t, &ref %Machine ~m, i64 %remaining,
-		i64 %seq, i64 %pos) {
-	; The next attempt remains in this block.
-	&if icmp eq i64 %remaining, 0 {
-		&ret @thread.pause(~t, ~m, %remaining, &(and i64 %seq, 4294967295), false)
-	}
-	&ret add i64 %pos, 1
+	&ret @thread.pause(~t, %pc)
 }
 
 ; Resolve a transfer only after its guest instruction has completed.
@@ -746,7 +733,7 @@ define private i64 @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~p
 	%pc = and i64 %word, 4294967295
 	; A stopped invocation may not fetch or charge its successor.
 	&if icmp eq i64 %remaining, 0 {
-		&ret @thread.pause(~t, ~m, %remaining, %pc, true)
+		&ret @thread.pause(~t, %pc)
 	}
 	%cell = lshr i64 %word, 32
 	; Resolve a static edge only for a live successor attempt.
@@ -762,18 +749,18 @@ define private i64 @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~p
 
 ; Charge the containing block before its first attempted operation. A
 ; successful charge and its operation share the same public attempt.
-define private i64 @thread.debit(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
+define private i64 @thread.debit(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
 	; A short balance consumes this attempt at the exact requested PC.
-	&if icmp ult i64 ~m/gas, ~s/x {
-		~m/pc = zext i32 ~t/table/entries[~t/target]/pc to i64
-		~m/charged = false
-		~t/remaining = %remaining
+	&if icmp ult i64 %m[0]/gas, %s[0]/x {
+		%m[0]/pc = zext i32 ~t/table/entries[~t/target]/pc to i64
+		%m[0]/charged = false
 		~t/reason = &Reason::OutOfGas
 		&ret 131071
 	}
-	~m/gas = sub i64 ~m/gas, ~s/x
-	~m/charged = true
+	%m[0]/gas = sub i64 %m[0]/gas, %s[0]/x
+	%m[0]/charged = true
 	&ret ~t/target
 }
 
@@ -782,17 +769,25 @@ define private i64 @thread.debit(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~
 define private %Reason @thread.dispatch(&ref %Thread ~t, &ref %Machine ~m, i64 %first,
 		i64 %remaining) {
 	~index: i64 = %first
-	~left: i64 = %remaining
+	~t/machine = &addr(~m)
+	~t/remaining = %remaining
 	; Follow returned indices until a handler signals a pause or exit.
 	&while true {
-		%slot = &addr(~t/table/hot[~index])
 		%fn = ~t/table/handlers[~index]
-		%next = %fn(~t, ~m, %slot[0], ~left, ~t/table/entries[~index]/next, ~index)
+		%next = %fn(~t, ~index)
 		; An exit or pause has published the exact remaining budget.
 		&if icmp eq i64 %next, 131071 { &ret ~t/reason }
+		; A successful debit shares its attempt with the guest operation.
+		&if icmp ne ptr %fn, @thread.debit {
+			; Static and dynamic transfers already stop before resolution.
+			; Only a paid sequential operation can exhaust the budget here.
+			&if icmp eq i64 ~t/remaining, 0 {
+				~m/pc = zext i32 ~t/table/entries[%next]/pc to i64
+				&ret &Reason::Continue
+			}
+			~t/remaining = sub i64 ~t/remaining, 1
+		}
 		~index = %next
-		; Bookkeeping consumes no additional guest step.
-		&if icmp ne ptr %fn, @thread.debit { ~left = sub i64 ~left, 1 }
 	}
 	unreachable
 }
@@ -839,11 +834,9 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~
 
 ; A manual caller sees the causing PC and ID. Automatic replies may
 ; additionally resume through this cell during the same invocation.
-define private i64 @thread.host(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	~m/pc = zext i32 ~t/table/entries[%pos]/pc to i64
-	~t/remaining = %remaining
-	~t/detail = ~s/x
+define private i64 @thread.host(&ref %Thread ~t, i64 %pos) {
+	~t/machine[0]/pc = zext i32 ~t/table/entries[%pos]/pc to i64
+	~t/detail = ~t/table/hot[%pos]/x
 	; One plus the causing index is also the resume index.
 	~t/cause = add i64 %pos, 1
 	~t/reason = &Reason::Host
@@ -851,168 +844,151 @@ define private i64 @thread.host(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s
 }
 
 ; Unlikely has no architectural effect after charging.
-define private i64 @thread.unlikely(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.unlikely(&ref %Thread ~t, i64 %pos) {
+	&ret add i64 %pos, 1
 }
 
 ; Write a decoded literal.
-define private i64 @thread.literal(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	~m/regs[~s/a] = ~s/x
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.literal(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	~t/machine[0]/regs[%s[0]/a] = %s[0]/x
+	&ret add i64 %pos, 1
 }
 
 ; Use the shared arithmetic implementation.
-define private i64 @thread.register(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	~ins: %Instruction = @thread.operands(~s, ~t/table/entries[%pos])
+define private i64 @thread.register(&ref %Thread ~t, i64 %pos) {
+	~ins: %Instruction = @thread.operands(~t/table/hot[%pos], ~t/table/entries[%pos])
 	; Selection excludes every non-register opcode.
-	&if !@registers.borrow(~m, ~ins) { unreachable }
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+	&if !@registers.borrow(~t/machine[0], ~ins) { unreachable }
+	&ret add i64 %pos, 1
 }
 
 ; Restore the causing PC and report a checked memory failure before advancing.
-define private i64 @thread.fault(&ref %Thread ~t, &ref %Machine ~m, i64 %pc,
-		i64 %remaining, %Step %access) {
-	~m/pc = %pc
-	~t/remaining = %remaining
+define private i64 @thread.fault(&ref %Thread ~t, i64 %pos, %Step %access) {
+	~t/machine[0]/pc = zext i32 ~t/table/entries[%pos]/pc to i64
 	~t/detail = %access/detail
 	~t/reason = %access/reason
 	&ret 131071
 }
 
-; Match the handler ABI so each wrapper can pass a constant scalar opcode
-; in place of the forwarded PC. Read next after the access to keep it out
-; of the live register set across memory calls.
-define private i64 @thread.access(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %op, i64 %pos) alwaysinline {
-	~addr: i64 = ~s/x
+; Each wrapper supplies a constant scalar opcode. Resolve the causing
+; byte PC only if the checked memory operation reports a failure.
+define private i64 @thread.access(&ref %Thread ~t, i64 %pos, i64 %op) alwaysinline {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	~addr: i64 = %s[0]/x
 	; Indirect operands read the live base before any destination write.
-	&if icmp uge i64 %op, 120 { ~addr = add i64 ~addr, ~m/regs[~s/b] }
+	&if icmp uge i64 %op, 120 { ~addr = add i64 ~addr, %m[0]/regs[%s[0]/b] }
 	; Absolute and indirect loads share the same seven width and sign rows.
 	&if or i1 &(icmp ult i64 %op, 120), &(icmp uge i64 %op, 124) {
 		%first = select i1 &(icmp ult i64 %op, 120), i64 52, i64 124
 		%load = trunc i64 &(sub i64 %op, %first) to i8
-		%read: %Step = call %Step @load.fixed(ptr ~t/ram, i64 ~addr, i8 %load, ptr &addr(~m/regs[~s/a]))
+		%read: %Step = call %Step @load.fixed(ptr ~t/ram, i64 ~addr, i8 %load, ptr &addr(%m[0]/regs[%s[0]/a]))
 		; Leave a failed load at the paid PC.
 		&if icmp ne i8 %read/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, &(zext i32 ~t/table/entries[%pos]/pc to i64), %remaining, %read)
+			&ret @thread.fault(~t, %pos, %read)
 		}
 	} &else {
 		%store = trunc i64 &(sub i64 %op, 120) to i8
-		%write: %Step = call %Step @store.fixed(ptr ~t/ram, i64 ~addr, i8 %store, i64 ~m/regs[~s/a])
+		%write: %Step = call %Step @store.fixed(ptr ~t/ram, i64 ~addr, i8 %store, i64 %m[0]/regs[%s[0]/a])
 		; Leave a failed store at the paid PC.
 		&if icmp ne i8 %write/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, &(zext i32 ~t/table/entries[%pos]/pc to i64), %remaining, %write)
+			&ret @thread.fault(~t, %pos, %write)
 		}
 	}
-	&ret @thread.advance(~t, ~m, %remaining, ~t/table/entries[%pos]/next, %pos)
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the checked store8 operation.
-define private i64 @thread.store8(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 120, i64 %pos)
+define private i64 @thread.store8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 120)
 	&ret %r
 }
 
 ; Specialize the checked store16 operation.
-define private i64 @thread.store16(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 121, i64 %pos)
+define private i64 @thread.store16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 121)
 	&ret %r
 }
 
 ; Specialize the checked store32 operation.
-define private i64 @thread.store32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 122, i64 %pos)
+define private i64 @thread.store32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 122)
 	&ret %r
 }
 
 ; Specialize the checked store64 operation.
-define private i64 @thread.store64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 123, i64 %pos)
+define private i64 @thread.store64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 123)
 	&ret %r
 }
 
 ; Specialize the checked load8 operation.
-define private i64 @thread.load8(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 124, i64 %pos)
+define private i64 @thread.load8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 124)
 	&ret %r
 }
 
 ; Specialize the checked load8s operation.
-define private i64 @thread.load8s(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 125, i64 %pos)
+define private i64 @thread.load8s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 125)
 	&ret %r
 }
 
 ; Specialize the checked load16 operation.
-define private i64 @thread.load16(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 126, i64 %pos)
+define private i64 @thread.load16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 126)
 	&ret %r
 }
 
 ; Specialize the checked load16s operation.
-define private i64 @thread.load16s(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 127, i64 %pos)
+define private i64 @thread.load16s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 127)
 	&ret %r
 }
 
 ; Specialize the checked load32 operation.
-define private i64 @thread.load32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 128, i64 %pos)
+define private i64 @thread.load32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 128)
 	&ret %r
 }
 
 ; Specialize the checked load32s operation.
-define private i64 @thread.load32s(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 129, i64 %pos)
+define private i64 @thread.load32s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 129)
 	&ret %r
 }
 
 ; Specialize the checked load64 operation.
-define private i64 @thread.load64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 130, i64 %pos)
+define private i64 @thread.load64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 130)
 	&ret %r
 }
 
 ; Specialize the checked absolute32s operation.
-define private i64 @thread.absolute32s(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 57, i64 %pos)
+define private i64 @thread.absolute32s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 57)
 	&ret %r
 }
 
 ; Specialize the checked absolute64 operation.
-define private i64 @thread.absolute64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 58, i64 %pos)
+define private i64 @thread.absolute64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 58)
 	&ret %r
 }
 
 ; A failed memory access stops at the paid instruction.
-define private i64 @thread.scalar(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	~ins: %Instruction = @thread.operands(~s, ~t/table/entries[%pos])
+define private i64 @thread.scalar(&ref %Thread ~t, i64 %pos) {
+	%m = ~t/machine
+	~ins: %Instruction = @thread.operands(~t/table/hot[%pos], ~t/table/entries[%pos])
 	; The checked handler commits only successful accesses.
-	&if %access = @scalar.borrow(~t/ram[0], ~m, ~ins) {
+	&if %access = @scalar.borrow(~t/ram[0], %m[0], ~ins) {
 		; Restore the causing PC before reporting a fault or panic.
 		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, &(zext i32 ~t/table/entries[%pos]/pc to i64), %remaining, %access)
+			&ret @thread.fault(~t, %pos, %access)
 		}
 	} &else { unreachable }
-	&ret @thread.advance(~t, ~m, %remaining, ~t/table/entries[%pos]/next, %pos)
+	&ret add i64 %pos, 1
 }
 
 ; Fallthrough comes from the metadata. Register branches compare A to B
@@ -1028,127 +1004,142 @@ define private i64 @thread.destination(&ref %Machine ~m, &const %Args ~s, &const
 }
 
 ; Compare A with X using eq.
-define private i64 @thread.eq(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 81)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.eq(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 81)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using ne.
-define private i64 @thread.ne(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 82)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.ne(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 82)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using ltu.
-define private i64 @thread.ltu(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 83)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.ltu(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 83)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using leu.
-define private i64 @thread.leu(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 84)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.leu(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 84)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using geu.
-define private i64 @thread.geu(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 85)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.geu(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 85)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using gtu.
-define private i64 @thread.gtu(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 86)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.gtu(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 86)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using lts.
-define private i64 @thread.lts(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 87)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.lts(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 87)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using les.
-define private i64 @thread.les(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 88)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.les(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 88)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using ges.
-define private i64 @thread.ges(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 89)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.ges(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 89)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with X using gts.
-define private i64 @thread.gts(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 90)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.gts(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 90)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with B using eq.
-define private i64 @thread.eq.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 170)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.eq.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 170)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with B using ne.
-define private i64 @thread.ne.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 171)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.ne.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 171)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with B using ltu.
-define private i64 @thread.ltu.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 172)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.ltu.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 172)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with B using lts.
-define private i64 @thread.lts.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 173)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.lts.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 173)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with B using geu.
-define private i64 @thread.geu.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 174)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.geu.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 174)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Compare A with B using ges.
-define private i64 @thread.ges.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~m), ptr &addr(~s), ptr &addr(~t/table/entries[%pos]), i8 175)
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.ges.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 175)
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Use the ordinary checked handler for remaining control operations.
-define private i64 @thread.control(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	~m/pc = zext i32 ~t/table/entries[%pos]/pc to i64
-	~t/remaining = %remaining
-	~ins: %Instruction = @thread.operands(~s, ~t/table/entries[%pos])
+define private i64 @thread.control(&ref %Thread ~t, i64 %pos) {
+	%m = ~t/machine
+	%m[0]/pc = zext i32 ~t/table/entries[%pos]/pc to i64
+	~ins: %Instruction = @thread.operands(~t/table/hot[%pos], ~t/table/entries[%pos])
 	; Every continuing control operation here starts a new block.
-	&if %step = @control.borrow(~t/program[0], ~m, ~ins) {
+	&if %step = @control.borrow(~t/program[0], %m[0], ~ins) {
 		; Failed transfers preserve their paid status.
-		&if icmp eq i8 %step/reason, &Reason::Continue { ~m/charged = false }
+		&if icmp eq i8 %step/reason, &Reason::Continue { %m[0]/charged = false }
 		~t/detail = %step/detail
 		~t/reason = %step/reason
 		&ret 131071
@@ -1157,10 +1148,11 @@ define private i64 @thread.control(&ref %Thread ~t, &ref %Machine ~m, &ref %Args
 }
 
 ; Commit the immediate before a checked static transfer, even at a budget stop.
-define private i64 @thread.write.jump(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	~m/regs[~s/a] = ~s/x
-	&ret @thread.next(~t, ~m, ~s, %remaining, &(@thread.second(~s, ~t/table/entries[%pos])), %pos)
+define private i64 @thread.write.jump(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%m[0]/regs[%s[0]/a] = %s[0]/x
+	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, &(@thread.second(%s[0], ~t/table/entries[%pos])), %pos)
 }
 
 ; Resolve a new address through the single-step checks. The caller has
@@ -1211,265 +1203,297 @@ define private i64 @thread.transfer(&ref %Thread ~t, &ref %Machine ~m, &ref %Arg
 }
 
 ; Compute A + X before narrowing to the dynamic address width.
-define private i64 @thread.indirect(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%sum = add i64 ~m/regs[~s/a], ~s/x
-	%r = call i64 @thread.transfer(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %sum, i64 %pos)
+define private i64 @thread.indirect(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%sum = add i64 %m[0]/regs[%s[0]/a], %s[0]/x
+	%r = call i64 @thread.transfer(ptr &addr(~t), ptr %m, ptr %s, i64 ~t/remaining, i64 %sum, i64 %pos)
 	&ret %r
 }
 
 ; Compute B + Y before writing A, including when the transfer halts or panics.
-define private i64 @thread.write.indirect(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%sum = add i64 ~m/regs[~s/b], &(sext i32 ~s/y to i64)
-	~m/regs[~s/a] = ~s/x
-	%r = call i64 @thread.transfer(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %sum, i64 %pos)
+define private i64 @thread.write.indirect(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%sum = add i64 %m[0]/regs[%s[0]/b], &(sext i32 %s[0]/y to i64)
+	%m[0]/regs[%s[0]/a] = %s[0]/x
+	%r = call i64 @thread.transfer(ptr &addr(~t), ptr %m, ptr %s, i64 ~t/remaining, i64 %sum, i64 %pos)
 	&ret %r
 }
 
 ; Direct jumps and fallthrough were checked at fill time.
-define private i64 @thread.jump(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%next = select i1 &(icmp eq i8 ~s/op, 1), i64 %seq, i64 ~s/x
-	&ret @thread.next(~t, ~m, ~s, %remaining, %next, %pos)
+define private i64 @thread.jump(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%next = select i1 &(icmp eq i8 %s[0]/op, 1), i64 ~t/table/entries[%pos]/next, i64 %s[0]/x
+	&ret @thread.next(~t, ~t/machine[0], %s[0], ~t/remaining, %next, %pos)
 }
 
 ; Copy the current source register.
-define private i64 @thread.move(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 100, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.move(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 100, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Count set bits in the full register.
-define private i64 @thread.pop64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 101, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.pop64(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 101, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Count set bits in the low word.
-define private i64 @thread.pop32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 102, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.pop32(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 102, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Count leading zeros across 64 bits.
-define private i64 @thread.leading64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 103, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.leading64(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 103, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Count leading zeros in the low word.
-define private i64 @thread.leading32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 104, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.leading32(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 104, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Count trailing zeros across 64 bits.
-define private i64 @thread.trailing64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 105, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.trailing64(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 105, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Count trailing zeros in the low word.
-define private i64 @thread.trailing32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 106, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.trailing32(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 106, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Sign-extend the low byte.
-define private i64 @thread.signed8(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 107, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.signed8(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 107, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Sign-extend the low halfword.
-define private i64 @thread.signed16(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 108, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.signed16(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 108, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Zero-extend the low halfword.
-define private i64 @thread.unsigned16(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 109, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.unsigned16(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 109, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Reverse the eight bytes of the source.
-define private i64 @thread.reverse(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @unary.inline(i8 110, i64 ~m/regs[~s/a])
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.reverse(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @unary.inline(i8 110, i64 %m[0]/regs[%s[0]/a])
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Intersect the two register masks.
-define private i64 @thread.and.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 210, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.and.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 210, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Take the exclusive OR of two registers.
-define private i64 @thread.xor.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 211, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.xor.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 211, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Combine the two register masks with OR.
-define private i64 @thread.or.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 212, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.or.reg(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 212, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Rotate the full register left.
-define private i64 @thread.rotl64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 220, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.rotl64(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 220, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Rotate the low word left and sign-extend.
-define private i64 @thread.rotl32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 221, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.rotl32(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 221, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Rotate the full register right.
-define private i64 @thread.rotr64(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 222, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.rotr64(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 222, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Rotate the low word right and sign-extend.
-define private i64 @thread.rotr32(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 223, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.rotr32(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 223, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Clear bits selected by the second register.
-define private i64 @thread.and.inv(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 224, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.and.inv(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 224, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Set bits absent from the second register.
-define private i64 @thread.or.inv(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 225, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.or.inv(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 225, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Set bits that agree in the two registers.
-define private i64 @thread.xnor(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 226, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.xnor(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 226, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared immediate exclusive OR equation.
-define private i64 @thread.xor(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 133, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.xor(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 133, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared 32-bit immediate addition equation.
-define private i64 @thread.add.word(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 131, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.add.word(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 131, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared immediate bit mask equation.
-define private i64 @thread.and(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 132, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.and(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 132, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared logical 32-bit immediate right shift equation.
-define private i64 @thread.right.word(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 139, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.right.word(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 139, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared 64-bit immediate addition equation.
-define private i64 @thread.add(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 149, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.add(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 149, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared 64-bit immediate left shift equation.
-define private i64 @thread.left(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 151, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.left(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 151, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared logical 64-bit immediate right shift equation.
-define private i64 @thread.right(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 152, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-	~m/regs[~s/a] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.right(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 152, i64 %m[0]/regs[%s[0]/b], i64 %s[0]/x, i64 0)
+	%m[0]/regs[%s[0]/a] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared logical 32-bit register right shift equation.
-define private i64 @thread.shr.word(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 198, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.shr.word(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 198, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }
 
 ; Specialize the shared 64-bit register addition equation.
-define private i64 @thread.sum(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %seq, i64 %pos) {
-	%v = call i64 @binary.inline(i8 200, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-	~m/regs[~s/d] = %v
-	&ret @thread.advance(~t, ~m, %remaining, %seq, %pos)
+define private i64 @thread.sum(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	%m = ~t/machine
+	%v = call i64 @binary.inline(i8 200, i64 %m[0]/regs[%s[0]/a], i64 %m[0]/regs[%s[0]/b], i64 0)
+	%m[0]/regs[%s[0]/d] = %v
+	&ret add i64 %pos, 1
 }

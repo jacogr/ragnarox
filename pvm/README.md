@@ -581,13 +581,19 @@ unaligned addresses and invalid ordinals always use the single-step checks.
 A collision replaces a mapping only after successful validation.
 Rebinding clears all 256 words.
 
-A central loop calls the handler at the current index. Each prepared
-block starts with a charge handler that holds the block price and
-returns the requested operation index. A successful charge and its
-operation share one guest attempt. A failed charge spends that attempt
-at the requested PC, including on an interior entry. Paid retries go
-straight to the operation. Unlikely uses an ordinary operation handler
-and spends one attempt. Resolving a destination spends no guest step.
+The dispatch loop passes the invocation frame and current index to each
+handler. Sequential operations return the following index. At a local
+budget stop the loop recovers that operation's byte PC from metadata.
+A fault instead reports the causing instruction. The frame borrows the
+machine only for the current invocation.
+
+Each prepared block starts with a charge handler that holds the block
+price and returns the requested operation index. A successful charge and
+its operation share one guest attempt. A failed charge spends that
+attempt at the requested PC, including on an interior entry. Paid
+retries go straight to the operation. Unlikely uses an ordinary
+operation handler and spends one attempt. Resolving a destination spends
+no guest step.
 
 Handlers return the next index or the arena bound for a pause or exit.
 The invocation frame carries the reason and the exact remaining budget.
