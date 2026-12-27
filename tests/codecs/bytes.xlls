@@ -1,0 +1,150 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:bytes> {
+	@bytes.read.fixed, @bytes.read.variable, @bytes.write.fixed, @bytes.write.variable
+}
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "adjacent fixed and variable fields borrow the literal payloads" {
+	~wire: %Bytes = &s"\AA\00\FE\03a\00b\00\BB"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	%fixed = &try @bytes.read.fixed(~r, 2)
+	&try @str.equal(%fixed, &s"\00\FE")
+	&try icmp eq ptr %fixed/data, &addr(~wire/data[1])
+	%variable = &try @bytes.read.variable(~r, 3)
+	&try @str.equal(%variable, &s"a\00b")
+	&try icmp eq ptr %variable/data, &addr(~wire/data[4])
+	%empty = &try @bytes.read.variable(~r, 0)
+	&try icmp eq i64 %empty/len, 0
+	&try icmp eq i64 ~r/pos, 8
+
+	~buf: [9 x i8] = c"\AA.......\BB"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 9)))
+	~w/pos = 1
+	&try @bytes.write.fixed(~w, 2, &s"\00\FE")
+	&try @bytes.write.variable(~w, 3, &s"a\00b")
+	&try @bytes.write.variable(~w, 0, &s"")
+	&try icmp eq i64 ~w/pos, 8
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 9)
+	&try @str.equal(%actual, ~wire)
+}
+
+&test "null empty slices accept fixed zero but have no discriminator" {
+	~r: %Reader = zeroinitializer
+	~w: %Writer = zeroinitializer
+	%empty = &try @bytes.read.fixed(~r, 0)
+	&try icmp eq i64 %empty/len, 0
+	&try @bytes.write.fixed(~w, 0, %empty)
+	&try(none) @bytes.read.variable(~r, 0)
+	&try !@bytes.write.variable(~w, 0, %empty)
+	&try icmp eq i64 ~r/pos, 0
+	&try icmp eq i64 ~w/pos, 0
+}
+
+; Populate a known payload independently of the codec and compare the entire
+; output against a literal prefix followed by that payload at exact capacity.
+define private i1 @bytes.boundary(i64 %count, %Bytes %prefix) {
+	~payload: [16384 x i8] = zeroinitializer
+	~buf: [16387 x i8] = zeroinitializer
+	~i: i64 = 0
+	; Changing octets expose off-by-one copies across multi-byte prefixes.
+	&while icmp ult i64 ~i, %count {
+		~payload[~i] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	%value = @slice.from<&const i8>(&addr(~payload[0]), %count)
+	%size = add i64 %prefix/len, %count
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %size)))
+	&try @bytes.write.variable(~w, %count, %value)
+	&try icmp eq i64 ~w/pos, %size
+	%head = @slice.from<&const i8>(&addr(~buf[0]), %prefix/len)
+	&try @str.equal(%head, %prefix)
+	%tail = @slice.from<&const i8>(&addr(~buf[%prefix/len]), %count)
+	&try @str.equal(%tail, %value)
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~buf[0]), %size)))
+	; A complete field must borrow the exact range following the prefix.
+	&if %got = @bytes.read.variable(~r, %count) {
+		&try icmp eq ptr %got/data, %tail/data
+		&try @str.equal(%got, %value)
+	; Rejection at the inclusive bound fails the vector.
+	} &else { &ret false }
+	&ret icmp eq i64 ~r/pos, %size
+}
+
+&test "length discriminators cross one and two byte boundaries" {
+	&try @bytes.boundary(127, &s"\7F")
+	&try @bytes.boundary(128, &s"\80\80")
+	&try @bytes.boundary(16383, &s"\BF\FF")
+	&try @bytes.boundary(16384, &s"\C0\00\40")
+}
+
+; A rejected discriminator or payload must leave the prefix available to retry.
+define private i1 @bytes.reject(%Bytes %input, i64 %limit) {
+	~r: %Reader = @reader.from(%input)
+	~r/pos = 1
+	; Returning even an empty view would accept a malformed field.
+	&if %got = @bytes.read.variable(~r, %limit) { &ret false }
+	&ret icmp eq i64 ~r/pos, 1
+}
+
+&test "malformed lengths, oversized fields and short input are atomic" {
+	&try @bytes.reject(&s"!\80", -1)
+	&try @bytes.reject(&s"!\80\01a", -1)
+	&try @bytes.reject(&s"!\03abc", 2)
+	&try @bytes.reject(&s"!\03ab", 3)
+	&try @bytes.reject(&s"!\FF\FF\FF\FF\FF\FF\FF\FF\FF", -1)
+	~r: %Reader = @reader.from(&s"!ab")
+	~r/pos = 1
+	&try(none) @bytes.read.fixed(~r, 3)
+	&try(none) @bytes.read.fixed(~r, -1)
+	&try icmp eq i64 ~r/pos, 1
+	~r/pos = -1
+	&try(none) @bytes.read.fixed(~r, 0)
+	&try(none) @bytes.read.variable(~r, -1)
+	&try icmp eq i64 ~r/pos, -1
+}
+
+&test "rejected writes preserve prefix, payload, guards and cursor" {
+	~buf: [6 x i8] = c"ABCDEF"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 6)))
+	~w/pos = 1
+	&try !@bytes.write.fixed(~w, 2, &s"abc")
+	&try !@bytes.write.fixed(~w, 4, &s"abc")
+	&try !@bytes.write.variable(~w, 2, &s"abc")
+	&try icmp eq i64 ~w/pos, 1
+	~w/bytes/len = 3
+	&try !@bytes.write.fixed(~w, 3, &s"abc")
+	&try icmp eq i64 ~w/pos, 1
+	~len: i64 = 1
+	; Check all capacities from no prefix through a missing final payload byte.
+	&while icmp ule i64 ~len, 4 {
+		~w/bytes/len = ~len
+		&try !@bytes.write.variable(~w, 3, &s"abc")
+		&try icmp eq i64 ~w/pos, 1
+		~len = add i64 ~len, 1
+	}
+	~w/pos = -1
+	&try !@bytes.write.fixed(~w, 0, &s"")
+	&try !@bytes.write.variable(~w, 0, &s"")
+	&try icmp eq i64 ~w/pos, -1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 6)
+	&try @str.equal(%actual, &s"ABCDEF")
+}
+
+&test "in-place prefix insertion and removal preserve overlapping bytes" {
+	~buf: [5 x i8] = c"abcd!"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 5)))
+	%src = @slice.from<&const i8>(&addr(~buf[0]), 4)
+	&try @bytes.write.variable(~w, 4, %src)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 5)
+	&try @str.equal(%actual, &s"\04abcd")
+	~w/pos = 0
+	%tail = @slice.from<&const i8>(&addr(~buf[1]), 4)
+	&try @bytes.write.fixed(~w, 4, %tail)
+	&try @str.equal(%actual, &s"abcdd")
+}
