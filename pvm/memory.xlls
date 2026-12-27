@@ -234,7 +234,7 @@ define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinlin
 }
 
 ; Alternating stack and heap accesses can use either slot without a refill.
-define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write, i1 %cachedOnly) {
+define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write) {
 	; Prefer the latest fill for repeated accesses to one page.
 	&if icmp eq i64 ~ram/hot/base, %base {
 		; Permission changes take effect immediately on both hits.
@@ -247,8 +247,6 @@ define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write, i1 %ca
 		&if !@memory.allowed(~ram/pages/data[~ram/other/slot]/access, %write) { &ret(none) }
 		&ret ~ram/other/slot
 	}
-	; A prepared handler can defer misses without materializing a page.
-	&if %cachedOnly { &ret(none) }
 	; The noinline helper uses a native call with an explicit reference.
 	%slot = call i64 @memory.miss(ptr &addr(~ram), i64 %base, i1 %write)
 	; Translate an absent or inaccessible slot back to optional failure.
@@ -360,19 +358,11 @@ define private %Step @memory.store.cross(&ref %Memory ~ram, i64 %address, i64 %w
 ; Read one unsigned scalar. The output is disjoint from RAM and remains
 ; unchanged on failure.
 define ?%Step @memory.load(&ref %Memory ~ram, i64 %address, i64 %width, &ref i64 ~out) {
-	&ret &try @memory.load.mode(~ram, %address, %width, ~out, false)
-}
-
-; Cached mode returns none without effects if this access needs the full
-; scalar path. Both modes use the same permission checks and byte widths.
-define internal ?%Step @memory.load.mode(&ref %Memory ~ram, i64 %address, i64 %width, &ref i64 ~out, i1 %cachedOnly) {
 	; Invalid API widths take precedence over guest exceptions.
 	&if !@memory.width(%width) { &ret(none) }
 	%offset = and i64 %address, 4095
 	; An exact page-end fit still permits one unaligned little-endian load.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
-		; Defer the whole crossing before checking or writing either page.
-		&if %cachedOnly { &ret(none) }
 		%cross = call %Step @memory.load.cross(ptr &addr(~ram), i64 %address, i64 %width, ptr &addr(~out))
 		&ret %cross
 	}
@@ -380,7 +370,7 @@ define internal ?%Step @memory.load.mode(&ref %Memory ~ram, i64 %address, i64 %w
 	; Masking the base also discards register bits above the guest address.
 	&if icmp ult i64 %base, 65536 { &ret @step.result(&Reason::Panic, 0) }
 	; Only a readable page can supply the complete scalar.
-	&if %slot = @memory.slot(~ram, %base, false, %cachedOnly) {
+	&if %slot = @memory.slot(~ram, %base, false) {
 		%src = &addr(~ram/pages/data[%slot]/bytes[%offset])
 		; Zero-extend short widths without reading beyond the field.
 		&if icmp eq i64 %width, 1 {
@@ -398,26 +388,16 @@ define internal ?%Step @memory.load.mode(&ref %Memory ~ram, i64 %address, i64 %w
 		&ret @step.result(&Reason::Continue, 0)
 	}
 	; Missing and inaccessible pages report the same reduced page base.
-	; Only a full lookup distinguishes a miss from denied permission.
-	&if %cachedOnly { &ret(none) }
 	&ret @step.result(&Reason::Fault, %base)
 }
 
 ; Store the low width bytes only after checking the whole transfer.
 define ?%Step @memory.store(&ref %Memory ~ram, i64 %address, i64 %width, i64 %value) {
-	&ret &try @memory.store.mode(~ram, %address, %width, %value, false)
-}
-
-; Cached mode returns none without effects if this access needs the full
-; scalar path. Both modes use the same permission checks and byte widths.
-define internal ?%Step @memory.store.mode(&ref %Memory ~ram, i64 %address, i64 %width, i64 %value, i1 %cachedOnly) {
 	; Reject unsupported lengths before probing either page.
 	&if !@memory.width(%width) { &ret(none) }
 	%offset = and i64 %address, 4095
 	; Crossings include the wrap from the final guest page to address zero.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
-		; Defer the whole crossing before checking or writing either page.
-		&if %cachedOnly { &ret(none) }
 		%cross = call %Step @memory.store.cross(ptr &addr(~ram), i64 %address, i64 %width, i64 %value)
 		&ret %cross
 	}
@@ -425,7 +405,7 @@ define internal ?%Step @memory.store.mode(&ref %Memory ~ram, i64 %address, i64 %
 	; The protected low region panics even if the page pool is empty.
 	&if icmp ult i64 %base, 65536 { &ret @step.result(&Reason::Panic, 0) }
 	; Check live write permission before forming the destination pointer.
-	&if %slot = @memory.slot(~ram, %base, true, %cachedOnly) {
+	&if %slot = @memory.slot(~ram, %base, true) {
 		%dst = &addr(~ram/pages/data[%slot]/bytes[%offset])
 		; Store exactly the least significant octet.
 		&if icmp eq i64 %width, 1 {
@@ -443,8 +423,6 @@ define internal ?%Step @memory.store.mode(&ref %Memory ~ram, i64 %address, i64 %
 		&ret @step.result(&Reason::Continue, 0)
 	}
 	; Leave storage untouched on a missing or denied page.
-	; Only a full lookup distinguishes a miss from denied permission.
-	&if %cachedOnly { &ret(none) }
 	&ret @step.result(&Reason::Fault, %base)
 }
 
