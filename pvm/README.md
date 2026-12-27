@@ -538,8 +538,11 @@ between invocations requires no pointer repairs.
 Each successful fill selects a typed handler. Direct jumps, static
 load-and-jump and explicit fallthrough can use a checked destination.
 Conditional branches require both destinations to be legal block starts.
-Invalid static transfers retain the ordinary control checks. Arithmetic and branch
-handlers specialize the same equations as the single-step implementation.
+Invalid static transfers retain the ordinary control checks. Register and
+branch handlers specialize the same equations as the single-step
+implementation. All 11 unary, 31 immediate and 41 three-register operations
+select a constant opcode at fill time. Conditional moves read the old
+destination before writing, even when it aliases a source.
 All 30 scalar loads and stores select their width, signedness and operand
 form at fill time. The prepared and decoded paths share the address and
 payload equations. Both immediate store forms reconstruct the signed
