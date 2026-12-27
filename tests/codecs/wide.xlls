@@ -1,0 +1,119 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix C, Fixed-length Integer Encoding
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L104-L121
+; E_l has no eight-byte ceiling. A schema can represent a value by exactly l
+; octets, with byte i carrying the coefficient of 256^i. No conversion to
+; machine integers or trimming of high zero octets is required.
+
+&import <codecs:sequence> {
+	@sequence.read.fixed, @sequence.write.fixed
+}
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+; The 32-byte maximum here belongs only to the fixture's stack buffer.
+define private i1 @wide.vector(i64 %width, %Bytes %digits) {
+	~r: %Reader = @reader.from(%digits)
+	; Borrow the whole representation without inferring width from its value.
+	&if %field = @bytes.read.fixed(~r, %width) {
+		&try icmp eq ptr %field/data, %digits/data
+		&try @str.equal(%field, %digits)
+	; All fixtures are complete fields.
+	} &else { &ret false }
+	&try icmp eq i64 ~r/pos, %width
+	~buf: [32 x i8] = c"................................"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %width)))
+	&try @bytes.write.fixed(~w, %width, %digits)
+	&try icmp eq i64 ~w/pos, %width
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), %width)
+	&ret @str.equal(%actual, %digits)
+}
+
+&test "little-endian digits retain the full schema width" {
+	&try @wide.vector(0, &s"")
+	&try @wide.vector(1, &s"\FF")
+	&try @wide.vector(8, &s"\10\32\54\76\98\BA\DC\FE")
+	; 2^64 needs nine octets even though the low eight are all zero.
+	&try @wide.vector(9, &s"\00\00\00\00\00\00\00\00\01")
+	&try @wide.vector(16, &s"\10\32\54\76\98\BA\DC\FE\01\00\00\00\00\00\00\00")
+	&try @wide.vector(32, &s"\00\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F\10\11\12\13\14\15\16\17\18\19\1A\1B\1C\1D\1E\FF")
+}
+
+&test "wide fields reject truncation and length mismatch without narrowing" {
+	~r: %Reader = @reader.from(&s"!12345678\00")
+	~r/pos = 1
+	&try(none) @fixed.read(~r, 9)
+	&try(none) @bytes.read.fixed(~r, 16)
+	&try icmp eq i64 ~r/pos, 1
+	%nine = &try @bytes.read.fixed(~r, 9)
+	&try @str.equal(%nine, &s"12345678\00")
+	~buf: [11 x i8] = c"!.........?"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 11)))
+	~w/pos = 1
+	&try !@fixed.write(~w, 9, 0)
+	&try !@bytes.write.fixed(~w, 9, &s"12345678")
+	&try !@bytes.write.fixed(~w, 9, &s"12345678\00\00")
+	~w/bytes/len = 9
+	&try !@bytes.write.fixed(~w, 9, %nine)
+	&try icmp eq i64 ~w/pos, 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 11)
+	&try @str.equal(%actual, &s"!.........?")
+}
+
+; E_9 applied to a sequence of pairs recursively uses width nine at each leaf.
+%Pair = &struct { left: %Bytes, right: %Bytes }
+
+; The enclosing sequence commits only complete tuples.
+define private i1 @pair.read(&ref %Reader ~r, &ref %Pair ~pair) {
+	; Borrow the first integer using the schema width.
+	&if %left = @bytes.read.fixed(~r, 9) {
+		~pair/left = %left
+	; An incomplete first integer rejects the pair.
+	} &else { &ret false }
+	; Require another nine bytes for the second integer.
+	&if %right = @bytes.read.fixed(~r, 9) {
+		~pair/right = %right
+		&ret true
+	}
+	; A partial second integer invalidates the whole sequence.
+	&ret false
+}
+
+; Concatenate both nine-byte fields without extra prefixes.
+define private i1 @pair.write(&ref %Writer ~w, &const %Pair ~pair) {
+	; A wrong first width fails before staging the second value.
+	&try @bytes.write.fixed(~w, 9, ~pair/left)
+	&ret @bytes.write.fixed(~w, 9, ~pair/right)
+}
+
+&test "two nine-byte pairs occupy exactly 36 consecutive bytes" {
+	~wire: %Bytes = &s"12345678\00ABCDEFGH\01abcdefgh\80IJKLMNOP\FF"
+	~r: %Reader = @reader.from(~wire)
+	~pairs: [2 x %Pair] = zeroinitializer
+	%dst = @slice.from(&addr(~pairs[0]), 2)
+	~r/bytes/len = 35
+	&try(none) @sequence.read.fixed(~r, 2, %dst, @pair.read)
+	&try icmp eq i64 ~r/pos, 0
+	~r/bytes/len = 36
+	%items = &try @sequence.read.fixed(~r, 2, %dst, @pair.read)
+	&try icmp eq i64 ~r/pos, 36
+	&try @str.equal(%items/data[0]/left, &s"12345678\00")
+	&try @str.equal(%items/data[0]/right, &s"ABCDEFGH\01")
+	&try @str.equal(%items/data[1]/left, &s"abcdefgh\80")
+	&try @str.equal(%items/data[1]/right, &s"IJKLMNOP\FF")
+	%src = @slice.from<&const %Pair>(%items/data, 2)
+	~buf: [36 x i8] = zeroinitializer
+	~tmp: [36 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 36)))
+	%stage = @slice.from(&addr(~tmp[0]), 36)
+	&try @sequence.write.fixed(~w, 2, %src, %stage, @pair.write)
+	&try icmp eq i64 ~w/pos, 36
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 36)
+	&try @str.equal(%actual, ~wire)
+}
