@@ -15,6 +15,7 @@ control you need over execution.
 | Standard layout with custom execution | [`@standard.decode` and `@standard.init`](#standard-initialization) | Image inputs during setup, program bytes and installed pool during execution |
 | Validated program with automatic host replies | [`@host.run`](#generic-host-calls) | Program storage, machine, RAM, callback context and step budget |
 | Repeated execution of one validated program | [`@prepared.run` or `@host.prepared`](#prepared-programs) | Immutable program bytes, exclusive prepared storage and per-run inputs |
+| Gas-only execution to the next interrupt | [`@prepared.run.gas`](#gas-only-execution) | Prepared storage, machine and RAM |
 | Stop at each host request, fault or exit | [`@interpreter.run`](#bounded-interpretation) | Program storage, machine, RAM and step budget |
 | Inspect one instruction and its successor PC | [`@interpreter.step`](#bounded-interpretation) | Program storage, machine and RAM |
 
@@ -661,9 +662,28 @@ target as the ordinary call path in the pinned PolkaVM interpreter.
 Values below 131,071 index the arena. The all-ones value (0xffffffff)
 returns the interrupt recorded in the frame. Byte PCs, gas and public
 attempt counts remain 64-bit.
-The invocation frame carries the reason and the exact remaining budget.
+The bounded runner keeps the reason and remaining attempts in its frame.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
+
+### Gas-only execution
+
+Use `@prepared.run.gas(owner, machine, ram)` when gas alone should limit
+guest execution. It returns a `%Invocation` at a host call, fault or
+terminal exit. The caller retains the machine and RAM for retry.
+Gas remains an unsigned 64-bit balance. Every fresh block costs at
+least one gas. A large balance can permit a long run. Use the bounded
+APIs for an independent instruction limit. They still count every
+attempt even when the initial budget is 2⁶⁴ − 1.
+
+The [ordinary PolkaVM loop](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L1793-L1809)
+and the gas-only loop check the current published length before each
+handler lookup. A handler can append a block, return a new index or
+retry its own patched slot. Returning 0xffffffff ends dispatch with the
+stored interrupt. The loop never counts attempts. Transfers can always
+prepare a successor while capacity permits. A capacity pause resumes at
+the selected byte PC, using checked execution if that block cannot fit.
+Both modes share the prepared owner and handlers.
 
 ### Interpreter comparison
 
@@ -688,7 +708,9 @@ entry separately and advance the natural charge index by one.
 
 Both interpreters price each block as they prepare it. Ragnaröx feeds each
 original instruction into the same scheduler as `@gas.block` before lowering
-its operands. It retains a 64-bit price. PolkaVM uses 32 bits. PolkaVM selects
+its operands. The scheduler computes a 64-bit price. Prepared blocks
+store a checked 32-bit price as in PolkaVM. If the price exceeds one
+word, checked execution retains the full price. PolkaVM selects
 one memory mode during compilation. Ragnaröx can change the selected
 handlers between dispatches when callbacks replace RAM. The checked
 interpreter and arena fallback test the mode per access.

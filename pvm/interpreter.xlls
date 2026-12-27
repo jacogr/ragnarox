@@ -102,7 +102,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Thread = &struct {
 	machine: %Machine,
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table,
-	remaining: i64, detail: i64, cause: %Target, checked: i1, reason: %Reason
+	remaining: i64, detail: i64, cause: %Target, checked: i1, reason: %Reason, gasOnly: i1
 }
 
 ; Caller-owned storage. Allocate outside the stack, lend exclusively to
@@ -290,6 +290,15 @@ define !(%Limit)%Invocation @prepared.run(&ref %Prepared ~owner, &ref %Machine ~
 	&ret %result
 }
 
+; Run until the next guest interrupt with gas as the only execution bound.
+define %Invocation @prepared.run.gas(&ref %Prepared ~owner, &ref %Machine ~m, &ref %Memory ~ram) {
+	%table = @prepared.table(~owner)
+	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
+	~t/machine = ~m
+	&defer @thread.save(~m, ~t/machine)
+	&ret @thread.run.gas(~t, ~owner/prices)
+}
+
 ; One invocation owns this frame, including across automatic host replies.
 define internal %Thread @thread.init(&const %Program ~p, &ref %Memory ~ram, %Table %table) {
 	~t: %Thread = zeroinitializer
@@ -334,6 +343,21 @@ define internal !(%Limit)%Invocation @interpreter.resume(&ref %Thread ~t, &ref %
 	&ret %chain
 }
 
+; Execute one checked instruction, retaining the causing PC on suspension.
+define private ?%Invocation @checked.attempt(&const %Program ~p, &ref %Machine ~m,
+		&ref %Memory ~ram, &ref %BlockPrices ~prices, %Table %table) {
+	~cause: i64 = ~m/pc
+	~s: %Step = @step.result(&Reason::Panic, 0)
+	; Invalid entries panic before any block charge, including on collisions.
+	&if %slot = @fetch(~p, ~cause, %table) {
+		~s = call %Step @step.decoded(ptr &addr(~p), ptr &addr(~m), ptr &addr(~ram), ptr &addr(~prices), ptr &addr(%slot[0]/price), ptr &addr(%slot[0]/ins))
+	}
+	; Outer Psi suspends at the host instruction, not its successor.
+	&if icmp eq i8 ~s/reason, &Reason::Host { ~m/pc = ~cause }
+	; Continue is the only reason with no outer result.
+	&ret &try @machine.finish(~m, ~s)
+}
+
 ; Ordinary runs and exhausted prepared arenas use the same local interpreter.
 define private !(%Limit)%Invocation @interpreter.checked(&const %Program ~p, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices,
@@ -341,16 +365,8 @@ define private !(%Limit)%Invocation @interpreter.checked(&const %Program ~p, &re
 	; A zero budget makes no attempt, including no gas charge.
 	&while icmp ne i64 ~remaining, 0 {
 		~remaining = sub i64 ~remaining, 1
-		~cause: i64 = ~m/pc
-		~s: %Step = @step.result(&Reason::Panic, 0)
-		; Invalid entries panic before any block charge, including on collisions.
-		&if %slot = @fetch(~p, ~cause, %table) {
-			~s = call %Step @step.decoded(ptr &addr(~p), ptr &addr(~m), ptr &addr(~ram), ptr &addr(~prices), ptr &addr(%slot[0]/price), ptr &addr(%slot[0]/ins))
-		}
-		; Outer Psi suspends at the host instruction, not its successor.
-		&if icmp eq i8 ~s/reason, &Reason::Host { ~m/pc = ~cause }
-		; Continue is the only reason with no outer result.
-		&if %exit = @machine.finish(~m, ~s) { &ret %exit }
+		; Both execution modes normalize guest interrupts at the same boundary.
+		&if %exit = @checked.attempt(~p, ~m, ~ram, ~prices, %table) { &ret %exit }
 	}
 	&ret(failure) &Limit::Steps
 }
@@ -1056,9 +1072,9 @@ define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 	ret i32 &Dispatch::Exit
 }
 
-; The bounded loop reserves the current attempt before calling a handler.
+; Only the bounded loop can stop a transfer before successor preparation.
 define private i1 @thread.has.next(&const %Thread ~t) {
-	&ret icmp ne i64 ~t/remaining, 0
+	&ret or i1 ~t/gasOnly, &(icmp ne i64 ~t/remaining, 0)
 }
 
 ; Publish both charge indices together. If either block cannot fit, keep
@@ -1182,6 +1198,18 @@ define private ?%Target @thread.start(&ref %Machine ~m, %Table %table, i32 %tagg
 	&ret %first
 }
 
+; A handler can publish more slots. Check the current length on every
+; lookup, including after a same-index retry or the all-ones interrupt.
+define private %Reason @thread.dispatch.gas(&ref %Thread ~t, %Target %first) {
+	~index: %Target = %first
+	; Every published target uses the ordinary shared handler signature.
+	&while icmp ult i64 &(zext i32 ~index to i64), ~t/table/used[0] {
+		%fn = ~t/table/handlers[~index]
+		~index = %fn(~t, ~index)
+	}
+	&ret ~t/reason
+}
+
 ; The caller already debited the first attempt. Only an admitted successor
 ; consumes another attempt.
 define private %Reason @thread.dispatch(&ref %Thread ~t, %Target %first,
@@ -1219,6 +1247,44 @@ define private !(%Limit)%Invocation @thread.fallback(&ref %Thread ~t,
 	%fallback = @local.table(~local)
 	%checked = &try @interpreter.checked(~t/program[0], ~t/machine, ~t/ram[0], ~remaining, ~prices, %fallback)
 	&ret %checked
+}
+
+; Keep the checked table local to the fallback and retain paid retries.
+define private %Invocation @thread.fallback.gas(&ref %Thread ~t, &ref %BlockPrices ~prices) {
+	~local: %Decoded
+	%table = @local.table(~local)
+	; Gas is charged by the shared checked step at every fresh block.
+	&while true {
+		; Return only at a guest interrupt.
+		&if %exit = @checked.attempt(~t/program[0], ~t/machine, ~t/ram[0], ~prices, %table) { &ret %exit }
+	}
+	unreachable
+}
+
+; Enter at the live byte PC. A valid capacity pause can point to an
+; already published block, so repeat lookup before choosing fallback.
+define internal %Invocation @thread.run.gas(&ref %Thread ~t, &ref %BlockPrices ~prices) {
+	~t/gasOnly = true
+	@thread.mode(~t)
+	; A continuing transfer has already committed all source effects.
+	&while true {
+		~reason: %Reason = &Reason::OutOfGas
+		; Validate the full PC before any charge, including paid resumes.
+		&if %first = @thread.fetch(~t/program[0], ~t/machine/pc, ~t/table) {
+			; A short interior payment keeps its requested byte PC.
+			&if %start = @thread.start(~t/machine, ~t/table, %first) {
+				~reason = @thread.dispatch.gas(~t, %start)
+			}
+		; Checked execution handles invalid entries and exhausted storage.
+		} &else {
+			~t/checked = true
+			~t/table/fallback[0] = true
+			&ret @thread.fallback.gas(~t, ~prices)
+		}
+		; Normalize terminal state once and preserve retryable interrupts.
+		&if %exit = @machine.finish(~t/machine, @step.result(~reason, ~t/detail)) { &ret %exit }
+	}
+	unreachable
 }
 
 ; Start or resume after a miss. Keep the fallback table off the reply path.
