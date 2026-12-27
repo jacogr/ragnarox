@@ -1,0 +1,208 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:sequence> {
+	@sequence.read.fixed, @sequence.read.variable, @sequence.write.fixed, @sequence.write.variable
+}
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <codecs:natural> { @natural.read, @natural.write }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+; Decode one canonical natural into a caller-provided slot.
+define private i1 @number.read(&ref %Reader ~r, &ref i64 ~slot) {
+	; Propagate malformed or missing elements to the sequence.
+	&if %n = @natural.read(~r) {
+		~slot = %n
+		&ret true
+	}
+	; No canonical natural was present.
+	&ret false
+}
+
+; Encode a borrowed natural without taking ownership.
+define private i1 @number.write(&ref %Writer ~w, &const i64 ~n) {
+	&ret @natural.write(~w, ~n)
+}
+
+&test "three naturals use six payload bytes and leave the next field" {
+	~wire: %Bytes = &s"\03\00\80\80\C0\00\40!"
+	~r: %Reader = @reader.from(~wire)
+	~slots: [4 x i64] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 4)
+	%items = &try @sequence.read.variable(~r, 3, %dst, @number.read)
+	&try icmp eq i64 %items/len, 3
+	&try icmp eq i64 %items/data[0], 0
+	&try icmp eq i64 %items/data[1], 128
+	&try icmp eq i64 %items/data[2], 16384
+	&try icmp eq i64 ~r/pos, 7
+	&try(success = 33) @natural.read(~r)
+	~buf: [8 x i8] = c".......!"
+	~tmp: [7 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 8)))
+	%stage = @slice.from(&addr(~tmp[0]), 7)
+	%src = @slice.from<&const i64>(%items/data, %items/len)
+	&try @sequence.write.variable(~w, 3, %src, %stage, @number.write)
+	&try icmp eq i64 ~w/pos, 7
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 8)
+	&try @str.equal(%actual, ~wire)
+}
+
+; Each tuple has two differently sized fixed unsigned fields.
+%Record = &struct { code: i64, amount: i64 }
+
+; A late failure may leave partial scratch, which is never published.
+define private i1 @record.read(&ref %Reader ~r, &ref %Record ~slot) {
+	; The code occupies one octet.
+	&if %code = @fixed.read(~r, 1) {
+		~slot/code = %code
+	; A missing code fails the record.
+	} &else { &ret false }
+	; Require both little-endian amount octets before accepting the record.
+	&if %amount = @fixed.read(~r, 2) {
+		~slot/amount = %amount
+		&ret true
+	}
+	; A short amount rejects even a successfully decoded code.
+	&ret false
+}
+
+; Staging makes the two writes atomic at the sequence boundary.
+define private i1 @record.write(&ref %Writer ~w, &const %Record ~item) {
+	; Stop if the code cannot fit in one octet.
+	&try @fixed.write(~w, 1, ~item/code)
+	&ret @fixed.write(~w, 2, ~item/amount)
+}
+
+&test "fixed records concatenate without counts and fail as a whole" {
+	~wire: %Bytes = &s"!\01\34\12\02\78\56"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	~slots: [2 x %Record] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	~r/bytes/len = 6
+	&try(none) @sequence.read.fixed(~r, 2, %dst, @record.read)
+	&try icmp eq i64 ~r/pos, 1
+	~r/bytes/len = 7
+	%items = &try @sequence.read.fixed(~r, 2, %dst, @record.read)
+	&try icmp eq i64 ~r/pos, 7
+	&try icmp eq i64 %items/data[0]/code, 1
+	&try icmp eq i64 %items/data[0]/amount, u0x1234
+	&try icmp eq i64 %items/data[1]/code, 2
+	&try icmp eq i64 %items/data[1]/amount, u0x5678
+
+	~buf: [7 x i8] = c"!......"
+	~tmp: [7 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 7)))
+	~w/pos = 1
+	~stage: %Slice(i8) = @slice.from(&addr(~tmp[0]), 7)
+	%src = @slice.from<&const %Record>(%items/data, 2)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 7)
+	&try !@sequence.write.fixed(~w, 1, %src, ~stage, @record.write)
+	&try !@sequence.write.fixed(~w, 3, %src, ~stage, @record.write)
+	~slots[1]/amount = 65536
+	&try !@sequence.write.fixed(~w, 2, %src, ~stage, @record.write)
+	~slots[1]/amount = u0x5678
+	~stage/len = 5
+	&try !@sequence.write.fixed(~w, 2, %src, ~stage, @record.write)
+	~stage/len = 7
+	~w/bytes/len = 6
+	&try !@sequence.write.fixed(~w, 2, %src, ~stage, @record.write)
+	&try icmp eq i64 ~w/pos, 1
+	&try @str.equal(%actual, &s"!......")
+	~w/bytes/len = 7
+	&try @sequence.write.fixed(~w, 2, %src, ~stage, @record.write)
+	&try icmp eq i64 ~w/pos, 7
+	&try @str.equal(%actual, ~wire)
+}
+
+&test "invalid count and malformed later element preserve the prefix" {
+	~slots: [2 x i64] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	~r: %Reader = @reader.from(&s"!\02\01\80\00")
+	~r/pos = 1
+	&try(none) @sequence.read.variable(~r, 2, %dst, @number.read)
+	&try icmp eq i64 ~r/pos, 1
+	~r = @reader.from(&s"\80\01\00")
+	&try(none) @sequence.read.variable(~r, 2, %dst, @number.read)
+	&try icmp eq i64 ~r/pos, 0
+	~r = @reader.from(&s"\FF\FF\FF\FF\FF\FF\FF\FF\FF")
+	&try(none) @sequence.read.variable(~r, -1, %dst, @number.read)
+	&try icmp eq i64 ~r/pos, 0
+}
+
+; A width-zero integer still initializes a slot and consumes one element.
+define private i1 @zero.read(&ref %Reader ~r, &ref i64 ~slot) {
+	; The only width-zero integer is zero.
+	&if %value = @fixed.read(~r, 0) {
+		~slot = %value
+		&ret true
+	}
+	; Even an empty read requires a valid position.
+	&ret false
+}
+
+; Reject nonzero elements despite their zero-byte representation.
+define private i1 @zero.write(&ref %Writer ~w, &const i64 ~item) {
+	&ret @fixed.write(~w, 0, ~item)
+}
+
+&test "zero-width traversal respects count, storage and limit" {
+	~slots: [2 x i64] = [i64 3, i64 4]
+	~dst: %Slice(i64) = @slice.from(&addr(~slots[0]), 1)
+	~r: %Reader = @reader.from(&s"\02")
+	&try(none) @sequence.read.variable(~r, 2, ~dst, @zero.read)
+	~dst/len = 2
+	&try(none) @sequence.read.variable(~r, 1, ~dst, @zero.read)
+	&try icmp eq i64 ~slots[0], 3
+	&try icmp eq i64 ~r/pos, 0
+	%items = &try @sequence.read.variable(~r, 2, ~dst, @zero.read)
+	&try icmp eq i64 %items/len, 2
+	&try icmp eq i64 ~slots[0], 0
+	&try icmp eq i64 ~slots[1], 0
+	&try icmp eq i64 ~r/pos, 1
+	~buf: [1 x i8] = c"!"
+	~tmp: [1 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 1)))
+	%src = @slice.from<&const i64>(&addr(~slots[0]), 2)
+	%stage = @slice.from(&addr(~tmp[0]), 1)
+	&try !@sequence.write.variable(~w, 1, %src, %stage, @zero.write)
+	~slots[1] = 1
+	&try !@sequence.write.variable(~w, 2, %src, %stage, @zero.write)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~buf[0], '!'
+	~slots[1] = 0
+	&try @sequence.write.variable(~w, 2, %src, %stage, @zero.write)
+	&try icmp eq i8 ~buf[0], 2
+	&try @sequence.write.fixed(~w, 2, %src, %stage, @zero.write)
+	&try icmp eq i64 ~w/pos, 1
+}
+
+&test "empty fixed and variable sequences differ by one count byte" {
+	~dst: %Slice(i64) = zeroinitializer
+	~src: %Slice(&const i64) = zeroinitializer
+	~r: %Reader = @reader.from(&s"\00")
+	%a = &try @sequence.read.fixed(~r, 0, ~dst, @number.read)
+	&try icmp eq i64 %a/len, 0
+	&try icmp eq i64 ~r/pos, 0
+	%b = &try @sequence.read.variable(~r, 0, ~dst, @number.read)
+	&try icmp eq i64 %b/len, 0
+	&try icmp eq i64 ~r/pos, 1
+	~buf: [1 x i8] = c"!"
+	~tmp: [1 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 1)))
+	%stage = @slice.from(&addr(~tmp[0]), 1)
+	&try @sequence.write.fixed(~w, 0, ~src, %stage, @number.write)
+	&try icmp eq i64 ~w/pos, 0
+	&try @sequence.write.variable(~w, 0, ~src, %stage, @number.write)
+	&try icmp eq i64 ~w/pos, 1
+	&try icmp eq i8 ~buf[0], 0
+	~r/pos = -1
+	~w/pos = -1
+	&try(none) @sequence.read.fixed(~r, 0, ~dst, @number.read)
+	&try !@sequence.write.fixed(~w, 0, ~src, %stage, @number.write)
+	&try icmp eq i64 ~r/pos, -1
+	&try icmp eq i64 ~w/pos, -1
+}

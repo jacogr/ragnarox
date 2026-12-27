@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix C, Sequence and Discriminator Encoding
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L45-L60
+; Concatenate elements in order. Only variable fields prefix the element
+; count (not byte length) as a canonical natural. Limits are inclusive.
+;
+; Callers provide live slices and non-null callbacks for non-owning elements.
+; Scratch must be disjoint from input, output and any borrowed element data.
+; Its contents are unspecified on failure. Successful reads borrow scratch
+; and may also borrow the encoded input, so keep both live and unchanged.
+; Callbacks consume or emit one element, advance only within their supplied
+; cursor, and on read initialize the slot. They must not retain slot addresses
+; or have external side effects. A failed operation commits no field.
+
+&import <codecs:bytes> { @bytes.write.fixed }
+&import <codecs:discriminator> { @tag.read }
+&import <codecs:natural> { @natural.write }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Slice, @slice.from, @slice.sub }
+
+%ElementRead = &alias<T> ptr(i1 (&ref %Reader, &ref T))
+%ElementWrite = &alias<T> ptr(i1 (&ref %Writer, &const T))
+
+; Bound traversal by actual slot capacity even for zero-byte elements.
+define<T> ?%Slice(T) @sequence.read.fixed(&ref %Reader ~reader, i64 %count, %Slice(T) %scratch, %ElementRead(T) %read) {
+	; Even a sequence with no elements needs a valid starting position.
+	&if icmp ugt i64 ~reader/pos, ~reader/bytes/len { &ret(none) }
+	; Borrow only the slots needed for this field or fail before decoding.
+	%items = &try @slice.sub(%scratch, 0, %count)
+	~trial: %Reader = ~reader
+	~i: i64 = 0
+	; Count elements independently of how many bytes each consumes.
+	&while icmp ult i64 ~i, %count {
+		; A malformed later element invalidates the entire trial.
+		&if !%read(~trial, %items/data[~i]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~reader = ~trial
+	&ret %items
+}
+
+; Commit the count only when all elements are present.
+define<T> ?%Slice(T) @sequence.read.variable(&ref %Reader ~reader, i64 %limit, %Slice(T) %scratch, %ElementRead(T) %read) {
+	~trial: %Reader = ~reader
+	; Enforce the schema bound before inspecting element storage.
+	%count = &try @tag.read(~trial, %limit)
+	; A short scratch slice or rejected element also rolls back the count.
+	%items = &try @sequence.read.fixed(~trial, %count, %scratch, %read)
+	~reader = ~trial
+	&ret %items
+}
+
+; Stage a complete field, capping temporary space by final output capacity.
+define<T> private i1 @sequence.stage(&ref %Writer ~writer, i1 %variable, %Slice(&const T) %items, %Slice(i8) %scratch, %ElementWrite(T) %write) {
+	; A position past the end is invalid even for a zero-byte field.
+	&try icmp ule i64 ~writer/pos, ~writer/bytes/len
+	%room = @writer.remaining(~writer)
+	~stage: %Writer = @writer.from(%scratch)
+	; A larger scratch buffer cannot make the final destination larger.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	; Fixed-count fields omit the length discriminator entirely.
+	&if %variable {
+		; Reject a missing prefix before invoking any element callback.
+		&try @natural.write(~stage, %items/len)
+	}
+	~i: i64 = 0
+	; Traverse only the already bounded input slice.
+	&while icmp ult i64 ~i, %items/len {
+		; Discard all staged bytes if an element fails.
+		&try %write(~stage, %items/data[~i])
+		~i = add i64 ~i, 1
+	}
+	%field = @slice.from<&const i8>(%scratch/data, ~stage/pos)
+	&ret @bytes.write.fixed(~writer, ~stage/pos, %field)
+}
+
+; Require the exact schema count before invoking the encoder.
+define<T> i1 @sequence.write.fixed(&ref %Writer ~writer, i64 %count, %Slice(&const T) %items, %Slice(i8) %scratch, %ElementWrite(T) %write) {
+	; Do not pad missing elements or silently drop extras.
+	&try icmp eq i64 %items/len, %count
+	&ret @sequence.stage(~writer, false, %items, %scratch, %write)
+}
+
+; Frame a bounded slice with its element count.
+define<T> i1 @sequence.write.variable(&ref %Writer ~writer, i64 %limit, %Slice(&const T) %items, %Slice(i8) %scratch, %ElementWrite(T) %write) {
+	; Reject oversized collections before staging any bytes.
+	&try icmp ule i64 %items/len, %limit
+	&ret @sequence.stage(~writer, true, %items, %scratch, %write)
+}
