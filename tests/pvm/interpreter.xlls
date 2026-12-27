@@ -1,0 +1,211 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:machine> {
+	%Machine, %Step, %Invocation, @machine.init, &Reason::Continue, &Reason::Halt,
+	&Reason::Panic, &Reason::Host, &Reason::OutOfGas, &Reason::Fault, &Limit::Steps
+}
+&import <rx-pvm:memory> {
+	%Page, %Memory, @memory.init, @memory.map, @memory.store, &Access::Write, &Access::Read
+}
+&import <rx-pvm:program> { %Program, @program.validate }
+&import <rx-pvm:interpreter> { @interpreter.step, @interpreter.run }
+&import <lib:slice> { @slice.from }
+
+&test "attempt budget, gas failure and terminal normalization stay distinct" {
+	%p = &try @program.validate(&s"\00\00\01\00\01")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 1)
+	~budget: i64 = 0
+	&try(failure = &Limit::Steps) @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/gas, 1
+	~budget = 2
+	%oog = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %oog/reason, &Reason::OutOfGas
+	&try icmp eq i64 %oog/gas, 1
+	&try icmp eq i1 %oog/charged, false
+	&try icmp eq i64 ~budget, 1
+	~m/gas = 2
+	%trap = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %trap/reason, &Reason::Panic
+	&try icmp eq i64 %trap/gas, 0
+	&try icmp eq i64 %trap/pc, 0
+	&try icmp eq i1 %trap/charged, false
+	&try icmp eq i64 ~budget, 0
+}
+
+&test "an interior start pays for the containing block and host reports its cause" {
+	; ecalli uses all four slots. Starting at the later trap still costs 100.
+	%p = &try @program.validate(&s"\00\00\04\0A\07\00\99\05")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(2, 99)
+	~budget: i64 = 4
+	%low = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 %low/pc, 2
+	~m/gas = 100
+	%exact = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %exact/reason, &Reason::Panic
+	&try icmp eq i64 %exact/gas, 0
+	~m = @machine.init(0, -1)
+	%host = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %host/reason, &Reason::Host
+	&try icmp eq i64 %host/detail, 7
+	&try icmp eq i64 %host/pc, 0
+	&try icmp eq i64 %host/gas, -101
+	&try icmp eq i1 %host/charged, true
+	; An operand is never a legal entry, even with no gas.
+	~m = @machine.init(1, 0)
+	%invalid = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %invalid/reason, &Reason::Panic
+	&try icmp eq i64 %invalid/gas, 0
+}
+
+&test "each self jump charges again and bounded continuation matches one run" {
+	%p = &try @program.validate(&s"\00\00\01\28\01")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 31)
+	~whole: %Machine = ~m
+	~budget: i64 = 1
+	&try(failure = &Limit::Steps) @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/gas, 16
+	&try icmp eq i1 ~m/charged, false
+	~budget = 2
+	%split = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	~budget = 3
+	%full = &try @interpreter.run(%p, ~whole, ~ram, ~budget)
+	&try icmp eq i8 %split/reason, &Reason::OutOfGas
+	&try icmp eq i8 %split/reason, %full/reason
+	&try icmp eq i64 %split/gas, 1
+	&try icmp eq i64 %full/gas, 1
+	&try icmp eq i64 ~budget, 0
+}
+
+&test "negative destinations panic for either predicate only after charging" {
+	; The signed target -1 is cheap to price but invalid to execute.
+	%p = &try @program.validate(&s"\00\00\09\AA\10\FF\FF\FF\FF\64\00\00\41\01")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 0)
+	%low = @interpreter.step(%p, ~m, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	~m/gas = 1
+	%taken = @interpreter.step(%p, ~m, ~ram)
+	&try icmp eq i8 %taken/reason, &Reason::Panic
+	&try icmp eq i64 ~m/gas, 0
+	~m = @machine.init(0, 1)
+	~m/regs[1] = 9
+	%untaken = @interpreter.step(%p, ~m, ~ram)
+	&try icmp eq i8 %untaken/reason, &Reason::Panic
+	&try icmp eq i64 ~m/gas, 0
+}
+
+&test "taken branch and implicit successor both start a fresh block" {
+	; branch_eq r0,r1,+4. Trap at 3 and jump_ind r2 at 4.
+	%p = &try @program.validate(&s"\00\00\06\AA\10\04\00\32\02\19")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 23)
+	~m/regs[2] = 4294901760
+	~budget: i64 = 2
+	%exit = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %exit/reason, &Reason::Halt
+	&try icmp eq i64 %exit/gas, 0
+	&try icmp eq i64 %exit/pc, 0
+	&try icmp eq i1 %exit/charged, false
+	~m = @machine.init(0, 2)
+	~m/regs[1] = 1
+	~budget = 2
+	%low = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 %low/pc, 3
+	&try icmp eq i64 %low/gas, 1
+}
+
+&test "repairing an indirect load matches uninterrupted execution without recharging" {
+	; Load i32 from r12 - 1 into r1, then trap. Only the last byte
+	; of the first page exists on the initial attempt.
+	%p = &try @program.validate(&s"\00\00\04\81\F1\FF\00\09")
+	~slots: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%seed = &try @memory.store(~ram, 69631, 1, 3)
+	&try icmp eq i8 %seed/reason, &Reason::Continue
+	~m: %Machine = @machine.init(0, 24)
+	~m/regs[1] = 777
+	~m/regs[12] = 69632
+	~budget: i64 = 2
+	%low = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	~m/gas = 25
+	~whole: %Machine = ~m
+	%fault = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 0
+	&try icmp eq i64 %fault/gas, 0
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[1], 777
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%high = &try @memory.store(~ram, 69634, 1, 128)
+	&try icmp eq i8 %high/reason, &Reason::Continue
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~budget = 1
+	&try(failure = &Limit::Steps) @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~m/regs[1], -2147483645
+	~budget = 1
+	%split = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	~budget = 2
+	%full = &try @interpreter.run(%p, ~whole, ~ram, ~budget)
+	&try icmp eq i8 %split/reason, &Reason::Panic
+	&try icmp eq i8 %split/reason, %full/reason
+	&try icmp eq i64 %split/gas, %full/gas
+	&try icmp eq i64 %split/pc, %full/pc
+	&try icmp eq i1 %split/charged, %full/charged
+	~j: i64 = 0
+	; Compare the complete architectural register bank after both runs.
+	&while icmp ult i64 ~j, 13 {
+		&try icmp eq i64 ~m/regs[~j], ~whole/regs[~j]
+		~j = add i64 ~j, 1
+	}
+}
+
+&test "all defined opcodes dispatch on a two-byte program with zero operands" {
+	; The next marked trap supplies any missing descriptor. All memory
+	; addresses and dynamic jumps resolve to zero. Static targets are valid.
+	~wire: [6 x i8] = c"\00\00\02\00\00\03"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 6)
+	~ram: %Memory = zeroinitializer
+	~continued: i64 = 0
+	~panics: i64 = 0
+	~hosts: i64 = 0
+	~n: i64 = 0
+	; End each program's borrow before changing the next opcode.
+	&while icmp ult i64 ~n, 256 {
+		~wire[3] = trunc i64 ~n to i8
+		; Reserved bytes fail validation. Every defined row must execute.
+		&if %p = @program.validate(%blob) {
+			~m: %Machine = @machine.init(0, 1000)
+			%s = @interpreter.step(%p, ~m, ~ram)
+			&try icmp ult i64 ~m/gas, 1000
+			; The only host instruction is ecalli.
+			&if icmp eq i8 %s/reason, &Reason::Host {
+				&try icmp eq i64 ~n, 10
+				~hosts = add i64 ~hosts, 1
+			; Trap, the two dynamic jumps and all 30 scalar opcodes panic.
+			} &else {
+				&if icmp eq i8 %s/reason, &Reason::Panic {
+					~panics = add i64 ~panics, 1
+				; All remaining instructions complete normally.
+				} &else {
+					&try icmp eq i8 %s/reason, &Reason::Continue
+					~continued = add i64 ~continued, 1
+				}
+			}
+		}
+		~n = add i64 ~n, 1
+	}
+	&try icmp eq i64 ~hosts, 1
+	&try icmp eq i64 ~panics, 33
+	&try icmp eq i64 ~continued, 105
+}

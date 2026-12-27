@@ -1,0 +1,95 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
+; The caller exclusively owns the machine, RAM pool and remaining step count.
+&import <rx-pvm:machine> {
+	%Machine, %Step, %Invocation, %Limit, @step.result, @machine.finish,
+	&Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
+}
+&import <rx-pvm:program> { %Program, @program.block, @opcode.terminates }
+&import <rx-pvm:instruction> { %Instruction, @instruction.decode }
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:gas> { @gas.block }
+&import <rx-pvm:control> { @control.apply }
+&import <rx-pvm:registers> { @registers.apply }
+&import <rx-pvm:scalar> { @scalar.apply }
+
+; The caller has established a marked entry. Even an interior entry pays
+; for the entire containing block. PC zero is always a block start.
+define private i1 @charge(%Program %program, &ref %Machine ~m) {
+	; A fault retry or mid-block continuation has already paid.
+	&if ~m/charged { &ret true }
+	~start: i64 = ~m/pc
+	; Search backwards only when entering an uncharged block.
+	&while icmp ne i64 ~start, 0 {
+		; The nearest block start at or before this PC determines the price.
+		&if @program.block(%program, ~start) { &break }
+		~start = sub i64 ~start, 1
+	}
+	; Every validated block has a terminating instruction and a price.
+	&if %price = @gas.block(%program, ~start) {
+		; Insufficient gas leaves the balance and charge flag unchanged.
+		&if icmp ult i64 ~m/gas, %price/gas { &ret false }
+		~m/gas = sub i64 ~m/gas, %price/gas
+		~m/charged = true
+		&ret true
+	}
+	unreachable
+}
+
+; Delegate PC changes to the control handler. Scalar and register effects
+; advance normally only after the operation has succeeded.
+define private %Step @execute(%Program %program, &ref %Machine ~m,
+		&ref %Memory ~ram, %Instruction %i) {
+	; Includes trap, host and unlikely in addition to transfers.
+	&if %control = @control.apply(%program, ~m, %i) { &ret %control }
+	; All remaining defined opcodes partition into register and RAM families.
+	&if !@registers.apply(~m, %i) {
+		; Permission exceptions retain the PC, gas charge and pre-step data.
+		&if %access = @scalar.apply(~ram, ~m, %i) {
+			; Do not advance past the faulting operation.
+			&if icmp ne i8 %access/reason, &Reason::Continue { &ret %access }
+		; No valid opcode can escape all three handlers.
+		} &else {
+			unreachable
+		}
+	}
+	~m/pc = add i64 ~m/pc, &(add i64 %i/skip, 1)
+	&ret @step.result(&Reason::Continue, 0)
+}
+
+; Execute at most one instruction. Observe the single-step successor PC
+; here, before outer invocation normalization or host suspension.
+define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory ~ram) {
+	; An invalid entry fails deblob before computing a charge.
+	&if %i = @instruction.decode(%program, ~m/pc) {
+		; Gas takes priority over all instruction and memory exceptions.
+		&if !@charge(%program, ~m) { &ret @step.result(&Reason::OutOfGas, 0) }
+		%s = @execute(%program, ~m, ~ram, %i)
+		; A successful terminator always requires a fresh charge, even
+		; when it targets its own block. The current host opcode is outside T.
+		%resume = or i1 &(icmp eq i8 %s/reason, &Reason::Continue), &(icmp eq i8 %s/reason, &Reason::Host)
+		&if and i1 %resume, &(@opcode.terminates(%i/op)) { ~m/charged = false }
+		&ret %s
+	}
+	~m/charged = false
+	&ret @step.result(&Reason::Panic, 0)
+}
+
+; Spend one local step per attempt. A bounded stop leaves the exact next
+; machine state and is never translated to a protocol exit.
+define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m,
+		&ref %Memory ~ram, &ref i64 ~remaining) {
+	; A zero budget makes no attempt, including no gas charge.
+	&while icmp ne i64 ~remaining, 0 {
+		~remaining = sub i64 ~remaining, 1
+		~cause: i64 = ~m/pc
+		%s = @interpreter.step(%program, ~m, ~ram)
+		; Outer Psi suspends at the host instruction, not its successor.
+		&if icmp eq i8 %s/reason, &Reason::Host { ~m/pc = ~cause }
+		; Continue is the only reason with no outer result.
+		&if %exit = @machine.finish(~m, %s) { &ret %exit }
+	}
+	&ret(failure) &Limit::Steps
+}

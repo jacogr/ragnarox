@@ -332,3 +332,31 @@ GP-PVM-001, 002 and 008 through decoded blobs. Address calculation uses the
 original registers. After permission checks, short loads extend to 64 bits
 according to signedness and stores write the low bytes only. A failed
 transfer leaves the destination and all RAM unchanged.
+
+## Bounded interpretation
+
+`<rx-pvm:interpreter>` composes the three instruction families. The
+[dispatch test](../tests/pvm/interpreter.xlls) runs all 139 defined
+opcodes with a following trap. This accounts for 85 register mutations,
+30 memory operations and 24 control, host and marker instructions.
+
+- `@interpreter.step(program, machine, ram)` attempts one instruction and
+  exposes the single-step PC. An invalid entry panics before charging.
+  The paper's step signature omits out-of-gas, but its explicit transition
+  and outer invocation require it, so the step can report it.
+- `@interpreter.run(program, machine, ram, remaining)` returns
+  `!(%Limit)%Invocation`. Pass exclusive references for the machine, RAM
+  and unsigned remaining-attempt count. Each attempted step consumes one
+  unit even if it suspends. Budget exhaustion returns `&Limit::Steps` and
+  preserves the next machine state. Supply a new budget to continue.
+- An uncharged entry pays for the whole containing block, even at an
+  interior instruction. A successful terminator clears the flag, including
+  a self-jump. Insufficient gas leaves the balance unchanged. Add gas and
+  retry at the same PC. A fault after charging retains the charge. Repair
+  the page and retry without advancing the PC.
+- Host suspension returns the causing PC. Process the host reply before
+  continuing. Halt and panic reset PC and charge status at this boundary.
+
+The runner does not cache prices or retain the program, machine or RAM.
+The budget bounds instruction attempts. It does not bound the number of
+cycles required to price a single long block.
