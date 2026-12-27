@@ -35,6 +35,8 @@ dependencies. Build output and the Cargo cache stay in `build/verification/pvm/`
 The separate [PVM workflow](.github/workflows/verify-pvm.yml) runs only on
 pushes to `master`. Pull requests and `make check` do not require Rust.
 
+Run `make bench-pvm` on `master` for the [interpreter performance comparison](verification/pvm/PERFORMANCE.md) against Parity. CI publishes separate ARM64 and x86-64 reports.
+
 ## Import roots
 
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
