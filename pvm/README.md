@@ -157,8 +157,33 @@ from the machine, program, memory descriptor and load output. Copying a
 `Write` permits reads and writes, `Read` permits reads alone, and `Absent`
 denies both. The low 64 KiB cannot be mapped. First use clears a 4096-byte
 page. Changing access preserves bytes and retains the slot, even while
-inaccessible. Lookup scans the initialized slots. Capacity exhaustion and
-invalid mapping requests return local `%MapError` failures.
+inaccessible. Capacity exhaustion and invalid mapping requests return local
+`%MapError` failures.
+
+### Page index
+
+Each slot stores two 32-bit child indices alongside its payload. Empty
+initialization sets the used count to zero without clearing the pool.
+Slot zero becomes the root. A zero child means no link. Mapping checks
+the whole address at each slot, descending by one bit of the 20-bit page
+number from least to most significant. The root plus at most 20 descendants
+bounds each lookup or insertion at 21 comparisons. An insertion initializes
+its slot after checking capacity and before linking it. No page data moves.
+
+Each scalar resolves at most two pages, once each, in access order.
+The [shared-prefix test](../tests/pvm/memory.xlls) constructs the full
+21-slot path and checks every link after remapping and failed insertion.
+
+On Apple silicon the measured slot stride grew from 4112 to 4120 bytes.
+A local counter at the full-key comparison gave these probe counts before
+and after indexing. Pages were mapped consecutively from 0x10000. The
+eight-byte load started at the final page base and the eight-byte store
+started four bytes before it.
+
+| Pages | Map all | Load | Store |
+| ---: | ---: | ---: | ---: |
+| 16 | 120 → 38 | 128 → 5 | 124 → 9 |
+| 256 | 32640 → 1546 | 2048 → 9 | 2044 → 17 |
 
 `@memory.load` and `@memory.store` accept unaligned addresses. Widths other
 than 1, 2, 4 and 8 return `none`. For supported widths a `Continue` step

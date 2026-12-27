@@ -10,7 +10,7 @@
 &import <lib:slice> { @slice.from }
 
 &test "new pages start zero and are independent of prior slot contents" {
-	~slots: [1 x %Page] = zeroinitializer
+	~slots: [1 x %Page]
 	~slots[0]/bytes[3] = 77
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 1)))
 	&try @memory.map(~ram, 65536, &Access::Write)
@@ -27,7 +27,7 @@ define private i1 @exception(%Step %s, %Reason %reason, i64 %page) {
 }
 
 &test "protected low bytes panic and invalid mappings never allocate" {
-	~slots: [1 x %Page] = zeroinitializer
+	~slots: [1 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 1)))
 	&try(failure = &MapError::Invalid) @memory.map(~ram, 61440, &Access::Write)
 	&try(failure = &MapError::Invalid) @memory.map(~ram, 65537, &Access::Read)
@@ -49,7 +49,7 @@ define private i1 @exception(%Step %s, %Reason %reason, i64 %page) {
 }
 
 &test "unaligned little-endian transfers span independently mapped pages" {
-	~slots: [2 x %Page] = zeroinitializer
+	~slots: [2 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 2)))
 	; Reverse physical order to rule out accidental contiguous transfers.
 	&try @memory.map(~ram, 69632, &Access::Write)
@@ -75,7 +75,7 @@ define private i1 @exception(%Step %s, %Reason %reason, i64 %page) {
 }
 
 &test "GP-PVM-008 first denied write wins and failed stores are atomic" {
-	~slots: [2 x %Page] = zeroinitializer
+	~slots: [2 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 2)))
 	&try @memory.map(~ram, 65536, &Access::Read)
 	%both = &try @memory.store(~ram, 69631, 2, -1)
@@ -105,7 +105,7 @@ define private i1 @exception(%Step %s, %Reason %reason, i64 %page) {
 }
 
 &test "GP-PVM-001 and 002 use requested bytes and unreduced access order" {
-	~slots: [1 x %Page] = zeroinitializer
+	~slots: [1 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 1)))
 	~out: i64 = 77
 	%r0 = &try @memory.load(~ram, 4294967295, 2, ~out)
@@ -133,4 +133,49 @@ define private i1 @exception(%Step %s, %Reason %reason, i64 %page) {
 	%r3 = &try @memory.load(~ram, -1, 1, ~out)
 	&try icmp eq i8 %r3/reason, &Reason::Continue
 	&try icmp eq i64 ~out, 7
+}
+
+&test "twenty shared page bits bound a search at the root plus twenty descendants" {
+	~slots: [21 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 21)))
+	~depth: i64 = 0
+	; Each key first differs from the final page at the next routing bit.
+	; All descendants therefore occupy child 1 of their predecessor.
+	&while icmp ult i64 ~depth, 20 {
+		%bit = shl i64 4096, ~depth
+		%key = xor i64 4294963200, %bit
+		&try @memory.map(~ram, %key, &Access::Write)
+		%s = &try @memory.store(~ram, %key, 1, &(add i64 ~depth, 1))
+		&try icmp eq i8 %s/reason, &Reason::Continue
+		~depth = add i64 ~depth, 1
+	}
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	%leaf = &try @memory.store(~ram, 4294967295, 1, 123)
+	&try icmp eq i8 %leaf/reason, &Reason::Continue
+	; A full pool must support remapping the root while retaining descendants.
+	&try @memory.map(~ram, 4294959104, &Access::Absent)
+	~out: i64 = 0
+	%hidden = &try @memory.load(~ram, 4294959104, 1, ~out)
+	&try @exception(%hidden, &Reason::Fault, 4294959104)
+	%found = &try @memory.load(~ram, 4294967295, 1, ~out)
+	&try icmp eq i8 %found/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 123
+	&try @memory.map(~ram, 4294959104, &Access::Read)
+	; Reject a missing left child without publishing an out-of-pool link.
+	&try(failure = &MapError::Capacity) @memory.map(~ram, 65536, &Access::Write)
+	&try icmp eq i64 ~ram/used, 21
+	~depth = 0
+	; Count the actual path and verify every existing payload and link.
+	&while icmp ult i64 ~depth, 20 {
+		%next = add i64 ~depth, 1
+		&try icmp eq i32 ~slots[~depth]/children[0], 0
+		&try icmp eq i32 ~slots[~depth]/children[1], &(trunc i64 %next to i32)
+		%base = xor i64 4294963200, &(shl i64 4096, ~depth)
+		%read = &try @memory.load(~ram, %base, 1, ~out)
+		&try icmp eq i8 %read/reason, &Reason::Continue
+		&try icmp eq i64 ~out, %next
+		~depth = %next
+	}
+	&try icmp eq i32 ~slots[20]/children[0], 0
+	&try icmp eq i32 ~slots[20]/children[1], 0
 }
