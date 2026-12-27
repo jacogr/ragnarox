@@ -64,6 +64,7 @@ def summary(data):
              "Cold includes admission. Reused calls restore guest state before execution.", "",
              "### Synthetic programs", ""]
     lines.extend(rows(data))
+    # Allow synthetic-only reports when replaying samples with current engine keys.
     if "guests" in data:
         lines.extend(["", "### Compiled guests", ""])
         lines.extend(rows(data["guests"]))
