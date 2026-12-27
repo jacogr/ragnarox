@@ -1,0 +1,96 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run, @interpreter.step }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Continue, &Reason::Fault, &Limit::Steps }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write, &Access::Read }
+&import <rx-pvm:program> { @program.validate }
+
+@stores.owner = private global %Prepared zeroinitializer
+
+&test "prepared arithmetic and store pairs respect every stop and live operand" {
+	; Add one to r1, store r1 at r2 minus one, increment r3, then trap.
+	~wire: [15 x i8] = c"\00\00\0A\95\11\01\78\21\FF\95\33\01\00\49\02"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 15)
+	~s: ptr(%Prepared) = @stores.owner
+	~row: i64 = 0
+	; Rebind the same slots to all four add widths and the word shift.
+	&while icmp ult i64 ~row, 5 {
+		%shift = icmp eq i64 ~row, 4
+		~wire[3] = select i1 %shift, i8 198, i8 149
+		~wire[4] = select i1 %shift, i8 49, i8 17
+		~wire[6] = select i1 %shift, i8 120, i8 &(add i8 120, &(trunc i64 ~row to i8))
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~budget: i64 = 0
+		; Compare both sides of the interior stop and a warm successor.
+		&while icmp ule i64 ~budget, 3 {
+			~pages: [2 x %Page]
+			~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+			~ref: %Memory = @memory.init(&(@slice.from(&addr(~pages[1]), 1)))
+			&try @memory.map(~ram, 65536, &Access::Write)
+			&try @memory.map(~ref, 65536, &Access::Write)
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[1] = add i64 u0x12345678800000A0, ~budget
+			~m/regs[2] = 65537
+			~m/regs[3] = 33
+			~oracle: %Machine = ~m
+			~n: i64 = 0
+			; Execute the same number of individual attempts.
+			&while icmp ult i64 ~n, ~budget {
+				%step = @interpreter.step(%p, ~oracle, ~ref)
+				&try icmp eq i8 %step/reason, &Reason::Continue
+				~n = add i64 ~n, 1
+			}
+			~left: i64 = ~budget
+			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+			&try icmp eq i64 ~left, 0
+			&try icmp eq i64 ~m/pc, ~oracle/pc
+			&try icmp eq i64 ~m/gas, ~oracle/gas
+			&try icmp eq i1 ~m/charged, ~oracle/charged
+			&try icmp eq i64 ~m/regs[1], ~oracle/regs[1]
+			&try icmp eq i64 ~m/regs[3], ~oracle/regs[3]
+			~n = 0
+			; Include one byte beyond the largest store.
+			&while icmp ult i64 ~n, 9 {
+				&try icmp eq i8 ~pages[0]/bytes[~n], ~pages[1]/bytes[~n]
+				~n = add i64 ~n, 1
+			}
+			~budget = add i64 ~budget, 1
+		}
+		&try icmp eq i8 ~s[0]/slots[0]/secondSize, 3
+		~row = add i64 ~row, 1
+	}
+}
+
+&test "paired crossing store faults at its own PC and retries without another add" {
+	; Update the address register before storing a halfword across pages.
+	%p = &try @program.validate(&s"\00\00\06\95\22\01\79\21\00\29")
+	~s: ptr(%Prepared) = @stores.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 257
+	~m/regs[2] = 69630
+	~left: i64 = 3
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~left, 1
+	&try icmp eq i64 ~m/regs[2], 69631
+	&try icmp eq i8 ~pages[0]/bytes[4095], 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~m/regs[1] = 515
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/pc, 5
+	&try icmp eq i64 ~m/gas, %fault/gas
+	&try icmp eq i64 ~m/regs[2], 69631
+	&try icmp eq i8 ~pages[0]/bytes[4095], 3
+	&try icmp eq i8 ~pages[1]/bytes[0], 2
+}

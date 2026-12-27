@@ -78,7 +78,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; by the decoder make room for a typed handler and a sequential PC.
 %Hot = &struct {
 	pc: i64, price: i64, handler: %Handler, next: i64,
-	op: i8, a: i8, b: i8, d: i8, skip: i8, branchSize: i8, branchA: i8, branchB: i8,
+	op: i8, a: i8, b: i8, d: i8, skip: i8, secondSize: i8, secondA: i8, secondB: i8,
 	target: i64, x: i64, y: i64
 }
 ; The fifth argument carries the sequential PC for the matched slot.
@@ -522,6 +522,14 @@ define private ?%Handler @pair.select(&const %Program ~p, &const %Hot ~s) {
 	; Arithmetic opcode 149 has a checked sequential successor.
 	&if icmp eq i8 ~s/op, 149 {
 		%op149 = load i8, ptr &addr(~p/frame/code/data[~s/next])
+		; Select indirect register stores after pointer or value arithmetic.
+		&if icmp eq i8 %op149, 120 { &ret @pair.add.store8 }
+		; Store the low halfword.
+		&if icmp eq i8 %op149, 121 { &ret @pair.add.store16 }
+		; Store the low word.
+		&if icmp eq i8 %op149, 122 { &ret @pair.add.store32 }
+		; Store the full register.
+		&if icmp eq i8 %op149, 123 { &ret @pair.add.store64 }
 		; Match add.eq.
 		&if icmp eq i8 %op149, 81 { &ret @pair.add.eq }
 		; Match add.ne.
@@ -539,6 +547,13 @@ define private ?%Handler @pair.select(&const %Program ~p, &const %Hot ~s) {
 		&if icmp eq i8 %op152, 174 { &ret @pair.shr.geu.reg }
 		&ret(none)
 	}
+	; A logical word shift followed by byte extraction is a common store sequence.
+	&if icmp eq i8 ~s/op, 198 {
+		%op198 = load i8, ptr &addr(~p/frame/code/data[~s/next])
+		; Only a byte store uses this combination.
+		&if icmp eq i8 %op198, 120 { &ret @pair.shr32.store8 }
+		&ret(none)
+	}
 	; Arithmetic opcode 200 has a checked sequential successor.
 	&if icmp eq i8 ~s/op, 200 {
 		%op200 = load i8, ptr &addr(~p/frame/code/data[~s/next])
@@ -550,23 +565,29 @@ define private ?%Handler @pair.select(&const %Program ~p, &const %Hot ~s) {
 }
 
 ; Pair operands are owned by the arithmetic slot. Independent entry at the
-; conditional still decodes, validates and prices its own instruction.
+; second PC still decodes, validates and prices its own instruction.
 define private void @pair.prepare(&const %Program ~p, &ref %Hot ~s) {
 	; A zero size leaves the ordinary handler and payload in force.
-	~s/branchSize = 0
+	~s/secondSize = 0
 	; Decode the second instruction only for supported opcode combinations.
 	&if %handler = @pair.select(~p, ~s) {
 		; Retain ordinary execution if the second instruction cannot be decoded.
 		&if %b = @instruction.decode(~p, ~s/next) {
 			%size = add i64 %b/skip, 1
 			%fall = add i64 ~s/next, %size
-			%target = select i1 &(icmp ult i8 %b/op, 170), i64 %b/y, i64 %b/x
-			; Invalid transfers keep the checked path and its gas priority.
-			&if !@branch.valid(~p, %target, %fall) { &ret }
-			~s/branchA = %b/a
-			~s/branchB = %b/b
-			~s/branchSize = trunc i64 %size to i8
-			~s/target = %target
+			; A store stays within the paid block. Validation guarantees its
+			; marked successor, which need not be a block entry.
+			&if icmp ult i8 &(sub i8 %b/op, 120), 4 {
+				~s/target = %fall
+			} &else {
+				%target = select i1 &(icmp ult i8 %b/op, 170), i64 %b/y, i64 %b/x
+				; Invalid transfers keep the checked path and its gas priority.
+				&if !@branch.valid(~p, %target, %fall) { &ret }
+				~s/target = %target
+			}
+			~s/secondA = %b/a
+			~s/secondB = %b/b
+			~s/secondSize = trunc i64 %size to i8
 			; The selected arithmetic rows never consume Y.
 			~s/y = %b/x
 			~s/handler = %handler
@@ -619,11 +640,13 @@ define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
 ; Initialize static successor tags before calling the handler.
 ; A dynamic destination gains its guard at the first successful resolution.
 define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
-	; A paired handler dispatches only to the conditional's two successors.
+	; Paired stores have one successor. A conditional can also jump elsewhere.
 	; A stop at its interior PC resumes through the ordinary checked fetch.
-	&if icmp ne i8 ~s/branchSize, 0 {
-		@thread.guard(%table, ~s/target, %len)
-		@thread.guard(%table, &(add i64 ~s/next, &(zext i8 ~s/branchSize to i64)), %len)
+	&if icmp ne i8 ~s/secondSize, 0 {
+		%fall = add i64 ~s/next, &(zext i8 ~s/secondSize to i64)
+		@thread.guard(%table, %fall, %len)
+		; A distinct branch target needs its own readable tag.
+		&if icmp ne i64 ~s/target, %fall { @thread.guard(%table, ~s/target, %len) }
 		&ret
 	}
 	; Every nonterminator has a successor by program validation. Conditional
@@ -1419,6 +1442,68 @@ define private %Reason @thread.sum(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot 
 	ret i8 %r
 }
 
+; Execute two paid instructions with one dispatch. The final ABI arguments
+; carry a constant store row and arithmetic selector through the tail call.
+define private %Reason @pair.store(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %row, i1 %shift) alwaysinline {
+	; Commit the arithmetic before reading either store operand.
+	&if %shift {
+		%word = call i64 @binary.inline(i8 198, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
+		~m/regs[~s/d] = %word
+	} &else {
+		%sum = call i64 @binary.inline(i8 149, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
+		~m/regs[~s/a] = %sum
+	}
+	; With no second attempt the store resumes independently at its own PC.
+	&if icmp eq i64 %remaining, 0 { &ret @thread.pause(~t, ~m, 0, ~s/next, false) }
+	%left = sub i64 %remaining, 1
+	%addr = add i64 ~m/regs[~s/secondB], ~s/y
+	; The selected width uses the same checked store as a standalone step.
+	&if %write = @store.scalar(~t/ram[0], %addr, &(trunc i64 %row to i8), ~m/regs[~s/secondA]) {
+		; A failed store consumes the attempt and keeps the arithmetic result.
+		&if icmp ne i8 %write/reason, &Reason::Continue {
+			&ret @thread.fault(~t, ~m, ~s/next, %left, %write)
+		}
+	} &else { unreachable }
+	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %left, i64 ~s/target, i1 false)
+	ret i8 %r
+}
+
+; Combine add with a 8-bit store.
+define private %Reason @pair.add.store8(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @pair.store(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 0, i1 false)
+	ret i8 %r
+}
+
+; Combine add with a 16-bit store.
+define private %Reason @pair.add.store16(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @pair.store(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 1, i1 false)
+	ret i8 %r
+}
+
+; Combine add with a 32-bit store.
+define private %Reason @pair.add.store32(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @pair.store(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 2, i1 false)
+	ret i8 %r
+}
+
+; Combine add with a 64-bit store.
+define private %Reason @pair.add.store64(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @pair.store(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 3, i1 false)
+	ret i8 %r
+}
+
+; Combine shr32 with a 8-bit store.
+define private %Reason @pair.shr32.store8(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @pair.store(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 0, i1 true)
+	ret i8 %r
+}
+
 ; Constant opcodes fold the shared arithmetic and predicate equations.
 ; Read all arithmetic operands before writing, then read the live predicate.
 ; The forwarded sequential PC names the conditional if its attempt must wait.
@@ -1434,9 +1519,9 @@ define private i64 @pair.execute(&ref %Machine ~m, &const %Hot ~s, i64 %remainin
 	}
 	; The first attempt has already been counted by the dispatcher.
 	&if icmp eq i64 %remaining, 0 { &ret %seq }
-	%rhs = select i1 &(icmp ult i8 %branch, 170), i64 ~s/y, i64 ~m/regs[~s/branchB]
-	%take = call i1 @taken(i8 %branch, i64 ~m/regs[~s/branchA], i64 %rhs)
-	%fall = add i64 %seq, &(zext i8 ~s/branchSize to i64)
+	%rhs = select i1 &(icmp ult i8 %branch, 170), i64 ~s/y, i64 ~m/regs[~s/secondB]
+	%take = call i1 @taken(i8 %branch, i64 ~m/regs[~s/secondA], i64 %rhs)
+	%fall = add i64 %seq, &(zext i8 ~s/secondSize to i64)
 	&ret select i1 %take, i64 ~s/target, i64 %fall
 }
 

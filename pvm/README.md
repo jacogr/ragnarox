@@ -512,6 +512,13 @@ still uses its own slot and the ordinary containing-block charge.
 
 Both branch destinations must be valid before selecting a pair. Invalid
 destinations retain separate execution and the usual panic and gas rules.
+
+The same slot can hold a 64-bit immediate add followed by an indirect
+register store, or a logical word shift followed by a byte store. These
+instructions share a block charge. The store reads the updated registers
+and consumes a separate attempt. A fault leaves the arithmetic result
+intact and reports the store PC, so retry executes only the store.
+
 Filling a slot also establishes a readable PC tag for each possible static
 successor. For a successor with no published slot the tag is set to −1.
 A published slot keeps its full PC even if the successor shares its index.
