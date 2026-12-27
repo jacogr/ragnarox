@@ -62,19 +62,35 @@ def summary(data):
              f"Commit `{data['revision']}`, {data['compiler']}.",
              "Elapsed microseconds per invocation. Ratios above 1 mean Ragnaröx took longer.",
              "Cold includes admission. Reused calls restore guest state before execution.", "",
-             "| Case | Cold RX | Cold Parity | RX/Parity | Reused RX | Reused Parity | RX/Parity |",
+             "### Synthetic programs", ""]
+    lines.extend(rows(data))
+    # Older saved reports contain just the eleven synthetic cases.
+    if "guests" in data:
+        lines.extend(["", "### Compiled guests", ""])
+        lines.extend(rows(data["guests"]))
+    return "\n".join(lines) + "\n"
+
+
+def rows(data):
+    """Apply identical cold and reused windows to both workload groups."""
+    met = [0, 0]
+    lines = ["| Case | Cold RX | Cold Parity | RX/Parity | Reused RX | Reused Parity | RX/Parity |",
              "|---|---:|---:|---:|---:|---:|---:|"]
     # Keep workload ratios separate because their operation counts differ.
     for case in data["cases"]:
         cells = [case]
         # Compare cold calls separately and exclude all three warmups from reuse.
-        for window in (slice(0, 1), slice(3, 13)):
+        for index, window in enumerate((slice(0, 1), slice(3, 13))):
             rx, parity = [
                 statistics.median(statistics.median(s["wall_ns"] for s in r[key][case][window])
                                   for r in data["rounds"]) for key in ("rx", "parity")]
+            # Compare unrounded medians so small misses cannot count as ties.
+            met[index] += int(rx <= parity)
             cells.extend([f"{rx / 1000:.3f}", f"{parity / 1000:.3f}", f"{rx / parity:.2f}×"])
         lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines) + "\n"
+    total = len(data["cases"])
+    lines.extend(["", f"At or faster than Parity in {met[0]}/{total} cold and {met[1]}/{total} reused cases."])
+    return lines
 
 
 # Identify the runner even on ARM systems without an x86-style model name.
@@ -92,6 +108,8 @@ def cpu_model():
 
 # Build once and publish the comparison only after every process succeeds.
 def main():
+    import guests
+
     OUT.mkdir(parents=True, exist_ok=True)
     report = OUT / "results.json"
     table = OUT / "summary.md"
@@ -103,7 +121,7 @@ def main():
     # Reject dropped or duplicated workloads even if both engines agree.
     if len(cases) != 11 or len(set(cases)) != 11:
         raise ValueError("expected eleven distinct PVMBEN01 cases")
-    data = dict(schema=1, revision=output("git", "rev-parse", "HEAD"),
+    data = dict(schema=2, revision=output("git", "rev-parse", "HEAD"),
                 dirty=bool(output("git", "status", "--porcelain")),
                 os=platform.system(), arch=platform.machine(), compiler=output(compiler, "--version"),
                 cpu=cpu_model(), cargo=output("cargo", "--version"),
@@ -119,6 +137,7 @@ def main():
     for i in range(ROUNDS):
         order = ["rx", "parity"] if i % 2 == 0 else ["parity", "rx"]
         data["rounds"].append({key: measure(binary, key, cases) for key in order})
+    data["guests"] = guests.measure(compiler, HERE, OUT, data["polkavm"])
     text = summary(data)
     report.write_text(json.dumps(data, indent=2) + "\n")
     table.write_text(text)
