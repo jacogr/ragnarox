@@ -78,6 +78,12 @@ def summary(data):
     return "\n".join(lines) + "\n"
 
 
+def elapsed(data, engine, case, window):
+    """Take a median within each process, then across processes."""
+    return statistics.median(statistics.median(s["wall_ns"] for s in r[engine][case][window])
+                             for r in data["rounds"])
+
+
 def rows(data):
     """Apply identical cold and reused windows to both workload groups."""
     lines = ["| Case | Cold RX | Cold PolkaVM | RX/PolkaVM | Reused RX | Reused PolkaVM | RX/PolkaVM |",
@@ -87,9 +93,7 @@ def rows(data):
         cells = [case]
         # Compare cold calls separately and exclude all three warmups from reuse.
         for window in (slice(0, 1), slice(3, 13)):
-            rx, polkavm = [
-                statistics.median(statistics.median(s["wall_ns"] for s in r[key][case][window])
-                                  for r in data["rounds"]) for key in ("rx", "polkavm")]
+            rx, polkavm = [elapsed(data, key, case, window) for key in ("rx", "polkavm")]
             cells.extend([f"{rx / 1000:.3f}", f"{polkavm / 1000:.3f}", f"{rx / polkavm:.2f}×"])
         lines.append("| " + " | ".join(cells) + " |")
     return lines
@@ -110,20 +114,23 @@ def cpu_model():
 
 # Build once and publish the comparison only after every process succeeds.
 def main():
-    import guests
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=OUTPUTS, default="bounded",
                         help="Ragnaröx public execution mode (default bounded)")
     mode = parser.parse_args().mode
-    out = OUTPUTS[mode]
+    run(mode, OUTPUTS[mode], os.environ.get("XLLC", "build/xllc"))
+
+
+def run(mode, out, compiler):
+    """Run the same checked suite with a caller-selected compiler and output directory."""
+    import guests
+
     out.mkdir(parents=True, exist_ok=True)
     report = out / "results.json"
     table = out / "summary.md"
     # Never present a stale successful run after a build or validation failure.
     for path in (report, table):
         path.unlink(missing_ok=True)
-    compiler = os.environ.get("XLLC", "build/xllc")
     cases = [line.split()[0] for line in FIXTURE.read_text().splitlines() if not line.startswith("#")]
     # Reject dropped or duplicated workloads even if both engines agree.
     if len(cases) != 11 or len(set(cases)) != 11:

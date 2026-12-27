@@ -150,6 +150,26 @@ Read cold and reused results separately for each architecture. Ratios above
 1 help identify where to investigate invocation costs. Repeat measurements
 when differences are small or results vary across runs.
 
+## Manual optimization comparison
+
+Run **Compare PVM optimization levels** on `master`. Each Linux job runs
+the full gas-only suite at `-O2` and then `-O3` on one runner. The regular
+push series stays at `-O2`. Keep these results separate from that series.
+
+The [launcher](level_compiler.py) selects the level for the same bridge
+tests and objects. It checks the Clang command emitted by xllc. A fresh
+Cargo target supplies release flags for PolkaVM. The second pass reuses
+that target. Both passes check that Cargo links the correct guest and
+synthetic objects and uses `-C opt-level=3` for the release examples.
+Matching level numbers across compilers do not imply identical code.
+
+Each architecture artifact contains a summary and separate `O2/results.json`
+and `O3/results.json` files with tool versions, build evidence and raw
+samples for both interpreters. The table divides Ragnaröx elapsed time
+at O3 by elapsed time at O2 using the usual cold and reused windows.
+Runner load can change between passes. Each compiled guest has only one
+cold sample per level. There is no timing threshold.
+
 ## Manual DOOM initialization comparison
 
 Run [Compare DOOM initialization](../../.github/workflows/doom-init.yml)
