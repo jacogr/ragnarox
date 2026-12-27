@@ -194,7 +194,7 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 }
 
 ; The smallest code span that aliases slot zero. Static storage avoids a
-; large aggregate on the stack. Only the header, two opcodes and mask vary.
+; large aggregate on the stack. Only the header, selected instructions and mask vary.
 @collision.wire = private global [147463 x i8] zeroinitializer
 
 &test "prepared successor checks its full PC after a colliding handler replaces it" {
@@ -231,6 +231,35 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i8 %exit/reason, &Reason::Panic
 		&try icmp eq i64 %exit/gas, 0
 		&try icmp eq i64 ~budget, 0
+		~pass = add i64 ~pass, 1
+	}
+	; Reuse the same 16-byte spacing. Add 1 to r1 at PC zero, then
+	; branch at PC 16 to 131072 when r1 < 2 (offset 0x1fff0).
+	~wire[0][5] = 131
+	~wire[0][6] = 17
+	~wire[0][7] = 1
+	~wire[0][21] = 83
+	~wire[0][22] = 17
+	~wire[0][23] = 2
+	~wire[0][24] = 240
+	~wire[0][25] = 255
+	~wire[0][26] = 1
+	%paired = &try @program.validate(%blob)
+	@prepared.init(~s[0], %paired)
+	~pass = 0
+	; Each full run replaces the arithmetic slot with the destination trap.
+	&while icmp ult i64 ~pass, 2 {
+		~m = @machine.init(0, 1000)
+		~budget = 2
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+		&try icmp eq i64 ~m/pc, 131072
+		&try icmp eq i8 ~s[0]/slots[0]/branchSize, 16
+		~m = @machine.init(0, 1000)
+		~budget = 3
+		%end = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+		&try icmp eq i8 %end/reason, &Reason::Panic
+		&try icmp eq i64 ~m/regs[1], 1
+		&try icmp eq i64 ~s[0]/slots[0]/pc, 131072
 		~pass = add i64 ~pass, 1
 	}
 }
@@ -422,4 +451,214 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		}
 		~phase = add i64 ~phase, 1
 	}
+}
+
+&test "all prepared arithmetic and branch pairs match stepping at each budget boundary" {
+	; The two instructions start at 0 and 3. Both branch arms lead to traps.
+	~wire: [14 x i8] = c"\00\00\09\83\21\01\53\11\01\05\00\00\89\01"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 14)
+	~ops: [22 x i8] = c"\83\53\83\58\83\AD\84\51\8B\52\95\51\95\52\95\AB\98\AD\98\AE\C8\AA"
+	~s: ptr(%Prepared) = @prepared.storage
+	~ram: %Memory = zeroinitializer
+	~i: i64 = 0
+	; End the previous borrow before changing the two opcodes and operands.
+	&while icmp ult i64 ~i, 22 {
+		~wire[3] = ~ops[~i]
+		~wire[6] = ~ops[&(add i64 ~i, 1)]
+		; Compare the updated r1 to immediate 1 or to r3. Both target PC 8.
+		&if icmp ult i8 ~wire[6], 170 {
+			~wire[7] = 17
+			~wire[8] = 1
+			~wire[9] = 5
+		} &else {
+			~wire[7] = 49
+			~wire[8] = 5
+			~wire[9] = 0
+		}
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~input: i64 = -1
+		~taken: i1 = false
+		~fall: i1 = false
+		; Exercise both predicates, including writes that alias a source.
+		&while icmp sle i64 ~input, 4 {
+			~seed: %Machine = @machine.init(0, 1000)
+			~seed/regs[2] = ~input
+			~seed/regs[3] = 1
+			~oracle: %Machine = ~seed
+			~n: i64 = 0
+			; The two continuing steps must agree on every prefix.
+			&while icmp ule i64 ~n, 2 {
+				; Standalone steps decode each instruction independently.
+				&if icmp ne i64 ~n, 0 {
+					%step = @interpreter.step(%p, ~oracle, ~ram)
+					&try icmp eq i8 %step/reason, &Reason::Continue
+				}
+				~m: %Machine = ~seed
+				~budget: i64 = ~n
+				&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+				&try icmp eq i64 ~budget, 0
+				&try icmp eq i64 ~m/pc, ~oracle/pc
+				&try icmp eq i64 ~m/gas, ~oracle/gas
+				&try icmp eq i1 ~m/charged, ~oracle/charged
+				~r: i64 = 0
+				; Check all sources and destinations, including untouched registers.
+				&while icmp ult i64 ~r, 13 {
+					&try icmp eq i64 ~m/regs[~r], ~oracle/regs[~r]
+					~r = add i64 ~r, 1
+				}
+				~n = add i64 ~n, 1
+			}
+			; A fallback to separate handlers would also match the oracle.
+			&try icmp eq i8 ~s[0]/slots[0]/branchSize, 4
+			~taken = or i1 ~taken, &(icmp eq i64 ~oracle/pc, 8)
+			~fall = or i1 ~fall, &(icmp eq i64 ~oracle/pc, 7)
+			%terminal = @interpreter.step(%p, ~oracle, ~ram)
+			&try icmp eq i8 %terminal/reason, &Reason::Panic
+			~left: i64 = 3
+			%exit = &try @prepared.run(~s[0], ~seed, ~ram, ~left)
+			&try icmp eq i8 %exit/reason, &Reason::Panic
+			&try icmp eq i64 %exit/gas, ~oracle/gas
+			&try icmp eq i64 ~left, 0
+			~input = add i64 ~input, 1
+		}
+		&try and i1 ~taken, ~fall
+		~i = add i64 ~i, 2
+	}
+}
+
+&test "a paid branch resume and direct interior entry use different charge states" {
+	; r1 = r2 + 1. Branch to 8 if r1 differs from 1, otherwise trap at 7.
+	%p = &try @program.validate(&s"\00\00\09\95\21\01\52\11\01\05\00\00\89\01")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 1000)
+	~left: i64 = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i1 ~m/charged, true
+	%price = sub i64 1000, ~m/gas
+	; Resume at the branch with a changed register and no further gas.
+	~m/regs[1] = 9
+	~m/gas = 0
+	~left = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/pc, 8
+	&try icmp eq i1 ~m/charged, false
+	; Independent interior entry charges the whole block without the add.
+	~m = @machine.init(3, &(sub i64 %price, 1))
+	~left = 1
+	%low = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 %low/pc, 3
+	~m/gas = %price
+	~left = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/regs[1], 0
+	&try icmp eq i64 ~m/pc, 8
+	&try icmp eq i64 ~m/gas, 0
+	; An unpaid first block must not commit arithmetic.
+	~m = @machine.init(0, &(sub i64 %price, 1))
+	~left = 3
+	%first = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %first/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/regs[1], 0
+	&try icmp eq i64 ~left, 2
+	; Reaching the successor consumes the third attempt, even on a price hit.
+	~pass: i64 = 0
+	&while icmp ult i64 ~pass, 2 {
+		~m = @machine.init(0, %price)
+		~left = 3
+		%last = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i8 %last/reason, &Reason::OutOfGas
+		&try icmp eq i64 %last/pc, 7
+		&try icmp eq i64 ~m/regs[1], 1
+		&try icmp eq i64 ~left, 0
+		~pass = add i64 ~pass, 1
+	}
+}
+
+&test "paired rebind guards stale destinations and rejects an invalid untaken edge" {
+	; Two halts become two traps at the same PCs. The second branch uses
+	; a different immediate so the same arithmetic result changes arms.
+	~wire: [16 x i8] = c"\00\00\0B\95\21\01\52\11\01\06\32\04\32\04\89\02"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 16)
+	~s: ptr(%Prepared) = @prepared.storage
+	~ram: %Memory = zeroinitializer
+	%old = &try @program.validate(%blob)
+	@prepared.init(~s[0], %old)
+	~arm: i64 = 0
+	~m: %Machine = zeroinitializer
+	~left: i64 = 0
+	; Warm both halts through r4.
+	&while icmp ult i64 ~arm, 2 {
+		~m = @machine.init(0, 1000)
+		~m/regs[4] = 4294901760
+		~m/regs[2] = ~arm
+		~left = 3
+		%halt = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i8 %halt/reason, &Reason::Halt
+		~arm = add i64 ~arm, 1
+	}
+	~wire[8] = 2
+	~wire[10] = 0
+	~wire[12] = 0
+	%new = &try @program.validate(%blob)
+	@prepared.init(~s[0], %new)
+	~arm = 0
+	; A stale slot on either arm would halt through r4.
+	&while icmp ult i64 ~arm, 2 {
+		~m = @machine.init(0, 1000)
+		~m/regs[4] = 4294901760
+		~m/regs[2] = ~arm
+		~check: %Machine = ~m
+		~left = 2
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~check, ~ram, ~left)
+		%expected = select i1 &(icmp eq i64 ~arm, 0), i64 9, i64 7
+		&try icmp eq i64 ~check/pc, %expected
+		~left = 3
+		%trap = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i8 %trap/reason, &Reason::Panic
+		&try icmp eq i64 ~left, 0
+		&try icmp eq i8 ~s[0]/slots[0]/branchSize, 4
+		~arm = add i64 ~arm, 1
+	}
+	; Retarget into the branch operand. Equality would pick fallthrough.
+	~wire[9] = 1
+	%invalid = &try @program.validate(%blob)
+	@prepared.init(~s[0], %invalid)
+	~m = @machine.init(0, 1000)
+	~m/regs[2] = 1
+	~left = 2
+	%bad = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %bad/reason, &Reason::Panic
+	&try icmp eq i64 ~m/regs[1], 2
+	&try icmp eq i8 ~s[0]/slots[0]/branchSize, 0
+	&try icmp eq i64 ~left, 0
+}
+
+&test "a paired back edge reads its updated right operand and pays for each circuit" {
+	; Increment r2 and branch back three bytes while r1 differs from r2.
+	%p = &try @program.validate(&s"\00\00\07\95\22\01\AB\21\FD\00\49")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 3
+	~oracle: %Machine = ~m
+	~left: i64 = 6
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/regs[2], 3
+	&try icmp eq i64 ~m/pc, 6
+	&try icmp eq i1 ~m/charged, false
+	~n: i64 = 0
+	; Independently debit each block with separate arithmetic and branch steps.
+	&while icmp ult i64 ~n, 6 {
+		%step = @interpreter.step(%p, ~oracle, ~ram)
+		&try icmp eq i8 %step/reason, &Reason::Continue
+		~n = add i64 ~n, 1
+	}
+	&try icmp eq i64 ~m/gas, ~oracle/gas
+	&try icmp eq i64 ~m/pc, ~oracle/pc
 }

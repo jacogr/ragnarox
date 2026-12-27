@@ -497,6 +497,17 @@ handlers specialize the same equations as the single-step implementation.
 Common indirect loads and stores select their scalar width at fill time.
 Each attempt still reads the live base and checks memory permissions.
 
+For eleven common combinations of arithmetic followed by a conditional
+branch, one prepared handler can execute both instructions. The arithmetic
+slot stores the branch operands by value and keeps its 64-byte layout.
+The handler commits the arithmetic first. If the budget ends there, the
+machine stops at the branch with the block already paid. Otherwise the
+branch consumes its own attempt and reads the updated registers. Only a
+further attempt can charge the destination. Direct entry at the branch
+still uses its own slot and the ordinary containing-block charge.
+
+Both branch destinations must be valid before selecting a pair. Invalid
+destinations retain separate execution and the usual panic and gas rules.
 Filling a slot also establishes a readable PC tag for each possible static
 successor. For a successor with no published slot the tag is set to −1.
 A published slot keeps its full PC even if the successor shares its index.
