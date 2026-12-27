@@ -424,7 +424,20 @@ opcodes with a following trap. This accounts for 85 register mutations,
 - Host suspension returns the causing PC. Process the host reply before
   continuing. Halt and panic reset PC and charge status at this boundary.
 
-The runner does not cache prices or retain the program, machine or RAM.
+Each `@interpreter.run` or `@host.run` call starts with an empty two-entry
+price table (32 bytes of local storage). Its lifetime binds it to one
+immutable program. Each entry holds an exact block start plus one and its
+gas price. Zero marks an unused key. A miss finds the containing block,
+calls the uncached `@gas.block` scheduler and replaces the oldest entry.
+Hits still require the full gas check and debit. Alternating blocks fit,
+while a loop over three distinct blocks can miss on every entry.
+
+The host runner keeps the table across callbacks. Returning to the caller
+discards it, including on faults and step limits. The machine's charged
+flag still prevents a second debit on a paid continuation. A separate
+`@interpreter.step` has no prior prices. The runners retain no program,
+machine or RAM references after returning.
+
 The budget bounds instruction attempts. Pricing a long block still visits
 the entire block before the first instruction executes. Entering an
 uncharged interior PC also scans backward to the block start. To bound

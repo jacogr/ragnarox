@@ -15,27 +15,47 @@
 &import <rx-pvm:registers> { @registers.apply }
 &import <rx-pvm:scalar> { @scalar.apply }
 
-; The caller has established a marked entry. Even an interior entry pays
-; for the entire containing block. PC zero is always a block start.
-define private i1 @charge(%Program %program, &ref %Machine ~m) {
-	; A fault retry or mid-block continuation has already paid.
-	&if ~m/charged { &ret true }
-	~start: i64 = ~m/pc
-	; Search backwards only when entering an uncharged block.
+; Two exact block starts cover self-loops and alternating blocks. Store
+; start + 1 so an empty entry cannot match PC zero. Valid PCs fit in 25 bits.
+; Each public run owns these four words for one immutable program only.
+%BlockPrices = &struct { newKey: i64, newGas: i64, oldKey: i64, oldGas: i64 }
+
+; Only marked instruction PCs reach this lookup. A known block start
+; needs neither a backward search nor another pipeline simulation.
+define private i64 @block.price(%Program %program, i64 %pc, &ref %BlockPrices ~prices) {
+	%key = add i64 %pc, 1
+	; Prefer the most recently inserted start for a single-block loop.
+	&if icmp eq i64 %key, ~prices/newKey { &ret ~prices/newGas }
+	; Alternating blocks can reuse both entries without moving either.
+	&if icmp eq i64 %key, ~prices/oldKey { &ret ~prices/oldGas }
+	~start: i64 = %pc
+	; A fresh invocation may begin inside a block. Charge the whole block.
 	&while icmp ne i64 ~start, 0 {
-		; The nearest block start at or before this PC determines the price.
+		; Zero is always a block start. Otherwise use the nearest preceding boundary.
 		&if @program.block(%program, ~start) { &break }
 		~start = sub i64 ~start, 1
 	}
-	; Every validated block has a terminating instruction and a price.
+	; Insert the true start only after the uncached scheduler returns a price.
 	&if %price = @gas.block(%program, ~start) {
-		; Insufficient gas leaves the balance and charge flag unchanged.
-		&if icmp ult i64 ~m/gas, %price/gas { &ret false }
-		~m/gas = sub i64 ~m/gas, %price/gas
-		~m/charged = true
-		&ret true
+		~prices/oldKey = ~prices/newKey
+		~prices/oldGas = ~prices/newGas
+		~prices/newKey = add i64 ~start, 1
+		~prices/newGas = %price/gas
+		&ret %price/gas
 	}
 	unreachable
+}
+
+; Price reuse never substitutes for the architectural charge flag.
+define private i1 @charge(%Program %program, &ref %Machine ~m, &ref %BlockPrices ~prices) {
+	; A fault retry or mid-block continuation has already paid.
+	&if ~m/charged { &ret true }
+	%gas = @block.price(%program, ~m/pc, ~prices)
+	; Even a repeated entry must have enough gas before mutating state.
+	&if icmp ult i64 ~m/gas, %gas { &ret false }
+	~m/gas = sub i64 ~m/gas, %gas
+	~m/charged = true
+	&ret true
 }
 
 ; Delegate PC changes to the control handler. Scalar and register effects
@@ -62,10 +82,17 @@ define private %Step @execute(%Program %program, &ref %Machine ~m,
 ; Execute at most one instruction. Observe the single-step successor PC
 ; here, before outer invocation normalization or host suspension.
 define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory ~ram) {
+	~prices: %BlockPrices = zeroinitializer
+	&ret @step(%program, ~m, ~ram, ~prices)
+}
+
+; Step within the lifetime of a single program's invocation.
+define private %Step @step(%Program %program, &ref %Machine ~m, &ref %Memory ~ram,
+		&ref %BlockPrices ~prices) {
 	; An invalid entry fails deblob before computing a charge.
 	&if %i = @instruction.decode(%program, ~m/pc) {
 		; Gas takes priority over all instruction and memory exceptions.
-		&if !@charge(%program, ~m) { &ret @step.result(&Reason::OutOfGas, 0) }
+		&if !@charge(%program, ~m, ~prices) { &ret @step.result(&Reason::OutOfGas, 0) }
 		%s = @execute(%program, ~m, ~ram, %i)
 		; A successful terminator always requires a fresh charge, even
 		; when it targets its own block. The current host opcode is outside T.
@@ -81,11 +108,20 @@ define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory
 ; machine state and is never translated to a protocol exit.
 define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining) {
+	~prices: %BlockPrices = zeroinitializer
+	%result = &try @interpreter.resume(%program, ~m, ~ram, ~remaining, ~prices)
+	&ret %result
+}
+
+; Internal continuation for the interpreter and host loops. Both keep
+; the same immutable program for the entire lifetime of prices.
+define internal !(%Limit)%Invocation @interpreter.resume(%Program %program, &ref %Machine ~m,
+		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices) {
 	; A zero budget makes no attempt, including no gas charge.
 	&while icmp ne i64 ~remaining, 0 {
 		~remaining = sub i64 ~remaining, 1
 		~cause: i64 = ~m/pc
-		%s = @interpreter.step(%program, ~m, ~ram)
+		%s = @step(%program, ~m, ~ram, ~prices)
 		; Outer Psi suspends at the host instruction, not its successor.
 		&if icmp eq i8 %s/reason, &Reason::Host { ~m/pc = ~cause }
 		; Continue is the only reason with no outer result.
