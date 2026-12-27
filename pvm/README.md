@@ -496,11 +496,6 @@ dynamic jumps retain the ordinary control checks. Arithmetic and branch
 handlers specialize the same equations as the single-step implementation.
 Common indirect loads and stores select their scalar width at fill time.
 Each attempt still reads the live base and checks memory permissions.
-For an access within one page, these prepared handlers can use either
-of the two current page hints. A miss, a denied permission or a crossing
-transfers the uncommitted access to the full scalar handler. It completes
-the same attempt at the original PC with the existing block charge. A
-fault still requires a separate attempt after the caller repairs the page.
 
 For eleven common combinations of arithmetic followed by a conditional
 branch, one prepared handler can execute both instructions. The arithmetic
