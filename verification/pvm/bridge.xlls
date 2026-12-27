@@ -11,10 +11,10 @@
 &import <rx-pvm:interpreter> { @interpreter.run }
 
 ; Replay through interrupt N from a fresh machine. Rust lends disjoint live
-; buffers for the wire, 13 seed words, 18 output words and 8192 output bytes.
+; buffers for the wire, 13 seed words, 18 output words and 8192 in/out bytes.
 ; Return 0 for rejection, the page image length for a snapshot and -1 for a broken fixture.
 define i64 @rx_probe(ptr(&const i8) %wire, i64 %len, ptr(&const i64) %seed,
-		i64 %gas, i64 %event, ptr(i64) %out, ptr(i8) %bytes) {
+		i64 %gas, i64 %event, i64 %frozen, ptr(i64) %out, ptr(i8) %bytes) {
 	; Admission must precede all cost or instruction queries.
 	&if %p = @program.validate(&(@slice.from(%wire, %len))) {
 		; Admission-only witnesses have no reference execution.
@@ -27,8 +27,20 @@ define i64 @rx_probe(ptr(&const i8) %wire, i64 %len, ptr(&const i64) %seed,
 		}
 		~slots: [2 x %Page]
 		~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 2)))
-		; Only the lower page exists until the scripted repair.
+		; Start with the lower writable page for every execution.
 		&if @memory.map(~ram, 65536, &Access::Write) {} &else %err { &ret -1 }
+		; Frozen fixtures start with two pages of caller-supplied data.
+		&if icmp ne i64 %frozen, 0 {
+			; The fixed pool has exactly one remaining slot.
+			&if @memory.map(~ram, 69632, &Access::Write) {} &else %upper { &ret -1 }
+			~offset: i64 = 0
+			; The empty pool allocated the two pages in address order.
+			&while icmp ult i64 ~offset, 4096 {
+				~slots[0]/bytes[~offset] = %bytes[~offset]
+				~slots[1]/bytes[~offset] = %bytes[&(add i64 ~offset, 4096)]
+				~offset = add i64 ~offset, 1
+			}
+		}
 		~m: %Machine = @machine.init(0, %gas)
 		~i: i64 = 0
 		; Seed all registers including aliases and unused operands.
@@ -36,7 +48,8 @@ define i64 @rx_probe(ptr(&const i8) %wire, i64 %len, ptr(&const i64) %seed,
 			~m/regs[~i] = %seed[~i]
 			~i = add i64 ~i, 1
 		}
-		~remaining: i64 = 32
+		; A frozen back edge can consume the whole 512-gas budget.
+		~remaining: i64 = select i1 &(icmp ne i64 %frozen, 0), i64 1024, i64 32
 		~n: i64 = 0
 		; Limit replay independently of gas and the reference runner.
 		&while icmp ule i64 ~n, %event {

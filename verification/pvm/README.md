@@ -27,7 +27,7 @@ provides the JamV1 interpreter, dynamic 4096-byte pages, synchronous metering
 and the full L2-hit cost model. Backend selection is checked at runtime.
 The [vendored paper](../../vendor/graypaper/text/pvm.tex) governs local behavior.
 
-All wires in [main.rs](reference/src/main.rs) are raw code-and-jump-table
+The fixed wires in [main.rs](reference/src/main.rs) are raw code-and-jump-table
 sections. The four one-opcode admission cases check trap, reserved byte 255,
 final fallthrough and final conditional 170. The last two must pass local
 validation and fail reference module validation (GP-PVM-004). A module
@@ -50,19 +50,48 @@ sequence with the command above. Mismatch diagnostics include the wire,
 initial registers, gas and event number for execution comparisons.
 
 Each reference instance stays live. The bridge replays a prefix from the
-same initial values for each snapshot, with at most 32 attempts, two pages
-and three interrupts. The reference has straight-line programs of at most
-three instructions and at most 1000 initial gas. Compare first-block price,
+same initial values for each snapshot, with at most 32 attempts (1024 for frozen
+programs), two pages and three interrupts. The reference runs with at
+most 1000 initial gas. Only the frozen loop has a back edge. Its two
+blocks have positive prices and the initial balance is 512. Compare first-block price,
 interrupt sequence and detail, remaining gas, PC, all 13 registers, mapped
 extent and every mapped byte before each reply and on exit. Halt and panic
 use outer Psi PC zero. The reference's internal charge flag and scheduler
 state have no public equivalents. Retry gas checks the effect of retaining
 a charge. Backend-specific next-PC bookkeeping is observed via resumption.
 
+## Frozen conformance cases
+
+[corpus.rs](reference/src/corpus.rs) encodes all ten PVMFUZ01 snapshots from
+[Ragnarök's curated replay set](https://github.com/jacogr/ragnarok/tree/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm-upstream-fuzz).
+The [SHA-256 inventory](https://github.com/jacogr/ragnarok/blob/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm_upstream_fuzz.fixture.json)
+was checked during extraction. The original observations used PolkaVM
+69e5b87c9888bc4f94cabdadc9661cf68a1bfbfa. The current comparison also
+requires the live pinned interpreter to agree. No fixture download is
+needed at runtime.
+
+To reproduce the extraction, pair suffixes `-0.bin` and `-1.bin` for fault,
+halt, loop-gas, mapped-store and trap-register. Read little-endian wire
+length at byte 8 (4 bytes), initial gas at 12, tag at 20 (one byte),
+remaining gas at 21, raw PC at 29 (all ones means absent) and fault page
+at 37 (4 bytes). Tags 1 through 4 denote insufficient gas, trap, halt and
+fault. The two 13-word register sets start at 41 and 145. The wire begins
+at 249 and two 8192-byte images follow. Each word is eight bytes.
+Both pages start writable with byte i equal to (17i + 3) modulo 256.
+Encode changed bytes and registers as sparse replacements and check the
+entire reconstructed result. The historical PC checks the live reference
+before terminal normalization. The frozen fault ends without a repair.
+
+The [admission matrix](https://github.com/jacogr/ragnarok/blob/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/reference/polkavm_memory/src/bin/validation.rs)
+adds 22 final opcodes × 3 operand lengths × 2 reachability conditions.
+All 132 are locally valid. Only trap and the four unconditional jumps pass
+reference admission in every permutation. The other 102 differences are
+GP-PVM-004, in addition to the two single-opcode examples.
+
 ## Limits
 
 See the [discrepancy register](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md)
-and [local decisions](../../pvm/README.md). Apart from the two explicit
+and [local decisions](../../pvm/README.md). Apart from the explicit
 admission differences, there is no mismatch allowance. The generated D
 byte exercises low-nibble decoding (009). Excluded domains include wrapping
 and final-page accesses (001/002), negative branch pricing (003), zero-width
@@ -71,4 +100,7 @@ gas above signed i64 (010). The paper now bounds table width, count and
 code size (005/007). Large boundary allocations are outside this run.
 Protocol state (011), standard image loading, host-specific services,
 other ISAs, JITs and upstream fuzz targets are outside this comparison.
-This initial lane does not claim full ISA or external corpus conformance.
+These curated cases do not establish full ISA conformance. The
+[JAM test vectors](https://github.com/w3f/jamtestvectors/tree/1dc503af37ae8ecc7b6e24a393f6102801c0c80c)
+contain no standalone PVM suite at that revision. Their state transitions
+and traces require protocol services outside this interpreter.
