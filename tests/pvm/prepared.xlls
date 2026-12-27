@@ -2,6 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
+&import <rx-pvm:regions> { %Regions, @regions.reset }
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run, @interpreter.step }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
 &import <rx-pvm:machine> {
@@ -843,5 +844,45 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i1 ~actual/charged, ~oracle/charged
 		&try icmp eq i64 ~actual/gas, ~oracle/gas
 		~n = add i64 ~n, 1
+	}
+}
+
+&test "prepared scalar dispatch follows the supplied memory across invocations" {
+	; Load a byte into r1 through r2 and stop before the trap.
+	%p = &try @program.validate(&s"\00\00\03\7C\21\00\05")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~sparse: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~sparse, 65536, &Access::Write)
+	~pages[0]/bytes[0] = 17
+	~pool: [4096 x i8]
+	~regions: %Regions = zeroinitializer
+	~regions/ro/base = 65536
+	~regions/ro/size = 4096
+	~regions/ro/source = &s"X"
+	~regions/rw/base = 131072
+	~regions/rw/size = 4096
+	~regions/stack/base = 262144
+	&try @regions.reset(~regions, &(@slice.from(&addr(~pool[0]), 4096)))
+	~fixed: %Memory = zeroinitializer
+	~fixed/regions = &addr(~regions)
+	~pass: i64 = 0
+	; Repeat both kinds with the same instruction and guest address.
+	&while icmp ult i64 ~pass, 4 {
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[2] = 65536
+		~left: i64 = 1
+		%standard = icmp ne i64 &(and i64 ~pass, 1), 0
+		; Both invocations must read the live memory through the same owner.
+		&if %standard {
+			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~fixed, ~left)
+		} &else {
+			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~sparse, ~left)
+		}
+		&try icmp eq i64 ~m/regs[1], &(select i1 %standard, i64 88, i64 17)
+		&try icmp eq i64 ~m/pc, 2
+		&try icmp eq i64 ~left, 0
+		~pass = add i64 ~pass, 1
 	}
 }
