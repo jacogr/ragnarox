@@ -1,0 +1,230 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix C, Common Terms
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L5-L123
+; Synthetic tuple schema for composition, independent of JAM domain layouts.
+; (none, optional u16, choice, rows, u8)
+; Choice tag 0 carries a Boolean, tag 2 a natural. Tag 1 is unassigned.
+; Rows are a variable sequence of up to two blobs of up to two bytes each.
+; The final u8 follows the nested field and has no length prefix.
+
+&import <codecs:discriminator> { @bool.read, @bool.write, @tag.read, @tag.write }
+&import <codecs:bytes> { @bytes.read.variable, @bytes.write.variable, @bytes.write.fixed }
+&import <codecs:sequence> {
+	@sequence.read.variable, @sequence.write.variable
+}
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <codecs:natural> { @natural.read, @natural.write }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+%Message = &struct {
+	present: i1, optional: i64,
+	tag: i64, flag: i1, number: i64,
+	rows: %Slice(%Bytes), trailer: i64
+}
+
+; Each row borrows its bytes from the original message.
+define private i1 @row.read(&ref %Reader ~r, &ref %Bytes ~slot) {
+	; Publish only a complete bounded row.
+	&if %row = @bytes.read.variable(~r, 2) {
+		~slot = %row
+		&ret true
+	}
+	; A bad inner discriminator or short row rejects the outer sequence.
+	&ret false
+}
+
+; Prefix the length of one row independently of the outer count.
+define private i1 @row.write(&ref %Writer ~w, &const %Bytes ~row) {
+	&ret @bytes.write.variable(~w, 2, ~row)
+}
+
+; Commit only a full tuple. Keep the input and disjoint row slots alive for
+; the returned message. Slots are scratch and may change on failure.
+define private ?%Message @message.read(&ref %Reader ~reader, %Slice(%Bytes) %slots) {
+	~r: %Reader = ~reader
+	~m: %Message = zeroinitializer
+	; Bare none takes no bytes. The first octet belongs to the optional.
+	%present = &try @bool.read(~r)
+	~m/present = %present
+	; An absent optional omits the entire u16.
+	&if %present {
+		%value = &try @fixed.read(~r, 2)
+		~m/optional = %value
+	}
+	; Bound the natural first, then check membership in the sparse schema.
+	%tag = &try @tag.read(~r, 2)
+	~m/tag = %tag
+	; Only tag zero has a Boolean payload.
+	&if icmp eq i64 %tag, 0 {
+		%flag = &try @bool.read(~r)
+		~m/flag = %flag
+	; The other defined variant carries a canonical natural.
+	} &else {
+		; Reject the unassigned tag before consuming its supposed payload.
+		&if icmp ne i64 %tag, 2 { &ret(none) }
+		%number = &try @natural.read(~r)
+		~m/number = %number
+	}
+	; Malformed nested fields and missing trailers discard the trial reader.
+	%rows = &try @sequence.read.variable(~r, 2, %slots, @row.read)
+	~m/rows = %rows
+	%trailer = &try @fixed.read(~r, 1)
+	~m/trailer = %trailer
+	~reader = ~r
+	&ret ~m
+}
+
+; An exact message must exhaust the supplied frame. Streaming reads need
+; no such check because another field can legitimately follow.
+define private ?%Message @message.exact(&ref %Reader ~reader, %Slice(%Bytes) %slots) {
+	~trial: %Reader = ~reader
+	%message = &try @message.read(~trial, %slots)
+	; Roll back even a complete tuple when the frame has trailing bytes.
+	&if icmp ne i64 ~trial/pos, ~trial/bytes/len { &ret(none) }
+	~reader = ~trial
+	&ret %message
+}
+
+; Stage up to 3 optional bytes, 10 choice bytes, 7 row bytes and 1 trailer.
+; A copied writer alone would still alias the final destination.
+define private i1 @message.write(&ref %Writer ~writer, %Message %m) {
+	~buf: [21 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 21)))
+	; Bare none emits nothing. Encode presence even when the u16 is absent.
+	&try @bool.write(~w, %m/present)
+	; A present optional always contributes two more bytes.
+	&if %m/present { &try @fixed.write(~w, 2, %m/optional) }
+	&try @tag.write(~w, 2, %m/tag)
+	; Select the payload using the same two tags as the reader.
+	&if icmp eq i64 %m/tag, 0 {
+		&try @bool.write(~w, %m/flag)
+	; A natural payload belongs only to tag two.
+	} &else {
+		; Reject an unassigned tag before writing any caller-visible bytes.
+		&try icmp eq i64 %m/tag, 2
+		&try @natural.write(~w, %m/number)
+	}
+	; Give the nested sequence its own disjoint scratch.
+	~tmp: [7 x i8] = zeroinitializer
+	%stage = @slice.from(&addr(~tmp[0]), 7)
+	%rows = @slice.from<&const %Bytes>(%m/rows/data, %m/rows/len)
+	&try @sequence.write.variable(~w, 2, %rows, %stage, @row.write)
+	&try @fixed.write(~w, 1, %m/trailer)
+	; The only write to the final buffer checks complete field capacity.
+	%field = @slice.from<&const i8>(&addr(~buf[0]), ~w/pos)
+	&ret @bytes.write.fixed(~writer, ~w/pos, %field)
+}
+
+; Each fixture starts with a guard so rollback is observable away from zero.
+define private i1 @message.vector(%Bytes %wire) {
+	~slots: [2 x %Bytes] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	~r: %Reader = @reader.from(%wire)
+	~r/pos = 1
+	~len: i64 = 1
+	; Every shorter input must fail without consuming the presence flag.
+	&while icmp ult i64 ~len, %wire/len {
+		~r/bytes/len = ~len
+		; Accepting a truncated tuple would publish incomplete rows.
+		&if %partial = @message.read(~r, %dst) { &ret false }
+		&try icmp eq i64 ~r/pos, 1
+		~len = add i64 ~len, 1
+	}
+	~r/bytes/len = %wire/len
+	~buf: [22 x i8] = c"!....................."
+	&try icmp ule i64 %wire/len, &countof(~buf)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %wire/len)))
+	~w/pos = 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 22)
+	; Reuse the complete borrowed message only after all truncated reads.
+	&if %message = @message.exact(~r, %dst) {
+		&try icmp eq i64 ~r/pos, %wire/len
+		~len = 1
+		; Every shorter output must leave even its unused backing bytes intact.
+		&while icmp ult i64 ~len, %wire/len {
+			~w/bytes/len = ~len
+			&try !@message.write(~w, %message)
+			&try icmp eq i64 ~w/pos, 1
+			&try @str.equal(%actual, &s"!.....................")
+			~len = add i64 ~len, 1
+		}
+		~w/bytes/len = %wire/len
+		&try @message.write(~w, %message)
+	; Reject a missing result for a complete literal.
+	} &else { &ret false }
+	&try icmp eq i64 ~w/pos, %wire/len
+	%written = @slice.from<&const i8>(&addr(~buf[0]), %wire/len)
+	&ret @str.equal(%written, %wire)
+}
+
+&test "all short prefixes fail for absent, present and maximum-size tuples" {
+	&try @message.vector(&s"!\00\00\01\00\42")
+	&try @message.vector(&s"!\01\34\12\02\80\80\02\02ab\00\FE")
+	&try @message.vector(&s"!\01\FF\FF\02\FF\FF\FF\FF\FF\FF\FF\FF\FF\02\02ab\02cd\FF")
+}
+
+&test "exact framing rejects a trailing byte while streaming leaves it available" {
+	~slots: [2 x %Bytes] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	~r: %Reader = @reader.from(&s"!\01\34\12\02\80\80\02\02ab\00\FE?")
+	~r/pos = 1
+	&try(none) @message.exact(~r, %dst)
+	&try icmp eq i64 ~r/pos, 1
+	%m = &try @message.read(~r, %dst)
+	&try icmp eq i1 %m/present, true
+	&try icmp eq i64 %m/optional, u0x1234
+	&try icmp eq i64 %m/tag, 2
+	&try icmp eq i64 %m/number, 128
+	&try icmp eq i64 %m/rows/len, 2
+	&try @str.equal(%m/rows/data[0], &s"ab")
+	&try @str.equal(%m/rows/data[1], &s"")
+	&try icmp eq i64 %m/trailer, 254
+	&try(success = 63) @fixed.read(~r, 1)
+	&try icmp eq i64 ~r/pos, ~r/bytes/len
+}
+
+; These inputs have bytes after the error, so truncation cannot explain rejection.
+define private i1 @message.reject(%Bytes %wire) {
+	~slots: [2 x %Bytes] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	~r: %Reader = @reader.from(%wire)
+	~r/pos = 1
+	; A malformed field must not yield a streaming message.
+	&if %m = @message.read(~r, %dst) { &ret false }
+	&ret icmp eq i64 ~r/pos, 1
+}
+
+&test "reserved tags, invalid Boolean and malformed nested lengths roll back" {
+	&try @message.reject(&s"!\00\01\01\00X")
+	&try @message.reject(&s"!\00\03\01\00X")
+	&try @message.reject(&s"!\00\00\02\00X")
+	&try @message.reject(&s"!\00\00\01\03\00\00\00X")
+	&try @message.reject(&s"!\00\00\01\02\01a\03bcdX")
+	&try @message.reject(&s"!\00\00\01\02\01a\80\01bX")
+}
+
+&test "unknown choice, invalid last row and overflowing trailer preserve output" {
+	~buf: [22 x i8] = c"!....................."
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 22)))
+	~w/pos = 1
+	~m: %Message = zeroinitializer
+	~m/tag = 1
+	&try !@message.write(~w, ~m)
+	~m/tag = 0
+	~rows: [2 x %Bytes] = zeroinitializer
+	~rows[0] = &s"a"
+	~rows[1] = &s"bcd"
+	~m/rows = @slice.from(&addr(~rows[0]), 2)
+	&try !@message.write(~w, ~m)
+	~rows[1] = &s"bc"
+	~m/trailer = 256
+	&try !@message.write(~w, ~m)
+	&try icmp eq i64 ~w/pos, 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 22)
+	&try @str.equal(%actual, &s"!.....................")
+}
