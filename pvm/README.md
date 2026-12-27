@@ -497,8 +497,14 @@ handlers specialize the same equations as the single-step implementation.
 Common indirect loads and stores select their scalar width at fill time.
 Each attempt still reads the live base and checks memory permissions.
 
-A handler can tail-call the next one after checking the remaining budget,
-code bounds, validity bit and exact PC. A block transfer also requires a
+Filling a slot also establishes a readable PC tag for each possible static
+successor. For a successor with no published slot the tag is set to −1.
+A published slot keeps its full PC even if the successor shares its index.
+Replacing a slot preserves this guarantee until the program is rebound.
+Indirect transfers and caller-supplied entries still use the checked fetch.
+
+A handler can tail-call a static successor after checking the remaining
+budget and the exact PC tag. A block transfer also requires a
 known affordable price and a fresh debit. A miss returns to the ordinary
 fetch and charge logic without consuming the successor attempt. The caller
 owns the machine and RAM. The invocation frame holds all other live mutable
