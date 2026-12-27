@@ -462,17 +462,32 @@ separate owners.
 
 Use `@prepared.run(owner, machine, ram, remaining)` or
 `@host.prepared(owner, machine, ram, remaining, callback, context)` from
-`<rx-pvm:host>` for automatic replies. Both use the same execution loop as
-their ordinary counterparts. Only program data, decoded instructions and
-prices survive in the owner. Supply fresh machine state and RAM for a new
+`<rx-pvm:host>` for automatic replies. Both use the prepared interpreter. Only
+program data, decoded instructions, prices and handler pointers survive
+in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
 
 The owner holds 131,072 slots indexed by the low 17 PC bits, a 16 KiB
-bitmap, the validated view and the two-entry FIFO (8,405,096 bytes total
-on 64-bit targets). Binding clears the FIFO and only the bitmap words
-reachable by the new code, one word for up to 64 code bytes. Fetch checks
+bitmap, a 1 MiB handler table, the validated view and a two-entry FIFO
+(9,453,672 bytes total on 64-bit targets). Binding clears the FIFO and
+only the bitmap words reachable by the new code, one word for up to
+64 code bytes. Fetch checks
 the code length before consulting the bitmap. Growing the code clears
-newly reachable words too. No instruction payload needs initialization.
+newly reachable words too. No instruction payload or handler needs initialization.
+
+Each successful fill selects a typed handler. Direct jumps and explicit
+fallthrough can use a checked destination. Conditional branches require
+both destinations to be legal block starts. Invalid static transfers and
+dynamic jumps retain the ordinary control checks. Arithmetic handlers
+specialize the same equations as the single-step implementation.
+
+A handler can tail-call the next one after checking the remaining budget,
+code bounds, validity bit and exact PC. A block transfer also requires a
+known affordable price and a fresh debit. A miss returns to the ordinary
+fetch and charge logic without consuming the successor attempt. The caller
+owns the machine and RAM. The invocation frame holds all other live mutable
+state across tail calls. A stop restores the observable PC, charge status
+and remaining attempts before returning to the caller.
 
 ## Generic host calls
 
