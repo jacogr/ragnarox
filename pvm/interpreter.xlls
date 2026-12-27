@@ -96,7 +96,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 }
 %Thread = &struct {
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, machine: ptr(%Machine),
-	remaining: i64, detail: i64, cause: i64, checked: i1, target: i64, reason: %Reason
+	remaining: i64, detail: i64, cause: i64, checked: i1, reason: %Reason
 }
 
 ; Caller-owned storage. Allocate outside the stack, lend exclusively to
@@ -903,8 +903,7 @@ define private i64 @thread.pause(&ref %Thread ~t, i64 %pc) {
 
 ; A checked jump always lands on the first operation after its charge
 ; handler. Interior public entries use the directory and explicit header.
-define private i64 @thread.enter(&ref %Thread ~t, i64 %cell) {
-	~t/target = %cell
+define private i64 @thread.enter(i64 %cell) {
 	&ret sub i64 %cell, 1
 }
 
@@ -928,7 +927,7 @@ define private i64 @thread.bind(&ref %Thread ~t, i64 %pos, i1 %taken, i1 %branch
 			&if or i1 &(xor i1 %branch, true), &(icmp eq i32 %dest, %e[0]/next) {
 				%a[0]/y = trunc i64 %cell to i32
 			}
-			&ret @thread.enter(~t, %cell)
+			&ret @thread.enter(%cell)
 		}
 	}
 	&ret @thread.pause(~t, %pc)
@@ -939,27 +938,46 @@ define private i64 @thread.bind(&ref %Thread ~t, i64 %pos, i1 %taken, i1 %branch
 define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %cell, i1 %taken, i1 %branch) {
 	; A resolved transfer needs no PC lookup while another attempt is live.
 	&if and i1 &(icmp ne i64 %cell, 0), &(icmp ne i64 ~t/remaining, 0) {
-		&ret @thread.enter(~t, %cell)
+		&ret @thread.enter(%cell)
 	}
 	%r = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %taken, i1 %branch)
 	&ret %r
 }
 
-; Charge the containing block before its first attempted operation. A
-; successful charge and its operation share the same public attempt.
+; A short balance leaves gas untouched, even after a paid predecessor.
+define private i1 @thread.pay(&ref %Machine ~m, i64 %price) {
+	; A failed block entry must pay again on retry.
+	&if icmp ult i64 ~m/gas, %price {
+		~m/charged = false
+		&ret false
+	}
+	~m/gas = sub i64 ~m/gas, %price
+	~m/charged = true
+	&ret true
+}
+
+; Natural entry shares one attempt with the operation after the header.
 define private i64 @thread.debit(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
 	%m = ~t/machine
-	; A short balance consumes this attempt at the exact requested PC.
-	&if icmp ult i64 %m[0]/gas, %s[0]/x {
-		%m[0]/pc = zext i32 ~t/table/entries[~t/target]/pc to i64
-		%m[0]/charged = false
+	; Only a short balance needs the destination byte PC.
+	&if !@thread.pay(%m[0], ~t/table/hot[%pos]/x) {
+		%m[0]/pc = zext i32 ~t/table/entries[%pos]/next to i64
 		~t/reason = &Reason::OutOfGas
 		&ret 131071
 	}
-	%m[0]/gas = sub i64 %m[0]/gas, %s[0]/x
-	%m[0]/charged = true
-	&ret ~t/target
+	&ret add i64 %pos, 1
+}
+
+; Resolve arbitrary public entry without redirecting natural transfers.
+define private ?i64 @thread.start(&ref %Machine ~m, %Table %table, i64 %first) {
+	; A paid retry resumes at the requested operation.
+	&if ~m/charged { &ret %first }
+	%header = zext i32 %table/entries[%first]/debit to i64
+	; Block starts use the same charge handler as checked jumps.
+	&if icmp eq i64 %first, &(add i64 %header, 1) { &ret %header }
+	; A fresh interior entry pays the full price without running the prefix.
+	&if !@thread.pay(~m, %table/hot[%header]/x) { &ret(none) }
+	&ret %first
 }
 
 ; The caller already debited the first attempt. Only an admitted successor
@@ -1010,12 +1028,14 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~
 		~reason: %Reason = &Reason::Panic
 		; Only validated PCs can reach the handler table.
 		&if %first = @thread.fetch(~t/program[0], ~m/pc, %table) {
-			; A paid retry enters the operation directly. A fresh entry can
-			; name any marked instruction in the containing block.
-			~t/target = %first
-			%start = select i1 ~m/charged, i64 %first, i64 &(zext i32 %table/entries[%first]/debit to i64)
-			~reason = @thread.dispatch(~t, ~m, %start, ~remaining)
-			~remaining = ~t/remaining
+			; The public attempt already covers any interior charge.
+			&if %start = @thread.start(~m, %table, %first) {
+				~reason = @thread.dispatch(~t, ~m, %start, ~remaining)
+				~remaining = ~t/remaining
+			; An unpaid suffix retains the requested PC.
+			} &else {
+				~reason = &Reason::OutOfGas
+			}
 		; On invalid entry or insufficient capacity, return the attempt
 		; to the checked interpreter with the existing block prices.
 		} &else {
@@ -1406,7 +1426,7 @@ define private i64 @thread.resolve(&ref %Thread ~t, i64 %address, i64 %pos) {
 			&if %cell = @thread.fetch(~t/program[0], %m[0]/pc, ~t/table) {
 				%index = and i64 &(lshr i64 %address, 1), 255
 				~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), %cell
-				&ret @thread.enter(~t, %cell)
+				&ret @thread.enter(%cell)
 			}
 		}
 		%m[0]/charged = false
@@ -1427,7 +1447,7 @@ define private i64 @thread.transfer(&ref %Thread ~t, i64 %sum, i64 %pos) alwaysi
 	; resolver computes the guest PC without touching the destination.
 	&if and i1 %live, &(and i1 %match, &(icmp ne i64 %address, 0)) {
 		%cell = and i64 %word, 4294967295
-		&ret @thread.enter(~t, %cell)
+		&ret @thread.enter(%cell)
 	}
 	&ret @thread.resolve(~t, %address, %pos)
 }
