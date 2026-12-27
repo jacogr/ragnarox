@@ -632,11 +632,11 @@ the selected edge on demand. PolkaVM resolves both edges and restarts the
 branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
-The dispatch loop reserves one attempt for each successor. A successful
-charge restores its reserved attempt before returning, so the loop can
-apply the same budget check to every continuing handler. Even at the
-maximum budget the prior reservation leaves room for this adjustment.
-A failed charge exits with the attempt spent.
+The dispatch loop keeps the remaining attempt count locally and publishes
+it to the invocation frame before each call. Successful charge handlers
+share the reserved attempt with the next operation. Only a continuing
+guest operation reserves a new attempt. A failed charge exits with the
+current attempt spent, including at the maximum unsigned budget.
 
 PolkaVM omits unlikely in its default release
 interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
