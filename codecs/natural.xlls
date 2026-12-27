@@ -1,0 +1,91 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1, Appendix C, general natural number serialization
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L33-L43
+; Zero encodes as 00. For 2^(7l) <= x < 2^(7(l+1)), l < 8, the first
+; byte is 256 - 2^(8-l) plus the bits above the low l bytes. Those l
+; bytes follow in little-endian order. Values from 2^56 through 2^64-1
+; use FF followed by all eight bytes.
+;
+; Borrow one field at a time. Failure (none or false) preserves the cursor
+; and storage. Reject encodings outside the image of the unsigned encoder.
+
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <lib:reader> { %Reader, @reader.byte }
+&import <lib:writer> { %Writer, @writer.remaining }
+
+declare i8 @llvm.ctlz.i8(i8, i1)
+
+; Find the smallest tail width whose seven-bit group contains the value.
+define private i64 @natural.width(i64 %value) {
+	~width: i64 = 0
+	~rest: i64 = %value
+	; Stop at eight since the FF form carries a full 64 bits.
+	&while icmp ult i64 ~width, 8 {
+		; Zero and all other single-byte values need no further groups.
+		&if icmp ult i64 ~rest, 128 { &ret ~width }
+		~rest = lshr i64 ~rest, 7
+		~width = add i64 ~width, 1
+	}
+	&ret 8
+}
+
+; Include the prefix when budgeting space for a field and its payload.
+define i64 @natural.size(i64 %value) {
+	&ret add i64 &(@natural.width(%value)), 1
+}
+
+; The leading ones mark the tail width. The next bit is zero unless width = 8.
+define private i64 @natural.marker(i64 %width) {
+	&ret sub i64 256, &(lshr i64 256, %width)
+}
+
+; Decode on a copy until the full value and its minimal width are known.
+define ?i64 @natural.read(&ref %Reader ~reader) {
+	~trial: %Reader = ~reader
+	; Missing prefix or invalid cursor fails without consuming input.
+	%prefix = &try @reader.byte(~trial)
+	; Counting zeros in the complement gives eight for FF (zero is defined).
+	%inverse = xor i8 %prefix, -1
+	%ones = call i8 @llvm.ctlz.i8(i8 %inverse, i1 false)
+	%width = zext i8 %ones to i64
+	; Truncation discards the trial cursor, including the prefix.
+	%tail = &try @fixed.read(~trial, %width)
+	~value: i64 = %tail
+	; FF has no payload bits in the prefix and would require a shift by 64.
+	&if icmp ult i64 %width, 8 {
+		%high = sub i64 &(zext i8 %prefix to i64), &(@natural.marker(%width))
+		%bits = mul i64 %width, 8
+		~value = or i64 %tail, &(shl i64 %high, %bits)
+	}
+	; A longer form of the same value is outside its specified interval.
+	&if icmp ne i64 &(@natural.width(~value)), %width { &ret(none) }
+	~reader = ~trial
+	&ret ~value
+}
+
+; Reserve the prefix, write the checked tail, then publish the prefix and cursor.
+define i1 @natural.write(&ref %Writer ~writer, i64 %value) {
+	%width = @natural.width(%value)
+	; Require space for the entire field before touching borrowed storage.
+	&try icmp ugt i64 &(@writer.remaining(~writer)), %width
+	~prefix: i64 = 255
+	~tail: i64 = %value
+	; Split only the shorter forms so the shift count stays below 64.
+	&if icmp ult i64 %width, 8 {
+		%bits = mul i64 %width, 8
+		%high = lshr i64 %value, %bits
+		~prefix = add i64 &(@natural.marker(%width)), %high
+		%mask = sub i64 &(shl i64 1, %bits), 1
+		~tail = and i64 %value, %mask
+	}
+	%pos = ~writer/pos
+	~trial: %Writer = ~writer
+	~trial/pos = add i64 %pos, 1
+	; A failed fixed write would leave both tail and reserved prefix intact.
+	&try @fixed.write(~trial, %width, ~tail)
+	~writer/bytes/data[%pos] = trunc i64 ~prefix to i8
+	~writer = ~trial
+	&ret true
+}

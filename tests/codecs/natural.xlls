@@ -1,0 +1,139 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:natural> { @natural.read, @natural.write, @natural.size }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+; A failed write must preserve even the bytes beyond the advertised capacity.
+define private i1 @natural.reject.write(i64 %len, i64 %pos, i64 %value) {
+	~buf: [11 x i8] = c"abcdefghijk"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %len)))
+	~w/pos = %pos
+	&try !@natural.write(~w, %value)
+	&try icmp eq i64 ~w/pos, %pos
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 11)
+	&ret @str.equal(%actual, &s"abcdefghijk")
+}
+
+; Reject malformed fields without losing the position of the prefix.
+define private i1 @natural.reject.read(%Bytes %input, i64 %len, i64 %pos) {
+	~r: %Reader = @reader.from(%input)
+	~r/bytes/len = %len
+	~r/pos = %pos
+	; Any present value signals that an invalid field was accepted.
+	&if %got = @natural.read(~r) { &ret false }
+	&ret icmp eq i64 ~r/pos, %pos
+}
+
+; Each literal includes AA before the field and BB after it. Use the same
+; independent bytes for decoding, encoding and every shorter buffer.
+define private i1 @natural.vector(i64 %value, %Bytes %expected) {
+	&try icmp eq i64 &(@natural.size(%value)), &(sub i64 %expected/len, 2)
+	%end = sub i64 %expected/len, 1
+	~r: %Reader = @reader.from(%expected)
+	~r/pos = 1
+	; A complete field must yield the expected unsigned value.
+	&if %got = @natural.read(~r) {
+		&try icmp eq i64 %got, %value
+	; Missing output on a valid literal fails the vector.
+	} &else { &ret false }
+	&try icmp eq i64 ~r/pos, %end
+
+	~buf: [11 x i8] = c"\AA\BB\BB\BB\BB\BB\BB\BB\BB\BB\BB"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %expected/len)))
+	~w/pos = 1
+	&try @natural.write(~w, %value)
+	&try icmp eq i64 ~w/pos, %end
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), %expected/len)
+	&try @str.equal(%actual, %expected)
+
+	~len: i64 = 1
+	; From no prefix through a missing final byte, neither cursor may move.
+	&while icmp ult i64 ~len, %end {
+		&try @natural.reject.read(%expected, ~len, 1)
+		&try @natural.reject.write(~len, 1, %value)
+		~len = add i64 ~len, 1
+	}
+	&ret true
+}
+
+&test "zero and both sides of each seven-bit length transition" {
+	&try @natural.vector(0, &s"\AA\00\BB")
+	&try @natural.vector(1, &s"\AA\01\BB")
+	&try @natural.vector(u0x7F, &s"\AA\7F\BB")
+	&try @natural.vector(u0x80, &s"\AA\80\80\BB")
+	&try @natural.vector(u0x3FFF, &s"\AA\BF\FF\BB")
+	&try @natural.vector(u0x4000, &s"\AA\C0\00\40\BB")
+	&try @natural.vector(u0x1FFFFF, &s"\AA\DF\FF\FF\BB")
+	&try @natural.vector(u0x200000, &s"\AA\E0\00\00\20\BB")
+	&try @natural.vector(u0xFFFFFFF, &s"\AA\EF\FF\FF\FF\BB")
+	&try @natural.vector(u0x10000000, &s"\AA\F0\00\00\00\10\BB")
+	&try @natural.vector(u0x7FFFFFFFF, &s"\AA\F7\FF\FF\FF\FF\BB")
+	&try @natural.vector(u0x800000000, &s"\AA\F8\00\00\00\00\08\BB")
+	&try @natural.vector(u0x3FFFFFFFFFF, &s"\AA\FB\FF\FF\FF\FF\FF\BB")
+	&try @natural.vector(u0x40000000000, &s"\AA\FC\00\00\00\00\00\04\BB")
+	&try @natural.vector(u0x1FFFFFFFFFFFF, &s"\AA\FD\FF\FF\FF\FF\FF\FF\BB")
+	&try @natural.vector(u0x2000000000000, &s"\AA\FE\00\00\00\00\00\00\02\BB")
+	&try @natural.vector(u0xFFFFFFFFFFFFFF, &s"\AA\FE\FF\FF\FF\FF\FF\FF\FF\BB")
+	&try @natural.vector(u0x100000000000000, &s"\AA\FF\00\00\00\00\00\00\00\01\BB")
+	&try @natural.vector(-1, &s"\AA\FF\FF\FF\FF\FF\FF\FF\FF\FF\BB")
+}
+
+&test "prefix payload and little-endian tail use distinct bytes" {
+	&try @natural.vector(u0x1234, &s"\AA\92\34\BB")
+	&try @natural.vector(u0x123456, &s"\AA\D2\56\34\BB")
+	&try @natural.vector(u0xABCDEF0, &s"\AA\EA\F0\DE\BC\BB")
+	&try @natural.vector(u0x512345678, &s"\AA\F5\78\56\34\12\BB")
+	&try @natural.vector(u0x23456789ABC, &s"\AA\FA\BC\9A\78\56\34\BB")
+	&try @natural.vector(u0x123456789ABCD, &s"\AA\FD\CD\AB\89\67\45\23\BB")
+	&try @natural.vector(u0x123456789ABCDE, &s"\AA\FE\DE\BC\9A\78\56\34\12\BB")
+	&try @natural.vector(u0xFEDCBA9876543210, &s"\AA\FF\10\32\54\76\98\BA\DC\FE\BB")
+}
+
+&test "complete but nonminimal encodings fail at each tail width" {
+	; Each tail holds the largest value that still fits in the preceding form.
+	&try @natural.reject.read(&s"\AA\80\7F", 3, 1)
+	&try @natural.reject.read(&s"\AA\C0\FF\3F", 4, 1)
+	&try @natural.reject.read(&s"\AA\E0\FF\FF\1F", 5, 1)
+	&try @natural.reject.read(&s"\AA\F0\FF\FF\FF\0F", 6, 1)
+	&try @natural.reject.read(&s"\AA\F8\FF\FF\FF\FF\07", 7, 1)
+	&try @natural.reject.read(&s"\AA\FC\FF\FF\FF\FF\FF\03", 8, 1)
+	&try @natural.reject.read(&s"\AA\FE\FF\FF\FF\FF\FF\FF\01", 9, 1)
+	&try @natural.reject.read(&s"\AA\FF\FF\FF\FF\FF\FF\FF\FF\00", 10, 1)
+	&try @natural.reject.read(&s"\AA\80\00", 3, 1)
+	&try @natural.reject.read(&s"\AA\FF\00\00\00\00\00\00\00\00", 10, 1)
+}
+
+&test "empty buffers and invalid positions cannot supply a prefix" {
+	~r: %Reader = zeroinitializer
+	~w: %Writer = zeroinitializer
+	&try(none) @natural.read(~r)
+	&try !@natural.write(~w, 0)
+	&try icmp eq i64 ~r/pos, 0
+	&try icmp eq i64 ~w/pos, 0
+	&try @natural.reject.read(&s"abc", 3, 4)
+	&try @natural.reject.write(3, 4, 0)
+	&try @natural.reject.read(&s"abc", 3, -1)
+	&try @natural.reject.write(3, -1, -1)
+}
+
+&test "adjacent fields consume exactly their own bytes" {
+	~buf: [13 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 13)))
+	&try @natural.write(~w, 0)
+	&try @natural.write(~w, u0x1234)
+	&try @natural.write(~w, u0x8000000000000000)
+	&try @natural.write(~w, 42)
+	&try icmp eq i64 ~w/pos, 13
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 13)
+	&try @str.equal(%actual, &s"\00\92\34\FF\00\00\00\00\00\00\00\80\2A")
+	~r: %Reader = @reader.from(%actual)
+	&try(success = 0) @natural.read(~r)
+	&try(success = u0x1234) @natural.read(~r)
+	&try(success = u0x8000000000000000) @natural.read(~r)
+	&try(success = 42) @natural.read(~r)
+	&try icmp eq i64 ~r/pos, 13
+}
