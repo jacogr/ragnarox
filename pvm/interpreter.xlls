@@ -87,9 +87,11 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; metadata. Only conditional branches reuse the high word of X for a link.
 %Args = &struct { x: i64, y: i32, op: i8, a: i8, b: i8, d: i8 }
 %CellInfo = &struct { next: i32, debit: i32, pc: i32, target: i32 }
-; A handler receives the invocation frame and index. The arena bound
-; signals a pause or exit in the invocation frame.
-%Handler = &alias ptr(i64 (&ref %Thread, i64))
+; Only a continuing result reserves attempts. A successful charge shares
+; its reservation with the next operation. The arena bound signals exit.
+%Successor = &struct { index: i64, attempts: i64 }
+; Each handler receives only the invocation frame and its own index.
+%Handler = &alias ptr(%Successor (&ref %Thread, i64))
 %Table = &struct {
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args), jumps: ptr(i64),
 	directory: ptr(%Directory), used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo),
@@ -496,6 +498,63 @@ define private void @thread.mode(&ref %Thread ~t) {
 	&ret
 }
 
+; Preserve the typed predicate when the final destination becomes available.
+define private %Handler @branch.handler(i8 %op, i1 %resolved) {
+	; Only validated conditional opcodes reach this selector.
+	switch i8 %op, label %invalid [
+		i8 81, label %pred.eq
+		i8 82, label %pred.ne
+		i8 83, label %pred.ltu
+		i8 84, label %pred.leu
+		i8 85, label %pred.geu
+		i8 86, label %pred.gtu
+		i8 87, label %pred.lts
+		i8 88, label %pred.les
+		i8 89, label %pred.ges
+		i8 90, label %pred.gts
+		i8 170, label %pred.eq.reg
+		i8 171, label %pred.ne.reg
+		i8 172, label %pred.ltu.reg
+		i8 173, label %pred.lts.reg
+		i8 174, label %pred.geu.reg
+		i8 175, label %pred.ges.reg
+	]
+invalid:
+	unreachable
+pred.eq:
+	&ret select i1 %resolved, ptr @thread.resolved.eq, ptr @thread.eq
+pred.ne:
+	&ret select i1 %resolved, ptr @thread.resolved.ne, ptr @thread.ne
+pred.ltu:
+	&ret select i1 %resolved, ptr @thread.resolved.ltu, ptr @thread.ltu
+pred.leu:
+	&ret select i1 %resolved, ptr @thread.resolved.leu, ptr @thread.leu
+pred.geu:
+	&ret select i1 %resolved, ptr @thread.resolved.geu, ptr @thread.geu
+pred.gtu:
+	&ret select i1 %resolved, ptr @thread.resolved.gtu, ptr @thread.gtu
+pred.lts:
+	&ret select i1 %resolved, ptr @thread.resolved.lts, ptr @thread.lts
+pred.les:
+	&ret select i1 %resolved, ptr @thread.resolved.les, ptr @thread.les
+pred.ges:
+	&ret select i1 %resolved, ptr @thread.resolved.ges, ptr @thread.ges
+pred.gts:
+	&ret select i1 %resolved, ptr @thread.resolved.gts, ptr @thread.gts
+pred.eq.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.eq.reg, ptr @thread.eq.reg
+pred.ne.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.ne.reg, ptr @thread.ne.reg
+pred.ltu.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.ltu.reg, ptr @thread.ltu.reg
+pred.lts.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.lts.reg, ptr @thread.lts.reg
+pred.geu.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.geu.reg, ptr @thread.geu.reg
+pred.ges.reg:
+	&ret select i1 %resolved, ptr @thread.resolved.ges.reg, ptr @thread.ges.reg
+}
+
 ; Cold selection uses the program and current RAM mode. Invalid static transfers
 ; use the ordinary control handler so gas and paired writes keep priority.
 define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i1 %standard) {
@@ -508,59 +567,7 @@ define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i
 		%next = add i64 %pc, &(add i64 %i/skip, 1)
 		; A final conditional has no legal fallthrough.
 		&if !@branch.valid(~p, %target, %next) { &ret @thread.control }
-		; Both destinations are legal. Select the predicate once per fill.
-		switch i8 %op, label %invalid [
-			i8 81, label %pred.eq
-			i8 82, label %pred.ne
-			i8 83, label %pred.ltu
-			i8 84, label %pred.leu
-			i8 85, label %pred.geu
-			i8 86, label %pred.gtu
-			i8 87, label %pred.lts
-			i8 88, label %pred.les
-			i8 89, label %pred.ges
-			i8 90, label %pred.gts
-			i8 170, label %pred.eq.reg
-			i8 171, label %pred.ne.reg
-			i8 172, label %pred.ltu.reg
-			i8 173, label %pred.lts.reg
-			i8 174, label %pred.geu.reg
-			i8 175, label %pred.ges.reg
-		]
-invalid:
-		unreachable
-pred.eq:
-		&ret @thread.eq
-pred.ne:
-		&ret @thread.ne
-pred.ltu:
-		&ret @thread.ltu
-pred.leu:
-		&ret @thread.leu
-pred.geu:
-		&ret @thread.geu
-pred.gtu:
-		&ret @thread.gtu
-pred.lts:
-		&ret @thread.lts
-pred.les:
-		&ret @thread.les
-pred.ges:
-		&ret @thread.ges
-pred.gts:
-		&ret @thread.gts
-pred.eq.reg:
-		&ret @thread.eq.reg
-pred.ne.reg:
-		&ret @thread.ne.reg
-pred.ltu.reg:
-		&ret @thread.ltu.reg
-pred.lts.reg:
-		&ret @thread.lts.reg
-pred.geu.reg:
-		&ret @thread.geu.reg
-pred.ges.reg:
-		&ret @thread.ges.reg
+		&ret @branch.handler(%op, false)
 	}
 	; Fallthrough and direct jumps have one static successor.
 	&if or i1 &(icmp eq i8 %op, 1), &(icmp eq i8 %op, 40) {
@@ -1029,28 +1036,31 @@ define private i64 @thread.bind(&ref %Thread ~t, i64 %pos, i1 %taken, i1 %branch
 		&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
 			%header = @thread.enter(%cell)
 			%a = &addr(~t/table/hot[%pos])
-			; A shared branch destination fills both indices at once.
-			&if and i1 %branch, &(icmp eq i32 %dest, %e[0]/target) {
+			; Direct transfers need only the single published link in Y.
+			&if !%branch {
+				%a[0]/y = trunc i64 %header to i32
+				%write = icmp eq i8 %a[0]/op, 80
+				~t/table/handlers[%pos] = select i1 %write, ptr @thread.resolved.write.jump, ptr @thread.resolved.jump
+				&ret %header
+			}
+			; Preserve the comparison immediate when publishing the taken arm.
+			&if icmp eq i32 %dest, %e[0]/target {
 				%low = and i64 %a[0]/x, 4294967295
 				%a[0]/x = or i64 %low, &(shl i64 %header, 32)
 			}
-			; Direct transfers and branch fallthrough both use Y.
-			&if or i1 &(xor i1 %branch, true), &(icmp eq i32 %dest, %e[0]/next) {
+			; Equal destinations publish both arms on the same fetch.
+			&if icmp eq i32 %dest, %e[0]/next {
 				%a[0]/y = trunc i64 %header to i32
+			}
+			%target = lshr i64 %a[0]/x, 32
+			; Header zero is valid. Only the arena bound denotes an empty arm.
+			&if and i1 &(icmp ne i64 %target, 131071), &(icmp ne i32 %a[0]/y, 131071) {
+				~t/table/handlers[%pos] = @branch.handler(%a[0]/op, true)
 			}
 			&ret %header
 		}
 	}
 	&ret @thread.pause(~t, %pc)
-}
-
-; A resolved transfer returns its charge index directly. The dispatch
-; loop handles the last attempt before it can call that handler.
-define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %cell, i1 %taken, i1 %branch) {
-	; The arena bound cannot name a charge, including the one at zero.
-	&if icmp ne i64 %cell, 131071 { &ret %cell }
-	%r = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %taken, i1 %branch)
-	&ret %r
 }
 
 ; A short balance leaves gas untouched, even after a paid predecessor.
@@ -1065,15 +1075,23 @@ define private i1 @thread.pay(&ref %Machine ~m, i64 %price) {
 	&ret true
 }
 
+; Return a plain index and the cost of admitting the successor.
+define private %Successor @successor(i64 %index, i64 %attempts) {
+	~result: %Successor = zeroinitializer
+	~result/index = %index
+	~result/attempts = %attempts
+	&ret ~result
+}
+
 ; Natural entry shares one attempt with the operation after the header.
-define private i64 @thread.debit(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.debit(&ref %Thread ~t, i64 %pos) {
 	; Only a short balance needs the destination byte PC.
 	&if !@thread.pay(~t/machine, ~t/table/hot[%pos]/x) {
 		~t/machine/pc = zext i32 ~t/table/entries[%pos]/pc to i64
 		~t/reason = &Reason::OutOfGas
-		&ret 131071
+		&ret @successor(131071, 0)
 	}
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 0)
 }
 
 ; Resolve arbitrary public entry without redirecting natural transfers.
@@ -1099,20 +1117,18 @@ define private %Reason @thread.dispatch(&ref %Thread ~t, i64 %first,
 	&while true {
 		~t/remaining = ~left
 		%fn = ~t/table/handlers[~index]
-		%next = %fn(~t, ~index)
+		%successor = %fn(~t, ~index)
 		; An exit spends the reserved attempt even on a failed charge.
-		&if icmp eq i64 %next, 131071 { &ret ~t/reason }
-		; A successful debit shares its attempt with the operation.
-		%cost = zext i1 &(icmp ne ptr %fn, @thread.debit) to i64
+		&if icmp eq i64 %successor/index, 131071 { &ret ~t/reason }
 		; Only a resolved transfer can return a charge index. A stop
 		; there leaves the new block unpaid. Sequential stops stay paid.
-		&if icmp ult i64 ~left, %cost {
-			~t/machine/charged = icmp ne ptr ~t/table/handlers[%next], @thread.debit
-			~t/machine/pc = zext i32 ~t/table/entries[%next]/pc to i64
+		&if icmp ult i64 ~left, %successor/attempts {
+			~t/machine/charged = icmp ne ptr ~t/table/handlers[%successor/index], @thread.debit
+			~t/machine/pc = zext i32 ~t/table/entries[%successor/index]/pc to i64
 			&ret &Reason::Continue
 		}
-		~left = sub i64 ~left, %cost
-		~index = %next
+		~left = sub i64 ~left, %successor/attempts
+		~index = %successor/index
 	}
 	unreachable
 }
@@ -1163,25 +1179,25 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t,
 
 ; A manual caller sees the causing PC and ID. Automatic replies may
 ; additionally resume through this cell during the same invocation.
-define private i64 @thread.host(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.host(&ref %Thread ~t, i64 %pos) {
 	~t/machine/pc = zext i32 ~t/table/entries[%pos]/pc to i64
 	~t/detail = ~t/table/hot[%pos]/x
 	; One plus the causing index is also the resume index.
 	~t/cause = add i64 %pos, 1
 	~t/reason = &Reason::Host
-	&ret 131071
+	&ret @successor(131071, 0)
 }
 
 ; Unlikely has no architectural effect after charging.
-define private i64 @thread.unlikely(&ref %Thread ~t, i64 %pos) {
-	&ret add i64 %pos, 1
+define private %Successor @thread.unlikely(&ref %Thread ~t, i64 %pos) {
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Write a decoded literal.
-define private i64 @thread.literal(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.literal(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	~t/machine/regs[%s[0]/a] = %s[0]/x
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Restore the causing PC and report a checked memory failure before advancing.
@@ -1208,475 +1224,575 @@ define private i64 @thread.access(&ref %Thread ~t, i64 %pos, i64 %op, i1 %standa
 }
 
 ; Specialize the dynamic store8 operation.
-define private i64 @thread.store8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 120, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store8 operation.
-define private i64 @thread.region.store8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 120, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store16 operation.
-define private i64 @thread.store16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 121, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store16 operation.
-define private i64 @thread.region.store16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 121, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store32 operation.
-define private i64 @thread.store32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 122, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store32 operation.
-define private i64 @thread.region.store32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 122, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store64 operation.
-define private i64 @thread.store64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 123, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store64 operation.
-define private i64 @thread.region.store64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 123, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load8 operation.
-define private i64 @thread.load8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 124, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load8 operation.
-define private i64 @thread.region.load8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 124, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load8s operation.
-define private i64 @thread.load8s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load8s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 125, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load8s operation.
-define private i64 @thread.region.load8s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load8s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 125, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load16 operation.
-define private i64 @thread.load16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 126, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load16 operation.
-define private i64 @thread.region.load16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 126, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load16s operation.
-define private i64 @thread.load16s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load16s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 127, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load16s operation.
-define private i64 @thread.region.load16s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load16s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 127, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load32 operation.
-define private i64 @thread.load32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 128, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load32 operation.
-define private i64 @thread.region.load32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 128, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load32s operation.
-define private i64 @thread.load32s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load32s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 129, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load32s operation.
-define private i64 @thread.region.load32s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load32s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 129, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic load64 operation.
-define private i64 @thread.load64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.load64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 130, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard load64 operation.
-define private i64 @thread.region.load64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.load64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 130, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute32s operation.
-define private i64 @thread.absolute32s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute32s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 57, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute32s operation.
-define private i64 @thread.region.absolute32s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute32s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 57, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute64 operation.
-define private i64 @thread.absolute64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 58, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute64 operation.
-define private i64 @thread.region.absolute64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 58, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.imm8 operation.
-define private i64 @thread.store.imm8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.imm8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 30, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.imm8 operation.
-define private i64 @thread.region.store.imm8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.imm8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 30, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.imm16 operation.
-define private i64 @thread.store.imm16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.imm16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 31, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.imm16 operation.
-define private i64 @thread.region.store.imm16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.imm16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 31, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.imm32 operation.
-define private i64 @thread.store.imm32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.imm32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 32, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.imm32 operation.
-define private i64 @thread.region.store.imm32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.imm32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 32, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.imm64 operation.
-define private i64 @thread.store.imm64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.imm64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 33, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.imm64 operation.
-define private i64 @thread.region.store.imm64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.imm64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 33, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute8 operation.
-define private i64 @thread.absolute8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 52, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute8 operation.
-define private i64 @thread.region.absolute8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 52, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute8s operation.
-define private i64 @thread.absolute8s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute8s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 53, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute8s operation.
-define private i64 @thread.region.absolute8s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute8s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 53, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute16 operation.
-define private i64 @thread.absolute16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 54, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute16 operation.
-define private i64 @thread.region.absolute16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 54, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute16s operation.
-define private i64 @thread.absolute16s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute16s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 55, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute16s operation.
-define private i64 @thread.region.absolute16s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute16s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 55, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic absolute32 operation.
-define private i64 @thread.absolute32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.absolute32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 56, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard absolute32 operation.
-define private i64 @thread.region.absolute32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.absolute32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 56, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.absolute8 operation.
-define private i64 @thread.store.absolute8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.absolute8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 59, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.absolute8 operation.
-define private i64 @thread.region.store.absolute8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.absolute8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 59, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.absolute16 operation.
-define private i64 @thread.store.absolute16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.absolute16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 60, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.absolute16 operation.
-define private i64 @thread.region.store.absolute16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.absolute16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 60, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.absolute32 operation.
-define private i64 @thread.store.absolute32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.absolute32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 61, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.absolute32 operation.
-define private i64 @thread.region.store.absolute32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.absolute32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 61, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.absolute64 operation.
-define private i64 @thread.store.absolute64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.absolute64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 62, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.absolute64 operation.
-define private i64 @thread.region.store.absolute64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.absolute64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 62, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.offset8 operation.
-define private i64 @thread.store.offset8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.offset8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 70, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.offset8 operation.
-define private i64 @thread.region.store.offset8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.offset8(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 70, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.offset16 operation.
-define private i64 @thread.store.offset16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.offset16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 71, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.offset16 operation.
-define private i64 @thread.region.store.offset16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.offset16(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 71, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.offset32 operation.
-define private i64 @thread.store.offset32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.offset32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 72, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.offset32 operation.
-define private i64 @thread.region.store.offset32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.offset32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 72, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the dynamic store.offset64 operation.
-define private i64 @thread.store.offset64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.store.offset64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 73, i1 false)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize the standard store.offset64 operation.
-define private i64 @thread.region.store.offset64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.region.store.offset64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 73, i1 true)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Both resolved charge indices reside in the compact arguments.
 ; Immediate comparisons restore their signed 32-bit operand from X.
-define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate) alwaysinline {
+define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate, i1 %resolved) alwaysinline {
 	%a = &addr(~t/table/hot[%pos])
 	%imm = icmp ult i8 %predicate, 170
 	%value = sext i32 &(trunc i64 %a[0]/x to i32) to i64
 	%rhs = select i1 %imm, i64 %value, i64 ~t/machine/regs[%a[0]/b]
 	%take = call i1 @taken(i8 %predicate, i64 ~t/machine/regs[%a[0]/a], i64 %rhs)
 	%cell = select i1 %take, i64 &(lshr i64 %a[0]/x, 32), i64 &(zext i32 %a[0]/y to i64)
-	&ret @thread.link(~t, %pos, %cell, %take, true)
+	; A resolved handler always returns the selected charge index directly.
+	&if %resolved { &ret %cell }
+	; The selected arm may be warm before the other arm has ever run.
+	&if icmp ne i64 %cell, 131071 { &ret %cell }
+	&ret call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %take, i1 true)
 }
 
 ; Compare A with X using eq.
-define private i64 @thread.eq(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81)
-	&ret %next
+define private %Successor @thread.eq(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both eq destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.eq(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using ne.
-define private i64 @thread.ne(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82)
-	&ret %next
+define private %Successor @thread.ne(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ne destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ne(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using ltu.
-define private i64 @thread.ltu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83)
-	&ret %next
+define private %Successor @thread.ltu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ltu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ltu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using leu.
-define private i64 @thread.leu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84)
-	&ret %next
+define private %Successor @thread.leu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both leu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.leu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using geu.
-define private i64 @thread.geu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85)
-	&ret %next
+define private %Successor @thread.geu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both geu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.geu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using gtu.
-define private i64 @thread.gtu(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86)
-	&ret %next
+define private %Successor @thread.gtu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both gtu destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.gtu(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using lts.
-define private i64 @thread.lts(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87)
-	&ret %next
+define private %Successor @thread.lts(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both lts destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.lts(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using les.
-define private i64 @thread.les(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88)
-	&ret %next
+define private %Successor @thread.les(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both les destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.les(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using ges.
-define private i64 @thread.ges(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89)
-	&ret %next
+define private %Successor @thread.ges(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ges destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ges(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with X using gts.
-define private i64 @thread.gts(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90)
-	&ret %next
+define private %Successor @thread.gts(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both gts destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.gts(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using eq.
-define private i64 @thread.eq.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170)
-	&ret %next
+define private %Successor @thread.eq.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both eq.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.eq.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using ne.
-define private i64 @thread.ne.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171)
-	&ret %next
+define private %Successor @thread.ne.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ne.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ne.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using ltu.
-define private i64 @thread.ltu.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172)
-	&ret %next
+define private %Successor @thread.ltu.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ltu.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ltu.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using lts.
-define private i64 @thread.lts.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173)
-	&ret %next
+define private %Successor @thread.lts.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both lts.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.lts.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using geu.
-define private i64 @thread.geu.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174)
-	&ret %next
+define private %Successor @thread.geu.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both geu.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.geu.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Compare A with B using ges.
-define private i64 @thread.ges.reg(&ref %Thread ~t, i64 %pos) {
-	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175)
-	&ret %next
+define private %Successor @thread.ges.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Both ges.reg destinations are published. Read the live predicate operands.
+define private %Successor @thread.resolved.ges.reg(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175, i1 true)
+	&ret @successor(%next, 1)
 }
 
 ; Use the ordinary checked handler for remaining control operations.
-define private i64 @thread.control(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.control(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	~t/machine/pc = zext i32 ~t/table/entries[%pos]/pc to i64
 	~ins: %Instruction = @thread.operands(%s[0])
@@ -1690,16 +1806,23 @@ define private i64 @thread.control(&ref %Thread ~t, i64 %pos) {
 		&if icmp eq i8 %step/reason, &Reason::Continue { ~t/machine/charged = false }
 		~t/detail = %step/detail
 		~t/reason = %step/reason
-		&ret 131071
+		&ret @successor(131071, 0)
 	}
 	unreachable
 }
 
 ; Commit the immediate before a checked static transfer, even at a budget stop.
-define private i64 @thread.write.jump(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.write.jump(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	~t/machine/regs[%s[0]/a] = %s[0]/x
-	&ret @thread.link(~t, %pos, &(zext i32 %s[0]/y to i64), true, false)
+	&ret @thread.jump(~t, %pos)
+}
+
+; A warm load-and-jump still writes the immediate on its last attempt.
+define private %Successor @thread.resolved.write.jump(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
+	~t/machine/regs[%s[0]/a] = %s[0]/x
+	&ret @thread.resolved.jump(~t, %pos)
 }
 
 ; Resolve a new address through the single-step checks. The caller has
@@ -1741,113 +1864,119 @@ define private i64 @thread.transfer(&ref %Thread ~t, i64 %sum, i64 %pos) alwaysi
 }
 
 ; Compute A + X before narrowing to the dynamic address width.
-define private i64 @thread.indirect(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.indirect(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%sum = add i64 ~t/machine/regs[%s[0]/a], %s[0]/x
 	%r = call i64 @thread.transfer(ptr &addr(~t), i64 %sum, i64 %pos)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Compute B + Y before writing A, including when the transfer halts or panics.
-define private i64 @thread.write.indirect(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.write.indirect(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%sum = add i64 ~t/machine/regs[%s[0]/b], &(sext i32 %s[0]/y to i64)
 	~t/machine/regs[%s[0]/a] = %s[0]/x
 	%r = call i64 @thread.transfer(ptr &addr(~t), i64 %sum, i64 %pos)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Direct jumps and fallthrough were checked at fill time.
-define private i64 @thread.jump(&ref %Thread ~t, i64 %pos) {
-	&ret @thread.link(~t, %pos, &(zext i32 ~t/table/hot[%pos]/y to i64), true, false)
+define private %Successor @thread.jump(&ref %Thread ~t, i64 %pos) {
+	%next = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 true, i1 false)
+	&ret @successor(%next, 1)
+}
+
+; Dispatch owns the final attempt check before entering this charge header.
+define private %Successor @thread.resolved.jump(&ref %Thread ~t, i64 %pos) {
+	&ret @successor(&(zext i32 ~t/table/hot[%pos]/y to i64), 1)
 }
 
 ; Copy the current source register.
-define private i64 @thread.move(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.move(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 100, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Count set bits in the full register.
-define private i64 @thread.pop64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.pop64(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 101, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Count set bits in the low word.
-define private i64 @thread.pop32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.pop32(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 102, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Count leading zeros across 64 bits.
-define private i64 @thread.leading64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.leading64(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 103, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Count leading zeros in the low word.
-define private i64 @thread.leading32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.leading32(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 104, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Count trailing zeros across 64 bits.
-define private i64 @thread.trailing64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.trailing64(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 105, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Count trailing zeros in the low word.
-define private i64 @thread.trailing32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.trailing32(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 106, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Sign-extend the low byte.
-define private i64 @thread.signed8(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.signed8(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 107, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Sign-extend the low halfword.
-define private i64 @thread.signed16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.signed16(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 108, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Zero-extend the low halfword.
-define private i64 @thread.unsigned16(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.unsigned16(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 109, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Reverse the eight bytes of the source.
-define private i64 @thread.reverse(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.reverse(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%v = call i64 @unary.inline(i8 110, i64 ~t/machine/regs[%s[0]/a])
 	~t/machine/regs[%s[0]/d] = %v
-	&ret add i64 %pos, 1
+	&ret @successor(&(add i64 %pos, 1), 1)
 }
 
 ; Constant opcodes fold the operand order and unused destination reads.
@@ -1870,433 +1999,433 @@ define private i64 @thread.binary(&ref %Thread ~t, i64 %pos, i8 %op) alwaysinlin
 }
 
 ; Specialize immediate 32-bit addition.
-define private i64 @thread.add.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.add.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 131)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate bitwise AND.
-define private i64 @thread.and(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.and(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 132)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate bitwise XOR.
-define private i64 @thread.xor(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.xor(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 133)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate bitwise OR.
-define private i64 @thread.or(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.or(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 134)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit multiplication.
-define private i64 @thread.mul.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.mul.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 135)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate unsigned less-than.
-define private i64 @thread.less.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.less.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 136)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate signed less-than.
-define private i64 @thread.less.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.less.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 137)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit left shift.
-define private i64 @thread.left.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.left.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 138)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit logical right shift.
-define private i64 @thread.right.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.right.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 139)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit arithmetic right shift.
-define private i64 @thread.signed.right.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.signed.right.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 140)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit reverse subtraction.
-define private i64 @thread.sub.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.sub.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 141)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate unsigned greater-than.
-define private i64 @thread.greater.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.greater.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 142)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate signed greater-than.
-define private i64 @thread.greater.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.greater.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 143)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit alternate left shift.
-define private i64 @thread.alt.left.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.left.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 144)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit alternate logical right shift.
-define private i64 @thread.alt.right.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.right.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 145)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit alternate arithmetic right shift.
-define private i64 @thread.alt.signed.right.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.signed.right.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 146)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate move if zero.
-define private i64 @thread.zero(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.zero(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 147)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate move if nonzero.
-define private i64 @thread.nonzero(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.nonzero(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 148)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit addition.
-define private i64 @thread.add(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.add(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 149)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit multiplication.
-define private i64 @thread.mul(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.mul(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 150)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit left shift.
-define private i64 @thread.left(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.left(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 151)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit logical right shift.
-define private i64 @thread.right(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.right(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 152)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit arithmetic right shift.
-define private i64 @thread.signed.right(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.signed.right(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 153)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit reverse subtraction.
-define private i64 @thread.sub(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.sub(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 154)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit alternate left shift.
-define private i64 @thread.alt.left(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.left(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 155)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit alternate logical right shift.
-define private i64 @thread.alt.right(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.right(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 156)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit alternate arithmetic right shift.
-define private i64 @thread.alt.signed.right(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.signed.right(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 157)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit right rotation.
-define private i64 @thread.rotate.right(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rotate.right(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 158)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 64-bit alternate right rotation.
-define private i64 @thread.alt.rotate.right(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.rotate.right(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 159)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit right rotation.
-define private i64 @thread.rotate.right.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rotate.right.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 160)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize immediate 32-bit alternate right rotation.
-define private i64 @thread.alt.rotate.right.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.alt.rotate.right.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 161)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit addition.
-define private i64 @thread.sum.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.sum.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 190)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit subtraction.
-define private i64 @thread.diff.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.diff.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 191)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit multiplication.
-define private i64 @thread.product.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.product.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 192)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit unsigned division.
-define private i64 @thread.div.u.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.div.u.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 193)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit signed division.
-define private i64 @thread.div.s.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.div.s.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 194)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit unsigned remainder.
-define private i64 @thread.rem.u.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rem.u.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 195)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit signed remainder.
-define private i64 @thread.rem.s.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rem.s.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 196)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit left shift.
-define private i64 @thread.shl.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.shl.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 197)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit logical right shift.
-define private i64 @thread.shr.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.shr.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 198)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit arithmetic right shift.
-define private i64 @thread.sar.word(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.sar.word(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 199)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit addition.
-define private i64 @thread.sum(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.sum(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 200)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit subtraction.
-define private i64 @thread.diff(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.diff(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 201)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit multiplication.
-define private i64 @thread.product(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.product(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 202)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit unsigned division.
-define private i64 @thread.div.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.div.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 203)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit signed division.
-define private i64 @thread.div.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.div.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 204)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit unsigned remainder.
-define private i64 @thread.rem.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rem.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 205)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit signed remainder.
-define private i64 @thread.rem.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rem.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 206)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit left shift.
-define private i64 @thread.shl(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.shl(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 207)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit logical right shift.
-define private i64 @thread.shr(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.shr(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 208)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit arithmetic right shift.
-define private i64 @thread.sar(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.sar(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 209)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register bitwise AND.
-define private i64 @thread.and.reg(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.and.reg(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 210)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register bitwise XOR.
-define private i64 @thread.xor.reg(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.xor.reg(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 211)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register bitwise OR.
-define private i64 @thread.or.reg(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.or.reg(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 212)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register signed high product.
-define private i64 @thread.upper.ss(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.upper.ss(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 213)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register unsigned high product.
-define private i64 @thread.upper.uu(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.upper.uu(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 214)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register signed by unsigned high product.
-define private i64 @thread.upper.su(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.upper.su(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 215)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register unsigned less-than.
-define private i64 @thread.lt.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.lt.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 216)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register signed less-than.
-define private i64 @thread.lt.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.lt.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 217)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register move if zero.
-define private i64 @thread.zero.reg(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.zero.reg(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 218)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register move if nonzero.
-define private i64 @thread.nonzero.reg(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.nonzero.reg(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 219)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit left rotation.
-define private i64 @thread.rotl64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rotl64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 220)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit left rotation.
-define private i64 @thread.rotl32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rotl32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 221)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 64-bit right rotation.
-define private i64 @thread.rotr64(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rotr64(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 222)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register 32-bit right rotation.
-define private i64 @thread.rotr32(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.rotr32(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 223)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register AND with inverted second input.
-define private i64 @thread.and.inv(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.and.inv(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 224)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register OR with inverted second input.
-define private i64 @thread.or.inv(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.or.inv(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 225)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register bitwise XNOR.
-define private i64 @thread.xnor(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.xnor(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 226)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register signed maximum.
-define private i64 @thread.max.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.max.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 227)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register unsigned maximum.
-define private i64 @thread.max.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.max.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 228)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register signed minimum.
-define private i64 @thread.min.s(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.min.s(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 229)
-	&ret %r
+	&ret @successor(%r, 1)
 }
 
 ; Specialize three-register unsigned minimum.
-define private i64 @thread.min.u(&ref %Thread ~t, i64 %pos) {
+define private %Successor @thread.min.u(&ref %Thread ~t, i64 %pos) {
 	%r = call i64 @thread.binary(ptr &addr(~t), i64 %pos, i8 230)
-	&ret %r
+	&ret @successor(%r, 1)
 }

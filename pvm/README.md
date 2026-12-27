@@ -580,8 +580,11 @@ in the low word of X, the taken index in its high word and the fallthrough
 index in Y. Direct jumps use Y for the only link, preserving X for any
 register write. The arena bound (131,071) denotes an unresolved link.
 A resolved link holds the destination charge index, including zero.
-Equal successors share one resolution.
-Rebinding discards all links along with the arena.
+Equal successors share one resolution. A conditional switches to its
+resolved handler once both indices are published. Until then it checks
+only the selected index. Direct jumps, load-and-jump and fallthrough
+switch after their sole link is published. A failed reservation leaves
+the handler unchanged. Rebinding discards the links and handlers.
 
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
@@ -619,8 +622,12 @@ retries go straight to the operation. Unlikely uses an ordinary
 operation handler and spends one attempt. Resolving a destination spends
 no guest step.
 
-Handlers return the next index or the arena bound for a pause or exit.
-The invocation frame carries the reason and the exact remaining budget.
+Handlers return a `%Successor` with two fields. `index` names the next
+slot and `attempts` is the cost of admitting it. A successful charge
+returns zero attempts and a continuing guest operation returns one.
+The arena bound signals a pause or exit. The loop checks it before
+using the cost, leaving the current attempt spent. The invocation frame
+carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
 
@@ -635,10 +642,9 @@ branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
 The dispatch loop keeps the remaining attempt count locally and publishes
-it to the invocation frame before each call. Successful charge handlers
-share the reserved attempt with the next operation. Only a continuing
-guest operation reserves a new attempt. A failed charge exits with the
-current attempt spent, including at the maximum unsigned budget.
+it to the invocation frame before each call. It subtracts the returned
+cost locally. Only a budget stop needs to identify the next handler to
+distinguish an unpaid transfer from a paid sequential continuation.
 
 PolkaVM omits unlikely in its default release
 interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior

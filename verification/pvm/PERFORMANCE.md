@@ -99,9 +99,12 @@ include all mapped bytes, including untouched data and stack padding.
 
 Ragnaröx reserves a fixed 64 MiB writable buffer and grows residency in
 4 KiB increments. PolkaVM manages vector capacity and stack growth.
-Ragnaröx selects memory through the live descriptor. PolkaVM specializes
-handlers when lowering a block. Their admission and allocation costs can
-therefore differ. This series changes the restoration boundary from the
+Both interpreters select scalar memory handlers when preparing a block.
+Ragnaröx checks the live RAM mode on prepared entry and after continuing
+host replies. Switching between standard regions and dynamic pages scans
+published slots to update scalar handlers. Replacing RAM in the same mode
+requires no scan. Admission and allocation costs can differ.
+This series changes the restoration boundary from the
 sorted page images used through d3c5906. Compare revisions accordingly.
 
 Each call must halt with the expected registers, gas, mapped memory and
