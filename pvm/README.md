@@ -518,24 +518,38 @@ program data, decoded instructions, prices and handler pointers survive
 in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
 
-The owner holds a directory of 131,072 entries indexed by the low 17
-PC bits, a 16 KiB bitmap, an arena of 131,071 handler slots, its used
-count, the validated view, a two-entry price FIFO and a 256-entry dynamic
-jump cache (7,358,544 bytes total on 64-bit targets). Each 16-byte directory
-entry holds the exact PC, a cell index and one previous index plus one.
-A collision can recover the previous cell after checking its PC. Each
-index selects a typed handler, a 16-byte operand record and 16 bytes of
-metadata in separate arrays. Metadata holds the sequential and current
-byte PCs, block charge index and static destination PC. The checked
-control path reuses the destination field for the upper word of an
-unchecked operand. Code length is bounded by 2²⁵.
-Caller-supplied PCs are checked at full width before narrowing.
+The prepared interpreter follows the pinned PolkaVM
+[flat map](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/utils.rs#L26-L96)
+and [offset encoding](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L1843-L1876).
+The exact PC map needs one 32-bit word per code byte plus a reserved
+end word. The owner provides 524,288 words inline, enough for up to
+524,287 code bytes. Larger programs use checked execution unless the
+caller supplies a workspace. The maximum code length of 2²⁵ requires
+128 MiB plus four bytes for the map alone.
 
-Binding resets the arena cursor, jump cache, FIFO and reachable bitmap
-words. A shorter binding leaves unreachable words alone. Growing the
-code clears newly reachable words. Neither the directory nor the arena
-requires a full clear. Only indices survive in the owner, so moving it
-between invocations requires no pointer repairs.
+`@prepared.init.with_map(owner, program, words)` always binds the new
+validated program and returns true if it accepted the external
+`%Slice(i32)`. A missing or short slice returns false and selects the
+same policy as `@prepared.init`. Keep the accepted prefix of
+`program/frame/code/len + 1` aligned writable words live and exclusive
+until rebind or retirement. Keep it disjoint from the owner, program,
+machine, memory and callback buffers. The component never allocates or
+frees the slice. The owner stores no pointers into itself.
+
+Binding resets the arena cursor, jump cache and two-entry price FIFO.
+The first complete block clears exactly the active map prefix before
+publication. A zero word means absent. Subtract one from a nonzero word
+to recover the legal jump bit (bit 31) and stable index (bits 0–30).
+A block start names its debit handler. An interior PC names its operation.
+Arbitrary entry accepts either kind. A paid retry at a block start skips
+the debit. Jumps and fallthrough require a legal start. The interpreter
+checks caller PCs at full width before indexing and rejects the end word.
+
+The owner holds 131,071 slots in parallel arrays of typed handlers,
+16-byte operands and 16-byte metadata records. Metadata holds the
+sequential and current byte PCs, block charge index and static destination
+PC. The checked control path reuses the destination field for the upper
+word of an unchecked operand.
 
 Each successful fill selects a typed handler. Direct jumps, static
 load-and-jump and explicit fallthrough can use a checked destination.
@@ -566,12 +580,12 @@ current registers. Direct entry at that PC pays for the containing block.
 
 On a miss, prepare the containing basic block from its first instruction
 through its terminator. A host call stays in that block. Publish the
-directory entries only after the whole block fits. Interior entry starts
+map entries only after the whole block fits. Interior entry starts
 at the requested instruction, preserving the caller's charge state.
-A directory collision cannot move a prepared block. If the block exceeds
-the remaining capacity, the ordinary interpreter continues with the same
-machine, RAM, prices and budget through all remaining host replies. A
-fresh invocation can still use that space for a smaller block.
+If the map is unavailable or the block exceeds the remaining capacity,
+the ordinary interpreter continues with the same machine, RAM, prices
+and budget through all remaining host replies. A fresh invocation can
+still use that space for a smaller block.
 
 An unresolved static transfer checks the remaining budget before fetching
 the selected destination by its exact byte PC.
@@ -588,13 +602,13 @@ the links and handlers.
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
 by two select a cache word. Its upper half holds the full nonzero address
-and its lower half holds the stable cell index. On a miss the handler
+and its lower half holds the debit index. On a miss the handler
 saves the wrapped address in the frame’s detail field for dispatch.
 A host call or fault supplies its own detail. A successful jump with
 steps left can cache its destination after checked fetch. A matching
-address then reaches that cell even if a directory collision has displaced
-its PC. With no steps left, the jump resolves the guest PC without
-preparing or charging the destination. Zero, the halt sentinel,
+address then reaches that debit directly. With no steps left, the jump
+resolves the guest PC without preparing or charging the destination.
+Zero, the halt sentinel,
 unaligned addresses and invalid ordinals always use the single-step checks.
 A collision replaces a mapping only after successful validation.
 Rebinding clears all 256 words.
@@ -608,7 +622,7 @@ A fault reports the causing instruction.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a step limit or fault. On 64-bit
-targets the machine occupies 128 bytes and the frame occupies 240 bytes.
+targets the machine occupies 128 bytes and the frame occupies 256 bytes.
 These two copies cover all registers, PC, gas and the charged flag.
 Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.

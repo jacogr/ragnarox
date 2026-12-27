@@ -14,11 +14,11 @@
 &import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt }
 &import <rx-pvm:memory> { %Memory, %Access, @memory.write, @memory.capture, &Access::Read, &Access::Write }
 &import <rx-pvm:regions> { %Regions, @regions.reset, @regions.capture }
-&import <rx-pvm:interpreter> { %Prepared, @prepared.init }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init.with_map }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue, &Reply::Panic }
 
 %Guest = &struct {
-	prepared: %Prepared, ready: i1, halted: i1, count: i64,
+	prepared: %Prepared, offsets: [1048576 x i32], ready: i1, halted: i1, count: i64,
 	restored: i64, regions: %Regions, storage: [67108864 x i8]
 }
 @guest = private global %Guest zeroinitializer
@@ -33,7 +33,9 @@ define i64 @rx_guest_prepare(ptr(&const i8) %wire, i64 %len) {
 	~g[0]/halted = false
 	; Only a validated wire may reach the interpreter.
 	&if %p = @program.validate(&(@slice.from(%wire, %len))) {
-		@prepared.init(~g[0]/prepared, %p)
+		%words = @slice.from(&addr(~g[0]/offsets[0]), 1048576)
+		; Require space for the exact map, including the reserved end word.
+		&if !@prepared.init.with_map(~g[0]/prepared, %p, %words) { &ret 1 }
 		~g[0]/ready = true
 		&ret 0
 	}
@@ -218,6 +220,8 @@ define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
 	~steps: i64 = 10000000000
 	; Charge and resume real guest instructions through the public runner.
 	&if %exit = @host.prepared(~g[0]/prepared, ~m, ~ram, ~steps, @reply, ~ctx) {
+		; Only certify runs entirely served by published blocks.
+		&if ~g[0]/prepared/fallback { &ret 5 }
 		; A fault, exhausted gas or panic invalidates the run.
 		&if icmp ne i8 %exit/reason, &Reason::Halt { &ret 3 }
 		~i = 0
@@ -348,6 +352,12 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	~out: [15 x i64]
 	%regs = &addr(~seed[0])
 	%result = &addr(~out[0])
+	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
+	; An otherwise successful halt must fail measurement after arena exhaustion.
+	~g: ptr(%Guest) = @guest
+	~g[0]/prepared/standard = true
+	~g[0]/prepared/used = 131071
+	&try icmp eq i64 &(@rx_guest_run(2, 100, %regs, %bounds, null, null, null, 0, null, null, 0, null, 0, %result)), 5
 	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
 	&try icmp ne i64 &(@rx_guest_run(0, 100, %regs, %bounds, null, null, null, 0, null, null, 0, null, 0, %result)), 0
 	&try icmp eq i64 &(@rx_guest_run(2, 100, %regs, %bounds, null, null, null, 0, null, null, 0, null, 0, %result)), 0
