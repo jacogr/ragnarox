@@ -481,18 +481,20 @@ in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
 
 The owner holds 131,072 slots indexed by the low 17 PC bits, a 16 KiB
-bitmap, the validated view and a two-entry FIFO (8,405,096 bytes total
-on 64-bit targets). Each 64-byte slot holds the exact PC, price, typed
+bitmap, the validated view, a two-entry price FIFO and a 256-entry
+dynamic jump table cache (8,407,144 bytes total on 64-bit targets).
+Each 64-byte slot holds the exact PC, price, typed
 handler, sequential PC and execution operands. The two operand widths
-used during decoding are omitted. Binding clears the FIFO and only the
-bitmap words reachable by the new code, one word for up to 64 code bytes.
+used during decoding are omitted. Binding clears the jump cache, the
+FIFO and only the bitmap words reachable by the new code, one word for
+up to 64 code bytes.
 Fetch checks code length before consulting the bitmap. Growing the code
 clears newly reachable words too. Slot payloads need no initialization.
 
-Each successful fill selects a typed handler. Direct jumps and explicit
-fallthrough can use a checked destination. Conditional branches require
-both destinations to be legal block starts. Invalid static transfers and
-dynamic jumps retain the ordinary control checks. Arithmetic and branch
+Each successful fill selects a typed handler. Direct jumps, static
+load-and-jump and explicit fallthrough can use a checked destination.
+Conditional branches require both destinations to be legal block starts.
+Invalid static transfers retain the ordinary control checks. Arithmetic and branch
 handlers specialize the same equations as the single-step implementation.
 Indirect register loads and stores (120–130) and absolute loads 57 and 58
 select their width and sign extension at fill time. Each access still checks
@@ -514,9 +516,18 @@ Filling a slot also establishes a readable PC tag for each possible static
 successor. For a successor with no published slot the tag is set to −1.
 A published slot keeps its full PC even if the successor shares its index.
 Replacing a slot preserves this guarantee until the program is rebound.
-Indirect transfers and caller-supplied entries still use the checked fetch.
+Caller-supplied entries still use the checked fetch.
 
-A handler can tail-call a static successor after checking the remaining
+Each indirect jump computes its 32-bit byte address from the live register
+before any accompanying write. The low eight bits of the address divided
+by two select a cache word. Its upper half holds the full nonzero address
+and its lower half holds a verified block PC (code is at most 2²⁵ bytes).
+Only successful resolutions populate the cache and establish a readable
+destination tag. Zero, the halt sentinel, unaligned addresses and invalid
+ordinals always use the single-step checks. A collision replaces a mapping
+only after successful validation. Rebinding clears all 256 words.
+
+A handler can tail-call a known successor after checking the remaining
 budget and the exact PC tag. A block transfer also requires a
 known affordable price and a fresh debit. A miss returns to the ordinary
 fetch and charge logic without consuming the successor attempt. The caller

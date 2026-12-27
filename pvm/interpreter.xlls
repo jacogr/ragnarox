@@ -84,7 +84,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; The fifth argument carries the sequential PC for the matched slot.
 ; Its exact current PC remains in the slot for faults and control exits.
 %Handler = &alias ptr(%Reason (&ref %Thread, &ref %Machine, &ref %Hot, i64, i64, i1))
-%Table = &struct { valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Hot) }
+%Table = &struct { valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Hot), jumps: ptr(i64) }
 %Thread = &struct {
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, remaining: i64, detail: i64
 }
@@ -93,7 +93,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; one runner and keep the validated program bytes immutable until rebind.
 %Prepared = &struct {
 	program: %Program, prices: %BlockPrices,
-	valid: [2048 x i64], slots: [131072 x %Hot]
+	valid: [2048 x i64], slots: [131072 x %Hot], jumps: [256 x i64]
 }
 
 ; Bind a validated program without reading any old owner state. Clear only
@@ -102,6 +102,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/program = %program
 	~owner/prices = zeroinitializer
+	; Zero cannot name a successful dynamic address, even for target PC zero.
+	~owner/jumps = zeroinitializer
 	%len = %program/frame/code/len
 	%used = select i1 &(icmp ult i64 %len, 131072), i64 %len, i64 131072
 	%words = lshr i64 &(add i64 %used, 63), 6
@@ -119,6 +121,7 @@ define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
 	~view/valid = &addr(~owner/valid[0])
 	~view/hot = &addr(~owner/slots[0])
+	~view/jumps = &addr(~owner/jumps[0])
 	&ret ~view
 }
 
@@ -350,6 +353,16 @@ pred.ges.reg:
 		%dest = select i1 &(icmp eq i8 %op, 1), i64 %fall, i64 %i/x
 		; An invalid target still requires the ordinary gas and panic behavior.
 		&if @program.block(~p, %dest) { &ret @thread.jump }
+		&ret @thread.control
+	}
+	; Capture the dynamic address from the live register on each attempt.
+	&if icmp eq i8 %op, 50 { &ret @thread.indirect }
+	; The destination write can alias the address register.
+	&if icmp eq i8 %op, 180 { &ret @thread.write.indirect }
+	; An invalid static target must still commit the immediate before panic.
+	&if icmp eq i8 %op, 80 {
+		; Only a verified block start permits direct chaining.
+		&if @program.block(~p, %i/y) { &ret @thread.write.jump }
 		&ret @thread.control
 	}
 	; Unlikely changes the price only.
@@ -603,9 +616,8 @@ define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
 	&ret
 }
 
-; All in-chain successors are static. Initialize tags for the sequential
-; edge and each possible branch edge before the handler can be called.
-; Indirect transfers return to the outer loop, which checks the bitmap.
+; Initialize static successor tags before calling the handler.
+; A dynamic destination gains its guard at the first successful resolution.
 define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
 	; A paired handler dispatches only to the conditional's two successors.
 	; A stop at its interior PC resumes through the ordinary checked fetch.
@@ -621,8 +633,8 @@ define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
 	; Direct jumps and register branches carry their destination in X.
 	&if or i1 %reg, &(icmp eq i8 ~s/op, 40) {
 		@thread.guard(%table, ~s/x, %len)
-	; Immediate comparisons branch to Y.
-	} &else &if icmp ult i8 &(sub i8 ~s/op, 81), 10 {
+	; Static load-and-jump and immediate comparisons branch to Y.
+	} &else &if icmp ult i8 &(sub i8 ~s/op, 80), 11 {
 		@thread.guard(%table, ~s/y, %len)
 	}
 	&ret
@@ -687,7 +699,7 @@ define private %Reason @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot
 		&ret @thread.pause(~t, ~m, %remaining, %pc, %entry)
 	}
 	; Every possible successor here is in range and has a readable tag
-	; from thread.edges. Eviction only replaces one initialized tag with
+	; from static fill or dynamic resolution. Eviction replaces one tag with
 	; another. Rebinding clears validity and requires fresh edge setup.
 	%index = and i64 %pc, 131071
 	%slot = &addr(~t/table/hot[%index])
@@ -1066,6 +1078,67 @@ define private %Reason @thread.control(&ref %Thread ~t, &ref %Machine ~m, &ref %
 		&ret %step/reason
 	}
 	unreachable
+}
+
+; Commit the immediate before a checked static transfer, even at a budget stop.
+define private %Reason @thread.write.jump(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	~m/regs[~s/a] = ~s/x
+	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/y, i1 true)
+	ret i8 %r
+}
+
+; Resolve a new address through the single-step checks. The caller has
+; already spent the attempt and performed any accompanying register write.
+define private %Reason @thread.resolve(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %address, i1 %entry) {
+	~t/remaining = %remaining
+	~m/pc = ~s/pc
+	%step = @control.dynamic(~t/program[0], ~m, %address)
+	; Halt, invalid ordinals and invalid block starts never publish a mapping.
+	&if icmp eq i8 %step/reason, &Reason::Continue {
+		@thread.guard(~t/table, ~m/pc, ~t/program[0]/frame/code/len)
+		%index = and i64 &(lshr i64 %address, 1), 255
+		; Both the full byte address and the verified code PC fit in 32 bits.
+		~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), ~m/pc
+		~m/charged = false
+	}
+	&ret %step/reason
+}
+
+; Compare the full wrapped byte address. An empty word has key zero,
+; which must always go through the checked panic path.
+define private %Reason @thread.transfer(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %sum, i1 %entry) alwaysinline {
+	%address = and i64 %sum, 4294967295
+	%index = and i64 &(lshr i64 %address, 1), 255
+	%word = ~t/table/jumps[%index]
+	%match = icmp eq i64 &(lshr i64 %word, 32), %address
+	; A hit still requires the exact destination tag, budget and block charge.
+	&if and i1 %match, &(icmp ne i64 %address, 0) {
+		%pc = and i64 %word, 4294967295
+		%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %pc, i1 true)
+		ret i8 %r
+	}
+	%miss = musttail call i8 @thread.resolve(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %address, i1 false)
+	ret i8 %miss
+}
+
+; Compute A + X before narrowing to the dynamic address width.
+define private %Reason @thread.indirect(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%sum = add i64 ~m/regs[~s/a], ~s/x
+	%r = musttail call i8 @thread.transfer(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %sum, i1 false)
+	ret i8 %r
+}
+
+; Compute B + Y before writing A, including when the transfer halts or panics.
+define private %Reason @thread.write.indirect(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%sum = add i64 ~m/regs[~s/b], ~s/y
+	~m/regs[~s/a] = ~s/x
+	%r = musttail call i8 @thread.transfer(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %sum, i1 false)
+	ret i8 %r
 }
 
 ; Direct jumps and fallthrough were checked at fill time.

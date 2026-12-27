@@ -91,6 +91,31 @@ define private void @issue(&ref %Pipeline ~p) {
 	&ret
 }
 
+; Advance one survivor. Waiting and already finished entries stay unchanged.
+define private void @advance(&ref %Units ~free, &ref %Entry ~e) {
+	; Decoded instructions can first issue next cycle.
+	&if icmp eq i8 ~e/phase, &Phase::Decoding { ~e/phase = &Phase::Waiting }
+	; Only executing entries count down.
+	&if icmp eq i8 ~e/phase, &Phase::Executing {
+		; Release units on the transition from one to zero cycles.
+		&if icmp eq i8 ~e/left, 1 {
+			~free/alu = add i8 ~free/alu, ~e/units/alu
+			~free/loads = add i8 ~free/loads, ~e/units/loads
+			~free/stores = add i8 ~free/stores, ~e/units/stores
+			~free/mul = add i8 ~free/mul, ~e/units/mul
+			~free/div = add i8 ~free/div, ~e/units/div
+		}
+		; Only a previously zero counter transitions to finished.
+		&if icmp eq i8 ~e/left, 0 {
+			~e/phase = &Phase::Finished
+		; Decrement a positive latency once.
+		} &else {
+			~e/left = sub i8 ~e/left, 1
+		}
+	}
+	&ret
+}
+
 ; Advance all entries from their pre-tick states. Only an already finished
 ; prefix retires. Compact it away and shift dependency bits by the same count.
 define private void @tick(&ref %Pipeline ~p) {
@@ -101,30 +126,21 @@ define private void @tick(&ref %Pipeline ~p) {
 		&if icmp ne i8 ~p/entries[~retired]/phase, &Phase::Finished { &break }
 		~retired = add i64 ~retired, 1
 	}
+	; Without retirement the producer indices and slot locations are stable.
+	&if icmp eq i64 ~retired, 0 {
+		~i: i64 = 0
+		; Advance in place without rewriting dependencies, writers or units.
+		&while icmp ult i64 ~i, ~p/count {
+			@advance(~p/free, ~p/entries[~i])
+			~i = add i64 ~i, 1
+		}
+		&ret
+	}
 	~j: i64 = ~retired
 	; At least one survivor implies retired < 32, keeping shifts defined.
 	&while icmp ult i64 ~j, ~p/count {
 		~e: %Entry = ~p/entries[~j]
-		; Decoded instructions can first issue next cycle.
-		&if icmp eq i8 ~e/phase, &Phase::Decoding { ~e/phase = &Phase::Waiting }
-		; Only executing entries count down.
-		&if icmp eq i8 ~e/phase, &Phase::Executing {
-			; Release units on the transition from one to zero cycles.
-			&if icmp eq i8 ~e/left, 1 {
-				~p/free/alu = add i8 ~p/free/alu, ~e/units/alu
-				~p/free/loads = add i8 ~p/free/loads, ~e/units/loads
-				~p/free/stores = add i8 ~p/free/stores, ~e/units/stores
-				~p/free/mul = add i8 ~p/free/mul, ~e/units/mul
-				~p/free/div = add i8 ~p/free/div, ~e/units/div
-			}
-			; Only a previously zero counter transitions to finished.
-			&if icmp eq i8 ~e/left, 0 {
-				~e/phase = &Phase::Finished
-			; Decrement a positive latency once.
-			} &else {
-				~e/left = sub i8 ~e/left, 1
-			}
-		}
+		@advance(~p/free, ~e)
 		~e/deps = lshr i32 ~e/deps, &(trunc i64 ~retired to i32)
 		%slot = sub i64 ~j, ~retired
 		~p/entries[%slot] = ~e
