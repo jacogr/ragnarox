@@ -10,7 +10,7 @@
 
 %Access = &enum i8 { Absent, Read, Write }
 %MapError = &enum i8 { Invalid, Capacity }
-%Page = &struct { base: i64, access: %Access, bytes: [4096 x i8] }
+%Page = &struct { base: i64, access: %Access, children: [2 x i32], bytes: [4096 x i8] }
 %Memory = &struct { pages: %Slice(%Page), used: i64 }
 
 ; Borrow exclusive page slots. Only the initialized prefix is searchable.
@@ -20,17 +20,36 @@ define %Memory @memory.init(%Slice(%Page) %pages) {
 	&ret ~ram
 }
 
-; Sparse lookup by aligned byte address. An inaccessible page may still
-; have a slot so that changing permissions preserves its contents.
-define private ?i64 @memory.find(&const %Memory ~ram, i64 %base) {
-	~i: i64 = 0
-	; Search only pages already installed by the caller.
-	&while icmp ult i64 ~i, ~ram/used {
-		; Every installed page has a unique base.
-		&if icmp eq i64 ~ram/pages/data[~i]/base, %base { &ret ~i }
-		~i = add i64 ~i, 1
+; A hit names its slot. A miss records the parent and empty child link,
+; allowing insertion without another traversal. Slot zero is the implicit
+; root when used > 0 and can never be a child, so zero denotes no child.
+%Lookup = &struct { slot: i64, side: i64, found: i1 }
+
+; Consume one page-number bit per descent, low bit first. Checking the
+; root plus twenty descendants bounds a search at 21 full-key comparisons.
+define private %Lookup @memory.find(&const %Memory ~ram, i64 %base) {
+	~path: %Lookup = zeroinitializer
+	; Empty pools may have a null data pointer.
+	&if icmp eq i64 ~ram/used, 0 { &ret ~path }
+	~bit: i64 = 12
+	; The page offset occupies the low twelve bits of every byte address.
+	&while true {
+		; Compare the full page key before consulting a child.
+		&if icmp eq i64 ~ram/pages/data[~path/slot]/base, %base {
+			~path/found = true
+			&ret ~path
+		}
+		; After twenty descents all bits match, so the comparison above
+		; must have succeeded for any tree produced by memory.map.
+		&if icmp eq i64 ~bit, 32 { &break }
+		~path/side = and i64 &(lshr i64 %base, ~bit), 1
+		%child = zext i32 ~ram/pages/data[~path/slot]/children[~path/side] to i64
+		; Leave the vacant link available to the mapping operation.
+		&if icmp eq i64 %child, 0 { &break }
+		~path/slot = %child
+		~bit = add i64 ~bit, 1
 	}
-	&ret(none)
+	&ret ~path
 }
 
 ; Set one page permission. Refusing a mapping is a local setup error,
@@ -40,9 +59,10 @@ define !(%MapError)void @memory.map(&ref %Memory ~ram, i64 %base, %Access %acces
 	&if icmp ult i64 %base, 65536 { &ret(failure) &MapError::Invalid }
 	; Require a page base in the 32-bit domain, without implicit truncation.
 	&if icmp ne i64 &(and i64 %base, 4294963200), %base { &ret(failure) &MapError::Invalid }
-	; Existing mappings only change permission.
-	&if %slot = @memory.find(~ram, %base) {
-		~ram/pages/data[%slot]/access = %access
+	%path = @memory.find(~ram, %base)
+	; Changing permission retains both payload and child links.
+	&if %path/found {
+		~ram/pages/data[%path/slot]/access = %access
 		&ret
 	}
 	; Inaccessible memory is the implicit default.
@@ -52,6 +72,11 @@ define !(%MapError)void @memory.map(&ref %Memory ~ram, i64 %base, %Access %acces
 	~ram/pages/data[~ram/used] = zeroinitializer
 	~ram/pages/data[~ram/used]/base = %base
 	~ram/pages/data[~ram/used]/access = %access
+	; Publish only initialized slots. The 20-bit page domain bounds
+	; every distinct slot number below 2^20, so it fits the u32 link.
+	&if icmp ne i64 ~ram/used, 0 {
+		~ram/pages/data[%path/slot]/children[%path/side] = trunc i64 ~ram/used to i32
+	}
 	~ram/used = add i64 ~ram/used, 1
 	&ret
 }
@@ -76,21 +101,23 @@ define private ?%Step @memory.resolve(&ref %Memory ~ram, i64 %address, i64 %widt
 		; A wrapped low byte panics only if all preceding bytes passed.
 		&if icmp ult i64 %addr, 65536 { &ret @step.result(&Reason::Panic, 0) }
 		%base = and i64 %addr, 4294963200
-		; Both reads and writes require an installed, accessible page.
-		&if %slot = @memory.find(~ram, %base) {
-			%writable = icmp eq i8 ~ram/pages/data[%slot]/access, &Access::Write
-			%readonly = icmp eq i8 ~ram/pages/data[%slot]/access, &Access::Read
-			%readable = and i1 %readonly, &(xor i1 %write, true)
-			; Save only pointers with sufficient permission for this operation.
-			&if or i1 %writable, %readable {
-				%offset = sub i64 %addr, %base
-				~locations/bytes[~i] = &addr(~ram/pages/data[%slot]/bytes[%offset])
-				~i = add i64 ~i, 1
-				&continue
-			}
+		%path = @memory.find(~ram, %base)
+		; Missing pages fault before probing the next page.
+		&if icmp eq i1 %path/found, false { &ret @step.result(&Reason::Fault, %base) }
+		%writable = icmp eq i8 ~ram/pages/data[%path/slot]/access, &Access::Write
+		%readonly = icmp eq i8 ~ram/pages/data[%path/slot]/access, &Access::Read
+		%readable = and i1 %readonly, &(xor i1 %write, true)
+		; A denied first page wins over all later faults.
+		&if icmp eq i1 &(or i1 %writable, %readable), false {
+			&ret @step.result(&Reason::Fault, %base)
 		}
-		; Missing and insufficiently permitted pages fault at the same base.
-		&ret @step.result(&Reason::Fault, %base)
+		~offset: i64 = sub i64 %addr, %base
+		; All bytes up to the page boundary share this permission check.
+		&while and i1 &(icmp ult i64 ~i, %width), &(icmp ult i64 ~offset, 4096) {
+			~locations/bytes[~i] = &addr(~ram/pages/data[%path/slot]/bytes[~offset])
+			~offset = add i64 ~offset, 1
+			~i = add i64 ~i, 1
+		}
 	}
 	&ret @step.result(&Reason::Continue, 0)
 }
