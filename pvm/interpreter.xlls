@@ -950,10 +950,12 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 		; A host suspension stays in this block until the actual terminator.
 		&if @opcode.terminates(%slot[0]/op) { &break }
 	}
-	; Only complete blocks publish their immutable price and debit handler.
+	; Publish the price and operation count together. The arena bound
+	; keeps the count below 131071 even for a single full-size block.
 	%price = @gas.finish(~meter)
 	%table/handlers[%header] = @thread.debit
 	%table/hot[%header]/x = %price/gas
+	%table/hot[%header]/y = trunc i64 &(sub i64 ~cell, %first) to i32
 	%table/entries[%header]/pc = trunc i64 %start to i32
 	%table/used[0] = ~cell
 	~i: i64 = %first
@@ -1026,9 +1028,10 @@ define private i64 @thread.enter(i64 %cell) {
 	&ret sub i64 %cell, 1
 }
 
-; Resolve only the requested edge. The source operation has already run,
+; Pass the edge first so a handler result can reach the resolver in
+; the same register on ARM64. The source operation has already run,
 ; including any write to the register used for a dynamic address.
-define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %edge) noinline {
+define private i64 @thread.link(i64 %edge, &ref %Thread ~t, i64 %pos) noinline {
 	; A cache miss saved the wrapped address before returning to dispatch.
 	&if icmp eq i64 %edge, &Dispatch::Dynamic {
 		&ret @thread.resolve(~t, ~t/detail, %pos)
@@ -1076,15 +1079,61 @@ define private i1 @thread.pay(&ref %Machine ~m, i64 %price) {
 	&ret true
 }
 
-; Natural entry shares one attempt with the operation after the header.
+; Only a strict prefix of a paid suffix can run here. Every continuing
+; operation precedes the terminator and returns the adjacent cell.
+define private void @thread.partial(&ref %Thread ~t, i64 %first) noinline {
+	~at: i64 = %first
+	~left: i64 = ~t/remaining
+	; Every attempted operation, including a suspension, consumes one.
+	&while icmp ne i64 ~left, 0 {
+		%fn = ~t/table/handlers[~at]
+		%next = %fn(~t, ~at)
+		~left = sub i64 ~left, 1
+		; A fault or host call owns the causing PC and result.
+		&if icmp eq i64 %next, &Dispatch::Exit {
+			~t/remaining = ~left
+			&ret
+		}
+		~at = %next
+	}
+	~t/remaining = 0
+	~t/machine/pc = zext i32 ~t/table/entries[~at]/pc to i64
+	~t/reason = &Reason::Continue
+	&ret
+}
+
+; Natural entry reserves the entire block once. The charge handler
+; consumes no guest attempt on success.
 define private i64 @thread.debit(&ref %Thread ~t, i64 %pos) {
-	; Only a short balance needs the destination byte PC.
-	&if !@thread.pay(~t/machine, ~t/table/hot[%pos]/x) {
+	%available = ~t/remaining
+	; A resolved warm jump can arrive at an unpaid header with no attempts.
+	&if icmp eq i64 %available, 0 {
+		&ret @thread.pause(~t, &(zext i32 ~t/table/entries[%pos]/pc to i64))
+	}
+	%h = &addr(~t/table/hot[%pos])
+	; Only a failed charge spends exactly one attempt without an operation.
+	&if !@thread.pay(~t/machine, %h[0]/x) {
+		~t/remaining = sub i64 %available, 1
 		~t/machine/pc = zext i32 ~t/table/entries[%pos]/pc to i64
 		~t/reason = &Reason::OutOfGas
 		ret i64 &Dispatch::Exit
 	}
-	&ret add i64 %pos, 1
+	%length = zext i32 %h[0]/y to i64
+	%first = add i64 %pos, 1
+	; A smaller budget ends in the paid block.
+	&if icmp ult i64 %available, %length {
+		call void @thread.partial(ptr &addr(~t), i64 %first)
+		ret i64 &Dispatch::Exit
+	}
+	~t/remaining = sub i64 %available, %length
+	&ret %first
+}
+
+; Count instructions after a given cell, excluding that cell.
+define private i64 @thread.after(&ref %Thread ~t, i64 %pos) {
+	%header = zext i32 ~t/table/entries[%pos]/debit to i64
+	%length = zext i32 ~t/table/hot[%header]/y to i64
+	&ret sub i64 &(add i64 %header, %length), %pos
 }
 
 ; Resolve arbitrary public entry without redirecting natural transfers.
@@ -1099,35 +1148,42 @@ define private ?i64 @thread.start(&ref %Machine ~m, %Table %table, i64 %first) {
 	&ret %first
 }
 
-; The caller already debited the first attempt. Only an admitted successor
-; consumes another attempt.
+; Both callers already subtracted one from a nonzero budget. Restore
+; that reservation before counting the suffix, even at the unsigned limit.
 define private %Reason @thread.dispatch(&ref %Thread ~t, i64 %first,
 		i64 %remaining) {
 	~index: i64 = %first
-	~left: i64 = %remaining
-	; Ordinary handlers need only the current index and invocation frame.
+	%available = add i64 %remaining, 1
+	~t/remaining = %available
+	; Arbitrary paid entry and host continuation bypass the header.
+	&if icmp ne ptr ~t/table/handlers[%first], @thread.debit {
+		%suffix = add i64 &(@thread.after(~t, %first)), 1
+		; A partial suffix cannot reach its terminator.
+		&if icmp ult i64 %available, %suffix {
+			call void @thread.partial(ptr &addr(~t), i64 %first)
+			&ret ~t/reason
+		}
+		~t/remaining = sub i64 %available, %suffix
+	}
+	; A normal continuation needs only a handler lookup and range check.
 	&while true {
 		%fn = ~t/table/handlers[~index]
 		~next: i64 = %fn(~t, ~index)
-		; Only exits and unresolved links need the exact remaining budget.
+		; Links are only returned by terminators and consume the full suffix.
 		&if icmp uge i64 ~next, &Dispatch::Exit {
-			~t/remaining = ~left
-			; A terminal handler spends the attempt even on a failed charge.
-			&if icmp eq i64 ~next, &Dispatch::Exit { &ret ~t/reason }
-			~next = call i64 @thread.link(ptr &addr(~t), i64 ~index, i64 ~next)
-			; A pause or failed transfer has already recorded the exact PC.
+			; A header exit has already settled its own partial or failed attempt.
+			&if icmp eq i64 ~next, &Dispatch::Exit {
+				; Recheck the stable slot here so the common loop need not
+				; retain the handler pointer. Refund only unattempted operations.
+				&if icmp ne ptr ~t/table/handlers[~index], @thread.debit {
+					~t/remaining = add i64 ~t/remaining, &(@thread.after(~t, ~index))
+				}
+				&ret ~t/reason
+			}
+			~next = call i64 @thread.link(i64 ~next, ptr &addr(~t), i64 ~index)
+			; Failed resolution and final transfers cannot reserve more attempts.
 			&if icmp eq i64 ~next, &Dispatch::Exit { &ret ~t/reason }
 		}
-		; A successful debit shares its attempt with the operation.
-		%cost = zext i1 &(icmp ne ptr %fn, @thread.debit) to i64
-		; A stop at a charge header leaves the new block unpaid.
-		&if icmp ult i64 ~left, %cost {
-			~t/remaining = ~left
-			~t/machine/charged = icmp ne ptr ~t/table/handlers[~next], @thread.debit
-			~t/machine/pc = zext i32 ~t/table/entries[~next]/pc to i64
-			&ret &Reason::Continue
-		}
-		~left = sub i64 ~left, %cost
 		~index = ~next
 	}
 	unreachable
