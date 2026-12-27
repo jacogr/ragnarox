@@ -4,10 +4,11 @@
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
 	%Prepared, %Thread, %Target, @prepared.init, @prepared.run, @interpreter.step,
-	&Dispatch::Taken, &Dispatch::Fallthrough, &Dispatch::Direct, &Dispatch::Dynamic, &Dispatch::Exit
+	&Dispatch::Taken, &Dispatch::Fallthrough, &Dispatch::Direct, &Dispatch::Exit
 }
 &import <rx-pvm:machine> {
-	%Machine, @machine.init, @machine.finish, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
+	%Machine, @machine.init, @machine.finish, &Reason::OutOfGas, &Reason::Host,
+	&Reason::Panic, &Reason::Halt, &Reason::Continue, &Limit::Steps
 }
 &import <rx-pvm:memory> { %Memory }
 &import <rx-pvm:program> { %Program, @program.validate }
@@ -81,8 +82,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try icmp ult i32 131070, &Dispatch::Taken
 	&try icmp ult i32 &Dispatch::Taken, &Dispatch::Fallthrough
 	&try icmp ult i32 &Dispatch::Fallthrough, &Dispatch::Direct
-	&try icmp ult i32 &Dispatch::Direct, &Dispatch::Dynamic
-	&try icmp ult i32 &Dispatch::Dynamic, &Dispatch::Exit
+	&try icmp ult i32 &Dispatch::Direct, &Dispatch::Exit
 	; Publish a charge, unlikely and host call followed by the last slot.
 	%p = &try @program.validate(&s"\00\00\04\02\0A\05\00\0B")
 	~s: ptr(%Prepared) = @jumps.owner
@@ -129,8 +129,8 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try @compare.jump(%p, ~m, -1)
 }
 
-&test "prepared indirect jumps check the full wrapped key and reprice self loops" {
-	; Ordinals 1 and 257 alias one cache entry and target PC zero and two.
+&test "prepared indirect jumps decode the wrapped address and reprice self loops" {
+	; Ordinals 1 and 257 share low address bits and target PC zero and two.
 	~wire: [265 x i8] = zeroinitializer
 	~wire[0] = 129
 	~wire[1] = 1
@@ -153,7 +153,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try @compare.jump(%p, ~m, 1)
 	~m/regs[1] = 4294967298
 	&try @compare.jump(%p, ~m, 3)
-	; An odd address and a missing ordinal share the warm key's index.
+	; An odd address and a missing ordinal must still panic.
 	~m/regs[1] = 3
 	&try @compare.jump(%p, ~m, 2)
 	~m/regs[1] = 1026
@@ -196,7 +196,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try icmp eq i1 ~m/charged, false
 }
 
-&test "a dynamic miss preserves the aliased base and the following host payload" {
+&test "an indirect transfer preserves the aliased base and the following host payload" {
 	; Write seven to the base register and jump via its old value minus one.
 	; Address two selects PC five, whose host ID is nine.
 	%p = &try @program.validate(&s"\01\01\08\05\B4\FF\01\07\FF\0A\09\00\A1")
@@ -209,10 +209,10 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try icmp eq i32 ~s[0]/cells[1]/a1, 204
 	&try icmp eq i32 ~s[0]/cells[1]/a2, 7
 	&try icmp eq i32 ~s[0]/cells[1]/a3, -1
-	&try icmp eq i64 ~s[0]/jumps[1], 0
+	&try icmp eq i32 ~s[0]/offsets[5], 0
 	~ram: %Memory = zeroinitializer
 	~pass: i64 = 0
-	; Check the causing PC, payload and unused attempts on a miss and a hit.
+	; Check the causing PC, payload and unused attempts with cold and warm destination blocks.
 	&while icmp ult i64 ~pass, 2 {
 		~actual: %Machine = ~m
 		~budget: i64 = 5
@@ -222,7 +222,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		&try icmp eq i64 %exit/pc, 5
 		&try icmp eq i64 ~actual/regs[12], 7
 		&try icmp eq i64 ~budget, 3
-		&try icmp eq i64 ~s[0]/jumps[1], &(or i64 &(shl i64 2, 32), 2)
+		&try icmp eq i32 ~s[0]/offsets[5], 2147483651
 		~pass = add i64 ~pass, 1
 	}
 }
@@ -366,25 +366,25 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
 	&try icmp eq i64 ~m/pc, 2
 	&try icmp eq i1 ~m/charged, false
-	&try icmp eq i64 ~s[0]/jumps[1], 0
+	&try icmp eq i32 ~s[0]/offsets[2], 0
 	&try icmp eq i64 ~s[0]/used, 2
 	%first = sub i64 1000, ~m/gas
 	; Warm the entry and check that another last-step jump still suspends.
 	~m = @machine.init(0, 1000)
 	~m/regs[1] = 2
 	&try @compare.jump(%p, ~m, 2)
-	; Address two resolves to operation three after its block charge.
-	&try icmp eq i64 ~s[0]/jumps[1], &(or i64 &(shl i64 2, 32), 2)
+	; Address two resolves to the debit at index two.
+	&try icmp eq i32 ~s[0]/offsets[2], 2147483651
 	&try @compare.jump(%p, ~m, 1)
 	; With only the first block paid the target cannot start.
 	~m/gas = %first
 	&try @compare.jump(%p, ~m, 2)
-	; If only the source fits, fallback must leave the jump cache empty.
+	; If only the source fits, fallback must leave the target unpublished.
 	@prepared.init(~s[0], %p)
 	~s[0]/used = 131069
 	~m/gas = 1000
 	&try @compare.jump(%p, ~m, 2)
-	&try icmp eq i64 ~s[0]/jumps[1], 0
+	&try icmp eq i32 ~s[0]/offsets[2], 0
 	&try icmp eq i64 ~s[0]/used, 131071
 }
 
@@ -519,4 +519,63 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		}
 		~op = add i8 ~op, 1
 	}
+}
+
+&test "indirect handlers resolve the live ordinal and return only a debit or interrupt" {
+	; PC zero is unlikely, PC one jumps through r1 and PC three traps.
+	; Entries name a cold start, interior, operand, end and header zero.
+	%p = &try @program.validate(&s"\05\01\04\03\01\02\04\00\02\32\01\00\0B")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 2
+	; Two attempts reach the transfer with no permission to prepare PC three.
+	&try @compare.jump(%p, ~m, 2)
+	&try icmp eq i64 ~s[0]/used, 3
+	&try icmp eq i32 ~s[0]/offsets[3], 0
+	~t: %Thread = zeroinitializer
+	~t/program = &addr(~s[0]/program)
+	~t/table/hot = &addr(~s[0]/cells[0])
+	~t/table/entries = &addr(~s[0]/entries[0])
+	~t/table/handlers = &addr(~s[0]/handlers[0])
+	~t/table/offsets = &addr(~s[0]/offsets[0])
+	~t/table/mapped = &addr(~s[0]/mapped)
+	~t/table/used = &addr(~s[0]/used)
+	~t/table/standard = &addr(~s[0]/standard)
+	~t/machine = ~m
+	~t/machine/charged = true
+	%jump = ~s[0]/handlers[2]
+	; With another attempt the handler itself publishes and returns the header.
+	~t/remaining = 1
+	%cold: %Target = %jump(~t, 2)
+	&try icmp eq i32 %cold, 3
+	&try icmp eq i32 ~s[0]/offsets[3], 2147483652
+	&try icmp eq i64 ~t/remaining, 1
+	~t/machine/regs[1] = 10
+	%zero: %Target = %jump(~t, 2)
+	&try icmp eq i32 %zero, 0
+	; The warm interior and malformed targets panic even on the last attempt.
+	~i: i64 = 4
+	&while icmp ule i64 ~i, 8 {
+		~t/machine/regs[1] = ~i
+		~budget: i64 = 0
+		; Both the final-step mask check and the map lookup must reject them.
+		&while icmp ule i64 ~budget, 1 {
+			~t/remaining = ~budget
+			~t/machine/pc = 99
+			~t/reason = &Reason::Continue
+			%bad: %Target = %jump(~t, 2)
+			&try icmp eq i32 %bad, &Dispatch::Exit
+			&try icmp eq i8 ~t/reason, &Reason::Panic
+			&try icmp eq i64 ~t/machine/pc, 1
+			&try icmp eq i64 ~t/remaining, ~budget
+			~budget = add i64 ~budget, 1
+		}
+		~i = add i64 ~i, 2
+	}
+	~t/machine/regs[1] = 4294901760
+	%halt: %Target = %jump(~t, 2)
+	&try icmp eq i32 %halt, &Dispatch::Exit
+	&try icmp eq i8 ~t/reason, &Reason::Halt
+	&try icmp eq i64 ~s[0]/used, 5
 }

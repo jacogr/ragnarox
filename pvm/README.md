@@ -536,7 +536,7 @@ until rebind or retirement. Keep it disjoint from the owner, program,
 machine, memory and callback buffers. The component never allocates or
 frees the slice. The owner stores no pointers into itself.
 
-Binding resets the arena cursor, jump cache and two-entry price FIFO.
+Binding resets the arena cursor and two-entry price FIFO.
 The first complete block clears exactly the active map prefix before
 publication. A zero word means absent. Subtract one from a nonzero word
 to recover the legal jump bit (bit 31) and stable index (bits 0–30).
@@ -607,19 +607,20 @@ charge index, including zero. Equal successors share one resolution.
 A failed reservation leaves the link unresolved. Rebinding discards
 the links and handlers.
 
-Each indirect jump computes its 32-bit byte address from the live register
-before any accompanying write. The low eight bits of the address divided
-by two select a cache word. Its upper half holds the full nonzero address
-and its lower half holds the debit index. On a miss the handler
-saves the wrapped address in the frame’s detail field for dispatch.
-A host call or fault supplies its own detail. A successful jump with
-steps left can cache its destination after checked fetch. A matching
-address then reaches that debit directly. With no steps left, the jump
-resolves the guest PC without preparing or charging the destination.
-Zero, the halt sentinel,
-unaligned addresses and invalid ordinals always use the single-step checks.
-A collision replaces a mapping only after successful validation.
-Rebinding clears all 256 words.
+Both indirect handlers follow the pinned PolkaVM
+[indirect jump path](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L2547-L2578).
+Each computes the wrapped address from the live register before any
+accompanying write. The write survives halt or panic. The return sentinel
+halts immediately. Other addresses must be nonzero and even. The handler
+reads entry `address / 2 - 1` from the program jump table on every transfer.
+A declared zero-width entry supplies PC zero under the Gray Paper rules.
+
+With another attempt available, the handler resolves the target through
+the same exact PC map as a static jump and returns the debit index directly.
+An interior PC, invalid ordinal or malformed address panics at the source.
+On the final attempt the handler still validates the destination. A legal
+target becomes the unpaid PC without preparation. A full arena also leaves
+a legal destination unpaid so checked execution can continue there.
 
 The dispatch loop passes the invocation frame and current index to each
 handler. Sequential operations return the following index. At a local
@@ -630,7 +631,7 @@ A fault reports the causing instruction.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a step limit or fault. On 64-bit
-targets the machine occupies 128 bytes and the frame occupies 256 bytes.
+targets the machine occupies 128 bytes and the frame occupies 248 bytes.
 These two copies cover all registers, PC, gas and the charged flag.
 Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.
@@ -648,10 +649,10 @@ no guest step.
 The prepared handler argument and result use the same unsigned 32-bit
 target as the ordinary call path in the pinned PolkaVM interpreter.
 Values below 131,071 index the arena. The all-ones value (0xffffffff)
-returns the interrupt recorded in the frame. Four temporary values
-131,072 through 131,075 request resolution of a taken branch, fallthrough,
-direct transfer or dynamic miss. Dispatch resolves these from the source
-slot without repeating the operation. Byte PCs, gas and public attempt
+returns the interrupt recorded in the frame. Three temporary values
+131,072 through 131,074 request resolution of a taken branch, fallthrough
+or direct transfer. Dispatch resolves these from the source slot without
+repeating the operation. Byte PCs, gas and public attempt
 counts remain 64-bit.
 The invocation frame carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
@@ -667,8 +668,9 @@ the selected edge on demand. PolkaVM resolves both edges and restarts the
 branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
-The dispatch loop keeps the remaining attempt count locally and publishes
-it to the invocation frame only on resolution or exit. Charge handlers
+The bounded loop keeps the remaining attempts in the invocation frame.
+Indirect handlers pass permission to prepare a successor separately from
+the address. Resolution itself spends no attempts. Charge handlers
 share the reserved attempt with the next operation. Only a continuing
 guest operation reserves a new attempt. A failed charge exits with the
 current attempt spent, including at the maximum unsigned budget.

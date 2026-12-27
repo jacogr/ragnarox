@@ -90,12 +90,12 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Target = &alias i32
 ; Temporary link requests stay outside the arena and below Exit.
 %Dispatch = &enum i32 {
-	Taken = 131072, Fallthrough = 131073, Direct = 131074, Dynamic = 131075, Exit = 4294967295
+	Taken = 131072, Fallthrough = 131073, Direct = 131074, Exit = 4294967295
 }
 ; A handler receives the invocation frame and its own index.
 %Handler = &alias ptr(%Target (&ref %Thread, %Target))
 %Table = &struct {
-	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args), jumps: ptr(i64),
+	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args),
 	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
 	used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo),
 	standard: ptr(i1)
@@ -111,7 +111,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; one runner and keep the validated program bytes immutable until rebind.
 %Prepared = &struct {
 	program: %Program, prices: %BlockPrices,
-	offsets: [524288 x i32], workspace: %Slice(i32), jumps: [256 x i64],
+	offsets: [524288 x i32], workspace: %Slice(i32),
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
 	standard: i1, mapped: i1, fallback: i1
 }
@@ -122,8 +122,6 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/used = 0
 	~owner/standard = false
 	~owner/prices = zeroinitializer
-	; Zero cannot name a successful dynamic address, even for target PC zero.
-	~owner/jumps = zeroinitializer
 	~owner/workspace = zeroinitializer
 	~owner/mapped = false
 	~owner/fallback = false
@@ -160,7 +158,6 @@ define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view/entries = &addr(~owner/entries[0])
 	~view/hot = &addr(~owner/cells[0])
 	~view/used = &addr(~owner/used)
-	~view/jumps = &addr(~owner/jumps[0])
 	&ret ~view
 }
 
@@ -1061,20 +1058,20 @@ define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 	ret i32 &Dispatch::Exit
 }
 
-; Resolve only the requested edge. The source operation has already run,
-; including any write to the register used for a dynamic address.
+; The bounded loop reserves the current attempt before calling a handler.
+define private i1 @thread.has.next(&const %Thread ~t) {
+	&ret icmp ne i64 ~t/remaining, 0
+}
+
+; Resolve only the selected static edge after its source operation.
 define private %Target @thread.link(&ref %Thread ~t, %Target %pos, %Target %edge) noinline {
-	; A cache miss saved the wrapped address before returning to dispatch.
-	&if icmp eq i32 %edge, &Dispatch::Dynamic {
-		&ret @thread.resolve(~t, ~t/detail, %pos)
-	}
 	%taken = icmp ne i32 %edge, &Dispatch::Fallthrough
 	%branch = icmp ne i32 %edge, &Dispatch::Direct
 	%e = &addr(~t/table/entries[%pos])
 	%dest = select i1 %taken, i32 %e[0]/target, i32 %e[0]/next
 	%pc = zext i32 %dest to i64
 	; No preparation or charge is permitted at the budget boundary.
-	&if icmp ne i64 ~t/remaining, 0 {
+	&if @thread.has.next(~t) {
 		; Only a stable published debit can be linked.
 		&if %header = @thread.target(~t/program[0], %pc, ~t/table) {
 			%a = &addr(~t/table/hot[%pos])
@@ -1143,14 +1140,13 @@ define private ?%Target @thread.start(&ref %Machine ~m, %Table %table, i32 %tagg
 define private %Reason @thread.dispatch(&ref %Thread ~t, %Target %first,
 		i64 %remaining) {
 	~index: %Target = %first
-	~left: i64 = %remaining
+	~t/remaining = %remaining
 	; Ordinary handlers need only the current index and invocation frame.
 	&while true {
 		%fn = ~t/table/handlers[~index]
 		~next: %Target = %fn(~t, ~index)
-		; Only exits and unresolved links need the exact remaining budget.
+		; Only interrupts and unresolved static edges leave the handler range.
 		&if icmp uge i32 ~next, 131071 {
-			~t/remaining = ~left
 			; A terminal handler spends the attempt even on a failed charge.
 			&if icmp eq i32 ~next, &Dispatch::Exit { &ret ~t/reason }
 			~next = call i32 @thread.link(ptr &addr(~t), i32 ~index, i32 ~next)
@@ -1160,13 +1156,12 @@ define private %Reason @thread.dispatch(&ref %Thread ~t, %Target %first,
 		; A successful debit shares its attempt with the operation.
 		%cost = zext i1 &(icmp ne ptr %fn, @thread.debit) to i64
 		; A stop at a charge header leaves the new block unpaid.
-		&if icmp ult i64 ~left, %cost {
-			~t/remaining = ~left
+		&if icmp ult i64 ~t/remaining, %cost {
 			~t/machine/charged = icmp ne ptr ~t/table/handlers[~next], @thread.debit
 			~t/machine/pc = zext i32 ~t/table/entries[~next]/pc to i64
 			&ret &Reason::Continue
 		}
-		~left = sub i64 ~left, %cost
+		~t/remaining = sub i64 ~t/remaining, %cost
 		~index = ~next
 	}
 	unreachable
@@ -1775,52 +1770,34 @@ define private %Target @thread.write.jump(&ref %Thread ~t, %Target %pos) {
 	&ret %s[0]/a2
 }
 
-; Resolve a new address through the single-step checks. The caller has
-; already spent the attempt and performed any accompanying register write.
-define private %Target @thread.resolve(&ref %Thread ~t, i64 %address, %Target %pos) {
-	~t/machine/pc = zext i32 ~t/table/hot[%pos]/a0 to i64
-	%step = @control.dynamic(~t/program[0], ~t/machine, %address)
-	; Halt, invalid ordinals and invalid block starts never publish a mapping.
-	&if icmp eq i8 %step/reason, &Reason::Continue {
-		; A last-step jump sets the guest PC but cannot prepare the target.
-		&if icmp ne i64 ~t/remaining, 0 {
-			; Keep the old mapping if the full arena requires checked execution.
-			&if %cell = @thread.target(~t/program[0], ~t/machine/pc, ~t/table) {
-				%index = and i64 &(lshr i64 %address, 1), 255
-				~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), &(zext i32 %cell to i64)
-				&ret %cell
-			}
+; Both indirect handlers decode the live address and return a debit
+; index or an interrupt. Only the bounded caller supplies the attempt gate.
+define private %Target @thread.transfer(&ref %Thread ~t, i32 %pc, i64 %sum, i1 %canPrepare) {
+	; A legal target can already have a stable offset in the exact PC map.
+	&if %dest = @control.destination(~t/program[0], %sum) {
+		; Never prepare the successor on the last attempted instruction.
+		&if %canPrepare {
+			; Warm hits check the legal bit. Cold hits prepare the whole block.
+			&if %header = @thread.target(~t/program[0], %dest, ~t/table) { &ret %header }
 		}
-		~t/machine/charged = false
+		; Distinguish a valid pause or full arena from a malformed target.
+		&if @program.block(~t/program[0], %dest) { &ret @thread.pause(~t, %dest) }
+		~t/reason = &Reason::Panic
+	; The sentinel and invalid ordinals interrupt at the source PC.
+	} &else %reason {
+		~t/reason = %reason
 	}
-	~t/reason = %step/reason
+	~t/machine/pc = zext i32 %pc to i64
+	~t/detail = 0
 	ret i32 &Dispatch::Exit
-}
-
-; Compare the full wrapped byte address. An empty word has key zero,
-; which must always go through the checked panic path.
-define private %Target @thread.transfer(&ref %Thread ~t, i64 %sum) alwaysinline {
-	%address = and i64 %sum, 4294967295
-	%index = and i64 &(lshr i64 %address, 1), 255
-	%word = ~t/table/jumps[%index]
-	%match = icmp eq i64 &(lshr i64 %word, 32), %address
-	; A hit already has a stable destination. A miss still checks the
-	; budget before fetching or publishing a new cell.
-	&if and i1 %match, &(icmp ne i64 %address, 0) {
-		%cell = trunc i64 %word to i32
-		&ret %cell
-	}
-	; Only a miss needs the address after this handler returns.
-	~t/detail = %address
-	ret i32 &Dispatch::Dynamic
 }
 
 ; Compute A + X before narrowing to the dynamic address width.
 define private %Target @thread.indirect(&ref %Thread ~t, %Target %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%sum = add i64 ~t/machine/regs[%s[0]/a1], &(sext i32 %s[0]/a2 to i64)
-	%r = call i32 @thread.transfer(ptr &addr(~t), i64 %sum)
-	&ret %r
+	%more = @thread.has.next(~t)
+	&ret @thread.transfer(~t, %s[0]/a0, %sum, %more)
 }
 
 ; Compute B + Y before writing A, including when the transfer halts or panics.
@@ -1830,8 +1807,8 @@ define private %Target @thread.write.indirect(&ref %Thread ~t, %Target %pos) {
 	%dst = zext i32 &(and i32 %s[0]/a1, 15) to i64
 	%sum = add i64 ~t/machine/regs[%base], &(sext i32 %s[0]/a3 to i64)
 	~t/machine/regs[%dst] = sext i32 %s[0]/a2 to i64
-	%r = call i32 @thread.transfer(ptr &addr(~t), i64 %sum)
-	&ret %r
+	%more = @thread.has.next(~t)
+	&ret @thread.transfer(~t, %s[0]/a0, %sum, %more)
 }
 
 ; Direct jumps and fallthrough were checked at fill time.
