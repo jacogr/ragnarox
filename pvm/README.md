@@ -519,15 +519,14 @@ invocation, or retain them to resume a suspended one.
 The owner holds a directory of 131,072 entries indexed by the low 17
 PC bits, a 16 KiB bitmap, an arena of 131,071 handler slots, its used
 count, the validated view, a two-entry price FIFO and a 256-entry dynamic
-jump cache (8,407,104 bytes total on 64-bit targets). Each 16-byte directory
+jump cache (7,358,536 bytes total on 64-bit targets). Each 16-byte directory
 entry holds the exact PC, a cell index and one previous index plus one.
 A collision can recover the previous cell after checking its PC. Each
-index selects a typed handler, a 16-byte operand record and 24 bytes of
-metadata in separate arrays. The operands hold X, the low word of Y, the
-opcode and three register indices. The metadata holds the sequential PC
-word, charge index, byte PC and upper word of Y. Keeping both words preserves
-invalid wide destinations for the ordinary control checks as well as
-resolved links. Code length is bounded by 2²⁵.
+index selects a typed handler, a 16-byte operand record and 16 bytes of
+metadata in separate arrays. Metadata holds the sequential and current
+byte PCs, block charge index and static destination PC. The checked
+control path reuses the destination field for the upper word of an
+unchecked operand. Code length is bounded by 2²⁵.
 Caller-supplied PCs are checked at full width before narrowing.
 
 Binding resets the arena cursor, jump cache, FIFO and reachable bitmap
@@ -539,10 +538,15 @@ between invocations requires no pointer repairs.
 Each successful fill selects a typed handler. Direct jumps, static
 load-and-jump and explicit fallthrough can use a checked destination.
 Conditional branches require both destinations to be legal block starts.
-Invalid static transfers retain the ordinary control checks. Arithmetic and branch
-handlers specialize the same equations as the single-step implementation.
-Indirect register loads and stores (120–130) and absolute loads 57 and 58
-select their width and sign extension at fill time. Each access still checks
+Invalid static transfers retain the ordinary control checks. Register and
+branch handlers specialize the same equations as the single-step
+implementation. All 11 unary, 31 immediate and 41 three-register operations
+select a constant opcode at fill time. Conditional moves read the old
+destination before writing, even when it aliases a source.
+All 30 scalar loads and stores select their width, signedness and operand
+form at fill time. The prepared and decoded paths share the address and
+payload equations. Both immediate store forms reconstruct the signed
+payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
@@ -562,12 +566,14 @@ fresh invocation can still use that space for a smaller block.
 
 A static transfer first checks the remaining budget. On the first
 attempt to enter a destination, checked fetch resolves its exact byte PC.
-The source cell keeps that PC in the low 32 bits of the destination and
-stores the arena index plus one in the high 32 bits. Zero in the high
-word means unresolved. A branch selects its destination from live
-registers on every attempt. The two paths can resolve independently.
-A directory collision cannot move a linked cell. Rebinding discards all
-links along with the arena. Only the guest PC is visible on a stop.
+Each conditional operand record carries the signed comparison immediate
+in the low word of X, the taken index in its high word and the fallthrough
+index in Y. Direct jumps use Y for the only link, preserving X for any
+register write. Zero denotes an unresolved operation because the first
+slot of every block is a charge handler. The selected operation follows
+its charge handler immediately. A resolved transfer with budget left
+therefore needs no byte PC lookup. Equal successors share one resolution.
+Rebinding discards all links along with the arena.
 
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
@@ -588,7 +594,9 @@ A fault instead reports the causing instruction. The frame borrows the
 machine only for the current invocation.
 
 Each prepared block starts with a charge handler that holds the block
-price and returns the requested operation index. A successful charge and
+price and advances one slot to the first operation. A fresh interior
+entry pays the same price before dispatching directly to the requested
+operation, skipping the prefix. A successful charge and
 its operation share one guest attempt. A failed charge spends that
 attempt at the requested PC, including on an interior entry. Paid
 retries go straight to the operation. Unlikely uses an ordinary
@@ -599,6 +607,26 @@ Handlers return the next index or the arena bound for a pause or exit.
 The invocation frame carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
+
+### Interpreter comparison
+
+Like the [locked PolkaVM interpreter](../verification/pvm/reference/Cargo.lock),
+Ragnaröx prepares blocks lazily and dispatches through separate handler
+and 16-byte operand arrays. A resolved branch selects an index from its
+operands. Ragnaröx checks both destinations during preparation and binds
+the selected edge on demand. PolkaVM resolves both edges and restarts the
+branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
+pauses, faults and host continuations.
+
+The public step limit requires the loop to distinguish a charge handler
+from a guest operation. PolkaVM omits unlikely in its default release
+interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
+entry separately and advance the natural charge index by one.
+
+Ragnaröx computes a 64-bit price in a separate walk after preparation.
+PolkaVM accumulates a 32-bit price during compilation. Ragnaröx also
+checks the live memory mode on access, since callbacks can replace RAM.
+PolkaVM selects memory handlers during compilation.
 
 ## Generic host calls
 
