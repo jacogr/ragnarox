@@ -554,23 +554,6 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinli
 	&ret false
 }
 
-; Initialize only the PC tag of an unpublished successor. An already
-; published index can name a different PC, including the origin of this
-; edge. Leave it intact so its full tag still controls collision handling.
-define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
-	; A dynamic resolution only publishes in-range destinations.
-	&if icmp uge i64 %pc, %len { &ret }
-	%index = and i64 %pc, 131071
-	%word = lshr i64 %index, 6
-	%bit = shl i64 1, &(and i64 %index, 63)
-	; The sentinel cannot equal an in-range byte PC. Leave validity clear
-	; until fetch installs a decoded instruction, handler and price slot.
-	&if icmp eq i64 &(and i64 %table/valid[%word], %bit), 0 {
-		%table/directory[%index]/pc = -1
-	}
-	&ret
-}
-
 ; Leave room for sixteen instruction cells and one cut in 131071 cells.
 define private i1 @thread.full(%Table %table) {
 	&ret icmp ugt i64 %table/used[0], 131054
@@ -1149,10 +1132,21 @@ define private %Reason @thread.resolve(&ref %Thread ~t, &ref %Machine ~m, &ref %
 	%step = @control.dynamic(~t/program[0], ~m, %address)
 	; Halt, invalid ordinals and invalid block starts never publish a mapping.
 	&if icmp eq i8 %step/reason, &Reason::Continue {
-		@thread.guard(~t/table, ~m/pc, ~t/program[0]/frame/code/len)
-		%index = and i64 &(lshr i64 %address, 1), 255
-		; Both the full byte address and the verified code PC fit in 32 bits.
-		~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), ~m/pc
+		; A last-step jump sets the guest PC but cannot prepare the target.
+		&if icmp ne i64 %remaining, 0 {
+			; Keep the old mapping if the full arena requires checked execution.
+			&if %dest = @thread.fetch(~t/program[0], ~m/pc, ~t/table) {
+				; Fetch publishes the exact PC before returning, as for static links.
+				%tag = and i64 ~m/pc, 131071
+				%cell = zext i32 ~t/table/directory[%tag]/index to i64
+				%index = and i64 &(lshr i64 %address, 1), 255
+				~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), %cell
+				; Dispatch through the same budget and charge checks as a hit.
+				%packed = or i64 ~m/pc, &(shl i64 &(add i64 %cell, 1), 32)
+				%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %packed, i1 true)
+				ret i8 %r
+			}
+		}
 		~m/charged = false
 	}
 	&ret %step/reason
@@ -1166,22 +1160,14 @@ define private %Reason @thread.transfer(&ref %Thread ~t, &ref %Machine ~m, &ref 
 	%index = and i64 &(lshr i64 %address, 1), 255
 	%word = ~t/table/jumps[%index]
 	%match = icmp eq i64 &(lshr i64 %word, 32), %address
-	; A hit still requires the exact destination tag, budget and block charge.
-	&if and i1 %match, &(icmp ne i64 %address, 0) {
-		%pc = and i64 %word, 4294967295
-		; A budget stop never reads a destination.
-		&if icmp eq i64 %remaining, 0 {
-			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
-		}
-		%dir = &addr(~t/table/directory[&(and i64 %pc, 131071)])
-		; A dynamic destination still needs an exact tag.
-		&if icmp ne i64 %dir[0]/pc, %pc {
-			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
-		}
-		; Every published index is below 131071. Reuse the transfer
-		; path without retaining a link in a dynamic instruction.
-		%one = add nuw i32 %dir[0]/index, 1
-		%packed = or i64 %pc, &(shl i64 &(zext i32 %one to i64), 32)
+	%live = icmp ne i64 %remaining, 0
+	; Only a live attempt may read the cell. At a budget stop the ordinary
+	; resolver computes the guest PC without touching the destination.
+	&if and i1 %live, &(and i1 %match, &(icmp ne i64 %address, 0)) {
+		%cell = and i64 %word, 4294967295
+		; Reuse the static dispatcher's one-based index and guest PC format.
+		%pc = zext i32 ~t/table/hot[%cell]/pc to i64
+		%packed = or i64 %pc, &(shl i64 &(add i64 %cell, 1), 32)
 		%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %packed, i1 true)
 		ret i8 %r
 	}
