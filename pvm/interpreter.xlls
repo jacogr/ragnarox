@@ -78,8 +78,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; by the decoder make room for a typed handler and a sequential PC.
 %Hot = &struct {
 	pc: i64, price: i64, handler: %Handler, next: i64,
-	op: i8, a: i8, b: i8, d: i8, skip: i8, branchSize: i8, branchA: i8, branchB: i8,
-	target: i64, x: i64, y: i64
+	op: i8, a: i8, b: i8, d: i8, skip: i64, x: i64, y: i64
 }
 ; The fifth argument carries the sequential PC for the matched slot.
 ; Its exact current PC remains in the slot for faults and control exits.
@@ -274,7 +273,7 @@ define internal !(%Limit)%Invocation @interpreter.resume(&const %Program ~p, &re
 	&ret(failure) &Limit::Steps
 }
 
-; The same validation applies to independent and paired conditional branches.
+; Check both conditional destinations before selecting a direct handler.
 define private i1 @branch.valid(&const %Program ~p, i64 %target, i64 %fall) {
 	; Even an untaken transfer requires a legal destination.
 	&if !@program.block(~p, %target) { &ret false }
@@ -491,90 +490,6 @@ remaining:
 	&ret @thread.control
 }
 
-; Only these nonterminating arithmetic rows inspect the next opcode.
-; Validation guarantees a marked in-range successor for each of them.
-define private ?%Handler @pair.select(&const %Program ~p, &const %Hot ~s) {
-	; Arithmetic opcode 131 has a checked sequential successor.
-	&if icmp eq i8 ~s/op, 131 {
-		%op131 = load i8, ptr &addr(~p/frame/code/data[~s/next])
-		; Match add32.ltu.
-		&if icmp eq i8 %op131, 83 { &ret @pair.add32.ltu }
-		; Match add32.les.
-		&if icmp eq i8 %op131, 88 { &ret @pair.add32.les }
-		; Match add32.lts.reg.
-		&if icmp eq i8 %op131, 173 { &ret @pair.add32.lts.reg }
-		&ret(none)
-	}
-	; Arithmetic opcode 132 has a checked sequential successor.
-	&if icmp eq i8 ~s/op, 132 {
-		%op132 = load i8, ptr &addr(~p/frame/code/data[~s/next])
-		; Match and.eq.
-		&if icmp eq i8 %op132, 81 { &ret @pair.and.eq }
-		&ret(none)
-	}
-	; Arithmetic opcode 139 has a checked sequential successor.
-	&if icmp eq i8 ~s/op, 139 {
-		%op139 = load i8, ptr &addr(~p/frame/code/data[~s/next])
-		; Match shr32.ne.
-		&if icmp eq i8 %op139, 82 { &ret @pair.shr32.ne }
-		&ret(none)
-	}
-	; Arithmetic opcode 149 has a checked sequential successor.
-	&if icmp eq i8 ~s/op, 149 {
-		%op149 = load i8, ptr &addr(~p/frame/code/data[~s/next])
-		; Match add.eq.
-		&if icmp eq i8 %op149, 81 { &ret @pair.add.eq }
-		; Match add.ne.
-		&if icmp eq i8 %op149, 82 { &ret @pair.add.ne }
-		; Match add.ne.reg.
-		&if icmp eq i8 %op149, 171 { &ret @pair.add.ne.reg }
-		&ret(none)
-	}
-	; Arithmetic opcode 152 has a checked sequential successor.
-	&if icmp eq i8 ~s/op, 152 {
-		%op152 = load i8, ptr &addr(~p/frame/code/data[~s/next])
-		; Match shr.lts.reg.
-		&if icmp eq i8 %op152, 173 { &ret @pair.shr.lts.reg }
-		; Match shr.geu.reg.
-		&if icmp eq i8 %op152, 174 { &ret @pair.shr.geu.reg }
-		&ret(none)
-	}
-	; Arithmetic opcode 200 has a checked sequential successor.
-	&if icmp eq i8 ~s/op, 200 {
-		%op200 = load i8, ptr &addr(~p/frame/code/data[~s/next])
-		; Match sum.eq.reg.
-		&if icmp eq i8 %op200, 170 { &ret @pair.sum.eq.reg }
-		&ret(none)
-	}
-	&ret(none)
-}
-
-; Pair operands are owned by the arithmetic slot. Independent entry at the
-; conditional still decodes, validates and prices its own instruction.
-define private void @pair.prepare(&const %Program ~p, &ref %Hot ~s) {
-	; A zero size leaves the ordinary handler and payload in force.
-	~s/branchSize = 0
-	; Decode the second instruction only for supported opcode combinations.
-	&if %handler = @pair.select(~p, ~s) {
-		; Retain ordinary execution if the second instruction cannot be decoded.
-		&if %b = @instruction.decode(~p, ~s/next) {
-			%size = add i64 %b/skip, 1
-			%fall = add i64 ~s/next, %size
-			%target = select i1 &(icmp ult i8 %b/op, 170), i64 %b/y, i64 %b/x
-			; Invalid transfers keep the checked path and its gas priority.
-			&if !@branch.valid(~p, %target, %fall) { &ret }
-			~s/branchA = %b/a
-			~s/branchB = %b/b
-			~s/branchSize = trunc i64 %size to i8
-			~s/target = %target
-			; The selected arithmetic rows never consume Y.
-			~s/y = %b/x
-			~s/handler = %handler
-		}
-	}
-	&ret
-}
-
 ; Fill one compact slot only after validating the exact marked PC.
 ; Failed decodes preserve any live colliding slot and handler.
 define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinline {
@@ -588,11 +503,9 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinli
 		~s/a = %i/a
 		~s/b = %i/b
 		~s/d = %i/d
-		; Validated instruction skips are at most 24 bytes.
-		~s/skip = trunc i64 %i/skip to i8
+		~s/skip = %i/skip
 		~s/x = %i/x
 		~s/y = %i/y
-		@pair.prepare(~p, ~s)
 		&ret true
 	}
 	&ret false
@@ -619,13 +532,6 @@ define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
 ; Initialize static successor tags before calling the handler.
 ; A dynamic destination gains its guard at the first successful resolution.
 define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
-	; A paired handler dispatches only to the conditional's two successors.
-	; A stop at its interior PC resumes through the ordinary checked fetch.
-	&if icmp ne i8 ~s/branchSize, 0 {
-		@thread.guard(%table, ~s/target, %len)
-		@thread.guard(%table, &(add i64 ~s/next, &(zext i8 ~s/branchSize to i64)), %len)
-		&ret
-	}
 	; Every nonterminator has a successor by program validation. Conditional
 	; branches and explicit fallthrough also use this address.
 	@thread.guard(%table, ~s/next, %len)
@@ -672,7 +578,7 @@ define private %Instruction @thread.operands(&const %Hot ~s) {
 	~i/a = ~s/a
 	~i/b = ~s/b
 	~i/d = ~s/d
-	~i/skip = zext i8 ~s/skip to i64
+	~i/skip = ~s/skip
 	~i/x = ~s/x
 	~i/y = ~s/y
 	&ret ~i
@@ -1416,126 +1322,5 @@ define private %Reason @thread.sum(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot 
 	%v = call i64 @binary.inline(i8 200, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
 	~m/regs[~s/d] = %v
 	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i1 false)
-	ret i8 %r
-}
-
-; Constant opcodes fold the shared arithmetic and predicate equations.
-; Read all arithmetic operands before writing, then read the live predicate.
-; The forwarded sequential PC names the conditional if its attempt must wait.
-define private i64 @pair.execute(&ref %Machine ~m, &const %Hot ~s, i64 %remaining,
-		i64 %seq, i8 %op, i8 %branch) alwaysinline {
-	; Only register addition uses the three-register operand layout here.
-	&if icmp eq i8 %op, 200 {
-		%sum = call i64 @binary.inline(i8 %op, i64 ~m/regs[~s/a], i64 ~m/regs[~s/b], i64 0)
-		~m/regs[~s/d] = %sum
-	} &else {
-		%value = call i64 @binary.inline(i8 %op, i64 ~m/regs[~s/b], i64 ~s/x, i64 0)
-		~m/regs[~s/a] = %value
-	}
-	; The first attempt has already been counted by the dispatcher.
-	&if icmp eq i64 %remaining, 0 { &ret %seq }
-	%rhs = select i1 &(icmp ult i8 %branch, 170), i64 ~s/y, i64 ~m/regs[~s/branchB]
-	%take = call i1 @taken(i8 %branch, i64 ~m/regs[~s/branchA], i64 %rhs)
-	%fall = add i64 %seq, &(zext i8 ~s/branchSize to i64)
-	&ret select i1 %take, i64 ~s/target, i64 %fall
-}
-
-; Match the handler ABI for mandatory tail calls at either optimization level.
-define private %Reason @pair.finish(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %next, i1 %entry) alwaysinline {
-	; Stopping before the conditional retains the original block charge.
-	&if icmp eq i64 %remaining, 0 {
-		&ret @thread.pause(~t, ~m, 0, %next, false)
-	}
-	; Count the branch. Only a further attempt may charge its successor.
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 &(sub i64 %remaining, 1), i64 %next, i1 true)
-	ret i8 %r
-}
-
-; Specialize arithmetic 131 followed by conditional 83.
-define private %Reason @pair.add32.ltu(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 131, i8 83)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 131 followed by conditional 88.
-define private %Reason @pair.add32.les(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 131, i8 88)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 131 followed by conditional 173.
-define private %Reason @pair.add32.lts.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 131, i8 173)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 132 followed by conditional 81.
-define private %Reason @pair.and.eq(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 132, i8 81)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 139 followed by conditional 82.
-define private %Reason @pair.shr32.ne(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 139, i8 82)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 149 followed by conditional 81.
-define private %Reason @pair.add.eq(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 149, i8 81)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 149 followed by conditional 82.
-define private %Reason @pair.add.ne(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 149, i8 82)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 149 followed by conditional 171.
-define private %Reason @pair.add.ne.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 149, i8 171)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 152 followed by conditional 173.
-define private %Reason @pair.shr.lts.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 152, i8 173)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 152 followed by conditional 174.
-define private %Reason @pair.shr.geu.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 152, i8 174)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
-	ret i8 %r
-}
-
-; Specialize arithmetic 200 followed by conditional 170.
-define private %Reason @pair.sum.eq.reg(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
-		i64 %remaining, i64 %seq, i1 %entry) {
-	%next = call i64 @pair.execute(ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %seq, i8 200, i8 170)
-	%r = musttail call i8 @pair.finish(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %next, i1 false)
 	ret i8 %r
 }
