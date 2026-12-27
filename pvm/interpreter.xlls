@@ -92,7 +92,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	directory: ptr(%Directory), used: ptr(i64)
 }
 %Thread = &struct {
-	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, remaining: i64, detail: i64
+	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, remaining: i64, detail: i64, cause: ptr(%Hot)
 }
 
 ; Caller-owned storage. Allocate outside the stack, lend exclusively to
@@ -245,7 +245,7 @@ define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m
 	~p: %Program = %program
 	~decoded: %Decoded
 	%table = @local.table(~decoded)
-	%result = &try @interpreter.resume(~p, ~m, ~ram, ~remaining, ~prices, %table)
+	%result = &try @interpreter.checked(~p, ~m, ~ram, ~remaining, ~prices, %table)
 	&ret %result
 }
 
@@ -253,20 +253,51 @@ define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m
 define !(%Limit)%Invocation @prepared.run(&ref %Prepared ~owner, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining) {
 	%table = @prepared.table(~owner)
-	%result = &try @interpreter.resume(~owner/program, ~m, ~ram, ~remaining, ~owner/prices, %table)
+	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
+	%result = &try @thread.run(~t, ~m, ~remaining, ~owner/prices)
 	&ret %result
 }
 
-; Internal continuation for the interpreter and host loops. Both keep
-; the same immutable program for the lifetime of both tables.
-define internal !(%Limit)%Invocation @interpreter.resume(&const %Program ~p, &ref %Machine ~m,
+; One invocation owns this frame, including across automatic host replies.
+define internal %Thread @thread.init(&const %Program ~p, &ref %Memory ~ram, %Table %table) {
+	~t: %Thread = zeroinitializer
+	~t/program = &addr(~p)
+	~t/ram = &addr(~ram)
+	~t/table = %table
+	&ret ~t
+}
+
+; Enter a host runner or resume after its single typed callback. Only
+; prepared suspension can supply a cell in the current immutable run.
+define internal !(%Limit)%Invocation @interpreter.resume(&ref %Thread ~t, &ref %Machine ~m,
+		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
+	; The ordinary host runner retains its checked local table.
+	&if icmp eq ptr ~t/table/hot, null {
+		%local = &try @interpreter.checked(~t/program[0], ~m, ~t/ram[0], ~remaining, ~prices, ~t/table)
+		&ret %local
+	}
+	; A continuing reply already advanced the PC in the paid block.
+	&if icmp ne ptr ~t/cause, null {
+		; An exhausted budget stops before reading the adjacent cell.
+		&if icmp eq i64 ~remaining, 0 { &ret(failure) &Limit::Steps }
+		%slot = &addr(~t/cause[1])
+		~t/cause = null
+		; A cut returns the debit and continues through checked fetch.
+		~remaining = sub i64 ~remaining, 1
+		%reason = %slot[0]/handler(~t, ~m, %slot[0], ~remaining, %slot[0]/next, false)
+		~remaining = ~t/remaining
+		; A new host suspension has installed its own cause by this point.
+		&if %exit = @machine.finish(~m, @step.result(%reason, ~t/detail)) { &ret %exit }
+	}
+	; Fresh entry and paused chains require a checked PC lookup.
+	%chain = &try @thread.run(~t, ~m, ~remaining, ~prices)
+	&ret %chain
+}
+
+; Ordinary runs and exhausted prepared arenas use the same local interpreter.
+define private !(%Limit)%Invocation @interpreter.checked(&const %Program ~p, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices,
 		%Table %table) {
-	; Prepared dispatch can tail-call a cached successor without unwinding.
-	&if icmp ne ptr %table/hot, null {
-		%chain = &try @thread.run(~p, ~m, ~ram, ~remaining, ~prices, %table)
-		&ret %chain
-	}
 	; A zero budget makes no attempt, including no gas charge.
 	&while icmp ne i64 ~remaining, 0 {
 		~remaining = sub i64 ~remaining, 1
@@ -375,6 +406,8 @@ pred.ges.reg:
 		&if @program.block(~p, %i/y) { &ret @thread.write.jump }
 		&ret @thread.control
 	}
+	; An ecalli always suspends at its own byte PC.
+	&if icmp eq i8 %op, 10 { &ret @thread.host }
 	; Unlikely changes the price only.
 	&if icmp eq i8 %op, 2 { &ret @thread.unlikely }
 	; Select the checked store8 row.
@@ -565,11 +598,8 @@ define private ?ptr(%Hot) @thread.prepare(&const %Program ~p, i64 %pc, %Table %t
 			%table/used[0] = ~cell
 			&ret &addr(%table/hot[%first])
 		}
-		; Do not prepare across a callback.
-		&if icmp eq i8 %slot[0]/op, 10 {
-			%table/used[0] = ~cell
-			&ret &addr(%table/hot[%first])
-		}
+		; A host callback cannot change the program. Its successor is
+		; another independent cell or the cut installed below.
 		~at = %slot[0]/next
 	}
 	%table/hot[~cell]/handler = @thread.cut
@@ -713,22 +743,19 @@ define private %Reason @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot
 	ret i8 %r
 }
 
-; Start or resume after a miss. This frame owns all mutable thread state.
-define private !(%Limit)%Invocation @thread.run(&const %Program ~p, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices, %Table %table) {
-	~t: %Thread = zeroinitializer
-	~t/program = &addr(~p)
-	~t/ram = &addr(~ram)
-	~t/table = %table
+; Start or resume after a miss. Keep the fallback table off the reply path.
+define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~m,
+		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
+	%table = ~t/table
 	; Debit one attempt even for a failed fetch or charge.
 	&while icmp ne i64 ~remaining, 0 {
 		~remaining = sub i64 ~remaining, 1
 		~reason: %Reason = &Reason::Panic
 		; Only validated PCs can reach the handler table.
-		&if %slot = @thread.fetch(~p, ~m/pc, %table) {
+		&if %slot = @thread.fetch(~t/program[0], ~m/pc, %table) {
 			~reason = &Reason::OutOfGas
 			; Enter the chain only after the current block has been paid.
-			&if @charge(~p, ~m, ~prices, %slot[0]/price) {
+			&if @charge(~t/program[0], ~m, ~prices, %slot[0]/price) {
 				~reason = %slot[0]/handler(~t, ~m, %slot[0], ~remaining, %slot[0]/next, false)
 				~remaining = ~t/remaining
 			}
@@ -738,13 +765,24 @@ define private !(%Limit)%Invocation @thread.run(&const %Program ~p, &ref %Machin
 			~remaining = add i64 ~remaining, 1
 			~local: %Decoded
 			%fallback = @local.table(~local)
-			%checked = &try @interpreter.resume(~p, ~m, ~ram, ~remaining, ~prices, %fallback)
+			%checked = &try @interpreter.checked(~t/program[0], ~m, ~t/ram[0], ~remaining, ~prices, %fallback)
 			&ret %checked
 		}
 		; Normalize terminal results once at the public invocation boundary.
 		&if %exit = @machine.finish(~m, @step.result(~reason, ~t/detail)) { &ret %exit }
 	}
 	&ret(failure) &Limit::Steps
+}
+
+; A manual caller sees the causing PC and ID. Automatic replies may
+; additionally resume through this cell during the same invocation.
+define private %Reason @thread.host(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	~m/pc = zext i32 ~s/pc to i64
+	~t/remaining = %remaining
+	~t/detail = ~s/x
+	~t/cause = &addr(~s)
+	&ret &Reason::Host
 }
 
 ; Unlikely has no architectural effect after charging.
@@ -1069,9 +1107,7 @@ define private %Reason @thread.control(&ref %Thread ~t, &ref %Machine ~m, &ref %
 	~ins: %Instruction = @thread.operands(~s)
 	; Every continuing control operation here starts a new block.
 	&if %step = @control.borrow(~t/program[0], ~m, ~ins) {
-		; A host suspension exposes the causing PC at invocation scope.
-		&if icmp eq i8 %step/reason, &Reason::Host { ~m/pc = zext i32 ~s/pc to i64 }
-		; Failed transfers and suspensions preserve their paid status.
+		; Failed transfers preserve their paid status.
 		&if icmp eq i8 %step/reason, &Reason::Continue { ~m/charged = false }
 		~t/detail = %step/detail
 		&ret %step/reason

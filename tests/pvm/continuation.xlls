@@ -1,0 +1,216 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:host> { %Reply, @host.prepared, @host.run, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:machine> {
+	%Machine, @machine.init, &Reason::Continue, &Reason::Host, &Reason::Halt,
+	&Reason::Panic, &Reason::OutOfGas, &Reason::Fault, &Limit::Steps
+}
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.store, &Access::Write }
+&import <rx-pvm:program> { @program.validate }
+
+@outer.owner = private global %Prepared zeroinitializer
+@inner.owner = private global %Prepared zeroinitializer
+
+; Make the order observable and debit the callback gas independently.
+define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~trace, &ref %Reply ~reply) {
+	~trace = add i64 &(mul i64 ~trace, 10), %id
+	~gas = sub i64 ~gas, 1
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "prepared replies at a cut share the exact budget with capacity fallback" {
+	; Fifteen unlikely instructions, ecalli 5 at 15, ecalli 7 at 17 and halt.
+	%p = &try @program.validate(&s"\00\00\15\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\0A\05\0A\07\32\00\FF\FF\0A")
+	~s: ptr(%Prepared) = @outer.owner
+	~ram: %Memory = zeroinitializer
+	~pass: i64 = 0
+	; Cover an ordinary cut, a cut leading to fallback and a full arena.
+	&while icmp ult i64 ~pass, 3 {
+		@prepared.init(~s[0], %p)
+		; Reserve space without publishing a directory entry.
+		&if icmp ne i64 ~pass, 0 {
+			~s[0]/used = select i1 &(icmp eq i64 ~pass, 1), i64 131054, i64 131071
+		}
+		~n: i64 = 15
+		; Compare both sides of each callback with the local host runner.
+		&while icmp ule i64 ~n, 17 {
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~oracle: %Machine = ~m
+			~left: i64 = ~n
+			~budget: i64 = ~n
+			~trace: i64 = 0
+			~expected: i64 = 0
+			&try(failure = &Limit::Steps) @host.run(%p, ~oracle, ~ram, ~left, @record, ~expected)
+			&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~trace)
+			&try icmp eq i64 ~budget, 0
+			&try icmp eq i64 ~m/pc, ~oracle/pc
+			&try icmp eq i64 ~m/gas, ~oracle/gas
+			&try icmp eq i1 ~m/charged, true
+			&try icmp eq i64 ~trace, ~expected
+			~n = add i64 ~n, 1
+		}
+		~end: %Machine = @machine.init(0, 1000)
+		~end/regs[0] = 4294901760
+		~steps: i64 = 18
+		~calls: i64 = 0
+		%exit = &try @host.prepared(~s[0], ~end, ~ram, ~steps, @record, ~calls)
+		&try icmp eq i8 %exit/reason, &Reason::Halt
+		&try icmp eq i64 ~calls, 57
+		&try icmp eq i64 ~steps, 0
+		~pass = add i64 ~pass, 1
+	}
+}
+
+; Return a terminal reply only on the second call, after changing live state.
+define private void @terminal(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref %Reply ~answer, &ref %Reply ~reply) {
+	~regs[7] = add i64 ~regs[7], %id
+	~gas = 37
+	~reply = select i1 &(icmp eq i64 %id, 5), i8 &Reply::Continue, i8 ~answer
+	&ret
+}
+
+&test "manual suspension and terminal host replies retain the causing cell" {
+	%p = &try @program.validate(&s"\00\00\06\0A\05\0A\07\32\00\15")
+	~s: ptr(%Prepared) = @outer.owner
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 101)
+	~steps: i64 = 0
+	~answer: %Reply = &Reply::Panic
+	&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~steps, @terminal, ~answer)
+	&try icmp eq i64 ~m/gas, 101
+	&try icmp eq i64 ~s[0]/used, 0
+	~steps = 3
+	%manual = &try @prepared.run(~s[0], ~m, ~ram, ~steps)
+	&try icmp eq i8 %manual/reason, &Reason::Host
+	&try icmp eq i64 %manual/detail, 5
+	&try icmp eq i64 %manual/pc, 0
+	&try icmp eq i64 ~steps, 2
+	&try icmp eq i64 ~s[0]/used, 3
+	~pass: i64 = 0
+	; Terminal callback replies bypass guest PC normalization.
+	&while icmp ult i64 ~pass, 2 {
+		~m = @machine.init(0, 101)
+		~steps = 3
+		%exit = &try @host.prepared(~s[0], ~m, ~ram, ~steps, @terminal, ~answer)
+		%reason = select i1 &(icmp eq i64 ~pass, 0), i8 &Reason::Panic, i8 &Reason::OutOfGas
+		&try icmp eq i8 %exit/reason, %reason
+		&try icmp eq i64 %exit/detail, 0
+		&try icmp eq i64 %exit/pc, 2
+		&try icmp eq i64 ~m/pc, 2
+		&try icmp eq i64 %exit/gas, 37
+		&try icmp eq i1 %exit/charged, true
+		&try icmp eq i64 ~m/regs[7], 12
+		&try icmp eq i64 ~steps, 1
+		~answer = &Reply::OutOfGas
+		~pass = add i64 ~pass, 1
+	}
+}
+
+; Run a separate program with a separate owner before committing the outer
+; reply. Any nested error leaves the default panic in place.
+define private void @nested(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~calls, &ref %Reply ~reply) {
+	~s: ptr(%Prepared) = @inner.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~inner: %Memory = zeroinitializer
+	~trace: i64 = 0
+	~steps: i64 = 2
+	; The nested runner must complete without changing the outer continuation.
+	&if %exit = @host.prepared(~s[0], ~m, ~inner, ~steps, @record, ~trace) {
+		; Only a normal nested halt authorizes the reply.
+		&if icmp ne i8 %exit/reason, &Reason::Halt { &ret }
+	} &else %err {
+		&ret
+	}
+	~calls = add i64 ~calls, 1
+	~gas = 0
+	~regs[2] = 65536
+	; The next guest load must see both the register and the store.
+	&if %write = @memory.store(~ram, 65536, 1, &(add i64 %id, ~trace)) {
+		; A denied write keeps the panic reply.
+		&if icmp eq i8 %write/reason, &Reason::Continue { ~reply = &Reply::Continue }
+	}
+	&ret
+}
+
+&test "a nested prepared callback exposes its writes and a later fault retries once" {
+	; Two loads use r2 and r3. Only the second address lacks a page.
+	%p = &try @program.validate(&s"\00\00\08\0A\05\7C\21\7C\34\32\00\55")
+	%q = &try @program.validate(&s"\00\00\04\0A\09\32\00\05")
+	~s: ptr(%Prepared) = @outer.owner
+	~inner: ptr(%Prepared) = @inner.owner
+	@prepared.init(~s[0], %p)
+	@prepared.init(~inner[0], %q)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[3] = 69632
+	~steps: i64 = 5
+	~calls: i64 = 0
+	%fault = &try @host.prepared(~s[0], ~m, ~ram, ~steps, @nested, ~calls)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 ~m/pc, 4
+	&try icmp eq i64 ~m/regs[1], 14
+	&try icmp eq i64 ~steps, 2
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%seed = &try @memory.store(~ram, 69632, 1, 41)
+	&try icmp eq i8 %seed/reason, &Reason::Continue
+	%end = &try @host.prepared(~s[0], ~m, ~ram, ~steps, @nested, ~calls)
+	&try icmp eq i8 %end/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[4], 41
+	&try icmp eq i64 ~calls, 1
+	&try icmp eq i64 ~steps, 0
+}
+
+; Change the next branch predicate on every call without changing its code.
+define private void @choose(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~choice, &ref %Reply ~reply) {
+	~regs[1] = ~choice
+	~choice = xor i64 ~choice, 1
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "a callback can choose either arm of an adjacent prepared branch" {
+	; Call at zero, branch_eq_imm r1,1,+5 at two, trap at six, halt at seven.
+	%p = &try @program.validate(&s"\00\00\09\0A\05\51\11\01\05\00\32\00\C5\00")
+	~s: ptr(%Prepared) = @outer.owner
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~choice: i64 = 0
+	~pass: i64 = 0
+	; Warm both targets, then stop before and after the branch on each arm.
+	&while icmp ult i64 ~pass, 8 {
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[0] = 4294901760
+		~steps: i64 = 3
+		%take = icmp eq i64 ~choice, 1
+		; Two complete circuits exercise both newly resolved and cached links.
+		&if icmp ult i64 ~pass, 4 {
+			%expected = select i1 %take, i8 &Reason::Halt, i8 &Reason::Panic
+			%exit = &try @host.prepared(~s[0], ~m, ~ram, ~steps, @choose, ~choice)
+			&try icmp eq i8 %exit/reason, %expected
+		} &else {
+			%before = icmp ult i64 ~pass, 6
+			~steps = select i1 %before, i64 1, i64 2
+			&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~steps, @choose, ~choice)
+			%target = select i1 %take, i64 7, i64 6
+			&try icmp eq i64 ~m/pc, &(select i1 %before, i64 2, i64 %target)
+			&try icmp eq i1 ~m/charged, %before
+		}
+		&try icmp eq i64 ~steps, 0
+		~pass = add i64 ~pass, 1
+	}
+}
