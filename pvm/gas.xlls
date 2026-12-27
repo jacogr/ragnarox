@@ -58,7 +58,7 @@ define private i1 @fits(%Units %need, %Units %free) {
 ; Start up to five oldest eligible instructions. Starting only reduces
 ; available units and leaves all remaining cycle counts unchanged, so a
 ; skipped entry cannot become eligible during this scan.
-define private void @issue(&ref %Pipeline ~p) {
+define private i1 @issue(&ref %Pipeline ~p) {
 	~busy: i32 = 0
 	~started: i8 = 0
 	~j: i64 = 0
@@ -88,7 +88,45 @@ define private void @issue(&ref %Pipeline ~p) {
 		}
 		~j = add i64 ~j, 1
 	}
-	&ret
+	&ret icmp ne i8 ~started, 0
+}
+
+; Called only after an idle decode and issue pass with no room to decode
+; or no remaining instructions. With no retirements, resources and busy
+; producers stay unchanged until an executing counter reaches zero.
+define private i64 @idle(&ref %Pipeline ~p) {
+	; An empty buffer has no countdown to advance.
+	&if icmp eq i64 ~p/count, 0 { &ret 0 }
+	; A finished head must vacate its slot before the next decode.
+	&if icmp eq i8 ~p/entries[0]/phase, &Phase::Finished { &ret 0 }
+	~minimum: i64 = 256
+	~i: i64 = 0
+	; An idle decode leaves no Decoding entries from this cycle. The
+	; preceding tick already moved all earlier ones to Waiting.
+	&while icmp ult i64 ~i, ~p/count {
+		; Only executing entries can count down without issuing first.
+		&if icmp eq i8 ~p/entries[~i]/phase, &Phase::Executing {
+			%left = zext i8 ~p/entries[~i]/left to i64
+			; Finish and release events must run on the next ordinary tick.
+			&if icmp ule i64 %left, 1 { &ret 0 }
+			~minimum = select i1 &(icmp ult i64 %left, ~minimum), i64 %left, i64 ~minimum
+		}
+		~i = add i64 ~i, 1
+	}
+	; Without an executing entry there is no countdown to advance.
+	&if icmp eq i64 ~minimum, 256 { &ret 0 }
+	%skip = sub i64 ~minimum, 1
+	~i = 0
+	; Stop one cycle before the earliest release. Dependencies cannot
+	; unblock and no unit becomes available during the skipped interval.
+	&while icmp ult i64 ~i, ~p/count {
+		; All executing counters remain positive, including simultaneous minima.
+		&if icmp eq i8 ~p/entries[~i]/phase, &Phase::Executing {
+			~p/entries[~i]/left = sub i8 ~p/entries[~i]/left, &(trunc i64 %skip to i8)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret %skip
 }
 
 ; Advance one survivor. Waiting and already finished entries stay unchanged.
@@ -166,6 +204,7 @@ define ?%BlockGas @gas.block(%Program %program, i64 %start) {
 	~price: %BlockGas = zeroinitializer
 	; Drain outstanding work after decoding the block terminator.
 	&while or i1 ~pending, &(icmp ne i64 ~p/count, 0) {
+		%before = ~pc
 		~slots: i8 = 4
 		; Even a frontend move waits for room under the live entry cap.
 		&while and i1 ~pending, &(icmp ult i64 ~p/count, 32) {
@@ -179,7 +218,15 @@ define ?%BlockGas @gas.block(%Program %program, i64 %start) {
 			%skip = &try @program.skip(%program, ~pc)
 			~pc = add i64 ~pc, &(add i64 %skip, 1)
 		}
-		@issue(~p)
+		%started = @issue(~p)
+		; A frontend move changes PC without occupying an entry. Require
+		; no decode, no issue and no opportunity to decode next cycle.
+		%canDecode = and i1 ~pending, &(icmp ult i64 ~p/count, 32)
+		%active = or i1 %started, &(icmp ne i64 %before, ~pc)
+		&if icmp eq i1 &(or i1 %canDecode, %active), false {
+			%extra = @idle(~p)
+			~price/cycles = add i64 ~price/cycles, %extra
+		}
 		@tick(~p)
 		~price/cycles = add i64 ~price/cycles, 1
 	}
