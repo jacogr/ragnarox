@@ -618,8 +618,13 @@ the selected edge on demand. PolkaVM resolves both edges and restarts the
 branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
-The public step limit requires the loop to distinguish a charge handler
-from a guest operation. PolkaVM omits unlikely in its default release
+The dispatch loop reserves one attempt for each successor. A successful
+charge restores its reserved attempt before returning, so the loop can
+apply the same budget check to every continuing handler. Even at the
+maximum budget the prior reservation leaves room for this adjustment.
+A failed charge exits with the attempt spent.
+
+PolkaVM omits unlikely in its default release
 interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
 entry separately and advance the natural charge index by one.
 
