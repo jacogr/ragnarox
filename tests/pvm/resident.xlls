@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
-&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run, @interpreter.step }
 &import <rx-pvm:machine> {
 	%Machine, @machine.init, &Reason::Continue, &Reason::Fault, &Reason::Panic, &Limit::Steps
 }
@@ -161,4 +161,71 @@
 	&try icmp eq i8 %protected/reason, &Reason::Panic
 	&try icmp eq i64 %protected/gas, %fault/gas
 	&try icmp eq i64 ~left, 0
+}
+
+&test "prepared scalar rows retain live aliases, signed loads and absolute addresses" {
+	; X is 65536. Only indirect forms add the old value of register one.
+	~wire: [10 x i8] = c"\00\00\06\00\11\00\00\01\00\21"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 10)
+	~ops: [6 x i8] = c"\7D\7E\7F\80\39\3A"
+	~s: ptr(%Prepared) = @resident.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~row: i64 = 0
+	; Exercise the four short indirect loads and both wide absolute loads.
+	&while icmp ult i64 ~row, 6 {
+		~wire[3] = ~ops[~row]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~base: i64 = 8
+		; Reuse each slot with changed operands and guest memory.
+		&while icmp ule i64 ~base, 16 {
+			%addr = select i1 &(icmp ult i64 ~row, 4), i64 &(add i64 65536, ~base), i64 65536
+			%value = add i64 u0x1234567880008080, ~base
+			%write = &try @memory.store(~ram, %addr, 8, %value)
+			&try icmp eq i8 %write/reason, &Reason::Continue
+			~m: %Machine = @machine.init(0, 1000)
+			; Absolute loads decode B as zero and must ignore register zero.
+			~m/regs[0] = 4096
+			~m/regs[1] = ~base
+			~oracle: %Machine = ~m
+			%step = @interpreter.step(%p, ~oracle, ~ram)
+			&try icmp eq i8 %step/reason, &Reason::Continue
+			~left: i64 = 1
+			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+			&try icmp eq i64 ~m/regs[1], ~oracle/regs[1]
+			&try icmp eq i64 ~m/gas, ~oracle/gas
+			&try icmp eq i64 ~m/pc, ~oracle/pc
+			&try icmp eq i1 ~m/charged, ~oracle/charged
+			~base = add i64 ~base, 8
+		}
+		~row = add i64 ~row, 1
+	}
+}
+
+&test "prepared store16 checks both pages and narrows only after retry" {
+	%p = &try @program.validate(&s"\00\00\03\79\21\00\05")
+	~s: ptr(%Prepared) = @resident.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 65537
+	~m/regs[2] = 69631
+	~left: i64 = 2
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i8 ~pages[0]/bytes[4095], 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~pages[1]/bytes[1] = 99
+	~m/regs[1] = 66051
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/gas, %fault/gas
+	&try icmp eq i8 ~pages[0]/bytes[4095], 3
+	&try icmp eq i8 ~pages[1]/bytes[0], 2
+	&try icmp eq i8 ~pages[1]/bytes[1], 99
 }
