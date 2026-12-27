@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # PVM interpreter performance
 
-On `master`, run `make bench-pvm` with Python 3.9+, stable Rust and the
+On `master`, run `make bench-pvm` with Python 3.9+, curl, zstd, stable Rust and the
 normal project toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.yml)
 runs on pushes to master on native Linux x86-64 and ARM64. Each job publishes
 `summary.md` and `results.json` from `build/verification/pvm/performance/`.
@@ -15,7 +15,7 @@ samples fail the run. Timings have no pass threshold.
 
 ## How to read the comparison
 
-Each engine gets its own process with all eleven cases in fixture order.
+For synthetic workloads each engine gets its own process with all eleven cases in fixture order.
 Six rounds alternate which interpreter starts first. Each case measures
 one cold call including admission, two more warmups and ten reused calls.
 The table reports median elapsed time across processes, taking the median
@@ -41,6 +41,46 @@ mapped pair has 8192 bytes initially filled with 33 except for the indicated
 little-endian word. Sparse cases use 64 pairs with 8192-byte gaps.
 These microbenchmarks do not estimate throughput for compiled guests or a
 complete JAM workload.
+
+## Compiled guests
+
+The second table covers all eleven compiled cases from the same
+[Ragnarok suite](https://github.com/jacogr/ragnarok/blob/9f14fa22954fa2b0d755dae2f731d9084982a26a/spec/pvm-ci-performance.md).
+The [input manifest](guests.py) pins SHA-256 digests and downloads the four
+checked binaries from that revision into the ignored build directory.
+See the original licenses and build recipes for
+[minimal and memset](https://github.com/jacogr/ragnarok/tree/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm-guests),
+[sieve](https://github.com/jacogr/ragnarok/tree/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm-sieve)
+and [Pinky](https://github.com/jacogr/ragnarok/tree/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm-pinky).
+Ragnarok itself is never built or measured.
+
+- Minimal and memory fill run at 1,000 and 100,000. The checked entry
+  validates the fill and the driver checks the returned count.
+- Sieve counts primes up to 1,000, 10,000, 100,000 and 10,000,000.
+- Pinky runs a frame after nine initialization frames.
+- DOOM uses the pinned [PolkaVM test data](https://github.com/paritytech/polkavm/tree/acff91f0df4494b576471feb0c031066ab7406df/test-data)
+  and [shareware WAD and license](https://github.com/paritytech/polkavm/tree/acff91f0df4494b576471feb0c031066ab7406df/examples/doom/roms)
+  already in the Cargo checkout. The driver links the upstream 64-bit ELF
+  for JamV1 with a 16 KiB stack. It measures initialization and one gameplay
+  tick after 1,320 warmup ticks separately. The last video output must
+  match the upstream 640 × 400 frame, ignoring the unused X channel.
+
+A separate untimed Parity instance provides the input and result snapshots.
+The timed instances run sequentially in one process, alternating first
+position across 13 pairs per case. One cold pair and two additional warmups
+precede ten reused pairs. Treat the single cold observations as indicative.
+Cold admission starts from the extracted JAM wire for Ragnaröx and the
+in-memory module for Parity. Both restore initial state inside the timer.
+Parity uses its module reset and overwrites writable pages only for Pinky
+and the initialized DOOM tick. Ragnaröx maps the full image on each call.
+Each call must halt with the expected registers, gas, mapped memory and
+ordered audio, video and stdout bytes. I/O, linking, snapshot preparation
+and comparisons are untimed. Schema 2 retains the synthetic rounds and
+adds a `guests` section with its own samples and source hashes.
+
+The performance target is RX/Parity ≤ 1 for every case on each architecture.
+Read cold and reused results separately. A green check confirms correctness
+and complete measurements, and timing misses remain visible in the report.
 
 ## One-off comparison with Ragnarok
 
