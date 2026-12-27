@@ -5,9 +5,9 @@
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
 &import <rx-pvm:machine> {
-	%Machine, @machine.init, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Limit::Steps
+	%Machine, @machine.init, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Reason::Fault, &Limit::Steps
 }
-&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write }
 &import <rx-pvm:program> { @program.validate }
 
 @prepared.storage = private global %Prepared zeroinitializer
@@ -137,4 +137,151 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
 	&try icmp eq i8 %trap/reason, &Reason::Panic
 	&try icmp eq i64 %trap/gas, 13
+}
+
+&test "warm branches use live predicates and debit only attempted successors" {
+	; branch_eq r0,r1,+4. Trap at 3 and jump_ind r2 at 4.
+	%p = &try @program.validate(&s"\00\00\06\AA\10\04\00\32\02\19")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 23)
+	~m/regs[2] = 4294901760
+	~budget: i64 = 2
+	%halt = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 %halt/gas, 0
+	~m = @machine.init(0, 3)
+	~m/regs[1] = 1
+	~budget = 2
+	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %trap/reason, &Reason::Panic
+	&try icmp eq i64 %trap/gas, 0
+	~m = @machine.init(0, 22)
+	~budget = 2
+	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 %low/pc, 4
+	&try icmp eq i64 %low/gas, 21
+	&try icmp eq i64 ~budget, 0
+	~m = @machine.init(0, 3)
+	~m/regs[1] = 1
+	~budget = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i64 ~m/gas, 2
+	&try icmp eq i1 ~m/charged, false
+}
+
+&test "a cached back edge stops between arithmetic and jump without an extra debit" {
+	; Add 3 to r1, then jump back to byte zero.
+	%p = &try @program.validate(&s"\00\00\05\83\11\03\28\FD\09")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 100000)
+	~budget: i64 = 2049
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/regs[1], 3075
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i1 ~m/charged, true
+	%paid = add i64 ~m/gas, 0
+	~budget = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/gas, %paid
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i1 ~m/charged, false
+}
+
+; The smallest code span that aliases slot zero. Static storage avoids a
+; large aggregate on the stack. Only the header, two opcodes and mask vary.
+@collision.wire = private global [147463 x i8] zeroinitializer
+
+&test "prepared successor checks its full PC after a colliding handler replaces it" {
+	~wire: ptr([147463 x i8]) = @collision.wire
+	; Empty jump table and code length 131073 encoded as C2 01 00.
+	~wire[0][2] = 194
+	~wire[0][3] = 1
+	~wire[0][5] = 40
+	~wire[0][131061] = 1
+	~i: i64 = 131078
+	; Mark every sixteenth byte. PC zero loops, PC 131056 falls through
+	; to the trap at PC 131072, which shares the loop's table index.
+	&while icmp ult i64 ~i, 147463 {
+		~wire[0][~i] = 1
+		~i = add i64 ~i, 2
+	}
+	%blob = @slice.from<&const i8>(&addr(~wire[0][0]), 147463)
+	%p = &try @program.validate(%blob)
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 0)
+	~budget: i64 = 0
+	~pass: i64 = 0
+	; First fill the fallthrough handler, then hit it with slot zero replaced.
+	&while icmp ult i64 ~pass, 2 {
+		~m = @machine.init(0, 15)
+		~budget = 1
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+		&try icmp eq i64 ~m/gas, 0
+		~m = @machine.init(131056, 4)
+		~budget = 2
+		%exit = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+		&try icmp eq i8 %exit/reason, &Reason::Panic
+		&try icmp eq i64 %exit/gas, 0
+		&try icmp eq i64 ~budget, 0
+		~pass = add i64 ~pass, 1
+	}
+}
+
+&test "a warm scalar fault retains the paid PC and retries against current RAM" {
+	; Load i32 from r12 - 1 into r1, then trap.
+	%p = &try @program.validate(&s"\00\00\04\81\F1\FF\00\09")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 25)
+	~m/regs[1] = 777
+	~m/regs[12] = 65537
+	~budget: i64 = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/regs[1], 0
+	~m = @machine.init(0, 25)
+	~m/regs[1] = 777
+	~m/regs[12] = 69632
+	~budget = 2
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 0
+	&try icmp eq i64 %fault/gas, 0
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[1], 777
+	&try icmp eq i64 ~budget, 1
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~pages[1]/bytes[0] = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/regs[1], 256
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i1 ~m/charged, true
+}
+
+&test "an invalid untaken target still panics after the cached debit" {
+	%p = &try @program.validate(&s"\00\00\09\AA\10\FF\FF\FF\FF\64\00\00\41\01")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 0)
+	~budget: i64 = 2
+	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	~m = @machine.init(0, 1)
+	~m/regs[1] = 9
+	%stop = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %stop/reason, &Reason::Panic
+	&try icmp eq i64 %stop/gas, 0
+	&try icmp eq i64 ~budget, 0
 }
