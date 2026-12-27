@@ -1,0 +1,119 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:gas> { %BlockGas, @gas.block }
+&import <rx-pvm:program> { %Program, @program.validate }
+&import <lib:slice> { %Bytes, @slice.from }
+
+; Compare both the drain cycle and the adjusted gas price.
+define private i1 @trace(%Bytes %blob, i64 %start, i64 %cycles, i64 %gas) {
+	; All fixtures are complete programs.
+	&if %p = @program.validate(%blob) {
+		; Only block starts have prices.
+		&if %price = @gas.block(%p, %start) {
+			&try icmp eq i64 %price/cycles, %cycles
+			&ret icmp eq i64 %price/gas, %gas
+		}
+	}
+	&ret false
+}
+
+&test "trap decodes, executes twice, finishes and retires" {
+	&try @trace(&s"\00\00\01\00\01", 0, 5, 2)
+}
+
+&test "price only the requested block including its first terminator" {
+	; A frontend move costs one decode slot and has no execution phase.
+	~blob: %Bytes = &s"\00\00\05\64\12\00\0A\00\1D"
+	%p = &try @program.validate(~blob)
+	&try @trace(~blob, 0, 5, 2)
+	&try(none) @gas.block(%p, 1)
+	&try(none) @gas.block(%p, 2)
+	; The next block includes ecalli despite its host suspension.
+	&try @trace(~blob, 3, 103, 100)
+	&try(none) @gas.block(%p, 4)
+	&try(none) @gas.block(%p, 5)
+}
+
+&test "branch successor bytes price the block before jump validity" {
+	; GP-PVM-003 with signed target -1 then noncheap target 6.
+	&try @trace(&s"\00\00\09\AA\00\FF\FF\FF\FF\64\00\00\41\01", 0, 4, 1)
+	&try @trace(&s"\00\00\09\AA\00\06\00\00\00\64\00\00\41\01", 0, 23, 20)
+}
+
+&test "move forwards or clears an outstanding load dependency" {
+	; load r1, move r1 to r2, add r2+r3 into r4, trap. The load
+	; releases at cycle 26, the add ends at 27 and retires at 29.
+	&try @trace(&s"\00\00\08\34\01\64\12\C8\32\04\00\95", 0, 29, 26)
+	; Moving an unproduced register over r1 clears the old writer.
+	&try @trace(&s"\00\00\08\34\01\64\21\C8\31\04\00\95", 0, 28, 25)
+	; Overwriting the loaded register must first capture its dependency.
+	&try @trace(&s"\00\00\06\34\01\C8\31\01\00\25", 0, 29, 26)
+}
+
+&test "division contends for a single unit while independent loads overlap" {
+	; Independent divides serialize for 60 cycles apiece.
+	&try @trace(&s"\00\00\07\CB\21\03\CB\54\06\00\49", 0, 123, 120)
+	; Four loads issue together. A fifth waits 25 cycles for release.
+	&try @trace(&s"\00\00\0B\34\01\34\02\34\03\34\04\34\05\00\55\05", 0, 53, 50)
+}
+
+; Reproduce the mixed group and fixed cycle counts in Ragnarök's
+; tests/unit/codec/test_pvm_gas.nim saturatedPipeline. The 23-byte group
+; starts instructions at 0,1,2,4,6,9,12,15,18,21. A final trap drains it.
+define private i1 @mixed(i64 %repeats, i64 %cycles, i64 %gas) {
+	~wire: [859 x i8] = zeroinitializer
+	~group: %Bytes = &s"\0A\02\34\01\3B\01\CA\21\03\CB\21\04\C5\21\05\DA\21\06\C8\21\07\64\73"
+	~starts: %Bytes = &s"\00\01\02\04\06\09\0C\0F\12\15"
+	; Keep the static scratch bounded to the largest witness.
+	&try icmp ule i64 %repeats, 33
+	%size = add i64 &(mul i64 %repeats, 23), 1
+	~header: i64 = 3
+	~wire[2] = trunc i64 %size to i8
+	; Code lengths above 127 use a two-octet natural.
+	&if icmp uge i64 %size, 128 {
+		~header = 4
+		~wire[2] = or i8 128, &(trunc i64 &(lshr i64 %size, 8) to i8)
+		~wire[3] = trunc i64 %size to i8
+	}
+	%mask = add i64 ~header, %size
+	~base: i64 = 0
+	; Repeat complete groups without invoking the production decoder.
+	&while icmp ult i64 ~base, &(sub i64 %size, 1) {
+		~j: i64 = 0
+		; Copy each literal code byte into this group.
+		&while icmp ult i64 ~j, 23 {
+			%dst = add i64 ~header, &(add i64 ~base, ~j)
+			~wire[%dst] = ~group/data[~j]
+			~j = add i64 ~j, 1
+		}
+		~j = 0
+		; Place marked positions relative to this group's first byte.
+		&while icmp ult i64 ~j, 10 {
+			%pc = add i64 ~base, &(zext i8 ~starts/data[~j] to i64)
+			%byte = add i64 %mask, &(lshr i64 %pc, 3)
+			%bit = trunc i64 &(and i64 %pc, 7) to i8
+			~wire[%byte] = or i8 ~wire[%byte], &(shl i8 1, %bit)
+			~j = add i64 ~j, 1
+		}
+		~base = add i64 ~base, 23
+	}
+	%last = add i64 %mask, &(lshr i64 ~base, 3)
+	%shift = trunc i64 &(and i64 ~base, 7) to i8
+	~wire[%last] = or i8 ~wire[%last], &(shl i8 1, %shift)
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), &(add i64 %last, 1))
+	&ret @trace(%blob, 0, %cycles, %gas)
+}
+
+&test "independent mixed-resource prices across repeated full buffers" {
+	&try @mixed(1, 103, 100)
+	&try @mixed(4, 279, 276)
+	&try @mixed(32, 1959, 1956)
+	&try @mixed(33, 2019, 2016)
+}
+
+&test "a full buffer stalls the next decode until in-order retirement" {
+	; ecalli followed by 31 unlikely markers fills all 32 entries.
+	; Nothing retires before cycle 103. The final trap then needs five ticks.
+	&try @trace(&s"\00\00\21\0A\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\00\FF\FF\FF\FF\01", 0, 108, 105)
+}
