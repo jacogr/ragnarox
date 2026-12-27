@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 XLLC ?= build/xllc
-IMPORTS = -I lib=vendor/xllc-lib/lib -I vendor/xllc-bindings/bindings
+IMPORTS = -I lib=vendor/xllc-lib/lib -I vendor/xllc-bindings/bindings/libc
 ifneq ($(wildcard codecs),)
 IMPORTS += -I rx-codecs=codecs
 endif
