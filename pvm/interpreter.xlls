@@ -83,16 +83,12 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; A directory replacement never moves a live block. Keep one previous
 ; index plus one so two colliding PCs can reuse both decoded runs.
 %Directory = &struct { pc: i64, index: i32, previous: i32 }
-; Each index addresses a handler, its 16-byte arguments and its execution
-; metadata. X keeps all 64 bits for literals. Most Y operands are signed
-; 32-bit values. The upper word preserves wide targets and resolved links.
+; Each index addresses a handler, its 16-byte arguments and separate PC
+; metadata. Only conditional branches reuse the high word of X for a link.
 %Args = &struct { x: i64, y: i32, op: i8, a: i8, b: i8, d: i8 }
-%CellInfo = &struct { next: i64, debit: i64, pc: i32, upper: i32 }
-; The invocation frame and index select the live machine and operands.
-; The arena bound signals a pause or exit in the invocation frame.
-; A static destination keeps its byte PC in the low word and a resolved
-; cell index plus one in the high word.
-; Its exact current PC remains in the metadata for faults and control exits.
+%CellInfo = &struct { next: i32, debit: i32, pc: i32, target: i32 }
+; A handler receives the invocation frame and index. The arena bound
+; signals a pause or exit in the invocation frame.
 %Handler = &alias ptr(i64 (&ref %Thread, i64))
 %Table = &struct {
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args), jumps: ptr(i64),
@@ -558,14 +554,33 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
 	&if %i = @instruction.decode(~p, %pc) {
 		~e/pc = trunc i64 %pc to i32
 		~fn = @handler(~p, %pc, %i)
-		~e/next = add i64 %pc, &(add i64 %i/skip, 1)
+		~e/next = trunc i64 &(add i64 %pc, &(add i64 %i/skip, 1)) to i32
 		~s/op = %i/op
 		~s/a = %i/a
 		~s/b = %i/b
 		~s/d = %i/d
 		~s/x = %i/x
 		~s/y = trunc i64 %i/y to i32
-		~e/upper = trunc i64 &(lshr i64 %i/y, 32) to i32
+		; Unchecked control operations retain all bits for the checked path.
+		~e/target = trunc i64 &(lshr i64 %i/y, 32) to i32
+		; Only validated static transfers can replace decoded destinations.
+		&if icmp ne ptr ~fn, @thread.control {
+			%imm = icmp ult i8 &(sub i8 %i/op, 81), 10
+			%reg = icmp ult i8 &(sub i8 %i/op, 170), 6
+			; The low word holds the signed comparison immediate. The
+			; high word and Y are unresolved taken and fallthrough indices.
+			&if or i1 %imm, %reg {
+				%target = select i1 %imm, i64 %i/y, i64 %i/x
+				~e/target = trunc i64 %target to i32
+				~s/x = select i1 %imm, i64 &(and i64 %i/x, 4294967295), i64 0
+				~s/y = 0
+			; Direct jumps keep the full immediate write in X and link in Y.
+			} &else &if or i1 &(icmp eq ptr ~fn, @thread.jump), &(icmp eq ptr ~fn, @thread.write.jump) {
+				%dest = select i1 &(icmp eq i8 %i/op, 80), i64 %i/y, i64 %i/x
+				~e/target = select i1 &(icmp eq i8 %i/op, 1), i32 ~e/next, i32 &(trunc i64 %dest to i32)
+				~s/y = 0
+			}
+		}
 		&ret true
 	}
 	&ret false
@@ -616,8 +631,8 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 		&if icmp eq i1 %ok, false { unreachable }
 		; A suffix resume must retain its exact starting instruction.
 		&if icmp eq i64 ~at, %pc { ~entry = ~cell }
-		%table/entries[~cell]/debit = %header
-		~at = %table/entries[~cell]/next
+		%table/entries[~cell]/debit = trunc i64 %header to i32
+		~at = zext i32 %table/entries[~cell]/next to i64
 		~cell = add i64 ~cell, 1
 		; A host suspension stays in this block until the actual terminator.
 		&if @opcode.terminates(%slot[0]/op) { &break }
@@ -626,7 +641,7 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 	%price = &try @gas.block(~p, %start)
 	%table/handlers[%header] = @thread.debit
 	%table/hot[%header]/x = %price/gas
-	%table/entries[%header]/next = %start
+	%table/entries[%header]/next = trunc i64 %start to i32
 	%table/used[0] = ~cell
 	~i: i64 = %first
 	; Publish every marked PC, including legal interior resume points.
@@ -670,23 +685,16 @@ define private ?i64 @thread.fetch(&const %Program ~p, i64 %pc, %Table %table) {
 	&ret %prepared
 }
 
-; Reassemble Y exactly, including the high bits of an invalid destination.
-define private i64 @thread.second(&const %Args ~s, &const %CellInfo ~e) {
-	&ret or i64 &(zext i32 ~s/y to i64), &(shl i64 &(zext i32 ~e/upper to i64), 32)
-}
-
 ; Shared fallback handlers consume execution operands only. Operand widths
 ; are decode metadata and have no role after X and Y have been resolved.
-define private %Instruction @thread.operands(&const %Args ~s, &const %CellInfo ~e) {
+define private %Instruction @thread.operands(&const %Args ~s) {
 	~i: %Instruction = zeroinitializer
 	~i/op = ~s/op
 	~i/a = ~s/a
 	~i/b = ~s/b
 	~i/d = ~s/d
-	%next = and i64 ~e/next, 4294967295
-	~i/skip = sub i64 &(sub i64 %next, &(zext i32 ~e/pc to i64)), 1
 	~i/x = ~s/x
-	~i/y = @thread.second(~s, ~e)
+	~i/y = sext i32 ~s/y to i64
 	&ret ~i
 }
 
@@ -699,52 +707,48 @@ define private i64 @thread.pause(&ref %Thread ~t, i64 %pc) {
 	&ret 131071
 }
 
-; Populate a static edge only after checked fetch has returned a stable
-; instruction cell. The directory can evict it without moving the cell.
-define private i64 @thread.bind(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %pc, i64 %pos) noinline {
-	; A full arena defers the destination attempt to checked execution.
-	&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
-		%packed = or i64 %pc, &(shl i64 &(add i64 %cell, 1), 32)
-		%op = ~s/op
-		%imm = icmp ult i8 &(sub i8 %op, 80), 11
-		; Explicit fallthrough and both branch families can use next.
-		; Equal taken and fallthrough PCs can share the same index.
-		&if icmp eq i64 ~t/table/entries[%pos]/next, %pc { ~t/table/entries[%pos]/next = %packed }
-		; Immediate comparisons and load-and-jump carry their PC in Y.
-		&if %imm {
-			; Never change a distinct unselected target.
-			&if icmp eq i64 &(@thread.second(~s, ~t/table/entries[%pos])), %pc {
-				~t/table/entries[%pos]/upper = trunc i64 &(add i64 %cell, 1) to i32
+; A checked jump always lands on the first operation after its charge
+; handler. Interior public entries use the directory and explicit header.
+define private i64 @thread.enter(&ref %Thread ~t, i64 %cell) {
+	~t/target = %cell
+	&ret sub i64 %cell, 1
+}
+
+; Recover the selected byte PC on a stop or on first resolution. A failed
+; reservation leaves the link empty for the checked interpreter.
+define private i64 @thread.bind(&ref %Thread ~t, i64 %pos, i1 %taken, i1 %branch) noinline {
+	%e = &addr(~t/table/entries[%pos])
+	%dest = select i1 %taken, i32 %e[0]/target, i32 %e[0]/next
+	%pc = zext i32 %dest to i64
+	; No preparation or charge is permitted at the budget boundary.
+	&if icmp ne i64 ~t/remaining, 0 {
+		; Only a stable published operation can be linked.
+		&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
+			%a = &addr(~t/table/hot[%pos])
+			; A shared branch destination fills both indices at once.
+			&if and i1 %branch, &(icmp eq i32 %dest, %e[0]/target) {
+				%low = and i64 %a[0]/x, 4294967295
+				%a[0]/x = or i64 %low, &(shl i64 %cell, 32)
 			}
-		; Register branches and direct jumps carry the PC in X.
-		} &else &if icmp ne i8 %op, 1 {
-			; The selected edge may instead have been the fallthrough.
-			&if icmp eq i64 ~s/x, %pc { ~s/x = %packed }
+			; Direct transfers and branch fallthrough both use Y.
+			&if or i1 &(xor i1 %branch, true), &(icmp eq i32 %dest, %e[0]/next) {
+				%a[0]/y = trunc i64 %cell to i32
+			}
+			&ret @thread.enter(~t, %cell)
 		}
-		&ret @thread.next(~t, ~m, ~s, %remaining, %packed, %pos)
 	}
 	&ret @thread.pause(~t, %pc)
 }
 
-; Resolve a transfer only after its guest instruction has completed.
-define private i64 @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~prior,
-		i64 %remaining, i64 %word, i64 %pos) {
-	%pc = and i64 %word, 4294967295
-	; A stopped invocation may not fetch or charge its successor.
-	&if icmp eq i64 %remaining, 0 {
-		&ret @thread.pause(~t, %pc)
+; Zero is reserved for the first charge handler. It cannot name a guest
+; operation, so both unresolved links and budget stops use the slow path.
+define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %cell, i1 %taken, i1 %branch) {
+	; A resolved transfer needs no PC lookup while another attempt is live.
+	&if and i1 &(icmp ne i64 %cell, 0), &(icmp ne i64 ~t/remaining, 0) {
+		&ret @thread.enter(~t, %cell)
 	}
-	%cell = lshr i64 %word, 32
-	; Resolve a static edge only for a live successor attempt.
-	&if icmp eq i64 %cell, 0 {
-		%miss = call i64 @thread.bind(ptr &addr(~t), ptr &addr(~m), ptr &addr(~prior), i64 %remaining, i64 %pc, i64 %pos)
-		&ret %miss
-	}
-	%index = sub i64 %cell, 1
-	; Transferring ends the paid block. The next handler charges the target.
-	~t/target = %index
-	&ret ~t/table/entries[%index]/debit
+	%r = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %taken, i1 %branch)
+	&ret %r
 }
 
 ; Charge the containing block before its first attempted operation. A
@@ -815,7 +819,7 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~
 			; A paid retry enters the operation directly. A fresh entry can
 			; name any marked instruction in the containing block.
 			~t/target = %first
-			%start = select i1 ~m/charged, i64 %first, i64 %table/entries[%first]/debit
+			%start = select i1 ~m/charged, i64 %first, i64 &(zext i32 %table/entries[%first]/debit to i64)
 			~reason = @thread.dispatch(~t, ~m, %start, ~remaining)
 			~remaining = ~t/remaining
 		; On invalid entry or insufficient capacity, return the attempt
@@ -857,7 +861,7 @@ define private i64 @thread.literal(&ref %Thread ~t, i64 %pos) {
 
 ; Use the shared arithmetic implementation.
 define private i64 @thread.register(&ref %Thread ~t, i64 %pos) {
-	~ins: %Instruction = @thread.operands(~t/table/hot[%pos], ~t/table/entries[%pos])
+	~ins: %Instruction = @thread.operands(~t/table/hot[%pos])
 	; Selection excludes every non-register opcode.
 	&if !@registers.borrow(~t/machine[0], ~ins) { unreachable }
 	&ret add i64 %pos, 1
@@ -980,7 +984,7 @@ define private i64 @thread.absolute64(&ref %Thread ~t, i64 %pos) {
 ; A failed memory access stops at the paid instruction.
 define private i64 @thread.scalar(&ref %Thread ~t, i64 %pos) {
 	%m = ~t/machine
-	~ins: %Instruction = @thread.operands(~t/table/hot[%pos], ~t/table/entries[%pos])
+	~ins: %Instruction = @thread.operands(~t/table/hot[%pos])
 	; The checked handler commits only successful accesses.
 	&if %access = @scalar.borrow(~t/ram[0], %m[0], ~ins) {
 		; Restore the causing PC before reporting a fault or panic.
@@ -991,151 +995,124 @@ define private i64 @thread.scalar(&ref %Thread ~t, i64 %pos) {
 	&ret add i64 %pos, 1
 }
 
-; Fallthrough comes from the metadata. Register branches compare A to B
-; and take X as their target. Immediate branches compare A to X and
-; reconstruct Y from the operand record and the upper metadata word.
-; Fold the predicate switch in the shared control equation at each call.
-define private i64 @thread.destination(&ref %Machine ~m, &const %Args ~s, &const %CellInfo ~e, i8 %predicate) alwaysinline {
+; Both resolved operation indices reside in the compact arguments.
+; Immediate comparisons restore their signed 32-bit operand from X.
+define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate) alwaysinline {
+	%a = &addr(~t/table/hot[%pos])
 	%imm = icmp ult i8 %predicate, 170
-	%rhs = select i1 %imm, i64 ~s/x, i64 ~m/regs[~s/b]
-	%target = select i1 %imm, i64 &(@thread.second(~s, ~e)), i64 ~s/x
-	%take = call i1 @taken(i8 %predicate, i64 ~m/regs[~s/a], i64 %rhs)
-	&ret select i1 %take, i64 %target, i64 ~e/next
+	%value = sext i32 &(trunc i64 %a[0]/x to i32) to i64
+	%rhs = select i1 %imm, i64 %value, i64 ~t/machine[0]/regs[%a[0]/b]
+	%take = call i1 @taken(i8 %predicate, i64 ~t/machine[0]/regs[%a[0]/a], i64 %rhs)
+	%cell = select i1 %take, i64 &(lshr i64 %a[0]/x, 32), i64 &(zext i32 %a[0]/y to i64)
+	&ret @thread.link(~t, %pos, %cell, %take, true)
 }
 
 ; Compare A with X using eq.
 define private i64 @thread.eq(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 81)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 81)
+	&ret %next
 }
 
 ; Compare A with X using ne.
 define private i64 @thread.ne(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 82)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 82)
+	&ret %next
 }
 
 ; Compare A with X using ltu.
 define private i64 @thread.ltu(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 83)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 83)
+	&ret %next
 }
 
 ; Compare A with X using leu.
 define private i64 @thread.leu(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 84)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 84)
+	&ret %next
 }
 
 ; Compare A with X using geu.
 define private i64 @thread.geu(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 85)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 85)
+	&ret %next
 }
 
 ; Compare A with X using gtu.
 define private i64 @thread.gtu(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 86)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 86)
+	&ret %next
 }
 
 ; Compare A with X using lts.
 define private i64 @thread.lts(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 87)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 87)
+	&ret %next
 }
 
 ; Compare A with X using les.
 define private i64 @thread.les(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 88)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 88)
+	&ret %next
 }
 
 ; Compare A with X using ges.
 define private i64 @thread.ges(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 89)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 89)
+	&ret %next
 }
 
 ; Compare A with X using gts.
 define private i64 @thread.gts(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 90)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 90)
+	&ret %next
 }
 
 ; Compare A with B using eq.
 define private i64 @thread.eq.reg(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 170)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 170)
+	&ret %next
 }
 
 ; Compare A with B using ne.
 define private i64 @thread.ne.reg(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 171)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 171)
+	&ret %next
 }
 
 ; Compare A with B using ltu.
 define private i64 @thread.ltu.reg(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 172)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 172)
+	&ret %next
 }
 
 ; Compare A with B using lts.
 define private i64 @thread.lts.reg(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 173)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 173)
+	&ret %next
 }
 
 ; Compare A with B using geu.
 define private i64 @thread.geu.reg(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 174)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 174)
+	&ret %next
 }
 
 ; Compare A with B using ges.
 define private i64 @thread.ges.reg(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%next = call i64 @thread.destination(ptr %m, ptr %s, ptr &addr(~t/table/entries[%pos]), i8 175)
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, %next, %pos)
+	%next = call i64 @thread.destination(ptr &addr(~t), i64 %pos, i8 175)
+	&ret %next
 }
 
 ; Use the ordinary checked handler for remaining control operations.
 define private i64 @thread.control(&ref %Thread ~t, i64 %pos) {
+	%s = &addr(~t/table/hot[%pos])
 	%m = ~t/machine
 	%m[0]/pc = zext i32 ~t/table/entries[%pos]/pc to i64
-	~ins: %Instruction = @thread.operands(~t/table/hot[%pos], ~t/table/entries[%pos])
+	~ins: %Instruction = @thread.operands(%s[0])
+	%next = zext i32 ~t/table/entries[%pos]/next to i64
+	~ins/skip = sub i64 &(sub i64 %next, %m[0]/pc), 1
+	%upper = zext i32 ~t/table/entries[%pos]/target to i64
+	~ins/y = or i64 &(zext i32 %s[0]/y to i64), &(shl i64 %upper, 32)
 	; Every continuing control operation here starts a new block.
 	&if %step = @control.borrow(~t/program[0], %m[0], ~ins) {
 		; Failed transfers preserve their paid status.
@@ -1150,32 +1127,28 @@ define private i64 @thread.control(&ref %Thread ~t, i64 %pos) {
 ; Commit the immediate before a checked static transfer, even at a budget stop.
 define private i64 @thread.write.jump(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	%m[0]/regs[%s[0]/a] = %s[0]/x
-	&ret @thread.next(~t, %m[0], %s[0], ~t/remaining, &(@thread.second(%s[0], ~t/table/entries[%pos])), %pos)
+	~t/machine[0]/regs[%s[0]/a] = %s[0]/x
+	&ret @thread.link(~t, %pos, &(zext i32 %s[0]/y to i64), true, false)
 }
 
 ; Resolve a new address through the single-step checks. The caller has
 ; already spent the attempt and performed any accompanying register write.
-define private i64 @thread.resolve(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %address, i64 %pos) {
-	~t/remaining = %remaining
-	~m/pc = zext i32 ~t/table/entries[%pos]/pc to i64
-	%step = @control.dynamic(~t/program[0], ~m, %address)
+define private i64 @thread.resolve(&ref %Thread ~t, i64 %address, i64 %pos) {
+	%m = ~t/machine
+	%m[0]/pc = zext i32 ~t/table/entries[%pos]/pc to i64
+	%step = @control.dynamic(~t/program[0], %m[0], %address)
 	; Halt, invalid ordinals and invalid block starts never publish a mapping.
 	&if icmp eq i8 %step/reason, &Reason::Continue {
 		; A last-step jump sets the guest PC but cannot prepare the target.
-		&if icmp ne i64 %remaining, 0 {
+		&if icmp ne i64 ~t/remaining, 0 {
 			; Keep the old mapping if the full arena requires checked execution.
-			&if %cell = @thread.fetch(~t/program[0], ~m/pc, ~t/table) {
+			&if %cell = @thread.fetch(~t/program[0], %m[0]/pc, ~t/table) {
 				%index = and i64 &(lshr i64 %address, 1), 255
 				~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), %cell
-				; Dispatch through the same budget and charge checks as a hit.
-				%packed = or i64 ~m/pc, &(shl i64 &(add i64 %cell, 1), 32)
-				&ret @thread.next(~t, ~m, ~s, %remaining, %packed, %pos)
+				&ret @thread.enter(~t, %cell)
 			}
 		}
-		~m/charged = false
+		%m[0]/charged = false
 	}
 	~t/reason = %step/reason
 	&ret 131071
@@ -1183,23 +1156,19 @@ define private i64 @thread.resolve(&ref %Thread ~t, &ref %Machine ~m, &ref %Args
 
 ; Compare the full wrapped byte address. An empty word has key zero,
 ; which must always go through the checked panic path.
-define private i64 @thread.transfer(&ref %Thread ~t, &ref %Machine ~m, &ref %Args ~s,
-		i64 %remaining, i64 %sum, i64 %pos) alwaysinline {
+define private i64 @thread.transfer(&ref %Thread ~t, i64 %sum, i64 %pos) alwaysinline {
 	%address = and i64 %sum, 4294967295
 	%index = and i64 &(lshr i64 %address, 1), 255
 	%word = ~t/table/jumps[%index]
 	%match = icmp eq i64 &(lshr i64 %word, 32), %address
-	%live = icmp ne i64 %remaining, 0
+	%live = icmp ne i64 ~t/remaining, 0
 	; Only a live attempt may read the cell. At a budget stop the ordinary
 	; resolver computes the guest PC without touching the destination.
 	&if and i1 %live, &(and i1 %match, &(icmp ne i64 %address, 0)) {
 		%cell = and i64 %word, 4294967295
-		; Reuse the static dispatcher's one-based index and guest PC format.
-		%pc = zext i32 ~t/table/entries[%cell]/pc to i64
-		%packed = or i64 %pc, &(shl i64 &(add i64 %cell, 1), 32)
-		&ret @thread.next(~t, ~m, ~s, %remaining, %packed, %pos)
+		&ret @thread.enter(~t, %cell)
 	}
-	&ret @thread.resolve(~t, ~m, ~s, %remaining, %address, %pos)
+	&ret @thread.resolve(~t, %address, %pos)
 }
 
 ; Compute A + X before narrowing to the dynamic address width.
@@ -1207,7 +1176,7 @@ define private i64 @thread.indirect(&ref %Thread ~t, i64 %pos) {
 	%s = &addr(~t/table/hot[%pos])
 	%m = ~t/machine
 	%sum = add i64 %m[0]/regs[%s[0]/a], %s[0]/x
-	%r = call i64 @thread.transfer(ptr &addr(~t), ptr %m, ptr %s, i64 ~t/remaining, i64 %sum, i64 %pos)
+	%r = call i64 @thread.transfer(ptr &addr(~t), i64 %sum, i64 %pos)
 	&ret %r
 }
 
@@ -1217,15 +1186,13 @@ define private i64 @thread.write.indirect(&ref %Thread ~t, i64 %pos) {
 	%m = ~t/machine
 	%sum = add i64 %m[0]/regs[%s[0]/b], &(sext i32 %s[0]/y to i64)
 	%m[0]/regs[%s[0]/a] = %s[0]/x
-	%r = call i64 @thread.transfer(ptr &addr(~t), ptr %m, ptr %s, i64 ~t/remaining, i64 %sum, i64 %pos)
+	%r = call i64 @thread.transfer(ptr &addr(~t), i64 %sum, i64 %pos)
 	&ret %r
 }
 
 ; Direct jumps and fallthrough were checked at fill time.
 define private i64 @thread.jump(&ref %Thread ~t, i64 %pos) {
-	%s = &addr(~t/table/hot[%pos])
-	%next = select i1 &(icmp eq i8 %s[0]/op, 1), i64 ~t/table/entries[%pos]/next, i64 %s[0]/x
-	&ret @thread.next(~t, ~t/machine[0], %s[0], ~t/remaining, %next, %pos)
+	&ret @thread.link(~t, %pos, &(zext i32 ~t/table/hot[%pos]/y to i64), true, false)
 }
 
 ; Copy the current source register.
