@@ -25,6 +25,16 @@ compiler without contacting the nightly service, run `make check XLLC=/path/to/x
 `-O2`. Linux CI runs the same command. The toolchain test exercises both library
 imports.
 
+## PVM verification
+
+On `master`, run `make verify-pvm` to compare the xllc interpreter with the
+pinned PolkaVM interpreter. This target runs setup and requires stable Rust,
+Cargo and a native linker. The first run downloads the locked reference
+dependencies. Build output and the Cargo cache stay in `build/verification/pvm/`.
+
+The separate [PVM workflow](.github/workflows/verify-pvm.yml) runs only on
+pushes to `master`. Pull requests and `make check` do not require Rust.
+
 ## Import roots
 
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
