@@ -617,8 +617,12 @@ retries go straight to the operation. Unlikely uses an ordinary
 operation handler and spends one attempt. Resolving a destination spends
 no guest step.
 
-Handlers return the next index or the arena bound for a pause or exit.
-The invocation frame carries the reason and the exact remaining budget.
+Handlers return a `%Successor` with two fields. `index` names the next
+slot and `attempts` is the cost of admitting it. A successful charge
+returns zero attempts and a continuing guest operation returns one.
+The arena bound signals a pause or exit. The loop checks it before
+using the cost, leaving the current attempt spent. The invocation frame
+carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
 
@@ -633,10 +637,9 @@ branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
 The dispatch loop keeps the remaining attempt count locally and publishes
-it to the invocation frame before each call. Successful charge handlers
-share the reserved attempt with the next operation. Only a continuing
-guest operation reserves a new attempt. A failed charge exits with the
-current attempt spent, including at the maximum unsigned budget.
+it to the invocation frame before each call. It subtracts the returned
+cost locally. Only a budget stop needs to identify the next handler to
+distinguish an unpaid transfer from a paid sequential continuation.
 
 PolkaVM omits unlikely in its default release
 interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
