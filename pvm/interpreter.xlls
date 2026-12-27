@@ -10,7 +10,7 @@
 &import <rx-pvm:program> { %Program, @program.entry, @program.block, @opcode.terminates }
 &import <rx-pvm:instruction> { %Instruction, @instruction.decode }
 &import <rx-pvm:memory> { %Memory }
-&import <rx-pvm:gas> { @gas.block }
+&include "gas.xlls"
 ; Share internal borrowed handlers with the three by-value public APIs.
 &include "control.xlls"
 &include "registers.xlls"
@@ -743,9 +743,10 @@ remaining:
 ; Fill one compact slot only after validating the exact marked PC.
 ; Failed decodes preserve any live colliding slot and handler.
 define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
-		&ref %CellInfo ~e, &ref %Handler ~fn) noinline {
+		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter) noinline {
 	; Admission alone does not establish that a caller supplied a marked PC.
 	&if %i = @instruction.decode(~p, %pc) {
+		@gas.push(~meter, ~p/frame/code, %pc, %i)
 		~e/pc = trunc i64 %pc to i32
 		~fn = @handler(~p, %pc, %i)
 		~e/next = trunc i64 &(add i64 %pc, &(add i64 %i/skip, 1)) to i32
@@ -813,6 +814,8 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 	~at: i64 = %start
 	~cell: i64 = %first
 	~entry: i64 = %first
+	~meter: %BlockMeter
+	@gas.begin(~meter)
 	; Decode into unpublished storage. A failed reservation leaves every
 	; live index and the cursor unchanged for a later smaller block.
 	&while true {
@@ -820,7 +823,7 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 		&if icmp uge i64 ~cell, 131071 { &ret(none) }
 		%slot = &addr(%table/hot[~cell])
 		%ok = call i1 @thread.fill(ptr &addr(~p), i64 ~at, ptr %slot,
-			ptr &addr(%table/entries[~cell]), ptr &addr(%table/handlers[~cell]))
+			ptr &addr(%table/entries[~cell]), ptr &addr(%table/handlers[~cell]), ptr &addr(~meter))
 		; Every instruction reached from a validated block start is marked.
 		&if icmp eq i1 %ok, false { unreachable }
 		; A suffix resume must retain its exact starting instruction.
@@ -832,7 +835,7 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 		&if @opcode.terminates(%slot[0]/op) { &break }
 	}
 	; Only complete blocks publish their immutable price and debit handler.
-	%price = &try @gas.block(~p, %start)
+	%price = @gas.finish(~meter)
 	%table/handlers[%header] = @thread.debit
 	%table/hot[%header]/x = %price/gas
 	%table/entries[%header]/next = trunc i64 %start to i32

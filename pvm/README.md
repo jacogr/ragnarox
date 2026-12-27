@@ -623,8 +623,9 @@ from a guest operation. PolkaVM omits unlikely in its default release
 interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
 entry separately and advance the natural charge index by one.
 
-Ragnaröx computes a 64-bit price in a separate walk after preparation.
-PolkaVM accumulates a 32-bit price during compilation. Ragnaröx also
+Both interpreters price each block as they prepare it. Ragnaröx feeds each
+original instruction into the same scheduler as `@gas.block` before lowering
+its operands. It retains a 64-bit price. PolkaVM uses 32 bits. Ragnaröx also
 checks the live memory mode on access, since callbacks can replace RAM.
 PolkaVM selects memory handlers during compilation.
 
