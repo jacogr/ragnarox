@@ -16,7 +16,7 @@ Run `make check` from the repository root on Linux (glibc x86-64 or arm64) or ma
 development toolchain with [Clang supported by xllc](https://github.com/jacogr/xllc/blob/master/docs/distribution.md#host-requirements).
 Set `LLVM_BIN` to the directory containing Clang if needed.
 
-`make setup` initializes the Gray Paper, xllc-lib and libc bindings at the commits
+`make setup` initializes the Gray Paper, xllc-lib and xllc-bindings at the commits
 recorded in Git. It resolves the xllc nightly once per invocation and verifies the
 archive checksum before installing a new version under `build/`. To reuse a local
 compiler without contacting the nightly service, run `make check XLLC=/path/to/xllc`.
@@ -30,7 +30,8 @@ imports.
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The PVM uses
 `-I rx-pvm=pvm` and depends on the codecs. Both use xllc-lib through
-`-I lib=vendor/xllc-lib/lib`. See the [codec guide](codecs/README.md) and
+`-I lib=vendor/xllc-lib/lib`. For libc imports such as `<string.h>`, use
+`-I vendor/xllc-bindings/bindings`. See the [codec guide](codecs/README.md) and
 [PVM framing guide](pvm/README.md) for standalone examples.
 
 ## Specification updates
