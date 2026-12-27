@@ -1,0 +1,163 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:machine> {
+	%Machine, %Step, %Reason, @machine.init, &Reason::Continue,
+	&Reason::Host, &Reason::Panic, &Reason::Halt
+}
+&import <rx-pvm:program> { %Program, @program.validate }
+&import <rx-pvm:instruction> { @instruction.decode }
+&import <rx-pvm:control> { @control.apply }
+&import <lib:slice> { %Bytes, @slice.from }
+
+; Decode the actual byte PC for every control fixture.
+define private ?%Step @apply(%Bytes %blob, &ref %Machine ~m) {
+	%p = &try @program.validate(%blob)
+	%i = &try @instruction.decode(%p, ~m/pc)
+	&ret &try @control.apply(%p, ~m, %i)
+}
+
+&test "trap and ecalli retain default next PC at single-step scope" {
+	~m: %Machine = @machine.init(0, 77)
+	~blob: %Bytes = &s"\00\00\05\02\0A\FF\00\99\0B"
+	%u = &try @apply(~blob, ~m)
+	&try icmp eq i8 %u/reason, &Reason::Continue
+	&try icmp eq i64 ~m/pc, 1
+	%host = &try @apply(~blob, ~m)
+	&try icmp eq i8 %host/reason, &Reason::Host
+	&try icmp eq i64 %host/detail, -1
+	&try icmp eq i64 ~m/pc, 3
+	%trap = &try @apply(~blob, ~m)
+	&try icmp eq i8 %trap/reason, &Reason::Panic
+	&try icmp eq i64 ~m/pc, 5
+	&try icmp eq i64 ~m/gas, 77
+}
+
+; Compare an interrupt or successful transfer and its single-step PC.
+define private i1 @transfer(%Bytes %blob, i64 %pc, i64 %a, %Reason %reason, i64 %next) {
+	~m: %Machine = @machine.init(%pc, 100)
+	~m/regs[1] = %a
+	; Every fixture must select this handler.
+	&if %s = @apply(%blob, ~m) {
+		&try icmp eq i8 %s/reason, %reason
+		&ret icmp eq i64 ~m/pc, %next
+	}
+	&ret false
+}
+
+&test "static jumps require block boundaries and preserve the causing PC on panic" {
+	; Fallthrough at 0, jump at 2 with signed displacement -2.
+	~loop: %Bytes = &s"\00\00\04\01\FF\28\FE\05"
+	&try @transfer(~loop, 0, 0, &Reason::Continue, 2)
+	&try @transfer(~loop, 2, 0, &Reason::Continue, 0)
+	&try @transfer(&s"\00\00\01\01\01", 0, 0, &Reason::Panic, 0)
+	; PC 1 is marked but follows unlikely, so a jump to itself fails.
+	&try @transfer(&s"\00\00\02\02\28\03", 1, 0, &Reason::Panic, 1)
+	&try @transfer(&s"\00\00\02\28\01\01", 0, 0, &Reason::Panic, 0)
+	&try @transfer(&s"\00\00\02\28\FF\01", 0, 0, &Reason::Panic, 0)
+}
+
+&test "aligned dynamic ordinals, invalid entries, modular addresses and sentinel" {
+	; Three one-byte entries [2,0,1]. Target 1 is a descriptor.
+	~blob: %Bytes = &s"\03\01\03\02\00\01\32\01\00\05"
+	&try @transfer(~blob, 0, 0, &Reason::Panic, 0)
+	&try @transfer(~blob, 0, 1, &Reason::Panic, 0)
+	&try @transfer(~blob, 0, 2, &Reason::Continue, 2)
+	&try @transfer(~blob, 0, 3, &Reason::Panic, 0)
+	&try @transfer(~blob, 0, 4, &Reason::Continue, 0)
+	&try @transfer(~blob, 0, 6, &Reason::Panic, 0)
+	&try @transfer(~blob, 0, 8, &Reason::Panic, 0)
+	&try @transfer(~blob, 0, 4294967298, &Reason::Continue, 2)
+	&try @transfer(~blob, 0, 4294901760, &Reason::Halt, 0)
+	; A negative offset selects the last implicit zero entry.
+	&try @transfer(&s"\02\00\03\32\01\FE\01", 0, 6, &Reason::Continue, 0)
+}
+
+&test "load-and-jump uses old B even when A aliases it and always commits X" {
+	; At PC 1, r12 supplies the base and receives 7. Y is -1.
+	~blob: %Bytes = &s"\01\01\06\00\02\B4\FF\01\07\FF\03"
+	~m: %Machine = @machine.init(1, 0)
+	~m/regs[12] = 3
+	%jump = &try @apply(~blob, ~m)
+	&try icmp eq i8 %jump/reason, &Reason::Continue
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i64 ~m/regs[12], 7
+	~m/pc = 1
+	~m/regs[12] = 4294901761
+	%halt = &try @apply(~blob, ~m)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 ~m/pc, 1
+	&try icmp eq i64 ~m/regs[12], 7
+	~m/regs[12] = 2
+	%panic = &try @apply(~blob, ~m)
+	&try icmp eq i8 %panic/reason, &Reason::Panic
+	&try icmp eq i64 ~m/pc, 1
+	&try icmp eq i64 ~m/regs[12], 7
+	%bad = &try @apply(&s"\00\00\05\02\50\11\FE\01\03", ~m)
+	&try icmp eq i8 %bad/reason, &Reason::Panic
+	&try icmp eq i64 ~m/regs[1], -2
+	%ok = &try @apply(&s"\00\00\05\02\50\11\09\FF\03", ~m)
+	&try icmp eq i8 %ok/reason, &Reason::Continue
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i64 ~m/regs[1], 9
+}
+
+; Compare r1 with 1 supplied by X or r2. A true branch jumps to itself
+; via a zero displacement. A false branch goes to the following trap.
+define private i1 @predicate(i8 %op, i64 %a, i1 %take) {
+	~m: %Machine = @machine.init(0, 0)
+	~m/regs[1] = %a
+	~m/regs[2] = 1
+	~buf: [8 x i8] = c"\00\00\04\00\11\01\00\09"
+	~buf[3] = %op
+	; Register forms use B=r2 and a zero X offset.
+	&if icmp uge i8 %op, 170 {
+		~buf[4] = 33
+		~buf[5] = 0
+	}
+	%blob = @slice.from<&const i8>(&addr(~buf[0]), 8)
+	; Check that both the predicate and selected PC agree.
+	&if %s = @apply(%blob, ~m) {
+		&try icmp eq i8 %s/reason, &Reason::Continue
+		&ret icmp eq i64 ~m/pc, &(select i1 %take, i64 0, i64 3)
+	}
+	&ret false
+}
+
+; Compare -1, 0, 1 and 2 to 1 to separate signedness and inclusivity.
+define private i1 @cases(i8 %op, i1 %negative, i1 %zero, i1 %equal, i1 %greater) {
+	&try @predicate(%op, -1, %negative)
+	&try @predicate(%op, 0, %zero)
+	&try @predicate(%op, 1, %equal)
+	&ret @predicate(%op, 2, %greater)
+}
+
+&test "immediate and register predicates compare signed and unsigned values" {
+	&try @cases(81, false, false, true, false)
+	&try @cases(82, true, true, false, true)
+	&try @cases(83, false, true, false, false)
+	&try @cases(84, false, true, true, false)
+	&try @cases(85, true, false, true, true)
+	&try @cases(86, true, false, false, true)
+	&try @cases(87, true, true, false, false)
+	&try @cases(88, true, true, true, false)
+	&try @cases(89, false, false, true, true)
+	&try @cases(90, false, false, false, true)
+	&try @cases(170, false, false, true, false)
+	&try @cases(171, true, true, false, true)
+	&try @cases(172, false, true, false, false)
+	&try @cases(173, true, true, false, false)
+	&try @cases(174, true, false, true, true)
+	&try @cases(175, false, false, true, true)
+}
+
+&test "both successors must be blocks even for untaken negative destinations" {
+	; GP-PVM-003 at offset -1, fallthrough at PC 6.
+	~bad: %Bytes = &s"\00\00\09\AA\10\FF\FF\FF\FF\64\00\00\41\01"
+	&try @transfer(~bad, 0, 0, &Reason::Panic, 0)
+	&try @transfer(~bad, 0, 1, &Reason::Panic, 0)
+	; GP-PVM-004 at PC 3 has target 0 and no fallthrough.
+	~last: %Bytes = &s"\00\00\06\33\07\07\AA\10\FD\09"
+	&try @transfer(~last, 3, 0, &Reason::Panic, 3)
+	&try @transfer(~last, 3, 1, &Reason::Panic, 3)
+}
