@@ -311,3 +311,24 @@ distinguishes the step PC from the outer invocation PC.
 - Both load-and-jump forms write X even on panic or halt. An aliased base
   uses its original value, matching the
   [Ragnarök control witnesses](https://github.com/jacogr/ragnarok/blob/master/spec/pvm-load-jump-reference.md).
+
+## Scalar memory instructions
+
+`@scalar.apply(ram, machine, instruction)` from `<rx-pvm:scalar>` takes a
+decoded instruction and exclusive RAM and machine references. The step
+driver handles gas and PC advancement. Unsupported families return `none`.
+
+| Opcodes | Effective address | Data |
+| --- | --- | --- |
+| 30–33 | X | Store Y |
+| 52–58 | X | Load into A |
+| 59–62 | X | Store A |
+| 70–73 | A + X | Store Y |
+| 120–123 | B + X | Store A |
+| 124–130 | B + X | Load into A |
+
+The [scalar tests](../tests/pvm/scalar.xlls) exercise every row and replay
+GP-PVM-001, 002 and 008 through decoded blobs. Address calculation uses the
+original registers. After permission checks, short loads extend to 64 bits
+according to signedness and stores write the low bytes only. A failed
+transfer leaves the destination and all RAM unchanged.
