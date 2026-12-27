@@ -105,3 +105,10 @@ whole code slice supplies zeros, as in the [paper](../vendor/graypaper/text/pvm.
 and [Ragnarök's operand reader](https://github.com/jacogr/ragnarok/blob/master/src/pvm/program.nim).
 For example, code `14 01 FF` with mask `03` decodes at PC 0 as register 1
 and X = 255. The marked fallthrough byte doubles as the register descriptor.
+
+For three-register instructions, [v0.8.1](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/pvm.tex#L640)
+takes the low nibble of the destination byte before saturation. In
+`00 00 04 BE 10 10 00 09`, A and D both select r0 and B selects r1.
+This agrees with PolkaVM and Ragnarök's JAM profile. The older v0.8.0
+raw profile saturated the whole destination byte to r12, as documented
+in [GP-PVM-009](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md#gp-pvm-009-three-register-destination-byte-high-bits).
