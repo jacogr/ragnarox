@@ -1,0 +1,102 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:program> {
+	%Program, @program.validate, @program.entry, @program.block, @program.skip,
+	@opcode.valid, @opcode.terminates
+}
+&import <rx-pvm:frame> { @frame.jump }
+&import <lib:slice> { %Bytes, @slice.from }
+
+&test "a trap forms one complete block" {
+	%p = &try @program.validate(&s"\00\00\01\00\01")
+	&try @program.block(%p, 0)
+}
+
+; Each row corresponds to 16 opcode bytes from the pinned instruction
+; tables. '.' is reserved, 'U' ordinary, 'T' terminating (also in U).
+define private i1 @check.row(i8 %base, %Bytes %row) {
+	~i: i64 = 0
+	; Check both predicates independently for every cell.
+	&while icmp ult i64 ~i, 16 {
+		%op = add i8 %base, &(trunc i64 ~i to i8)
+		%valid = icmp ne i8 %row/data[~i], 46
+		%term = icmp eq i8 %row/data[~i], 84
+		&try icmp eq i1 %valid, &(@opcode.valid(%op))
+		&try icmp eq i1 %term, &(@opcode.terminates(%op))
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+&test "139 defined instructions including 22 block terminators" {
+	&try @check.row(0,   &s"TTU.......U.....")
+	&try @check.row(16,  &s"....U.........UU")
+	&try @check.row(32,  &s"UU......T.......")
+	&try @check.row(48,  &s"..TUUUUUUUUUUUU.")
+	&try @check.row(64,  &s"......UUUU......")
+	&try @check.row(80,  &s"TTTTTTTTTTT.....")
+	&try @check.row(96,  &s"....UUUUUUUUUUU.")
+	&try @check.row(112, &s"........UUUUUUUU")
+	&try @check.row(128, &s"UUUUUUUUUUUUUUUU")
+	&try @check.row(144, &s"UUUUUUUUUUUUUUUU")
+	&try @check.row(160, &s"UU........TTTTTT")
+	&try @check.row(176, &s"....T.........UU")
+	&try @check.row(192, &s"UUUUUUUUUUUUUUUU")
+	&try @check.row(208, &s"UUUUUUUUUUUUUUUU")
+	&try @check.row(224, &s"UUUUUUU.........")
+	&try @check.row(240, &s"................")
+}
+
+&test "reject empty, unmarked, reserved and unterminated partitions" {
+	&try(none) @program.validate(&s"\00\00\00")
+	&try(none) @program.validate(&s"\00\00\02\00\00\02")
+	&try(none) @program.validate(&s"\00\00\02\FF\00\03")
+	&try(none) @program.validate(&s"\00\00\03\00\03\00\07")
+	&try(none) @program.validate(&s"\00\00\02\00\02\03")
+	&try(none) @program.validate(&s"\00\00\01\0A\01")
+}
+
+&test "resume after ecalli inside a block, jump only after termination" {
+	; ecalli, FF operand, fallthrough, 02 operand, trap.
+	~buf: [9 x i8] = c"\02\00\05\0A\FF\01\02\00\15"
+	%blob = @slice.from<&const i8>(&addr(~buf[0]), 9)
+	%p = &try @program.validate(%blob)
+	&try icmp eq ptr %p/frame/code/data, &addr(~buf[3])
+	&try(success = 0) @frame.jump(%p/frame, 1)
+	&try @program.block(%p, 0)
+	&try !@program.entry(%p, 1)
+	&try(none) @program.skip(%p, 1)
+	&try @program.entry(%p, 2)
+	&try !@program.block(%p, 2)
+	&try !@program.block(%p, 3)
+	&try @program.block(%p, 4)
+	&try(success = 0) @program.skip(%p, 4)
+	&try !@program.entry(%p, 5)
+	&try !@program.block(%p, 5)
+	&try(none) @program.skip(%p, -1)
+}
+
+&test "GP-PVM-004 final fallthrough and conditional have no successor block" {
+	%a = &try @program.validate(&s"\00\00\04\33\07\07\01\09")
+	&try @program.entry(%a, 3)
+	&try !@program.block(%a, 4)
+	%b = &try @program.validate(&s"\00\00\06\33\07\07\AA\00\FD\09")
+	&try(success = 2) @program.skip(%b, 3)
+	&try !@program.block(%b, 6)
+}
+
+&test "skip respects marked successors and the end sentinel at 23, 24 and 25" {
+	%a = &try @program.validate(&s"\00\00\19\00abcdefghijklmnopqrstuvw\00\01\00\00\01")
+	&try(success = 23) @program.skip(%a, 0)
+	&try @program.block(%a, 24)
+	%b = &try @program.validate(&s"\00\00\1A\00abcdefghijklmnopqrstuvwx\00\01\00\00\02")
+	&try(success = 24) @program.skip(%b, 0)
+	&try @program.block(%b, 25)
+	&try(none) @program.validate(&s"\00\00\1B\00abcdefghijklmnopqrstuvwxy\00\01\00\00\04")
+	%c = &try @program.validate(&s"\00\00\18\00abcdefghijklmnopqrstuvw\01\00\00")
+	&try(success = 23) @program.skip(%c, 0)
+	%d = &try @program.validate(&s"\00\00\19\00abcdefghijklmnopqrstuvwx\01\00\00\00")
+	&try(success = 24) @program.skip(%d, 0)
+	&try(none) @program.validate(&s"\00\00\1A\00abcdefghijklmnopqrstuvwxy\01\00\00\00")
+}
