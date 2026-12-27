@@ -38,6 +38,7 @@ def build(compiler):
 def measure(binary, engine, cases):
     """Reject missing, reordered or invalid samples before calculating any ratios."""
     lines = output(binary, engine).splitlines()
+    # Each case must emit one cold call, two warmups and ten reused calls.
     if len(lines) != 13 * len(cases):
         raise ValueError(f"{engine}: incomplete measurements")
     record = {}
@@ -124,5 +125,6 @@ def main():
     print(text)
 
 
+# Importing the report helpers for replay must never launch a benchmark.
 if __name__ == "__main__":
     main()
