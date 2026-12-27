@@ -517,7 +517,7 @@ in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
 
 The owner holds a directory of 131,072 entries indexed by the low 17
-PC bits, a 16 KiB bitmap, an arena of 131,071 instruction cells, its used
+PC bits, a 16 KiB bitmap, an arena of 131,071 handler slots, its used
 count, the validated view, a two-entry price FIFO and a 256-entry dynamic
 jump cache (8,407,104 bytes total on 64-bit targets). Each 16-byte directory
 entry holds the exact PC, a cell index and one previous index plus one.
@@ -525,7 +525,7 @@ A collision can recover the previous cell after checking its PC. Each
 index selects a typed handler, a 16-byte operand record and 24 bytes of
 metadata in separate arrays. The operands hold X, the low word of Y, the
 opcode and three register indices. The metadata holds the sequential PC
-word, price, byte PC and upper word of Y. Keeping both words preserves
+word, charge index, byte PC and upper word of Y. Keeping both words preserves
 invalid wide destinations for the ordinary control checks as well as
 resolved links. Code length is bounded by 2²⁵.
 Caller-supplied PCs are checked at full width before narrowing.
@@ -546,7 +546,7 @@ select their width and sign extension at fill time. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-Each prepared handler executes one guest instruction. Arithmetic and a
+Each operation handler executes one guest instruction. Arithmetic and a
 following branch have separate slots and consume one attempt each. A pause
 between them preserves the block charge. Resuming at the branch reads the
 current registers. Direct entry at that PC pays for the containing block.
@@ -581,13 +581,18 @@ unaligned addresses and invalid ordinals always use the single-step checks.
 A collision replaces a mapping only after successful validation.
 Rebinding clears all 256 words.
 
-A central loop calls the handler at the current cell index. A handler
-returns the next index after checking the remaining budget. The arena
-bound signals a pause or exit, with the reason and remaining attempts in
-the invocation frame. A block transfer requires a known affordable price
-and a fresh debit. A miss returns to the ordinary fetch and charge logic
-without consuming the successor attempt. A stop restores the observable PC,
-charge status and remaining attempts before returning to the caller.
+A central loop calls the handler at the current index. Each prepared
+block starts with a charge handler that holds the block price and
+returns the requested operation index. A successful charge and its
+operation share one guest attempt. A failed charge spends that attempt
+at the requested PC, including on an interior entry. Paid retries go
+straight to the operation. Unlikely uses an ordinary operation handler
+and spends one attempt. Resolving a destination spends no guest step.
+
+Handlers return the next index or the arena bound for a pause or exit.
+The invocation frame carries the reason and the exact remaining budget.
+A transfer with no remaining attempts records the PC without preparing
+or charging its successor.
 
 ## Generic host calls
 
