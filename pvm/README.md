@@ -509,17 +509,11 @@ select their width and sign extension at fill time. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-For eleven common combinations of arithmetic followed by a conditional
-branch, one prepared handler can execute both instructions. The arithmetic
-slot stores the branch operands by value and keeps its 64-byte layout.
-The handler commits the arithmetic first. If the budget ends there, the
-machine stops at the branch with the block already paid. Otherwise the
-branch consumes its own attempt and reads the updated registers. Only a
-further attempt can charge the destination. Direct entry at the branch
-still uses its own slot and the ordinary containing-block charge.
+Each prepared handler executes one guest instruction. Arithmetic and a
+following branch have separate slots and consume one attempt each. A pause
+between them preserves the block charge. Resuming at the branch reads the
+current registers. Direct entry at that PC pays for the containing block.
 
-Both branch destinations must be valid before selecting a pair. Invalid
-destinations retain separate execution and the usual panic and gas rules.
 Filling a slot also establishes a readable PC tag for each possible static
 successor. For a successor with no published slot the tag is set to −1.
 A published slot keeps its full PC even if the successor shares its index.

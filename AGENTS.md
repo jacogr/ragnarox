@@ -16,6 +16,11 @@ Use the implementation names Ragnaröx and PolkaVM in documentation, issues,
 pull requests and reports. Describe performance differences with workload
 names, timings and ratios. Use the Gray Paper to resolve differences in behavior.
 
+Measure the base interpreter with one guest instruction per handler. Keep
+instruction fusion and workload-specific shortcuts out of this baseline.
+Defer fusion until the base interpreter meets the timing goal in #85 for
+each workload cold and reused on both ARM64 and x86-64.
+
 ## Import roots
 
 Use `rx-<component>` for Ragnaröx modules, for example `-I rx-codecs=codecs`
