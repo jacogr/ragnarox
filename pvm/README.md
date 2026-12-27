@@ -239,3 +239,30 @@ fixed mixed-resource witnesses in
 The longest local example repeats the ten-instruction group 33 times then
 traps, taking 2019 cycles and 2016 gas. These fixed comparisons do not run
 the external reference suite during PR checks.
+
+## Register mutations
+
+`@registers.apply(machine, instruction)` in `<rx-pvm:registers>` takes a
+decoded instruction and an exclusive machine reference. It returns true
+for the 85 register-only opcodes below. Other families return false without
+mutation. The caller handles the byte PC, charging and control flow.
+
+| Opcodes | Count | Mutation |
+| --- | ---: | --- |
+| 20, 51 | 2 | Load X into A |
+| 100–110 | 11 | Move, count bits, extend or reverse A into D |
+| 131–161 | 31 | Compute from B and X into A, retaining old A for conditional moves |
+| 190–230 | 41 | Compute from A and B into D, retaining old D for conditional moves |
+
+Sources are read before any write. Word arithmetic truncates to 32 bits and
+sign-extends the result. Shifts mask their counts and rotations use LLVM
+funnel shifts. Leading and trailing zero counts return the width for zero.
+High multiplies extend both operands according to signedness before taking
+the upper half of the 128-bit product.
+
+The [fixed vectors](../tests/pvm/registers.xlls) include zero divisors and
+signed minima. The [Ragnarök reference](https://github.com/jacogr/ragnarok/blob/master/src/pvm/internal/register_ops.nim)
+uses unsigned magnitudes for signed division. Here explicit guards precede
+64-bit division and remainder. Widening 32-bit operands makes the signed
+overflow case representable until the final truncation. Both approaches
+give the [paper's results](../vendor/graypaper/text/pvm.tex).

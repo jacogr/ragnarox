@@ -1,0 +1,306 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, register-only instruction equations.
+; Read all sources from the pre-step machine before writing a destination.
+&import <rx-pvm:machine> { %Machine }
+&import <rx-pvm:instruction> { %Instruction }
+
+declare i64 @llvm.ctpop.i64(i64)
+declare i32 @llvm.ctpop.i32(i32)
+declare i64 @llvm.ctlz.i64(i64, i1)
+declare i32 @llvm.ctlz.i32(i32, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i64 @llvm.bswap.i64(i64)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+
+; The zero-count intrinsics take false so that zero yields the word width.
+define private i64 @unary(i8 %op, i64 %a) {
+	%word = trunc i64 %a to i32
+	switch i8 %op, label %move [
+		i8 101, label %pop64
+		i8 102, label %pop32
+		i8 103, label %leading64
+		i8 104, label %leading32
+		i8 105, label %trailing64
+		i8 106, label %trailing32
+		i8 107, label %signed8
+		i8 108, label %signed16
+		i8 109, label %unsigned16
+		i8 110, label %reverse
+	]
+move:
+	&ret %a
+pop64:
+	&ret @llvm.ctpop.i64(%a)
+pop32:
+	&ret zext i32 &(@llvm.ctpop.i32(%word)) to i64
+leading64:
+	&ret @llvm.ctlz.i64(%a, false)
+leading32:
+	&ret zext i32 &(@llvm.ctlz.i32(%word, false)) to i64
+trailing64:
+	&ret @llvm.cttz.i64(%a, false)
+trailing32:
+	&ret zext i32 &(@llvm.cttz.i32(%word, false)) to i64
+signed8:
+	&ret sext i8 &(trunc i64 %a to i8) to i64
+signed16:
+	&ret sext i16 &(trunc i64 %a to i16) to i64
+unsigned16:
+	&ret and i64 %a, 65535
+reverse:
+	&ret @llvm.bswap.i64(%a)
+}
+
+; Zero divisors and signed overflow must be handled before LLVM division
+; or remainder. Unsigned operations on the same bit patterns are ordinary.
+define private i64 @divide(i64 %a, i64 %b, i1 %signed, i1 %rem) {
+	; Division by zero returns all ones. Remainder keeps the dividend.
+	&if icmp eq i64 %b, 0 { &ret select i1 %rem, i64 %a, i64 -1 }
+	; Signed division truncates toward zero and remainder follows the dividend.
+	&if %signed {
+		%min = icmp eq i64 %a, -9223372036854775808
+		; Both signed operations are undefined at MIN divided by -1.
+		&if and i1 %min, &(icmp eq i64 %b, -1) {
+			&ret select i1 %rem, i64 0, i64 %a
+		}
+		; Select the signed remainder only after both guards.
+		&if %rem { &ret srem i64 %a, %b }
+		&ret sdiv i64 %a, %b
+	}
+	; The zero-divisor guard suffices for unsigned remainder and division.
+	&if %rem { &ret urem i64 %a, %b }
+	&ret udiv i64 %a, %b
+}
+
+; Widen before division so INT32_MIN / -1 is representable. Truncating
+; and sign-extending the low word then recovers the required minimum.
+define private i64 @divide.word(i32 %a, i32 %b, i1 %signed, i1 %rem) {
+	%x = select i1 %signed, i64 &(sext i32 %a to i64), i64 &(zext i32 %a to i64)
+	%y = select i1 %signed, i64 &(sext i32 %b to i64), i64 &(zext i32 %b to i64)
+	%value = @divide(%x, %y, %signed, %rem)
+	&ret sext i32 &(trunc i64 %value to i32) to i64
+}
+
+; The high half of the full two's-complement product implements floor
+; division by 2^64, including a negative result with nonzero low digits.
+define private i64 @upper(i128 %a, i128 %b) {
+	%product = mul i128 %a, %b
+	&ret trunc i128 &(lshr i128 %product, 64) to i64
+}
+
+; Register forms pass A,B. Immediate forms pass B,X except for alternate
+; operand order. Ordinary shifts mask counts and funnel shifts rotate
+; modulo width, including a zero count. Arithmetic wraps at its own width.
+define private i64 @binary(i8 %op, i64 %a, i64 %b, i64 %old) {
+	%x = trunc i64 %a to i32
+	%y = trunc i64 %b to i32
+	%s = and i32 %y, 31
+	%t = and i64 %b, 63
+	switch i8 %op, label %invalid [
+		i8 131, label %add32
+		i8 132, label %bitand
+		i8 133, label %bitxor
+		i8 134, label %bitor
+		i8 135, label %mul32
+		i8 136, label %lessU
+		i8 137, label %lessS
+		i8 138, label %left32
+		i8 139, label %right32
+		i8 140, label %aright32
+		i8 141, label %sub32
+		i8 142, label %lessU
+		i8 143, label %lessS
+		i8 144, label %left32
+		i8 145, label %right32
+		i8 146, label %aright32
+		i8 147, label %zero
+		i8 148, label %nonzero
+		i8 149, label %add64
+		i8 150, label %mul64
+		i8 151, label %left64
+		i8 152, label %right64
+		i8 153, label %aright64
+		i8 154, label %sub64
+		i8 155, label %left64
+		i8 156, label %right64
+		i8 157, label %aright64
+		i8 158, label %rotr64
+		i8 159, label %rotr64
+		i8 160, label %rotr32
+		i8 161, label %rotr32
+		i8 190, label %add32
+		i8 191, label %sub32
+		i8 192, label %mul32
+		i8 193, label %divu32
+		i8 194, label %divs32
+		i8 195, label %remu32
+		i8 196, label %rems32
+		i8 197, label %left32
+		i8 198, label %right32
+		i8 199, label %aright32
+		i8 200, label %add64
+		i8 201, label %sub64
+		i8 202, label %mul64
+		i8 203, label %divu64
+		i8 204, label %divs64
+		i8 205, label %remu64
+		i8 206, label %rems64
+		i8 207, label %left64
+		i8 208, label %right64
+		i8 209, label %aright64
+		i8 210, label %bitand
+		i8 211, label %bitxor
+		i8 212, label %bitor
+		i8 213, label %upperSS
+		i8 214, label %upperUU
+		i8 215, label %upperSU
+		i8 216, label %lessU
+		i8 217, label %lessS
+		i8 218, label %zero
+		i8 219, label %nonzero
+		i8 220, label %rotl64
+		i8 221, label %rotl32
+		i8 222, label %rotr64
+		i8 223, label %rotr32
+		i8 224, label %andInv
+		i8 225, label %orInv
+		i8 226, label %xnor
+		i8 227, label %maxS
+		i8 228, label %maxU
+		i8 229, label %minS
+		i8 230, label %minU
+	]
+invalid:
+	unreachable
+add32:
+	&ret sext i32 &(add i32 %x, %y) to i64
+sub32:
+	&ret sext i32 &(sub i32 %x, %y) to i64
+mul32:
+	&ret sext i32 &(mul i32 %x, %y) to i64
+divu32:
+	&ret @divide.word(%x, %y, false, false)
+divs32:
+	&ret @divide.word(%x, %y, true, false)
+remu32:
+	&ret @divide.word(%x, %y, false, true)
+rems32:
+	&ret @divide.word(%x, %y, true, true)
+left32:
+	&ret sext i32 &(shl i32 %x, %s) to i64
+right32:
+	&ret sext i32 &(lshr i32 %x, %s) to i64
+aright32:
+	&ret sext i32 &(ashr i32 %x, %s) to i64
+add64:
+	&ret add i64 %a, %b
+sub64:
+	&ret sub i64 %a, %b
+mul64:
+	&ret mul i64 %a, %b
+divu64:
+	&ret @divide(%a, %b, false, false)
+divs64:
+	&ret @divide(%a, %b, true, false)
+remu64:
+	&ret @divide(%a, %b, false, true)
+rems64:
+	&ret @divide(%a, %b, true, true)
+left64:
+	&ret shl i64 %a, %t
+right64:
+	&ret lshr i64 %a, %t
+aright64:
+	&ret ashr i64 %a, %t
+bitand:
+	&ret and i64 %a, %b
+bitxor:
+	&ret xor i64 %a, %b
+bitor:
+	&ret or i64 %a, %b
+upperSS:
+	&ret @upper(&(sext i64 %a to i128), &(sext i64 %b to i128))
+upperUU:
+	&ret @upper(&(zext i64 %a to i128), &(zext i64 %b to i128))
+upperSU:
+	&ret @upper(&(sext i64 %a to i128), &(zext i64 %b to i128))
+lessU:
+	&ret zext i1 &(icmp ult i64 %a, %b) to i64
+lessS:
+	&ret zext i1 &(icmp slt i64 %a, %b) to i64
+zero:
+	&ret select i1 &(icmp eq i64 %b, 0), i64 %a, i64 %old
+nonzero:
+	&ret select i1 &(icmp ne i64 %b, 0), i64 %a, i64 %old
+rotl64:
+	&ret @llvm.fshl.i64(%a, %a, %t)
+rotl32:
+	&ret sext i32 &(@llvm.fshl.i32(%x, %x, %s)) to i64
+rotr64:
+	&ret @llvm.fshr.i64(%a, %a, %t)
+rotr32:
+	&ret sext i32 &(@llvm.fshr.i32(%x, %x, %s)) to i64
+andInv:
+	&ret and i64 %a, &(xor i64 %b, -1)
+orInv:
+	&ret or i64 %a, &(xor i64 %b, -1)
+xnor:
+	&ret xor i64 &(xor i64 %a, %b), -1
+maxS:
+	&ret select i1 &(icmp sgt i64 %a, %b), i64 %a, i64 %b
+maxU:
+	&ret select i1 &(icmp ugt i64 %a, %b), i64 %a, i64 %b
+minS:
+	&ret select i1 &(icmp slt i64 %a, %b), i64 %a, i64 %b
+minU:
+	&ret select i1 &(icmp ult i64 %a, %b), i64 %a, i64 %b
+}
+
+; These immediate operations place X first, including greater-than
+; comparisons expressed as X < B and conditional assignments from X.
+define private i1 @immediate.first(i8 %op) {
+	; Reverse subtraction, greater-than, alternate shifts and both cmovs.
+	&if icmp ule i8 &(sub i8 %op, 141), 7 { &ret true }
+	; Reverse subtraction and alternate shifts at full width.
+	&if icmp ule i8 &(sub i8 %op, 154), 3 { &ret true }
+	; Alternate right rotates use B for the count.
+	&ret or i1 &(icmp eq i8 %op, 159), &(icmp eq i8 %op, 161)
+}
+
+; Apply one decoded register mutation. Return false for all other opcode
+; families. The step driver owns control flow, gas and the charged flag.
+define i1 @registers.apply(&ref %Machine ~m, %Instruction %i) {
+	; Immediate loads use A for the destination.
+	&if or i1 &(icmp eq i8 %i/op, 20), &(icmp eq i8 %i/op, 51) {
+		~m/regs[%i/a] = %i/x
+		&ret true
+	}
+	; Unary operations read A and write D, possibly the same register.
+	&if icmp ule i8 &(sub i8 %i/op, 100), 10 {
+		%value = @unary(%i/op, ~m/regs[%i/a])
+		~m/regs[%i/d] = %value
+		&ret true
+	}
+	; Select operand order before touching A, which may alias B.
+	&if icmp ule i8 &(sub i8 %i/op, 131), 30 {
+		%reverse = @immediate.first(%i/op)
+		%left = select i1 %reverse, i64 %i/x, i64 ~m/regs[%i/b]
+		%right = select i1 %reverse, i64 ~m/regs[%i/b], i64 %i/x
+		%result = @binary(%i/op, %left, %right, ~m/regs[%i/a])
+		~m/regs[%i/a] = %result
+		&ret true
+	}
+	; Three-register conditional moves may keep the pre-step D value.
+	&if icmp ule i8 &(sub i8 %i/op, 190), 40 {
+		%word = @binary(%i/op, ~m/regs[%i/a], ~m/regs[%i/b], ~m/regs[%i/d])
+		~m/regs[%i/d] = %word
+		&ret true
+	}
+	&ret false
+}
