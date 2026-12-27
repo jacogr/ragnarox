@@ -92,7 +92,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Handler = &alias ptr(i64 (&ref %Thread, i64))
 %Table = &struct {
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args), jumps: ptr(i64),
-	directory: ptr(%Directory), used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo)
+	directory: ptr(%Directory), used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo),
+	standard: ptr(i1)
 }
 %Thread = &struct {
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table, machine: ptr(%Machine),
@@ -104,7 +105,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Prepared = &struct {
 	program: %Program, prices: %BlockPrices,
 	valid: [2048 x i64], slots: [131072 x %Directory], jumps: [256 x i64],
-	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo]
+	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
+	standard: i1
 }
 
 ; Bind a validated program without reading any old owner state. Clear only
@@ -113,6 +115,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/program = %program
 	~owner/used = 0
+	~owner/standard = false
 	~owner/prices = zeroinitializer
 	; Zero cannot name a successful dynamic address, even for target PC zero.
 	~owner/jumps = zeroinitializer
@@ -133,6 +136,7 @@ define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
 	~view/valid = &addr(~owner/valid[0])
 	~view/handlers = &addr(~owner/handlers[0])
+	~view/standard = &addr(~owner/standard)
 	~view/entries = &addr(~owner/entries[0])
 	~view/hot = &addr(~owner/cells[0])
 	~view/directory = &addr(~owner/slots[0])
@@ -292,6 +296,8 @@ define internal !(%Limit)%Invocation @interpreter.resume(&ref %Thread ~t, &ref %
 	&if icmp ne i64 ~t/cause, 0 {
 		; An exhausted budget stops before reading the adjacent cell.
 		&if icmp eq i64 ~remaining, 0 { &ret(failure) &Limit::Steps }
+		; A continuing callback may have replaced the memory backend.
+		@thread.mode(~t)
 		%resume = ~t/cause
 		~t/cause = 0
 		; The adjacent cell is another guest instruction in the paid block.
@@ -334,9 +340,155 @@ define private i1 @branch.valid(&const %Program ~p, i64 %target, i64 %fall) {
 	&ret @program.block(~p, %fall)
 }
 
-; Cold selection uses only immutable program data. Invalid static transfers
+; Select a fixed memory backend and width. Other opcodes have no scalar row.
+define private %Handler @scalar.handler(i8 %op, i1 %standard) {
+	; Select the checked store8 row.
+	&if icmp eq i8 %op, 120 {
+		&ret select i1 %standard, ptr @thread.region.store8, ptr @thread.store8
+	}
+	; Select the checked store16 row.
+	&if icmp eq i8 %op, 121 {
+		&ret select i1 %standard, ptr @thread.region.store16, ptr @thread.store16
+	}
+	; Select the checked store32 row.
+	&if icmp eq i8 %op, 122 {
+		&ret select i1 %standard, ptr @thread.region.store32, ptr @thread.store32
+	}
+	; Select the checked store64 row.
+	&if icmp eq i8 %op, 123 {
+		&ret select i1 %standard, ptr @thread.region.store64, ptr @thread.store64
+	}
+	; Select the checked load8 row.
+	&if icmp eq i8 %op, 124 {
+		&ret select i1 %standard, ptr @thread.region.load8, ptr @thread.load8
+	}
+	; Select the checked load8s row.
+	&if icmp eq i8 %op, 125 {
+		&ret select i1 %standard, ptr @thread.region.load8s, ptr @thread.load8s
+	}
+	; Select the checked load16 row.
+	&if icmp eq i8 %op, 126 {
+		&ret select i1 %standard, ptr @thread.region.load16, ptr @thread.load16
+	}
+	; Select the checked load16s row.
+	&if icmp eq i8 %op, 127 {
+		&ret select i1 %standard, ptr @thread.region.load16s, ptr @thread.load16s
+	}
+	; Select the checked load32 row.
+	&if icmp eq i8 %op, 128 {
+		&ret select i1 %standard, ptr @thread.region.load32, ptr @thread.load32
+	}
+	; Select the checked load32s row.
+	&if icmp eq i8 %op, 129 {
+		&ret select i1 %standard, ptr @thread.region.load32s, ptr @thread.load32s
+	}
+	; Select the checked load64 row.
+	&if icmp eq i8 %op, 130 {
+		&ret select i1 %standard, ptr @thread.region.load64, ptr @thread.load64
+	}
+	; Select the checked absolute32s row.
+	&if icmp eq i8 %op, 57 {
+		&ret select i1 %standard, ptr @thread.region.absolute32s, ptr @thread.absolute32s
+	}
+	; Select the checked absolute64 row.
+	&if icmp eq i8 %op, 58 {
+		&ret select i1 %standard, ptr @thread.region.absolute64, ptr @thread.absolute64
+	}
+	; Select the checked store.imm8 row.
+	&if icmp eq i8 %op, 30 {
+		&ret select i1 %standard, ptr @thread.region.store.imm8, ptr @thread.store.imm8
+	}
+	; Select the checked store.imm16 row.
+	&if icmp eq i8 %op, 31 {
+		&ret select i1 %standard, ptr @thread.region.store.imm16, ptr @thread.store.imm16
+	}
+	; Select the checked store.imm32 row.
+	&if icmp eq i8 %op, 32 {
+		&ret select i1 %standard, ptr @thread.region.store.imm32, ptr @thread.store.imm32
+	}
+	; Select the checked store.imm64 row.
+	&if icmp eq i8 %op, 33 {
+		&ret select i1 %standard, ptr @thread.region.store.imm64, ptr @thread.store.imm64
+	}
+	; Select the checked absolute8 row.
+	&if icmp eq i8 %op, 52 {
+		&ret select i1 %standard, ptr @thread.region.absolute8, ptr @thread.absolute8
+	}
+	; Select the checked absolute8s row.
+	&if icmp eq i8 %op, 53 {
+		&ret select i1 %standard, ptr @thread.region.absolute8s, ptr @thread.absolute8s
+	}
+	; Select the checked absolute16 row.
+	&if icmp eq i8 %op, 54 {
+		&ret select i1 %standard, ptr @thread.region.absolute16, ptr @thread.absolute16
+	}
+	; Select the checked absolute16s row.
+	&if icmp eq i8 %op, 55 {
+		&ret select i1 %standard, ptr @thread.region.absolute16s, ptr @thread.absolute16s
+	}
+	; Select the checked absolute32 row.
+	&if icmp eq i8 %op, 56 {
+		&ret select i1 %standard, ptr @thread.region.absolute32, ptr @thread.absolute32
+	}
+	; Select the checked store.absolute8 row.
+	&if icmp eq i8 %op, 59 {
+		&ret select i1 %standard, ptr @thread.region.store.absolute8, ptr @thread.store.absolute8
+	}
+	; Select the checked store.absolute16 row.
+	&if icmp eq i8 %op, 60 {
+		&ret select i1 %standard, ptr @thread.region.store.absolute16, ptr @thread.store.absolute16
+	}
+	; Select the checked store.absolute32 row.
+	&if icmp eq i8 %op, 61 {
+		&ret select i1 %standard, ptr @thread.region.store.absolute32, ptr @thread.store.absolute32
+	}
+	; Select the checked store.absolute64 row.
+	&if icmp eq i8 %op, 62 {
+		&ret select i1 %standard, ptr @thread.region.store.absolute64, ptr @thread.store.absolute64
+	}
+	; Select the checked store.offset8 row.
+	&if icmp eq i8 %op, 70 {
+		&ret select i1 %standard, ptr @thread.region.store.offset8, ptr @thread.store.offset8
+	}
+	; Select the checked store.offset16 row.
+	&if icmp eq i8 %op, 71 {
+		&ret select i1 %standard, ptr @thread.region.store.offset16, ptr @thread.store.offset16
+	}
+	; Select the checked store.offset32 row.
+	&if icmp eq i8 %op, 72 {
+		&ret select i1 %standard, ptr @thread.region.store.offset32, ptr @thread.store.offset32
+	}
+	; Select the checked store.offset64 row.
+	&if icmp eq i8 %op, 73 {
+		&ret select i1 %standard, ptr @thread.region.store.offset64, ptr @thread.store.offset64
+	}
+	&ret null
+}
+
+; Only a change between dynamic pages and standard regions needs a scan.
+; A replacement within either mode is read through the live RAM descriptor.
+define private void @thread.mode(&ref %Thread ~t) {
+	%standard = icmp ne ptr ~t/ram[0]/regions, null
+	; Reuse all handlers when the backend is unchanged.
+	&if icmp eq i1 ~t/table/standard[0], %standard { &ret }
+	~t/table/standard[0] = %standard
+	~pos: i64 = 0
+	; Unpublished slots from an incomplete reservation have no live handlers.
+	&while icmp ult i64 ~pos, ~t/table/used[0] {
+		; Charge headers contain a price but no initialized opcode.
+		&if icmp ne ptr ~t/table/handlers[~pos], @thread.debit {
+			%fn = @scalar.handler(~t/table/hot[~pos]/op, %standard)
+			; Preserve every control link and non-memory handler.
+			&if icmp ne ptr %fn, null { ~t/table/handlers[~pos] = %fn }
+		}
+		~pos = add i64 ~pos, 1
+	}
+	&ret
+}
+
+; Cold selection uses the program and current RAM mode. Invalid static transfers
 ; use the ordinary control handler so gas and paired writes keep priority.
-define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i) {
+define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i1 %standard) {
 	%op = %i/op
 	; Immediate and register branches require both legal successors.
 	%imm = icmp ult i8 &(sub i8 %op, 81), 10
@@ -422,66 +574,9 @@ pred.ges.reg:
 	&if icmp eq i8 %op, 10 { &ret @thread.host }
 	; Unlikely changes the price only.
 	&if icmp eq i8 %op, 2 { &ret @thread.unlikely }
-	; Select the checked store8 row.
-	&if icmp eq i8 %op, 120 { &ret @thread.store8 }
-	; Select the checked store16 row.
-	&if icmp eq i8 %op, 121 { &ret @thread.store16 }
-	; Select the checked store32 row.
-	&if icmp eq i8 %op, 122 { &ret @thread.store32 }
-	; Select the checked store64 row.
-	&if icmp eq i8 %op, 123 { &ret @thread.store64 }
-	; Select the checked load8 row.
-	&if icmp eq i8 %op, 124 { &ret @thread.load8 }
-	; Select the checked load8s row.
-	&if icmp eq i8 %op, 125 { &ret @thread.load8s }
-	; Select the checked load16 row.
-	&if icmp eq i8 %op, 126 { &ret @thread.load16 }
-	; Select the checked load16s row.
-	&if icmp eq i8 %op, 127 { &ret @thread.load16s }
-	; Select the checked load32 row.
-	&if icmp eq i8 %op, 128 { &ret @thread.load32 }
-	; Select the checked load32s row.
-	&if icmp eq i8 %op, 129 { &ret @thread.load32s }
-	; Select the checked load64 row.
-	&if icmp eq i8 %op, 130 { &ret @thread.load64 }
-	; Select the checked absolute32s row.
-	&if icmp eq i8 %op, 57 { &ret @thread.absolute32s }
-	; Select the checked absolute64 row.
-	&if icmp eq i8 %op, 58 { &ret @thread.absolute64 }
-	; Select the checked store.imm8 row.
-	&if icmp eq i8 %op, 30 { &ret @thread.store.imm8 }
-	; Select the checked store.imm16 row.
-	&if icmp eq i8 %op, 31 { &ret @thread.store.imm16 }
-	; Select the checked store.imm32 row.
-	&if icmp eq i8 %op, 32 { &ret @thread.store.imm32 }
-	; Select the checked store.imm64 row.
-	&if icmp eq i8 %op, 33 { &ret @thread.store.imm64 }
-	; Select the checked absolute8 row.
-	&if icmp eq i8 %op, 52 { &ret @thread.absolute8 }
-	; Select the checked absolute8s row.
-	&if icmp eq i8 %op, 53 { &ret @thread.absolute8s }
-	; Select the checked absolute16 row.
-	&if icmp eq i8 %op, 54 { &ret @thread.absolute16 }
-	; Select the checked absolute16s row.
-	&if icmp eq i8 %op, 55 { &ret @thread.absolute16s }
-	; Select the checked absolute32 row.
-	&if icmp eq i8 %op, 56 { &ret @thread.absolute32 }
-	; Select the checked store.absolute8 row.
-	&if icmp eq i8 %op, 59 { &ret @thread.store.absolute8 }
-	; Select the checked store.absolute16 row.
-	&if icmp eq i8 %op, 60 { &ret @thread.store.absolute16 }
-	; Select the checked store.absolute32 row.
-	&if icmp eq i8 %op, 61 { &ret @thread.store.absolute32 }
-	; Select the checked store.absolute64 row.
-	&if icmp eq i8 %op, 62 { &ret @thread.store.absolute64 }
-	; Select the checked store.offset8 row.
-	&if icmp eq i8 %op, 70 { &ret @thread.store.offset8 }
-	; Select the checked store.offset16 row.
-	&if icmp eq i8 %op, 71 { &ret @thread.store.offset16 }
-	; Select the checked store.offset32 row.
-	&if icmp eq i8 %op, 72 { &ret @thread.store.offset32 }
-	; Select the checked store.offset64 row.
-	&if icmp eq i8 %op, 73 { &ret @thread.store.offset64 }
+	; Both initial fill and later RAM changes select the same scalar rows.
+	%scalar = @scalar.handler(%op, %standard)
+	&if icmp ne ptr %scalar, null { &ret %scalar }
 	; Both literal widths write the decoded X to A.
 	&if or i1 &(icmp eq i8 %op, 20), &(icmp eq i8 %op, 51) { &ret @thread.literal }
 	; Select the register equation once when preparing the operation.
@@ -743,12 +838,12 @@ remaining:
 ; Fill one compact slot only after validating the exact marked PC.
 ; Failed decodes preserve any live colliding slot and handler.
 define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
-		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter) noinline {
+		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter, i1 %standard) noinline {
 	; Admission alone does not establish that a caller supplied a marked PC.
 	&if %i = @instruction.decode(~p, %pc) {
 		@gas.push(~meter, ~p/frame/code, %pc, %i)
 		~e/pc = trunc i64 %pc to i32
-		~fn = @handler(~p, %pc, %i)
+		~fn = @handler(~p, %pc, %i, %standard)
 		~e/next = trunc i64 &(add i64 %pc, &(add i64 %i/skip, 1)) to i32
 		~s/op = %i/op
 		~s/a = %i/a
@@ -824,7 +919,8 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 		&if icmp uge i64 ~cell, 131071 { &ret(none) }
 		%slot = &addr(%table/hot[~cell])
 		%ok = call i1 @thread.fill(ptr &addr(~p), i64 ~at, ptr %slot,
-			ptr &addr(%table/entries[~cell]), ptr &addr(%table/handlers[~cell]), ptr &addr(~meter))
+			ptr &addr(%table/entries[~cell]), ptr &addr(%table/handlers[~cell]),
+			ptr &addr(~meter), i1 %table/standard[0])
 		; Every instruction reached from a validated block start is marked.
 		&if icmp eq i1 %ok, false { unreachable }
 		; A suffix resume must retain its exact starting instruction.
@@ -1030,6 +1126,8 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~
 	&while icmp ne i64 ~remaining, 0 {
 		~remaining = sub i64 ~remaining, 1
 		~reason: %Reason = &Reason::Panic
+		; Bind before fetching a warm block or preparing a new one.
+		@thread.mode(~t)
 		; Only validated PCs can reach the handler table.
 		&if %first = @thread.fetch(~t/program[0], ~m/pc, %table) {
 			; The public attempt already covers any interior charge.
@@ -1085,14 +1183,14 @@ define private i64 @thread.fault(&ref %Thread ~t, i64 %pos, %Step %access) {
 	&ret 131071
 }
 
-; Each wrapper supplies a constant scalar opcode. Resolve the causing
+; Each wrapper fixes the scalar opcode and RAM mode. Resolve the causing
 ; byte PC only if the checked memory operation reports a failure.
-define private i64 @thread.access(&ref %Thread ~t, i64 %pos, i64 %op) alwaysinline {
+define private i64 @thread.access(&ref %Thread ~t, i64 %pos, i64 %op, i1 %standard) alwaysinline {
 	%s = &addr(~t/table/hot[%pos])
 	; Both immediate store formats carry a signed short Y in compact operands.
 	%value = sext i32 %s[0]/y to i64
 	%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr ~t/machine,
-		i8 &(trunc i64 %op to i8), i8 %s[0]/a, i8 %s[0]/b, i64 %s[0]/x, i64 %value)
+		i8 &(trunc i64 %op to i8), i8 %s[0]/a, i8 %s[0]/b, i64 %s[0]/x, i64 %value, i1 %standard)
 	; Restore the causing PC before reporting a fault or panic.
 	&if icmp ne i8 %access/reason, &Reason::Continue {
 		&ret @thread.fault(~t, %pos, %access)
@@ -1100,183 +1198,363 @@ define private i64 @thread.access(&ref %Thread ~t, i64 %pos, i64 %op) alwaysinli
 	&ret add i64 %pos, 1
 }
 
-; Specialize the checked store8 operation.
+; Specialize the dynamic store8 operation.
 define private i64 @thread.store8(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 120)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 120, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store16 operation.
+; Specialize the standard store8 operation.
+define private i64 @thread.region.store8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 120, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store16 operation.
 define private i64 @thread.store16(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 121)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 121, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store32 operation.
+; Specialize the standard store16 operation.
+define private i64 @thread.region.store16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 121, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store32 operation.
 define private i64 @thread.store32(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 122)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 122, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store64 operation.
+; Specialize the standard store32 operation.
+define private i64 @thread.region.store32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 122, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store64 operation.
 define private i64 @thread.store64(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 123)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 123, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load8 operation.
+; Specialize the standard store64 operation.
+define private i64 @thread.region.store64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 123, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load8 operation.
 define private i64 @thread.load8(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 124)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 124, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load8s operation.
+; Specialize the standard load8 operation.
+define private i64 @thread.region.load8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 124, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load8s operation.
 define private i64 @thread.load8s(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 125)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 125, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load16 operation.
+; Specialize the standard load8s operation.
+define private i64 @thread.region.load8s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 125, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load16 operation.
 define private i64 @thread.load16(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 126)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 126, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load16s operation.
+; Specialize the standard load16 operation.
+define private i64 @thread.region.load16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 126, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load16s operation.
 define private i64 @thread.load16s(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 127)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 127, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load32 operation.
+; Specialize the standard load16s operation.
+define private i64 @thread.region.load16s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 127, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load32 operation.
 define private i64 @thread.load32(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 128)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 128, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load32s operation.
+; Specialize the standard load32 operation.
+define private i64 @thread.region.load32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 128, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load32s operation.
 define private i64 @thread.load32s(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 129)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 129, i1 false)
 	&ret %r
 }
 
-; Specialize the checked load64 operation.
+; Specialize the standard load32s operation.
+define private i64 @thread.region.load32s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 129, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic load64 operation.
 define private i64 @thread.load64(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 130)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 130, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute32s operation.
+; Specialize the standard load64 operation.
+define private i64 @thread.region.load64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 130, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute32s operation.
 define private i64 @thread.absolute32s(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 57)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 57, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute64 operation.
+; Specialize the standard absolute32s operation.
+define private i64 @thread.region.absolute32s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 57, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute64 operation.
 define private i64 @thread.absolute64(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 58)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 58, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.imm8 operation.
+; Specialize the standard absolute64 operation.
+define private i64 @thread.region.absolute64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 58, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.imm8 operation.
 define private i64 @thread.store.imm8(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 30)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 30, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.imm16 operation.
+; Specialize the standard store.imm8 operation.
+define private i64 @thread.region.store.imm8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 30, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.imm16 operation.
 define private i64 @thread.store.imm16(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 31)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 31, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.imm32 operation.
+; Specialize the standard store.imm16 operation.
+define private i64 @thread.region.store.imm16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 31, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.imm32 operation.
 define private i64 @thread.store.imm32(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 32)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 32, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.imm64 operation.
+; Specialize the standard store.imm32 operation.
+define private i64 @thread.region.store.imm32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 32, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.imm64 operation.
 define private i64 @thread.store.imm64(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 33)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 33, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute8 operation.
+; Specialize the standard store.imm64 operation.
+define private i64 @thread.region.store.imm64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 33, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute8 operation.
 define private i64 @thread.absolute8(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 52)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 52, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute8s operation.
+; Specialize the standard absolute8 operation.
+define private i64 @thread.region.absolute8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 52, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute8s operation.
 define private i64 @thread.absolute8s(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 53)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 53, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute16 operation.
+; Specialize the standard absolute8s operation.
+define private i64 @thread.region.absolute8s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 53, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute16 operation.
 define private i64 @thread.absolute16(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 54)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 54, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute16s operation.
+; Specialize the standard absolute16 operation.
+define private i64 @thread.region.absolute16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 54, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute16s operation.
 define private i64 @thread.absolute16s(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 55)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 55, i1 false)
 	&ret %r
 }
 
-; Specialize the checked absolute32 operation.
+; Specialize the standard absolute16s operation.
+define private i64 @thread.region.absolute16s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 55, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic absolute32 operation.
 define private i64 @thread.absolute32(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 56)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 56, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.absolute8 operation.
+; Specialize the standard absolute32 operation.
+define private i64 @thread.region.absolute32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 56, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.absolute8 operation.
 define private i64 @thread.store.absolute8(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 59)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 59, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.absolute16 operation.
+; Specialize the standard store.absolute8 operation.
+define private i64 @thread.region.store.absolute8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 59, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.absolute16 operation.
 define private i64 @thread.store.absolute16(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 60)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 60, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.absolute32 operation.
+; Specialize the standard store.absolute16 operation.
+define private i64 @thread.region.store.absolute16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 60, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.absolute32 operation.
 define private i64 @thread.store.absolute32(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 61)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 61, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.absolute64 operation.
+; Specialize the standard store.absolute32 operation.
+define private i64 @thread.region.store.absolute32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 61, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.absolute64 operation.
 define private i64 @thread.store.absolute64(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 62)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 62, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.offset8 operation.
+; Specialize the standard store.absolute64 operation.
+define private i64 @thread.region.store.absolute64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 62, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.offset8 operation.
 define private i64 @thread.store.offset8(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 70)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 70, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.offset16 operation.
+; Specialize the standard store.offset8 operation.
+define private i64 @thread.region.store.offset8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 70, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.offset16 operation.
 define private i64 @thread.store.offset16(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 71)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 71, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.offset32 operation.
+; Specialize the standard store.offset16 operation.
+define private i64 @thread.region.store.offset16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 71, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.offset32 operation.
 define private i64 @thread.store.offset32(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 72)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 72, i1 false)
 	&ret %r
 }
 
-; Specialize the checked store.offset64 operation.
+; Specialize the standard store.offset32 operation.
+define private i64 @thread.region.store.offset32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 72, i1 true)
+	&ret %r
+}
+
+; Specialize the dynamic store.offset64 operation.
 define private i64 @thread.store.offset64(&ref %Thread ~t, i64 %pos) {
-	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 73)
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 73, i1 false)
+	&ret %r
+}
+
+; Specialize the standard store.offset64 operation.
+define private i64 @thread.region.store.offset64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 73, i1 true)
 	&ret %r
 }
 

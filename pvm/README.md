@@ -519,7 +519,7 @@ invocation, or retain them to resume a suspended one.
 The owner holds a directory of 131,072 entries indexed by the low 17
 PC bits, a 16 KiB bitmap, an arena of 131,071 handler slots, its used
 count, the validated view, a two-entry price FIFO and a 256-entry dynamic
-jump cache (7,358,536 bytes total on 64-bit targets). Each 16-byte directory
+jump cache (7,358,544 bytes total on 64-bit targets). Each 16-byte directory
 entry holds the exact PC, a cell index and one previous index plus one.
 A collision can recover the previous cell after checking its PC. Each
 index selects a typed handler, a 16-byte operand record and 16 bytes of
@@ -544,7 +544,14 @@ implementation. All 11 unary, 31 immediate and 41 three-register operations
 select a constant opcode at fill time. Conditional moves read the old
 destination before writing, even when it aliases a source.
 All 30 scalar loads and stores select their width, signedness and operand
-form at fill time. The prepared and decoded paths share the address and
+form and memory mode at fill time. The owner remembers one mode bit.
+On public entry and after a continuing callback, the interpreter compares
+this bit with the live RAM descriptor before prepared execution resumes.
+A switch between dynamic pages and standard regions scans the published
+slots once and replaces only scalar handlers. A new descriptor in the
+same mode needs no scan. No RAM pointer survives in the owner.
+
+The prepared and decoded paths share the address and
 payload equations. Both immediate store forms reconstruct the signed
 payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
@@ -631,9 +638,10 @@ entry separately and advance the natural charge index by one.
 
 Both interpreters price each block as they prepare it. Ragnaröx feeds each
 original instruction into the same scheduler as `@gas.block` before lowering
-its operands. It retains a 64-bit price. PolkaVM uses 32 bits. Ragnaröx also
-checks the live memory mode on access, since callbacks can replace RAM.
-PolkaVM selects memory handlers during compilation.
+its operands. It retains a 64-bit price. PolkaVM uses 32 bits. PolkaVM selects
+one memory mode during compilation. Ragnaröx can change the selected
+handlers between dispatches when callbacks replace RAM. The checked
+interpreter and arena fallback test the mode per access.
 
 ## Generic host calls
 
