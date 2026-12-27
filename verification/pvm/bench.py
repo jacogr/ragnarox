@@ -70,6 +70,15 @@ def summary(data):
     return "\n".join(lines) + "\n"
 
 
+def cpu_model():
+    info = Path("/proc/cpuinfo")
+    if info.exists():
+        for line in info.read_text().splitlines():
+            if line.startswith(("model name", "CPU part")):
+                return line.partition(":")[2].strip()
+    return platform.processor() or platform.machine()
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     report = OUT / "results.json"
@@ -84,6 +93,11 @@ def main():
     data = dict(schema=1, revision=output("git", "rev-parse", "HEAD"),
                 dirty=bool(output("git", "status", "--porcelain")),
                 os=platform.system(), arch=platform.machine(), compiler=output(compiler, "--version"),
+                cpu=cpu_model(), cargo=output("cargo", "--version"),
+                run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+                polkavm=next(line.split("#")[-1].rstrip('"') for line in
+                             (HERE / "reference/Cargo.lock").read_text().splitlines()
+                             if line.startswith('source = "git+https://github.com/paritytech/polkavm?')),
                 rust=output("rustc", "--version"), fixture=hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
                 lock=hashlib.sha256((HERE / "reference/Cargo.lock").read_bytes()).hexdigest(),
                 cases=cases, rounds=[])

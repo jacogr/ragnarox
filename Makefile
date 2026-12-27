@@ -10,7 +10,7 @@ ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif
 
-.PHONY: check setup verify-pvm
+.PHONY: check setup verify-pvm bench-pvm
 check: setup
 	$(XLLC) test tests $(IMPORTS) -O0
 	$(XLLC) test tests $(IMPORTS) -O2
@@ -18,6 +18,9 @@ check: setup
 # Run the independent interpreter comparison separately from PR checks.
 verify-pvm: setup
 	XLLC="$(XLLC)" sh verification/pvm/run.sh
+
+bench-pvm: setup
+	XLLC="$(XLLC)" python3 verification/pvm/bench.py
 
 setup:
 	git submodule update --init
