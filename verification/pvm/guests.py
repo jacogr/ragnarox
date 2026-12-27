@@ -56,16 +56,16 @@ def prepare(folder, cargo, revision):
 
 def parse(lines):
     """Reject missing, reordered or duplicate engine calls before calculating ratios."""
-    samples = {"rx": {}, "parity": {}}
+    samples = {"rx": {}, "polkavm": {}}
     stream = iter(lines)
     # Each case owns a separate retained instance for each interpreter.
     for case in CASES:
         samples["rx"][case] = []
-        samples["parity"][case] = []
+        samples["polkavm"][case] = []
         # One cold call and two more warmups precede ten reused measurements.
         for i in range(13):
             # Alternating within each pair balances first position for measured reuse.
-            for engine in (("parity", "rx") if i % 2 else ("rx", "parity")):
+            for engine in (("polkavm", "rx") if i % 2 else ("rx", "polkavm")):
                 backend, name, index, cpu, wall = next(stream, "").split(",")
                 # A quantized CPU clock can read zero on a valid short invocation.
                 if (backend, name, int(index)) != (engine, case, i) or int(cpu) < 0 or int(wall) <= 0:

@@ -20,12 +20,12 @@ Six rounds alternate which interpreter starts first. Each case measures
 one cold call including admission, two more warmups and ten reused calls.
 The table reports median elapsed time across processes, taking the median
 of the ten reused samples in each process first. Divide the Ragnaröx time
-by the Parity time. A value of 2× means Ragnaröx took twice as long.
+by the PolkaVM time. A value of 2× means Ragnaröx took twice as long.
 Compare within one job. Scheduling, clock resolution and runner hardware
 can distort small differences, particularly for sub-microsecond calls.
 
 Both engines run the same code, initial registers, gas and memory. We build
-xllc at `-O2` and the locked Rust reference in release mode. Parity uses
+xllc at `-O2` and the locked Rust reference in release mode. PolkaVM uses
 the JamV1 interpreter with synchronous full L2-hit pricing and dynamic
 paging for memory cases. Reused calls keep the program and restore guest
 inputs including mappings inside the timer. Execution includes host replies
@@ -65,29 +65,30 @@ Ragnarok itself is never built or measured.
   tick after 1,320 warmup ticks separately. The last video output must
   match the upstream 640 × 400 frame, ignoring the unused X channel.
 
-A separate untimed Parity instance provides the input and result snapshots.
+A separate untimed PolkaVM instance provides the input and result snapshots.
 The timed instances run sequentially in one process, alternating first
 position across 13 pairs per case. One cold pair and two additional warmups
 precede ten reused pairs. Treat the single cold observations as indicative.
 Cold admission starts from the extracted JAM wire for Ragnaröx and the
-in-memory module for Parity. Both restore initial state inside the timer.
-Parity uses its module reset and overwrites writable pages only for Pinky
+in-memory module for PolkaVM. Both restore initial state inside the timer.
+PolkaVM uses its module reset and overwrites writable pages only for Pinky
 and the initialized DOOM tick. Ragnaröx rebuilds and validates the full
 sorted page table inside each timed call. It borrows the immutable source
 bytes until the last check of that run. Reusing an address does not reuse
 a prior page copy. The first successful scalar access or ROM write to a
 page copies its 4096 bytes into the private slot. Event capture reads
 untouched pages directly. The untimed check compares every page against
-Parity, including pages still backed by the input.
+PolkaVM, including pages still backed by the input.
 
 Each call must halt with the expected registers, gas, mapped memory and
 ordered audio, video and stdout bytes. I/O, linking, snapshot preparation
-and comparisons are untimed. Schema 2 retains the synthetic rounds and
-adds a `guests` section with its own samples and source hashes.
+and comparisons are untimed. Schema 3 uses `rx` and `polkavm` as the engine keys
+in both the synthetic and compiled guest rounds. The top-level `polkavm`
+field identifies the pinned source revision.
 
-The performance target is RX/Parity ≤ 1 for every case on each architecture.
-Read cold and reused results separately. A green check confirms correctness
-and complete measurements, and timing misses remain visible in the report.
+Read cold and reused results separately for each architecture. Ratios above
+1 help identify where to investigate invocation costs. Repeat measurements
+when differences are small or results vary across runs.
 
 ## One-off comparison with Ragnarok
 
@@ -101,10 +102,10 @@ Each engine completed 1,716 checked invocations.
 
 Times below are microseconds per invocation. Both ratios use reused times.
 Ragnarok's cold call includes capturing the source machine. It can reuse
-an immutable source snapshot, whereas Ragnaröx and Parity repopulate guest
+an immutable source snapshot, whereas Ragnaröx and PolkaVM repopulate guest
 memory. The sparse rows therefore include different restoration strategies.
 
-| Case | Cold RX | Cold Parity | Cold Ragnarok | Reused RX | Reused Parity | Reused Ragnarok | RX/Parity | RX/Ragnarok |
+| Case | Cold RX | Cold PolkaVM | Cold Ragnarok | Reused RX | Reused PolkaVM | Reused Ragnarok | RX/PolkaVM | RX/Ragnarok |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | arithmetic-10000 | 4722.355 | 165.917 | 165.292 | 4655.927 | 125.854 | 117.635 | 36.99× | 39.58× |
 | memory-aligned-1000 | 1218.042 | 43.209 | 32.708 | 1193.458 | 20.459 | 16.125 | 58.34× | 74.01× |
