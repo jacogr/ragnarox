@@ -3,16 +3,20 @@
 
 """Measure full calls in separate processes, alternating which engine goes first."""
 
+import argparse
 import hashlib
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
+import tempfile
 from pathlib import Path
 
 HERE = Path("verification/pvm")
-OUT = Path("build/verification/pvm/performance")
+OUTPUTS = {"bounded": Path("build/verification/pvm/performance"),
+           "gas-only": Path("build/verification/pvm/performance-gas-only")}
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
 
@@ -22,17 +26,17 @@ def output(*args):
     return subprocess.check_output(args, text=True, timeout=120).strip()
 
 
-def build(compiler):
+def build(compiler, here, out):
     """Use the verified PolkaVM lockfile but keep the benchmark link separate."""
-    obj = OUT.resolve() / "perf.o"
-    subprocess.run([compiler, "build", HERE / "perf.xlls", "-I", "rx-pvm=pvm",
+    obj = out.resolve() / "perf.o"
+    subprocess.run([compiler, "build", here / "perf.xlls", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
                     "--emit=obj", "-O2", "-o", obj], check=True)
-    env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(OUT.parent.resolve() / "cargo-home"),
-               CARGO_TARGET_DIR=str(OUT.resolve() / "target"))
+    env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(out.parent.resolve() / "cargo-home"),
+               CARGO_TARGET_DIR=str(out.resolve() / "target"))
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", "perf",
                     "--manifest-path", HERE / "reference/Cargo.toml"], env=env, check=True)
-    return OUT / "target/release/examples/perf"
+    return out / "target/release/examples/perf"
 
 
 def measure(binary, engine, cases):
@@ -58,7 +62,10 @@ def measure(binary, engine, cases):
 
 def summary(data):
     """Use one median per process, retaining all observations in the report."""
+    # Older reports used only the bounded Ragnaröx bridge.
+    mode = data.get("rx_mode", "bounded")
     lines = [f"## PVM interpreters on {data['os']} {data['arch']}", "",
+             f"Ragnaröx **{mode}** and PolkaVM **gas-only**. Both use synchronous gas.",
              f"Commit `{data['revision']}`, {data['compiler']}.",
              "Elapsed microseconds per invocation. Ratios above 1 mean Ragnaröx took longer.",
              "Cold includes admission. Reused calls restore guest state before execution.", "",
@@ -105,9 +112,14 @@ def cpu_model():
 def main():
     import guests
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    report = OUT / "results.json"
-    table = OUT / "summary.md"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=OUTPUTS, default="bounded",
+                        help="Ragnaröx public execution mode (default bounded)")
+    mode = parser.parse_args().mode
+    out = OUTPUTS[mode]
+    out.mkdir(parents=True, exist_ok=True)
+    report = out / "results.json"
+    table = out / "summary.md"
     # Never present a stale successful run after a build or validation failure.
     for path in (report, table):
         path.unlink(missing_ok=True)
@@ -116,7 +128,9 @@ def main():
     # Reject dropped or duplicated workloads even if both engines agree.
     if len(cases) != 11 or len(set(cases)) != 11:
         raise ValueError("expected eleven distinct PVMBEN01 cases")
-    data = dict(schema=3, revision=output("git", "rev-parse", "HEAD"),
+    limits = dict(synthetic=2560128, compiled=10000000000) if mode == "bounded" else None
+    data = dict(schema=4, rx_mode=mode, rx_attempt_limits=limits, polkavm_mode="gas-only",
+                revision=output("git", "rev-parse", "HEAD"),
                 dirty=bool(output("git", "status", "--porcelain")),
                 os=platform.system(), arch=platform.machine(), compiler=output(compiler, "--version"),
                 cpu=cpu_model(), cargo=output("cargo", "--version"),
@@ -127,12 +141,25 @@ def main():
                 rust=output("rustc", "--version"), fixture=hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
                 lock=hashlib.sha256((HERE / "reference/Cargo.lock").read_bytes()).hexdigest(),
                 cases=cases, rounds=[])
-    binary = build(compiler)
-    # Alternate first position to balance transient load and thermal effects.
-    for i in range(ROUNDS):
-        order = ["rx", "polkavm"] if i % 2 == 0 else ["polkavm", "rx"]
-        data["rounds"].append({key: measure(binary, key, cases) for key in order})
-    data["guests"] = guests.measure(compiler, HERE, OUT, data["polkavm"])
+    # Supply the selected adapter without changing the historical guest driver.
+    # Only the two bridge roots are staged. Cargo uses the original locked tree.
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        here = Path(folder)
+        (here / "reference").symlink_to((HERE / "reference").resolve(), target_is_directory=True)
+        adapter = "mode.xlls" if mode == "bounded" else "gas-only.xlls"
+        shutil.copyfile(HERE / adapter, here / "mode.xlls")
+        # Exercise each entry point with its actual adapter before timing.
+        for source in ("perf.xlls", "guest.xlls"):
+            shutil.copyfile(HERE / source, here / source)
+            subprocess.run([compiler, "test", here / source, "-I", "rx-pvm=pvm",
+                            "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                            "-I", "vendor/xllc-bindings/bindings/libc", "-O2"], check=True)
+        binary = build(compiler, here, out)
+        # Alternate first position to balance transient load and thermal effects.
+        for i in range(ROUNDS):
+            order = ["rx", "polkavm"] if i % 2 == 0 else ["polkavm", "rx"]
+            data["rounds"].append({key: measure(binary, key, cases) for key in order})
+        data["guests"] = guests.measure(compiler, here, out, data["polkavm"])
     text = summary(data)
     report.write_text(json.dumps(data, indent=2) + "\n")
     table.write_text(text)
