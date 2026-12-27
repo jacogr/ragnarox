@@ -604,7 +604,9 @@ own slot. Dispatch retries that slot within the same attempt. A guest
 self-loop always targets a separate charge and spends an attempt.
 
 If either block cannot fit, the predicate still selects a byte PC.
-The source stays unresolved and any complete block remains available.
+The handler retains both byte PCs and skips further two-arm resolution
+until rebind because the arena cannot regain space. Subsequent visits
+fetch only the chosen successor. Any complete block remains available.
 A final attempt selects the byte PC without preparing either arm.
 
 [Direct jumps and explicit fallthrough](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4779-L4858)
