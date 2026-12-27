@@ -1,0 +1,131 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1, Appendix C, Bit Sequence Encoding
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L69-L79
+; Bit i contributes 2^(i mod 8) to byte floor(i/8). Unused high bits are
+; zero. A variable sequence prefixes the bit count as a general natural.
+;
+; Borrow live slices. Fixed counts and inclusive variable limits are in bits.
+; Reads return packed views, writes accept overlapping packed storage, and
+; failed operations preserve cursor and output.
+
+&import <codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <codecs:natural> { @natural.read, @natural.write, @natural.size }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+
+%Bits = &struct { bytes: %Bytes, len: i64 }
+
+; Round up after dividing so even the maximum u64 count cannot wrap.
+define private i64 @bits.octets(i64 %count) {
+	%whole = lshr i64 %count, 3
+	%partial = icmp ne i64 &(and i64 %count, 7), 0
+	&ret add i64 %whole, &(zext i1 %partial to i64)
+}
+
+; Check the shape before inspecting the final octet of a caller-built view.
+define private i1 @bits.valid(%Bits %value) {
+	; Extra or missing octets cannot represent exactly len bits.
+	&try icmp eq i64 %value/bytes/len, &(@bits.octets(%value/len))
+	%used = and i64 %value/len, 7
+	; Empty and byte-aligned views have no padding to inspect.
+	&if icmp eq i64 %used, 0 { &ret true }
+	%last = sub i64 %value/bytes/len, 1
+	%padding = lshr i8 %value/bytes/data[%last], &(trunc i64 %used to i8)
+	&ret icmp eq i8 %padding, 0
+}
+
+; Unpack one bit, distinguishing a clear bit from an invalid index or view.
+define ?i1 @bits.at(%Bits %value, i64 %index) {
+	; Exclude padding and the end position.
+	&if icmp uge i64 %index, %value/len { &ret(none) }
+	; A caller may have constructed a view with inconsistent storage.
+	&if !@bits.valid(%value) { &ret(none) }
+	%byte = lshr i64 %index, 3
+	%offset = trunc i64 &(and i64 %index, 7) to i8
+	&ret trunc i8 &(lshr i8 %value/bytes/data[%byte], %offset) to i1
+}
+
+; Pack unpacked bits into disjoint caller storage, borrowing only the used
+; prefix. Each i1 is a separate input element in LLVM memory.
+define ?%Bits @bits.pack(%Slice(i8) %dst, %Slice(&const i1) %src) {
+	%size = @bits.octets(%src/len)
+	; Reject short storage before writing the first octet.
+	&if icmp ugt i64 %size, %dst/len { &ret(none) }
+	~i: i64 = 0
+	; Start each octet from zero so the final high bits stay clear.
+	&while icmp ult i64 ~i, %src/len {
+		%byte = lshr i64 ~i, 3
+		~packed: i8 = 0
+		~shift: i8 = 0
+		; Fill the low bits first, stopping at the end of a partial octet.
+		&while icmp ult i8 ~shift, 8 {
+			; Never fetch a missing bit to fill the padding.
+			&if icmp eq i64 ~i, %src/len { &break }
+			%bit = zext i1 %src/data[~i] to i8
+			~packed = or i8 ~packed, &(shl i8 %bit, ~shift)
+			~shift = add i8 ~shift, 1
+			~i = add i64 ~i, 1
+		}
+		%dst/data[%byte] = ~packed
+	}
+	~value: %Bits = zeroinitializer
+	~value/bytes = @slice.from<&const i8>(%dst/data, %size)
+	~value/len = %src/len
+	&ret ~value
+}
+
+; Validate the final padding before advancing the caller's reader.
+define ?%Bits @bits.read.fixed(&ref %Reader ~reader, i64 %count) {
+	~trial: %Reader = ~reader
+	; A short byte range cannot contain the requested bits.
+	%bytes = &try @bytes.read.fixed(~trial, &(@bits.octets(%count)))
+	~value: %Bits = zeroinitializer
+	~value/bytes = %bytes
+	~value/len = %count
+	; Discard the trial cursor on nonzero padding.
+	&if !@bits.valid(~value) { &ret(none) }
+	~reader = ~trial
+	&ret ~value
+}
+
+; Consume a canonical length and its packed field as one operation.
+define ?%Bits @bits.read.variable(&ref %Reader ~reader, i64 %limit) {
+	~trial: %Reader = ~reader
+	; Reject a missing or nonminimal count before reading the payload.
+	%count = &try @natural.read(~trial)
+	; Bound the declared bit count before taking any bytes.
+	&if icmp ugt i64 %count, %limit { &ret(none) }
+	; A malformed field must not consume its length.
+	%value = &try @bits.read.fixed(~trial, %count)
+	~reader = ~trial
+	&ret %value
+}
+
+; Copy a canonical packed field without expanding it.
+define i1 @bits.write.fixed(&ref %Writer ~writer, i64 %count, %Bits %value) {
+	; A schema mismatch can occur even when the octet counts agree.
+	&try icmp eq i64 %value/len, %count
+	; Reject inconsistent storage and nonzero padding before copying.
+	&try @bits.valid(%value)
+	&ret @bytes.write.fixed(~writer, %value/bytes/len, %value/bytes)
+}
+
+; Move the payload before inserting the bit count to allow in-place encoding.
+define i1 @bits.write.variable(&ref %Writer ~writer, i64 %limit, %Bits %value) {
+	; Enforce the caller's limit in bits.
+	&try icmp ule i64 %value/len, %limit
+	%size = @natural.size(%value/len)
+	; Reserve the prefix without adding untrusted counts together.
+	&try icmp uge i64 &(@writer.remaining(~writer)), %size
+	~trial: %Writer = ~writer
+	~trial/pos = add i64 ~trial/pos, %size
+	; Validate shape, padding and remaining capacity before moving bytes.
+	&try @bits.write.fixed(~trial, %value/len, %value)
+	; The reserved prefix fits this exact count.
+	&try @natural.write(~writer, %value/len)
+	~writer = ~trial
+	&ret true
+}

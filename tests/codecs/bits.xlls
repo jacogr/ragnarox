@@ -1,0 +1,180 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:bits> {
+	%Bits, @bits.at, @bits.pack, @bits.read.fixed, @bits.read.variable,
+	@bits.write.fixed, @bits.write.variable
+}
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+
+; Construct views independently, including malformed ones for rejection tests.
+define private %Bits @bits.view(%Bytes %bytes, i64 %count) {
+	~value: %Bits = zeroinitializer
+	~value/bytes = %bytes
+	~value/len = %count
+	&ret ~value
+}
+
+&test "unpacked bits fill low positions first and clear stale high bits" {
+	~input: [11 x i1] = zeroinitializer
+	~input[0] = true
+	~input[2] = true
+	~input[5] = true
+	~input[7] = true
+	~input[9] = true
+	~input[10] = true
+	%src = @slice.from<&const i1>(&addr(~input[0]), 11)
+	~buf: [4 x i8] = c"\AA\FF\FF\BB"
+	%short = @slice.from(&addr(~buf[1]), 1)
+	&try(none) @bits.pack(%short, %src)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 4)
+	&try @str.equal(%actual, &s"\AA\FF\FF\BB")
+	%dst = @slice.from(&addr(~buf[1]), 3)
+	%value = &try @bits.pack(%dst, %src)
+	&try icmp eq i64 %value/len, 11
+	&try icmp eq ptr %value/bytes/data, %dst/data
+	&try @str.equal(%value/bytes, &s"\A5\06")
+	&try @str.equal(%actual, &s"\AA\A5\06\BB")
+	~i: i64 = 0
+	; Unpack each set and clear bit from the two literal octets.
+	&while icmp ult i64 ~i, 11 {
+		%bit = &try @bits.at(%value, ~i)
+		&try icmp eq i1 %bit, ~input[~i]
+		~i = add i64 ~i, 1
+	}
+	&try(none) @bits.at(%value, 11)
+	&try(none) @bits.at(%value, -1)
+}
+
+&test "borrow and re-encode adjacent partial, aligned and empty fields" {
+	~wire: %Bytes = &s"\AA\05\0B\A5\06\81\00\BB"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	%three = &try @bits.read.fixed(~r, 3)
+	&try icmp eq i64 %three/len, 3
+	&try icmp eq ptr %three/bytes/data, &addr(~wire/data[1])
+	%eleven = &try @bits.read.variable(~r, 11)
+	&try icmp eq i64 %eleven/len, 11
+	&try icmp eq ptr %eleven/bytes/data, &addr(~wire/data[3])
+	&try @str.equal(%eleven/bytes, &s"\A5\06")
+	%eight = &try @bits.read.fixed(~r, 8)
+	&try @str.equal(%eight/bytes, &s"\81")
+	%empty = &try @bits.read.variable(~r, 0)
+	&try icmp eq i64 %empty/len, 0
+	&try icmp eq i64 ~r/pos, 7
+	~buf: [8 x i8] = c"\AA......\BB"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 8)))
+	~w/pos = 1
+	&try @bits.write.fixed(~w, 3, %three)
+	&try @bits.write.variable(~w, 11, %eleven)
+	&try @bits.write.fixed(~w, 8, %eight)
+	&try @bits.write.variable(~w, 0, %empty)
+	&try icmp eq i64 ~w/pos, 7
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 8)
+	&try @str.equal(%actual, ~wire)
+}
+
+&test "empty borrowed slices support zero bits without accessing storage" {
+	~r: %Reader = zeroinitializer
+	~w: %Writer = zeroinitializer
+	~src: %Slice(&const i1) = zeroinitializer
+	%packed = &try @bits.pack(~w/bytes, ~src)
+	&try icmp eq i64 %packed/bytes/len, 0
+	&try(none) @bits.at(%packed, 0)
+	%zero = &try @bits.read.fixed(~r, 0)
+	&try @bits.write.fixed(~w, 0, %zero)
+	&try(none) @bits.read.variable(~r, 0)
+	&try !@bits.write.variable(~w, 0, %zero)
+	&try icmp eq i64 ~r/pos, 0
+	&try icmp eq i64 ~w/pos, 0
+}
+
+&test "128 bits require a two-byte count and sixteen payload bytes" {
+	~wire: %Bytes = &s"\80\80abcdefghijklmnop"
+	~r: %Reader = @reader.from(~wire)
+	&try(none) @bits.read.variable(~r, 127)
+	&try icmp eq i64 ~r/pos, 0
+	%field = &try @bits.read.variable(~r, 128)
+	&try @str.equal(%field/bytes, &s"abcdefghijklmnop")
+	&try icmp eq i64 ~r/pos, 18
+	~buf: [18 x i8] = c"abcdefghijklmnop.."
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 18)))
+	%src = @slice.from<&const i8>(&addr(~buf[0]), 16)
+	%value = @bits.view(%src, 128)
+	&try @bits.write.variable(~w, 128, %value)
+	&try icmp eq i64 ~w/pos, 18
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 18)
+	&try @str.equal(%actual, ~wire)
+}
+
+; Every failed variable read must leave the count available for retry.
+define private i1 @bits.reject.read(%Bytes %input) {
+	~r: %Reader = @reader.from(%input)
+	~r/pos = 1
+	; No malformed field may yield a borrowed view.
+	&if %value = @bits.read.variable(~r, -1) { &ret false }
+	&ret icmp eq i64 ~r/pos, 1
+}
+
+&test "bad padding, nonminimal counts, truncation and huge lengths fail" {
+	&try @bits.reject.read(&s"!\01\03")
+	&try @bits.reject.read(&s"!\07\80")
+	&try @bits.reject.read(&s"!\09\FF\02")
+	&try @bits.reject.read(&s"!\80\01\01")
+	&try @bits.reject.read(&s"!\80")
+	&try @bits.reject.read(&s"!\09\FF")
+	&try @bits.reject.read(&s"!\FF\FF\FF\FF\FF\FF\FF\FF\FF")
+	~r: %Reader = @reader.from(&s"!\FF\04")
+	~r/pos = 1
+	&try(none) @bits.read.fixed(~r, 10)
+	&try(none) @bits.read.fixed(~r, 17)
+	&try(none) @bits.read.fixed(~r, -1)
+	&try icmp eq i64 ~r/pos, 1
+}
+
+; Reject caller-constructed views even if the destination has ample capacity.
+define private i1 @bits.reject.view(%Bits %value) {
+	~buf: [6 x i8] = c"abcdef"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 6)))
+	~w/pos = 1
+	; An invalid shape or padding must also prevent bit access.
+	&if %bit = @bits.at(%value, 0) { &ret false }
+	&try !@bits.write.fixed(~w, %value/len, %value)
+	&try !@bits.write.variable(~w, -1, %value)
+	&try icmp eq i64 ~w/pos, 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 6)
+	&ret @str.equal(%actual, &s"abcdef")
+}
+
+&test "packed views require exact byte length and zero high padding" {
+	&try @bits.reject.view(&(@bits.view(&s"\00", 0)))
+	&try @bits.reject.view(&(@bits.view(&s"", 1)))
+	&try @bits.reject.view(&(@bits.view(&s"\FF\00", 8)))
+	&try @bits.reject.view(&(@bits.view(&s"\00\02", 9)))
+	&try @bits.reject.view(&(@bits.view(&s"\00", -1)))
+}
+
+&test "wrong bit counts and short output never leave a partial field" {
+	%value = @bits.view(&s"\AB\01", 9)
+	~buf: [5 x i8] = c"abcde"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 5)))
+	~w/pos = 1
+	&try !@bits.write.fixed(~w, 10, %value)
+	&try !@bits.write.variable(~w, 8, %value)
+	~w/bytes/len = 2
+	&try !@bits.write.fixed(~w, 9, %value)
+	&try icmp eq i64 ~w/pos, 1
+	~len: i64 = 1
+	; Cover missing prefix, prefix alone and a missing final payload byte.
+	&while icmp ule i64 ~len, 3 {
+		~w/bytes/len = ~len
+		&try !@bits.write.variable(~w, 9, %value)
+		&try icmp eq i64 ~w/pos, 1
+		~len = add i64 ~len, 1
+	}
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 5)
+	&try @str.equal(%actual, &s"abcde")
+}
