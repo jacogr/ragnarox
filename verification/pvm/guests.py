@@ -8,7 +8,9 @@ import os
 import subprocess
 from pathlib import Path
 
-SOURCE = "https://raw.githubusercontent.com/jacogr/ragnarok/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures"
+REVISION = "9f14fa22954fa2b0d755dae2f731d9084982a26a"
+SOURCE = f"https://raw.githubusercontent.com/jacogr/ragnarok/{REVISION}/tests/fixtures"
+CONTENTS = "https://api.github.com/repos/jacogr/ragnarok/contents/tests/fixtures"
 BLOBS = {
     "pvm-guests/minimal.polkavm": "dc14d67a05a7f34cb606e9e5cc19d7758259f44ae91e1e4c046fc72852f59a86",
     "pvm-guests/memset.polkavm": "7f65561fbcbec23b6ea1a991013875782fad7e9a3d97262e8ef41451d5b80f10",
@@ -34,8 +36,13 @@ def prepare(folder, cargo, revision):
         # Download into a temporary file so a failed request cannot poison the cache.
         if not dest.exists() or hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
             tmp = dest.with_suffix(".part")
-            subprocess.run(["curl", "-fsSL", "--retry", "4", "--max-time", "120",
-                            f"{SOURCE}/{path}", "-o", tmp], check=True)
+            curl = ["curl", "-fsSL", "--retry", "4", "--max-time", "120", "-o", tmp]
+            try:
+                subprocess.run([*curl, f"{SOURCE}/{path}"], check=True)
+            except subprocess.CalledProcessError:
+                # The raw host can remain unavailable across all retries.
+                subprocess.run([*curl, "-H", "Accept: application/vnd.github.raw+json",
+                                f"{CONTENTS}/{path}?ref={REVISION}"], check=True)
             # Never admit a guest on the strength of the filename alone.
             if hashlib.sha256(tmp.read_bytes()).hexdigest() != digest:
                 raise ValueError(f"wrong guest hash for {path}")

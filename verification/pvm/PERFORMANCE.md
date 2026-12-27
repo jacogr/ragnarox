@@ -48,6 +48,9 @@ The second table covers all eleven compiled cases from the same
 [Ragnarok suite](https://github.com/jacogr/ragnarok/blob/9f14fa22954fa2b0d755dae2f731d9084982a26a/spec/pvm-ci-performance.md).
 The [input manifest](guests.py) pins SHA-256 digests and downloads the four
 checked binaries from that revision into the ignored build directory.
+If the raw download fails after retries, setup requests the same path
+and revision through the GitHub Contents API. A digest mismatch stops
+the run on either route.
 See the original licenses and build recipes for
 [minimal and memset](https://github.com/jacogr/ragnarok/tree/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm-guests),
 [sieve](https://github.com/jacogr/ragnarok/tree/9f14fa22954fa2b0d755dae2f731d9084982a26a/tests/fixtures/pvm-sieve)
