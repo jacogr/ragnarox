@@ -1,0 +1,174 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, Gas Cost Model. Simulate one whole block
+; without modifying machine state or retaining program storage.
+&import <rx-pvm:program> { %Program, @program.block, @program.skip, @opcode.terminates }
+&import <rx-pvm:cost> { %Cost, %Units, @cost.at }
+
+%BlockGas = &struct { cycles: i64, gas: i64 }
+%Phase = &enum i8 { Decoding, Waiting, Executing, Finished }
+%Entry = &struct { phase: %Phase, left: i8, deps: i32, writes: i16, units: %Units }
+%Pipeline = &struct { free: %Units, count: i64, entries: [32 x %Entry] }
+
+; Decode an instruction against the old register mapping. A dependency
+; bit refers to an older live entry, not to an architectural register.
+define private void @decode(&ref %Pipeline ~p, %Cost %cost, i1 %move) {
+	~deps: i32 = 0
+	%keep = xor i16 %cost/writes, -1
+	~j: i64 = 0
+	; Capture producer identities before replacing destination ownership.
+	&while icmp ult i64 ~j, ~p/count {
+		%reads = and i16 ~p/entries[~j]/writes, %cost/reads
+		%source = icmp ne i16 %reads, 0
+		; A move forwards the producer to its destination without issuing.
+		&if and i1 %move, %source {
+			~p/entries[~j]/writes = or i16 ~p/entries[~j]/writes, %cost/writes
+		; Other producers lose the destination even if a move has no producer.
+		} &else {
+			; The next instruction waits on every previous writer it reads.
+			&if %source {
+				%bit = shl i32 1, &(trunc i64 ~j to i32)
+				~deps = or i32 ~deps, %bit
+			}
+			~p/entries[~j]/writes = and i16 ~p/entries[~j]/writes, %keep
+		}
+		~j = add i64 ~j, 1
+	}
+	; move_reg consumes a decode slot but no buffer entry.
+	&if %move { &ret }
+	~p/entries[~j]/phase = &Phase::Decoding
+	~p/entries[~j]/left = %cost/cycles
+	~p/entries[~j]/deps = ~deps
+	~p/entries[~j]/writes = %cost/writes
+	~p/entries[~j]/units = %cost/units
+	~p/count = add i64 ~j, 1
+	&ret
+}
+
+; All five resources must fit simultaneously.
+define private i1 @fits(%Units %need, %Units %free) {
+	&try icmp ule i8 %need/alu, %free/alu
+	&try icmp ule i8 %need/loads, %free/loads
+	&try icmp ule i8 %need/stores, %free/stores
+	&try icmp ule i8 %need/mul, %free/mul
+	&ret icmp ule i8 %need/div, %free/div
+}
+
+; Start up to five oldest eligible instructions. Starting only reduces
+; available units and leaves all remaining cycle counts unchanged, so a
+; skipped entry cannot become eligible during this scan.
+define private void @issue(&ref %Pipeline ~p) {
+	~busy: i32 = 0
+	~started: i8 = 0
+	~j: i64 = 0
+	; All dependencies precede the consumer in buffer order.
+	&while icmp ult i64 ~j, ~p/count {
+		; Producers unblock consumers at zero cycles, before retirement.
+		&if icmp ne i8 ~p/entries[~j]/left, 0 {
+			%bit = shl i32 1, &(trunc i64 ~j to i32)
+			~busy = or i32 ~busy, %bit
+		}
+		%waiting = icmp eq i8 ~p/entries[~j]/phase, &Phase::Waiting
+		%ready = icmp eq i32 &(and i32 ~p/entries[~j]/deps, ~busy), 0
+		; Newly decoded and already running instructions cannot start.
+		&if and i1 %waiting, %ready {
+			; A blocked resource does not prevent younger instructions issuing.
+			&if @fits(~p/entries[~j]/units, ~p/free) {
+				~p/free/alu = sub i8 ~p/free/alu, ~p/entries[~j]/units/alu
+				~p/free/loads = sub i8 ~p/free/loads, ~p/entries[~j]/units/loads
+				~p/free/stores = sub i8 ~p/free/stores, ~p/entries[~j]/units/stores
+				~p/free/mul = sub i8 ~p/free/mul, ~p/entries[~j]/units/mul
+				~p/free/div = sub i8 ~p/free/div, ~p/entries[~j]/units/div
+				~p/entries[~j]/phase = &Phase::Executing
+				~started = add i8 ~started, 1
+				; The start budget is independent of available resources.
+				&if icmp eq i8 ~started, 5 { &break }
+			}
+		}
+		~j = add i64 ~j, 1
+	}
+	&ret
+}
+
+; Advance all entries from their pre-tick states. Only an already finished
+; prefix retires. Compact it away and shift dependency bits by the same count.
+define private void @tick(&ref %Pipeline ~p) {
+	~retired: i64 = 0
+	; A newly finished entry must wait until the following tick.
+	&while icmp ult i64 ~retired, ~p/count {
+		; In-order retirement stops at the first unfinished instruction.
+		&if icmp ne i8 ~p/entries[~retired]/phase, &Phase::Finished { &break }
+		~retired = add i64 ~retired, 1
+	}
+	~j: i64 = ~retired
+	; At least one survivor implies retired < 32, keeping shifts defined.
+	&while icmp ult i64 ~j, ~p/count {
+		~e: %Entry = ~p/entries[~j]
+		; Decoded instructions can first issue next cycle.
+		&if icmp eq i8 ~e/phase, &Phase::Decoding { ~e/phase = &Phase::Waiting }
+		; Only executing entries count down.
+		&if icmp eq i8 ~e/phase, &Phase::Executing {
+			; Release units on the transition from one to zero cycles.
+			&if icmp eq i8 ~e/left, 1 {
+				~p/free/alu = add i8 ~p/free/alu, ~e/units/alu
+				~p/free/loads = add i8 ~p/free/loads, ~e/units/loads
+				~p/free/stores = add i8 ~p/free/stores, ~e/units/stores
+				~p/free/mul = add i8 ~p/free/mul, ~e/units/mul
+				~p/free/div = add i8 ~p/free/div, ~e/units/div
+			}
+			; Only a previously zero counter transitions to finished.
+			&if icmp eq i8 ~e/left, 0 {
+				~e/phase = &Phase::Finished
+			; Decrement a positive latency once.
+			} &else {
+				~e/left = sub i8 ~e/left, 1
+			}
+		}
+		~e/deps = lshr i32 ~e/deps, &(trunc i64 ~retired to i32)
+		%slot = sub i64 ~j, ~retired
+		~p/entries[%slot] = ~e
+		~j = add i64 ~j, 1
+	}
+	~p/count = sub i64 ~p/count, ~retired
+	&ret
+}
+
+; Start at a legal block boundary and include its first terminator. Each
+; cycle exhausts eligible decodes before issue, then advances the pipeline.
+define ?%BlockGas @gas.block(%Program %program, i64 %start) {
+	; Resumable interior PCs must first be mapped to their block start.
+	&if !@program.block(%program, %start) { &ret(none) }
+	~p: %Pipeline = zeroinitializer
+	~p/free/alu = 4
+	~p/free/loads = 4
+	~p/free/stores = 4
+	~p/free/mul = 1
+	~p/free/div = 1
+	~pc: i64 = %start
+	~pending: i1 = true
+	~price: %BlockGas = zeroinitializer
+	; Drain outstanding work after decoding the block terminator.
+	&while or i1 ~pending, &(icmp ne i64 ~p/count, 0) {
+		~slots: i8 = 4
+		; Even a frontend move waits for room under the live entry cap.
+		&while and i1 ~pending, &(icmp ult i64 ~p/count, 32) {
+			%row = &try @cost.at(%program, ~pc)
+			; The next row must fit wholly in this cycle.
+			&if icmp ugt i8 %row/slots, ~slots { &break }
+			~slots = sub i8 ~slots, %row/slots
+			%op = load i8, ptr &addr(%program/frame/code/data[~pc])
+			@decode(~p, %row, &(icmp eq i8 %op, 100))
+			~pending = xor i1 &(@opcode.terminates(%op)), true
+			%skip = &try @program.skip(%program, ~pc)
+			~pc = add i64 ~pc, &(add i64 %skip, 1)
+		}
+		@issue(~p)
+		@tick(~p)
+		~price/cycles = add i64 ~price/cycles, 1
+	}
+	; Remove three pipeline cycles with a one-gas minimum.
+	~price/gas = 1
+	&if icmp ugt i64 ~price/cycles, 4 { ~price/gas = sub i64 ~price/cycles, 3 }
+	&ret ~price
+}

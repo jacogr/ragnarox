@@ -213,3 +213,29 @@ For [GP-PVM-003](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-d
 we treat a negative target as a missing byte for pricing, giving latency 1.
 This local interpretation agrees with the reported PolkaVM prediction hit.
 The target stays signed and must still pass the execution-time jump check.
+
+## Whole-block gas
+
+`@gas.block(program, start)` from `<rx-pvm:gas>` requires a basic-block
+start and returns `none` for any other PC. It includes the first terminator
+and runs the [pinned pipeline](../vendor/graypaper/text/pvm.tex) to retirement.
+`%BlockGas` exposes the elapsed cycles and the charge `max(cycles - 3, 1)`.
+No machine gas is deducted by this query.
+
+Each cycle decodes up to four slots before issuing the oldest eligible
+instructions, up to five starts. The initial units are four each for ALU,
+load and store and one each for multiply and divide. A move redirects the
+producer of its source without adding a buffer entry. Other instructions
+capture dependencies before replacing writers. The 32-entry buffer drops
+only a retired prefix, shifting dependency bits along with the survivors.
+During issue, available units can only decrease and remaining latencies
+stay constant, so a skipped candidate cannot become ready in that scan.
+
+For a trap, tick 1 makes it eligible. Ticks 2 and 3 consume its latency.
+Tick 4 marks it finished and tick 5 retires it. The price is two gas.
+[Scheduler tests](../tests/pvm/gas.xlls) compare both counters with the
+fixed mixed-resource witnesses in
+[Ragnarök's saturatedPipeline](https://github.com/jacogr/ragnarok/blob/master/tests/unit/codec/test_pvm_gas.nim).
+The longest local example repeats the ten-instruction group 33 times then
+traps, taking 2019 cycles and 2016 gas. These fixed comparisons do not run
+the external reference suite during PR checks.
