@@ -6,8 +6,12 @@
 ; Keep the underlying blob alive and unchanged across all copies.
 
 &import <rx-pvm:frame> { %Frame, @frame.decode }
-&import <rx-codecs:bits> { %Bits, @bits.at }
+&import <rx-codecs:bits> { %Bits }
+&import <lib:endian> { @load.le32 }
 &import <lib:slice> { %Bytes }
+
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i32 @llvm.ctlz.i32(i32, i1)
 
 %Program = &struct { frame: %Frame }
 
@@ -70,47 +74,64 @@ define i1 @opcode.terminates(i8 %op) {
 	&ret icmp eq i8 %op, 180
 }
 
-; For an in-range PC, scan up to 24 operand bytes. End of code is a
-; synthetic set bit, never a read from padding in the packed mask.
-define private i64 @mask.skip(%Bits %mask, i64 %pc) {
-	%first = add i64 %pc, 1
-	~n: i64 = 0
-	; The next position after 24 clear bits must be checked by the walk.
-	&while icmp ult i64 ~n, 24 {
-		%i = add i64 %first, ~n
-		; Both the first marked opcode and the sentinel end this span.
-		&if %bit = @bits.at(%mask, %i) {
-			; The marked byte belongs to the next instruction.
-			&if %bit { &break }
-		; No real bits remain.
-		} &else { &break }
-		~n = add i64 ~n, 1
+; Read a packed window without extending beyond the mask. Frame decoding
+; has already checked its length and verified zero padding.
+define private i32 @mask.word(%Bits %mask, i64 %byte) {
+	; A full window need not be aligned to a machine word.
+	&if icmp uge i64 &(sub i64 %mask/bytes/len, %byte), 4 {
+		&ret @load.le32(&addr(%mask/bytes/data[%byte]))
 	}
-	&ret ~n
+	~word: i32 = 0
+	~i: i64 = %mask/bytes/len
+	; A partial window is zero extended, including the empty end window.
+	&while icmp ugt i64 ~i, %byte {
+		~i = sub i64 ~i, 1
+		~word = or i32 &(shl i32 ~word, 8), &(zext i8 %mask/bytes/data[~i] to i32)
+	}
+	&ret ~word
 }
 
-; Validate the whole instruction partition independently of any entry PC.
+; At most seven leading bits are discarded, leaving at least 25 bits.
+; The end of code is an implicit successor even when the word is zero.
+define private i64 @mask.skip(%Bits %mask, i64 %pc) {
+	%first = add i64 %pc, 1
+	%word = @mask.word(%mask, &(lshr i64 %first, 3))
+	%shift = trunc i64 &(and i64 %first, 7) to i32
+	%bits = lshr i32 %word, %shift
+	%gap = zext i32 &(@llvm.cttz.i32(%bits, false)) to i64
+	%left = sub i64 %mask/len, %first
+	&ret select i1 &(icmp ult i64 %gap, %left), i64 %gap, i64 %left
+}
+
+; Each gap between marks or the end sentinel spans at most 25 bytes.
+; Frame validation already excludes any marks beyond the code.
 define ?%Program @program.validate(%Bytes %blob) {
 	%f = &try @frame.decode(%blob)
-	; v_blob can only finish at a strictly positive position.
+	; A valid program starts with a marked opcode at PC zero.
 	&if icmp eq i64 %f/code/len, 0 { &ret(none) }
-	~pc: i64 = 0
-	; Each advance consumes 1..25 bytes and stops at or before the sentinel.
-	&while icmp ult i64 ~pc, %f/code/len {
-		%marked = &try @bits.at(%f/mask, ~pc)
-		; Reject an unmarked first byte or an overlong gap after the cap.
-		&if !%marked { &ret(none) }
-		%op = load i8, ptr &addr(%f/code/data[~pc])
-		; Only marked bytes must be defined opcodes.
-		&if !@opcode.valid(%op) { &ret(none) }
-		%skip = @mask.skip(%f/mask, ~pc)
-		~pc = add i64 ~pc, &(add i64 %skip, 1)
-		; The final instruction must terminate its block.
-		&if icmp eq i64 ~pc, %f/code/len {
-			; Successor legality is checked separately during execution.
-			&if !@opcode.terminates(%op) { &ret(none) }
+	&if icmp eq i8 &(and i8 %f/mask/bytes/data[0], 1), 0 { &ret(none) }
+	~last: i64 = 0
+	~byte: i64 = 0
+	; Visit four mask bytes at a time, carrying the previous mark across words.
+	&while icmp ult i64 ~byte, %f/mask/bytes/len {
+		~bits: i32 = @mask.word(%f/mask, ~byte)
+		%base = shl i64 ~byte, 3
+		; Clear the lowest remaining set bit after validating its opcode.
+		&while icmp ne i32 ~bits, 0 {
+			%pc = add i64 %base, &(zext i32 &(@llvm.cttz.i32(~bits, false)) to i64)
+			; A wider gap would require an unmarked instruction after 24 operands.
+			&if icmp ugt i64 &(sub i64 %pc, ~last), 25 { &ret(none) }
+			; Reserved values are allowed only as operand bytes.
+			&if !@opcode.valid(%f/code/data[%pc]) { &ret(none) }
+			~last = %pc
+			~bits = and i32 ~bits, &(sub i32 ~bits, 1)
 		}
+		~byte = add i64 ~byte, 4
 	}
+	; The final span obeys the same cap as every interior span.
+	&if icmp ugt i64 &(sub i64 %f/code/len, ~last), 25 { &ret(none) }
+	; Only a terminating instruction can end the program.
+	&if !@opcode.terminates(%f/code/data[~last]) { &ret(none) }
 	~program: %Program = zeroinitializer
 	~program/frame = %f
 	&ret ~program
@@ -119,8 +140,10 @@ define ?%Program @program.validate(%Bytes %blob) {
 ; Every marked byte of a validated partition satisfies v_inst.
 define i1 @program.entry(%Program %program, i64 %pc) {
 	; Out-of-range positions, including the sentinel, cannot be resumed.
-	&if %bit = @bits.at(%program/frame/mask, %pc) { &ret %bit }
-	&ret false
+	&if icmp uge i64 %pc, %program/frame/code/len { &ret false }
+	%byte = lshr i64 %pc, 3
+	%shift = trunc i64 &(and i64 %pc, 7) to i8
+	&ret trunc i8 &(lshr i8 %program/frame/mask/bytes/data[%byte], %shift) to i1
 }
 
 ; Operand positions have no instruction skip.
@@ -136,14 +159,14 @@ define i1 @program.block(%Program %program, i64 %pc) {
 	&try @program.entry(%program, %pc)
 	; The first instruction needs no predecessor.
 	&if icmp eq i64 %pc, 0 { &ret true }
-	~prev: i64 = %pc
-	; A validated predecessor lies at most 25 bytes back.
-	&while icmp ne i64 ~prev, 0 {
-		~prev = sub i64 ~prev, 1
-		; Only the immediately preceding opcode determines block membership.
-		&if @program.entry(%program, ~prev) {
-			&ret @opcode.terminates(%program/frame/code/data[~prev])
-		}
-	}
-	&ret false
+	; Place PC-1 at the high bit. The preceding 25 bits always include
+	; the previous opcode, even when its mark belongs to another byte.
+	%end = sub i64 %pc, 1
+	%byte = lshr i64 %end, 3
+	%start = select i1 &(icmp ult i64 %byte, 3), i64 0, i64 &(sub i64 %byte, 3)
+	%word = @mask.word(%program/frame/mask, %start)
+	%offset = trunc i64 &(sub i64 %end, &(shl i64 %start, 3)) to i32
+	%bits = shl i32 %word, &(sub i32 31, %offset)
+	%prev = sub i64 %end, &(zext i32 &(@llvm.ctlz.i32(%bits, false)) to i64)
+	&ret @opcode.terminates(%program/frame/code/data[%prev])
 }
