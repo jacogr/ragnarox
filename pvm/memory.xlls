@@ -3,11 +3,12 @@
 
 ; Gray Paper v0.8.1 overview.tex eq:pvmmemory and pvm.tex single-step
 ; memory exception rule. Only allocated pages occupy the caller's pool.
+&import <rx-pvm:regions> { %Regions, @regions.load, @regions.write, @regions.capture }
 &import <lib:endian> {
 	@load.byte, @load.le16, @load.le32, @load.le64,
 	@store.byte, @store.le16, @store.le32, @store.le64
 }
-&import <lib:slice> { %Slice, %Bytes }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
 &import <rx-pvm:machine> {
 	%Step, @step.result, &Reason::Continue, &Reason::Panic, &Reason::Fault
 }
@@ -31,7 +32,7 @@
 %ImageRun = &struct { base: i32, size: i32, first: i32 }
 %Memory = &struct {
 	pages: %Slice(%Page), used: i64, hot: %Hint, other: %Hint, image: ptr(%ImagePage),
-	victims: [16 x %Victim], runs: [4 x %ImageRun]
+	victims: [16 x %Victim], runs: [4 x %ImageRun], regions: ptr(%Regions)
 }
 
 ; Borrow exclusive page slots. Only the initialized prefix is searchable.
@@ -213,6 +214,8 @@ define private %Lookup @memory.find(&const %Memory ~ram, i64 %base) {
 ; Set one page permission. Refusing a mapping is a local setup error,
 ; independent of any guest memory access or its exit reason.
 define !(%MapError)void @memory.map(&ref %Memory ~ram, i64 %base, %Access %access) {
+	; Fixed standard regions do not permit page remapping.
+	&if icmp ne ptr ~ram/regions, null { &ret(failure) &MapError::Invalid }
 	; Share address validation with the snapshot constructor.
 	&if !@memory.valid.base(%base) { &ret(failure) &MapError::Invalid }
 	%path = @memory.find(~ram, %base)
@@ -429,6 +432,10 @@ define private %Step @memory.store.cross(&ref %Memory ~ram, i64 %address, i64 %w
 define ?%Step @memory.load(&ref %Memory ~ram, i64 %address, i64 %width, &ref i64 ~out) {
 	; Invalid API widths take precedence over guest exceptions.
 	&if !@memory.width(%width) { &ret(none) }
+	; A standard owner supplies regions in place of a sparse page pool.
+	&if icmp ne ptr ~ram/regions, null {
+		&ret @regions.load(~ram/regions[0], &(and i64 %address, 4294967295), %width, ~out)
+	}
 	%offset = and i64 %address, 4095
 	; An exact page-end fit still permits one unaligned little-endian load.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
@@ -464,6 +471,13 @@ define ?%Step @memory.load(&ref %Memory ~ram, i64 %address, i64 %width, &ref i64
 define ?%Step @memory.store(&ref %Memory ~ram, i64 %address, i64 %width, i64 %value) {
 	; Reject unsupported lengths before probing either page.
 	&if !@memory.width(%width) { &ret(none) }
+	; A standard owner supplies regions in place of a sparse page pool.
+	&if icmp ne ptr ~ram/regions, null {
+		~bytes: [8 x i8]
+		@store.le64(&addr(~bytes[0]), %value)
+		%field = @slice.from<&const i8>(&addr(~bytes[0]), %width)
+		&ret @regions.write(~ram/regions[0], &(and i64 %address, 4294967295), %field)
+	}
 	%offset = and i64 %address, 4095
 	; Crossings include the wrap from the final guest page to address zero.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
@@ -523,6 +537,11 @@ define private i1 @memory.range(&const %Memory ~ram, i64 %start, i64 %len, i1 %w
 define i1 @memory.write(&ref %Memory ~ram, i64 %start, %Bytes %src) {
 	; An empty source requires no live guest address.
 	&if icmp eq i64 %src/len, 0 { &ret true }
+	; Host writes and guest stores see the same resident bytes.
+	&if icmp ne ptr ~ram/regions, null {
+		%s = @regions.write(~ram/regions[0], %start, %src)
+		&ret icmp eq i8 %s/reason, &Reason::Continue
+	}
 	; Prove the whole destination before materializing the first page.
 	&try @memory.range(~ram, %start, %src/len, true)
 	~pos: i64 = 0
@@ -548,6 +567,10 @@ define i1 @memory.write(&ref %Memory ~ram, i64 %start, %Bytes %src) {
 define ?i64 @memory.capture(&const %Memory ~ram, i64 %start, i64 %len, %Slice(i8) %dst) {
 	; Empty output never requires a live guest pointer.
 	&if icmp eq i64 %len, 0 { &ret 0 }
+	; Capture also reads untouched module bytes without making them resident.
+	&if icmp ne ptr ~ram/regions, null {
+		&ret &try @regions.capture(~ram/regions[0], %start, %len, %dst)
+	}
 	; Permission takes precedence over local capacity and any copying.
 	&if !@memory.range(~ram, %start, %len, false) { &ret 0 }
 	%end = add i64 %start, %len

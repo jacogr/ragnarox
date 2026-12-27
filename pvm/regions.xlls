@@ -1,0 +1,177 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Standard modules have three separated page-aligned regions. Borrow original
+; bytes through the last capture. The owner lends disjoint writable storage.
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:endian> { @load.le64 }
+&import <rx-pvm:machine> { %Step, @step.result, &Reason::Continue, &Reason::Panic, &Reason::Fault }
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+%Region = &struct { base: i64, size: i64, source: %Bytes, live: ptr(i8), lo: i64, hi: i64 }
+%Regions = &struct { ro: %Region, rw: %Region, stack: %Region }
+
+; Validate guest extents in wide arithmetic before deriving any pointers.
+define private i1 @region.valid(&const %Region ~r) {
+	&try icmp uge i64 ~r/base, 65536
+	&try icmp ule i64 ~r/base, 4294967296
+	&try icmp eq i64 &(and i64 &(or i64 ~r/base, ~r/size), 4095), 0
+	&try icmp ule i64 ~r/size, &(sub i64 4294967296, ~r/base)
+	&try icmp ule i64 ~r/source/len, ~r/size
+	&ret or i1 &(icmp eq i64 ~r/source/len, 0), &(icmp ne ptr ~r/source/data, null)
+}
+
+; A guard separates successive nonempty regions. Discard all prior residency.
+define i1 @regions.reset(&ref %Regions ~r, %Slice(i8) %pool) {
+	&try @region.valid(~r/ro)
+	&try @region.valid(~r/rw)
+	&try @region.valid(~r/stack)
+	&try icmp eq i64 ~r/stack/source/len, 0
+	&try icmp ult i64 &(add i64 ~r/ro/base, ~r/ro/size), ~r/rw/base
+	&try icmp ult i64 &(add i64 ~r/rw/base, ~r/rw/size), ~r/stack/base
+	&try icmp ule i64 &(add i64 ~r/rw/size, ~r/stack/size), %pool/len
+	&try icmp ne ptr %pool/data, null
+	~r/ro/live = null
+	~r/ro/lo = 0
+	~r/ro/hi = 0
+	~r/rw/live = %pool/data
+	~r/rw/lo = 0
+	~r/rw/hi = 0
+	~r/stack/live = &addr(%pool/data[~r/rw/size])
+	~r/stack/lo = ~r/stack/size
+	~r/stack/hi = ~r/stack/size
+	&ret true
+}
+
+; The caller selects the highest base at or below the start. Reject gaps
+; and report the first inaccessible page before any store becomes visible.
+define private %Step @region.check(&const %Region ~r, i64 %addr, i64 %len) {
+	%end = add i64 ~r/base, ~r/size
+	; An address in the guard gap fails on its own page.
+	&if icmp uge i64 %addr, %end { &ret @step.result(&Reason::Fault, &(and i64 %addr, 4294963200)) }
+	; A complete transfer can cross any internal page boundary.
+	&if icmp ule i64 %len, &(sub i64 %end, %addr) { &ret @step.result(&Reason::Continue, 0) }
+	; Only a scalar crossing the top of the address space wraps into the guard.
+	&if icmp eq i64 %end, 4294967296 { &ret @step.result(&Reason::Panic, 0) }
+	&ret @step.result(&Reason::Fault, %end)
+}
+
+; Read original bytes and logical zero padding without making the region resident.
+define private void @region.original(&const %Region ~r, i64 %at, i64 %len, ptr(i8) %dst) {
+	~n: i64 = 0
+	; The original blob can end partway through this read.
+	&if icmp ult i64 %at, ~r/source/len {
+		%left = sub i64 ~r/source/len, %at
+		~n = select i1 &(icmp ult i64 %left, %len), i64 %left, i64 %len
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(~r/source/data[%at]), i64 ~n, i1 false)
+	}
+	; Neither BSS nor untouched stack bytes expose an earlier invocation.
+	&if icmp ult i64 ~n, %len {
+		call void @llvm.memset.p0.i64(ptr &addr(%dst[~n]), i8 0, i64 &(sub i64 %len, ~n), i1 false)
+	}
+	&ret
+}
+
+; Read a checked interval spanning the resident prefix or stack suffix.
+define private void @region.read(&const %Region ~r, i64 %at, i64 %len, ptr(i8) %dst) {
+	%end = add i64 %at, %len
+	; A resident interval needs only one contiguous transfer.
+	&if and i1 &(icmp uge i64 %at, ~r/lo), &(icmp ule i64 %end, ~r/hi) {
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(~r/live[%at]), i64 %len, i1 false)
+		&ret
+	}
+	@region.original(~r, %at, %len, %dst)
+	%lo = select i1 &(icmp ugt i64 %at, ~r/lo), i64 %at, i64 ~r/lo
+	%hi = select i1 &(icmp ult i64 %end, ~r/hi), i64 %end, i64 ~r/hi
+	; Overlay only the part already initialized by guest or host writes.
+	&if icmp ult i64 %lo, %hi {
+		%offset = sub i64 %lo, %at
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%dst[%offset]), ptr &addr(~r/live[%lo]), i64 &(sub i64 %hi, %lo), i1 false)
+	}
+	&ret
+}
+
+; Resolve a guest read without exposing uninitialized backing storage.
+define private ?ptr(&const %Region) @region.select(&const %Regions ~r, i64 %addr) {
+	; Gaps are rejected by the extent check on the chosen region.
+	&if icmp uge i64 %addr, ~r/stack/base { &ret &addr(~r/stack) }
+	; Check the writable data base before falling back to RO.
+	&if icmp uge i64 %addr, ~r/rw/base { &ret &addr(~r/rw) }
+	; No module mapping precedes the RO base.
+	&if icmp uge i64 %addr, ~r/ro/base { &ret &addr(~r/ro) }
+	&ret(none)
+}
+
+; Scalar addresses have already been reduced to the guest word size.
+define %Step @regions.load(&const %Regions ~r, i64 %addr, i64 %width, &ref i64 ~out) {
+	; A direct caller may not request more than the temporary can hold.
+	&if icmp ugt i64 %width, 8 { &ret @step.result(&Reason::Panic, 0) }
+	; The low guard always precedes a mapping lookup.
+	&if icmp ult i64 %addr, 65536 { &ret @step.result(&Reason::Panic, 0) }
+	; Only a valid interval can update the destination.
+	&if %p = @region.select(~r, %addr) {
+		%s = @region.check(%p[0], %addr, %width)
+		; Leave the old register intact on an invalid extent.
+		&if icmp ne i8 %s/reason, &Reason::Continue { &ret %s }
+		~bytes: [8 x i8] = zeroinitializer
+		@region.read(%p[0], &(sub i64 %addr, %p[0]/base), %width, &addr(~bytes[0]))
+		~out = @load.le64(&addr(~bytes[0]))
+		&ret %s
+	}
+	&ret @step.result(&Reason::Fault, &(and i64 %addr, 4294963200))
+}
+
+; Initialize newly visible whole pages before exposing the writable interval.
+define private %Step @region.write(&ref %Region ~r, i64 %addr, %Bytes %src) {
+	%s = @region.check(~r, %addr, %src/len)
+	; No partial commit on a guard or region crossing.
+	&if icmp ne i8 %s/reason, &Reason::Continue { &ret %s }
+	%at = sub i64 %addr, ~r/base
+	%end = add i64 %at, %src/len
+	; Grow the stack down from its high address.
+	&if icmp ult i64 %at, ~r/lo {
+		%lo = and i64 %at, 4294963200
+		%len = sub i64 ~r/lo, %lo
+		call void @llvm.memset.p0.i64(ptr &addr(~r/live[%lo]), i8 0, i64 %len, i1 false)
+		~r/lo = %lo
+	}
+	; Grow RW upward from its immutable initial data and zero padding.
+	&if icmp ugt i64 %end, ~r/hi {
+		%hi = and i64 &(add i64 %end, 4095), -4096
+		@region.original(~r, ~r/hi, &(sub i64 %hi, ~r/hi), &addr(~r/live[~r/hi]))
+		~r/hi = %hi
+	}
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~r/live[%at]), ptr %src/data, i64 %src/len, i1 false)
+	&ret %s
+}
+
+; Host writes and scalar stores share the same writable bounds.
+define %Step @regions.write(&ref %Regions ~r, i64 %addr, %Bytes %src) {
+	; Empty host calls never dereference their address.
+	&if icmp eq i64 %src/len, 0 { &ret @step.result(&Reason::Continue, 0) }
+	; Reject the protected region before considering permissions.
+	&if icmp ult i64 %addr, 65536 { &ret @step.result(&Reason::Panic, 0) }
+	; Only stack and RW can be writable.
+	&if icmp uge i64 %addr, ~r/stack/base { &ret @region.write(~r/stack, %addr, %src) }
+	; Reject stores to RO and the gap below RW.
+	&if icmp uge i64 %addr, ~r/rw/base { &ret @region.write(~r/rw, %addr, %src) }
+	&ret @step.result(&Reason::Fault, &(and i64 %addr, 4294963200))
+}
+
+; Host captures have natural, nonwrapping bounds and never mutate residency.
+define ?i64 @regions.capture(&const %Regions ~r, i64 %addr, i64 %len, %Slice(i8) %dst) {
+	; Empty captures do not require a guest pointer.
+	&if icmp eq i64 %len, 0 { &ret 0 }
+	; Invalid regions take precedence over output capacity.
+	&if %p = @region.select(~r, %addr) {
+		%s = @region.check(%p[0], %addr, %len)
+		; An inaccessible interval yields empty output.
+		&if icmp ne i8 %s/reason, &Reason::Continue { &ret 0 }
+		; Local exhaustion must leave the entire destination untouched.
+		&if icmp ugt i64 %len, %dst/len { &ret(none) }
+		@region.read(%p[0], &(sub i64 %addr, %p[0]/base), %len, %dst/data)
+		&ret %len
+	}
+	&ret 0
+}

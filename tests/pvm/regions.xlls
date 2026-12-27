@@ -1,0 +1,130 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:machine> { &Reason::Continue, &Reason::Panic, &Reason::Fault }
+&import <rx-pvm:regions> { %Regions, @regions.reset }
+&import <rx-pvm:memory> {
+	%Memory, @memory.load, @memory.store, @memory.write, @memory.capture,
+	@memory.map, &Access::Write, &MapError::Invalid
+}
+
+; Two writable pages in each direction and a final stack page at the word limit.
+define private %Regions @layout() {
+	~r: %Regions = zeroinitializer
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"ab"
+	~r/rw/base = 131072
+	~r/rw/size = 8192
+	~r/rw/source = &s"xy"
+	~r/stack/base = 4294959104
+	~r/stack/size = 8192
+	&ret ~r
+}
+
+&test "standard reads combine resident RW, original bytes and padding across reset" {
+	~pool: [16384 x i8]
+	%space = @slice.from(&addr(~pool[0]), 16384)
+	~source: [4098 x i8] = zeroinitializer
+	~source[4095] = 33
+	~source[4096] = 2
+	~source[4097] = 3
+	~r: %Regions = @layout()
+	~r/rw/source = @slice.from<&const i8>(&addr(~source[0]), 4098)
+	&try @regions.reset(~r, %space)
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	~out: i64 = -1
+	%ro = &try @memory.load(~ram, 65537, 4, ~out)
+	&try icmp eq i8 %ro/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 98
+	%first = &try @memory.store(~ram, 135167, 1, 1)
+	&try icmp eq i8 %first/reason, &Reason::Continue
+	%mixed = &try @memory.load(~ram, 135167, 4, ~out)
+	&try icmp eq i8 %mixed/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 197121
+	&try icmp eq i64 ~r/rw/hi, 4096
+	&try @memory.write(~ram, 135167, &s"AB")
+	~dst: [3 x i8]
+	&try(success = 3) @memory.capture(~ram, 135167, 3, &(@slice.from(&addr(~dst[0]), 3)))
+	&try icmp eq i8 ~dst[0], 65
+	&try icmp eq i8 ~dst[1], 66
+	&try icmp eq i8 ~dst[2], 3
+	&try @regions.reset(~r, %space)
+	%reset = &try @memory.load(~ram, 135167, 4, ~out)
+	&try icmp eq i8 %reset/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 197153
+	&try icmp eq i64 ~r/rw/hi, 0
+}
+
+&test "standard stack grows downward and preserves the mapped final byte" {
+	~pool: [16384 x i8]
+	%space = @slice.from(&addr(~pool[0]), 16384)
+	~r: %Regions = @layout()
+	&try @regions.reset(~r, %space)
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	~out: i64 = -1
+	%last = &try @memory.store(~ram, -1, 1, 19)
+	&try icmp eq i8 %last/reason, &Reason::Continue
+	&try icmp eq i64 ~r/stack/lo, 4096
+	%wrap = &try @memory.store(~ram, -1, 2, 0)
+	&try icmp eq i8 %wrap/reason, &Reason::Panic
+	&try icmp eq i1 &(@memory.write(~ram, 4294967295, &s"XY")), false
+	%top = &try @memory.load(~ram, 4294967295, 1, ~out)
+	&try icmp eq i8 %top/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 19
+	&try @memory.write(~ram, 4294963200, &s"A")
+	%split = &try @memory.load(~ram, 4294963199, 2, ~out)
+	&try icmp eq i8 %split/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 16640
+	%cross = &try @memory.store(~ram, 4294963199, 2, 513)
+	&try icmp eq i8 %cross/reason, &Reason::Continue
+	&try icmp eq i64 ~r/stack/lo, 0
+	&try @regions.reset(~r, %space)
+	%fresh = &try @memory.load(~ram, 4294963199, 2, ~out)
+	&try icmp eq i8 %fresh/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 0
+}
+
+&test "standard faults respect region permissions, guard priority and full preflight" {
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	&try(failure = &MapError::Invalid) @memory.map(~ram, 65536, &Access::Write)
+	~out: i64 = 123
+	%low = &try @memory.load(~ram, 65535, 2, ~out)
+	&try icmp eq i8 %low/reason, &Reason::Panic
+	%gap = &try @memory.load(~ram, 69631, 2, ~out)
+	&try icmp eq i8 %gap/reason, &Reason::Fault
+	&try icmp eq i64 %gap/detail, 69632
+	&try icmp eq i64 ~out, 123
+	%ro = &try @memory.store(~ram, 69631, 2, 99)
+	&try icmp eq i8 %ro/reason, &Reason::Fault
+	&try icmp eq i64 %ro/detail, 65536
+	%edge = &try @memory.store(~ram, 139263, 8, 99)
+	&try icmp eq i8 %edge/reason, &Reason::Fault
+	&try icmp eq i64 %edge/detail, 139264
+	&try icmp eq i64 ~r/rw/hi, 0
+	&try icmp eq i1 &(@memory.write(~ram, 139263, &s"XY")), false
+	&try(success = 0) @memory.capture(~ram, 139263, 2, zeroinitializer)
+	&try(none) @memory.capture(~ram, 139262, 2, zeroinitializer)
+}
+
+&test "standard reset rejects bad ranges, oversized originals and short storage" {
+	~pool: [16384 x i8]
+	%space = @slice.from(&addr(~pool[0]), 16384)
+	~r: %Regions = @layout()
+	&try icmp eq i1 &(@regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16383)))), false
+	~r/rw/base = 69632
+	&try icmp eq i1 &(@regions.reset(~r, %space)), false
+	~r = @layout()
+	~r/ro/size = 0
+	&try icmp eq i1 &(@regions.reset(~r, %space)), false
+	~r = @layout()
+	~r/stack/base = 4294963200
+	&try icmp eq i1 &(@regions.reset(~r, %space)), false
+}

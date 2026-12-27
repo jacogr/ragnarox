@@ -27,6 +27,9 @@ extern "C" {
         pc: u64,
         gas: u64,
         seed: *const u64,
+        bounds: *const u64,
+        ro: *const u8,
+        rw: *const u8,
         pages: *const u8,
         count: u64,
         hosts: *const u32,
@@ -36,6 +39,7 @@ extern "C" {
         capacity: u64,
         out: *mut u64,
     ) -> u64;
+    fn rx_guest_restored() -> u64;
     fn rx_guest_check(pages: *const u8, count: u64, expected: *const u8) -> u64;
 }
 
@@ -201,6 +205,29 @@ fn layout(m: &Module) -> Vec<(u32, u8)> {
 fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) {
     let layout = layout(m);
     let n = layout.len() as u64;
+    let blob = ProgramBlob::parse(c.raw.clone()).unwrap();
+    let map = m.memory_map();
+    assert_eq!(map.aux_data_size(), 0);
+    let bounds = [
+        u64::from(map.ro_data_address()),
+        u64::from(map.ro_data_size()),
+        blob.ro_data().len() as u64,
+        u64::from(map.rw_data_address()),
+        u64::from(map.rw_data_size()),
+        blob.rw_data().len() as u64,
+        u64::from(map.stack_address_low()),
+        u64::from(map.stack_size()),
+    ];
+    // These are fixture assertions only. The module map drives both restores.
+    let expected_restore = match c.name {
+        "pinky" => 134 * 4096,
+        "doom-tick" => 4189 * 4096,
+        _ => 0,
+    };
+    assert_eq!(c.initialized, expected_restore != 0);
+    if c.initialized {
+        assert_eq!(bounds[4] + bounds[7], expected_restore);
+    }
     let wire = ProgramParts::from_bytes(c.raw.clone())
         .unwrap()
         .code_and_jump_table;
@@ -237,6 +264,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
         for rx in [sample % 2 == 0, sample % 2 != 0] {
             events.clear();
             let mut out = [0u64; 15];
+            let mut restored = 0u64;
             let before = cpu();
             let start = Instant::now();
             // Admission and guest reset are part of the full call boundary.
@@ -253,7 +281,14 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                             c.pc.0.into(),
                             GAS,
                             c.seed.as_ptr(),
-                            pages.as_ptr(),
+                            bounds.as_ptr(),
+                            blob.ro_data().as_ptr(),
+                            blob.rw_data().as_ptr(),
+                            if c.initialized {
+                                pages.as_ptr()
+                            } else {
+                                std::ptr::null()
+                            },
                             n,
                             hosts,
                             c.rom.as_ptr(),
@@ -282,6 +317,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                         // The public write API cannot alter read-only pages.
                         if perm == 2 {
                             vm.write_memory(addr, &record[5..]).unwrap();
+                            restored += record[5..].len() as u64;
                         }
                     }
                 }
@@ -290,6 +326,16 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
             }
             let wall = start.elapsed().as_nanos();
             let elapsed = cpu() - before;
+            // Read the bridge count outside timing. Only completed writes count.
+            if rx {
+                // SAFETY: this thread owns the last successful invocation.
+                restored = unsafe { rx_guest_restored() };
+            }
+            assert_eq!(
+                restored, expected_restore,
+                "{} sample {sample} rx={rx}",
+                c.name
+            );
             assert_eq!(out, expected, "{} sample {sample} rx={rx}", c.name);
             // No sample is published until all output has been consumed and checked.
             let engine = if rx {
@@ -309,6 +355,13 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                 }
                 "polkavm"
             };
+            // Record cold and reused restoration without changing the CSV schema.
+            if sample == 0 || sample == 3 {
+                eprintln!(
+                    "{engine} {} sample {sample} restored {restored} writable bytes",
+                    c.name
+                );
+            }
             println!("{engine},{},{sample},{elapsed},{wall}", c.name);
         }
     }
