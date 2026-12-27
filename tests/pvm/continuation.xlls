@@ -268,3 +268,54 @@ define private void @choose(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		~pass = add i64 ~pass, 1
 	}
 }
+
+; Mutate every register and use gas above the signed limit.
+define private void @writeback(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~calls, &ref %Reply ~reply) {
+	~calls = add i64 ~calls, 1
+	~gas = -7
+	~i: i64 = 0
+	; Each callback must see the previous edits.
+	&while icmp ult i64 ~i, 13 {
+		~regs[~i] = add i64 ~regs[~i], &(add i64 %id, ~i)
+		~i = add i64 ~i, 1
+	}
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "all callback state survives propagated step errors in prepared and checked execution" {
+	%p = &try @program.validate(&s"\00\00\05\0A\05\0A\07\00\15")
+	~s: ptr(%Prepared) = @outer.owner
+	~ram: %Memory = zeroinitializer
+	~mode: i64 = 0
+	; Execute through direct dispatch, exhausted capacity and local host execution.
+	&while icmp ult i64 ~mode, 3 {
+		@prepared.init(~s[0], %p)
+		; Force the prepared runner onto the checked path in the second case.
+		&if icmp eq i64 ~mode, 1 { ~s[0]/used = 131071 }
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[11] = 123
+		~left: i64 = 2
+		~calls: i64 = 0
+		; The callbacks share a paid block which ends just after the budget.
+		&if icmp eq i64 ~mode, 2 {
+			&try(failure = &Limit::Steps) @host.run(%p, ~m, ~ram, ~left, @writeback, ~calls)
+		} &else {
+			&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~left, @writeback, ~calls)
+		}
+		&try icmp eq i64 ~calls, 2
+		&try icmp eq i64 ~left, 0
+		&try icmp eq i64 ~m/pc, 4
+		&try icmp eq i64 ~m/gas, -7
+		&try icmp eq i1 ~m/charged, true
+		~i: i64 = 0
+		; Check all values including the initial nonzero input.
+		&while icmp ult i64 ~i, 13 {
+			%seed = select i1 &(icmp eq i64 ~i, 11), i64 123, i64 0
+			&try icmp eq i64 ~m/regs[~i], &(add i64 %seed, &(add i64 12, &(mul i64 ~i, 2)))
+			~i = add i64 ~i, 1
+		}
+		~mode = add i64 ~mode, 1
+	}
+}

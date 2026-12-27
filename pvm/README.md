@@ -598,8 +598,14 @@ handler. Sequential operations return the following index. At a local
 budget stop the loop recovers the successor PC from metadata. A charge
 handler marks an unpaid transfer destination. An operation marks a paid
 sequential continuation.
-A fault instead reports the causing instruction. The frame borrows the
-machine only for the current invocation.
+A fault reports the causing instruction.
+
+Prepared runs copy the caller's machine into the invocation frame at entry
+and copy it back on every exit, including a step limit or fault. On 64-bit
+targets the machine occupies 128 bytes and the frame occupies 248 bytes.
+These two copies cover all registers, PC, gas and the charged flag.
+Callbacks and checked fallback use the same live state throughout the run.
+Plain `@host.run` operates directly on the caller's machine.
 
 Each prepared block starts with a charge handler that holds the block
 price and advances one slot to the first operation. A fresh interior
@@ -663,7 +669,9 @@ mask to advance. Reentrant calls require disjoint owners and live state.
 Pass a non-null `%Host(T)` callback and disjoint mutable context of type T.
 The callback receives the unsigned index, then exclusive references to gas,
 the 13 registers, RAM, context and a `%Reply` output initialized to Panic.
-Use checked memory operations and preserve RAM ownership. Do not retain
+Gas and register references point into the live machine for this callback.
+Their addresses need not match the caller's storage or remain stable across
+calls. Use checked memory operations and preserve RAM ownership. Do not retain
 references after returning or change the backing program. The callback
 cannot change the PC or charge flag through this interface.
 
