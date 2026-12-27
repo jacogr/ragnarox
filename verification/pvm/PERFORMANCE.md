@@ -126,8 +126,9 @@ when differences are small or results vary across runs.
 
 Run [Compare DOOM initialization](../../.github/workflows/doom-init.yml)
 on `master` for [#154](https://github.com/jacogr/ragnarox/issues/154).
-It takes no inputs. One Linux x86-64 job builds `c81dc08`, `986cc49` and
-`76cfaa3` in order with the same toolchain and pinned PolkaVM. Each build
+It takes no inputs. One Linux x86-64 job builds `986cc49` (#152), `76cfaa3`
+(#153) and `00e037e` (#158) in order with the same toolchain and pinned
+PolkaVM. The `pvm` and `codecs` trees in #152 and #156 are identical. Each build
 runs the complete checked guest suite in a fresh process. Only the DOOM
 initialization samples enter the timing report. The shared harness and
 vendor revisions must still match the three commits.
@@ -136,6 +137,8 @@ The artifact includes a summary, raw paired CPU and elapsed nanoseconds,
 input hashes, toolchain details and linked disassembly. Addresses are ELF
 virtual addresses before runtime relocation. A separate compilation keeps
 local labels. Its text must match the measured object byte for byte.
+The report includes `thread.dispatch` when emitted separately. A dash marks
+builds without a separate symbol.
 Where user counters are available, a second `perf stat` pass counts the
 whole guest process including both engines, other cases and checks.
 These totals cannot isolate DOOM or either engine. The workflow never
