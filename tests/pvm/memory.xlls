@@ -237,6 +237,13 @@ define private i1 @single.page(i64 %address, i64 %width, i64 %expected) {
 	%b = &try @memory.store(~ram, u0x9A2B3FF8, 8, u0xE390712AFB068D45)
 	&try @exception(%b, &Reason::Continue, 0)
 	~out: i64 = 17
+	; The previous fill must check live permissions during alternating accesses.
+	&try @memory.map(~ram, u0x1A2B3000, &Access::Read)
+	%older = &try @memory.store(~ram, u0x1A2B3FF8, 8, 0)
+	&try @exception(%older, &Reason::Fault, u0x1A2B3000)
+	%alternate = &try @memory.load(~ram, u0x1A2B3FF8, 8, ~out)
+	&try @exception(%alternate, &Reason::Continue, 0)
+	&try icmp eq i64 ~out, u0x31C74A598D21BF60
 	; The last byte fits exactly. One byte further needs an absent page.
 	%cross = &try @memory.store(~ram, u0x9A2B3FF9, 8, 0)
 	&try @exception(%cross, &Reason::Fault, u0x9A2B4000)
@@ -280,4 +287,56 @@ define private i1 @single.page(i64 %address, i64 %width, i64 %expected) {
 	&try(none) @memory.load(~ram, 65536, 5, ~out)
 	&try(none) @memory.store(~ram, 65536, 7, 0)
 	&try icmp eq i64 ~out, 99
+}
+
+&test "all eleven crossing splits preserve neighbors and recheck cached write permission" {
+	~slots: [3 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 3)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	; Separate the two guest neighbors in the physical pool.
+	&try @memory.map(~ram, 131072, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~width: i64 = 2
+	; Only halfword, word and doubleword transfers can cross.
+	&while icmp ule i64 ~width, 8 {
+		%shift = mul i64 &(sub i64 8, ~width), 8
+		%expected = and i64 u0x8877665544332211, &(lshr i64 -1, %shift)
+		~split: i64 = 1
+		~out: i64 = 0
+		; Each transfer has a nonempty prefix and suffix.
+		&while icmp ult i64 ~split, ~width {
+			%address = sub i64 69632, ~split
+			%offset = sub i64 4096, ~split
+			%tail = sub i64 ~width, ~split
+			~slots[0]/bytes[&(sub i64 %offset, 1)] = 99
+			~slots[2]/bytes[%tail] = 100
+			%s = &try @memory.store(~ram, %address, ~width, u0x8877665544332211)
+			&try @exception(%s, &Reason::Continue, 0)
+			&try icmp eq i8 ~slots[0]/bytes[&(sub i64 %offset, 1)], 99
+			&try icmp eq i8 ~slots[2]/bytes[%tail], 100
+			~i: i64 = 0
+			~digit: i8 = 17
+			; Compare both sides with the guest byte sequence.
+			&while icmp ult i64 ~i, ~width {
+				; The first span ends at the physical page boundary.
+				&if icmp ult i64 ~i, ~split {
+					&try icmp eq i8 ~slots[0]/bytes[&(add i64 %offset, ~i)], ~digit
+				; The remaining digits start at the third slot.
+				} &else {
+					&try icmp eq i8 ~slots[2]/bytes[&(sub i64 ~i, ~split)], ~digit
+				}
+				~digit = add i8 ~digit, 17
+				~i = add i64 ~i, 1
+			}
+			&try @memory.map(~ram, 69632, &Access::Read)
+			%denied = &try @memory.store(~ram, %address, ~width, -1)
+			&try @exception(%denied, &Reason::Fault, 69632)
+			%r = &try @memory.load(~ram, %address, ~width, ~out)
+			&try @exception(%r, &Reason::Continue, 0)
+			&try icmp eq i64 ~out, %expected
+			&try @memory.map(~ram, 69632, &Access::Write)
+			~split = add i64 ~split, 1
+		}
+		~width = mul i64 ~width, 2
+	}
 }
