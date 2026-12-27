@@ -4,20 +4,25 @@
 ; Guest snapshot bridge. Host contract and event format follow Ragnarök
 ; 9f14fa22954fa2b0d755dae2f731d9084982a26a, tests/performance/polkavm_doom/src/main.rs.
 ; Single-threaded, non-reentrant. The caller supplies live disjoint buffers.
-; Only the immutable program wire is borrowed beyond a call, until next prepare.
+; The immutable program wire lives until the next prepare. Snapshot bytes
+; must stay live and unchanged through the last check of a successful run.
+; The next run or prepare discards the old snapshot before borrowing another.
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:endian> { @load.le32, @store.le32 }
 &import <string.h> { @memcmp }
 &import <rx-pvm:program> { @program.validate }
 &import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt }
 &import <rx-pvm:memory> {
-	%Memory, %Page, %Access, @memory.init, @memory.map, @memory.capture,
-	&Access::Read, &Access::Write, @llvm.memcpy.p0.p0.i64
+	%Memory, %Page, %ImagePage, %Access, @memory.init.image, @memory.write, @memory.capture,
+	&Access::Read, &Access::Write
 }
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue, &Reply::Panic }
 
-%Guest = &struct { prepared: %Prepared, ready: i1, halted: i1, count: i64, slots: [16384 x %Page] }
+%Guest = &struct {
+	prepared: %Prepared, ready: i1, halted: i1, count: i64,
+	image: [16384 x %ImagePage], slots: [16384 x %Page]
+}
 @guest = private global %Guest zeroinitializer
 %Context = &struct {
 	hosts: ptr(&const i32), rom: %Bytes, events: %Slice(i8), used: i64, calls: i64
@@ -39,48 +44,30 @@ define i64 @rx_guest_prepare(ptr(&const i8) %wire, i64 %len) {
 
 ; Each 4101-byte record contains an unaligned little-endian page number,
 ; one permission byte and a full page image. Sorted input fixes slot order.
-define private i1 @restore(&ref %Memory ~ram, ptr(&const i8) %pages, i64 %count) {
-	~previous: i64 = 0
+define private ?%Memory @restore(&ref %Guest ~g, ptr(&const i8) %pages, i64 %count) {
 	~i: i64 = 0
-	; Build a fresh map including read-only initial contents.
+	; Rebuild metadata on every timed invocation, including reused addresses.
 	&while icmp ult i64 ~i, %count {
 		%at = mul i64 ~i, 4101
 		%number = zext i32 &(@load.le32(&addr(%pages[%at]))) to i64
-		&try icmp ugt i64 %number, ~previous
-		~previous = %number
+		~g/image[~i]/base = shl i64 %number, 12
 		%access = %pages[&(add i64 %at, 4)]
-		~permission: %Access = &Access::Read
-		; Decode only the two explicit mapped permissions.
+		; Reject unrecognized permissions before constructing the typed entry.
 		&if icmp eq i8 %access, &Access::Write {
-			~permission = &Access::Write
+			~g/image[~i]/access = &Access::Write
+		; The only other permitted initial access is read-only.
 		} &else {
-			&try icmp eq i8 %access, &Access::Read
+			; Do not turn malformed access codes into readable pages.
+			&if icmp ne i8 %access, &Access::Read { &ret(none) }
+			~g/image[~i]/access = &Access::Read
 		}
-		; Mapping checks the low guard and the 32-bit address limit.
-		&if @memory.map(~ram, &(shl i64 %number, 12), ~permission) {} &else %err { &ret false }
 		%src = &addr(%pages[&(add i64 %at, 5)])
-		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~ram/pages/data[~i]/bytes[0]), ptr %src, i64 4096, i1 false)
+		~g/image[~i]/source = @slice.from(%src, 4096)
 		~i = add i64 ~i, 1
 	}
-	&ret true
-}
-
-; Locate the first slot of a host write by lower bound in the sorted pool.
-; Neither guest instructions nor the five host operations change the map.
-define private i64 @lower(&const %Memory ~ram, i64 %base) {
-	~lo: i64 = 0
-	~hi: i64 = ~ram/used
-	; Discard half the remaining candidate slots on every comparison.
-	&while icmp ult i64 ~lo, ~hi {
-		%mid = lshr i64 &(add i64 ~lo, ~hi), 1
-		; A smaller page cannot be the first destination.
-		&if icmp ult i64 ~ram/pages/data[%mid]/base, %base {
-			~lo = add i64 %mid, 1
-		} &else {
-			~hi = %mid
-		}
-	}
-	&ret ~lo
+	%slots = @slice.from(&addr(~g/slots[0]), %count)
+	%image = @slice.from(&addr(~g/image[0]), %count)
+	&ret &try @memory.init.image(%slots, %image)
 }
 
 ; Read ROM[offset..offset+len] into a nonwrapping guest interval.
@@ -89,34 +76,8 @@ define private i1 @read.rom(&ref %Memory ~ram, %Bytes %rom, i64 %offset, i64 %le
 	&try icmp ule i64 %len, &(sub i64 %rom/len, %offset)
 	; Empty writes need no mapping or live ROM data pointer.
 	&if icmp eq i64 %len, 0 { &ret true }
-	&try icmp ule i64 %len, &(sub i64 4294967296, %address)
-	%end = add i64 %address, %len
-	~base: i64 = and i64 %address, 4294963200
-	%first = @lower(~ram, ~base)
-	~slot: i64 = %first
-	; Prove every page present and writable before touching any bytes.
-	&while icmp ult i64 ~base, %end {
-		&try icmp ult i64 ~slot, ~ram/used
-		&try icmp eq i64 ~ram/pages/data[~slot]/base, ~base
-		&try icmp eq i8 ~ram/pages/data[~slot]/access, &Access::Write
-		~base = add i64 ~base, 4096
-		~slot = add i64 ~slot, 1
-	}
-	~slot = %first
-	~pos: i64 = %address
-	; Copy one contiguous fragment per page, including partial ends.
-	&while icmp ult i64 ~pos, %end {
-		%within = and i64 ~pos, 4095
-		%room = sub i64 4096, %within
-		%left = sub i64 %end, ~pos
-		%n = select i1 &(icmp ult i64 %left, %room), i64 %left, i64 %room
-		%src = add i64 %offset, &(sub i64 ~pos, %address)
-		%dst = &addr(~ram/pages/data[~slot]/bytes[%within])
-		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(%rom/data[%src]), i64 %n, i1 false)
-		~pos = add i64 ~pos, %n
-		~slot = add i64 ~slot, 1
-	}
-	&ret true
+	%src = @slice.from(&addr(%rom/data[%offset]), %len)
+	&ret @memory.write(~ram, %address, %src)
 }
 
 ; Append kind, little-endian u32 length and an owned copy of the payload.
@@ -202,9 +163,12 @@ define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
 	&if icmp eq i1 ~g[0]/ready, false { &ret 1 }
 	; Bound both slot use and packed record arithmetic.
 	&if icmp ugt i64 %count, 16384 { &ret 2 }
-	~ram: %Memory = @memory.init(&(@slice.from(&addr(~g[0]/slots[0]), 16384)))
+	~ram: %Memory = zeroinitializer
+	; A fresh descriptor borrows only this call's checked snapshot.
+	&if %restored = @restore(~g[0], %pages, %count) {
+		~ram = %restored
 	; Reject malformed or incomplete maps before starting the guest.
-	&if !@restore(~ram, %pages, %count) { &ret 2 }
+	} &else { &ret 2 }
 	~m: %Machine = @machine.init(%pc, %gas)
 	~i: i64 = 0
 	; Restore all registers, including the caller's return sentinel.
@@ -252,13 +216,22 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 		%at = mul i64 ~i, 4101
 		%number = zext i32 &(@load.le32(&addr(%pages[%at]))) to i64
 		; A missing or relocated mapping fails before comparing bytes.
-		&if icmp ne i64 ~g[0]/slots[~i]/base, &(shl i64 %number, 12) { &ret 2 }
+		&if icmp ne i64 ~g[0]/image[~i]/base, &(shl i64 %number, 12) { &ret 2 }
 		; Even a permission-only difference invalidates the snapshot.
-		&if icmp ne i8 ~g[0]/slots[~i]/access, %pages[&(add i64 %at, 4)] { &ret 2 }
-		%data = &addr(~g[0]/slots[~i]/bytes[0])
+		&if icmp ne i8 ~g[0]/image[~i]/access, %pages[&(add i64 %at, 4)] { &ret 2 }
+		~data: ptr(&const i8) = ~g[0]/image[~i]/source/data
+		; Compare the live copy only after materialization. Otherwise the
+		; original borrowed bytes are still the entire logical page.
+		&if ~g[0]/image[~i]/loaded {
+			; The hot path uses the live slot's own key and permission.
+			&if icmp ne i64 ~g[0]/slots[~i]/base, ~g[0]/image[~i]/base { &ret 2 }
+			; A stale permission would change the next scalar access.
+			&if icmp ne i8 ~g[0]/slots[~i]/access, ~g[0]/image[~i]/access { &ret 2 }
+			~data = &addr(~g[0]/slots[~i]/bytes[0])
+		}
 		%image = &addr(%expected[&(shl i64 ~i, 12)])
 		; Check all bytes, including unchanged read-only regions.
-		&if icmp ne i32 &(@memcmp(%data, %image, 4096)), 0 { &ret 3 }
+		&if icmp ne i32 &(@memcmp(~data, %image, 4096)), 0 { &ret 3 }
 		~i = add i64 ~i, 1
 	}
 	&ret 0
@@ -304,8 +277,14 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	~expected[8191] = 1
 	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
 	~expected[8191] = 0
+	; Check a mismatched reference header without mutating the borrowed image.
+	~changed: [8202 x i8] = zeroinitializer
+	~changed[0] = 16
+	~changed[4] = 2
+	~changed[4101] = 17
+	~changed[4105] = 1
+	&try icmp ne i64 &(@rx_guest_check(&addr(~changed[0]), 2, &addr(~expected[0]))), 0
 	~pages[4105] = 1
-	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
 	; Refuse a write to the read-only second page, invalidating the old result.
 	&try icmp ne i64 &(@rx_guest_run(0, 108, %regs, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
 	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
@@ -377,4 +356,42 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	&try icmp eq i64 ~ctx/used, 5
 	&try icmp eq i8 ~header[0], 0
 	&try icmp eq i32 &(@load.le32(&addr(~header[1]))), 0
+}
+
+&test "untouched pages compare all source bytes and reset between invocations" {
+	; Halt without any memory access, leaving the full image pending.
+	~wire: %Bytes = &s"\00\00\02\32\00\01"
+	~seed: [13 x i64] = zeroinitializer
+	~seed[0] = 4294901760
+	~out: [15 x i64]
+	~pages: [4101 x i8] = zeroinitializer
+	~pages[0] = 16
+	~pages[4] = 1
+	~pages[4100] = 77
+	~expected: [4096 x i8] = zeroinitializer
+	%regs = &addr(~seed[0])
+	%result = &addr(~out[0])
+	%map = &addr(~pages[0])
+	%want = &addr(~expected[0])
+	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %map, 1, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 3
+	~expected[4095] = 77
+	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 0
+	; Reuse the source address with different contents after the final check.
+	~pages[4100] = 78
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %map, 1, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 3
+	~expected[4095] = 78
+	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 0
+	; A different backing buffer must replace the old pointer, too.
+	~other: [4101 x i8] = zeroinitializer
+	~other[0] = 16
+	~other[4] = 1
+	~other[5] = 99
+	~other[4100] = 78
+	%next = &addr(~other[0])
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %next, 1, null, null, 0, null, 0, %result)), 0
+	~expected[0] = 99
+	&try icmp eq i64 &(@rx_guest_check(%next, 1, %want)), 0
 }

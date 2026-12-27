@@ -7,7 +7,7 @@
 	@load.byte, @load.le16, @load.le32, @load.le64,
 	@store.byte, @store.le16, @store.le32, @store.le64
 }
-&import <lib:slice> { %Slice }
+&import <lib:slice> { %Slice, %Bytes }
 &import <rx-pvm:machine> {
 	%Step, @step.result, &Reason::Continue, &Reason::Panic, &Reason::Fault
 }
@@ -16,9 +16,13 @@
 %MapError = &enum i8 { Invalid, Capacity }
 %Page = &struct { base: i64, access: %Access, children: [2 x i32], bytes: [4096 x i8] }
 
+; Image metadata is compact and disjoint from the destination pool.
+; The caller supplies base, access and source. Memory owns the loaded flag.
+%ImagePage = &struct { base: i64, access: %Access, loaded: i1, source: %Bytes }
+
 ; Slots never move. A single index hints at the last successful same-page
 ; transfer. Zero naturally selects the root once the pool is nonempty.
-%Memory = &struct { pages: %Slice(%Page), used: i64, hot: i64 }
+%Memory = &struct { pages: %Slice(%Page), used: i64, hot: i64, image: ptr(%ImagePage) }
 
 ; Borrow exclusive page slots. Only the initialized prefix is searchable.
 define %Memory @memory.init(%Slice(%Page) %pages) {
@@ -27,15 +31,122 @@ define %Memory @memory.init(%Slice(%Page) %pages) {
 	&ret ~ram
 }
 
+; A guest page must be aligned, outside the guard and within 32 bits.
+define private i1 @memory.valid.base(i64 %base) {
+	&ret and i1 &(icmp uge i64 %base, 65536), &(icmp eq i64 &(and i64 %base, 4294963200), %base)
+}
+
+; Borrow a sorted, fixed-capacity snapshot. Keep the table and pool exclusive
+; and all source slices live, immutable and disjoint from writable memory for
+; the descriptor's lifetime. Do not access physical slots directly. Existing
+; keys support memory.map permission changes. Adding a key returns Capacity
+; even with spare slots. Rebuild the table after ending the previous borrow.
+; Each init resets loaded flags, including for identical source addresses.
+define ?%Memory @memory.init.image(%Slice(%Page) %pages, %Slice(%ImagePage) %image) {
+	; Every image needs a reserved destination, including read-only mappings.
+	&if icmp ugt i64 %image/len, %pages/len { &ret(none) }
+	~previous: i64 = 0
+	~i: i64 = 0
+	; Touch only the compact table during reset, never the page payloads.
+	&while icmp ult i64 ~i, %image/len {
+		%base = %image/data[~i]/base
+		; Require valid, strictly increasing keys for binary search.
+		&if !@memory.valid.base(%base) { &ret(none) }
+		; Equal keys would give two sources for the same guest address.
+		&if icmp ule i64 %base, ~previous { &ret(none) }
+		%access = %image/data[~i]/access
+		; Only readable and writable pages belong in an initial snapshot.
+		&if and i1 &(icmp ne i8 %access, &Access::Read), &(icmp ne i8 %access, &Access::Write) {
+			&ret(none)
+		}
+		; Partial pages cannot supply the untouched bytes of a later store.
+		&if icmp ne i64 %image/data[~i]/source/len, 4096 { &ret(none) }
+		; A full page always needs a non-null backing address.
+		&if icmp eq ptr %image/data[~i]/source/data, null { &ret(none) }
+		%image/data[~i]/loaded = false
+		~previous = %base
+		~i = add i64 ~i, 1
+	}
+	~ram: %Memory = @memory.init(%pages)
+	~ram/pages/len = %image/len
+	~ram/used = %image/len
+	~ram/image = %image/data
+	; An image slot must be materialized before it can become a hot hit.
+	~ram/hot = -1
+	&ret ~ram
+}
+
 ; A hit names its slot. A miss records the parent and empty child link,
 ; allowing insertion without another traversal. Slot zero is the implicit
 ; root when used > 0 and can never be a child, so zero denotes no child.
 %Lookup = &struct { slot: i64, side: i64, found: i1 }
 
+; Snapshot keys never move or grow. Search the dense table without
+; consulting uninitialized slots or probing the source payloads.
+define private %Lookup @memory.image.find(&const %Memory ~ram, i64 %base) {
+	~path: %Lookup = zeroinitializer
+	~lo: i64 = 0
+	~hi: i64 = ~ram/used
+	; Each comparison removes at least half the remaining candidates.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = lshr i64 &(add i64 ~lo, ~hi), 1
+		%key = ~ram/image[%mid]/base
+		; Only an exact match identifies a mapped slot.
+		&if icmp eq i64 %key, %base {
+			~path/found = true
+			~path/slot = %mid
+			&ret ~path
+		}
+		; A smaller key rules out the entire lower half.
+		&if icmp ult i64 %key, %base {
+			~lo = add i64 %mid, 1
+		; A larger key rules out the upper half.
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret ~path
+}
+
+; Image permissions are authoritative even before a slot has been touched.
+define private %Access @memory.access(&const %Memory ~ram, i64 %slot) {
+	; Ordinary pools keep their permissions in the page itself.
+	&if icmp eq ptr ~ram/image, null { &ret ~ram/pages/data[%slot]/access }
+	&ret ~ram/image[%slot]/access
+}
+
+; Copy the entire initial page once, after preflight. All subsequent mutable
+; accesses use the exclusive slot, preserving prior guest and host stores.
+define private void @memory.materialize(&ref %Memory ~ram, i64 %slot) {
+	; Ordinary mappings already have initialized payloads.
+	&if icmp eq ptr ~ram/image, null { &ret }
+	; Never restore over a live page.
+	&if ~ram/image[%slot]/loaded { &ret }
+	~ram/pages/data[%slot]/base = ~ram/image[%slot]/base
+	~ram/pages/data[%slot]/access = ~ram/image[%slot]/access
+	%dst = &addr(~ram/pages/data[%slot]/bytes[0])
+	%src = ~ram/image[%slot]/source/data
+	call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 4096, i1 false)
+	~ram/image[%slot]/loaded = true
+	&ret
+}
+
+; Capture can borrow an untouched source directly without mutating RAM.
+define private ptr(&const i8) @memory.contents(&const %Memory ~ram, i64 %slot) {
+	; Only snapshot memory has an immutable backing table.
+	&if icmp ne ptr ~ram/image, null {
+		; A pending page still has its exact initial contents.
+		&if !~ram/image[%slot]/loaded { &ret ~ram/image[%slot]/source/data }
+	}
+	&ret &addr(~ram/pages/data[%slot]/bytes[0])
+}
+
 ; Consume one page-number bit per descent, low bit first. Checking the
 ; root plus twenty descendants bounds a search at 21 full-key comparisons.
 define private %Lookup @memory.find(&const %Memory ~ram, i64 %base) {
 	~path: %Lookup = zeroinitializer
+	; The fixed snapshot index replaces the tree for this descriptor.
+	&if icmp ne ptr ~ram/image, null { &ret @memory.image.find(~ram, %base) }
 	; Empty pools may have a null data pointer.
 	&if icmp eq i64 ~ram/used, 0 { &ret ~path }
 	~bit: i64 = 12
@@ -62,13 +173,17 @@ define private %Lookup @memory.find(&const %Memory ~ram, i64 %base) {
 ; Set one page permission. Refusing a mapping is a local setup error,
 ; independent of any guest memory access or its exit reason.
 define !(%MapError)void @memory.map(&ref %Memory ~ram, i64 %base, %Access %access) {
-	; The bottom 64 KiB must always stay inaccessible.
-	&if icmp ult i64 %base, 65536 { &ret(failure) &MapError::Invalid }
-	; Require a page base in the 32-bit domain, without implicit truncation.
-	&if icmp ne i64 &(and i64 %base, 4294963200), %base { &ret(failure) &MapError::Invalid }
+	; Share address validation with the snapshot constructor.
+	&if !@memory.valid.base(%base) { &ret(failure) &MapError::Invalid }
 	%path = @memory.find(~ram, %base)
 	; Changing permission retains both payload and child links.
 	&if %path/found {
+		; Update the compact permission before consulting a materialized copy.
+		&if icmp ne ptr ~ram/image, null {
+			~ram/image[%path/slot]/access = %access
+			; Never touch an uninitialized page just to change its permission.
+			&if !~ram/image[%path/slot]/loaded { &ret }
+		}
 		~ram/pages/data[%path/slot]/access = %access
 		&ret
 	}
@@ -104,6 +219,19 @@ define private i1 @memory.allowed(%Access %access, i1 %write) {
 	&ret or i1 %writable, &(and i1 %readonly, &(xor i1 %write, true))
 }
 
+; Keep both index searches and the potential page copy off the hot path.
+; No page slot can equal the all-ones miss sentinel in the 20-bit domain.
+define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinline {
+	%path = @memory.find(~ram, %base)
+	; A missing key must not use the parent returned for insertion.
+	&if !%path/found { &ret -1 }
+	; Leave the previous hint intact on denied transfers.
+	&if !@memory.allowed(&(@memory.access(~ram, %path/slot)), %write) { &ret -1 }
+	@memory.materialize(~ram, %path/slot)
+	~ram/hot = %path/slot
+	&ret %path/slot
+}
+
 ; Resolve a single page above the protected range. Cache only the slot,
 ; never the permission or a pointer into a caller-owned pool.
 define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write) {
@@ -116,13 +244,11 @@ define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write) {
 			&ret ~ram/hot
 		}
 	}
-	%path = @memory.find(~ram, %base)
-	; A missing key must not use the parent returned for insertion.
-	&if !%path/found { &ret(none) }
-	; Leave the previous hint intact on denied transfers.
-	&if !@memory.allowed(~ram/pages/data[%path/slot]/access, %write) { &ret(none) }
-	~ram/hot = %path/slot
-	&ret %path/slot
+	; The noinline helper uses a native call with an explicit reference.
+	%slot = call i64 @memory.miss(ptr &addr(~ram), i64 %base, i1 %write)
+	; Translate an absent or inaccessible slot back to optional failure.
+	&if icmp eq i64 %slot, -1 { &ret(none) }
+	&ret %slot
 }
 
 ; Only page crossings need a separate address for each byte.
@@ -131,27 +257,42 @@ define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write) {
 ; Resolve a validated crossing in unreduced access order before any transfer.
 define private %Step @memory.resolve(&ref %Memory ~ram, i64 %address, i64 %width,
 		i1 %write, &ref %Locations ~locations) {
+	%base = and i64 %address, 4294963200
+	; Check the first page before considering a wrap into protected memory.
+	&if icmp ult i64 %base, 65536 { &ret @step.result(&Reason::Panic, 0) }
+	%first = @memory.find(~ram, %base)
+	; A missing first page wins over all later exceptions.
+	&if !%first/found { &ret @step.result(&Reason::Fault, %base) }
+	; A denied first page also wins over wraparound.
+	&if !@memory.allowed(&(@memory.access(~ram, %first/slot)), %write) {
+		&ret @step.result(&Reason::Fault, %base)
+	}
+	%next = and i64 &(add i64 %base, 4096), 4294967295
+	; Only a crossing from the final page can reach the low guard here.
+	&if icmp eq i64 %next, 0 { &ret @step.result(&Reason::Panic, 0) }
+	%second = @memory.find(~ram, %next)
+	; Neither missing nor denied second pages should dirty the first slot.
+	&if !%second/found { &ret @step.result(&Reason::Fault, %next) }
+	; Check the final permission before materializing either page.
+	&if !@memory.allowed(&(@memory.access(~ram, %second/slot)), %write) {
+		&ret @step.result(&Reason::Fault, %next)
+	}
+	@memory.materialize(~ram, %first/slot)
+	@memory.materialize(~ram, %second/slot)
+	%offset = and i64 %address, 4095
+	%split = sub i64 4096, %offset
 	~i: i64 = 0
-	; The first inaccessible index decides between panic and fault.
+	; Resolve the suffix of the first page.
+	&while icmp ult i64 ~i, %split {
+		%at = add i64 %offset, ~i
+		~locations/bytes[~i] = &addr(~ram/pages/data[%first/slot]/bytes[%at])
+		~i = add i64 ~i, 1
+	}
+	; Resolve the prefix of the second, potentially nonadjacent, slot.
 	&while icmp ult i64 ~i, %width {
-		%addr = and i64 &(add i64 %address, ~i), 4294967295
-		; A wrapped low byte panics only if all preceding bytes passed.
-		&if icmp ult i64 %addr, 65536 { &ret @step.result(&Reason::Panic, 0) }
-		%base = and i64 %addr, 4294963200
-		%path = @memory.find(~ram, %base)
-		; Missing pages fault before probing the next page.
-		&if icmp eq i1 %path/found, false { &ret @step.result(&Reason::Fault, %base) }
-		; A denied first page wins over all later faults.
-		&if !@memory.allowed(~ram/pages/data[%path/slot]/access, %write) {
-			&ret @step.result(&Reason::Fault, %base)
-		}
-		~offset: i64 = sub i64 %addr, %base
-		; All bytes up to the page boundary share this permission check.
-		&while and i1 &(icmp ult i64 ~i, %width), &(icmp ult i64 ~offset, 4096) {
-			~locations/bytes[~i] = &addr(~ram/pages/data[%path/slot]/bytes[~offset])
-			~offset = add i64 ~offset, 1
-			~i = add i64 ~i, 1
-		}
+		%at2 = sub i64 ~i, %split
+		~locations/bytes[~i] = &addr(~ram/pages/data[%second/slot]/bytes[%at2])
+		~i = add i64 ~i, 1
 	}
 	&ret @step.result(&Reason::Continue, 0)
 }
@@ -266,27 +407,60 @@ define ?%Step @memory.store(&ref %Memory ~ram, i64 %address, i64 %width, i64 %va
 
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
+; Preflight all pages of a nonempty host interval without wrapping or
+; copying any payload. A denied later page leaves the whole interval intact.
+define private i1 @memory.range(&const %Memory ~ram, i64 %start, i64 %len, i1 %write) {
+	; Bound the start before subtracting so the room computation cannot wrap.
+	&try icmp ult i64 %start, 4294967296
+	; Host intervals cannot continue past the last guest address.
+	&try icmp ule i64 %len, &(sub i64 4294967296, %start)
+	%end = add i64 %start, %len
+	~base: i64 = and i64 %start, 4294963200
+	; Check each page once before committing any fragment.
+	&while icmp ult i64 ~base, %end {
+		%page = @memory.find(~ram, ~base)
+		; An unmapped page rejects the whole interval.
+		&try %page/found
+		; Hidden pages reject both operations and read-only pages reject writes.
+		&try @memory.allowed(&(@memory.access(~ram, %page/slot)), %write)
+		~base = add i64 ~base, 4096
+	}
+	&ret true
+}
+
+; Copy disjoint host bytes into a writable guest interval. A partial write
+; preserves every untouched byte of the immutable image.
+define i1 @memory.write(&ref %Memory ~ram, i64 %start, %Bytes %src) {
+	; An empty source requires no live guest address.
+	&if icmp eq i64 %src/len, 0 { &ret true }
+	; Prove the whole destination before materializing the first page.
+	&try @memory.range(~ram, %start, %src/len, true)
+	~pos: i64 = 0
+	; Copy one fragment per checked page in address order.
+	&while icmp ult i64 ~pos, %src/len {
+		%addr = add i64 %start, ~pos
+		%page = @memory.find(~ram, &(and i64 %addr, 4294963200))
+		@memory.materialize(~ram, %page/slot)
+		%offset = and i64 %addr, 4095
+		%room = sub i64 4096, %offset
+		%left = sub i64 %src/len, ~pos
+		%n = select i1 &(icmp ult i64 %left, %room), i64 %left, i64 %room
+		%dst = &addr(~ram/pages/data[%page/slot]/bytes[%offset])
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(%src/data[~pos]), i64 %n, i1 false)
+		~pos = add i64 ~pos, %n
+	}
+	&ret true
+}
+
 ; Psi_M output uses a natural interval, without scalar address wrapping.
 ; Return zero for unreadable data and none for insufficient local capacity.
-; Keep the destination disjoint from the pool and descriptor.
+; Keep the destination disjoint from the pool, descriptor and backing data.
 define ?i64 @memory.capture(&const %Memory ~ram, i64 %start, i64 %len, %Slice(i8) %dst) {
 	; Empty output never requires a live guest pointer.
 	&if icmp eq i64 %len, 0 { &ret 0 }
-	; Prove the entire nonempty interval fits without forming a wrapped end.
-	&if icmp uge i64 %start, 4294967296 { &ret 0 }
-	; A range extending past the last guest byte is unreadable.
-	&if icmp ugt i64 %len, &(sub i64 4294967296, %start) { &ret 0 }
-	%end = add i64 %start, %len
-	~base: i64 = and i64 %start, 4294963200
 	; Permission takes precedence over local capacity and any copying.
-	&while icmp ult i64 ~base, %end {
-		%page = @memory.find(~ram, ~base)
-		; A missing page invalidates the entire output.
-		&if icmp eq i1 %page/found, false { &ret 0 }
-		; Retained hidden slots are also unreadable.
-		&if icmp eq i8 ~ram/pages/data[%page/slot]/access, &Access::Absent { &ret 0 }
-		~base = add i64 ~base, 4096
-	}
+	&if !@memory.range(~ram, %start, %len, false) { &ret 0 }
+	%end = add i64 %start, %len
 	; Never publish a partial readable output.
 	&if icmp ugt i64 %len, %dst/len { &ret(none) }
 	~pos: i64 = %start
@@ -299,7 +473,8 @@ define ?i64 @memory.capture(&const %Memory ~ram, i64 %start, i64 %len, %Slice(i8
 		%left = sub i64 %end, ~pos
 		%n = select i1 &(icmp ult i64 %left, %room), i64 %left, i64 %room
 		%written = sub i64 ~pos, %start
-		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%dst/data[%written]), ptr &addr(~ram/pages/data[%slot/slot]/bytes[%offset]), i64 %n, i1 false)
+		%data = @memory.contents(~ram, %slot/slot)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%dst/data[%written]), ptr &addr(%data[%offset]), i64 %n, i1 false)
 		~pos = add i64 ~pos, %n
 	}
 	&ret %len

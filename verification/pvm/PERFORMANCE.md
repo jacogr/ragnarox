@@ -72,7 +72,14 @@ precede ten reused pairs. Treat the single cold observations as indicative.
 Cold admission starts from the extracted JAM wire for Ragnaröx and the
 in-memory module for Parity. Both restore initial state inside the timer.
 Parity uses its module reset and overwrites writable pages only for Pinky
-and the initialized DOOM tick. Ragnaröx maps the full image on each call.
+and the initialized DOOM tick. Ragnaröx rebuilds and validates the full
+sorted page table inside each timed call. It borrows the immutable source
+bytes until the last check of that run. Reusing an address does not reuse
+a prior page copy. The first successful scalar access or ROM write to a
+page copies its 4096 bytes into the private slot. Event capture reads
+untouched pages directly. The untimed check compares every page against
+Parity, including pages still backed by the input.
+
 Each call must halt with the expected registers, gas, mapped memory and
 ordered audio, video and stdout bytes. I/O, linking, snapshot preparation
 and comparisons are untimed. Schema 2 retains the synthetic rounds and
