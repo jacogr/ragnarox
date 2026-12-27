@@ -3,7 +3,72 @@ Copyright (c) 2026 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# PVM blob framing
+# PVM interpreter
+
+Use the interpreter for [Gray Paper v0.8.1](../vendor/graypaper/text/pvm.tex)
+programs with caller-owned state. Choose the entry point by how much
+control you need over execution.
+
+| Input and task | Entry point | State to keep |
+| --- | --- | --- |
+| Standard image and argument bytes, one result | [`@invoke`](#argument-invocation) | Inputs, callback context, page pool and output buffer |
+| Standard layout with custom execution | [`@standard.decode` and `@standard.init`](#standard-initialization) | Image inputs during setup, program bytes and installed pool during execution |
+| Validated program with automatic host replies | [`@host.run`](#generic-host-calls) | Program storage, machine, RAM, callback context and step budget |
+| Stop at each host request, fault or exit | [`@interpreter.run`](#bounded-interpretation) | Program storage, machine, RAM and step budget |
+| Inspect one instruction and its successor PC | [`@interpreter.step`](#bounded-interpretation) | Program storage, machine and RAM |
+
+## Run a raw program
+
+From the repository root run `make setup`. Save this example as
+`build/halt.xlls`. The two instruction bytes encode `jump_ind r0`. The
+final byte marks PC 0. No mapped pages are needed for this program.
+
+```xlls
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt }
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:interpreter> { @interpreter.run }
+
+&test "jump to the halt sentinel" {
+    %program = &try @program.validate(&s"\00\00\02\32\00\01")
+    ~machine: %Machine = @machine.init(0, 22)
+    ~machine/regs[0] = 4294901760
+    ~ram: %Memory = zeroinitializer
+    ~steps: i64 = 1
+    %exit = &try @interpreter.run(%program, ~machine, ~ram, ~steps)
+    &try icmp eq i8 %exit/reason, &Reason::Halt
+    &try icmp eq i64 %exit/gas, 0
+}
+```
+
+```sh
+build/xllc test build/halt.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2
+```
+
+The example imports individual symbols. The compiler resolves
+`<rx-pvm:program>` to `pvm/program.xlls`. Keep the same three import roots
+for other examples. An `&try` in a test requires the operation to succeed.
+Production callers should handle absent values, local failures and guest
+exits separately.
+
+## Implementation and evidence
+
+The 13 operand formats cover 139 instructions. The three execution rows
+below partition them by effect. Each row links to local deterministic tests.
+
+| Rule or decimal opcode range | Implementation | Evidence |
+| --- | --- | --- |
+| Framing, validation, targets and skip | [frame](frame.xlls), [program](program.xlls) | [wire bounds](../tests/pvm/frame.xlls), [partition](../tests/pvm/program.xlls) |
+| Operand formats | [instruction](instruction.xlls) | [field vectors](../tests/pvm/instruction.xlls) |
+| Control and host, 0–2, 10, 40, 50, 80–90, 170–175, 180 | [control](control.xlls) | [24 opcodes](../tests/pvm/control.xlls) |
+| Registers, 20, 51, 100–110, 131–161, 190–230 | [registers](registers.xlls) | [85 opcodes](../tests/pvm/registers.xlls) |
+| Loads and stores, 30–33, 52–62, 70–73, 120–130 | [scalar](scalar.xlls), [memory](memory.xlls) | [30 opcodes](../tests/pvm/scalar.xlls), [permissions](../tests/pvm/memory.xlls) |
+| Instruction cost and block schedule | [cost](cost.xlls), [gas](gas.xlls) | [resource masks](../tests/pvm/cost.xlls), [cycles](../tests/pvm/gas.xlls) |
+| Psi and single steps | [machine](machine.xlls), [interpreter](interpreter.xlls) | [exits](../tests/pvm/machine.xlls), [charging and retries](../tests/pvm/interpreter.xlls) |
+| Generic host | [host](host.xlls) | [replies](../tests/pvm/host.xlls) |
+| Standard Y and Psi_M | [standard](standard.xlls), [invoke](invoke.xlls) | [layout](../tests/pvm/standard.xlls), [output](../tests/pvm/invoke.xlls) |
+
+## PVM blob framing
 
 Import `%Frame`, `@frame.decode` and `@frame.jump` from `<rx-pvm:frame>`.
 Supply a live read-only byte slice containing exactly one blob. The returned
@@ -62,10 +127,12 @@ follows the paper and leaves target checks to execution.
 
 ## Standalone tests
 
-After `make setup`, run the PVM tests from the repository root.
+Run `make check` for the full ordinary suite at both optimization levels.
+After `make setup`, these commands run just the PVM tests from the repository root.
 
 ```sh
-build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
+build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
+build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2
 ```
 
 ## Operand decoding
@@ -358,8 +425,11 @@ opcodes with a following trap. This accounts for 85 register mutations,
   continuing. Halt and panic reset PC and charge status at this boundary.
 
 The runner does not cache prices or retain the program, machine or RAM.
-The budget bounds instruction attempts. It does not bound the number of
-cycles required to price a single long block.
+The budget bounds instruction attempts. Pricing a long block still visits
+the entire block before the first instruction executes. Entering an
+uncharged interior PC also scans backward to the block start. To bound
+work for a caller, consider the size of the accepted program, page pool,
+output buffer and callback work alongside the attempt budget.
 
 ## Generic host calls
 
@@ -443,3 +513,61 @@ the caller's buffer. Reusing the page pool does not invalidate this view.
 
 The [invocation examples](../tests/pvm/invoke.xlls) include a two-byte
 `jump_ind r0` program that immediately returns its arguments for 22 gas.
+
+## Open questions and follow-ups
+
+The [verification record](../verification/pvm/README.md) distinguishes
+locally tested decisions from direct comparisons. On merged master run
+`make verify-pvm` for the optional Rust reference lane. The ordinary suite
+covers every opcode. The generated differential programs exercise the
+three-register table, with separate fixed programs for other behavior.
+
+- Revisit access ordering for wrapping, final-byte and cross-page
+  exceptions if the paper clarifies [memory priority](#how-memory-exceptions-are-ordered)
+  (GP-PVM-001, 002, 008). Keep a separate expectation for each layout.
+- Keep the [negative-target price](#instruction-costs) (003), [final
+  terminator admission](#validating-a-program) (004) and [zero-width
+  count](#pvm-blob-framing) (006) visible when updating either pin.
+  Recheck the 104 admission differences on a new interpreter release.
+- The [unsigned gas domain](#machine-state-and-exits) (010) extends beyond
+  the reference API. Preserve local high-bit cases until a reference can
+  accept the same balances. The v0.8.1 bounds and destination nibble
+  rules already account for 005, 007 and 009.
+- Further differential work could exercise mixed control and memory
+  programs and standard image loading. JIT execution and protocol state
+  are outside this interpreter's scope.
+
+## Local workload baseline
+
+Run the [workload](../verification/pvm/baseline.xlls) on merged master only.
+It validates one raw program, starts with r1 zero and r2 one, and executes
+`add_32` and a backward jump one million times. Each block consumes 15 gas.
+The next attempt stops at PC zero with OutOfGas. The executable checks
+r1 = 1,000,000, zero gas and 2,000,001 attempts. A nonzero process status
+signals a failed check. Elapsed time has no pass threshold.
+
+After `make setup`, use the following commands from the root with Python 3.
+
+```sh
+mkdir -p build/verification/pvm
+build/xllc build verification/pvm/baseline.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2 -o build/verification/pvm/baseline
+python3 - <<'PY'
+import statistics, subprocess, time
+exe = 'build/verification/pvm/baseline'
+subprocess.run([exe], check=True)
+samples = []
+# Include process startup in each measured invocation.
+for _ in range(7):
+    start = time.perf_counter_ns()
+    subprocess.run([exe], check=True)
+    samples.append((time.perf_counter_ns() - start) / 1e6)
+print(samples, 'median ms', statistics.median(samples))
+PY
+```
+
+On macOS arm64 with xllc 0.0.261226.2301-a95ee16 at
+[a3e1aba](https://github.com/jacogr/ragnarox/commit/a3e1abad05c01147e8b5e3c602a909a89eebf327),
+the same source compiled from the build directory took a median **253.8 ms**
+(range 250.3–315.1 ms) across seven processes after one warm-up. These
+wall-clock measurements include startup and validation. They exclude
+compilation and describe only this register and control-flow loop.
