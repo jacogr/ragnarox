@@ -3,7 +3,7 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
-&import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
+&import <rx-pvm:host> { %Reply, @host.prepared, @host.prepared.gas, &Reply::Continue }
 &import <rx-pvm:program> { @program.validate }
 &import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Limit::Steps, &Reason::Continue, &Reason::Panic, &Reason::Fault }
 &import <rx-pvm:regions> { %Regions, @regions.reset }
@@ -278,4 +278,36 @@ define private void @swap.ram(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i64 ~s[0]/used, 6
 		~pass = add i64 ~pass, 1
 	}
+}
+
+&test "gas host rebinds scalar handlers after a RAM swap and retries only the fault" {
+	; Swap RAM, store u16 through r3, then halt.
+	%p = &try @program.validate(&s"\00\00\06\0A\05\79\32\32\00\15")
+	~s: ptr(%Prepared) = @regions.prepared
+	@prepared.init(~s[0], %p)
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	~pages: [1 x %Page]
+	~next: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~next, 131072, &Access::Write)
+	&try @memory.write(~next, 135167, &s"Z")
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 4660
+	~m/regs[3] = 135167
+	%fault = @host.prepared.gas(~s[0], ~m, ~ram, @swap.ram, ~next)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 135168
+	&try icmp eq i64 %fault/pc, 2
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i8 ~pages[0]/bytes[4095], 90
+	; Restore the original regions. A second callback would swap them out.
+	~m/gas = 0
+	%end = @host.prepared.gas(~s[0], ~m, ~next, @swap.ram, ~ram)
+	&try icmp eq i8 %end/reason, &Reason::Halt
+	&try icmp eq i8 ~pool[4095], 52
+	&try icmp eq i8 ~pool[4096], 18
 }

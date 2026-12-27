@@ -3,7 +3,7 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
-&import <rx-pvm:host> { %Reply, @host.prepared, @host.run, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:host> { %Reply, @host.prepared, @host.prepared.gas, @host.run, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
 &import <rx-pvm:machine> {
 	%Machine, @machine.init, &Reason::Continue, &Reason::Host, &Reason::Halt,
 	&Reason::Panic, &Reason::OutOfGas, &Reason::Fault, &Limit::Steps
@@ -317,5 +317,73 @@ define private void @writeback(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			~i = add i64 ~i, 1
 		}
 		~mode = add i64 ~mode, 1
+	}
+}
+
+&test "gas host resumes the paid successor through consecutive calls and fallback" {
+	; Call 5, fall through, call 7 and 1, fall through, call 2 and trap.
+	%p = &try @program.validate(&s"\00\00\0B\0A\05\01\0A\07\0A\01\01\0A\02\00\AD\05")
+	~s: ptr(%Prepared) = @outer.owner
+	~ram: %Memory = zeroinitializer
+	~mode: i64 = 0
+	; Cover full preparation, a prepared call followed by fallback and all checked.
+	&while icmp ult i64 ~mode, 3 {
+		@prepared.init(~s[0], %p)
+		; Six slots admit the first block but leave only three for the second.
+		&if icmp ne i64 ~mode, 0 {
+			~s[0]/used = select i1 &(icmp eq i64 ~mode, 1), i64 131065, i64 131071
+		}
+		~m: %Machine = @machine.init(0, 1000)
+		~oracle: %Machine = ~m
+		~trace: i64 = 0
+		~expected: i64 = 0
+		~left: i64 = -1
+		%want = &try @host.run(%p, ~oracle, ~ram, ~left, @record, ~expected)
+		%got = @host.prepared.gas(~s[0], ~m, ~ram, @record, ~trace)
+		&try icmp eq i64 ~trace, 5712
+		&try icmp eq i64 ~trace, ~expected
+		&try icmp eq i8 %got/reason, %want/reason
+		&try icmp eq i64 ~m/gas, ~oracle/gas
+		&try icmp eq i64 ~m/pc, ~oracle/pc
+		&try icmp eq i1 ~m/charged, ~oracle/charged
+		&try icmp eq i1 ~s[0]/fallback, &(icmp ne i64 ~mode, 0)
+		; The last block fits, but checked replies cannot switch back mid-run.
+		&if icmp eq i64 ~mode, 1 {
+			&try icmp eq i64 ~s[0]/used, 131068
+			&try icmp eq i32 ~s[0]/offsets[8], 0
+			~m = @machine.init(8, 100)
+			%fresh = @host.prepared.gas(~s[0], ~m, ~ram, @record, ~trace)
+			&try icmp eq i8 %fresh/reason, &Reason::Panic
+			&try icmp eq i64 ~s[0]/used, 131071
+		}
+		~mode = add i64 ~mode, 1
+	}
+}
+
+&test "terminal gas host replies retain the calling PC, payment and callback writes" {
+	%p = &try @program.validate(&s"\00\00\06\0A\05\0A\07\32\00\15")
+	~s: ptr(%Prepared) = @outer.owner
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 0)
+	~answer: %Reply = &Reply::Panic
+	%low = @host.prepared.gas(~s[0], ~m, ~ram, @terminal, ~answer)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/regs[7], 0
+	~pass: i64 = 0
+	; The first callback reduces gas below the price of this already paid block.
+	&while icmp ult i64 ~pass, 2 {
+		~m = @machine.init(0, 101)
+		%exit = @host.prepared.gas(~s[0], ~m, ~ram, @terminal, ~answer)
+		%reason = select i1 &(icmp eq i64 ~pass, 0), i8 &Reason::Panic, i8 &Reason::OutOfGas
+		&try icmp eq i8 %exit/reason, %reason
+		&try icmp eq i64 %exit/detail, 0
+		&try icmp eq i64 %exit/pc, 2
+		&try icmp eq i64 ~m/pc, 2
+		&try icmp eq i64 ~m/gas, 37
+		&try icmp eq i1 %exit/charged, true
+		&try icmp eq i64 ~m/regs[7], 12
+		~answer = &Reply::OutOfGas
+		~pass = add i64 ~pass, 1
 	}
 }
