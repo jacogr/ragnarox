@@ -242,14 +242,24 @@ Scalar accesses check up to two slot indices against the full page base
 and live permission. A crossing checks both pages before copying the two
 spans and retains the pair in guest order.
 
-A single-page miss checks a 16-entry cache of evicted slots indexed by
-the low four bits of the page number. Each entry holds the full 32-bit
-page base and a 32-bit index of a materialized slot. The descriptor grows
-from 64 to 192 bytes on 64-bit targets. Both constructors clear all entries.
-A hit checks the current slot permission. On a miss, image memory searches
-its sorted table and ordinary memory follows the tree below. Only successful
-single-page fills save the older hint in the cache. Crossings still preflight
+Image validation records the first four runs of consecutive page bases.
+A gap starts a new run. Each record stores the base, byte length and first
+slot as three 32-bit fields. After both hints miss, a single-page image
+access can use the offset within a run to locate its slot. Permissions
+remain independent for every page, including after remapping. A permitted
+access materializes the page before installing its hint.
+
+For other single-page misses, a 16-entry cache of evicted slots uses the
+low four bits of the page number. Each entry holds the full 32-bit page
+base and a 32-bit index of a materialized slot. A hit checks the current
+slot permission. A miss searches the full sorted image, including any
+additional runs, or follows the ordinary tree below. Only successful
+fills through this path cache the older hint. Crossings still preflight
 both pages together.
+
+The four records add 48 bytes to the memory descriptor, bringing it to
+240 bytes on 64-bit targets. Both constructors start with empty hints,
+evicted slots and run records.
 
 Each slot stores two 32-bit child indices alongside its payload. Empty
 initialization sets the used count to zero without clearing the pool.
@@ -488,16 +498,21 @@ program data, decoded instructions, prices and handler pointers survive
 in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
 
-The owner holds 131,072 slots indexed by the low 17 PC bits, a 16 KiB
-bitmap, the validated view, a two-entry price FIFO and a 256-entry
-dynamic jump table cache (8,407,144 bytes total on 64-bit targets).
-Each 64-byte slot holds the exact PC, price, typed
-handler, sequential PC and execution operands. The two operand widths
-used during decoding are omitted. Binding clears the jump cache, the
-FIFO and only the bitmap words reachable by the new code, one word for
-up to 64 code bytes.
-Fetch checks code length before consulting the bitmap. Growing the code
-clears newly reachable words too. Slot payloads need no initialization.
+The owner holds a directory of 131,072 entries indexed by the low 17
+PC bits, a 16 KiB bitmap, an arena of 131,071 instruction cells, its used
+count, the validated view, a two-entry price FIFO and a 256-entry dynamic
+jump cache (8,407,104 bytes total on 64-bit targets). Each 16-byte directory
+entry holds the exact PC, a cell index and one previous index plus one.
+A collision can recover the previous cell after checking its PC. Each
+48-byte cell holds the typed handler, sequential PC, price, validated
+32-bit byte PC and execution operands. Code length is bounded by 2²⁵.
+Caller-supplied PCs are checked at full width before narrowing.
+
+Binding resets the arena cursor, jump cache, FIFO and reachable bitmap
+words. A shorter binding leaves unreachable words alone. Growing the
+code clears newly reachable words. Neither the directory nor the arena
+requires a full clear. Only indices survive in the owner, so moving it
+between invocations requires no pointer repairs.
 
 Each successful fill selects a typed handler. Direct jumps, static
 load-and-jump and explicit fallthrough can use a checked destination.
@@ -514,11 +529,18 @@ following branch have separate slots and consume one attempt each. A pause
 between them preserves the block charge. Resuming at the branch reads the
 current registers. Direct entry at that PC pays for the containing block.
 
-Filling a slot also establishes a readable PC tag for each possible static
-successor. For a successor with no published slot the tag is set to −1.
-A published slot keeps its full PC even if the successor shares its index.
-Replacing a slot preserves this guarantee until the program is rebound.
-Caller-supplied entries still use the checked fetch.
+On a miss, prepare up to sixteen consecutive instructions, stopping at
+a terminator or host call. Each instruction has its own directory entry.
+Within a run the next cell is adjacent, even when a collision replaces
+its directory entry. A cut record at the length limit returns to checked
+fetch without spending an attempt or charging the block again. If a
+complete run and cut no longer fit, an uncached entry resumes through
+the ordinary interpreter with the same machine, RAM, prices and budget.
+
+A transfer requires a full PC tag check. Filling a terminator establishes
+a readable tag for each possible static destination. An unpublished
+destination gets a sentinel tag of −1. A published entry keeps its full
+PC even if the destination shares its index.
 
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
@@ -529,8 +551,8 @@ destination tag. Zero, the halt sentinel, unaligned addresses and invalid
 ordinals always use the single-step checks. A collision replaces a mapping
 only after successful validation. Rebinding clears all 256 words.
 
-A handler can tail-call a known successor after checking the remaining
-budget and the exact PC tag. A block transfer also requires a
+Every handler checks the remaining budget before dispatching its
+successor. A block transfer also requires a
 known affordable price and a fresh debit. A miss returns to the ordinary
 fetch and charge logic without consuming the successor attempt. The caller
 owns the machine and RAM. The invocation frame holds all other live mutable

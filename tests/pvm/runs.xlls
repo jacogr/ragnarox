@@ -1,0 +1,118 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:memory> {
+	%Page, %ImagePage, %Memory, @memory.init.image, @memory.map,
+	@memory.load, @memory.store, &Access::Read, &Access::Write, &Access::Absent
+}
+&import <rx-pvm:machine> { &Reason::Continue, &Reason::Fault, &Reason::Panic }
+
+; Distinct sentinel bytes distinguish adjacent slots and fallback results.
+define private i1 @run.byte(&ref %Memory ~ram, i64 %addr, i64 %expected) {
+	~value: i64 = -1
+	; A successful byte load must return the original page's marker.
+	&if %step = @memory.load(~ram, %addr, 1, ~value) {
+		&try icmp eq i8 %step/reason, &Reason::Continue
+		&ret icmp eq i64 ~value, %expected
+	}
+	&ret false
+}
+
+&test "four image runs retain their complete extents and later runs remain searchable" {
+	~pages: [9 x %Page]
+	~entries: [9 x %ImagePage] = zeroinitializer
+	~sources: [4104 x i8] = zeroinitializer
+	; Six runs. The fourth and fifth both span two pages.
+	~keys: [9 x i64] = [i64 16, i64 17, i64 20, i64 24, i64 28, i64 29, i64 32, i64 33, i64 1048575]
+	~i: i64 = 0
+	; Offset each immutable source by one byte so the wrong index cannot satisfy a load.
+	&while icmp ult i64 ~i, 9 {
+		~sources[~i] = trunc i64 &(add i64 ~i, 1) to i8
+		~entries[~i]/base = shl i64 ~keys[~i], 12
+		~entries[~i]/access = &Access::Write
+		~entries[~i]/source = @slice.from<&const i8>(&addr(~sources[~i]), 4096)
+		~i = add i64 ~i, 1
+	}
+	%pool = @slice.from(&addr(~pages[0]), 9)
+	%image = @slice.from(&addr(~entries[0]), 9)
+	%initial = &try @memory.init.image(%pool, %image)
+	~ram: %Memory = %initial
+	&try icmp eq i32 ~ram/runs[3]/base, 114688
+	&try icmp eq i32 ~ram/runs[3]/first, 4
+	&try icmp eq i32 ~ram/runs[3]/size, 8192
+	; The page just beyond the fourth run and a crossing into it must fault.
+	~out: i64 = 73
+	%gap = &try @memory.load(~ram, 122880, 1, ~out)
+	&try icmp eq i8 %gap/reason, &Reason::Fault
+	&try icmp eq i64 %gap/detail, 122880
+	&try icmp eq i64 ~out, 73
+	%cross = &try @memory.store(~ram, 122879, 2, 1)
+	&try icmp eq i8 %cross/reason, &Reason::Fault
+	&try icmp eq i64 %cross/detail, 122880
+	&try icmp eq i1 ~entries[5]/loaded, false
+	; Fill three pages beyond the index. The fifth run's first page
+	; must now be in the eviction cache, outside both live hints.
+	&try @run.byte(~ram, 131072, 7)
+	&try @run.byte(~ram, 135168, 8)
+	&try @run.byte(~ram, 4294963200, 9)
+	&try icmp eq i32 ~ram/victims[0]/base, 131072
+	&try icmp eq i32 ~ram/victims[0]/slot, 6
+	; Check both kinds of denial while the evicted slot remains cached.
+	&try @memory.map(~ram, 131072, &Access::Absent)
+	%hidden = &try @memory.load(~ram, 131072, 1, ~out)
+	&try icmp eq i8 %hidden/reason, &Reason::Fault
+	&try icmp eq i64 ~out, 73
+	&try @memory.map(~ram, 131072, &Access::Read)
+	%readonly = &try @memory.store(~ram, 131072, 1, 99)
+	&try icmp eq i8 %readonly/reason, &Reason::Fault
+	&try icmp eq i64 %readonly/detail, 131072
+	&try @run.byte(~ram, 131072, 7)
+	; Exercise the index and binary search in reverse guest order.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		&try @run.byte(~ram, &(shl i64 ~keys[~i], 12), &(add i64 ~i, 1))
+	}
+	; A shorter binding cannot reuse a run or hint from the old image.
+	%short = &try @memory.init.image(%pool, &(@slice.from(&addr(~entries[0]), 1)))
+	~ram = %short
+	&try icmp eq i32 ~ram/runs[3]/size, 0
+	%gone = &try @memory.load(~ram, 114688, 1, ~out)
+	&try icmp eq i8 %gone/reason, &Reason::Fault
+	&try icmp eq i1 ~entries[0]/loaded, false
+	&try @run.byte(~ram, 65536, 1)
+}
+
+&test "the final image run checks page permissions before copying or wrapping" {
+	~pages: [2 x %Page]
+	~entries: [2 x %ImagePage] = zeroinitializer
+	~source: [4096 x i8] = zeroinitializer
+	~source[4095] = 87
+	~entries[0]/base = 4294959104
+	~entries[0]/access = &Access::Write
+	~entries[0]/source = @slice.from<&const i8>(&addr(~source[0]), 4096)
+	~entries[1] = ~entries[0]
+	~entries[1]/base = 4294963200
+	~entries[1]/access = &Access::Read
+	%initial = &try @memory.init.image(&(@slice.from(&addr(~pages[0]), 2)), &(@slice.from(&addr(~entries[0]), 2)))
+	~ram: %Memory = %initial
+	&try icmp eq i32 ~ram/runs[0]/size, 8192
+	; A denied first page wins over the protected low page after wrap.
+	%wrap = &try @memory.store(~ram, 4294967295, 2, 1)
+	&try icmp eq i8 %wrap/reason, &Reason::Fault
+	&try icmp eq i64 %wrap/detail, 4294963200
+	%denied = &try @memory.store(~ram, 4294967295, 1, 1)
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	&try @memory.map(~ram, 4294963200, &Access::Absent)
+	~out: i64 = 42
+	%absent = &try @memory.load(~ram, 4294967295, 1, ~out)
+	&try icmp eq i8 %absent/reason, &Reason::Fault
+	&try icmp eq i64 ~out, 42
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	%guard = &try @memory.store(~ram, 4294967295, 2, 1)
+	&try icmp eq i8 %guard/reason, &Reason::Panic
+	&try icmp eq i1 ~entries[1]/loaded, false
+	&try @run.byte(~ram, 4294967295, 87)
+	&try icmp eq i1 ~entries[1]/loaded, true
+	&try icmp eq i1 ~entries[0]/loaded, false
+}
