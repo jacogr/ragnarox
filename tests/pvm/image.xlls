@@ -1,0 +1,202 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:memory> {
+	%Page, %ImagePage, %Memory, @memory.init, @memory.init.image, @memory.map,
+	@memory.load, @memory.store, @memory.capture, @memory.write,
+	&Access::Read, &Access::Write, &Access::Absent, &MapError::Capacity
+}
+&import <rx-pvm:machine> { &Reason::Continue, &Reason::Fault, &Reason::Panic }
+&import <lib:slice> { %Slice, @slice.from }
+
+&test "image admission validates keys, permissions, source length and capacity" {
+	~slots: [2 x %Page]
+	~slots[0]/bytes[0] = 77
+	~pool: %Slice(%Page) = @slice.from(&addr(~slots[0]), 1)
+	~source: [4096 x i8] = zeroinitializer
+	~entries: [2 x %ImagePage] = zeroinitializer
+	~entries[0]/base = 65536
+	~entries[0]/access = &Access::Write
+	~entries[0]/source = @slice.from<&const i8>(&addr(~source[0]), 4096)
+	~entries[1] = ~entries[0]
+	~entries[1]/base = 69632
+	%table = @slice.from(&addr(~entries[0]), 2)
+	&try(none) @memory.init.image(~pool, %table)
+	~pool/len = 2
+	~entries[1]/base = 65536
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[0]/base = 69632
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[0]/base = 61440
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[0]/base = 65536
+	~entries[1]/base = 69633
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[1]/base = 4294967296
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[1]/base = 69632
+	~entries[1]/access = &Access::Absent
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[1]/access = &Access::Read
+	~entries[1]/source/len = 4095
+	&try(none) @memory.init.image(~pool, %table)
+	~entries[1]/source/len = 4096
+	~entries[1]/source/data = null
+	&try(none) @memory.init.image(~pool, %table)
+	&try icmp eq i8 ~slots[0]/bytes[0], 77
+}
+
+&test "pending pages capture directly and crossing failures leave both private slots untouched" {
+	~slots: [2 x %Page]
+	~slots[0]/bytes[4095] = 45
+	~slots[1]/bytes[0] = 46
+	%pool = @slice.from(&addr(~slots[0]), 2)
+	~src: [8192 x i8] = zeroinitializer
+	~src[4094] = 18
+	~src[4095] = 52
+	~src[4096] = 86
+	~src[4097] = 120
+	~entries: [2 x %ImagePage] = zeroinitializer
+	~entries[0]/base = 65536
+	~entries[0]/access = &Access::Write
+	~entries[0]/source = @slice.from<&const i8>(&addr(~src[0]), 4096)
+	~entries[1]/base = 69632
+	~entries[1]/access = &Access::Read
+	~entries[1]/source = @slice.from<&const i8>(&addr(~src[4096]), 4096)
+	%table = @slice.from(&addr(~entries[0]), 2)
+	%initial = &try @memory.init.image(%pool, %table)
+	~ram: %Memory = %initial
+	~buf: [2 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~buf[0]), 2)
+	&try(success = 2) @memory.capture(~ram, 69631, 2, %dst)
+	&try icmp eq i8 ~buf[0], 52
+	&try icmp eq i8 ~buf[1], 86
+	%denied = &try @memory.store(~ram, 69631, 2, -1)
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	&try icmp eq i64 %denied/detail, 69632
+	&try !@memory.write(~ram, 69631, &s"ab")
+	&try @memory.map(~ram, 69632, &Access::Absent)
+	~out: i64 = 123
+	%hidden = &try @memory.load(~ram, 69631, 2, ~out)
+	&try icmp eq i8 %hidden/reason, &Reason::Fault
+	&try icmp eq i64 ~out, 123
+	~buf[0] = 7
+	&try(success = 0) @memory.capture(~ram, 69631, 2, %dst)
+	&try icmp eq i8 ~buf[0], 7
+	&try icmp eq i1 ~entries[0]/loaded, false
+	&try icmp eq i1 ~entries[1]/loaded, false
+	&try icmp eq i8 ~slots[0]/bytes[4095], 45
+	&try icmp eq i8 ~slots[1]/bytes[0], 46
+	&try @memory.map(~ram, 69632, &Access::Write)
+	&try @memory.write(~ram, 69631, &s"ab")
+	%after = &try @memory.load(~ram, 69630, 4, ~out)
+	&try icmp eq i8 %after/reason, &Reason::Continue
+	&try icmp eq i64 ~out, u0x78626112
+	&try icmp eq i8 ~src[4095], 52
+	&try icmp eq i8 ~src[4096], 86
+	; A fresh descriptor must forget the prior host write at the same address.
+	%fresh = &try @memory.init.image(%pool, %table)
+	~ram = %fresh
+	%store = &try @memory.store(~ram, 69631, 2, u0xABCD)
+	&try icmp eq i8 %store/reason, &Reason::Continue
+	&try(success = 2) @memory.capture(~ram, 69631, 2, %dst)
+	&try icmp eq i8 ~buf[0], u0xCD
+	&try icmp eq i8 ~buf[1], u0xAB
+	&try icmp eq i8 ~slots[0]/bytes[4094], 18
+	&try icmp eq i8 ~slots[1]/bytes[1], 120
+	; A crossing read on two pending pages must see neither previous write.
+	%again = &try @memory.init.image(%pool, %table)
+	~ram = %again
+	%read = &try @memory.load(~ram, 69630, 4, ~out)
+	&try icmp eq i8 %read/reason, &Reason::Continue
+	&try icmp eq i64 ~out, u0x78563412
+}
+
+&test "reset replaces the snapshot, including at a reused source address" {
+	~slot: %Page
+	%pool = @slice.from(&addr(~slot), 1)
+	~one: [4096 x i8] = zeroinitializer
+	~two: [4096 x i8] = zeroinitializer
+	~one[0] = 41
+	~two[0] = 42
+	~entry: %ImagePage = zeroinitializer
+	~entry/base = 65536
+	~entry/access = &Access::Write
+	~entry/source = @slice.from<&const i8>(&addr(~one[0]), 4096)
+	%table = @slice.from(&addr(~entry), 1)
+	%initial = &try @memory.init.image(%pool, %table)
+	~ram: %Memory = %initial
+	%stored = &try @memory.store(~ram, 65537, 1, 1)
+	&try icmp eq i8 %stored/reason, &Reason::Continue
+	&try icmp eq i8 ~one[1], 0
+	&try @memory.map(~ram, 65536, &Access::Read)
+	%denied = &try @memory.store(~ram, 65536, 1, 7)
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	~out: i64 = 0
+	%loaded = &try @memory.load(~ram, 65536, 2, ~out)
+	&try icmp eq i8 %loaded/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 297
+	&try(failure = &MapError::Capacity) @memory.map(~ram, 69632, &Access::Write)
+	; The previous borrow ends here. A new run can use another buffer.
+	~entry/source = @slice.from<&const i8>(&addr(~two[0]), 4096)
+	%second = &try @memory.init.image(%pool, %table)
+	~ram = %second
+	%r2 = &try @memory.load(~ram, 65536, 2, ~out)
+	&try icmp eq i8 %r2/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 42
+	; End that borrow and change the bytes without changing the address.
+	~two[0] = 43
+	%third = &try @memory.init.image(%pool, %table)
+	~ram = %third
+	%r3 = &try @memory.load(~ram, 65536, 2, ~out)
+	&try icmp eq i8 %r3/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 43
+}
+
+&test "sparse images retain fault order at the low guard and address wrap" {
+	~slots: [2 x %Page]
+	~src: [4096 x i8] = zeroinitializer
+	~src[4095] = 81
+	~entries: [2 x %ImagePage] = zeroinitializer
+	~entries[0]/base = 65536
+	~entries[0]/access = &Access::Write
+	~entries[0]/source = @slice.from<&const i8>(&addr(~src[0]), 4096)
+	~entries[1] = ~entries[0]
+	~entries[1]/base = 4294963200
+	~entries[1]/access = &Access::Read
+	%pool = @slice.from(&addr(~slots[0]), 2)
+	%table = @slice.from(&addr(~entries[0]), 2)
+	%initial = &try @memory.init.image(%pool, %table)
+	~ram: %Memory = %initial
+	%missing = &try @memory.store(~ram, 69631, 2, 0)
+	&try icmp eq i8 %missing/reason, &Reason::Fault
+	&try icmp eq i64 %missing/detail, 69632
+	%denied = &try @memory.store(~ram, -1, 2, -1)
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	&try icmp eq i64 %denied/detail, 4294963200
+	~out: i64 = 123
+	%wrapped = &try @memory.load(~ram, -1, 2, ~out)
+	&try icmp eq i8 %wrapped/reason, &Reason::Panic
+	&try icmp eq i64 ~out, 123
+	&try icmp eq i1 ~entries[0]/loaded, false
+	&try icmp eq i1 ~entries[1]/loaded, false
+	%ok = &try @memory.load(~ram, -1, 1, ~out)
+	&try icmp eq i8 %ok/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 81
+	&try icmp eq i1 ~entries[1]/loaded, true
+}
+
+&test "host writes to ordinary RAM also preflight nonwrapping ranges" {
+	~slots: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 2)))
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.write(~ram, 65539, &s"ab")
+	&try icmp eq i8 ~slots[1]/bytes[3], 97
+	&try icmp eq i8 ~slots[1]/bytes[4], 98
+	&try !@memory.write(~ram, 69631, &s"ab")
+	&try !@memory.write(~ram, 4294967295, &s"ab")
+	&try !@memory.write(~ram, -1, &s"a")
+	&try icmp eq i8 ~slots[0]/bytes[4095], 0
+	&try icmp eq i8 ~slots[1]/bytes[4095], 0
+}
