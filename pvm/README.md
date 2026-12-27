@@ -594,7 +594,9 @@ A fault instead reports the causing instruction. The frame borrows the
 machine only for the current invocation.
 
 Each prepared block starts with a charge handler that holds the block
-price and returns the requested operation index. A successful charge and
+price and advances one slot to the first operation. A fresh interior
+entry pays the same price before dispatching directly to the requested
+operation, skipping the prefix. A successful charge and
 its operation share one guest attempt. A failed charge spends that
 attempt at the requested PC, including on an interior entry. Paid
 retries go straight to the operation. Unlikely uses an ordinary
@@ -618,9 +620,8 @@ pauses, faults and host continuations.
 
 The public step limit requires the loop to distinguish a charge handler
 from a guest operation. PolkaVM omits unlikely in its default release
-interpreter. Ragnaröx counts it. To support interior entry, Ragnaröx writes
-the requested index to the frame even on natural block entry and reads it
-back after charging. PolkaVM advances the charge index by one.
+interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
+entry separately and advance the natural charge index by one.
 
 Ragnaröx computes a 64-bit price in a separate walk after preparation.
 PolkaVM accumulates a 32-bit price during compilation. Ragnaröx also
