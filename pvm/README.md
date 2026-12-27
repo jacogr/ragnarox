@@ -548,8 +548,14 @@ checks caller PCs at full width before indexing and rejects the end word.
 The owner holds 131,071 slots in parallel arrays of typed handlers,
 16-byte operands and 16-byte metadata records. Metadata holds the
 sequential and current byte PCs, block charge index and static destination
-PC. The checked control path reuses the destination field for the upper
-word of an unchecked operand.
+PC. Each argument record follows the four unsigned 32-bit words of
+PolkaVM's `Args` at `acff91f`. Unused words are zero. Arithmetic puts the
+destination first. A wide literal follows it with low and high words.
+Charges, host calls, memory accesses and indirect jumps start with the
+causing PC. A paired indirect jump packs the destination and base into
+the low and high nibbles of the second word, followed by value and offset.
+Checked controls decode again at their saved PC to preserve full-width
+unchecked destinations.
 
 Each successful fill selects a typed handler. Direct jumps, static
 load-and-jump and explicit fallthrough can use a checked destination.
@@ -564,7 +570,8 @@ form and memory mode at fill time. The owner remembers one mode bit.
 On public entry and after a continuing callback, the interpreter compares
 this bit with the live RAM descriptor before prepared execution resumes.
 A switch between dynamic pages and standard regions scans the published
-slots once and replaces only scalar handlers. A new descriptor in the
+slots once, reads opcodes from immutable code at saved operation PCs
+and replaces only scalar handlers. A new descriptor in the
 same mode needs no scan. No RAM pointer survives in the owner.
 
 The prepared and decoded paths share the address and
@@ -589,11 +596,12 @@ still use that space for a smaller block.
 
 An unresolved static transfer checks the remaining budget before fetching
 the selected destination by its exact byte PC.
-Each conditional operand record carries the signed comparison immediate
-in the low word of X, the taken index in its high word and the fallthrough
-index in Y. Direct jumps use Y for the only link, preserving X for any
-register write. An unresolved link identifies the taken, fallthrough
-or direct edge. Each predicate returns its selected link. Dispatch
+Each conditional record carries the left register, right register or
+signed immediate, taken index and fallthrough index in that order.
+Direct jumps store their link first. A paired static jump stores the
+link after its destination register and immediate. An unresolved link
+identifies the taken, fallthrough or direct edge.
+Each predicate returns its selected link. Dispatch
 fetches only the requested destination and replaces the link with its
 charge index, including zero. Equal successors share one resolution.
 A failed reservation leaves the link unresolved. Rebinding discards
