@@ -767,13 +767,14 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
 			&if or i1 %imm, %reg {
 				%target = select i1 %imm, i64 %i/y, i64 %i/x
 				~e/target = trunc i64 %target to i32
-				~s/x = select i1 %imm, i64 &(and i64 %i/x, 4294967295), i64 0
-				~s/y = 0
+				%low = select i1 %imm, i64 &(and i64 %i/x, 4294967295), i64 0
+				~s/x = or i64 %low, &(shl i64 131071, 32)
+				~s/y = 131071
 			; Direct jumps keep the full immediate write in X and link in Y.
 			} &else &if or i1 &(icmp eq ptr ~fn, @thread.jump), &(icmp eq ptr ~fn, @thread.write.jump) {
 				%dest = select i1 &(icmp eq i8 %i/op, 80), i64 %i/y, i64 %i/x
 				~e/target = select i1 &(icmp eq i8 %i/op, 1), i32 ~e/next, i32 &(trunc i64 %dest to i32)
-				~s/y = 0
+				~s/y = 131071
 			}
 		}
 		&ret true
@@ -838,7 +839,7 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 	%price = @gas.finish(~meter)
 	%table/handlers[%header] = @thread.debit
 	%table/hot[%header]/x = %price/gas
-	%table/entries[%header]/next = trunc i64 %start to i32
+	%table/entries[%header]/pc = trunc i64 %start to i32
 	%table/used[0] = ~cell
 	~i: i64 = %first
 	; Publish every marked PC, including legal interior resume points.
@@ -920,29 +921,28 @@ define private i64 @thread.bind(&ref %Thread ~t, i64 %pos, i1 %taken, i1 %branch
 	&if icmp ne i64 ~t/remaining, 0 {
 		; Only a stable published operation can be linked.
 		&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
+			%header = @thread.enter(%cell)
 			%a = &addr(~t/table/hot[%pos])
 			; A shared branch destination fills both indices at once.
 			&if and i1 %branch, &(icmp eq i32 %dest, %e[0]/target) {
 				%low = and i64 %a[0]/x, 4294967295
-				%a[0]/x = or i64 %low, &(shl i64 %cell, 32)
+				%a[0]/x = or i64 %low, &(shl i64 %header, 32)
 			}
 			; Direct transfers and branch fallthrough both use Y.
 			&if or i1 &(xor i1 %branch, true), &(icmp eq i32 %dest, %e[0]/next) {
-				%a[0]/y = trunc i64 %cell to i32
+				%a[0]/y = trunc i64 %header to i32
 			}
-			&ret @thread.enter(%cell)
+			&ret %header
 		}
 	}
 	&ret @thread.pause(~t, %pc)
 }
 
-; Zero is reserved for the first charge handler. It cannot name a guest
-; operation, so both unresolved links and budget stops use the slow path.
+; A resolved transfer returns its charge index directly. The dispatch
+; loop handles the last attempt before it can call that handler.
 define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %cell, i1 %taken, i1 %branch) {
-	; A resolved transfer needs no PC lookup while another attempt is live.
-	&if and i1 &(icmp ne i64 %cell, 0), &(icmp ne i64 ~t/remaining, 0) {
-		&ret @thread.enter(%cell)
-	}
+	; The arena bound cannot name a charge, including the one at zero.
+	&if icmp ne i64 %cell, 131071 { &ret %cell }
 	%r = call i64 @thread.bind(ptr &addr(~t), i64 %pos, i1 %taken, i1 %branch)
 	&ret %r
 }
@@ -964,7 +964,7 @@ define private i64 @thread.debit(&ref %Thread ~t, i64 %pos) {
 	%m = ~t/machine
 	; Only a short balance needs the destination byte PC.
 	&if !@thread.pay(%m[0], ~t/table/hot[%pos]/x) {
-		%m[0]/pc = zext i32 ~t/table/entries[%pos]/next to i64
+		%m[0]/pc = zext i32 ~t/table/entries[%pos]/pc to i64
 		~t/reason = &Reason::OutOfGas
 		&ret 131071
 	}
@@ -999,9 +999,10 @@ define private %Reason @thread.dispatch(&ref %Thread ~t, &ref %Machine ~m, i64 %
 		%next = %fn(~t, ~index)
 		; An exit or pause has published the exact remaining budget.
 		&if icmp eq i64 %next, 131071 { &ret ~t/reason }
-		; Transfers stop before resolution and successful charges restore
-		; one attempt. Only a paid sequential operation can stop here.
+		; Only a resolved transfer can return a charge index. A stop
+		; there leaves the new block unpaid. Sequential stops stay paid.
 		&if icmp eq i64 ~t/remaining, 0 {
+			~m/charged = icmp ne ptr ~t/table/handlers[%next], @thread.debit
 			~m/pc = zext i32 ~t/table/entries[%next]/pc to i64
 			&ret &Reason::Continue
 		}
@@ -1279,7 +1280,7 @@ define private i64 @thread.store.offset64(&ref %Thread ~t, i64 %pos) {
 	&ret %r
 }
 
-; Both resolved operation indices reside in the compact arguments.
+; Both resolved charge indices reside in the compact arguments.
 ; Immediate comparisons restore their signed 32-bit operand from X.
 define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate) alwaysinline {
 	%a = &addr(~t/table/hot[%pos])
@@ -1445,10 +1446,9 @@ define private i64 @thread.transfer(&ref %Thread ~t, i64 %sum, i64 %pos) alwaysi
 	%index = and i64 &(lshr i64 %address, 1), 255
 	%word = ~t/table/jumps[%index]
 	%match = icmp eq i64 &(lshr i64 %word, 32), %address
-	%live = icmp ne i64 ~t/remaining, 0
-	; Only a live attempt may read the cell. At a budget stop the ordinary
-	; resolver computes the guest PC without touching the destination.
-	&if and i1 %live, &(and i1 %match, &(icmp ne i64 %address, 0)) {
+	; A hit already has a stable destination. A miss still checks the
+	; budget before fetching or publishing a new cell.
+	&if and i1 %match, &(icmp ne i64 %address, 0) {
 		%cell = and i64 %word, 4294967295
 		&ret @thread.enter(%cell)
 	}

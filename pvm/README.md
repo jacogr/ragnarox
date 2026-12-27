@@ -564,15 +564,14 @@ the remaining capacity, the ordinary interpreter continues with the same
 machine, RAM, prices and budget through all remaining host replies. A
 fresh invocation can still use that space for a smaller block.
 
-A static transfer first checks the remaining budget. On the first
-attempt to enter a destination, checked fetch resolves its exact byte PC.
+An unresolved static transfer checks the remaining budget before fetching
+the selected destination by its exact byte PC.
 Each conditional operand record carries the signed comparison immediate
 in the low word of X, the taken index in its high word and the fallthrough
 index in Y. Direct jumps use Y for the only link, preserving X for any
-register write. Zero denotes an unresolved operation because the first
-slot of every block is a charge handler. The selected operation follows
-its charge handler immediately. A resolved transfer with budget left
-therefore needs no byte PC lookup. Equal successors share one resolution.
+register write. The arena bound (131,071) denotes an unresolved link.
+A resolved link holds the destination charge index, including zero.
+Equal successors share one resolution.
 Rebinding discards all links along with the arena.
 
 Each indirect jump computes its 32-bit byte address from the live register
@@ -589,7 +588,9 @@ Rebinding clears all 256 words.
 
 The dispatch loop passes the invocation frame and current index to each
 handler. Sequential operations return the following index. At a local
-budget stop the loop recovers that operation's byte PC from metadata.
+budget stop the loop recovers the successor PC from metadata. A charge
+handler marks an unpaid transfer destination. An operation marks a paid
+sequential continuation.
 A fault instead reports the causing instruction. The frame borrows the
 machine only for the current invocation.
 
