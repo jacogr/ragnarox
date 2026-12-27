@@ -546,9 +546,9 @@ the debit. Jumps and fallthrough require a legal start. The interpreter
 checks caller PCs at full width before indexing and rejects the end word.
 
 The owner holds 131,071 slots in parallel arrays of typed handlers,
-16-byte operands and 16-byte metadata records. Metadata holds the
-sequential and current byte PCs, block charge index and static destination
-PC. Each argument record follows the four unsigned 32-bit words of
+16-byte operands and 12-byte metadata records. Metadata holds the
+sequential and current byte PCs and the block charge index.
+Each argument record follows the four unsigned 32-bit words of
 PolkaVM's `Args` at `acff91f`. Unused words are zero. Arithmetic puts the
 destination first. A wide literal follows it with low and high words.
 Charges, host calls, memory accesses and indirect jumps start with the
@@ -594,18 +594,26 @@ the ordinary interpreter continues with the same machine, RAM, prices
 and budget through all remaining host replies. A fresh invocation can
 still use that space for a smaller block.
 
-An unresolved static transfer checks the remaining budget before fetching
-the selected destination by its exact byte PC.
-Each conditional record carries the left register, right register or
-signed immediate, taken index and fallthrough index in that order.
-Direct jumps store their link first. A paired static jump stores the
-link after its destination register and immediate. An unresolved link
-identifies the taken, fallthrough or direct edge.
-Each predicate returns its selected link. Dispatch
-fetches only the requested destination and replaces the link with its
-charge index, including zero. Equal successors share one resolution.
-A failed reservation leaves the link unresolved. Rebinding discards
-the links and handlers.
+Unresolved static handlers store byte PCs until another attempt is
+available. A conditional stores the left register, right register or
+signed immediate, taken PC and fallthrough PC. Its first resolution
+[prepares both destinations in order](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L3265-L3289).
+Equal PCs share a charge. Once both fit, the handler replaces both PCs
+with charge indices, installs the resolved predicate and returns its
+own slot. Dispatch retries that slot within the same attempt. A guest
+self-loop always targets a separate charge and spends an attempt.
+
+If either block cannot fit, the predicate still selects a byte PC.
+The source stays unresolved and any complete block remains available.
+A final attempt selects the byte PC without preparing either arm.
+
+[Direct jumps and explicit fallthrough](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4779-L4858)
+start with source and destination PCs. If the destination charge is
+adjacent in the arena, the resolved handler advances one slot. Otherwise
+it reads the charge index from the first word. A paired static jump
+writes once before resolution and returns the charge directly. Later
+visits read the register, value and charge index from the patched record.
+Rebinding discards all handlers and their arguments.
 
 Both indirect handlers follow the pinned PolkaVM
 [indirect jump path](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L2547-L2578).
@@ -649,11 +657,8 @@ no guest step.
 The prepared handler argument and result use the same unsigned 32-bit
 target as the ordinary call path in the pinned PolkaVM interpreter.
 Values below 131,071 index the arena. The all-ones value (0xffffffff)
-returns the interrupt recorded in the frame. Three temporary values
-131,072 through 131,074 request resolution of a taken branch, fallthrough
-or direct transfer. Dispatch resolves these from the source slot without
-repeating the operation. Byte PCs, gas and public attempt
-counts remain 64-bit.
+returns the interrupt recorded in the frame. Byte PCs, gas and public
+attempt counts remain 64-bit.
 The invocation frame carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
@@ -663,9 +668,9 @@ or charging its successor.
 Like the [locked PolkaVM interpreter](../verification/pvm/reference/Cargo.lock),
 Ragnaröx prepares blocks lazily and dispatches through separate handler
 and 16-byte operand arrays. A resolved branch selects an index from its
-operands. Ragnaröx checks both destinations during preparation and binds
-the selected edge on demand. PolkaVM resolves both edges and restarts the
-branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
+operands. Both interpreters validate the two destinations during
+preparation, resolve both edges and restart the branch. Ragnaröx
+retains separate metadata for arbitrary entry,
 pauses, faults and host continuations.
 
 The bounded loop keeps the remaining attempts in the invocation frame.
