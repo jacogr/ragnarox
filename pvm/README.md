@@ -614,8 +614,7 @@ Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.
 
 Each prepared block starts with a charge handler that holds the block
-price in X and the number of guest operations in Y. It advances one slot
-to the first operation. A fresh interior
+price and advances one slot to the first operation. A fresh interior
 entry pays the same price before dispatching directly to the requested
 operation, skipping the prefix. A successful charge and
 its operation share one guest attempt. A failed charge spends that
@@ -628,7 +627,7 @@ Results below the arena bound (131,071) are indices. The bound signals
 a pause or exit. Larger results identify a static edge or a dynamic miss.
 Dispatch resolves these using the source slot without repeating the
 operation.
-The invocation frame carries the reason and the unreserved attempt count.
+The invocation frame carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.
 
@@ -642,19 +641,11 @@ the selected edge on demand. PolkaVM resolves both edges and restarts the
 branch. Ragnaröx retains separate metadata for arbitrary entry, resolution,
 pauses, faults and host continuations.
 
-Ragnaröx reserves attempts at block entry. A paid retry, callback resume
-or interior entry reserves just the suffix beginning at the requested
-operation. A host call or fault returns the unused attempts after the
-causing operation. The last operation index is the header index plus
-the operation count. A transfer reaches that last operation and leaves
-nothing to return.
-
-When the budget covers only a strict prefix, a bounded loop calls the
-same handlers and counts each attempt. It stops before the terminator,
-so the next operation remains in the paid block. A failed charge spends
-one attempt. A warm transfer reaching a header with zero attempts leaves
-the destination unpaid. The ordinary loop calls the indexed handler and
-checks the result against the arena bound.
+The dispatch loop keeps the remaining attempt count locally and publishes
+it to the invocation frame only on resolution or exit. Charge handlers
+share the reserved attempt with the next operation. Only a continuing
+guest operation reserves a new attempt. A failed charge exits with the
+current attempt spent, including at the maximum unsigned budget.
 
 PolkaVM omits unlikely in its default release
 interpreter. Ragnaröx counts it. Both interpreters handle arbitrary interior
