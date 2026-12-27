@@ -1,0 +1,165 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:machine> {
+	%Machine, %Step, @machine.init, &Reason::Continue, &Reason::Fault, &Reason::Panic
+}
+&import <rx-pvm:memory> {
+	%Page, %Memory, @memory.init, @memory.map, @memory.load, @memory.store,
+	&Access::Read, &Access::Write
+}
+&import <rx-pvm:instruction> { %Instruction, @instruction.decode }
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:scalar> { @scalar.apply }
+&import <lib:slice> { %Bytes, @slice.from }
+
+; Compare direct and aliased indirect loads of the same high-bit pattern.
+define private i1 @loads(&ref %Memory ~ram, i8 %direct, i8 %indirect, i64 %expected) {
+	~m: %Machine = @machine.init(7, 42)
+	~i: %Instruction = zeroinitializer
+	~i/op = %direct
+	~i/x = 65539
+	~i/a = 12
+	; Both loads must produce the same extended register value.
+	&if %first = @scalar.apply(~ram, ~m, ~i) {
+		&try icmp eq i8 %first/reason, &Reason::Continue
+		&try icmp eq i64 ~m/regs[12], %expected
+		~i/op = %indirect
+		~i/b = 12
+		~i/x = -1
+		~m/regs[12] = 4295032836
+		; The upper address bits drop out only after adding the offset.
+		&if %second = @scalar.apply(~ram, ~m, ~i) {
+			&try icmp eq i8 %second/reason, &Reason::Continue
+			&try icmp eq i64 ~m/pc, 7
+			&try icmp eq i64 ~m/gas, 42
+			&ret icmp eq i64 ~m/regs[12], %expected
+		}
+	}
+	&ret false
+}
+
+&test "all fourteen load opcodes extend from the selected width" {
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%seed = &try @memory.store(~ram, 65539, 8, u0x1234567880008080)
+	&try icmp eq i8 %seed/reason, &Reason::Continue
+	&try @loads(~ram, 52, 124, 128)
+	&try @loads(~ram, 53, 125, -128)
+	&try @loads(~ram, 54, 126, 32896)
+	&try @loads(~ram, 55, 127, -32640)
+	&try @loads(~ram, 56, 128, u0x80008080)
+	&try @loads(~ram, 57, 129, u0xFFFFFFFF80008080)
+	&try @loads(~ram, 58, 130, u0x1234567880008080)
+}
+
+; The payload and offset have distinct values so a swapped payload fails. Seed eight
+; bytes with zero to expose any writes beyond the specified width.
+define private i1 @store.case(&ref %Memory ~ram, i8 %op, i64 %a, i64 %x, i64 %expected) {
+	~m: %Machine = @machine.init(3, 7)
+	~m/regs[1] = %a
+	~m/regs[2] = 65540
+	~i: %Instruction = zeroinitializer
+	~i/op = %op
+	~i/a = 1
+	~i/b = 2
+	~i/x = %x
+	~i/y = -2
+	; Reset the unaligned destination before each independent store.
+	&if %clear = @memory.store(~ram, 65537, 8, 0) {
+		&try icmp eq i8 %clear/reason, &Reason::Continue
+		; Successful stores preserve the input registers.
+		&if %s = @scalar.apply(~ram, ~m, ~i) {
+			&try icmp eq i8 %s/reason, &Reason::Continue
+			&try icmp eq i64 ~m/regs[1], %a
+			&try icmp eq i64 ~m/regs[2], 65540
+			~actual: i64 = 0
+			; Read the complete eight-byte window to check narrowing.
+			&if %read = @memory.load(~ram, 65537, 8, ~actual) {
+				&try icmp eq i8 %read/reason, &Reason::Continue
+				&ret icmp eq i64 ~actual, %expected
+			}
+		}
+	}
+	&ret false
+}
+
+&test "all sixteen store opcodes select payload, base and low bytes" {
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @store.case(~ram, 30, 0, 65537, 254)
+	&try @store.case(~ram, 31, 0, 65537, 65534)
+	&try @store.case(~ram, 32, 0, 65537, 4294967294)
+	&try @store.case(~ram, 33, 0, 65537, -2)
+	&try @store.case(~ram, 59, -3, 65537, 253)
+	&try @store.case(~ram, 60, -3, 65537, 65533)
+	&try @store.case(~ram, 61, -3, 65537, 4294967293)
+	&try @store.case(~ram, 62, -3, 65537, -3)
+	&try @store.case(~ram, 70, 65541, -4, 254)
+	&try @store.case(~ram, 71, 65541, -4, 65534)
+	&try @store.case(~ram, 72, 65541, -4, 4294967294)
+	&try @store.case(~ram, 73, 65541, -4, -2)
+	&try @store.case(~ram, 120, -4, -3, 252)
+	&try @store.case(~ram, 121, -4, -3, 65532)
+	&try @store.case(~ram, 122, -4, -3, 4294967292)
+	&try @store.case(~ram, 123, -4, -3, -4)
+}
+
+; Decode fixed whole blobs so exception cases exercise real operand layouts.
+define private ?%Step @access(%Bytes %blob, &ref %Memory ~ram, &ref %Machine ~m) {
+	%program = &try @program.validate(%blob)
+	%i = &try @instruction.decode(%program, 0)
+	&ret &try @scalar.apply(~ram, ~m, %i)
+}
+
+&test "GP-PVM-008 a failed cross-page store preserves the first byte" {
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	~m: %Machine = @machine.init(0, 0)
+	~blob: %Bytes = &s"\00\00\08\1F\04\FF\0F\01\00\FF\00\81"
+	&try @memory.map(~ram, 65536, &Access::Read)
+	%first = &try @access(~blob, ~ram, ~m)
+	&try icmp eq i8 %first/reason, &Reason::Fault
+	&try icmp eq i64 %first/detail, 65536
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%second = &try @access(~blob, ~ram, ~m)
+	&try icmp eq i8 %second/reason, &Reason::Fault
+	&try icmp eq i64 %second/detail, 69632
+	&try icmp eq i8 ~pages[0]/bytes[4095], 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%ok = &try @access(~blob, ~ram, ~m)
+	&try icmp eq i8 %ok/reason, &Reason::Continue
+	&try icmp eq i8 ~pages[0]/bytes[4095], 255
+	&try icmp eq i8 ~pages[1]/bytes[0], 255
+}
+
+&test "GP-PVM-001 and 002 last byte, wrapped loads and atomic stores" {
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	~m: %Machine = @machine.init(0, 0)
+	~m/regs[1] = -1
+	~load: %Bytes = &s"\00\00\03\7E\11\00\05"
+	~store: %Bytes = &s"\00\00\04\3C\01\FF\00\09"
+	%absent = &try @access(~load, ~ram, ~m)
+	&try icmp eq i8 %absent/reason, &Reason::Fault
+	&try icmp eq i64 %absent/detail, 4294963200
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	%seed = &try @memory.store(~ram, -1, 1, 7)
+	&try icmp eq i8 %seed/reason, &Reason::Continue
+	%r = &try @access(~load, ~ram, ~m)
+	%w = &try @access(~store, ~ram, ~m)
+	&try icmp eq i8 %r/reason, &Reason::Panic
+	&try icmp eq i8 %w/reason, &Reason::Panic
+	&try @memory.map(~ram, 4294963200, &Access::Read)
+	%ro = &try @access(~load, ~ram, ~m)
+	%denied = &try @access(~store, ~ram, ~m)
+	&try icmp eq i8 %ro/reason, &Reason::Panic
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	&try icmp eq i64 %denied/detail, 4294963200
+	&try icmp eq i64 ~m/regs[1], -1
+	%byte = &try @access(&s"\00\00\04\34\01\FF\00\09", ~ram, ~m)
+	&try icmp eq i8 %byte/reason, &Reason::Continue
+	&try icmp eq i64 ~m/regs[1], 7
+}
