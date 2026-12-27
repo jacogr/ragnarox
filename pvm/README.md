@@ -468,18 +468,21 @@ in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
 
 The owner holds 131,072 slots indexed by the low 17 PC bits, a 16 KiB
-bitmap, a 1 MiB handler table, the validated view and a two-entry FIFO
-(9,453,672 bytes total on 64-bit targets). Binding clears the FIFO and
-only the bitmap words reachable by the new code, one word for up to
-64 code bytes. Fetch checks
-the code length before consulting the bitmap. Growing the code clears
-newly reachable words too. No instruction payload or handler needs initialization.
+bitmap, the validated view and a two-entry FIFO (8,405,096 bytes total
+on 64-bit targets). Each 64-byte slot holds the exact PC, price, typed
+handler, sequential PC and execution operands. The two operand widths
+used during decoding are omitted. Binding clears the FIFO and only the
+bitmap words reachable by the new code, one word for up to 64 code bytes.
+Fetch checks code length before consulting the bitmap. Growing the code
+clears newly reachable words too. Slot payloads need no initialization.
 
 Each successful fill selects a typed handler. Direct jumps and explicit
 fallthrough can use a checked destination. Conditional branches require
 both destinations to be legal block starts. Invalid static transfers and
-dynamic jumps retain the ordinary control checks. Arithmetic handlers
-specialize the same equations as the single-step implementation.
+dynamic jumps retain the ordinary control checks. Arithmetic and branch
+handlers specialize the same equations as the single-step implementation.
+Common indirect loads and stores select their scalar width at fill time.
+Each attempt still reads the live base and checks memory permissions.
 
 A handler can tail-call the next one after checking the remaining budget,
 code bounds, validity bit and exact PC. A block transfer also requires a
