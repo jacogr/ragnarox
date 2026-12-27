@@ -32,6 +32,34 @@ This example makes no claim about valid instructions or jump targets.
   count. Unlike [Ragnarök's owned program](https://github.com/jacogr/ragnarok/blob/master/src/pvm/program.nim),
   the frame borrows the original bytes and has no execution profile.
 
+## Validating a program
+
+Use `@program.validate(blob)` from `<rx-pvm:program>` to decode the frame and
+check the whole instruction partition once. Only use a returned `%Program`
+with the queries below. It contains a borrowed frame. Keep the original bytes
+alive and unchanged for every copy and leave the program fields unchanged.
+There is no retained pointer to a temporary reader or validation workspace.
+
+- `@program.entry(program, pc)` checks the instruction predicate for invocation
+  or resumption. It accepts a marked opcode inside a basic block.
+- `@program.block(program, pc)` checks whether a jump can target that byte.
+  Only entry zero and instructions immediately following terminators qualify.
+- `@program.skip(program, pc)` returns the number of operand bytes before
+  the next marked byte or the end of code. It returns `none` for invalid PCs.
+  The paper caps skip at 24. A 25th clear bit makes the next required
+  instruction unmarked and validation fails.
+
+For `02 00 05 0A FF 01 02 00 15`, the marked instructions are ecalli at 0,
+fallthrough at 2 and trap at 4. PC 2 is a valid resume point. Only 0 and 4
+are legal jump targets. Both zero-width jump entries still denote 0.
+
+The [pinned tables](../vendor/graypaper/text/pvm.tex) define 139 opcodes,
+including 22 terminators. A final fallthrough or conditional branch satisfies
+the terminator rule. Its missing successor fails the runtime jump check.
+[GP-PVM-004](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md#gp-pvm-004-final-fallthrough-and-conditional-rejected-before-execution)
+records PolkaVM rejecting these programs during preparation. This validator
+follows the paper and leaves target checks to execution.
+
 ## Standalone tests
 
 After `make setup`, run the PVM tests from the repository root.

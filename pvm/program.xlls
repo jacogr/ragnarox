@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, deblob, skip and basic blocks.
+; Only @program.validate establishes the invariants used by these queries.
+; Keep the underlying blob alive and unchanged across all copies.
+
+&import <rx-pvm:frame> { %Frame, @frame.decode }
+&import <rx-codecs:bits> { %Bits, @bits.at }
+&import <lib:slice> { %Bytes }
+
+%Program = &struct { frame: %Frame }
+
+; Inclusive rows of an instruction table, with unsigned opcode bytes.
+define private i1 @opcode.range(i8 %op, i8 %first, i8 %last) {
+	&ret and i1 &(icmp uge i8 %op, %first), &(icmp ule i8 %op, %last)
+}
+
+; Set U, in instruction-table order. Reserved gaps stay invalid.
+define i1 @opcode.valid(i8 %op) {
+	; Trap, fallthrough and unlikely have no operands.
+	&if icmp ule i8 %op, 2 { &ret true }
+	; ecalli takes one immediate.
+	&if icmp eq i8 %op, 10 { &ret true }
+	; load_imm_64 has an extended immediate.
+	&if icmp eq i8 %op, 20 { &ret true }
+	; Absolute stores take two immediates.
+	&if @opcode.range(%op, 30, 33) { &ret true }
+	; A static jump carries a relative offset.
+	&if icmp eq i8 %op, 40 { &ret true }
+	; Indirect jump, load-immediate and absolute register accesses.
+	&if @opcode.range(%op, 50, 62) { &ret true }
+	; Indirect stores of an immediate value.
+	&if @opcode.range(%op, 70, 73) { &ret true }
+	; Load-and-jump and branches comparing against an immediate.
+	&if @opcode.range(%op, 80, 90) { &ret true }
+	; Two-register operations without an immediate.
+	&if @opcode.range(%op, 100, 110) { &ret true }
+	; Two-register operations with one immediate.
+	&if @opcode.range(%op, 120, 161) { &ret true }
+	; Register branches carry a relative offset.
+	&if @opcode.range(%op, 170, 175) { &ret true }
+	; Indirect load-and-jump carries paired immediates.
+	&if icmp eq i8 %op, 180 { &ret true }
+	; Three registers.
+	&ret @opcode.range(%op, 190, 230)
+}
+
+; Set T. Suspending at ecalli does not end a block.
+define i1 @opcode.terminates(i8 %op) {
+	; Trap and fallthrough.
+	&if icmp ule i8 %op, 1 { &ret true }
+	; Direct jump.
+	&if icmp eq i8 %op, 40 { &ret true }
+	; Indirect jump.
+	&if icmp eq i8 %op, 50 { &ret true }
+	; Load-and-jump followed by the immediate branches.
+	&if @opcode.range(%op, 80, 90) { &ret true }
+	; Register branches.
+	&if @opcode.range(%op, 170, 175) { &ret true }
+	; Indirect load-and-jump.
+	&ret icmp eq i8 %op, 180
+}
+
+; For an in-range PC, scan up to 24 operand bytes. End of code is a
+; synthetic set bit, never a read from padding in the packed mask.
+define private i64 @mask.skip(%Bits %mask, i64 %pc) {
+	%first = add i64 %pc, 1
+	~n: i64 = 0
+	; The next position after 24 clear bits must be checked by the walk.
+	&while icmp ult i64 ~n, 24 {
+		%i = add i64 %first, ~n
+		; Both the first marked opcode and the sentinel end this span.
+		&if %bit = @bits.at(%mask, %i) {
+			; The marked byte belongs to the next instruction.
+			&if %bit { &break }
+		; No real bits remain.
+		} &else { &break }
+		~n = add i64 ~n, 1
+	}
+	&ret ~n
+}
+
+; Validate the whole instruction partition independently of any entry PC.
+define ?%Program @program.validate(%Bytes %blob) {
+	%f = &try @frame.decode(%blob)
+	; v_blob can only finish at a strictly positive position.
+	&if icmp eq i64 %f/code/len, 0 { &ret(none) }
+	~pc: i64 = 0
+	; Each advance consumes 1..25 bytes and stops at or before the sentinel.
+	&while icmp ult i64 ~pc, %f/code/len {
+		%marked = &try @bits.at(%f/mask, ~pc)
+		; Reject an unmarked first byte or an overlong gap after the cap.
+		&if !%marked { &ret(none) }
+		%op = load i8, ptr &addr(%f/code/data[~pc])
+		; Only marked bytes must be defined opcodes.
+		&if !@opcode.valid(%op) { &ret(none) }
+		%skip = @mask.skip(%f/mask, ~pc)
+		~pc = add i64 ~pc, &(add i64 %skip, 1)
+		; The final instruction must terminate its block.
+		&if icmp eq i64 ~pc, %f/code/len {
+			; Successor legality is checked separately during execution.
+			&if !@opcode.terminates(%op) { &ret(none) }
+		}
+	}
+	~program: %Program = zeroinitializer
+	~program/frame = %f
+	&ret ~program
+}
+
+; Every marked byte of a validated partition satisfies v_inst.
+define i1 @program.entry(%Program %program, i64 %pc) {
+	; Out-of-range positions, including the sentinel, cannot be resumed.
+	&if %bit = @bits.at(%program/frame/mask, %pc) { &ret %bit }
+	&ret false
+}
+
+; Operand positions have no instruction skip.
+define ?i64 @program.skip(%Program %program, i64 %pc) {
+	; Bound pc before forming its successor.
+	&if !@program.entry(%program, %pc) { &ret(none) }
+	&ret @mask.skip(%program/frame/mask, %pc)
+}
+
+; A jump may target zero or the marked successor of a terminator.
+define i1 @program.block(%Program %program, i64 %pc) {
+	; Exclude operand bytes and the synthetic end marker.
+	&try @program.entry(%program, %pc)
+	; The first instruction needs no predecessor.
+	&if icmp eq i64 %pc, 0 { &ret true }
+	~prev: i64 = %pc
+	; A validated predecessor lies at most 25 bytes back.
+	&while icmp ne i64 ~prev, 0 {
+		~prev = sub i64 ~prev, 1
+		; Only the immediately preceding opcode determines block membership.
+		&if @program.entry(%program, ~prev) {
+			&ret @opcode.terminates(%program/frame/code/data[~prev])
+		}
+	}
+	&ret false
+}
