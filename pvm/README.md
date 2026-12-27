@@ -575,15 +575,11 @@ fresh invocation can still use that space for a smaller block.
 
 An unresolved static transfer checks the remaining budget before fetching
 the selected destination by its exact byte PC.
-Each validated conditional uses a 16-byte `%BranchArgs` record. Its
-first three fields are the signed comparison immediate, taken index
-and fallthrough index, each 32 bits wide. The opcode and register
-bytes occupy the same final four bytes as in `%Args`. Publishing a
-link writes only its own field. Direct jumps use Y for the only link,
-preserving X for any register write.
-
-An unresolved link identifies the taken, fallthrough or direct edge.
-Each predicate returns its selected link. Dispatch
+Each conditional operand record carries the signed comparison immediate
+in the low word of X, the taken index in its high word and the fallthrough
+index in Y. Direct jumps use Y for the only link, preserving X for any
+register write. An unresolved link identifies the taken, fallthrough
+or direct edge. Each predicate returns its selected link. Dispatch
 fetches only the requested destination and replaces the link with its
 charge index, including zero. Equal successors share one resolution.
 A failed reservation leaves the link unresolved. Rebinding discards

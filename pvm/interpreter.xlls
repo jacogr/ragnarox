@@ -84,9 +84,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; index plus one so two colliding PCs can reuse both decoded runs.
 %Directory = &struct { pc: i64, index: i32, previous: i32 }
 ; Each index addresses a handler, its 16-byte arguments and separate PC
-; metadata. Conditional links have their own layout in the same slot.
+; metadata. Only conditional branches reuse the high word of X for a link.
 %Args = &struct { x: i64, y: i32, op: i8, a: i8, b: i8, d: i8 }
-%BranchArgs = &struct { immediate: i32, taken: i32, fallthrough: i32, op: i8, a: i8, b: i8, d: i8 }
 %CellInfo = &struct { next: i32, debit: i32, pc: i32, target: i32 }
 ; Valid indices end immediately before Exit. An unresolved link names the
 ; edge to fetch after the handler has committed its guest effects.
@@ -346,12 +345,6 @@ define private !(%Limit)%Invocation @interpreter.checked(&const %Program ~p, &re
 		&if %exit = @machine.finish(~m, ~s) { &ret %exit }
 	}
 	&ret(failure) &Limit::Steps
-}
-
-; Both views have a twelve-byte payload followed by the same four bytes.
-; Only validated conditional branches use this view.
-define private ptr(%BranchArgs) @branch.args(&ref %Args ~args) {
-	ret ptr &addr(~args)
 }
 
 ; Check both conditional destinations before selecting a direct handler.
@@ -875,26 +868,28 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
 		~s/a = %i/a
 		~s/b = %i/b
 		~s/d = %i/d
-		%imm = icmp ult i8 &(sub i8 %i/op, 81), 10
-		%reg = icmp ult i8 &(sub i8 %i/op, 170), 6
-		; Only validated branches can replace decoded destinations with links.
-		&if and i1 &(icmp ne ptr ~fn, @thread.control), &(or i1 %imm, %reg) {
-			%target = select i1 %imm, i64 %i/y, i64 %i/x
-			~e/target = trunc i64 %target to i32
-			%branch = @branch.args(~s)
-			%branch[0]/immediate = select i1 %imm, i32 &(trunc i64 %i/x to i32), i32 0
-			%branch[0]/taken = trunc i64 &Dispatch::Taken to i32
-			%branch[0]/fallthrough = trunc i64 &Dispatch::Fallthrough to i32
-			&ret true
-		}
 		~s/x = %i/x
 		~s/y = trunc i64 %i/y to i32
+		; Unchecked control operations retain all bits for the checked path.
 		~e/target = trunc i64 &(lshr i64 %i/y, 32) to i32
-		; Direct jumps keep the full immediate write in X and link in Y.
-		&if or i1 &(icmp eq ptr ~fn, @thread.jump), &(icmp eq ptr ~fn, @thread.write.jump) {
-			%dest = select i1 &(icmp eq i8 %i/op, 80), i64 %i/y, i64 %i/x
-			~e/target = select i1 &(icmp eq i8 %i/op, 1), i32 ~e/next, i32 &(trunc i64 %dest to i32)
-			~s/y = trunc i64 &Dispatch::Direct to i32
+		; Only validated static transfers can replace decoded destinations.
+		&if icmp ne ptr ~fn, @thread.control {
+			%imm = icmp ult i8 &(sub i8 %i/op, 81), 10
+			%reg = icmp ult i8 &(sub i8 %i/op, 170), 6
+			; The low word holds the signed comparison immediate. The
+			; high word and Y are unresolved taken and fallthrough indices.
+			&if or i1 %imm, %reg {
+				%target = select i1 %imm, i64 %i/y, i64 %i/x
+				~e/target = trunc i64 %target to i32
+				%low = select i1 %imm, i64 &(and i64 %i/x, 4294967295), i64 0
+				~s/x = or i64 %low, &(shl i64 &Dispatch::Taken, 32)
+				~s/y = trunc i64 &Dispatch::Fallthrough to i32
+			; Direct jumps keep the full immediate write in X and link in Y.
+			} &else &if or i1 &(icmp eq ptr ~fn, @thread.jump), &(icmp eq ptr ~fn, @thread.write.jump) {
+				%dest = select i1 &(icmp eq i8 %i/op, 80), i64 %i/y, i64 %i/x
+				~e/target = select i1 &(icmp eq i8 %i/op, 1), i32 ~e/next, i32 &(trunc i64 %dest to i32)
+				~s/y = trunc i64 &Dispatch::Direct to i32
+			}
 		}
 		&ret true
 	}
@@ -1048,19 +1043,20 @@ define private i64 @thread.link(&ref %Thread ~t, i64 %pos, i64 %edge) noinline {
 		; Only a stable published operation can be linked.
 		&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
 			%header = @thread.enter(%cell)
+			%a = &addr(~t/table/hot[%pos])
 			; Direct transfers need only the single published link in Y.
 			&if !%branch {
-				~t/table/hot[%pos]/y = trunc i64 %header to i32
+				%a[0]/y = trunc i64 %header to i32
 				&ret %header
 			}
-			%links = @branch.args(~t/table/hot[%pos])
-			; Publish only the selected destination.
+			; Preserve the comparison immediate when publishing the taken arm.
 			&if icmp eq i32 %dest, %e[0]/target {
-				%links[0]/taken = trunc i64 %header to i32
+				%low = and i64 %a[0]/x, 4294967295
+				%a[0]/x = or i64 %low, &(shl i64 %header, 32)
 			}
 			; Equal destinations publish both arms on the same fetch.
 			&if icmp eq i32 %dest, %e[0]/next {
-				%links[0]/fallthrough = trunc i64 %header to i32
+				%a[0]/y = trunc i64 %header to i32
 			}
 			&ret %header
 		}
@@ -1588,15 +1584,15 @@ define private i64 @thread.region.store.offset64(&ref %Thread ~t, i64 %pos) {
 }
 
 ; Select the live link even when only one destination has been visited.
-; Sign-extend the immediate before comparing live operands.
+; Immediate comparisons restore their signed 32-bit operand from X.
 define private i64 @thread.destination(&ref %Thread ~t, i64 %pos, i8 %predicate) alwaysinline {
-	%a = @branch.args(~t/table/hot[%pos])
+	%a = &addr(~t/table/hot[%pos])
 	%imm = icmp ult i8 %predicate, 170
-	%value = sext i32 %a[0]/immediate to i64
+	%value = sext i32 &(trunc i64 %a[0]/x to i32) to i64
 	%rhs = select i1 %imm, i64 %value, i64 ~t/machine/regs[%a[0]/b]
 	%take = call i1 @taken(i8 %predicate, i64 ~t/machine/regs[%a[0]/a], i64 %rhs)
-	%cell = select i1 %take, i32 %a[0]/taken, i32 %a[0]/fallthrough
-	&ret zext i32 %cell to i64
+	%cell = select i1 %take, i64 &(lshr i64 %a[0]/x, 32), i64 &(zext i32 %a[0]/y to i64)
+	&ret %cell
 }
 
 ; Compare A with X using eq.

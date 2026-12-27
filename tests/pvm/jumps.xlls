@@ -3,7 +3,7 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
-	%Prepared, %BranchArgs, %Args, @prepared.init, @prepared.run, @interpreter.step,
+	%Prepared, @prepared.init, @prepared.run, @interpreter.step,
 	&Dispatch::Taken, &Dispatch::Fallthrough, &Dispatch::Direct
 }
 &import <rx-pvm:machine> {
@@ -13,11 +13,6 @@
 &import <rx-pvm:program> { %Program, @program.validate }
 
 @jumps.owner = private global %Prepared zeroinitializer
-
-; Inspect branch links through their native fields.
-define private ptr(&const %BranchArgs) @jump.links(&const %Args ~args) {
-	ret ptr &addr(~args)
-}
 
 ; Run the same initial state through direct steps and the current binding.
 ; Compare the invocation boundary as well as every register and unused attempt.
@@ -203,16 +198,14 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	; At zero, equal registers select PC 5. Both jumps return to PC zero.
 	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
 	~s: ptr(%Prepared) = @jumps.owner
-	%links = @jump.links(~s[0]/cells[1])
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
 	; The budget stop must not resolve or publish the successor.
 	&try icmp eq i64 ~s[0]/used, 2
 	&try icmp eq i32 ~s[0]/entries[1]/target, 5
-	&try icmp eq i32 %links[0]/immediate, 0
-	&try icmp eq i32 %links[0]/taken, &(trunc i64 &Dispatch::Taken to i32)
-	&try icmp eq i32 %links[0]/fallthrough, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i64 ~s[0]/cells[1]/x, &(shl i64 &Dispatch::Taken, 32)
+	&try icmp eq i32 ~s[0]/cells[1]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
 	~arm: i64 = 0
 	; Repeat both choices after each has installed its own link.
 	&while icmp ult i64 ~arm, 4 {
@@ -227,8 +220,8 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	}
 	&try icmp eq i64 ~s[0]/used, 6
 	; Both arms point to charge handlers. Both jumps return to header zero.
-	&try icmp eq i32 %links[0]/taken, 2
-	&try icmp eq i32 %links[0]/fallthrough, 4
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), 2
+	&try icmp eq i32 ~s[0]/cells[1]/y, 4
 	&try icmp eq i32 ~s[0]/cells[3]/y, 0
 	&try icmp eq i32 ~s[0]/cells[5]/y, 0
 	~m/pc = 5
@@ -271,17 +264,16 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	; Both arms of the comparison lead to PC 3. Jump back three bytes.
 	%p = &try @program.validate(&s"\00\00\05\AA\10\03\28\FD\09")
 	~s: ptr(%Prepared) = @jumps.owner
-	%links = @jump.links(~s[0]/cells[1])
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 %links[0]/taken, &(trunc i64 &Dispatch::Taken to i32)
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &Dispatch::Taken
 	; Equal destinations publish both links on the first successful fetch.
 	&try @compare.jump(%p, ~m, 2)
-	&try icmp eq i32 %links[0]/fallthrough, 2
+	&try icmp eq i32 ~s[0]/cells[1]/y, 2
 	&try @compare.jump(%p, ~m, 4)
-	&try icmp eq i32 %links[0]/taken, %links[0]/fallthrough
-	&try icmp ult i32 %links[0]/fallthrough, 131071
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &(zext i32 ~s[0]/cells[1]/y to i64)
+	&try icmp ult i32 ~s[0]/cells[1]/y, 131071
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m, 3)
 	&try icmp eq i64 ~s[0]/used, 4
@@ -325,7 +317,6 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	; Compare r1 to -2147483648 and branch to PC 8 or fall through at PC 7.
 	%p = &try @program.validate(&s"\00\00\09\51\41\00\00\00\80\08\00\00\81\01")
 	~s: ptr(%Prepared) = @jumps.owner
-	%links = @jump.links(~s[0]/cells[1])
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	~pass: i64 = 0
@@ -339,9 +330,9 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		&try @compare.jump(%p, ~m, 2)
 		~pass = add i64 ~pass, 1
 	}
-	&try icmp eq i32 %links[0]/immediate, 2147483648
-	&try icmp ult i32 %links[0]/taken, 131071
-	&try icmp ult i32 %links[0]/fallthrough, 131071
+	&try icmp eq i32 &(trunc i64 ~s[0]/cells[1]/x to i32), 2147483648
+	&try icmp ult i64 &(lshr i64 ~s[0]/cells[1]/x, 32), 131071
+	&try icmp ult i32 ~s[0]/cells[1]/y, 131071
 }
 
 &test "successor costs preserve consecutive charges and the final arena slot" {
@@ -367,30 +358,29 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	; Equal registers take PC 5. The other arm leads to PC 3.
 	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
 	~s: ptr(%Prepared) = @jumps.owner
-	%links = @jump.links(~s[0]/cells[1])
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 %links[0]/taken, &(trunc i64 &Dispatch::Taken to i32)
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &Dispatch::Taken
 	; Resolve one arm, then stop on the jump back to header zero.
 	&try @compare.jump(%p, ~m, 2)
-	&try icmp eq i32 %links[0]/taken, 2
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), 2
 	&try icmp eq i32 ~s[0]/cells[3]/y, &(trunc i64 &Dispatch::Direct to i32)
 	&try @compare.jump(%p, ~m, 3)
 	&try icmp eq i32 ~s[0]/cells[3]/y, 0
-	&try icmp eq i32 %links[0]/fallthrough, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i32 ~s[0]/cells[1]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
 	; An unpaid final transfer may not publish its other destination.
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 %links[0]/fallthrough, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i32 ~s[0]/cells[1]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
 	&try icmp eq i64 ~s[0]/used, 4
 	&try @compare.jump(%p, ~m, 2)
-	&try icmp eq i32 %links[0]/fallthrough, 4
+	&try icmp eq i32 ~s[0]/cells[1]/y, 4
 	; Both choices must still use live registers at the last attempt.
 	&try @compare.jump(%p, ~m, 1)
 	~m/regs[1] = 0
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 %links[0]/taken, 2
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), 2
 	; After rebind only the source and one destination fit.
 	@prepared.init(~s[0], %p)
 	~s[0]/used = 131067
@@ -398,9 +388,8 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m, 3)
 	&try icmp eq i64 ~s[0]/used, 131071
-	%last = @jump.links(~s[0]/cells[131068])
-	&try icmp eq i32 %last[0]/taken, 131069
-	&try icmp eq i32 %last[0]/fallthrough, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[131068]/x, 32), 131069
+	&try icmp eq i32 ~s[0]/cells[131068]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
 	~m/regs[1] = 0
 	&try @compare.jump(%p, ~m, 5)
 }
@@ -410,7 +399,6 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	~wire: [10 x i8] = c"\00\00\06\51\11\01\05\00\00\31"
 	%blob = @slice.from<&const i8>(&addr(~wire[0]), 10)
 	~s: ptr(%Prepared) = @jumps.owner
-	%links = @jump.links(~s[0]/cells[1])
 	~op: i8 = 81
 	; Cover every immediate and register predicate.
 	&while icmp ule i8 ~op, 175 {
@@ -427,8 +415,8 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		~m: %Machine = @machine.init(0, 1000)
 		~m/regs[2] = 1
 		&try @compare.jump(%p, ~m, 1)
-		&try icmp eq i32 %links[0]/taken, &(trunc i64 &Dispatch::Taken to i32)
-		%before = %links[0]
+		&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &Dispatch::Taken
+		%before = ~s[0]/cells[1]
 		~lhs: i64 = 0
 		; Compare below, at and above one to publish both destinations.
 		&while icmp ule i64 ~lhs, 2 {
@@ -436,13 +424,15 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 			&try @compare.jump(%p, ~m, 2)
 			~lhs = add i64 ~lhs, 1
 		}
-		&try icmp ult i32 %links[0]/taken, 131071
-		&try icmp ult i32 %links[0]/fallthrough, 131071
-		; Publishing both links must leave the shared opcode and registers intact.
-		&try icmp eq i8 %links[0]/op, ~op
-		&try icmp eq i8 %links[0]/a, %before/a
-		&try icmp eq i8 %links[0]/b, %before/b
-		&try icmp eq i8 %links[0]/d, %before/d
+		&try icmp ult i64 &(lshr i64 ~s[0]/cells[1]/x, 32), 131071
+		&try icmp ult i32 ~s[0]/cells[1]/y, 131071
+		; Both links must preserve the opcode, register bytes and comparison operand.
+		%after = ~s[0]/cells[1]
+		&try icmp eq i8 %after/op, ~op
+		&try icmp eq i8 %after/a, %before/a
+		&try icmp eq i8 %after/b, %before/b
+		&try icmp eq i8 %after/d, %before/d
+		&try icmp eq i32 &(trunc i64 %after/x to i32), &(trunc i64 %before/x to i32)
 		~lhs = -1
 		; A final attempt exposes the selected PC even when both targets trap.
 		&while icmp sle i64 ~lhs, 2 {
