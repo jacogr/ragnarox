@@ -74,14 +74,35 @@ position across 13 pairs per case. One cold pair and two additional warmups
 precede ten reused pairs. Treat the single cold observations as indicative.
 Cold admission starts from the extracted JAM wire for Ragnaröx and the
 in-memory module for PolkaVM. Both restore initial state inside the timer.
-PolkaVM uses its module reset and overwrites writable pages only for Pinky
-and the initialized DOOM tick. Ragnaröx rebuilds and validates the full
-sorted page table inside each timed call. It borrows the immutable source
-bytes until the last check of that run. Reusing an address does not reuse
-a prior page copy. The first successful scalar access or ROM write to a
-page copies its 4096 bytes into the private slot. Event capture reads
-untouched pages directly. The untimed check compares every page against
-PolkaVM, including pages still backed by the input.
+Both compiled guest paths use bounded RO, RW and stack regions. The
+module map, initial blob bytes and expected page headers come from the
+untimed input preparation. Ragnaröx validates the map and resets writable
+residency on every call. PolkaVM creates a fresh instance on the cold
+call and resets its memory on reuse. Both read original data and zero
+padding until a write extends the resident RW prefix or stack suffix.
+The six synthetic memory cases still use dynamic pages.
+
+| Timed writable snapshot replay per invocation | Pages | Bytes |
+|---|---:|---:|
+| Pinky after initialization | 134 | 548,864 |
+| DOOM tick after initialization and 1,320 transitions | 4,189 | 17,158,144 |
+| Other nine compiled cases including DOOM init | 0 | 0 |
+
+For initialized calls each interpreter overwrites every writable page
+in address order after reset and before guest entry. Neither overwrites
+RO. The counts above exclude normal initialization and guest or host
+stores. The [runner](reference/examples/guests.rs) checks completed bytes
+for each interpreter after every timed call and logs the counts for the
+cold and first measured reused pair. The [bridge](guest.xlls) also checks
+the page order and permissions against the module map. Final comparisons
+include all mapped bytes, including untouched data and stack padding.
+
+Ragnaröx reserves a fixed 64 MiB writable buffer and grows residency in
+4 KiB increments. PolkaVM manages vector capacity and stack growth.
+Ragnaröx selects memory through the live descriptor. PolkaVM specializes
+handlers when lowering a block. Their admission and allocation costs can
+therefore differ. This series changes the restoration boundary from the
+sorted page images used through d3c5906. Compare revisions accordingly.
 
 Each call must halt with the expected registers, gas, mapped memory and
 ordered audio, video and stdout bytes. I/O, linking, snapshot preparation

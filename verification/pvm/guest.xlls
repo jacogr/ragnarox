@@ -12,16 +12,14 @@
 &import <string.h> { @memcmp }
 &import <rx-pvm:program> { @program.validate }
 &import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt }
-&import <rx-pvm:memory> {
-	%Memory, %Page, %ImagePage, %Access, @memory.init.image, @memory.write, @memory.capture,
-	&Access::Read, &Access::Write
-}
+&import <rx-pvm:memory> { %Memory, %Access, @memory.write, @memory.capture, &Access::Read, &Access::Write }
+&import <rx-pvm:regions> { %Regions, @regions.reset, @regions.capture }
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue, &Reply::Panic }
 
 %Guest = &struct {
 	prepared: %Prepared, ready: i1, halted: i1, count: i64,
-	image: [16384 x %ImagePage], slots: [16384 x %Page]
+	restored: i64, regions: %Regions, storage: [67108864 x i8]
 }
 @guest = private global %Guest zeroinitializer
 %Context = &struct {
@@ -42,32 +40,69 @@ define i64 @rx_guest_prepare(ptr(&const i8) %wire, i64 %len) {
 	&ret 1
 }
 
-; Each 4101-byte record contains an unaligned little-endian page number,
-; one permission byte and a full page image. Sorted input fixes slot order.
-define private ?%Memory @restore(&ref %Guest ~g, ptr(&const i8) %pages, i64 %count) {
+; Derive the exact page sequence independently of the snapshot headers.
+define private i64 @page(&const %Regions ~r, i64 %i) {
+	%at = shl i64 %i, 12
+	; RO precedes all writable bytes.
+	&if icmp ult i64 %at, ~r/ro/size { &ret add i64 ~r/ro/base, %at }
+	%offset = sub i64 %at, ~r/ro/size
+	; The stack follows the full padded RW region.
+	&if icmp ult i64 %offset, ~r/rw/size { &ret add i64 ~r/rw/base, %offset }
+	&ret add i64 ~r/stack/base, &(sub i64 %offset, ~r/rw/size)
+}
+
+; Compare the packed page number and access with the independent module map.
+define private i1 @header(ptr(&const i8) %record, i64 %addr, %Access %access) {
+	%number = zext i32 &(@load.le32(%record)) to i64
+	&try icmp eq i64 &(shl i64 %number, 12), %addr
+	&ret icmp eq i8 %record[4], %access
+}
+
+; The eight words give base, mapped size and original length for RO and RW,
+; then stack base and size. A null snapshot means ordinary module defaults.
+define private i1 @restore(&ref %Guest ~g, ptr(&const i64) %map, ptr(&const i8) %ro,
+		ptr(&const i8) %rw, ptr(&const i8) %pages, i64 %count) {
+	~g/restored = 0
+	~g/regions/ro/base = %map[0]
+	~g/regions/ro/size = %map[1]
+	~g/regions/ro/source = @slice.from(%ro, %map[2])
+	~g/regions/rw/base = %map[3]
+	~g/regions/rw/size = %map[4]
+	~g/regions/rw/source = @slice.from(%rw, %map[5])
+	~g/regions/stack/base = %map[6]
+	~g/regions/stack/size = %map[7]
+	%pool = @slice.from(&addr(~g/storage[0]), 67108864)
+	&try @regions.reset(~g/regions, %pool)
+	%size = add i64 %map[1], &(add i64 %map[4], %map[7])
+	&try icmp eq i64 %size, &(shl i64 %count, 12)
+	; Module reset already supplies all ordinary initial bytes.
+	&if icmp eq ptr %pages, null { &ret true }
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~g/regions)
 	~i: i64 = 0
-	; Rebuild metadata on every timed invocation, including reused addresses.
+	; Initialized runs replay each writable page exactly once inside timing.
 	&while icmp ult i64 ~i, %count {
-		%at = mul i64 ~i, 4101
-		%number = zext i32 &(@load.le32(&addr(%pages[%at]))) to i64
-		~g/image[~i]/base = shl i64 %number, 12
-		%access = %pages[&(add i64 %at, 4)]
-		; Reject unrecognized permissions before constructing the typed entry.
-		&if icmp eq i8 %access, &Access::Write {
-			~g/image[~i]/access = &Access::Write
-		; The only other permitted initial access is read-only.
+		%record = &addr(%pages[&(mul i64 ~i, 4101)])
+		%addr = @page(~g/regions, ~i)
+		; Read-only mappings always retain their module bytes.
+		&if icmp ult i64 %addr, %map[3] {
+			&try @header(%record, %addr, &Access::Read)
 		} &else {
-			; Do not turn malformed access codes into readable pages.
-			&if icmp ne i8 %access, &Access::Read { &ret(none) }
-			~g/image[~i]/access = &Access::Read
+			&try @header(%record, %addr, &Access::Write)
+			&try @memory.write(~ram, %addr, &(@slice.from(&addr(%record[5]), 4096)))
+			~g/restored = add i64 ~g/restored, 4096
 		}
-		%src = &addr(%pages[&(add i64 %at, 5)])
-		~g/image[~i]/source = @slice.from(%src, 4096)
 		~i = add i64 ~i, 1
 	}
-	%slots = @slice.from(&addr(~g/slots[0]), %count)
-	%image = @slice.from(&addr(~g/image[0]), %count)
-	&ret &try @memory.init.image(%slots, %image)
+	&ret icmp eq i64 ~g/restored, &(add i64 %map[4], %map[7])
+}
+
+; Report only completed snapshot writes, excluding reset and guest stores.
+define i64 @rx_guest_restored() {
+	~g: ptr(%Guest) = @guest
+	; Failed and stale invocations cannot supply a valid byte count.
+	&if !~g[0]/halted { &ret -1 }
+	&ret ~g[0]/restored
 }
 
 ; Read ROM[offset..offset+len] into a nonwrapping guest interval.
@@ -155,6 +190,7 @@ define private void @reply(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 ; 13 and 15 u64 words. Hosts is null or five u32 indices in reference order.
 ; Events has capacity bytes. Only a successful halt publishes scalar results.
 define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
+		ptr(&const i64) %map, ptr(&const i8) %ro, ptr(&const i8) %rw,
 		ptr(&const i8) %pages, i64 %count, ptr(&const i32) %hosts,
 		ptr(&const i8) %rom, i64 %rom_len, ptr(i8) %events, i64 %capacity, ptr(i64) %out) {
 	~g: ptr(%Guest) = @guest
@@ -164,11 +200,9 @@ define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
 	; Bound both slot use and packed record arithmetic.
 	&if icmp ugt i64 %count, 16384 { &ret 2 }
 	~ram: %Memory = zeroinitializer
-	; A fresh descriptor borrows only this call's checked snapshot.
-	&if %restored = @restore(~g[0], %pages, %count) {
-		~ram = %restored
-	; Reject malformed or incomplete maps before starting the guest.
-	} &else { &ret 2 }
+	; Reject invalid regions or partial overrides before starting the guest.
+	&if !@restore(~g[0], %map, %ro, %rw, %pages, %count) { &ret 2 }
+	~ram/regions = &addr(~g[0]/regions)
 	~m: %Machine = @machine.init(%pc, %gas)
 	~i: i64 = 0
 	; Restore all registers, including the caller's return sentinel.
@@ -194,7 +228,7 @@ define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
 		}
 		%out[13] = %exit/gas
 		%out[14] = ~ctx/used
-		~g[0]/count = ~ram/used
+		~g[0]/count = %count
 		~g[0]/halted = true
 		&ret 0
 	} &else %exhausted {
@@ -211,27 +245,23 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	; The count must exactly cover the initialized pool prefix.
 	&if icmp ne i64 %count, ~g[0]/count { &ret 2 }
 	~i: i64 = 0
-	; Sorted unique mapping makes slot order identical to record order.
+	~bytes: [4096 x i8]
+	%dst = @slice.from(&addr(~bytes[0]), 4096)
+	; Compare every mapped byte, including padding and nonresident data.
 	&while icmp ult i64 ~i, %count {
-		%at = mul i64 ~i, 4101
-		%number = zext i32 &(@load.le32(&addr(%pages[%at]))) to i64
-		; A missing or relocated mapping fails before comparing bytes.
-		&if icmp ne i64 ~g[0]/image[~i]/base, &(shl i64 %number, 12) { &ret 2 }
-		; Even a permission-only difference invalidates the snapshot.
-		&if icmp ne i8 ~g[0]/image[~i]/access, %pages[&(add i64 %at, 4)] { &ret 2 }
-		~data: ptr(&const i8) = ~g[0]/image[~i]/source/data
-		; Compare the live copy only after materialization. Otherwise the
-		; original borrowed bytes are still the entire logical page.
-		&if ~g[0]/image[~i]/loaded {
-			; The hot path uses the live slot's own key and permission.
-			&if icmp ne i64 ~g[0]/slots[~i]/base, ~g[0]/image[~i]/base { &ret 2 }
-			; A stale permission would change the next scalar access.
-			&if icmp ne i8 ~g[0]/slots[~i]/access, ~g[0]/image[~i]/access { &ret 2 }
-			~data = &addr(~g[0]/slots[~i]/bytes[0])
-		}
+		%record = &addr(%pages[&(mul i64 ~i, 4101)])
+		%addr = @page(~g[0]/regions, ~i)
+		%access: %Access = select i1 &(icmp ult i64 %addr, ~g[0]/regions/rw/base), i8 &Access::Read, i8 &Access::Write
+		; Mismatched headers cannot redirect the comparison.
+		&if !@header(%record, %addr, %access) { &ret 2 }
+		; Reject unreadable or incomplete output.
+		&if %n = @regions.capture(~g[0]/regions, %addr, 4096, %dst) {
+			; Only a complete mapped page can be compared.
+			&if icmp ne i64 %n, 4096 { &ret 2 }
+		} &else { &ret 2 }
 		%image = &addr(%expected[&(shl i64 ~i, 12)])
-		; Check all bytes, including unchanged read-only regions.
-		&if icmp ne i32 &(@memcmp(~data, %image, 4096)), 0 { &ret 3 }
+		; Include the final byte of every region.
+		&if icmp ne i32 &(@memcmp(%dst/data, %image, 4096)), 0 { &ret 3 }
 		~i = add i64 ~i, 1
 	}
 	&ret 0
@@ -246,13 +276,19 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	~hosts[4] = 9
 	~seed: [13 x i64] = zeroinitializer
 	~seed[0] = 4294901760
-	~seed[7] = 69631
+	~seed[7] = 135167
 	~seed[8] = 2
 	~seed[9] = 2
+	~layout: [8 x i64] = zeroinitializer
+	~layout[0] = 65536
+	~layout[3] = 131072
+	~layout[6] = 262144
+	%bounds = &addr(~layout[0])
+	~layout[4] = 8192
 	~pages: [8202 x i8] = zeroinitializer
-	~pages[0] = 16
+	~pages[0] = 32
 	~pages[4] = 2
-	~pages[4101] = 17
+	~pages[4101] = 33
 	~pages[4105] = 2
 	~expected: [8192 x i8] = zeroinitializer
 	~expected[4095] = 99
@@ -265,7 +301,8 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	%dst = &addr(~events[0])
 	%result = &addr(~out[0])
 	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
-	&try icmp eq i64 &(@rx_guest_run(0, 108, %regs, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 108, %regs, %bounds, null, null, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
+	&try icmp eq i64 &(@rx_guest_restored()), 8192
 	&try icmp eq i64 ~out[7], 2
 	&try icmp eq i64 ~out[13], 7
 	&try icmp eq i64 ~out[14], 7
@@ -279,39 +316,46 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	~expected[8191] = 0
 	; Check a mismatched reference header without mutating the borrowed image.
 	~changed: [8202 x i8] = zeroinitializer
-	~changed[0] = 16
+	~changed[0] = 32
 	~changed[4] = 2
-	~changed[4101] = 17
+	~changed[4101] = 33
 	~changed[4105] = 1
 	&try icmp ne i64 &(@rx_guest_check(&addr(~changed[0]), 2, &addr(~expected[0]))), 0
 	~pages[4105] = 1
-	; Refuse a write to the read-only second page, invalidating the old result.
-	&try icmp ne i64 &(@rx_guest_run(0, 108, %regs, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
+	; Reject a forged permission on the second writable page.
+	&try icmp ne i64 &(@rx_guest_run(0, 108, %regs, %bounds, null, null, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
 	&try icmp ne i64 &(@rx_guest_check(%map, 2, &addr(~expected[0]))), 0
-	; Resume at stdout on a fresh snapshot. Read-only data remains readable.
-	&try icmp eq i64 &(@rx_guest_run(2, 108, %regs, %map, 2, %ids, null, 0, %dst, 7, %result)), 0
+	; Resume at stdout on the original zero-backed module image.
+	&try icmp eq i64 &(@rx_guest_run(2, 108, %regs, %bounds, null, null, null, 2, %ids, null, 0, %dst, 7, %result)), 0
+	&try icmp eq i64 &(@rx_guest_restored()), 0
 	&try icmp eq i8 ~events[5], 0
 	&try icmp eq i8 ~events[6], 0
-	&try icmp ne i64 &(@rx_guest_run(2, 108, %regs, %map, 2, %ids, null, 0, %dst, 6, %result)), 0
-	~pages[4101] = 16
-	&try icmp ne i64 &(@rx_guest_run(4, 108, %regs, %map, 2, null, null, 0, null, 0, %result)), 0
+	&try icmp ne i64 &(@rx_guest_run(2, 108, %regs, %bounds, null, null, null, 2, %ids, null, 0, %dst, 6, %result)), 0
+	~pages[4105] = 2
+	~pages[4101] = 32
+	&try icmp ne i64 &(@rx_guest_run(4, 108, %regs, %bounds, null, null, %map, 2, null, null, 0, null, 0, %result)), 0
 }
 
 &test "hostless runs and failed preparation never reuse earlier state" {
 	~wire: %Bytes = &s"\00\00\04\0A\03\32\00\05"
 	~seed: [13 x i64] = zeroinitializer
 	~seed[0] = 4294901760
+	~layout: [8 x i64] = zeroinitializer
+	~layout[0] = 65536
+	~layout[3] = 131072
+	~layout[6] = 262144
+	%bounds = &addr(~layout[0])
 	~out: [15 x i64]
 	%regs = &addr(~seed[0])
 	%result = &addr(~out[0])
 	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
-	&try icmp ne i64 &(@rx_guest_run(0, 100, %regs, null, 0, null, null, 0, null, 0, %result)), 0
-	&try icmp eq i64 &(@rx_guest_run(2, 100, %regs, null, 0, null, null, 0, null, 0, %result)), 0
+	&try icmp ne i64 &(@rx_guest_run(0, 100, %regs, %bounds, null, null, null, 0, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_run(2, 100, %regs, %bounds, null, null, null, 0, null, null, 0, null, 0, %result)), 0
 	&try icmp eq i64 ~out[14], 0
 	&try icmp eq i64 &(@rx_guest_check(null, 0, null)), 0
 	&try icmp ne i64 &(@rx_guest_prepare(~wire/data, 1)), 0
 	&try icmp ne i64 &(@rx_guest_check(null, 0, null)), 0
-	&try icmp ne i64 &(@rx_guest_run(2, 100, %regs, null, 0, null, null, 0, null, 0, %result)), 0
+	&try icmp ne i64 &(@rx_guest_run(2, 100, %regs, %bounds, null, null, null, 0, null, null, 0, null, 0, %result)), 0
 }
 
 &test "host validation reserves the last interrupt and bounds audio and video" {
@@ -364,6 +408,13 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	~seed: [13 x i64] = zeroinitializer
 	~seed[0] = 4294901760
 	~out: [15 x i64]
+	~layout: [8 x i64] = zeroinitializer
+	~layout[0] = 65536
+	~layout[3] = 131072
+	~layout[6] = 262144
+	%bounds = &addr(~layout[0])
+	~layout[1] = 4096
+	~layout[2] = 4096
 	~pages: [4101 x i8] = zeroinitializer
 	~pages[0] = 16
 	~pages[4] = 1
@@ -374,13 +425,13 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	%map = &addr(~pages[0])
 	%want = &addr(~expected[0])
 	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
-	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %map, 1, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %bounds, &addr(~pages[5]), null, null, 1, null, null, 0, null, 0, %result)), 0
 	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 3
 	~expected[4095] = 77
 	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 0
 	; Reuse the source address with different contents after the final check.
 	~pages[4100] = 78
-	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %map, 1, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %bounds, &addr(~pages[5]), null, null, 1, null, null, 0, null, 0, %result)), 0
 	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 3
 	~expected[4095] = 78
 	&try icmp eq i64 &(@rx_guest_check(%map, 1, %want)), 0
@@ -391,7 +442,57 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	~other[5] = 99
 	~other[4100] = 78
 	%next = &addr(~other[0])
-	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %next, 1, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %bounds, &addr(~other[5]), null, null, 1, null, null, 0, null, 0, %result)), 0
 	~expected[0] = 99
 	&try icmp eq i64 &(@rx_guest_check(%next, 1, %want)), 0
+}
+
+&test "initialized replay restores RW and stack only and the next default call drops both" {
+	; Halt after publishing the initial guest state through the normal check.
+	~wire: %Bytes = &s"\00\00\02\32\00\01"
+	~seed: [13 x i64] = zeroinitializer
+	~seed[0] = 4294901760
+	~out: [15 x i64]
+	~layout: [8 x i64] = zeroinitializer
+	~layout[0] = 65536
+	~layout[1] = 4096
+	~layout[2] = 1
+	~layout[3] = 131072
+	~layout[4] = 4096
+	~layout[5] = 1
+	~layout[6] = 262144
+	~layout[7] = 4096
+	~pages: [12303 x i8] = zeroinitializer
+	~pages[0] = 16
+	~pages[4] = 1
+	~pages[5] = 77
+	~pages[4101] = 32
+	~pages[4105] = 2
+	~pages[4106] = 22
+	~pages[8202] = 64
+	~pages[8206] = 2
+	~pages[12302] = 33
+	~expected: [12288 x i8] = zeroinitializer
+	~expected[0] = 65
+	~expected[4096] = 22
+	~expected[12287] = 33
+	~ro: %Bytes = &s"A"
+	~rw: %Bytes = &s"B"
+	%bounds = &addr(~layout[0])
+	%regs = &addr(~seed[0])
+	%result = &addr(~out[0])
+	%map = &addr(~pages[0])
+	%want = &addr(~expected[0])
+	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %bounds, ~ro/data, ~rw/data, %map, 3, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_restored()), 8192
+	&try icmp eq i64 &(@rx_guest_check(%map, 3, %want)), 0
+	; A partial snapshot must invalidate even a successful prior result.
+	&try icmp ne i64 &(@rx_guest_run(0, 100, %regs, %bounds, ~ro/data, ~rw/data, %map, 2, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_restored()), -1
+	~expected[4096] = 66
+	~expected[12287] = 0
+	&try icmp eq i64 &(@rx_guest_run(0, 100, %regs, %bounds, ~ro/data, ~rw/data, null, 3, null, null, 0, null, 0, %result)), 0
+	&try icmp eq i64 &(@rx_guest_restored()), 0
+	&try icmp eq i64 &(@rx_guest_check(%map, 3, %want)), 0
 }

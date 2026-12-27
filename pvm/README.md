@@ -257,9 +257,19 @@ additional runs, or follows the ordinary tree below. Only successful
 fills through this path cache the older hint. Crossings still preflight
 both pages together.
 
-The four records add 48 bytes to the memory descriptor, bringing it to
-240 bytes on 64-bit targets. Both constructors start with empty hints,
-evicted slots and run records.
+The four records occupy 48 bytes. The descriptor also holds an optional
+pointer to standard regions, bringing it to 248 bytes on 64-bit targets.
+Both page constructors clear that pointer, hints, evicted slots and runs.
+
+The [compiled guest bridge](../verification/pvm/guest.xlls) uses a separate
+[standard region descriptor](regions.xlls). It supplies disjoint page-aligned
+RO, RW and stack ranges separated by guards. Reset borrows immutable module
+data and a disjoint mutable buffer large enough for RW and stack. Both stay
+live through the last capture. Writes initialize a growing RW prefix or
+stack suffix. Reads of untouched bytes use the original data and zero
+padding. Memory operations check the complete field, including accesses
+that span an internal page boundary. Page remapping is invalid in this mode.
+The public Gray Paper program initializer continues to use ordinary pages.
 
 Each slot stores two 32-bit child indices alongside its payload. Empty
 initialization sets the used count to zero without clearing the pool.
