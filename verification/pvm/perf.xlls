@@ -1,0 +1,223 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; PVMBEN01 synthetic interpreter cases, Ragnarök 9f14fa22954fa2b0d755dae2f731d9084982a26a
+; tests/performance/polkavm/src/main.rs. One single-threaded, non-reentrant
+; owner lends disjoint live C buffers. No guest or callback can change mappings.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-pvm:program> { %Program, @program.validate }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Reason::Fault, &Reason::Continue }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write,
+	@memory.load, @llvm.memcpy.p0.p0.i64 }
+&import <rx-pvm:host> { %Reply, @host.run, &Reply::Continue }
+
+%Owner = &struct { program: %Program, ready: i1, halted: i1, ram: %Memory, slots: [128 x %Page] }
+@owner = private global %Owner zeroinitializer
+
+; Retain the validated view until the next prepare. The caller keeps all
+; wire bytes alive and immutable throughout that interval.
+define i64 @rx_perf_prepare(ptr(&const i8) %wire, i64 %len) {
+	~s: ptr(%Owner) = @owner
+	~s[0]/ready = false
+	~s[0]/halted = false
+	; Bound the public validator to the synthetic row size.
+	&if icmp ugt i64 %len, 128 { &ret 1 }
+	; A malformed replacement must never leave the old program runnable.
+	&if %p = @program.validate(&(@slice.from(%wire, %len))) {
+		~s[0]/program = %p
+		~s[0]/ready = true
+		&ret 0
+	}
+	&ret 1
+}
+
+; Match the two public host replies with wrapping 64-bit arithmetic.
+define private void @reply(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~calls, &ref %Reply ~result) {
+	; Call 13 increments A0.
+	&if icmp eq i64 %id, 13 {
+		~regs[7] = add i64 ~regs[7], 1
+	} &else {
+		; Unknown calls retain the host runner's default panic.
+		&if icmp ne i64 %id, 14 { &ret }
+		~regs[8] = add i64 ~regs[8], ~regs[7]
+	}
+	~calls = add i64 ~calls, 1
+	~result = &Reply::Continue
+	&ret
+}
+
+; Two adjacent writable pages alternate with two unmapped pages.
+define private i64 @base(i64 %slot) {
+	%pair = lshr i64 %slot, 1
+	%offset = shl i64 &(and i64 %slot, 1), 12
+	&ret add i64 &(add i64 65536, &(shl i64 %pair, 14)), %offset
+}
+
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+; Restore a fresh descriptor in allocation order. Every accessible byte
+; is overwritten, even in untouched pairs. Zero pages need no seed.
+define private i1 @restore(&ref %Memory ~ram, i64 %pages, ptr(&const i8) %initial) {
+	~i: i64 = 0
+	; Address order gives slot i the address base(i).
+	&while icmp ult i64 ~i, %pages {
+		; Never execute with an incomplete page set.
+		&if @memory.map(~ram, &(@base(~i)), &Access::Write) {} &else %err { &ret false }
+		%dst = &addr(~ram/pages/data[~i]/bytes[0])
+		; Only the first 8192 bytes have row-specific contents.
+		&if icmp ult i64 ~i, 2 {
+			%offset = shl i64 ~i, 12
+			call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(%initial[%offset]), i64 4096, i1 false)
+		} &else {
+			call void @llvm.memset.p0.i64(ptr %dst, i8 33, i64 4096, i1 false)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Restore the entire timed state. Read 13 seed words and publish 15 words
+; only on halt. The first pair borrows 8192 initial bytes when present.
+define i64 @rx_perf_run(ptr(&const i64) %seed, i64 %gas, i64 %pairs,
+		ptr(&const i8) %initial, ptr(i64) %out) {
+	~s: ptr(%Owner) = @owner
+	~s[0]/halted = false
+	; Require a successfully validated live wire.
+	&if icmp eq i1 ~s[0]/ready, false { &ret 1 }
+	; Reject unsupported layouts before computing a page count.
+	&if and i1 &(icmp ugt i64 %pairs, 1), &(icmp ne i64 %pairs, 64) { &ret 2 }
+	~s[0]/ram = @memory.init(&(@slice.from(&addr(~s[0]/slots[0]), 128)))
+	; Rebuild all mappings and holes on each invocation.
+	&if !@restore(~s[0]/ram, &(shl i64 %pairs, 1), %initial) { &ret 3 }
+	~m: %Machine = @machine.init(0, %gas)
+	~i: i64 = 0
+	; Even registers unused by a program are part of its observable state.
+	&while icmp ult i64 ~i, 13 {
+		~m/regs[~i] = %seed[~i]
+		~i = add i64 ~i, 1
+	}
+	~calls: i64 = 0
+	; Up to two 128-byte blocks per iteration, 10000 iterations and a final block.
+	~steps: i64 = 2560128
+	; The public host runner owns guest execution and every continuation.
+	&if %exit = @host.run(~s[0]/program, ~m, ~s[0]/ram, ~steps, @reply, ~calls) {
+		; Reject panic, gas exhaustion and faults before publishing any output.
+		&if icmp ne i8 %exit/reason, &Reason::Halt { &ret 4 }
+		~i = 0
+		; Copy the complete final register file inside the timed call.
+		&while icmp ult i64 ~i, 13 {
+			%out[~i] = ~m/regs[~i]
+			~i = add i64 ~i, 1
+		}
+		%out[13] = %exit/gas
+		%out[14] = ~calls
+		~s[0]/halted = true
+		&ret 0
+	} &else %limit {
+		&ret 5
+	}
+}
+
+; Verify the last halted run outside timing. The expected image covers the
+; first pair only. A memoryless row never dereferences expected.
+define i64 @rx_perf_check(i64 %pairs, ptr(&const i8) %expected) {
+	~s: ptr(%Owner) = @owner
+	; Never certify stale state after a failed run or replacement.
+	&if icmp eq i1 ~s[0]/halted, false { &ret 1 }
+	; Check the shape before computing offsets into the pool.
+	&if icmp ugt i64 %pairs, 64 { &ret 2 }
+	%pages = shl i64 %pairs, 1
+	; The supplied layout must match the last invocation.
+	&if icmp ne i64 ~s[0]/ram/used, %pages { &ret 2 }
+	~i: i64 = 0
+	~value: i64 = 0
+	; Each mapped page has one corresponding hole two pages above it.
+	&while icmp ult i64 ~i, %pages {
+		%address = @base(~i)
+		; Verify both slot identity and write permission independently of bytes.
+		&if icmp ne i64 ~s[0]/slots[~i]/base, %address { &ret 3 }
+		; Read-only mappings must fail even when the guest made no stores.
+		&if icmp ne i8 ~s[0]/slots[~i]/access, &Access::Write { &ret 3 }
+		; Confirm the public lookup reaches this page.
+		&if %hit = @memory.load(~s[0]/ram, %address, 1, ~value) {
+			; The mapped byte must be readable.
+			&if icmp ne i8 %hit/reason, &Reason::Continue { &ret 4 }
+		} &else { &ret 4 }
+		%gap = add i64 %address, 8192
+		; Probe both unmapped pages in each sparse gap.
+		&if %miss = @memory.load(~s[0]/ram, %gap, 1, ~value) {
+			; A panic or readable byte would violate the sparse layout.
+			&if icmp ne i8 %miss/reason, &Reason::Fault { &ret 5 }
+			; Require the precise missing page.
+			&if icmp ne i64 %miss/detail, %gap { &ret 5 }
+		} &else { &ret 5 }
+		~j: i64 = 0
+		; Scan the complete payload including every untouched canary.
+		&while icmp ult i64 ~j, 4096 {
+			~want: i8 = 33
+			; Only pair zero uses the caller's expected image.
+			&if icmp ult i64 ~i, 2 {
+				%offset = add i64 &(shl i64 ~i, 12), ~j
+				~want = %expected[%offset]
+			}
+			; A single differing byte invalidates this sample.
+			&if icmp ne i8 ~s[0]/slots[~i]/bytes[~j], ~want { &ret 6 }
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret 0
+}
+
+&test "prepared host calls wrap, reset and reject stale results" {
+	; ecalli 13, ecalli 14, jump_ind r0.
+	~wire: %Bytes = &s"\00\00\06\0A\0D\0A\0E\32\00\15"
+	~seed: [13 x i64] = zeroinitializer
+	~out: [15 x i64]
+	~seed[0] = 4294901760
+	~seed[7] = 2
+	~seed[8] = -1
+	&try icmp eq i64 &(@rx_perf_prepare(~wire/data, ~wire/len)), 0
+	&try icmp eq i64 &(@rx_perf_run(&addr(~seed[0]), 108, 0, null, &addr(~out[0]))), 0
+	&try icmp eq i64 ~out[7], 3
+	&try icmp eq i64 ~out[8], 2
+	&try icmp eq i64 ~out[13], 7
+	&try icmp eq i64 ~out[14], 2
+	&try icmp eq i64 &(@rx_perf_check(0, null)), 0
+	~seed[7] = -1
+	&try icmp eq i64 &(@rx_perf_run(&addr(~seed[0]), 101, 0, null, &addr(~out[0]))), 0
+	&try icmp eq i64 ~out[7], 0
+	&try icmp eq i64 ~out[8], -1
+	&try icmp eq i64 ~out[13], 0
+	&try icmp eq i64 ~out[14], 2
+	&try icmp ne i64 &(@rx_perf_run(&addr(~seed[0]), 100, 0, null, &addr(~out[0]))), 0
+	&try icmp ne i64 &(@rx_perf_check(0, null)), 0
+	&try icmp ne i64 &(@rx_perf_prepare(~wire/data, 2)), 0
+	&try icmp ne i64 &(@rx_perf_run(&addr(~seed[0]), 101, 0, null, &addr(~out[0]))), 0
+}
+
+&test "sparse mappings and canaries are restored before each invocation" {
+	; A halt leaves the caller's first pair unchanged.
+	~wire: %Bytes = &s"\00\00\02\32\00\01"
+	~seed: [13 x i64] = zeroinitializer
+	~out: [15 x i64]
+	~image: [8192 x i8] = zeroinitializer
+	~image[4095] = 17
+	~image[4096] = 42
+	~seed[0] = 4294901760
+	&try icmp eq i64 &(@rx_perf_prepare(~wire/data, ~wire/len)), 0
+	&try icmp eq i64 &(@rx_perf_run(&addr(~seed[0]), 22, 64, &addr(~image[0]), &addr(~out[0]))), 0
+	&try icmp eq i64 &(@rx_perf_check(64, &addr(~image[0]))), 0
+	~s: ptr(%Owner) = @owner
+	~s[0]/slots[127]/bytes[4095] = 0
+	&try icmp ne i64 &(@rx_perf_check(64, &addr(~image[0]))), 0
+	~image[0] = 11
+	&try icmp eq i64 &(@rx_perf_run(&addr(~seed[0]), 22, 64, &addr(~image[0]), &addr(~out[0]))), 0
+	&try icmp eq i64 &(@rx_perf_check(64, &addr(~image[0]))), 0
+	&try icmp eq i64 &(@rx_perf_run(&addr(~seed[0]), 22, 1, &addr(~image[0]), &addr(~out[0]))), 0
+	&try icmp eq i64 &(@rx_perf_check(1, &addr(~image[0]))), 0
+	~image[4096] = 0
+	&try icmp ne i64 &(@rx_perf_check(1, &addr(~image[0]))), 0
+	&try icmp ne i64 &(@rx_perf_run(&addr(~seed[0]), 22, 2, null, &addr(~out[0]))), 0
+}
