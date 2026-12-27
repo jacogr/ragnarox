@@ -1,0 +1,88 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:machine> {
+	%Machine, %Reason, %Step, %Invocation, %Limit,
+	&Reason::Continue, &Reason::Halt, &Reason::Panic, &Reason::OutOfGas,
+	&Reason::Host, &Reason::Fault, &Limit::Steps, &Limit::Resources,
+	@machine.init, @step.result, @machine.finish
+}
+
+&test "a continuing step leaves the invocation open" {
+	~m: %Machine = @machine.init(5, 6)
+	~m/charged = true
+	%s = @step.result(&Reason::Continue, 0)
+	&try(none) @machine.finish(~m, %s)
+	&try icmp eq i64 ~m/pc, 5
+	&try icmp eq i64 ~m/gas, 6
+	&try icmp eq i1 ~m/charged, true
+}
+
+&test "all thirteen scalar registers start clear and copies are independent" {
+	~m: %Machine = @machine.init(11, -1)
+	&try icmp eq i64 ~m/pc, 11
+	&try icmp eq i64 ~m/gas, -1
+	&try icmp eq i1 ~m/charged, false
+	~n: i64 = 0
+	; Touch the full register bank before taking a snapshot.
+	&while icmp ult i64 ~n, 13 {
+		&try icmp eq i64 ~m/regs[~n], 0
+		~m/regs[~n] = add i64 ~n, 5
+		~n = add i64 ~n, 1
+	}
+	~copy: %Machine = ~m
+	~copy/regs[12] = 77
+	~copy/pc = 8
+	~copy/gas = 9
+	~copy/charged = true
+	~m/regs[0] = 42
+	&try icmp eq i64 ~copy/regs[0], 5
+	&try icmp eq i64 ~m/regs[12], 17
+	&try icmp eq i64 ~m/pc, 11
+	&try icmp eq i64 ~m/gas, -1
+	&try icmp eq i1 ~m/charged, false
+	~other: %Machine = @machine.init(0, 0)
+	&try icmp eq i64 ~other/regs[0], 0
+	&try icmp eq i64 ~other/regs[12], 0
+}
+
+; Match the observable tuple and the mutable state after outer Psi returns.
+define private i1 @exit.check(%Reason %reason, i64 %detail, i64 %pc, i1 %charged) {
+	~m: %Machine = @machine.init(13, -3)
+	~m/regs[7] = 42
+	~m/charged = icmp ne i8 %reason, &Reason::OutOfGas
+	%s = @step.result(%reason, %detail)
+	; Every interrupt or terminal exit produces an invocation result.
+	&if %exit = @machine.finish(~m, %s) {
+		&try icmp eq i8 %exit/reason, %reason
+		&try icmp eq i64 %exit/detail, %detail
+		&try icmp eq i64 %exit/gas, -3
+		&try icmp eq i64 %exit/pc, %pc
+		&try icmp eq i1 %exit/charged, %charged
+		&try icmp eq i64 ~m/pc, %pc
+		&try icmp eq i1 ~m/charged, %charged
+		&try icmp eq i64 ~m/gas, -3
+		&ret icmp eq i64 ~m/regs[7], 42
+	}
+	&ret false
+}
+
+&test "terminal exits reset PC and charge while suspensions retain retry state" {
+	&try @exit.check(&Reason::Halt, 0, 0, false)
+	&try @exit.check(&Reason::Panic, 0, 0, false)
+	&try @exit.check(&Reason::OutOfGas, 0, 13, false)
+	&try @exit.check(&Reason::Fault, 4294963200, 13, true)
+	&try @exit.check(&Reason::Host, -1, 13, true)
+	%panic = @step.result(&Reason::Panic, 99)
+	&try icmp eq i64 %panic/detail, 0
+}
+
+; Exercise runner error propagation without manufacturing a protocol exit.
+define private !(%Limit)%Invocation @refuse(%Limit %limit) {
+	&ret(failure) %limit
+}
+
+&test "local limits are typed failures outside the guest exit set" {
+	&try(failure = &Limit::Steps) @refuse(&Limit::Steps)
+	&try(failure = &Limit::Resources) @refuse(&Limit::Resources)
+}
