@@ -1,0 +1,130 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "empty borrowed buffers accept only the zero-width zero" {
+	~r: %Reader = zeroinitializer
+	~w: %Writer = zeroinitializer
+	&try(success = 0) @fixed.read(~r, 0)
+	&try @fixed.write(~w, 0, 0)
+	&try(none) @fixed.read(~r, 1)
+	&try !@fixed.write(~w, 1, 0)
+	&try !@fixed.write(~w, 0, 1)
+	&try icmp eq i64 ~r/pos, 0
+	&try icmp eq i64 ~w/pos, 0
+}
+
+; Each literal includes guards. Decode directly from the literal and compare
+; the entire encoded destination against it independently.
+define private i1 @vector(i64 %width, i64 %value, %Bytes %expected) {
+	~r: %Reader = @reader.from(%expected)
+	~r/pos = 1
+	&if %got = @fixed.read(~r, %width) {
+		&try icmp eq i64 %got, %value
+	} &else { &ret false }
+	%end = add i64 %width, 1
+	&try icmp eq i64 ~r/pos, %end
+
+	~buf: [10 x i8] = c"\AA\BB\BB\BB\BB\BB\BB\BB\BB\BB"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %expected/len)))
+	~w/pos = 1
+	&try @fixed.write(~w, %width, %value)
+	&try icmp eq i64 ~w/pos, %end
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), %expected/len)
+	&ret @str.equal(%actual, %expected)
+}
+
+&test "little-endian fields at an unaligned offset" {
+	&try @vector(0, 0, &s"\AA\BB")
+	&try @vector(1, u0x80, &s"\AA\80\BB")
+	&try @vector(2, u0x0123, &s"\AA\23\01\BB")
+	&try @vector(3, u0xFEDCBA, &s"\AA\BA\DC\FE\BB")
+	&try @vector(4, u0x00123456, &s"\AA\56\34\12\00\BB")
+	&try @vector(5, u0x8070605040, &s"\AA\40\50\60\70\80\BB")
+	&try @vector(6, u0xA1B2C3D4E5F6, &s"\AA\F6\E5\D4\C3\B2\A1\BB")
+	&try @vector(7, u0x01020304050607, &s"\AA\07\06\05\04\03\02\01\BB")
+	&try @vector(8, u0xFEDCBA9876543210, &s"\AA\10\32\54\76\98\BA\DC\FE\BB")
+}
+
+&test "maximum value at each positive width" {
+	&try @vector(1, u0xFF, &s"\AA\FF\BB")
+	&try @vector(2, u0xFFFF, &s"\AA\FF\FF\BB")
+	&try @vector(3, u0xFFFFFF, &s"\AA\FF\FF\FF\BB")
+	&try @vector(4, u0xFFFFFFFF, &s"\AA\FF\FF\FF\FF\BB")
+	&try @vector(5, u0xFFFFFFFFFF, &s"\AA\FF\FF\FF\FF\FF\BB")
+	&try @vector(6, u0xFFFFFFFFFFFF, &s"\AA\FF\FF\FF\FF\FF\FF\BB")
+	&try @vector(7, u0xFFFFFFFFFFFFFF, &s"\AA\FF\FF\FF\FF\FF\FF\FF\BB")
+	&try @vector(8, -1, &s"\AA\FF\FF\FF\FF\FF\FF\FF\FF\BB")
+	&try @vector(8, 0, &s"\AA\00\00\00\00\00\00\00\00\BB")
+}
+
+; Inspect even the storage beyond the advertised capacity after rejection.
+define private i1 @reject.write(i64 %len, i64 %pos, i64 %width, i64 %value) {
+	~buf: [10 x i8] = c"abcdefghij"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), %len)))
+	~w/pos = %pos
+	&try !@fixed.write(~w, %width, %value)
+	&try icmp eq i64 ~w/pos, %pos
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 10)
+	&ret @str.equal(%actual, &s"abcdefghij")
+}
+
+define private i1 @reject.both(i64 %len, i64 %pos, i64 %width) {
+	~r: %Reader = @reader.from(&s"abcdefghij")
+	~r/bytes/len = %len
+	~r/pos = %pos
+	&if %got = @fixed.read(~r, %width) { &ret false }
+	&try icmp eq i64 ~r/pos, %pos
+	&ret @reject.write(%len, %pos, %width, 0)
+}
+
+&test "first out-of-domain values fail even with spare capacity" {
+	~width: i64 = 0
+	~limit: i64 = 1
+	&while icmp ult i64 ~width, 8 {
+		&try @reject.write(10, 1, ~width, ~limit)
+		~limit = shl i64 ~limit, 8
+		~width = add i64 ~width, 1
+	}
+}
+
+&test "every short prefix fails before consuming or writing bytes" {
+	~width: i64 = 1
+	&while icmp ule i64 ~width, 8 {
+		~len: i64 = 1
+		&while icmp ule i64 ~len, ~width {
+			&try @reject.both(~len, 1, ~width)
+			~len = add i64 ~len, 1
+		}
+		~width = add i64 ~width, 1
+	}
+}
+
+&test "unsupported widths and invalid positions cannot wrap" {
+	&try @reject.both(10, 1, 9)
+	&try @reject.both(10, 1, -1)
+	&try @reject.both(4, 5, 0)
+	&try @reject.both(4, 5, 1)
+	&try @reject.both(4, -1, 1)
+}
+
+&test "adjacent fields compose through exact end" {
+	~buf: [5 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 5)))
+	&try @fixed.write(~w, 2, u0x1234)
+	&try @fixed.write(~w, 3, u0xABCD00)
+	&try @fixed.write(~w, 0, 0)
+	&try icmp eq i64 ~w/pos, 5
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 5)
+	&try @str.equal(%actual, &s"\34\12\00\CD\AB")
+	~r: %Reader = @reader.from(%actual)
+	&try(success = u0x1234) @fixed.read(~r, 2)
+	&try(success = u0xABCD00) @fixed.read(~r, 3)
+	&try(success = 0) @fixed.read(~r, 0)
+	&try icmp eq i64 ~r/pos, 5
+}
