@@ -97,6 +97,11 @@ cold and first measured reused pair. The [bridge](guest.xlls) also checks
 the page order and permissions against the module map. Final comparisons
 include all mapped bytes, including untouched data and stack padding.
 
+The synthetic bridge uses the inline PC map. The compiled guest bridge
+supplies a separate 4 MiB workspace and requires an exact map at admission.
+Both bridges reject results if any invocation since admission used checked
+fallback. This includes exhaustion of the 131,071 handler slots.
+
 Ragnaröx reserves a fixed 64 MiB writable buffer and grows residency in
 4 KiB increments. PolkaVM manages vector capacity and stack growth.
 Both interpreters select scalar memory handlers when preparing a block.
@@ -130,8 +135,10 @@ It takes no inputs. One Linux x86-64 job builds `986cc49` (#152), `76cfaa3`
 (#153) and `00e037e` (#158) in order with the same toolchain and pinned
 PolkaVM. The `pvm` and `codecs` trees in #152 and #156 are identical. Each build
 runs the complete checked guest suite in a fresh process. Only the DOOM
-initialization samples enter the timing report. The shared harness and
-vendor revisions must still match the three commits.
+initialization samples enter the timing report. Each revision supplies its
+historical `guest.xlls` bridge, which must be identical across the three
+commits. The Rust driver, guest preparation script and vendor revisions
+must still match the current checkout.
 
 The artifact includes a summary, raw paired CPU and elapsed nanoseconds,
 input hashes, toolchain details and linked disassembly. Addresses are ELF

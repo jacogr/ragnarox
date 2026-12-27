@@ -124,20 +124,25 @@ def main():
     for revision in REVISIONS:
         # Keep the verified driver, dependency pins and vendor trees common to all builds.
         subprocess.run(["git", "diff", "--exit-code", "--quiet", revision, "HEAD", "--",
-                        "vendor", "verification/pvm/guest.xlls", "verification/pvm/reference",
+                        "vendor", "verification/pvm/reference",
                         "verification/pvm/guests.py"], check=True)
+        # These historical interpreters share the bridge before external PC storage.
+        bridge = "verification/pvm/guest.xlls"
+        subprocess.run(["git", "diff", "--exit-code", "--quiet", REVISIONS[0], revision,
+                        "--", bridge], check=True)
         folder = OUT / revision[:7]
         folder.mkdir()
-        archive = subprocess.check_output(["git", "archive", revision, "pvm", "codecs"])
+        archive = subprocess.check_output(["git", "archive", revision, "pvm", "codecs", bridge])
         subprocess.run(["tar", "-xf", "-"], cwd=folder, input=archive, check=True)
         # Resolve the original import roots without copying the shared dependencies.
-        for shared in ("verification", "vendor"):
-            (folder / shared).symlink_to(ROOT / shared, target_is_directory=True)
+        (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+        here = folder / "verification/pvm"
+        (here / "reference").symlink_to(bench.HERE / "reference", target_is_directory=True)
         # Recheck the same cached fixtures on each pass through the guest driver.
         if data["builds"]:
             shutil.copytree(OUT / REVISIONS[0][:7] / "guests", folder / "guests")
         with chdir(folder):
-            measured = guests.measure(compiler, bench.HERE, folder, POLKAVM)
+            measured = guests.measure(compiler, here, folder, POLKAVM)
             binary = folder / "target/release/examples/guests"
             addresses = layout(compiler, folder, binary)
         samples = {key: {"doom-init": cases["doom-init"]} for key, cases in measured["rounds"][0].items()}

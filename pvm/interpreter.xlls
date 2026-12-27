@@ -3,6 +3,8 @@
 
 ; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
 ; The caller exclusively owns the machine, RAM pool and remaining step count.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <rx-pvm:regions> { @llvm.memset.p0.i64 }
 &import <rx-pvm:machine> {
 	%Machine, %Reason, %Step, %Invocation, %Limit, @step.result, @machine.finish,
 	&Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
@@ -80,9 +82,6 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; this instruction has not been used for an uncharged entry yet.
 %DecodedSlot = &struct { pc: i64, price: i64, ins: %Instruction }
 %Decoded = &struct { valid: i64, slots: [16 x %DecodedSlot] }
-; A directory replacement never moves a live block. Keep one previous
-; index plus one so two colliding PCs can reuse both decoded runs.
-%Directory = &struct { pc: i64, index: i32, previous: i32 }
 ; Each index addresses a handler, its 16-byte arguments and separate PC
 ; metadata. Only conditional branches reuse the high word of X for a link.
 %Args = &struct { x: i64, y: i32, op: i8, a: i8, b: i8, d: i8 }
@@ -98,7 +97,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Handler = &alias ptr(%Target (&ref %Thread, %Target))
 %Table = &struct {
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args), jumps: ptr(i64),
-	directory: ptr(%Directory), used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo),
+	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
+	used: ptr(i64), handlers: ptr(%Handler), entries: ptr(%CellInfo),
 	standard: ptr(i1)
 }
 ; Keep the live register file at the frame base for indexed access.
@@ -112,14 +112,12 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; one runner and keep the validated program bytes immutable until rebind.
 %Prepared = &struct {
 	program: %Program, prices: %BlockPrices,
-	valid: [2048 x i64], slots: [131072 x %Directory], jumps: [256 x i64],
+	offsets: [524288 x i32], workspace: %Slice(i32), jumps: [256 x i64],
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
-	standard: i1
+	standard: i1, mapped: i1, fallback: i1
 }
 
-; Bind a validated program without reading any old owner state. Clear only
-; validity words addressable by this code. Fetch rejects out-of-range PCs
-; before touching the bitmap, including after a long-to-short replacement.
+; Forget all published offsets and external storage without reading old state.
 define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/program = %program
 	~owner/used = 0
@@ -127,27 +125,41 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/prices = zeroinitializer
 	; Zero cannot name a successful dynamic address, even for target PC zero.
 	~owner/jumps = zeroinitializer
-	%len = %program/frame/code/len
-	%used = select i1 &(icmp ult i64 %len, 131072), i64 %len, i64 131072
-	%words = lshr i64 &(add i64 %used, 63), 6
-	~word: i64 = 0
-	; Leave payloads untouched until a successful decode fills a slot.
-	&while icmp ult i64 ~word, %words {
-		~owner/valid[~word] = 0
-		~word = add i64 ~word, 1
-	}
+	~owner/workspace = zeroinitializer
+	~owner/mapped = false
+	~owner/fallback = false
 	&ret
+}
+
+; Always bind the new program. False retains the ordinary inline policy.
+; Lend the accepted writable range exclusively through the last invocation.
+define i1 @prepared.init.with_map(&ref %Prepared ~owner, %Program %program, %Slice(i32) %words) {
+	@prepared.init(~owner, %program)
+	; Never project a missing workspace, even with an invalid nonzero length.
+	&if icmp eq ptr %words/data, null { &ret false }
+	%count = add i64 %program/frame/code/len, 1
+	; Borrow only the exact prefix. A short workspace stays with the caller.
+	&if %view = @slice.sub(%words, 0, %count) {
+		~owner/workspace = %view
+		&ret true
+	}
+	&ret false
 }
 
 ; Build short-lived views rather than storing self-pointers in the owner.
 define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
-	~view/valid = &addr(~owner/valid[0])
+	~view/mapped = &addr(~owner/mapped)
+	~view/fallback = &addr(~owner/fallback)
+	~view/offsets = ~owner/workspace/data
+	; The inline map also reserves one word past the last code byte.
+	&if and i1 &(icmp eq ptr ~view/offsets, null), &(icmp ult i64 ~owner/program/frame/code/len, 524288) {
+		~view/offsets = &addr(~owner/offsets[0])
+	}
 	~view/handlers = &addr(~owner/handlers[0])
 	~view/standard = &addr(~owner/standard)
 	~view/entries = &addr(~owner/entries[0])
 	~view/hot = &addr(~owner/cells[0])
-	~view/directory = &addr(~owner/slots[0])
 	~view/used = &addr(~owner/used)
 	~view/jumps = &addr(~owner/jumps[0])
 	&ret ~view
@@ -898,54 +910,28 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Args ~s,
 	&ret false
 }
 
-; Install an exact directory mapping only after its complete block fits.
-define private void @thread.publish(%Table %table, i64 %cell) {
-	%at = zext i32 %table/entries[%cell]/pc to i64
-	%index = and i64 %at, 131071
-	%word = lshr i64 %index, 6
-	%bit = shl i64 1, &(and i64 %index, 63)
-	%valid = %table/valid[%word]
-	%dir = &addr(%table/directory[%index])
-	~previous: i32 = 0
-	; Never read an unpublished directory payload.
-	&if icmp ne i64 &(and i64 %valid, %bit), 0 {
-		~previous = add i32 %dir[0]/index, 1
-	}
-	%dir[0]/previous = ~previous
-	%dir[0]/index = trunc i64 %cell to i32
-	%dir[0]/pc = %at
-	%table/valid[%word] = or i64 %valid, %bit
-	&ret
-}
-
-; Materialize the containing block on first use. Interior entry selects
-; the requested instruction without executing or charging its prefix twice.
-define private ?%Target @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) {
-	; An unmarked PC can never publish a directory entry.
-	&if !@program.entry(~p, %pc) { &ret(none) }
+; Prepare a validated block start. No map word is visible before the
+; complete block fits, including when a later smaller reservation succeeds.
+define private i1 @thread.prepare(&const %Program ~p, i64 %start, %Table %table) {
 	%header = %table/used[0]
 	; A complete block always needs a debit and at least one operation.
-	&if icmp uge i64 %header, 131070 { &ret(none) }
+	&if icmp uge i64 %header, 131070 { &ret false }
 	%first = add i64 %header, 1
-	%start = @block.start(~p, %pc)
 	~at: i64 = %start
 	~cell: i64 = %first
-	~entry: i64 = %first
 	~meter: %BlockMeter
 	@gas.begin(~meter)
 	; Decode into unpublished storage. A failed reservation leaves every
 	; live index and the cursor unchanged for a later smaller block.
 	&while true {
 		; The checked interpreter handles blocks larger than the free space.
-		&if icmp uge i64 ~cell, 131071 { &ret(none) }
+		&if icmp uge i64 ~cell, 131071 { &ret false }
 		%slot = &addr(%table/hot[~cell])
 		%ok = call i1 @thread.fill(ptr &addr(~p), i64 ~at, ptr %slot,
 			ptr &addr(%table/entries[~cell]), ptr &addr(%table/handlers[~cell]),
 			ptr &addr(~meter), i1 %table/standard[0])
 		; Every instruction reached from a validated block start is marked.
 		&if icmp eq i1 %ok, false { unreachable }
-		; A suffix resume must retain its exact starting instruction.
-		&if icmp eq i64 ~at, %pc { ~entry = ~cell }
 		%table/entries[~cell]/debit = trunc i64 %header to i32
 		~at = zext i32 %table/entries[~cell]/next to i64
 		~cell = add i64 ~cell, 1
@@ -958,46 +944,63 @@ define private ?%Target @thread.prepare(&const %Program ~p, i64 %pc, %Table %tab
 	%table/hot[%header]/x = %price/gas
 	%table/entries[%header]/pc = trunc i64 %start to i32
 	%table/used[0] = ~cell
-	~i: i64 = %first
-	; Publish every marked PC, including legal interior resume points.
+	; Initialize exactly code_len + 1 words on the first successful insertion.
+	&if icmp eq i1 %table/mapped[0], false {
+		%bytes = shl i64 &(add i64 ~p/frame/code/len, 1), 2
+		call void @llvm.memset.p0.i64(ptr %table/offsets, i8 0, i64 %bytes, i1 false)
+		%table/mapped[0] = true
+	}
+	; Reserve zero for absence. Only the block start names a debit handler.
+	%tagged = or i32 &(trunc i64 %header to i32), 2147483648
+	%table/offsets[%start] = add i32 %tagged, 1
+	~i: i64 = add i64 %first, 1
+	; Interior PCs name operations directly and cannot be jump targets.
 	&while icmp ult i64 ~i, ~cell {
-		@thread.publish(%table, ~i)
+		%pc = zext i32 %table/entries[~i]/pc to i64
+		%table/offsets[%pc] = add i32 &(trunc i64 ~i to i32), 1
 		~i = add i64 ~i, 1
 	}
-	; The complete published block fits below the arena bound.
-	&ret trunc i64 ~entry to i32
+	&ret true
 }
 
-; Direct callers can supply arbitrary PCs. Check bounds before narrowing
-; or consulting any bitmap word, including after a shorter rebind.
-define private ?%Target @thread.fetch(&const %Program ~p, i64 %pc, %Table %table) {
-	; A wide PC cannot alias a validated cell.
+; Arbitrary entry may resume any marked instruction. Return the tagged
+; offset so a paid retry can skip a debit without inspecting its handler.
+define private ?i32 @thread.fetch(&const %Program ~p, i64 %pc, %Table %table) {
+	; Check wide caller PCs before indexing, even on a warm map.
 	&if icmp uge i64 %pc, ~p/frame/code/len { &ret(none) }
-	%index = and i64 %pc, 131071
-	%word = lshr i64 %index, 6
-	%bit = shl i64 1, &(and i64 %index, 63)
-	%dir = &addr(%table/directory[%index])
-	; Only a published slot can be used by an arbitrary caller.
-	&if icmp ne i64 &(and i64 %table/valid[%word], %bit), 0 {
-		; Compare the full PC even at slot zero.
-		&if icmp eq i64 %dir[0]/pc, %pc {
-			&ret %dir[0]/index
-		}
-		%previous = %dir[0]/previous
-		; A colliding block can be promoted without decoding it again.
-		&if icmp ne i32 %previous, 0 {
-			%cell = sub i32 %previous, 1
-			; Only the exact validated entry can replace the current tag.
-			&if icmp eq i64 &(zext i32 %table/entries[&(zext i32 %cell to i64)]/pc to i64), %pc {
-				%dir[0]/previous = add i32 %dir[0]/index, 1
-				%dir[0]/index = %cell
-				%dir[0]/pc = %pc
-				&ret %cell
-			}
-		}
+	; Code larger than the available workspace uses checked execution.
+	&if icmp eq ptr %table/offsets, null { &ret(none) }
+	; No word belongs to this binding until the first block is published.
+	&if %table/mapped[0] {
+		%word = %table/offsets[%pc]
+		; Subtract the empty encoding bias before testing the legal bit.
+		&if icmp ne i32 %word, 0 { &ret sub i32 %word, 1 }
 	}
-	%prepared = &try @thread.prepare(~p, %pc, %table)
-	&ret %prepared
+	; An operand cannot cause preparation of its enclosing block.
+	&if !@program.entry(~p, %pc) { &ret(none) }
+	; Failed reservations leave the previous map intact.
+	&if !@thread.prepare(~p, &(@block.start(~p, %pc)), %table) { &ret(none) }
+	&ret sub i32 %table/offsets[%pc], 1
+}
+
+; Direct jumps, validated fallthrough and dynamic transfers require a
+; legal block start. A cold target needs no enclosing-block search.
+define private ?%Target @thread.target(&const %Program ~p, i64 %pc, %Table %table) {
+	; A live transfer always originates in a published block.
+	&if icmp uge i64 %pc, ~p/frame/code/len { &ret(none) }
+	%word = %table/offsets[%pc]
+	; Resolve an existing destination only when its legal bit is set.
+	&if icmp ne i32 %word, 0 {
+		%tagged = sub i32 %word, 1
+		; An arbitrary resume point cannot be promoted to a legal target.
+		&if icmp sge i32 %tagged, 0 { &ret(none) }
+		&ret and i32 %tagged, 2147483647
+	}
+	; Check the JamV1 mask and predecessor on a miss.
+	&if !@program.block(~p, %pc) { &ret(none) }
+	; A full arena must pause at the destination before checked execution.
+	&if !@thread.prepare(~p, %pc, %table) { &ret(none) }
+	&ret and i32 &(sub i32 %table/offsets[%pc], 1), 2147483647
 }
 
 ; Checked control consumes execution operands only. Operand widths
@@ -1022,12 +1025,6 @@ define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 	ret i32 &Dispatch::Exit
 }
 
-; A checked jump always lands on the first operation after its charge
-; handler. Interior public entries use the directory and explicit header.
-define private %Target @thread.enter(%Target %cell) {
-	&ret sub i32 %cell, 1
-}
-
 ; Resolve only the requested edge. The source operation has already run,
 ; including any write to the register used for a dynamic address.
 define private %Target @thread.link(&ref %Thread ~t, %Target %pos, %Target %edge) noinline {
@@ -1042,9 +1039,8 @@ define private %Target @thread.link(&ref %Thread ~t, %Target %pos, %Target %edge
 	%pc = zext i32 %dest to i64
 	; No preparation or charge is permitted at the budget boundary.
 	&if icmp ne i64 ~t/remaining, 0 {
-		; Only a stable published operation can be linked.
-		&if %cell = @thread.fetch(~t/program[0], %pc, ~t/table) {
-			%header = @thread.enter(%cell)
+		; Only a stable published debit can be linked.
+		&if %header = @thread.target(~t/program[0], %pc, ~t/table) {
 			%a = &addr(~t/table/hot[%pos])
 			; Direct transfers need only the single published link in Y.
 			&if !%branch {
@@ -1090,12 +1086,15 @@ define private %Target @thread.debit(&ref %Thread ~t, %Target %pos) {
 }
 
 ; Resolve arbitrary public entry without redirecting natural transfers.
-define private ?%Target @thread.start(&ref %Machine ~m, %Table %table, %Target %first) {
-	; A paid retry resumes at the requested operation.
+define private ?%Target @thread.start(&ref %Machine ~m, %Table %table, i32 %tagged) {
+	%first = and i32 %tagged, 2147483647
+	; A paid block start retries its first operation without paying twice.
+	&if icmp slt i32 %tagged, 0 {
+		&ret add i32 %first, &(zext i1 ~m/charged to i32)
+	}
+	; Paid interior retries already name their operation.
 	&if ~m/charged { &ret %first }
-	%header = %table/entries[%first]/debit
-	; Block starts use the same charge handler as checked jumps.
-	&if icmp eq i32 %first, &(add i32 %header, 1) { &ret %header }
+	%header = %table/entries[&(zext i32 %first to i64)]/debit
 	; A fresh interior entry pays the full price without running the prefix.
 	&if !@thread.pay(~m, %table/hot[%header]/x) { &ret(none) }
 	&ret %first
@@ -1170,6 +1169,7 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t,
 		} &else {
 			~remaining = add i64 ~remaining, 1
 			~t/checked = true
+			~t/table/fallback[0] = true
 			%checked = &try @thread.fallback(~t, ~remaining, ~prices)
 			&ret %checked
 		}
@@ -1731,10 +1731,10 @@ define private %Target @thread.resolve(&ref %Thread ~t, i64 %address, %Target %p
 		; A last-step jump sets the guest PC but cannot prepare the target.
 		&if icmp ne i64 ~t/remaining, 0 {
 			; Keep the old mapping if the full arena requires checked execution.
-			&if %cell = @thread.fetch(~t/program[0], ~t/machine/pc, ~t/table) {
+			&if %cell = @thread.target(~t/program[0], ~t/machine/pc, ~t/table) {
 				%index = and i64 &(lshr i64 %address, 1), 255
 				~t/table/jumps[%index] = or i64 &(shl i64 %address, 32), &(zext i32 %cell to i64)
-				&ret @thread.enter(%cell)
+				&ret %cell
 			}
 		}
 		~t/machine/charged = false
@@ -1754,7 +1754,7 @@ define private %Target @thread.transfer(&ref %Thread ~t, i64 %sum) alwaysinline 
 	; budget before fetching or publishing a new cell.
 	&if and i1 %match, &(icmp ne i64 %address, 0) {
 		%cell = trunc i64 %word to i32
-		&ret @thread.enter(%cell)
+		&ret %cell
 	}
 	; Only a miss needs the address after this handler returns.
 	~t/detail = %address
