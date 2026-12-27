@@ -9,10 +9,13 @@
 &import <lib:slice> { %Bytes }
 
 %BlockGas = &struct { cycles: i64, gas: i64 }
-%Phase = &enum i8 { Decoding, Waiting, Executing, Finished }
-%Entry = &struct { phase: %Phase, left: i8, deps: i32, units: %Units }
+; Zeroed slots start Empty. Retired slots stay Finished until overwritten.
+; Neither state can count down or release resources.
+%Phase = &enum i8 { Empty, Decoding, Waiting, Executing, Finished }
 %Pipeline = &struct {
-	free: %Units, head: i64, count: i64, writer: [13 x i64], entries: [32 x %Entry]
+	free: %Units, head: i64, count: i64, writer: [13 x i64],
+	deps: [32 x i32], phase: [32 x %Phase], left: [32 x i8],
+	alu: [32 x i8], loads: [32 x i8], stores: [32 x i8], mul: [32 x i8], div: [32 x i8]
 }
 
 declare i32 @llvm.cttz.i32(i32, i1)
@@ -51,21 +54,25 @@ define private void @decode(&ref %Pipeline ~p, %Cost %cost, i1 %move) {
 	; A forwarded move never occupies a reorder buffer entry.
 	&if %move { &ret }
 	%tail = @slot(%sequence)
-	~p/entries[%tail]/phase = &Phase::Decoding
-	~p/entries[%tail]/left = %cost/cycles
-	~p/entries[%tail]/deps = ~deps
-	~p/entries[%tail]/units = %cost/units
+	~p/phase[%tail] = &Phase::Decoding
+	~p/left[%tail] = %cost/cycles
+	~p/deps[%tail] = ~deps
+	~p/alu[%tail] = %cost/units/alu
+	~p/loads[%tail] = %cost/units/loads
+	~p/stores[%tail] = %cost/units/stores
+	~p/mul[%tail] = %cost/units/mul
+	~p/div[%tail] = %cost/units/div
 	~p/count = add i64 ~p/count, 1
 	&ret
 }
 
 ; All five resources must fit simultaneously.
-define private i1 @fits(%Units %need, %Units %free) {
-	&try icmp ule i8 %need/alu, %free/alu
-	&try icmp ule i8 %need/loads, %free/loads
-	&try icmp ule i8 %need/stores, %free/stores
-	&try icmp ule i8 %need/mul, %free/mul
-	&ret icmp ule i8 %need/div, %free/div
+define private i1 @fits(&const %Pipeline ~p, i64 %slot) {
+	&try icmp ule i8 ~p/alu[%slot], ~p/free/alu
+	&try icmp ule i8 ~p/loads[%slot], ~p/free/loads
+	&try icmp ule i8 ~p/stores[%slot], ~p/free/stores
+	&try icmp ule i8 ~p/mul[%slot], ~p/free/mul
+	&ret icmp ule i8 ~p/div[%slot], ~p/free/div
 }
 
 ; Start up to five oldest eligible instructions. Starting only reduces
@@ -81,22 +88,22 @@ define private i1 @issue(&ref %Pipeline ~p) {
 	&while icmp ult i64 ~j, ~p/count {
 		%slot = @slot(&(add i64 ~p/head, ~j))
 		; Producers unblock consumers at zero cycles, before retirement.
-		&if icmp ne i8 ~p/entries[%slot]/left, 0 {
+		&if icmp ne i8 ~p/left[%slot], 0 {
 			%bit = shl i32 1, &(trunc i64 %slot to i32)
 			~busy = or i32 ~busy, %bit
 		}
-		%waiting = icmp eq i8 ~p/entries[%slot]/phase, &Phase::Waiting
-		%ready = icmp eq i32 &(and i32 ~p/entries[%slot]/deps, ~busy), 0
+		%waiting = icmp eq i8 ~p/phase[%slot], &Phase::Waiting
+		%ready = icmp eq i32 &(and i32 ~p/deps[%slot], ~busy), 0
 		; Newly decoded and already running instructions cannot start.
 		&if and i1 %waiting, %ready {
 			; A blocked resource does not prevent younger instructions issuing.
-			&if @fits(~p/entries[%slot]/units, ~p/free) {
-				~p/free/alu = sub i8 ~p/free/alu, ~p/entries[%slot]/units/alu
-				~p/free/loads = sub i8 ~p/free/loads, ~p/entries[%slot]/units/loads
-				~p/free/stores = sub i8 ~p/free/stores, ~p/entries[%slot]/units/stores
-				~p/free/mul = sub i8 ~p/free/mul, ~p/entries[%slot]/units/mul
-				~p/free/div = sub i8 ~p/free/div, ~p/entries[%slot]/units/div
-				~p/entries[%slot]/phase = &Phase::Executing
+			&if @fits(~p, %slot) {
+				~p/free/alu = sub i8 ~p/free/alu, ~p/alu[%slot]
+				~p/free/loads = sub i8 ~p/free/loads, ~p/loads[%slot]
+				~p/free/stores = sub i8 ~p/free/stores, ~p/stores[%slot]
+				~p/free/mul = sub i8 ~p/free/mul, ~p/mul[%slot]
+				~p/free/div = sub i8 ~p/free/div, ~p/div[%slot]
+				~p/phase[%slot] = &Phase::Executing
 				~started = add i8 ~started, 1
 				; The start budget is independent of available resources.
 				&if icmp eq i8 ~started, 5 { &break }
@@ -114,7 +121,7 @@ define private i64 @idle(&ref %Pipeline ~p) {
 	; An empty buffer has no countdown to advance.
 	&if icmp eq i64 ~p/count, 0 { &ret 0 }
 	; A finished head must vacate its slot before the next decode.
-	&if icmp eq i8 ~p/entries[&(@slot(~p/head))]/phase, &Phase::Finished { &ret 0 }
+	&if icmp eq i8 ~p/phase[&(@slot(~p/head))], &Phase::Finished { &ret 0 }
 	~minimum: i64 = 256
 	~i: i64 = 0
 	; An idle decode leaves no Decoding entries from this cycle. The
@@ -122,8 +129,8 @@ define private i64 @idle(&ref %Pipeline ~p) {
 	&while icmp ult i64 ~i, ~p/count {
 		%slot = @slot(&(add i64 ~p/head, ~i))
 		; Only executing entries can count down without issuing first.
-		&if icmp eq i8 ~p/entries[%slot]/phase, &Phase::Executing {
-			%left = zext i8 ~p/entries[%slot]/left to i64
+		&if icmp eq i8 ~p/phase[%slot], &Phase::Executing {
+			%left = zext i8 ~p/left[%slot] to i64
 			; Finish and release events must run on the next ordinary tick.
 			&if icmp ule i64 %left, 1 { &ret 0 }
 			~minimum = select i1 &(icmp ult i64 %left, ~minimum), i64 %left, i64 ~minimum
@@ -139,36 +146,49 @@ define private i64 @idle(&ref %Pipeline ~p) {
 	&while icmp ult i64 ~i, ~p/count {
 		%running = @slot(&(add i64 ~p/head, ~i))
 		; All executing counters remain positive, including simultaneous minima.
-		&if icmp eq i8 ~p/entries[%running]/phase, &Phase::Executing {
-			~p/entries[%running]/left = sub i8 ~p/entries[%running]/left, &(trunc i64 %skip to i8)
+		&if icmp eq i8 ~p/phase[%running], &Phase::Executing {
+			~p/left[%running] = sub i8 ~p/left[%running], &(trunc i64 %skip to i8)
 		}
 		~i = add i64 ~i, 1
 	}
 	&ret %skip
 }
 
-; Advance one survivor. Waiting and already finished entries stay unchanged.
-define private void @advance(&ref %Units ~free, &ref %Entry ~e) {
-	; Decoded instructions can first issue next cycle.
-	&if icmp eq i8 ~e/phase, &Phase::Decoding { ~e/phase = &Phase::Waiting }
-	; Only executing entries count down.
-	&if icmp eq i8 ~e/phase, &Phase::Executing {
-		; Release units on the transition from one to zero cycles.
-		&if icmp eq i8 ~e/left, 1 {
-			~free/alu = add i8 ~free/alu, ~e/units/alu
-			~free/loads = add i8 ~free/loads, ~e/units/loads
-			~free/stores = add i8 ~free/stores, ~e/units/stores
-			~free/mul = add i8 ~free/mul, ~e/units/mul
-			~free/div = add i8 ~free/div, ~e/units/div
-		}
-		; Only a previously zero counter transitions to finished.
-		&if icmp eq i8 ~e/left, 0 {
-			~e/phase = &Phase::Finished
-		; Decrement a positive latency once.
-		} &else {
-			~e/left = sub i8 ~e/left, 1
-		}
+; Advance all physical slots independently after in-order retirement.
+; Only executing instructions hold units, so the release sums are bounded
+; by the available capacity of each resource.
+define private void @advance(&ref %Pipeline ~p) {
+	~alu: i8 = 0
+	~loads: i8 = 0
+	~stores: i8 = 0
+	~mul: i8 = 0
+	~div: i8 = 0
+	~i: i64 = 0
+	; Use the old counter for both events. One releases units and zero
+	; finishes. A newly decoded instruction can only become Waiting.
+	&while icmp ult i64 ~i, 32 {
+		%s = ~p/phase[~i]
+		%n = ~p/left[~i]
+		%run = icmp eq i8 %s, &Phase::Executing
+		%dec = and i1 %run, &(icmp ne i8 %n, 0)
+		%finish = and i1 %run, &(icmp eq i8 %n, 0)
+		%release = and i1 %run, &(icmp eq i8 %n, 1)
+		%next = select i1 &(icmp eq i8 %s, &Phase::Decoding), i8 &Phase::Waiting, i8 %s
+		~p/phase[~i] = select i1 %finish, i8 &Phase::Finished, i8 %next
+		~p/left[~i] = sub i8 %n, &(zext i1 %dec to i8)
+
+		~alu = add i8 ~alu, &(select i1 %release, i8 ~p/alu[~i], i8 0)
+		~loads = add i8 ~loads, &(select i1 %release, i8 ~p/loads[~i], i8 0)
+		~stores = add i8 ~stores, &(select i1 %release, i8 ~p/stores[~i], i8 0)
+		~mul = add i8 ~mul, &(select i1 %release, i8 ~p/mul[~i], i8 0)
+		~div = add i8 ~div, &(select i1 %release, i8 ~p/div[~i], i8 0)
+		~i = add i64 ~i, 1
 	}
+	~p/free/alu = add i8 ~p/free/alu, ~alu
+	~p/free/loads = add i8 ~p/free/loads, ~loads
+	~p/free/stores = add i8 ~p/free/stores, ~stores
+	~p/free/mul = add i8 ~p/free/mul, ~mul
+	~p/free/div = add i8 ~p/free/div, ~div
 	&ret
 }
 
@@ -177,17 +197,12 @@ define private void @tick(&ref %Pipeline ~p) {
 	; A newly finished entry must wait until the following tick.
 	&while icmp ne i64 ~p/count, 0 {
 		; The first unfinished instruction stops retirement.
-		&if icmp ne i8 ~p/entries[&(@slot(~p/head))]/phase, &Phase::Finished { &break }
+		&if icmp ne i8 ~p/phase[&(@slot(~p/head))], &Phase::Finished { &break }
 		~p/head = add i64 ~p/head, 1
 		~p/count = sub i64 ~p/count, 1
 	}
-	~j: i64 = 0
-	; Every survivor advances once in its original physical slot.
-	&while icmp ult i64 ~j, ~p/count {
-		%slot = @slot(&(add i64 ~p/head, ~j))
-		@advance(~p/free, ~p/entries[%slot])
-		~j = add i64 ~j, 1
-	}
+	; Newly finished entries remain visible until the next tick.
+	@advance(~p)
 	&ret
 }
 
