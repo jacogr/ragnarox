@@ -1,0 +1,114 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:standard> { %Image, %Initial, @standard.decode, @standard.init }
+&import <rx-pvm:memory> { %Page, @memory.load, @memory.store }
+&import <rx-pvm:machine> { &Limit::Resources, &Reason::Continue, &Reason::Fault }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "opaque metadata, page padding, extra heap, stack and argument registers" {
+	; Metadata M, ro R, rw W, one extra heap page, 1-byte stack, trap.
+	%image = &try @standard.decode(&s"\01M\01\00\00\01\00\00\01\00\01\00\00RW\05\00\00\00\00\00\01\00\01", &s"abc")
+	&try @str.equal(%image/blob, &s"\00\00\01\00\01")
+	&try icmp eq i64 %image/pages, 5
+	~slots: [5 x %Page]
+	%pool = @slice.from(&addr(~slots[0]), 5)
+	%state = &try @standard.init(%image, 0, 33, %pool)
+	~s: %Initial = %state
+	&try icmp eq i64 ~s/machine/regs[0], u0xFFFF0000
+	&try icmp eq i64 ~s/machine/regs[1], u0xFEFE0000
+	&try icmp eq i64 ~s/machine/regs[7], u0xFEFF0000
+	&try icmp eq i64 ~s/machine/regs[8], 3
+	&try icmp eq i64 ~s/machine/gas, 33
+	&try icmp eq i1 ~s/machine/charged, false
+	&try icmp eq i64 ~s/ram/used, 5
+	&try icmp eq i64 ~s/machine/regs[2], 0
+	&try icmp eq i64 ~s/machine/regs[12], 0
+	~out: i64 = 0
+	%ro = &try @memory.load(~s/ram, 65536, 8, ~out)
+	&try icmp eq i8 %ro/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 82
+	%roWrite = &try @memory.store(~s/ram, 65536, 1, 0)
+	&try icmp eq i8 %roWrite/reason, &Reason::Fault
+	%gap = &try @memory.load(~s/ram, 131072, 1, ~out)
+	&try icmp eq i8 %gap/reason, &Reason::Fault
+	%rw = &try @memory.load(~s/ram, 196608, 4, ~out)
+	&try icmp eq i8 %rw/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 87
+	%heap = &try @memory.load(~s/ram, 204799, 1, ~out)
+	&try icmp eq i8 %heap/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 0
+	%heapWrite = &try @memory.store(~s/ram, 204799, 1, 88)
+	&try icmp eq i8 %heapWrite/reason, &Reason::Continue
+	%heapEnd = &try @memory.load(~s/ram, 204800, 1, ~out)
+	&try icmp eq i8 %heapEnd/reason, &Reason::Fault
+	%stack = &try @memory.store(~s/ram, u0xFEFDF000, 8, 77)
+	&try icmp eq i8 %stack/reason, &Reason::Continue
+	%stackLow = &try @memory.load(~s/ram, u0xFEFDEFFF, 1, ~out)
+	&try icmp eq i8 %stackLow/reason, &Reason::Fault
+	%stackHigh = &try @memory.load(~s/ram, u0xFEFE0000, 1, ~out)
+	&try icmp eq i8 %stackHigh/reason, &Reason::Fault
+	%args = &try @memory.load(~s/ram, u0xFEFF0000, 4, ~out)
+	&try icmp eq i8 %args/reason, &Reason::Continue
+	&try icmp eq i64 ~out, u0x00636261
+	%argsWrite = &try @memory.store(~s/ram, u0xFEFF0003, 1, 0)
+	&try icmp eq i8 %argsWrite/reason, &Reason::Fault
+	%argsEnd = &try @memory.load(~s/ram, u0xFEFF1000, 1, ~out)
+	&try icmp eq i8 %argsEnd/reason, &Reason::Fault
+}
+
+&test "all truncated containers, overlong metadata and trailing bytes fail" {
+	~wire: %Bytes = &s"\01M\01\00\00\01\00\00\01\00\01\00\00RW\05\00\00\00\00\00\01\00\01"
+	~n: i64 = 0
+	; No prefix contains all declared bytes.
+	&while icmp ult i64 ~n, ~wire/len {
+		%prefix = @slice.from<&const i8>(~wire/data, ~n)
+		&try(none) @standard.decode(%prefix, &s"")
+		~n = add i64 ~n, 1
+	}
+	&try(none) @standard.decode(&s"\80\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00", &s"")
+	&try(none) @standard.decode(&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\FF", &s"")
+	&try(none) @standard.decode(&s"\00\FF\FF\FF\00\00\00\00\00\00\00\00\00\00\00\00", &s"")
+	&try(none) @standard.decode(&s"\00\00\00\00\00\00\00\00\00\00\00\00\FF\FF\FF\FF", &s"")
+}
+
+&test "empty regions need no pool and raw program validity is separate" {
+	%empty = &try @standard.decode(&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00", &s"")
+	&try icmp eq i64 %empty/blob/len, 0
+	&try icmp eq i64 %empty/pages, 0
+	%state = &try @standard.init(%empty, 17, -1, zeroinitializer)
+	&try icmp eq i64 %state/ram/used, 0
+	&try icmp eq i64 %state/machine/pc, 17
+	&try icmp eq i64 %state/machine/gas, -1
+}
+
+&test "maximum stack and heap declarations preflight without large allocations" {
+	%huge = &try @standard.decode(&s"\00\00\00\00\00\00\00\FF\FF\FF\FF\FF\00\00\00\00", &s"")
+	&try icmp eq i64 %huge/rwBase, 131072
+	&try icmp eq i64 %huge/rwSize, 268431360
+	&try icmp eq i64 %huge/stackSize, 16777216
+	&try icmp eq i64 %huge/pages, 69631
+	~slots: [1 x %Page]
+	~slots[0]/base = 77
+	%pool = @slice.from(&addr(~slots[0]), 1)
+	&try(failure = &Limit::Resources) @standard.init(%huge, 0, 0, %pool)
+	&try icmp eq i64 ~slots[0]/base, 77
+}
+
+&test "a partial final argument page is copied then zero padded" {
+	~arg: [4097 x i8] = zeroinitializer
+	~arg[4095] = 18
+	~arg[4096] = 52
+	%args = @slice.from<&const i8>(&addr(~arg[0]), 4097)
+	%image = &try @standard.decode(&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00", %args)
+	~slots: [2 x %Page]
+	%pool = @slice.from(&addr(~slots[0]), 2)
+	%state = &try @standard.init(%image, 0, 0, %pool)
+	~s: %Initial = %state
+	&try icmp eq i64 ~s/machine/regs[8], 4097
+	~out: i64 = 0
+	%read = &try @memory.load(~s/ram, u0xFEFF0FFF, 4, ~out)
+	&try icmp eq i8 %read/reason, &Reason::Continue
+	&try icmp eq i64 ~out, u0x3412
+}
