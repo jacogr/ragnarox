@@ -14,6 +14,7 @@ control you need over execution.
 | Standard image and argument bytes, one result | [`@invoke`](#argument-invocation) | Inputs, callback context, page pool and output buffer |
 | Standard layout with custom execution | [`@standard.decode` and `@standard.init`](#standard-initialization) | Image inputs during setup, program bytes and installed pool during execution |
 | Validated program with automatic host replies | [`@host.run`](#generic-host-calls) | Program storage, machine, RAM, callback context and step budget |
+| Repeated execution of one validated program | [`@prepared.run` or `@host.prepared`](#prepared-programs) | Immutable program bytes, exclusive prepared storage and per-run inputs |
 | Stop at each host request, fault or exit | [`@interpreter.run`](#bounded-interpretation) | Program storage, machine, RAM and step budget |
 | Inspect one instruction and its successor PC | [`@interpreter.step`](#bounded-interpretation) | Program storage, machine and RAM |
 
@@ -424,38 +425,54 @@ opcodes with a following trap. This accounts for 85 register mutations,
 - Host suspension returns the causing PC. Process the host reply before
   continuing. Halt and panic reset PC and charge status at this boundary.
 
-Each `@interpreter.run` or `@host.run` call starts with an empty two-entry
-price table (32 bytes of local storage). Its lifetime binds it to one
-immutable program. Each entry holds an exact block start plus one and its
-gas price. Zero marks an unused key. A miss finds the containing block,
-calls the uncached `@gas.block` scheduler and replaces the oldest entry.
-Hits still require the full gas check and debit. Alternating blocks fit,
-while a loop over three distinct blocks can miss on every entry.
+Each `@interpreter.run` or `@host.run` call starts with 16 empty decoded
+instruction slots. The low four PC bits select a slot. Hits require a
+valid bit and the full 64-bit PC, including at zero. Each slot contains
+an 8-byte PC, an 8-byte gas price and a 48-byte instruction on 64-bit
+targets. A successful decode replaces a colliding slot and clears its
+price. An invalid PC panics before charging.
 
-The same invocation owns 16 decoded instruction slots. The low four PC
-bits select a slot. A hit requires both its validity bit and the full
-64-bit byte PC to match. PC zero is a normal key. A successful decode
-replaces a colliding entry, so even a short loop can have misses. Each
-hit supplies only the decoded operands and opcode. Execution still reads
-live registers and RAM and consumes an attempt. Standalone
-`@instruction.decode` and `@interpreter.step` always decode directly.
+The first uncharged entry at a PC records its containing block's price.
+Zero means no price yet. A two-entry FIFO keyed by exact block start plus
+one can supply the price after a slot collision. Otherwise the runner
+finds the start and calls `@gas.block`. Every uncharged entry still checks
+and debits gas. Paid continuations depend only on the machine's charged
+flag. Execution reads live registers and RAM on every attempt.
 
-On the 64-bit targets each slot contains an 8-byte PC and a 48-byte
-instruction. Only the 8-byte validity word needs initialization. The
-decoded table takes 904 bytes and both tables together take 936 bytes
-of local storage, independent of program length and iteration count.
-
-The host runner keeps both tables across callbacks. Returning to the caller
-discards both, including on faults and step limits. The machine's charged
-flag still prevents a second debit on a paid continuation. A separate
-`@interpreter.step` has no prior prices. The runners retain no program,
-machine or RAM references after returning.
+The local tables take 1,064 bytes including one validity word and the
+32-byte FIFO. They survive host callbacks and expire on return, including
+faults and step limits. Standalone `@instruction.decode` and
+`@interpreter.step` always decode directly.
 
 The budget bounds instruction attempts. Pricing a long block still visits
 the entire block before the first instruction executes. Entering an
 uncharged interior PC also scans backward to the block start. To bound
 work for a caller, consider the size of the accepted program, page pool,
 output buffer and callback work alongside the attempt budget.
+
+## Prepared programs
+
+For repeated calls, allocate one `%Prepared` from `<rx-pvm:interpreter>`
+on the heap or in static storage. Pass it by exclusive reference. Call
+`@prepared.init(owner, program)` with a validated program before first use
+and after every replacement, even when reusing the same wire address.
+Keep the borrowed bytes live and immutable through the last run for that
+binding. Treat the fields as private. Concurrent or reentrant calls need
+separate owners.
+
+Use `@prepared.run(owner, machine, ram, remaining)` or
+`@host.prepared(owner, machine, ram, remaining, callback, context)` from
+`<rx-pvm:host>` for automatic replies. Both use the same execution loop as
+their ordinary counterparts. Only program data, decoded instructions and
+prices survive in the owner. Supply fresh machine state and RAM for a new
+invocation, or retain them to resume a suspended one.
+
+The owner holds 131,072 slots indexed by the low 17 PC bits, a 16 KiB
+bitmap, the validated view and the two-entry FIFO (8,405,096 bytes total
+on 64-bit targets). Binding clears the FIFO and only the bitmap words
+reachable by the new code, one word for up to 64 code bytes. Fetch checks
+the code length before consulting the bitmap. Growing the code clears
+newly reachable words too. No instruction payload needs initialization.
 
 ## Generic host calls
 
