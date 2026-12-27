@@ -360,3 +360,28 @@ opcodes with a following trap. This accounts for 85 register mutations,
 The runner does not cache prices or retain the program, machine or RAM.
 The budget bounds instruction attempts. It does not bound the number of
 cycles required to price a single long block.
+
+## Generic host calls
+
+`@host.run` from `<rx-pvm:host>` wraps bounded invocation with the
+[host transition](../vendor/graypaper/text/pvm.tex). Start a fresh run
+with an uncharged machine. When retrying after a fault or local step stop,
+reuse the existing machine, RAM and context. Each guest attempt spends one
+step from the same budget, including each ecalli. Callback work itself is
+the caller's responsibility.
+
+Pass a non-null `%Host(T)` callback and disjoint mutable context of type T.
+The callback receives the unsigned index, then exclusive references to gas,
+the 13 registers, RAM, context and a `%Reply` output initialized to Panic.
+Use checked memory operations and preserve RAM ownership. Do not retain
+references after returning or change the backing program. The callback
+cannot change the PC or charge flag through this interface.
+
+- Continue advances past the calling instruction exactly once.
+- Panic and OutOfGas return the calling PC, existing charge flag and
+  updated balance. Host changes to registers, RAM and context survive.
+- Guest exits other than Host pass through without a callback.
+
+The [deterministic stub](../tests/pvm/host.xlls) handles two calls, debits
+gas, updates a register and writes checked memory. It also demonstrates a
+page repair that neither invokes the host again nor prepays the block twice.
