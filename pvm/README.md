@@ -549,11 +549,14 @@ links along with the arena. Only the guest PC is visible on a stop.
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided
 by two select a cache word. Its upper half holds the full nonzero address
-and its lower half holds a verified block PC (code is at most 2²⁵ bytes).
-Only successful resolutions populate the cache and establish a readable
-destination tag. Zero, the halt sentinel, unaligned addresses and invalid
-ordinals always use the single-step checks. A collision replaces a mapping
-only after successful validation. Rebinding clears all 256 words.
+and its lower half holds the stable cell index. A successful jump with
+steps left can cache its destination after checked fetch. A matching
+address then reaches that cell even if a directory collision has displaced
+its PC. With no steps left, the jump resolves the guest PC without
+preparing or charging the destination. Zero, the halt sentinel,
+unaligned addresses and invalid ordinals always use the single-step checks.
+A collision replaces a mapping only after successful validation.
+Rebinding clears all 256 words.
 
 Every handler checks the remaining budget before dispatching its
 successor. A block transfer also requires a
