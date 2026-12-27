@@ -11,32 +11,29 @@
 &import <rx-pvm:instruction> { %Instruction, @instruction.decode }
 &import <rx-pvm:memory> { %Memory }
 &import <rx-pvm:gas> { @gas.block }
-&import <rx-pvm:control> { @control.apply }
-&import <rx-pvm:registers> { @registers.apply }
-&import <rx-pvm:scalar> { @scalar.apply }
+; Share internal borrowed handlers with the three by-value public APIs.
+&include "control.xlls"
+&include "registers.xlls"
+&include "scalar.xlls"
 
 ; Two exact block starts cover self-loops and alternating blocks. Store
 ; start + 1 so an empty entry cannot match PC zero. Valid PCs fit in 25 bits.
 ; Each public run owns these four words for one immutable program only.
 %BlockPrices = &struct { newKey: i64, newGas: i64, oldKey: i64, oldGas: i64 }
 
-; Only marked instruction PCs reach this lookup. A known block start
-; needs neither a backward search nor another pipeline simulation.
-define private i64 @block.price(%Program %program, i64 %pc, &ref %BlockPrices ~prices) {
-	%key = add i64 %pc, 1
-	; Prefer the most recently inserted start for a single-block loop.
-	&if icmp eq i64 %key, ~prices/newKey { &ret ~prices/newGas }
-	; Alternating blocks can reuse both entries without moving either.
-	&if icmp eq i64 %key, ~prices/oldKey { &ret ~prices/oldGas }
+; Keep the backward scan and scheduler off the price-hit path.
+; The noinline and alwaysinline definitions below require native calls
+; with explicit pointer arguments for xllc references.
+define private i64 @price.miss(&const %Program ~program, i64 %pc, &ref %BlockPrices ~prices) noinline {
 	~start: i64 = %pc
 	; A fresh invocation may begin inside a block. Charge the whole block.
 	&while icmp ne i64 ~start, 0 {
 		; Zero is always a block start. Otherwise use the nearest preceding boundary.
-		&if @program.block(%program, ~start) { &break }
+		&if @program.block(~program, ~start) { &break }
 		~start = sub i64 ~start, 1
 	}
 	; Insert the true start only after the uncached scheduler returns a price.
-	&if %price = @gas.block(%program, ~start) {
+	&if %price = @gas.block(~program, ~start) {
 		~prices/oldKey = ~prices/newKey
 		~prices/oldGas = ~prices/newGas
 		~prices/newKey = add i64 ~start, 1
@@ -46,11 +43,23 @@ define private i64 @block.price(%Program %program, i64 %pc, &ref %BlockPrices ~p
 	unreachable
 }
 
+; Only marked instruction PCs reach this lookup. A known block start
+; needs neither a backward search nor another pipeline simulation.
+define private i64 @block.price(&const %Program ~program, i64 %pc, &ref %BlockPrices ~prices) {
+	%key = add i64 %pc, 1
+	; Prefer the most recently inserted start for a single-block loop.
+	&if icmp eq i64 %key, ~prices/newKey { &ret ~prices/newGas }
+	; Alternating blocks can reuse both entries without moving either.
+	&if icmp eq i64 %key, ~prices/oldKey { &ret ~prices/oldGas }
+	%gas = call i64 @price.miss(ptr &addr(~program), i64 %pc, ptr &addr(~prices))
+	&ret %gas
+}
+
 ; Price reuse never substitutes for the architectural charge flag.
-define private i1 @charge(%Program %program, &ref %Machine ~m, &ref %BlockPrices ~prices) {
+define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %BlockPrices ~prices) {
 	; A fault retry or mid-block continuation has already paid.
 	&if ~m/charged { &ret true }
-	%gas = @block.price(%program, ~m/pc, ~prices)
+	%gas = @block.price(~program, ~m/pc, ~prices)
 	; Even a repeated entry must have enough gas before mutating state.
 	&if icmp ult i64 ~m/gas, %gas { &ret false }
 	~m/gas = sub i64 ~m/gas, %gas
@@ -58,61 +67,72 @@ define private i1 @charge(%Program %program, &ref %Machine ~m, &ref %BlockPrices
 	&ret true
 }
 
-; Delegate PC changes to the control handler. Scalar and register effects
-; advance normally only after the operation has succeeded.
-define private %Step @execute(%Program %program, &ref %Machine ~m,
-		&ref %Memory ~ram, %Instruction %i) {
-	; Includes trap, host and unlikely in addition to transfers.
-	&if %control = @control.apply(%program, ~m, %i) { &ret %control }
-	; All remaining defined opcodes partition into register and RAM families.
-	&if !@registers.apply(~m, %i) {
-		; Permission exceptions retain the PC, gas charge and pre-step data.
-		&if %access = @scalar.apply(~ram, ~m, %i) {
-			; Do not advance past the faulting operation.
-			&if icmp ne i8 %access/reason, &Reason::Continue { &ret %access }
-		; No valid opcode can escape all three handlers.
-		} &else {
-			unreachable
-		}
-	}
-	~m/pc = add i64 ~m/pc, &(add i64 %i/skip, 1)
-	&ret @step.result(&Reason::Continue, 0)
-}
-
 ; Direct mapping uses only the low four PC bits to select a candidate.
 ; The validity word guards all reads of the otherwise uninitialized slots.
 %DecodedSlot = &struct { pc: i64, ins: %Instruction }
 %Decoded = &struct { valid: i64, slots: [16 x %DecodedSlot] }
 
-; Fill on a successful decode only. No entry survives its immutable program.
-define private ?%Instruction @fetch(%Program %program, i64 %pc, &ref %Decoded ~decoded) {
+; Borrow the slot until the next fetch. Only a successful decode can
+; replace it, and no callback receives access to this table.
+define private ?ptr(&const %Instruction) @fetch(&const %Program ~program, i64 %pc, &ref %Decoded ~decoded) {
 	%index = and i64 %pc, 15
 	%bit = shl i64 1, %index
 	; An empty slot has no readable tag, including for PC zero.
 	&if icmp ne i64 &(and i64 ~decoded/valid, %bit), 0 {
 		; A collision must pass through the full decoder before replacement.
 		&if icmp eq i64 ~decoded/slots[%index]/pc, %pc {
-			&ret ~decoded/slots[%index]/ins
+			&ret &addr(~decoded/slots[%index]/ins)
 		}
 	}
-	%i = &try @instruction.decode(%program, %pc)
+	%i = &try @instruction.decode(~program, %pc)
 	~decoded/slots[%index]/pc = %pc
 	~decoded/slots[%index]/ins = %i
 	~decoded/valid = or i64 ~decoded/valid, %bit
-	&ret %i
+	&ret &addr(~decoded/slots[%index]/ins)
 }
 
-; Apply the same charge and execution rules after either decode path.
-define private %Step @step.decoded(%Program %program, &ref %Machine ~m, &ref %Memory ~ram,
-		&ref %BlockPrices ~prices, %Instruction %i) {
+; Inline the shared step so cache hits pass the slot directly to one
+; handler without unpacking the instruction into stack arguments.
+define private %Step @step.decoded(&const %Program ~program, &ref %Machine ~m, &ref %Memory ~ram,
+		&ref %BlockPrices ~prices, &const %Instruction ~i) alwaysinline {
 	; Gas takes priority over all instruction and memory exceptions.
-	&if !@charge(%program, ~m, ~prices) { &ret @step.result(&Reason::OutOfGas, 0) }
-	%s = @execute(%program, ~m, ~ram, %i)
-	; A successful terminator always requires a fresh charge, even
-	; when it targets its own block. The current host opcode is outside T.
-	%resume = or i1 &(icmp eq i8 %s/reason, &Reason::Continue), &(icmp eq i8 %s/reason, &Reason::Host)
-	&if and i1 %resume, &(@opcode.terminates(%i/op)) { ~m/charged = false }
-	&ret %s
+	&if !@charge(~program, ~m, ~prices) { &ret @step.result(&Reason::OutOfGas, 0) }
+	; Classify validated arithmetic and scalar opcodes before control transfers.
+	%literal = or i1 &(icmp eq i8 ~i/op, 20), &(icmp eq i8 ~i/op, 51)
+	%unary = icmp ult i8 &(sub i8 ~i/op, 100), 11
+	%immediate = icmp ult i8 &(sub i8 ~i/op, 131), 31
+	%triple = icmp uge i8 ~i/op, 190
+	%register = or i1 &(or i1 %triple, %immediate), &(or i1 %literal, %unary)
+	; Valid memory opcodes are 30–33, 52–62, 70–73 and 120–130.
+	; Validation excludes reserved bytes between the single-register ranges.
+	%absolute = icmp ult i8 &(sub i8 ~i/op, 30), 4
+	%single = icmp ult i8 &(sub i8 ~i/op, 52), 22
+	%indirect = icmp ult i8 &(sub i8 ~i/op, 120), 11
+	&if or i1 %indirect, &(or i1 %absolute, %single) {
+		; A fault retains the paid block and the causing PC.
+		&if %access = @scalar.borrow(~ram, ~m, ~i) {
+			; Only a committed access advances.
+			&if icmp ne i8 %access/reason, &Reason::Continue { &ret %access }
+		} &else {
+			unreachable
+		}
+	} &else &if %register {
+		; Register-only instructions always complete without a guest exception.
+		&if !@registers.borrow(~m, ~i) { unreachable }
+	} &else {
+		; Control owns the successor PC, even on a failed transfer.
+		%terminates = @opcode.terminates(~i/op)
+		&if %control = @control.borrow(~program, ~m, ~i) {
+			; A successful transfer requires a fresh charge even for a self-loop.
+			&if and i1 %terminates, &(icmp eq i8 %control/reason, &Reason::Continue) {
+				~m/charged = false
+			}
+			&ret %control
+		}
+		unreachable
+	}
+	~m/pc = add i64 ~m/pc, &(add i64 ~i/skip, 1)
+	&ret @step.result(&Reason::Continue, 0)
 }
 
 ; Standalone steps always decode directly and start without prior prices.
@@ -120,7 +140,11 @@ define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory
 	; Failed deblob preserves the incoming state until outer Psi normalizes panic.
 	&if %i = @instruction.decode(%program, ~m/pc) {
 		~prices: %BlockPrices = zeroinitializer
-		&ret @step.decoded(%program, ~m, ~ram, ~prices, %i)
+		~p: %Program = %program
+		; Match the slot borrow with a local instruction for this step.
+		~single: %Instruction = %i
+		%s = call %Step @step.decoded(ptr &addr(~p), ptr &addr(~m), ptr &addr(~ram), ptr &addr(~prices), ptr &addr(~single))
+		&ret %s
 	}
 	&ret @step.result(&Reason::Panic, 0)
 }
@@ -130,15 +154,16 @@ define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory
 define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining) {
 	~prices: %BlockPrices = zeroinitializer
+	~p: %Program = %program
 	~decoded: %Decoded
 	~decoded/valid = 0
-	%result = &try @interpreter.resume(%program, ~m, ~ram, ~remaining, ~prices, ~decoded)
+	%result = &try @interpreter.resume(~p, ~m, ~ram, ~remaining, ~prices, ~decoded)
 	&ret %result
 }
 
 ; Internal continuation for the interpreter and host loops. Both keep
 ; the same immutable program for the lifetime of both tables.
-define internal !(%Limit)%Invocation @interpreter.resume(%Program %program, &ref %Machine ~m,
+define internal !(%Limit)%Invocation @interpreter.resume(&const %Program ~p, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices,
 		&ref %Decoded ~decoded) {
 	; A zero budget makes no attempt, including no gas charge.
@@ -147,8 +172,8 @@ define internal !(%Limit)%Invocation @interpreter.resume(%Program %program, &ref
 		~cause: i64 = ~m/pc
 		~s: %Step = @step.result(&Reason::Panic, 0)
 		; Invalid entries panic before any block charge, including on collisions.
-		&if %i = @fetch(%program, ~cause, ~decoded) {
-			~s = @step.decoded(%program, ~m, ~ram, ~prices, %i)
+		&if %i = @fetch(~p, ~cause, ~decoded) {
+			~s = call %Step @step.decoded(ptr &addr(~p), ptr &addr(~m), ptr &addr(~ram), ptr &addr(~prices), ptr %i)
 		}
 		; Outer Psi suspends at the host instruction, not its successor.
 		&if icmp eq i8 ~s/reason, &Reason::Host { ~m/pc = ~cause }
