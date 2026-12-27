@@ -13,9 +13,9 @@ From the repository root, `make setup` initializes the pinned submodules and ins
 
 ```sh
 make setup
-build/xllc test tests/codecs -I codecs=codecs -I lib=vendor/xllc-lib/lib -O0
-build/xllc test tests/codecs -I codecs=codecs -I lib=vendor/xllc-lib/lib -O2
-build/xllc test tests/codecs/composite.xlls -I codecs=codecs -I lib=vendor/xllc-lib/lib
+build/xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
+build/xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2
+build/xllc test tests/codecs/composite.xlls -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
 ```
 
 With an existing compiler, use `make setup XLLC=/path/to/xllc` and substitute that executable in the commands. For the full repository suite, run `make check`.
@@ -23,7 +23,7 @@ With an existing compiler, use `make setup XLLC=/path/to/xllc` and substitute th
 A separate consumer can point the same named import roots at absolute directories. This example imports only the symbols it uses.
 
 ```llvm
-&import <codecs:fixed> { @fixed.read }
+&import <rx-codecs:fixed> { @fixed.read }
 &import <lib:reader> { %Reader, @reader.from }
 
 &test "a little-endian u16" {
@@ -34,7 +34,7 @@ A separate consumer can point the same named import roots at absolute directorie
 
 ## Common Terms coverage
 
-Each module name below is relative to `<codecs:…>`. For paired operations, replace `read` with `write` for the encoder. Fixed collection counts are exact. Variable counts are canonical general naturals checked against an inclusive caller-supplied maximum before traversal.
+Each module name below is relative to `<rx-codecs:…>`. For paired operations, replace `read` with `write` for the encoder. Fixed collection counts are exact. Variable counts are canonical general naturals checked against an inclusive caller-supplied maximum before traversal.
 
 | Term | Public entry points and schema choices | Runnable example |
 | --- | --- | --- |
