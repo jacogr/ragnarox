@@ -1,0 +1,142 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix C, Dictionary Encoding
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L81-L96
+; A small dictionary uses a canonical natural pair count followed by
+; (key, value) tuples in strict key order. This example uses unsigned
+; two-byte keys and variable blobs of at most three bytes. Pair slots
+; borrow their blobs from the input. Trie storage is outside this codec.
+
+&import <codecs:set> { @set.read.variable, @set.write.variable }
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <codecs:bytes> { @bytes.read.variable, @bytes.write.variable }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+%Entry = &struct { key: i64, value: %Bytes }
+
+; The enclosing ordered sequence stages both fields in a trial reader.
+define private i1 @entry.read(&ref %Reader ~r, &ref %Entry ~slot) {
+	; Require a complete key before consuming the value's length.
+	&if %key = @fixed.read(~r, 2) {
+		~slot/key = %key
+	; A partial key fails the dictionary.
+	} &else { &ret false }
+	; A zero-length blob is a valid value.
+	&if %blob = @bytes.read.variable(~r, 3) {
+		~slot/value = %blob
+		&ret true
+	}
+	; Reject a missing, oversized or truncated value.
+	&ret false
+}
+
+; Emit each key before its blob into the sequence's byte scratch.
+define private i1 @entry.write(&ref %Writer ~w, &const %Entry ~entry) {
+	; An out-of-range key must not reach value encoding.
+	&try @fixed.write(~w, 2, ~entry/key)
+	&ret @bytes.write.variable(~w, 3, ~entry/value)
+}
+
+; Compare only semantic keys. Equal keys are duplicates even if their
+; associated values differ. Distinct keys may carry identical values.
+define private i1 @entry.less(&const %Entry ~a, &const %Entry ~b) {
+	&ret icmp ult i64 ~a/key, ~b/key
+}
+
+&test "two pairs in numeric key order can have repeated values" {
+	~wire: %Bytes = &s"!\02\FF\00\01x\00\01\01x?"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	~slots: [2 x %Entry] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	&try(none) @set.read.variable(~r, 1, %dst, @entry.read, @entry.less)
+	&try icmp eq i64 ~r/pos, 1
+	%entries = &try @set.read.variable(~r, 2, %dst, @entry.read, @entry.less)
+	&try icmp eq i64 ~r/pos, 10
+	&try icmp eq i64 %entries/len, 2
+	&try icmp eq i64 %entries/data[0]/key, 255
+	&try icmp eq i64 %entries/data[1]/key, 256
+	&try @str.equal(%entries/data[0]/value, &s"x")
+	&try @str.equal(%entries/data[1]/value, &s"x")
+	&try icmp eq ptr %entries/data[1]/value/data, &addr(~wire/data[9])
+
+	~buf: [11 x i8] = c"!.........?"
+	~tmp: [9 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 11)))
+	~w/pos = 1
+	%stage = @slice.from(&addr(~tmp[0]), 9)
+	%src = @slice.from<&const %Entry>(%entries/data, %entries/len)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 11)
+	&try !@set.write.variable(~w, 1, %src, %stage, @entry.write, @entry.less)
+	&try icmp eq i64 ~w/pos, 1
+	&try @str.equal(%actual, &s"!.........?")
+	&try @set.write.variable(~w, 2, %src, %stage, @entry.write, @entry.less)
+	&try icmp eq i64 ~w/pos, 10
+	&try @str.equal(%actual, ~wire)
+}
+
+&test "empty dictionary is one zero count" {
+	~r: %Reader = @reader.from(&s"\00")
+	~dst: %Slice(%Entry) = zeroinitializer
+	%empty = &try @set.read.variable(~r, 0, ~dst, @entry.read, @entry.less)
+	&try icmp eq i64 %empty/len, 0
+	&try icmp eq i64 ~r/pos, 1
+	~buf: [1 x i8] = c"!"
+	~tmp: [1 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 1)))
+	%stage = @slice.from(&addr(~tmp[0]), 1)
+	~src: %Slice(&const %Entry) = zeroinitializer
+	&try @set.write.variable(~w, 0, ~src, %stage, @entry.write, @entry.less)
+	&try icmp eq i64 ~w/pos, 1
+	&try icmp eq i8 ~buf[0], 0
+}
+
+; Failed reads leave the count intact even after a complete first pair.
+define private i1 @reject.dictionary(%Bytes %input) {
+	~r: %Reader = @reader.from(%input)
+	~r/pos = 1
+	~slots: [2 x %Entry] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	; Publishing any pair slice would accept an invalid dictionary.
+	&if %items = @set.read.variable(~r, 2, %dst, @entry.read, @entry.less) { &ret false }
+	&ret icmp eq i64 ~r/pos, 1
+}
+
+&test "duplicate and descending keys, truncated pairs and malformed counts fail" {
+	&try @reject.dictionary(&s"!\02\00\01\01a\00\01\01b")
+	&try @reject.dictionary(&s"!\02\00\01\01a\FF\00\01b")
+	&try @reject.dictionary(&s"!\02\00\01\01a\01")
+	&try @reject.dictionary(&s"!\02\00\01\01a\01\01\02b")
+	&try @reject.dictionary(&s"!\02\00\01\01a\01\01\04abcd")
+	&try @reject.dictionary(&s"!\80\00")
+}
+
+&test "bad final key or value leaves all output unchanged" {
+	~items: [2 x %Entry] = zeroinitializer
+	~items[0]/key = 256
+	~items[0]/value = &s"a"
+	~items[1]/key = 256
+	~items[1]/value = &s"b"
+	%src = @slice.from<&const %Entry>(&addr(~items[0]), 2)
+	~tmp: [12 x i8] = zeroinitializer
+	%stage = @slice.from(&addr(~tmp[0]), 12)
+	~buf: [14 x i8] = c"!............?"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 14)))
+	~w/pos = 1
+	&try !@set.write.variable(~w, 2, %src, %stage, @entry.write, @entry.less)
+	~items[1]/key = 255
+	&try !@set.write.variable(~w, 2, %src, %stage, @entry.write, @entry.less)
+	~items[1]/key = 257
+	~items[1]/value = &s"abcd"
+	&try !@set.write.variable(~w, 2, %src, %stage, @entry.write, @entry.less)
+	~items[1]/value = &s"b"
+	~w/bytes/len = 9
+	&try !@set.write.variable(~w, 2, %src, %stage, @entry.write, @entry.less)
+	&try icmp eq i64 ~w/pos, 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 14)
+	&try @str.equal(%actual, &s"!............?")
+}
