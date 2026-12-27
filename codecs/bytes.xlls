@@ -1,0 +1,69 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1, Appendix C, Sequence and Discriminator Encoding
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L45-L60
+; Fixed octet sequences encode as themselves. Variable ones prepend their
+; octet count as a general natural. The schema supplies the fixed count or
+; inclusive variable limit. Reads borrow the input, writes allow overlap,
+; and failures preserve both cursor and output.
+
+&import <codecs:natural> { @natural.read, @natural.write, @natural.size }
+&import <lib:reader> { %Reader, @reader.take }
+&import <lib:writer> { %Writer, @writer.remaining }
+&import <lib:slice> { %Bytes, @slice.sub }
+
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+
+; Borrow exactly the schema's count, including an empty field at the end.
+define ?%Bytes @bytes.read.fixed(&ref %Reader ~reader, i64 %count) {
+	&ret &try @reader.take(~reader, %count)
+}
+
+; Commit the discriminator only after validating the count and payload.
+define ?%Bytes @bytes.read.variable(&ref %Reader ~reader, i64 %limit) {
+	~trial: %Reader = ~reader
+	; A malformed or truncated discriminator leaves the original position intact.
+	%count = &try @natural.read(~trial)
+	; Reject excessive counts before projecting any payload address.
+	&if icmp ugt i64 %count, %limit { &ret(none) }
+	; A short payload discards the trial cursor.
+	%field = &try @reader.take(~trial, %count)
+	~reader = ~trial
+	&ret %field
+}
+
+; Validate the schema and the entire writable range before copying.
+define i1 @bytes.write.fixed(&ref %Writer ~writer, i64 %count, %Bytes %value) {
+	; Neither truncate a long source nor pad a short one.
+	&try icmp eq i64 %value/len, %count
+	; The range check also distinguishes an empty tail from an invalid cursor.
+	&if %dst = @slice.sub(~writer/bytes, ~writer/pos, %count) {
+		; Empty slices may have null data pointers.
+		&if icmp ne i64 %count, 0 {
+			call void @llvm.memmove.p0.p0.i64(ptr %dst/data, ptr %value/data, i64 %count, i1 false)
+		}
+		~writer/pos = add i64 ~writer/pos, %count
+		&ret true
+	}
+	; Insufficient capacity leaves every byte untouched.
+	&ret false
+}
+
+; Copy the payload before writing its prefix so the source may start at
+; the same address as the destination, even when adding a discriminator.
+define i1 @bytes.write.variable(&ref %Writer ~writer, i64 %limit, %Bytes %value) {
+	; Enforce the caller's bound even when the buffer is larger.
+	&try icmp ule i64 %value/len, %limit
+	%size = @natural.size(%value/len)
+	; Reserve only after proving the prefix fits without wrapping the position.
+	&try icmp uge i64 &(@writer.remaining(~writer)), %size
+	~trial: %Writer = ~writer
+	~trial/pos = add i64 ~trial/pos, %size
+	; The fixed write checks the remaining range before moving any bytes.
+	&try @bytes.write.fixed(~trial, %value/len, %value)
+	; The reserved prefix is exactly the size required by this count.
+	&try @natural.write(~writer, %value/len)
+	~writer = ~trial
+	&ret true
+}
