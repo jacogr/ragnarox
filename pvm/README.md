@@ -537,10 +537,14 @@ fetch without spending an attempt or charging the block again. If a
 complete run and cut no longer fit, an uncached entry resumes through
 the ordinary interpreter with the same machine, RAM, prices and budget.
 
-A transfer requires a full PC tag check. Filling a terminator establishes
-a readable tag for each possible static destination. An unpublished
-destination gets a sentinel tag of −1. A published entry keeps its full
-PC even if the destination shares its index.
+A static transfer first checks the remaining budget. On the first
+attempt to enter a destination, checked fetch resolves its exact byte PC.
+The source cell keeps that PC in the low 32 bits of the destination and
+stores the arena index plus one in the high 32 bits. Zero in the high
+word means unresolved. A branch selects its destination from live
+registers on every attempt. The two paths can resolve independently.
+A directory collision cannot move a linked cell. Rebinding discards all
+links along with the arena. Only the guest PC is visible on a stop.
 
 Each indirect jump computes its 32-bit byte address from the live register
 before any accompanying write. The low eight bits of the address divided

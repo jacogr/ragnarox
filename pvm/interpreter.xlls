@@ -83,6 +83,8 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	pc: i32, op: i8, a: i8, b: i8, d: i8, x: i64, y: i64
 }
 ; The fifth argument carries the sequential PC for the matched slot.
+; A static destination keeps its byte PC in the low word and a resolved
+; cell index plus one in the high word. All other operands stay unpacked.
 ; Its exact current PC remains in the slot for faults and control exits.
 %Handler = &alias ptr(%Reason (&ref %Thread, &ref %Machine, &ref %Hot, i64, i64, i1))
 %Table = &struct {
@@ -523,8 +525,7 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinli
 ; published index can name a different PC, including the origin of this
 ; edge. Leave it intact so its full tag still controls collision handling.
 define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
-	; Invalid static transfers use the checked control path. Their targets
-	; never reach direct dispatch or the reachable prefix of the bitmap.
+	; A dynamic resolution only publishes in-range destinations.
 	&if icmp uge i64 %pc, %len { &ret }
 	%index = and i64 %pc, 131071
 	%word = lshr i64 %index, 6
@@ -533,22 +534,6 @@ define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
 	; until fetch installs a decoded instruction, handler and price slot.
 	&if icmp eq i64 &(and i64 %table/valid[%word], %bit), 0 {
 		%table/directory[%index]/pc = -1
-	}
-	&ret
-}
-
-; Initialize static successor tags before calling the handler.
-; A dynamic destination gains its guard at the first successful resolution.
-define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
-	; Conditional branches and explicit fallthrough can use this address.
-	@thread.guard(%table, ~s/next, %len)
-	%reg = icmp ult i8 &(sub i8 ~s/op, 170), 6
-	; Direct jumps and register branches carry their destination in X.
-	&if or i1 %reg, &(icmp eq i8 ~s/op, 40) {
-		@thread.guard(%table, ~s/x, %len)
-	; Static load-and-jump and immediate comparisons branch to Y.
-	} &else &if icmp ult i8 &(sub i8 ~s/op, 80), 11 {
-		@thread.guard(%table, ~s/y, %len)
 	}
 	&ret
 }
@@ -592,10 +577,8 @@ define private ?ptr(%Hot) @thread.prepare(&const %Program ~p, i64 %pc, %Table %t
 		%dir[0]/pc = ~at
 		%table/valid[%word] = or i64 %valid, %bit
 		~cell = add i64 ~cell, 1
-		; Only transfers need full-tag successor guards. A host suspends
-		; at its causing PC before the host loop advances to a fresh fetch.
+		; A control transfer ends the sequential run.
 		&if @opcode.terminates(%slot[0]/op) {
-			@thread.edges(%table, %slot[0], ~p/frame/code/len)
 			%table/used[0] = ~cell
 			&ret &addr(%table/hot[%first])
 		}
@@ -653,7 +636,8 @@ define private %Instruction @thread.operands(&const %Hot ~s) {
 	~i/a = ~s/a
 	~i/b = ~s/b
 	~i/d = ~s/d
-	~i/skip = sub i64 &(sub i64 ~s/next, &(zext i32 ~s/pc to i64)), 1
+	%next = and i64 ~s/next, 4294967295
+	~i/skip = sub i64 &(sub i64 %next, &(zext i32 ~s/pc to i64)), 1
 	~i/x = ~s/x
 	~i/y = ~s/y
 	&ret ~i
@@ -676,27 +660,59 @@ define private %Reason @thread.cut(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot 
 	&ret @thread.pause(~t, ~m, &(add i64 %remaining, 1), %seq, false)
 }
 
+; Populate a static edge only after checked fetch has returned a stable
+; instruction cell. The directory can evict it without moving the cell.
+define private %Reason @thread.bind(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %pc, i1 %entry) noinline {
+	; A full arena defers the destination attempt to checked execution.
+	&if %slot = @thread.fetch(~t/program[0], %pc, ~t/table) {
+		; A fresh run spans at most 400 bytes, so it cannot evict
+		; its first directory entry before fetch returns.
+		%index = and i64 %pc, 131071
+		%cell = zext i32 ~t/table/directory[%index]/index to i64
+		%packed = or i64 %pc, &(shl i64 &(add i64 %cell, 1), 32)
+		%op = ~s/op
+		%imm = icmp ult i8 &(sub i8 %op, 80), 11
+		; Explicit fallthrough and both branch families can use next.
+		; Equal taken and fallthrough PCs can share the same index.
+		&if icmp eq i64 ~s/next, %pc { ~s/next = %packed }
+		; Immediate comparisons and load-and-jump carry their PC in Y.
+		&if %imm {
+			; Never change a distinct unselected target.
+			&if icmp eq i64 ~s/y, %pc { ~s/y = %packed }
+		; Register branches and direct jumps carry the PC in X.
+		} &else &if icmp ne i8 %op, 1 {
+			; The selected edge may instead have been the fallthrough.
+			&if icmp eq i64 ~s/x, %pc { ~s/x = %packed }
+		}
+		%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %packed, i1 true)
+		ret i8 %r
+	}
+	&ret @thread.pause(~t, ~m, %remaining, %pc, true)
+}
+
 ; All handlers use the same ABI. Only the run frame and caller-owned data
 ; cross a mandatory tail call. The budget already excludes the current step.
 ; The slot argument belongs to the departing handler. Only this dispatcher
 ; uses entry to distinguish a transfer from an already paid successor.
 define private %Reason @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~prior,
-		i64 %remaining, i64 %pc, i1 %entry) alwaysinline {
+		i64 %remaining, i64 %word, i1 %entry) alwaysinline {
+	; Only the low half names a guest PC, including on budget stops.
+	%pc = and i64 %word, 4294967295
 	; A stopped invocation may not fetch or charge its successor.
 	&if icmp eq i64 %remaining, 0 {
 		&ret @thread.pause(~t, ~m, %remaining, %pc, %entry)
 	}
 	~slot: ptr(%Hot) = &addr(~prior)
-	; Every transfer destination has a readable tag from static fill
-	; or dynamic resolution. Rebinding requires fresh edge setup.
+	; A zero high word requires a checked destination lookup.
 	&if %entry {
-		%index = and i64 %pc, 131071
-		%dir = &addr(~t/table/directory[%index])
-		; A collision must resume through checked fetch.
-		&if icmp ne i64 %dir[0]/pc, %pc {
-			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
+		%cell = lshr i64 %word, 32
+		; Resolve a static edge only for a live successor attempt.
+		&if icmp eq i64 %cell, 0 {
+			%miss = musttail call i8 @thread.bind(ptr &addr(~t), ptr &addr(~m), ptr &addr(~prior), i64 %remaining, i64 %pc, i1 true)
+			ret i8 %miss
 		}
-		~slot = &addr(~t/table/hot[&(zext i32 %dir[0]/index to i64)])
+		~slot = &addr(~t/table/hot[&(sub i64 %cell, 1)])
 		%price = ~slot[0]/price
 		; Defer first charges and short balances to the normal charge path.
 		&if or i1 &(icmp eq i64 %price, 0), &(icmp ult i64 ~m/gas, %price) {
@@ -1117,7 +1133,20 @@ define private %Reason @thread.transfer(&ref %Thread ~t, &ref %Machine ~m, &ref 
 	; A hit still requires the exact destination tag, budget and block charge.
 	&if and i1 %match, &(icmp ne i64 %address, 0) {
 		%pc = and i64 %word, 4294967295
-		%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %pc, i1 true)
+		; A budget stop never reads a destination.
+		&if icmp eq i64 %remaining, 0 {
+			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
+		}
+		%dir = &addr(~t/table/directory[&(and i64 %pc, 131071)])
+		; A dynamic destination still needs an exact tag.
+		&if icmp ne i64 %dir[0]/pc, %pc {
+			&ret @thread.pause(~t, ~m, %remaining, %pc, true)
+		}
+		; Every published index is below 131071. Reuse the transfer
+		; path without retaining a link in a dynamic instruction.
+		%one = add nuw i32 %dir[0]/index, 1
+		%packed = or i64 %pc, &(shl i64 &(zext i32 %one to i64), 32)
+		%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %packed, i1 true)
 		ret i8 %r
 	}
 	%miss = musttail call i8 @thread.resolve(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 %address, i1 false)
