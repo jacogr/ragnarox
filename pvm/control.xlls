@@ -4,7 +4,7 @@
 ; Gray Paper v0.8.1 pvm.tex, sjump, branch and eq:jumptablealignment.
 ; These are single-step PC mutations. Invocation and charging are separate.
 &import <rx-pvm:machine> {
-	%Machine, %Step, @step.result, &Reason::Continue, &Reason::Host,
+	%Machine, %Reason, %Step, @step.result, &Reason::Continue, &Reason::Host,
 	&Reason::Panic, &Reason::Halt
 }
 &import <rx-pvm:program> { %Program, @program.block }
@@ -19,22 +19,31 @@ define private %Step @jump(%Program %program, &ref %Machine ~m, i64 %target) {
 	&ret @step.result(&Reason::Continue, 0)
 }
 
-; Dynamic addresses are aligned, one-based table positions in bytes.
-define internal %Step @control.dynamic(%Program %program, &ref %Machine ~m, i64 %sum) {
+; Decode a wrapped dynamic address before validating its target PC.
+define internal !(%Reason)i64 @control.destination(&const %Program ~program, i64 %sum) {
 	%addr = and i64 %sum, 4294967295
 	; The return sentinel takes precedence over table bounds.
-	&if icmp eq i64 %addr, 4294901760 { &ret @step.result(&Reason::Halt, 0) }
+	&if icmp eq i64 %addr, 4294901760 { &ret(failure) &Reason::Halt }
 	; Position zero has no ordinal.
-	&if icmp eq i64 %addr, 0 { &ret @step.result(&Reason::Panic, 0) }
+	&if icmp eq i64 %addr, 0 { &ret(failure) &Reason::Panic }
 	; Alignment is two, independent of the encoded table width.
-	&if icmp ne i64 &(and i64 %addr, 1), 0 { &ret @step.result(&Reason::Panic, 0) }
+	&if icmp ne i64 &(and i64 %addr, 1), 0 { &ret(failure) &Reason::Panic }
 	%index = sub i64 &(lshr i64 %addr, 1), 1
 	; Logical zero-width entries resolve to PC zero too.
-	&if %target = @frame.jump(%program/frame, %index) {
-		&ret @jump(%program, ~m, %target)
-	}
+	&if %target = @frame.jump(~program/frame, %index) { &ret %target }
 	; Missing ordinals preserve the causing PC.
-	&ret @step.result(&Reason::Panic, 0)
+	&ret(failure) &Reason::Panic
+}
+
+; The checked path validates a block start directly against the mask.
+define private %Step @control.dynamic(&const %Program ~program, &ref %Machine ~m, i64 %sum) {
+	; Only a decoded address can change the PC.
+	&if %target = @control.destination(~program, %sum) {
+		&ret @jump(~program, ~m, %target)
+	; Halt and malformed addresses leave it at the causing instruction.
+	} &else %reason {
+		&ret @step.result(%reason, 0)
+	}
 }
 
 ; The immediate and register tables share six comparison predicates.
