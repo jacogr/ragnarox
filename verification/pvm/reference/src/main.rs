@@ -26,6 +26,7 @@ struct Snapshot {
     status: i64,
 }
 
+// Borrow fixed buffers across the xllc ABI and capture one prefix.
 fn probe(wire: &[u8], seed: &[u64; 13], gas: u64, event: u64) -> Snapshot {
     let mut s = Snapshot {
         words: [0; 18],
@@ -55,6 +56,7 @@ struct Runner {
 }
 
 impl Runner {
+    // Require the JamV1 comparison profile and disallow backend fallback.
     fn new() -> Self {
         let mut config = Config::default();
         config.set_backend(Some(BackendKind::Interpreter));
@@ -73,12 +75,14 @@ impl Runner {
         }
     }
 
+    // Wrap the same raw section consumed by the local validator.
     fn blob(wire: &[u8]) -> ProgramBlob {
         let mut parts = ProgramParts::empty(InstructionSetKind::JamV1);
         parts.code_and_jump_table = wire.to_vec().into();
         ProgramBlob::from_parts(parts).unwrap()
     }
 
+    // Keep reference and paper expectations separate for final terminators.
     fn admission(&self, op: u8, rx: bool, reference: bool) {
         let wire = [0, 0, 1, op, 1];
         assert_eq!(
@@ -86,6 +90,7 @@ impl Runner {
             i64::from(rx),
             "opcode {op}"
         );
+        // Only a validation refusal counts as a negative result.
         match Module::from_blob(&self.engine, &self.profile, Self::blob(&wire)) {
             Ok(_) => assert!(reference, "unexpected approval {op}"),
             Err(CompileError::ValidationFailed(..)) => {
@@ -106,6 +111,7 @@ impl Runner {
     ) {
         let module = Module::from_blob(&self.engine, &self.profile, Self::blob(wire)).unwrap();
         let cost = module.calculate_gas_cost_for(ProgramCounter(0)).unwrap();
+        // Check independently priced examples before comparing both implementations.
         if let Some(value) = price {
             assert_eq!(cost, value, "price {wire:?}");
         }
@@ -113,15 +119,18 @@ impl Runner {
         let mut size = 4096u32;
         vm.zero_memory_with_memory_protection(65536, size, MemoryProtection::ReadWrite)
             .unwrap();
+        // Initialize even the registers the fixture should leave untouched.
         for (i, value) in seed.into_iter().enumerate() {
             vm.set_reg(Reg::from_raw(i as u32).unwrap(), value);
         }
         vm.set_gas(gas.try_into().unwrap());
         vm.set_next_program_counter(ProgramCounter(0));
+        // Bound execution by the expected sequence of interrupts.
         for (n, &cause) in expected.iter().enumerate() {
             let context = format!("wire={wire:?} seed={seed:?} gas={gas} event={n}");
             let s = probe(wire, &seed, gas, n as u64);
             assert_eq!(s.status, i64::from(size), "{context}");
+            // Translate public interrupt variants to the local reason and payload.
             let interrupt = match vm.run().unwrap() {
                 InterruptKind::Finished => (1, 0),
                 InterruptKind::Trap => (2, 0),
@@ -144,6 +153,7 @@ impl Runner {
                 u64::try_from(vm.gas()).unwrap(),
             ];
             assert_eq!(s.words[..5], header, "{context}");
+            // Check all registers at suspension as well as termination.
             for i in 0..13 {
                 assert_eq!(
                     s.words[5 + i],
@@ -161,6 +171,7 @@ impl Runner {
                 "{context}"
             );
             let memory = vm.read_memory(65536, size).unwrap();
+            // Report only the first differing byte of the complete image.
             if let Some(pos) = memory.iter().zip(s.memory.iter()).position(|(a, b)| a != b) {
                 panic!(
                     "{context} +{pos}: reference={} local={}",
@@ -182,6 +193,7 @@ impl Runner {
     }
 }
 
+// Advance the reproducible xorshift64 stream by one word.
 fn draw(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -189,6 +201,7 @@ fn draw(state: &mut u64) -> u64 {
     *state
 }
 
+// Run fixed admission and execution witnesses before generated cases.
 fn main() {
     let mut runner = Runner::new();
     runner.admission(0, true, true);
@@ -227,7 +240,9 @@ fn main() {
         runner.snapshots
     );
     let mut state = 0x5081_2026_d1ff_0001;
+    // Visit each three-register opcode equally often.
     for op in 190..=230 {
+        // Vary aliases, destination high bits and full-width inputs.
         for _ in 0..64 {
             let wire = [
                 0,
