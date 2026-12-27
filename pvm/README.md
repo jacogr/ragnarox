@@ -514,8 +514,12 @@ count, the validated view, a two-entry price FIFO and a 256-entry dynamic
 jump cache (8,407,104 bytes total on 64-bit targets). Each 16-byte directory
 entry holds the exact PC, a cell index and one previous index plus one.
 A collision can recover the previous cell after checking its PC. Each
-48-byte cell holds the typed handler, sequential PC, price, validated
-32-bit byte PC and execution operands. Code length is bounded by 2²⁵.
+index selects a typed handler, a 16-byte operand record and 24 bytes of
+metadata in separate arrays. The operands hold X, the low word of Y, the
+opcode and three register indices. The metadata holds the sequential PC
+word, price, byte PC and upper word of Y. Keeping both words preserves
+invalid wide destinations for the ordinary control checks as well as
+resolved links. Code length is bounded by 2²⁵.
 Caller-supplied PCs are checked at full width before narrowing.
 
 Binding resets the arena cursor, jump cache, FIFO and reachable bitmap
