@@ -228,7 +228,20 @@ page. Changing access preserves bytes and retains the slot, even while
 inaccessible. Capacity exhaustion and invalid mapping requests return local
 `%MapError` failures.
 
+`@memory.init.image` borrows a sorted table of distinct `%ImagePage` entries
+and reserves one private slot per entry. Keep the table and pool exclusive
+and the 4096-byte sources immutable, live and disjoint from writable memory
+until the last use of the descriptor. Only the original keys can be remapped.
+The first successful scalar access or host write copies the page. Capture
+can read untouched source bytes directly. Reinitialize for each new image,
+even when the source addresses stay the same.
+
 ### Page index
+
+Scalar accesses check up to two slot indices against the full page base
+and live permission. A crossing checks both pages before copying the two
+spans and retains the pair in guest order. On a miss, image memory searches
+its sorted table and ordinary memory follows the tree below.
 
 Each slot stores two 32-bit child indices alongside its payload. Empty
 initialization sets the used count to zero without clearing the pool.
@@ -238,7 +251,7 @@ number from least to most significant. The root plus at most 20 descendants
 bounds each lookup or insertion at 21 comparisons. An insertion initializes
 its slot after checking capacity and before linking it. No page data moves.
 
-Each scalar resolves at most two pages, once each, in access order.
+Each scalar needs at most two tree searches, in access order.
 The [shared-prefix test](../tests/pvm/memory.xlls) constructs the full
 21-slot path and checks every link after remapping and failed insertion.
 
