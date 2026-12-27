@@ -8,6 +8,9 @@ use polkavm::{
 };
 use polkavm_common::program::InstructionSetKind;
 
+mod corpus;
+use corpus::Frozen;
+
 extern "C" {
     fn rx_probe(
         wire: *const u8,
@@ -15,6 +18,7 @@ extern "C" {
         seed: *const u64,
         gas: u64,
         event: u64,
+        frozen: u64,
         out: *mut u64,
         bytes: *mut u8,
     ) -> i64;
@@ -27,10 +31,16 @@ struct Snapshot {
 }
 
 // Borrow fixed buffers across the xllc ABI and capture one prefix.
-fn probe(wire: &[u8], seed: &[u64; 13], gas: u64, event: u64) -> Snapshot {
+fn probe(
+    wire: &[u8],
+    seed: &[u64; 13],
+    gas: u64,
+    event: u64,
+    initial: Option<&[u8; 8192]>,
+) -> Snapshot {
     let mut s = Snapshot {
         words: [0; 18],
-        memory: [0; 8192],
+        memory: initial.copied().unwrap_or([0; 8192]),
         status: -1,
     };
     // SAFETY: bridge.xlls borrows these disjoint arrays only during this call.
@@ -42,6 +52,7 @@ fn probe(wire: &[u8], seed: &[u64; 13], gas: u64, event: u64) -> Snapshot {
             seed.as_ptr(),
             gas,
             event,
+            u64::from(initial.is_some()),
             s.words.as_mut_ptr(),
             s.memory.as_mut_ptr(),
         )
@@ -83,20 +94,19 @@ impl Runner {
     }
 
     // Keep reference and paper expectations separate for final terminators.
-    fn admission(&self, op: u8, rx: bool, reference: bool) {
-        let wire = [0, 0, 1, op, 1];
+    fn admission(&self, wire: &[u8], rx: bool, reference: bool) {
         assert_eq!(
-            probe(&wire, &[0; 13], 0, u64::MAX).status,
+            probe(wire, &[0; 13], 0, u64::MAX, None).status,
             i64::from(rx),
-            "opcode {op}"
+            "opcode {wire:?}"
         );
         // Only a validation refusal counts as a negative result.
-        match Module::from_blob(&self.engine, &self.profile, Self::blob(&wire)) {
-            Ok(_) => assert!(reference, "unexpected approval {op}"),
+        match Module::from_blob(&self.engine, &self.profile, Self::blob(wire)) {
+            Ok(_) => assert!(reference, "unexpected approval {wire:?}"),
             Err(CompileError::ValidationFailed(..)) => {
-                assert!(!reference, "unexpected rejection {op}")
+                assert!(!reference, "unexpected rejection {wire:?}")
             }
-            Err(e) => panic!("module error {op}: {e}"),
+            Err(e) => panic!("module error {wire:?}: {e}"),
         }
     }
 
@@ -109,6 +119,19 @@ impl Runner {
         expected: &[(u64, u64)],
         price: Option<i64>,
     ) {
+        self.execute(wire, seed, gas, expected, price, None);
+    }
+
+    // Compare a live reference and local replay, optionally against frozen observations too.
+    fn execute(
+        &mut self,
+        wire: &[u8],
+        seed: [u64; 13],
+        gas: u64,
+        expected: &[(u64, u64)],
+        price: Option<i64>,
+        frozen: Option<&Frozen>,
+    ) {
         let module = Module::from_blob(&self.engine, &self.profile, Self::blob(wire)).unwrap();
         let cost = module.calculate_gas_cost_for(ProgramCounter(0)).unwrap();
         // Check independently priced examples before comparing both implementations.
@@ -116,9 +139,15 @@ impl Runner {
             assert_eq!(cost, value, "price {wire:?}");
         }
         let mut vm = module.instantiate().unwrap();
-        let mut size = 4096u32;
+        // Only frozen cases begin with an upper mapping and nonzero data.
+        let initial = frozen.map(|_| std::array::from_fn::<_, 8192, _>(|i| (i * 17 + 3) as u8));
+        let mut size = if initial.is_some() { 8192u32 } else { 4096 };
         vm.zero_memory_with_memory_protection(65536, size, MemoryProtection::ReadWrite)
             .unwrap();
+        // Install the exact same initial image on both sides.
+        if let Some(data) = &initial {
+            vm.write_memory(65536, data).unwrap();
+        }
         // Initialize even the registers the fixture should leave untouched.
         for (i, value) in seed.into_iter().enumerate() {
             vm.set_reg(Reg::from_raw(i as u32).unwrap(), value);
@@ -128,7 +157,7 @@ impl Runner {
         // Bound execution by the expected sequence of interrupts.
         for (n, &cause) in expected.iter().enumerate() {
             let context = format!("wire={wire:?} seed={seed:?} gas={gas} event={n}");
-            let s = probe(wire, &seed, gas, n as u64);
+            let s = probe(wire, &seed, gas, n as u64, initial.as_ref());
             assert_eq!(s.status, i64::from(size), "{context}");
             // Translate public interrupt variants to the local reason and payload.
             let interrupt = match vm.run().unwrap() {
@@ -178,6 +207,11 @@ impl Runner {
                     memory[pos], s.memory[pos]
                 );
             }
+            // Preserve the historical raw reference PC before outer normalization.
+            if let Some(case) = frozen {
+                assert_eq!(vm.program_counter().map(|pc| pc.0), case.pc, "{context}");
+                case.check(&s, seed, initial.as_ref().unwrap());
+            }
             self.snapshots += 1;
             // Keep the reference instance live across both kinds of suspension.
             match cause {
@@ -204,10 +238,10 @@ fn draw(state: &mut u64) -> u64 {
 // Run fixed admission and execution witnesses before generated cases.
 fn main() {
     let mut runner = Runner::new();
-    runner.admission(0, true, true);
-    runner.admission(255, false, false);
-    runner.admission(1, true, false);
-    runner.admission(170, true, false);
+    runner.admission(&[0, 0, 1, 0, 1], true, true);
+    runner.admission(&[0, 0, 1, 255, 1], false, false);
+    runner.admission(&[0, 0, 1, 1, 1], true, false);
+    runner.admission(&[0, 0, 1, 170, 1], true, false);
     let mut seed = [0; 13];
     seed[0] = 0xffff0000;
     seed[12] = 69632;
@@ -239,6 +273,7 @@ fn main() {
         "4 admission checks (2 expected GP-PVM-004 differences), 6 fixed executions, {} snapshots",
         runner.snapshots
     );
+    corpus::run(&mut runner);
     let mut state = 0x5081_2026_d1ff_0001;
     // Visit each three-register opcode equally often.
     for op in 190..=230 {
