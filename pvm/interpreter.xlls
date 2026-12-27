@@ -412,6 +412,42 @@ define private i1 @thread.fill(&const %Program ~p, i64 %pc, &ref %Hot ~s) noinli
 	&ret false
 }
 
+; Initialize only the PC tag of an unpublished successor. An already
+; published index can name a different PC, including the origin of this
+; edge. Leave it intact so its full tag still controls collision handling.
+define private void @thread.guard(%Table %table, i64 %pc, i64 %len) {
+	; Invalid static transfers use the checked control path. Their targets
+	; never reach direct dispatch or the reachable prefix of the bitmap.
+	&if icmp uge i64 %pc, %len { &ret }
+	%index = and i64 %pc, 131071
+	%word = lshr i64 %index, 6
+	%bit = shl i64 1, &(and i64 %index, 63)
+	; The sentinel cannot equal an in-range byte PC. Leave validity clear
+	; until fetch installs a decoded instruction, handler and price slot.
+	&if icmp eq i64 &(and i64 %table/valid[%word], %bit), 0 {
+		%table/hot[%index]/pc = -1
+	}
+	&ret
+}
+
+; All in-chain successors are static. Initialize tags for the sequential
+; edge and each possible branch edge before the handler can be called.
+; Indirect transfers return to the outer loop, which checks the bitmap.
+define private void @thread.edges(%Table %table, &const %Hot ~s, i64 %len) {
+	; Every nonterminator has a successor by program validation. Conditional
+	; branches and explicit fallthrough also use this address.
+	@thread.guard(%table, ~s/next, %len)
+	%reg = icmp ult i8 &(sub i8 ~s/op, 170), 6
+	; Direct jumps and register branches carry their destination in X.
+	&if or i1 %reg, &(icmp eq i8 ~s/op, 40) {
+		@thread.guard(%table, ~s/x, %len)
+	; Immediate comparisons branch to Y.
+	} &else &if icmp ult i8 &(sub i8 ~s/op, 81), 10 {
+		@thread.guard(%table, ~s/y, %len)
+	}
+	&ret
+}
+
 ; Direct callers can supply arbitrary PCs. Validate bounds before consulting
 ; any bitmap word and publish a new handler only after the fill succeeds.
 define private ?ptr(%Hot) @thread.fetch(&const %Program ~p, i64 %pc, %Table %table) {
@@ -422,7 +458,7 @@ define private ?ptr(%Hot) @thread.fetch(&const %Program ~p, i64 %pc, %Table %tab
 	%bit = shl i64 1, &(and i64 %index, 63)
 	%valid = %table/valid[%word]
 	%slot = &addr(%table/hot[%index])
-	; An unset bit leaves the tag and function pointer unreadable.
+	; Only a published slot can be used by an arbitrary caller.
 	&if icmp ne i64 &(and i64 %valid, %bit), 0 {
 		; Compare the full PC even at slot zero.
 		&if icmp eq i64 %slot[0]/pc, %pc { &ret %slot }
@@ -430,7 +466,9 @@ define private ?ptr(%Hot) @thread.fetch(&const %Program ~p, i64 %pc, %Table %tab
 	%ok = call i1 @thread.fill(ptr &addr(~p), i64 %pc, ptr %slot)
 	; An unmarked operand must panic before pricing.
 	&if icmp eq i1 %ok, false { &ret(none) }
+	; Mark this slot before visiting edges, including a self-loop.
 	%table/valid[%word] = or i64 %valid, %bit
+	@thread.edges(%table, %slot[0], ~p/frame/code/len)
 	&ret %slot
 }
 
@@ -464,18 +502,14 @@ define private %Reason @thread.pause(&ref %Thread ~t, &ref %Machine ~m, i64 %rem
 ; uses entry to distinguish a transfer from an already paid successor.
 define private %Reason @thread.next(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~prior,
 		i64 %remaining, i64 %pc, i1 %entry) alwaysinline {
-	; Bound the bitmap access and avoid even fetching past a budget stop.
-	%outside = icmp uge i64 %pc, ~t/program[0]/frame/code/len
-	&if or i1 %outside, &(icmp eq i64 %remaining, 0) {
+	; A stopped invocation may not fetch or charge its successor.
+	&if icmp eq i64 %remaining, 0 {
 		&ret @thread.pause(~t, ~m, %remaining, %pc, %entry)
 	}
+	; Every possible successor here is in range and has a readable tag
+	; from thread.edges. Eviction only replaces one initialized tag with
+	; another. Rebinding clears validity and requires fresh edge setup.
 	%index = and i64 %pc, 131071
-	%word = lshr i64 %index, 6
-	%bit = shl i64 1, &(and i64 %index, 63)
-	; Never inspect an uninitialized slot or handler.
-	&if icmp eq i64 &(and i64 ~t/table/valid[%word], %bit), 0 {
-		&ret @thread.pause(~t, ~m, %remaining, %pc, %entry)
-	}
 	%slot = &addr(~t/table/hot[%index])
 	; The entire PC must match even when the low bits collide.
 	&if icmp ne i64 %slot[0]/pc, %pc {
