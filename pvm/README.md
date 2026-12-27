@@ -557,7 +557,8 @@ directory entries only after the whole block fits. Interior entry starts
 at the requested instruction, preserving the caller's charge state.
 A directory collision cannot move a prepared block. If the block exceeds
 the remaining capacity, the ordinary interpreter continues with the same
-machine, RAM, prices and budget. A shorter block can still use that space.
+machine, RAM, prices and budget through all remaining host replies. A
+fresh invocation can still use that space for a smaller block.
 
 A static transfer first checks the remaining budget. On the first
 attempt to enter a destination, checked fetch resolves its exact byte PC.

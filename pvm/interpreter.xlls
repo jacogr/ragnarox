@@ -101,7 +101,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 }
 %Thread = &struct {
 	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table,
-	remaining: i64, detail: i64, cause: i64, reason: %Reason
+	remaining: i64, detail: i64, cause: i64, checked: i1, reason: %Reason
 }
 
 ; Caller-owned storage. Allocate outside the stack, lend exclusively to
@@ -286,6 +286,12 @@ define internal !(%Limit)%Invocation @interpreter.resume(&ref %Thread ~t, &ref %
 	&if icmp eq ptr ~t/table/hot, null {
 		%local = &try @interpreter.checked(~t/program[0], ~m, ~t/ram[0], ~remaining, ~prices, ~t/table)
 		&ret %local
+	}
+	; A failed block reservation stays checked through every reply.
+	; Retrying its unpublished prefix at each interior PC can be quadratic.
+	&if ~t/checked {
+		%fallback = &try @thread.fallback(~t, ~m, ~remaining, ~prices)
+		&ret %fallback
 	}
 	; A continuing reply already advanced the PC in the paid block.
 	&if icmp ne i64 ~t/cause, 0 {
@@ -593,6 +599,8 @@ define private ?i64 @thread.prepare(&const %Program ~p, i64 %pc, %Table %table) 
 	; An unmarked PC can never publish a directory entry.
 	&if !@program.entry(~p, %pc) { &ret(none) }
 	%first = %table/used[0]
+	; A full arena cannot admit even a single operation.
+	&if icmp uge i64 %first, 131071 { &ret(none) }
 	~at: i64 = @block.start(~p, %pc)
 	~cell: i64 = %first
 	~entry: i64 = %first
@@ -767,6 +775,16 @@ define private %Reason @thread.dispatch(&ref %Thread ~t, &ref %Machine ~m, i64 %
 	unreachable
 }
 
+; Borrow a local decode table only while checked execution is active.
+; No stack pointer escapes across a host callback.
+define private !(%Limit)%Invocation @thread.fallback(&ref %Thread ~t, &ref %Machine ~m,
+		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
+	~local: %Decoded
+	%fallback = @local.table(~local)
+	%checked = &try @interpreter.checked(~t/program[0], ~m, ~t/ram[0], ~remaining, ~prices, %fallback)
+	&ret %checked
+}
+
 ; Start or resume after a miss. Keep the fallback table off the reply path.
 define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~m,
 		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
@@ -787,9 +805,8 @@ define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t, &ref %Machine ~
 		; to the checked interpreter with the existing block prices.
 		} &else {
 			~remaining = add i64 ~remaining, 1
-			~local: %Decoded
-			%fallback = @local.table(~local)
-			%checked = &try @interpreter.checked(~t/program[0], ~m, ~t/ram[0], ~remaining, ~prices, %fallback)
+			~t/checked = true
+			%checked = &try @thread.fallback(~t, ~m, ~remaining, ~prices)
 			&ret %checked
 		}
 		; Normalize terminal results once at the public invocation boundary.
