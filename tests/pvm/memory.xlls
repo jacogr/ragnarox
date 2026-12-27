@@ -179,3 +179,105 @@ define private i1 @exception(%Step %s, %Reason %reason, i64 %page) {
 	&try icmp eq i32 ~slots[20]/children[0], 0
 	&try icmp eq i32 ~slots[20]/children[1], 0
 }
+
+; Check unaligned accesses against literal bytes and high-bit unsigned
+; results. Both neighboring guards must survive every narrow store.
+define private i1 @single.page(i64 %address, i64 %width, i64 %expected) {
+	~slots: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 1)))
+	; Fixture setup must succeed before checking the payload guards.
+	&if @memory.map(~ram, u0x5D3B7000, &Access::Write) {} &else %err { &ret false }
+	%offset = and i64 %address, 4095
+	%before = sub i64 %offset, 1
+	%after = add i64 %offset, %width
+	~slots[0]/bytes[%before] = 37
+	~slots[0]/bytes[%after] = 94
+	; Use different high address bits for the store and load.
+	&if %s = @memory.store(~ram, %address, %width, u0xC3526F09DA478BE1) {
+		&try @exception(%s, &Reason::Continue, 0)
+	; Every fixture width must be accepted.
+	} &else { &ret false }
+	&try icmp eq i8 ~slots[0]/bytes[%before], 37
+	&try icmp eq i8 ~slots[0]/bytes[%after], 94
+	~digits: [8 x i8] = c"\E1\8B\47\DA\09\6F\52\C3"
+	~i: i64 = 0
+	; Verify the stored octets independently of the scalar reader.
+	&while icmp ult i64 ~i, %width {
+		%at = add i64 %offset, ~i
+		&try icmp eq i8 ~slots[0]/bytes[%at], ~digits[~i]
+		~i = add i64 ~i, 1
+	}
+	~out: i64 = -1
+	%low = and i64 %address, 4294967295
+	; The mapped page must accept a read at the reduced address.
+	&if %r = @memory.load(~ram, %low, %width, ~out) {
+		&try @exception(%r, &Reason::Continue, 0)
+		&ret icmp eq i64 ~out, %expected
+	}
+	; A missing result would incorrectly reject a valid width.
+	&ret false
+}
+
+&test "unaligned scalar widths truncate stores and zero extend loads" {
+	&try @single.page(u0xA219B4075D3B70D5, 1, u0xE1)
+	&try @single.page(u0x1906C4A35D3B7A37, 2, u0x8BE1)
+	&try @single.page(u0xC0476F165D3B734D, 4, u0xDA478BE1)
+	&try @single.page(u0xFFFFFFFF5D3B7FF7, 8, u0xC3526F09DA478BE1)
+}
+
+&test "full page keys distinguish colliding slots and live remaps" {
+	~slots: [2 x %Page]
+	%pool = @slice.from(&addr(~slots[0]), 2)
+	~ram: %Memory = @memory.init(%pool)
+	; The two page numbers share all nineteen low routing bits.
+	&try @memory.map(~ram, u0x1A2B3000, &Access::Write)
+	&try @memory.map(~ram, u0x9A2B3000, &Access::Write)
+	%a = &try @memory.store(~ram, u0x1A2B3FF8, 8, u0x31C74A598D21BF60)
+	&try @exception(%a, &Reason::Continue, 0)
+	%b = &try @memory.store(~ram, u0x9A2B3FF8, 8, u0xE390712AFB068D45)
+	&try @exception(%b, &Reason::Continue, 0)
+	~out: i64 = 17
+	; The last byte fits exactly. One byte further needs an absent page.
+	%cross = &try @memory.store(~ram, u0x9A2B3FF9, 8, 0)
+	&try @exception(%cross, &Reason::Fault, u0x9A2B4000)
+	&try @memory.map(~ram, u0x9A2B3000, &Access::Read)
+	%denied = &try @memory.store(~ram, u0x9A2B3FF8, 8, 0)
+	&try @exception(%denied, &Reason::Fault, u0x9A2B3000)
+	%read = &try @memory.load(~ram, u0xDEADBEEF9A2B3FF8, 8, ~out)
+	&try @exception(%read, &Reason::Continue, 0)
+	&try icmp eq i64 ~out, u0xE390712AFB068D45
+	&try @memory.map(~ram, u0x9A2B3000, &Access::Absent)
+	~out = 17
+	%hidden = &try @memory.load(~ram, u0x9A2B3FF8, 8, ~out)
+	&try @exception(%hidden, &Reason::Fault, u0x9A2B3000)
+	%miss = &try @memory.load(~ram, u0xDA2B3FF8, 8, ~out)
+	&try @exception(%miss, &Reason::Fault, u0xDA2B3000)
+	&try icmp eq i64 ~out, 17
+	&try @memory.map(~ram, u0x9A2B3000, &Access::Write)
+	%restored = &try @memory.load(~ram, u0x9A2B3FF8, 8, ~out)
+	&try @exception(%restored, &Reason::Continue, 0)
+	&try icmp eq i64 ~out, u0xE390712AFB068D45
+	%other = &try @memory.load(~ram, u0x1A2B3FF8, 8, ~out)
+	&try @exception(%other, &Reason::Continue, 0)
+	&try icmp eq i64 ~out, u0x31C74A598D21BF60
+	; Reusing the same backing pool must not expose old keys or bytes.
+	~ram = @memory.init(%pool)
+	%stale = &try @memory.load(~ram, u0x1A2B3FF8, 8, ~out)
+	&try @exception(%stale, &Reason::Fault, u0x1A2B3000)
+	&try @memory.map(~ram, u0x1A2B3000, &Access::Write)
+	%fresh = &try @memory.load(~ram, u0x1A2B3FF8, 8, ~out)
+	&try @exception(%fresh, &Reason::Continue, 0)
+	&try icmp eq i64 ~out, 0
+}
+
+&test "invalid scalar widths take precedence over wrapping and faults" {
+	~ram: %Memory = zeroinitializer
+	~out: i64 = 99
+	&try(none) @memory.load(~ram, 0, 3, ~out)
+	&try(none) @memory.store(~ram, 0, 0, 0)
+	&try(none) @memory.load(~ram, -1, -1, ~out)
+	&try(none) @memory.store(~ram, -1, 16, -1)
+	&try(none) @memory.load(~ram, 65536, 5, ~out)
+	&try(none) @memory.store(~ram, 65536, 7, 0)
+	&try icmp eq i64 ~out, 99
+}
