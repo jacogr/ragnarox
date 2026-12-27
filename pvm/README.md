@@ -569,13 +569,14 @@ unaligned addresses and invalid ordinals always use the single-step checks.
 A collision replaces a mapping only after successful validation.
 Rebinding clears all 256 words.
 
-Every handler checks the remaining budget before dispatching its
-successor. A block transfer also requires a
-known affordable price and a fresh debit. A miss returns to the ordinary
-fetch and charge logic without consuming the successor attempt. The caller
-owns the machine and RAM. The invocation frame holds all other live mutable
-state across tail calls. A stop restores the observable PC, charge status
-and remaining attempts before returning to the caller.
+A central loop calls the handler at the current cell index. A handler
+returns the next index after checking the remaining budget. The arena
+bound signals a pause or exit, with the reason and remaining attempts in
+the invocation frame. A block transfer requires a known affordable price
+and a fresh debit. A miss returns to the ordinary fetch and charge logic
+without consuming the successor attempt. A cut restores the attempt it
+received. A stop restores the observable PC, charge status and remaining
+attempts before returning to the caller.
 
 ## Generic host calls
 
