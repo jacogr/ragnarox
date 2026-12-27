@@ -188,3 +188,94 @@ define private void @swap.ram(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i8 ~pool[2], 128
 	&try icmp eq i8 ~pool[4], 128
 }
+
+&test "a callback can switch memory modes before a crossing fault and a paid retry" {
+	; Swap RAM, store u16 through r3, then halt.
+	%p = &try @program.validate(&s"\00\00\06\0A\05\79\32\32\00\15")
+	~s: ptr(%Prepared) = @regions.prepared
+	@prepared.init(~s[0], %p)
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	~pages: [1 x %Page]
+	~next: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~next, 131072, &Access::Write)
+	&try @memory.write(~next, 135167, &s"Z")
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 4660
+	~m/regs[3] = 135167
+	~left: i64 = 4
+	%fault = &try @host.prepared(~s[0], ~m, ~ram, ~left, @swap.ram, ~next)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 135168
+	&try icmp eq i64 %fault/pc, 2
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~left, 2
+	&try icmp eq i8 ~pages[0]/bytes[4095], 90
+	; The standard region covers both pages. No second charge is due.
+	~m/gas = 0
+	%end = &try @prepared.run(~s[0], ~m, ~next, ~left)
+	&try icmp eq i8 %end/reason, &Reason::Halt
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i8 ~pool[4095], 52
+	&try icmp eq i8 ~pool[4096], 18
+	; Make the destination writable only in the outgoing dynamic memory.
+	~ram = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	; Reuse the same store after swapping from dynamic to read-only RAM.
+	~m = @machine.init(0, 1000)
+	~m/regs[3] = 65536
+	~left = 3
+	%ro = &try @host.prepared(~s[0], ~m, ~ram, ~left, @swap.ram, ~next)
+	&try icmp eq i8 %ro/reason, &Reason::Fault
+	&try icmp eq i64 %ro/detail, 65536
+	&try icmp eq i64 %ro/pc, 2
+	&try icmp eq i1 %ro/charged, true
+	&try icmp eq i64 ~left, 1
+}
+
+&test "linked blocks follow new callers and replacement descriptors in the same mode" {
+	; Load r1 through r2, fall through to a second load into r3, then halt.
+	%p = &try @program.validate(&s"\00\00\07\7C\21\01\7C\23\32\00\2D")
+	~s: ptr(%Prepared) = @regions.prepared
+	@prepared.init(~s[0], %p)
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	~other: %Regions = @layout()
+	~other/ro/source = &s"cd"
+	~second: [16384 x i8]
+	&try @regions.reset(~other, &(@slice.from(&addr(~second[0]), 16384)))
+	~pages: [1 x %Page]
+	~sparse: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~sparse, 65536, &Access::Write)
+	&try @memory.write(~sparse, 65536, &s"Z")
+	~expected: [4 x i8] = c"ZacZ"
+	~pass: i64 = 0
+	; Keep both blocks and their resolved edge live across all four calls.
+	&while icmp ult i64 ~pass, 4 {
+		~ram: %Memory = zeroinitializer
+		; Switch regions without changing the backend on the third call.
+		&if icmp eq i64 ~pass, 1 {
+			~ram/regions = &addr(~r)
+		} &else &if icmp eq i64 ~pass, 2 {
+			~ram/regions = &addr(~other)
+		} &else {
+			~ram = ~sparse
+		}
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[0] = 4294901760
+		~m/regs[2] = 65536
+		~left: i64 = 4
+		%end = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i8 %end/reason, &Reason::Halt
+		&try icmp eq i64 ~left, 0
+		&try icmp eq i64 ~m/regs[1], &(zext i8 ~expected[~pass] to i64)
+		&try icmp eq i64 ~m/regs[3], ~m/regs[1]
+		&try icmp eq i64 ~s[0]/used, 6
+		~pass = add i64 ~pass, 1
+	}
+}
