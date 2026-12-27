@@ -368,8 +368,10 @@ Each cycle decodes up to four slots before issuing the oldest eligible
 instructions, up to five starts. The initial units are four each for ALU,
 load and store and one each for multiply and divide. A move redirects the
 producer of its source without adding a buffer entry. Other instructions
-capture dependencies before replacing writers. The 32-entry buffer drops
-only a retired prefix, shifting dependency bits along with the survivors.
+capture dependencies before replacing writers. The 32-entry circular buffer retires only a finished
+prefix. Each register records its latest producer sequence number. Numbers
+below the head have retired. Dependencies refer to physical slots and
+issue scans oldest first, so a reused slot cannot block an older consumer.
 During issue, available units can only decrease and remaining latencies
 stay constant, so a skipped candidate cannot become ready in that scan.
 

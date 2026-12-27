@@ -10,41 +10,52 @@
 
 %BlockGas = &struct { cycles: i64, gas: i64 }
 %Phase = &enum i8 { Decoding, Waiting, Executing, Finished }
-%Entry = &struct { phase: %Phase, left: i8, deps: i32, writes: i16, units: %Units }
-%Pipeline = &struct { free: %Units, count: i64, entries: [32 x %Entry] }
+%Entry = &struct { phase: %Phase, left: i8, deps: i32, units: %Units }
+%Pipeline = &struct {
+	free: %Units, head: i64, count: i64, writer: [13 x i64], entries: [32 x %Entry]
+}
 
-; Decode an instruction against the old register mapping. A dependency
-; bit refers to an older live entry, not to an architectural register.
+declare i32 @llvm.cttz.i32(i32, i1)
+
+; Each non-move instruction has a sequence number starting at one.
+; At most 32 are live, so each occupies a distinct physical slot.
+define private i64 @slot(i64 %sequence) {
+	&ret and i64 %sequence, 31
+}
+
+; Capture the latest writer for every source before publishing the
+; single destination. Retired sequence numbers never name new producers.
 define private void @decode(&ref %Pipeline ~p, %Cost %cost, i1 %move) {
+	%sequence = add i64 ~p/head, ~p/count
+	~writer: i64 = %sequence
 	~deps: i32 = 0
-	%keep = xor i16 %cost/writes, -1
-	~j: i64 = 0
-	; Capture producer identities before replacing destination ownership.
-	&while icmp ult i64 ~j, ~p/count {
-		%reads = and i16 ~p/entries[~j]/writes, %cost/reads
-		%source = icmp ne i16 %reads, 0
-		; A move forwards the producer to its destination without issuing.
-		&if and i1 %move, %source {
-			~p/entries[~j]/writes = or i16 ~p/entries[~j]/writes, %cost/writes
-		; Other producers lose the destination even if a move has no producer.
-		} &else {
-			; The next instruction waits on every previous writer it reads.
-			&if %source {
-				%bit = shl i32 1, &(trunc i64 ~j to i32)
-				~deps = or i32 ~deps, %bit
-			}
-			~p/entries[~j]/writes = and i16 ~p/entries[~j]/writes, %keep
+	~reads: i32 = zext i16 %cost/reads to i32
+	; The decoded masks contain only the thirteen guest registers.
+	&while icmp ne i32 ~reads, 0 {
+		%source = @llvm.cttz.i32(~reads, false)
+		%id = ~p/writer[%source]
+		; A move forwards its sole source even when it has already retired.
+		&if %move { ~writer = %id }
+		; Older values have already completed, even after slot reuse.
+		&if icmp uge i64 %id, ~p/head {
+			%bit = shl i32 1, &(trunc i64 &(@slot(%id)) to i32)
+			~deps = or i32 ~deps, %bit
 		}
-		~j = add i64 ~j, 1
+		~reads = and i32 ~reads, &(sub i32 ~reads, 1)
 	}
-	; move_reg consumes a decode slot but no buffer entry.
+	; Every writing opcode has exactly one destination register.
+	&if icmp ne i16 %cost/writes, 0 {
+		%dst = @llvm.cttz.i32(&(zext i16 %cost/writes to i32), false)
+		~p/writer[%dst] = ~writer
+	}
+	; A forwarded move never occupies a reorder buffer entry.
 	&if %move { &ret }
-	~p/entries[~j]/phase = &Phase::Decoding
-	~p/entries[~j]/left = %cost/cycles
-	~p/entries[~j]/deps = ~deps
-	~p/entries[~j]/writes = %cost/writes
-	~p/entries[~j]/units = %cost/units
-	~p/count = add i64 ~j, 1
+	%tail = @slot(%sequence)
+	~p/entries[%tail]/phase = &Phase::Decoding
+	~p/entries[%tail]/left = %cost/cycles
+	~p/entries[%tail]/deps = ~deps
+	~p/entries[%tail]/units = %cost/units
+	~p/count = add i64 ~p/count, 1
 	&ret
 }
 
@@ -64,25 +75,28 @@ define private i1 @issue(&ref %Pipeline ~p) {
 	~busy: i32 = 0
 	~started: i8 = 0
 	~j: i64 = 0
-	; All dependencies precede the consumer in buffer order.
+	; Accumulate busy bits in age order. Reuse of a retired producer's
+	; slot is always younger than its surviving consumers, so a new
+	; occupant cannot block them.
 	&while icmp ult i64 ~j, ~p/count {
+		%slot = @slot(&(add i64 ~p/head, ~j))
 		; Producers unblock consumers at zero cycles, before retirement.
-		&if icmp ne i8 ~p/entries[~j]/left, 0 {
-			%bit = shl i32 1, &(trunc i64 ~j to i32)
+		&if icmp ne i8 ~p/entries[%slot]/left, 0 {
+			%bit = shl i32 1, &(trunc i64 %slot to i32)
 			~busy = or i32 ~busy, %bit
 		}
-		%waiting = icmp eq i8 ~p/entries[~j]/phase, &Phase::Waiting
-		%ready = icmp eq i32 &(and i32 ~p/entries[~j]/deps, ~busy), 0
+		%waiting = icmp eq i8 ~p/entries[%slot]/phase, &Phase::Waiting
+		%ready = icmp eq i32 &(and i32 ~p/entries[%slot]/deps, ~busy), 0
 		; Newly decoded and already running instructions cannot start.
 		&if and i1 %waiting, %ready {
 			; A blocked resource does not prevent younger instructions issuing.
-			&if @fits(~p/entries[~j]/units, ~p/free) {
-				~p/free/alu = sub i8 ~p/free/alu, ~p/entries[~j]/units/alu
-				~p/free/loads = sub i8 ~p/free/loads, ~p/entries[~j]/units/loads
-				~p/free/stores = sub i8 ~p/free/stores, ~p/entries[~j]/units/stores
-				~p/free/mul = sub i8 ~p/free/mul, ~p/entries[~j]/units/mul
-				~p/free/div = sub i8 ~p/free/div, ~p/entries[~j]/units/div
-				~p/entries[~j]/phase = &Phase::Executing
+			&if @fits(~p/entries[%slot]/units, ~p/free) {
+				~p/free/alu = sub i8 ~p/free/alu, ~p/entries[%slot]/units/alu
+				~p/free/loads = sub i8 ~p/free/loads, ~p/entries[%slot]/units/loads
+				~p/free/stores = sub i8 ~p/free/stores, ~p/entries[%slot]/units/stores
+				~p/free/mul = sub i8 ~p/free/mul, ~p/entries[%slot]/units/mul
+				~p/free/div = sub i8 ~p/free/div, ~p/entries[%slot]/units/div
+				~p/entries[%slot]/phase = &Phase::Executing
 				~started = add i8 ~started, 1
 				; The start budget is independent of available resources.
 				&if icmp eq i8 ~started, 5 { &break }
@@ -100,15 +114,16 @@ define private i64 @idle(&ref %Pipeline ~p) {
 	; An empty buffer has no countdown to advance.
 	&if icmp eq i64 ~p/count, 0 { &ret 0 }
 	; A finished head must vacate its slot before the next decode.
-	&if icmp eq i8 ~p/entries[0]/phase, &Phase::Finished { &ret 0 }
+	&if icmp eq i8 ~p/entries[&(@slot(~p/head))]/phase, &Phase::Finished { &ret 0 }
 	~minimum: i64 = 256
 	~i: i64 = 0
 	; An idle decode leaves no Decoding entries from this cycle. The
 	; preceding tick already moved all earlier ones to Waiting.
 	&while icmp ult i64 ~i, ~p/count {
+		%slot = @slot(&(add i64 ~p/head, ~i))
 		; Only executing entries can count down without issuing first.
-		&if icmp eq i8 ~p/entries[~i]/phase, &Phase::Executing {
-			%left = zext i8 ~p/entries[~i]/left to i64
+		&if icmp eq i8 ~p/entries[%slot]/phase, &Phase::Executing {
+			%left = zext i8 ~p/entries[%slot]/left to i64
 			; Finish and release events must run on the next ordinary tick.
 			&if icmp ule i64 %left, 1 { &ret 0 }
 			~minimum = select i1 &(icmp ult i64 %left, ~minimum), i64 %left, i64 ~minimum
@@ -122,9 +137,10 @@ define private i64 @idle(&ref %Pipeline ~p) {
 	; Stop one cycle before the earliest release. Dependencies cannot
 	; unblock and no unit becomes available during the skipped interval.
 	&while icmp ult i64 ~i, ~p/count {
+		%running = @slot(&(add i64 ~p/head, ~i))
 		; All executing counters remain positive, including simultaneous minima.
-		&if icmp eq i8 ~p/entries[~i]/phase, &Phase::Executing {
-			~p/entries[~i]/left = sub i8 ~p/entries[~i]/left, &(trunc i64 %skip to i8)
+		&if icmp eq i8 ~p/entries[%running]/phase, &Phase::Executing {
+			~p/entries[%running]/left = sub i8 ~p/entries[%running]/left, &(trunc i64 %skip to i8)
 		}
 		~i = add i64 ~i, 1
 	}
@@ -156,37 +172,22 @@ define private void @advance(&ref %Units ~free, &ref %Entry ~e) {
 	&ret
 }
 
-; Advance all entries from their pre-tick states. Only an already finished
-; prefix retires. Compact it away and shift dependency bits by the same count.
+; Retire the already finished prefix without moving surviving entries.
 define private void @tick(&ref %Pipeline ~p) {
-	~retired: i64 = 0
 	; A newly finished entry must wait until the following tick.
-	&while icmp ult i64 ~retired, ~p/count {
-		; In-order retirement stops at the first unfinished instruction.
-		&if icmp ne i8 ~p/entries[~retired]/phase, &Phase::Finished { &break }
-		~retired = add i64 ~retired, 1
+	&while icmp ne i64 ~p/count, 0 {
+		; The first unfinished instruction stops retirement.
+		&if icmp ne i8 ~p/entries[&(@slot(~p/head))]/phase, &Phase::Finished { &break }
+		~p/head = add i64 ~p/head, 1
+		~p/count = sub i64 ~p/count, 1
 	}
-	; Without retirement the producer indices and slot locations are stable.
-	&if icmp eq i64 ~retired, 0 {
-		~i: i64 = 0
-		; Advance in place without rewriting dependencies, writers or units.
-		&while icmp ult i64 ~i, ~p/count {
-			@advance(~p/free, ~p/entries[~i])
-			~i = add i64 ~i, 1
-		}
-		&ret
-	}
-	~j: i64 = ~retired
-	; At least one survivor implies retired < 32, keeping shifts defined.
+	~j: i64 = 0
+	; Every survivor advances once in its original physical slot.
 	&while icmp ult i64 ~j, ~p/count {
-		~e: %Entry = ~p/entries[~j]
-		@advance(~p/free, ~e)
-		~e/deps = lshr i32 ~e/deps, &(trunc i64 ~retired to i32)
-		%slot = sub i64 ~j, ~retired
-		~p/entries[%slot] = ~e
+		%slot = @slot(&(add i64 ~p/head, ~j))
+		@advance(~p/free, ~p/entries[%slot])
 		~j = add i64 ~j, 1
 	}
-	~p/count = sub i64 ~p/count, ~retired
 	&ret
 }
 
@@ -196,6 +197,7 @@ define private void @tick(&ref %Pipeline ~p) {
 define internal void @gas.begin(&ref %BlockMeter ~meter) {
 	~meter = zeroinitializer
 	~meter/slots = 4
+	~meter/pipeline/head = 1
 	~meter/pipeline/free/alu = 4
 	~meter/pipeline/free/loads = 4
 	~meter/pipeline/free/stores = 4
