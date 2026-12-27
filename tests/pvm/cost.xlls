@@ -1,0 +1,229 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:cost> { %Cost, @cost.at }
+&import <rx-pvm:program> { %Program, @program.validate }
+&import <lib:slice> { %Bytes, @slice.from }
+
+&test "a trap has two cycles and no operands" {
+	%p = &try @program.validate(&s"\00\00\01\00\01")
+	%r = &try @cost.at(%p, 0)
+	&try icmp eq i8 %r/cycles, 2
+	&try(none) @cost.at(%p, 1)
+}
+
+; Each opcode gets the same two operand bytes and a marked trap successor.
+; 21 03 selects r1,r2,r3 in the three-register table and r2 -> r1 in
+; the unary table. 11 01 collapses every used register onto r1.
+define private ?%Cost @sample(i8 %op, i8 %first, i8 %second) {
+	~blob: [8 x i8] = c"\00\00\04\00\00\00\00\09"
+	~blob[3] = %op
+	~blob[4] = %first
+	~blob[5] = %second
+	%bytes = @slice.from<&const i8>(&addr(~blob[0]), 8)
+	%p = &try @program.validate(%bytes)
+	&ret &try @cost.at(%p, 0)
+}
+
+; Compare the two decode prices, five unit counts and dependency masks
+; against literal paper rows. Aliasing reduces any nonempty mask to bit 1.
+define private i1 @check.row(i8 %op, i8 %cycles, i8 %slots, i8 %alias,
+		i8 %alu, i8 %loads, i8 %stores, i8 %mul, i8 %div, i16 %reads, i16 %writes) {
+	; The non-overlapping descriptors exercise both source and destination roles.
+	&if %r = @sample(%op, 33, 3) {
+		&try icmp eq i8 %r/cycles, %cycles
+		&try icmp eq i8 %r/slots, %slots
+		&try icmp eq i8 %r/units/alu, %alu
+		&try icmp eq i8 %r/units/loads, %loads
+		&try icmp eq i8 %r/units/stores, %stores
+		&try icmp eq i8 %r/units/mul, %mul
+		&try icmp eq i8 %r/units/div, %div
+		&try icmp eq i16 %r/reads, %reads
+		&try icmp eq i16 %r/writes, %writes
+		; Collapse every register onto r1 independently of the first sample.
+		&if %a = @sample(%op, 17, 1) {
+			&try icmp eq i8 %a/slots, %alias
+			&try icmp eq i16 %a/reads, &(select i1 &(icmp eq i16 %reads, 0), i16 0, i16 2)
+			&ret icmp eq i16 %a/writes, &(select i1 &(icmp eq i16 %writes, 0), i16 0, i16 2)
+		}
+	}
+	&ret false
+}
+
+; Frozen from v0.8.1 pvm.tex by matching instruction names to cost macros
+; and reading primed and unprimed registers in the mutation equations.
+; op, cycles, distinct slots, aliased slots, A L S M D units, reads, writes.
+&test "all 139 gas rows match the pinned tables and instruction equations" {
+	&try @check.row(  0,   2, 1, 1,  0, 0, 0, 0, 0,   0, 0)
+	&try @check.row(  1,   2, 1, 1,  0, 0, 0, 0, 0,   0, 0)
+	&try @check.row(  2,  40, 1, 1,  0, 0, 0, 0, 0,   0, 0)
+	&try @check.row( 10, 100, 4, 4,  1, 0, 0, 0, 0,   0, 0)
+	&try @check.row( 20,   1, 2, 2,  0, 0, 0, 0, 0,   0, 2)
+	&try @check.row( 30,  25, 1, 1,  1, 0, 1, 0, 0,   0, 0)
+	&try @check.row( 31,  25, 1, 1,  1, 0, 1, 0, 0,   0, 0)
+	&try @check.row( 32,  25, 1, 1,  1, 0, 1, 0, 0,   0, 0)
+	&try @check.row( 33,  25, 1, 1,  1, 0, 1, 0, 0,   0, 0)
+	&try @check.row( 40,  15, 1, 1,  0, 0, 0, 0, 0,   0, 0)
+	&try @check.row( 50,  22, 1, 1,  0, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 51,   1, 1, 1,  0, 0, 0, 0, 0,   0, 2)
+	&try @check.row( 52,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 53,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 54,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 55,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 56,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 57,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 58,  25, 1, 1,  1, 1, 0, 0, 0,   0, 2)
+	&try @check.row( 59,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 60,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 61,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 62,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 70,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 71,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 72,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 73,  25, 1, 1,  1, 0, 1, 0, 0,   2, 0)
+	&try @check.row( 80,  15, 1, 1,  0, 0, 0, 0, 0,   0, 2)
+	&try @check.row( 81,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 82,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 83,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 84,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 85,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 86,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 87,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 88,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 89,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row( 90,   1, 1, 1,  1, 0, 0, 0, 0,   2, 0)
+	&try @check.row(100,   0, 1, 1,  0, 0, 0, 0, 0,   4, 2)
+	&try @check.row(101,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(102,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(103,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(104,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(105,   2, 1, 1,  2, 0, 0, 0, 0,   4, 2)
+	&try @check.row(106,   2, 1, 1,  2, 0, 0, 0, 0,   4, 2)
+	&try @check.row(107,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(108,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(109,   1, 1, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(110,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(120,  25, 1, 1,  1, 0, 1, 0, 0,   6, 0)
+	&try @check.row(121,  25, 1, 1,  1, 0, 1, 0, 0,   6, 0)
+	&try @check.row(122,  25, 1, 1,  1, 0, 1, 0, 0,   6, 0)
+	&try @check.row(123,  25, 1, 1,  1, 0, 1, 0, 0,   6, 0)
+	&try @check.row(124,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(125,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(126,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(127,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(128,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(129,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(130,  25, 1, 1,  1, 1, 0, 0, 0,   4, 2)
+	&try @check.row(131,   2, 3, 2,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(132,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(133,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(134,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(135,   4, 3, 2,  1, 0, 0, 1, 0,   4, 2)
+	&try @check.row(136,   3, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(137,   3, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(138,   2, 3, 2,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(139,   2, 3, 2,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(140,   2, 3, 2,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(141,   3, 4, 4,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(142,   3, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(143,   3, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(144,   2, 4, 4,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(145,   2, 4, 4,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(146,   2, 4, 4,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(147,   2, 3, 3,  1, 0, 0, 0, 0,   6, 2)
+	&try @check.row(148,   2, 3, 3,  1, 0, 0, 0, 0,   6, 2)
+	&try @check.row(149,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(150,   3, 2, 1,  1, 0, 0, 1, 0,   4, 2)
+	&try @check.row(151,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(152,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(153,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(154,   2, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(155,   1, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(156,   1, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(157,   1, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(158,   1, 2, 1,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(159,   1, 3, 3,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(160,   2, 3, 2,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(161,   2, 4, 4,  1, 0, 0, 0, 0,   4, 2)
+	&try @check.row(170,   1, 1, 1,  1, 0, 0, 0, 0,   6, 0)
+	&try @check.row(171,   1, 1, 1,  1, 0, 0, 0, 0,   6, 0)
+	&try @check.row(172,   1, 1, 1,  1, 0, 0, 0, 0,   6, 0)
+	&try @check.row(173,   1, 1, 1,  1, 0, 0, 0, 0,   6, 0)
+	&try @check.row(174,   1, 1, 1,  1, 0, 0, 0, 0,   6, 0)
+	&try @check.row(175,   1, 1, 1,  1, 0, 0, 0, 0,   6, 0)
+	&try @check.row(180,  22, 1, 1,  0, 0, 0, 0, 0,   4, 2)
+	&try @check.row(190,   2, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(191,   2, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(192,   4, 3, 2,  1, 0, 0, 1, 0,   6, 8)
+	&try @check.row(193,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(194,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(195,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(196,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(197,   2, 4, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(198,   2, 4, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(199,   2, 4, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(200,   1, 2, 1,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(201,   1, 2, 1,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(202,   3, 2, 1,  1, 0, 0, 1, 0,   6, 8)
+	&try @check.row(203,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(204,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(205,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(206,  60, 4, 4,  1, 0, 0, 0, 1,   6, 8)
+	&try @check.row(207,   1, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(208,   1, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(209,   1, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(210,   1, 2, 1,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(211,   1, 2, 1,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(212,   1, 2, 1,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(213,   4, 4, 4,  1, 0, 0, 1, 0,   6, 8)
+	&try @check.row(214,   4, 4, 4,  1, 0, 0, 1, 0,   6, 8)
+	&try @check.row(215,   6, 4, 4,  1, 0, 0, 1, 0,   6, 8)
+	&try @check.row(216,   3, 3, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(217,   3, 3, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(218,   2, 2, 2,  1, 0, 0, 0, 0,  14, 8)
+	&try @check.row(219,   2, 2, 2,  1, 0, 0, 0, 0,  14, 8)
+	&try @check.row(220,   1, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(221,   2, 4, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(222,   1, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(223,   2, 4, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(224,   2, 3, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(225,   2, 3, 3,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(226,   2, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(227,   3, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(228,   3, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(229,   3, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+	&try @check.row(230,   3, 3, 2,  1, 0, 0, 0, 0,   6, 8)
+}
+
+&test "A and B overlaps differ for non-immediate shifts" {
+	%a = &try @sample(197, 33, 1)
+	%b = &try @sample(197, 33, 2)
+	&try icmp eq i8 %a/slots, 3
+	&try icmp eq i8 %b/slots, 4
+	%add = &try @sample(190, 33, 2)
+	&try icmp eq i8 %add/slots, 2
+}
+
+; Compare branch latency alone. Target validity is an execution concern.
+define private i1 @latency(%Bytes %blob, i8 %expected) {
+	; The branch starts at PC zero in every literal.
+	&if %p = @program.validate(%blob) {
+		; Inspect both successors before any jump legality check.
+		&if %r = @cost.at(%p, 0) { &ret icmp eq i8 %r/cycles, %expected }
+	}
+	&ret false
+}
+
+&test "GP-PVM-003 prices missing, unmarked and ordinary target bytes" {
+	; Target -1 is missing. Target 6 is move_reg, as is fallthrough.
+	&try @latency(&s"\00\00\09\AA\00\FF\FF\FF\FF\64\00\00\41\01", 1)
+	&try @latency(&s"\00\00\09\AA\00\06\00\00\00\64\00\00\41\01", 20)
+	; Targets 2 and 3 are unmarked bytes in the displacement.
+	&try @latency(&s"\00\00\09\AA\00\02\00\00\00\64\00\00\41\01", 1)
+	&try @latency(&s"\00\00\09\AA\00\03\00\00\00\64\00\00\41\01", 1)
+	; Immediate branch Y selects a noncheap operand, then the zero suffix.
+	&try @latency(&s"\00\00\06\51\11\07\02\64\00\31", 20)
+	&try @latency(&s"\00\00\06\51\11\07\06\64\00\31", 1)
+	; Cheap fallthrough is sufficient even with a noncheap target.
+	&try @latency(&s"\00\00\05\AA\00\00\02\00\19", 1)
+}
