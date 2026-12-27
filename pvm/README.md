@@ -608,7 +608,7 @@ A fault reports the causing instruction.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a step limit or fault. On 64-bit
-targets the machine occupies 128 bytes and the frame occupies 248 bytes.
+targets the machine occupies 128 bytes and the frame occupies 240 bytes.
 These two copies cover all registers, PC, gas and the charged flag.
 Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.
@@ -623,10 +623,14 @@ retries go straight to the operation. Unlikely uses an ordinary
 operation handler and spends one attempt. Resolving a destination spends
 no guest step.
 
-Results below the arena bound (131,071) are indices. The bound signals
-a pause or exit. Larger results identify a static edge or a dynamic miss.
-Dispatch resolves these using the source slot without repeating the
-operation.
+The prepared handler argument and result use the same unsigned 32-bit
+target as the ordinary call path in the pinned PolkaVM interpreter.
+Values below 131,071 index the arena. The all-ones value (0xffffffff)
+returns the interrupt recorded in the frame. Four temporary values
+131,072 through 131,075 request resolution of a taken branch, fallthrough,
+direct transfer or dynamic miss. Dispatch resolves these from the source
+slot without repeating the operation. Byte PCs, gas and public attempt
+counts remain 64-bit.
 The invocation frame carries the reason and the exact remaining budget.
 A transfer with no remaining attempts records the PC without preparing
 or charging its successor.

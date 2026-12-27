@@ -3,8 +3,8 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
-	%Prepared, @prepared.init, @prepared.run, @interpreter.step,
-	&Dispatch::Taken, &Dispatch::Fallthrough, &Dispatch::Direct
+	%Prepared, %Thread, %Target, @prepared.init, @prepared.run, @interpreter.step,
+	&Dispatch::Taken, &Dispatch::Fallthrough, &Dispatch::Direct, &Dispatch::Dynamic, &Dispatch::Exit
 }
 &import <rx-pvm:machine> {
 	%Machine, @machine.init, @machine.finish, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
@@ -59,6 +59,36 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		~i = add i64 ~i, 1
 	}
 	&ret true
+}
+
+&test "prepared targets distinguish the last slot, link requests and the interrupt" {
+	; The temporary requests are distinct and never name a handler.
+	&try icmp ult i32 131070, &Dispatch::Taken
+	&try icmp ult i32 &Dispatch::Taken, &Dispatch::Fallthrough
+	&try icmp ult i32 &Dispatch::Fallthrough, &Dispatch::Direct
+	&try icmp ult i32 &Dispatch::Direct, &Dispatch::Dynamic
+	&try icmp ult i32 &Dispatch::Dynamic, &Dispatch::Exit
+	; Publish a charge, unlikely and host call followed by the last slot.
+	%p = &try @program.validate(&s"\00\00\04\02\0A\05\00\0B")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~s[0]/used = 131067
+	&try @compare.jump(%p, @machine.init(0, -1), -1)
+	&try icmp eq i64 ~s[0]/used, 131071
+	; Call the published handlers with their actual positions. Only the host
+	; interrupts and its resume target is the last valid operation.
+	~t: %Thread = zeroinitializer
+	~t/table/hot = &addr(~s[0]/cells[0])
+	~t/table/entries = &addr(~s[0]/entries[0])
+	%next = ~s[0]/handlers[131068]
+	%host = ~s[0]/handlers[131069]
+	%pos: %Target = %next(~t, 131068)
+	&try icmp eq i32 %pos, 131069
+	%stop: %Target = %host(~t, %pos)
+	&try icmp eq i32 %stop, -1
+	&try icmp eq i8 ~t/reason, &Reason::Host
+	&try icmp eq i64 ~t/detail, 5
+	&try icmp eq i32 ~t/cause, 131070
 }
 
 &test "prepared host calls and faults consume exactly the attempted steps" {
@@ -184,7 +214,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	%loop = &try @program.validate(&s"\00\00\05\02\50\11\09\FF\03")
 	@prepared.init(~s[0], %loop)
 	&try @compare.jump(%loop, ~m, 1)
-	&try icmp eq i32 ~s[0]/cells[2]/y, &(trunc i64 &Dispatch::Direct to i32)
+	&try icmp eq i32 ~s[0]/cells[2]/y, &Dispatch::Direct
 	&try @compare.jump(%loop, ~m, 6)
 	&try icmp eq i32 ~s[0]/cells[2]/y, 0
 	; A resolved final jump still commits the write before stopping.
@@ -230,8 +260,8 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	; The budget stop must not resolve or publish the successor.
 	&try icmp eq i64 ~s[0]/used, 2
 	&try icmp eq i32 ~s[0]/entries[1]/target, 5
-	&try icmp eq i64 ~s[0]/cells[1]/x, &(shl i64 &Dispatch::Taken, 32)
-	&try icmp eq i32 ~s[0]/cells[1]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i64 ~s[0]/cells[1]/x, &(shl i64 &(zext i32 &Dispatch::Taken to i64), 32)
+	&try icmp eq i32 ~s[0]/cells[1]/y, &Dispatch::Fallthrough
 	~arm: i64 = 0
 	; Repeat both choices after each has installed its own link.
 	&while icmp ult i64 ~arm, 4 {
@@ -293,7 +323,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &Dispatch::Taken
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &(zext i32 &Dispatch::Taken to i64)
 	; Equal destinations publish both links on the first successful fetch.
 	&try @compare.jump(%p, ~m, 2)
 	&try icmp eq i32 ~s[0]/cells[1]/y, 2
@@ -387,18 +417,18 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &Dispatch::Taken
+	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &(zext i32 &Dispatch::Taken to i64)
 	; Resolve one arm, then stop on the jump back to header zero.
 	&try @compare.jump(%p, ~m, 2)
 	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), 2
-	&try icmp eq i32 ~s[0]/cells[3]/y, &(trunc i64 &Dispatch::Direct to i32)
+	&try icmp eq i32 ~s[0]/cells[3]/y, &Dispatch::Direct
 	&try @compare.jump(%p, ~m, 3)
 	&try icmp eq i32 ~s[0]/cells[3]/y, 0
-	&try icmp eq i32 ~s[0]/cells[1]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i32 ~s[0]/cells[1]/y, &Dispatch::Fallthrough
 	; An unpaid final transfer may not publish its other destination.
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 ~s[0]/cells[1]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i32 ~s[0]/cells[1]/y, &Dispatch::Fallthrough
 	&try icmp eq i64 ~s[0]/used, 4
 	&try @compare.jump(%p, ~m, 2)
 	&try icmp eq i32 ~s[0]/cells[1]/y, 4
@@ -415,7 +445,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try @compare.jump(%p, ~m, 3)
 	&try icmp eq i64 ~s[0]/used, 131071
 	&try icmp eq i64 &(lshr i64 ~s[0]/cells[131068]/x, 32), 131069
-	&try icmp eq i32 ~s[0]/cells[131068]/y, &(trunc i64 &Dispatch::Fallthrough to i32)
+	&try icmp eq i32 ~s[0]/cells[131068]/y, &Dispatch::Fallthrough
 	~m/regs[1] = 0
 	&try @compare.jump(%p, ~m, 5)
 }
@@ -441,7 +471,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		~m: %Machine = @machine.init(0, 1000)
 		~m/regs[2] = 1
 		&try @compare.jump(%p, ~m, 1)
-		&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &Dispatch::Taken
+		&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &(zext i32 &Dispatch::Taken to i64)
 		%before = ~s[0]/cells[1]
 		~lhs: i64 = 0
 		; Compare below, at and above one to publish both destinations.
