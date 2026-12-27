@@ -158,3 +158,44 @@ define ?%Step @memory.store(&ref %Memory ~ram, i64 %address, i64 %width, i64 %va
 	}
 	&ret %s
 }
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+; Psi_M output uses a natural interval, without scalar address wrapping.
+; Return zero for unreadable data and none for insufficient local capacity.
+; Keep the destination disjoint from the pool and descriptor.
+define ?i64 @memory.capture(&const %Memory ~ram, i64 %start, i64 %len, %Slice(i8) %dst) {
+	; Empty output never requires a live guest pointer.
+	&if icmp eq i64 %len, 0 { &ret 0 }
+	; Prove the entire nonempty interval fits without forming a wrapped end.
+	&if icmp uge i64 %start, 4294967296 { &ret 0 }
+	; A range extending past the last guest byte is unreadable.
+	&if icmp ugt i64 %len, &(sub i64 4294967296, %start) { &ret 0 }
+	%end = add i64 %start, %len
+	~base: i64 = and i64 %start, 4294963200
+	; Permission takes precedence over local capacity and any copying.
+	&while icmp ult i64 ~base, %end {
+		%page = @memory.find(~ram, ~base)
+		; A missing page invalidates the entire output.
+		&if icmp eq i1 %page/found, false { &ret 0 }
+		; Retained hidden slots are also unreadable.
+		&if icmp eq i8 ~ram/pages/data[%page/slot]/access, &Access::Absent { &ret 0 }
+		~base = add i64 ~base, 4096
+	}
+	; Never publish a partial readable output.
+	&if icmp ugt i64 %len, %dst/len { &ret(none) }
+	~pos: i64 = %start
+	; Copy one page fragment at a time from the unchanged, preflighted RAM.
+	&while icmp ult i64 ~pos, %end {
+		%aligned = and i64 ~pos, 4294963200
+		%slot = @memory.find(~ram, %aligned)
+		%offset = sub i64 ~pos, %aligned
+		%room = sub i64 4096, %offset
+		%left = sub i64 %end, ~pos
+		%n = select i1 &(icmp ult i64 %left, %room), i64 %left, i64 %room
+		%written = sub i64 ~pos, %start
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%dst/data[%written]), ptr &addr(~ram/pages/data[%slot/slot]/bytes[%offset]), i64 %n, i1 false)
+		~pos = add i64 ~pos, %n
+	}
+	&ret %len
+}

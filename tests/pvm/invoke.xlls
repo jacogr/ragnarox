@@ -1,0 +1,124 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:invoke> { @invoke, &Outcome::Output, &Outcome::Panic, &Outcome::OutOfGas }
+&import <rx-pvm:machine> { &Limit::Steps, &Limit::Resources, &Limit::InvalidGas }
+&import <rx-pvm:memory> {
+	%Memory, %Page, @memory.init, @memory.map, @memory.capture, &Access::Write, &Access::Absent
+}
+&import <rx-pvm:host> { %Reply, &Reply::Continue }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+; A generic callback can select a shorter output and charge a fee.
+define private void @reply(i64 %index, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~calls, &ref %Reply ~reply) {
+	~calls = add i64 ~calls, 1
+	~regs[8] = %index
+	~gas = sub i64 ~gas, 1
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "halt returns an independent copy of the arguments and consumed gas" {
+	; Empty data sections, jump_ind r0 at entry.
+	~wire: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	~slots: [1 x %Page]
+	~buf: [3 x i8]
+	%pool = @slice.from(&addr(~slots[0]), 1)
+	%dst = @slice.from(&addr(~buf[0]), 3)
+	~calls: i64 = 0
+	%r = &try @invoke(~wire, 0, 100, &s"abc", @reply, ~calls, %pool, %dst, 1)
+	&try icmp eq i8 %r/outcome, &Outcome::Output
+	&try icmp eq i64 %r/consumed, 22
+	&try icmp eq i64 ~calls, 0
+	~slots[0]/bytes[0] = 0
+	&try icmp eq ptr %r/bytes/data, %dst/data
+	&try @str.equal(%r/bytes, &s"abc")
+}
+
+&test "malformed setup, raw validation and entry failure consume no gas" {
+	~calls: i64 = 0
+	%bad = &try @invoke(&s"", 0, 100, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 1)
+	&try icmp eq i8 %bad/outcome, &Outcome::Panic
+	&try icmp eq i64 %bad/consumed, 0
+	~empty: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
+	%raw = &try @invoke(~empty, 0, 100, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 1)
+	&try icmp eq i8 %raw/outcome, &Outcome::Panic
+	&try icmp eq i64 %raw/consumed, 0
+	~trap: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\05\00\00\00\00\00\01\00\01"
+	%entry = &try @invoke(~trap, 1, 100, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 1)
+	&try icmp eq i8 %entry/outcome, &Outcome::Panic
+	&try icmp eq i64 %entry/consumed, 0
+	&try icmp eq i64 ~calls, 0
+}
+
+&test "trap, guest out-of-gas, page fault and local budget are distinct" {
+	~calls: i64 = 0
+	~trap: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\05\00\00\00\00\00\01\00\01"
+	%panic = &try @invoke(~trap, 0, 2, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 1)
+	&try icmp eq i8 %panic/outcome, &Outcome::Panic
+	&try icmp eq i64 %panic/consumed, 2
+	%low = &try @invoke(~trap, 0, 1, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 1)
+	&try icmp eq i8 %low/outcome, &Outcome::OutOfGas
+	&try icmp eq i64 %low/consumed, 0
+	&try(failure = &Limit::Steps) @invoke(~trap, 0, 2, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 0)
+	; load_u8 r1, 65536 on an unmapped read-only segment, followed by trap.
+	~fault: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\0A\00\00\00\00\00\06\34\01\00\00\01\00\21"
+	%page = &try @invoke(~fault, 0, 100, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 2)
+	&try icmp eq i8 %page/outcome, &Outcome::Panic
+	&try icmp eq i64 %page/consumed, 25
+}
+
+&test "host selects output and capacity is separate from guest unreadability" {
+	; ecalli 2 then jump_ind r0. The stub reduces r8 and debits one gas.
+	~host: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\08\00\00\00\00\00\04\0A\02\32\00\05"
+	~slots: [1 x %Page]
+	~buf: [2 x i8] = c"XY"
+	%pool = @slice.from(&addr(~slots[0]), 1)
+	%dst = @slice.from(&addr(~buf[0]), 2)
+	~calls: i64 = 0
+	&try(failure = &Limit::Resources) @invoke(~host, 0, 101, &s"abc", @reply, ~calls, zeroinitializer, %dst, 2)
+	&try icmp eq i64 ~calls, 0
+	%short = @slice.from(&addr(~buf[0]), 1)
+	&try(failure = &Limit::Resources) @invoke(~host, 0, 101, &s"abc", @reply, ~calls, %pool, %short, 2)
+	&try icmp eq i8 ~buf[0], 88
+	&try icmp eq i64 ~calls, 1
+	%ok = &try @invoke(~host, 0, 101, &s"abc", @reply, ~calls, %pool, %dst, 2)
+	&try icmp eq i8 %ok/outcome, &Outcome::Output
+	&try icmp eq i64 %ok/consumed, 101
+	&try @str.equal(%ok/bytes, &s"ab")
+	; With no arguments r7 denotes an unmapped page. r8 becomes two.
+	%none = &try @invoke(~host, 0, 101, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 2)
+	&try icmp eq i8 %none/outcome, &Outcome::Output
+	&try icmp eq i64 %none/bytes/len, 0
+	&try icmp eq i64 ~calls, 3
+	; An invalid host debit from zero wraps and violates the gas contract.
+	&try(failure = &Limit::InvalidGas) @invoke(~host, 0, 100, &s"", @reply, ~calls, zeroinitializer, zeroinitializer, 2)
+}
+
+&test "output preflights a natural interval and copies across noncontiguous pages" {
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	&try @memory.map(~ram, 4294959104, &Access::Write)
+	~pages[1]/bytes[4095] = 65
+	~pages[0]/bytes[0] = 66
+	~pages[0]/bytes[4095] = 67
+	~buf: [2 x i8] = c"XY"
+	%dst = @slice.from(&addr(~buf[0]), 2)
+	&try(success = 0) @memory.capture(~ram, -1, 0, %dst)
+	&try(success = 0) @memory.capture(~ram, -1, 1, %dst)
+	&try(success = 0) @memory.capture(~ram, 4294967295, 2, %dst)
+	&try(success = 0) @memory.capture(~ram, 4294963200, -1, %dst)
+	&try(none) @memory.capture(~ram, 4294963199, 3, %dst)
+	&try icmp eq i8 ~buf[0], 88
+	&try(success = 2) @memory.capture(~ram, 4294963199, 2, %dst)
+	&try icmp eq i8 ~buf[0], 65
+	&try icmp eq i8 ~buf[1], 66
+	&try(success = 1) @memory.capture(~ram, 4294967295, 1, %dst)
+	&try icmp eq i8 ~buf[0], 67
+	&try @memory.map(~ram, 4294963200, &Access::Absent)
+	&try(success = 0) @memory.capture(~ram, 4294963199, 3, %dst)
+	&try icmp eq i8 ~buf[0], 67
+}
