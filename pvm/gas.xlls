@@ -5,7 +5,8 @@
 ; without modifying machine state or retaining program storage.
 &import <rx-pvm:program> { %Program, @program.block, @opcode.terminates }
 &include "cost.xlls"
-&import <rx-pvm:instruction> { @instruction.decode }
+&import <rx-pvm:instruction> { %Instruction, @instruction.decode }
+&import <lib:slice> { %Bytes }
 
 %BlockGas = &struct { cycles: i64, gas: i64 }
 %Phase = &enum i8 { Decoding, Waiting, Executing, Finished }
@@ -189,65 +190,80 @@ define private void @tick(&ref %Pipeline ~p) {
 	&ret
 }
 
-; Start at a legal block boundary and include its first terminator. Each
-; cycle exhausts eligible decodes before issue, then advances the pipeline.
+%BlockMeter = &struct { pipeline: %Pipeline, slots: i8, cycles: i64 }
+
+; Each block begins with an empty reorder buffer and all units free.
+define internal void @gas.begin(&ref %BlockMeter ~meter) {
+	~meter = zeroinitializer
+	~meter/slots = 4
+	~meter/pipeline/free/alu = 4
+	~meter/pipeline/free/loads = 4
+	~meter/pipeline/free/stores = 4
+	~meter/pipeline/free/mul = 1
+	~meter/pipeline/free/div = 1
+	&ret
+}
+
+; Finish a decode cycle or drain outstanding work after the terminator.
+define private void @gas.cycle(&ref %BlockMeter ~meter, i1 %pending) {
+	%started = @issue(~meter/pipeline)
+	; Even a forwarded move consumes slots. Skip idle ticks only when
+	; nothing decoded or issued and the frontend cannot accept work.
+	%decoded = icmp ne i8 ~meter/slots, 4
+	%canDecode = and i1 %pending, &(icmp ult i64 ~meter/pipeline/count, 32)
+	%active = or i1 %started, %decoded
+	&if icmp eq i1 &(or i1 %canDecode, %active), false {
+		%extra = @idle(~meter/pipeline)
+		~meter/cycles = add i64 ~meter/cycles, %extra
+	}
+	@tick(~meter/pipeline)
+	~meter/cycles = add i64 ~meter/cycles, 1
+	~meter/slots = 4
+	&ret
+}
+
+; Accept the original instruction before lowering rewrites its operands.
+define internal void @gas.push(&ref %BlockMeter ~meter, %Bytes %code, i64 %pc, %Instruction %i) {
+	%row = @cost.decoded(%code, %pc, %i)
+	; Keep the row intact until both the complete slot demand and an
+	; entry fit. Moves also wait when the reorder buffer is full.
+	&while or i1 &(icmp uge i64 ~meter/pipeline/count, 32), &(icmp ugt i8 %row/slots, ~meter/slots) {
+		@gas.cycle(~meter, true)
+	}
+	~meter/slots = sub i8 ~meter/slots, %row/slots
+	@decode(~meter/pipeline, %row, &(icmp eq i8 %i/op, 100))
+	&ret
+}
+
+; Include the final decode cycle, then retire the remaining prefix.
+define internal %BlockGas @gas.finish(&ref %BlockMeter ~meter) {
+	@gas.cycle(~meter, false)
+	; Retirement observes finished instructions on the following tick.
+	&while icmp ne i64 ~meter/pipeline/count, 0 {
+		@gas.cycle(~meter, false)
+	}
+	~price: %BlockGas = zeroinitializer
+	~price/cycles = ~meter/cycles
+	~price/gas = 1
+	; Remove three pipeline cycles with a one-gas minimum.
+	&if icmp ugt i64 ~price/cycles, 4 { ~price/gas = sub i64 ~price/cycles, 3 }
+	&ret ~price
+}
+
+; Standalone queries decode through the same scheduler as preparation.
 define ?%BlockGas @gas.block(%Program %program, i64 %start) {
 	; Resumable interior PCs must first be mapped to their block start.
 	&if !@program.block(%program, %start) { &ret(none) }
-	~p: %Pipeline = zeroinitializer
-	~p/free/alu = 4
-	~p/free/loads = 4
-	~p/free/stores = 4
-	~p/free/mul = 1
-	~p/free/div = 1
+	~meter: %BlockMeter
+	@gas.begin(~meter)
 	~pc: i64 = %start
-	~pending: i1 = true
-	; A row that needs more slots waits unchanged at the same PC.
-	~deferred: i1 = false
-	~row: %Cost = zeroinitializer
-	~op: i8 = 0
-	~next: i64 = 0
-	~price: %BlockGas = zeroinitializer
-	; Drain outstanding work after decoding the block terminator.
-	&while or i1 ~pending, &(icmp ne i64 ~p/count, 0) {
-		%before = ~pc
-		~slots: i8 = 4
-		; Even a frontend move waits for room under the live entry cap.
-		&while and i1 ~pending, &(icmp ult i64 ~p/count, 32) {
-			; Every instruction needs at least one decode slot.
-			&if icmp eq i8 ~slots, 0 { &break }
-			; Only immutable instruction data survives a cycle boundary.
-			&if !~deferred {
-				%i = &try @instruction.decode(%program, ~pc)
-				~row = @cost.decoded(%program/frame/code, ~pc, %i)
-				~op = %i/op
-				~next = add i64 ~pc, &(add i64 %i/skip, 1)
-			}
-			; Do not publish dependencies until the complete row fits.
-			&if icmp ugt i8 ~row/slots, ~slots {
-				~deferred = true
-				&break
-			}
-			~deferred = false
-			~slots = sub i8 ~slots, ~row/slots
-			@decode(~p, ~row, &(icmp eq i8 ~op, 100))
-			~pending = xor i1 &(@opcode.terminates(~op)), true
-			~pc = ~next
-		}
-		%started = @issue(~p)
-		; A frontend move changes PC without occupying an entry. Require
-		; no decode, no issue and no opportunity to decode next cycle.
-		%canDecode = and i1 ~pending, &(icmp ult i64 ~p/count, 32)
-		%active = or i1 %started, &(icmp ne i64 %before, ~pc)
-		&if icmp eq i1 &(or i1 %canDecode, %active), false {
-			%extra = @idle(~p)
-			~price/cycles = add i64 ~price/cycles, %extra
-		}
-		@tick(~p)
-		~price/cycles = add i64 ~price/cycles, 1
+	; Include the first terminator even when a host call precedes it.
+	&while true {
+		%i = &try @instruction.decode(%program, ~pc)
+		@gas.push(~meter, %program/frame/code, ~pc, %i)
+		; Only a terminator closes the current block.
+		&if @opcode.terminates(%i/op) { &break }
+		~pc = add i64 ~pc, &(add i64 %i/skip, 1)
 	}
-	; Remove three pipeline cycles with a one-gas minimum.
-	~price/gas = 1
-	&if icmp ugt i64 ~price/cycles, 4 { ~price/gas = sub i64 ~price/cycles, 3 }
-	&ret ~price
+	&ret @gas.finish(~meter)
 }
