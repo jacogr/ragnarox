@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix C, Set Encoding
+; https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L98-L102
+; Concatenate elements in strictly increasing semantic order. The schema
+; determines cardinality: fixed has no prefix, variable uses a natural count.
+; The caller supplies a pure strict total order on the schema's values. Equal
+; values must compare false. Comparisons precede encoding, so the comparator
+; must safely handle every supplied element. Inputs are checked in place and never sorted.
+;
+; The sequence codec's non-owning element and disjoint scratch rules apply.
+; Reads borrow scratch and possibly the input. Failure preserves the cursor
+; and final output but leaves scratch unspecified.
+
+&import <codecs:discriminator> { @tag.read }
+&import <codecs:sequence> {
+	%ElementRead, %ElementWrite, @sequence.read.fixed,
+	@sequence.write.fixed, @sequence.write.variable
+}
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer }
+&import <lib:slice> { %Slice, @slice.from }
+
+%Less = &alias<T> ptr(i1 (&const T, &const T))
+
+; A strict total order needs only adjacent comparisons.
+define<T> private i1 @set.ordered(%Slice(&const T) %items, %Less(T) %less) {
+	~i: i64 = 1
+	; Empty and singleton sets have no neighbors to check.
+	&while icmp ult i64 ~i, %items/len {
+		%prev = sub i64 ~i, 1
+		; Equality and descending order both invalidate the set.
+		&try %less(%items/data[%prev], %items/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Commit the decoded range only after checking the last pair.
+define<T> ?%Slice(T) @set.read.fixed(&ref %Reader ~reader, i64 %count, %Slice(T) %scratch, %ElementRead(T) %read, %Less(T) %less) {
+	~trial: %Reader = ~reader
+	; Reject insufficient slots or invalid elements before comparing them.
+	%items = &try @sequence.read.fixed(~trial, %count, %scratch, %read)
+	%view = @slice.from<&const T>(%items/data, %items/len)
+	; Discard the trial position if the input is not strictly increasing.
+	&if !@set.ordered(%view, %less) { &ret(none) }
+	~reader = ~trial
+	&ret %items
+}
+
+; Keep the count and all comparisons inside one trial.
+define<T> ?%Slice(T) @set.read.variable(&ref %Reader ~reader, i64 %limit, %Slice(T) %scratch, %ElementRead(T) %read, %Less(T) %less) {
+	~trial: %Reader = ~reader
+	; Reject malformed or excessive counts before traversing the set.
+	%count = &try @tag.read(~trial, %limit)
+	; A bad final pair must also roll back the count.
+	%items = &try @set.read.fixed(~trial, %count, %scratch, %read, %less)
+	~reader = ~trial
+	&ret %items
+}
+
+; Validate the schema count and order before invoking element encoders.
+define<T> i1 @set.write.fixed(&ref %Writer ~writer, i64 %count, %Slice(&const T) %items, %Slice(i8) %scratch, %ElementWrite(T) %write, %Less(T) %less) {
+	; Bound comparisons by the exact schema count.
+	&try icmp eq i64 %items/len, %count
+	; Reject duplicates and descending values before staging.
+	&try @set.ordered(%items, %less)
+	&ret @sequence.write.fixed(~writer, %count, %items, %scratch, %write)
+}
+
+; A variable set prefixes the bounded number of distinct elements.
+define<T> i1 @set.write.variable(&ref %Writer ~writer, i64 %limit, %Slice(&const T) %items, %Slice(i8) %scratch, %ElementWrite(T) %write, %Less(T) %less) {
+	; Bound comparisons even for zero-byte elements.
+	&try icmp ule i64 %items/len, %limit
+	; Reject bad ordering before emitting the count.
+	&try @set.ordered(%items, %less)
+	&ret @sequence.write.variable(~writer, %limit, %items, %scratch, %write)
+}

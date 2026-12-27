@@ -1,0 +1,159 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:set> { @set.read.fixed, @set.read.variable, @set.write.fixed, @set.write.variable }
+&import <codecs:fixed> { @fixed.read, @fixed.write }
+&import <codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+; Use a two-byte integer schema with unsigned numeric ordering.
+define private i1 @word.read(&ref %Reader ~r, &ref i64 ~slot) {
+	; Missing bytes fail the element without inventing a value.
+	&if %value = @fixed.read(~r, 2) {
+		~slot = %value
+		&ret true
+	}
+	; Propagate truncation to the set reader.
+	&ret false
+}
+
+; Reject any value outside the two-byte domain.
+define private i1 @word.write(&ref %Writer ~w, &const i64 ~value) {
+	&ret @fixed.write(~w, 2, ~value)
+}
+
+; Compare decoded integers independently of little-endian byte order.
+define private i1 @word.less(&const i64 ~a, &const i64 ~b) {
+	&ret icmp ult i64 ~a, ~b
+}
+
+&test "255 precedes 256 even though FF 00 follows 00 01 lexically" {
+	~wire: %Bytes = &s"!\02\FF\00\00\01?"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	~slots: [2 x i64] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 2)
+	&try(none) @set.read.variable(~r, 1, %dst, @word.read, @word.less)
+	&try icmp eq i64 ~r/pos, 1
+	%items = &try @set.read.variable(~r, 2, %dst, @word.read, @word.less)
+	&try icmp eq i64 %items/len, 2
+	&try icmp eq i64 %items/data[0], 255
+	&try icmp eq i64 %items/data[1], 256
+	&try icmp eq i64 ~r/pos, 6
+	~tmp: [5 x i8] = zeroinitializer
+	~buf: [7 x i8] = c"!.....?"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 7)))
+	~w/pos = 1
+	%src = @slice.from<&const i64>(%items/data, 2)
+	%stage = @slice.from(&addr(~tmp[0]), 5)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 7)
+	&try !@set.write.variable(~w, 1, %src, %stage, @word.write, @word.less)
+	&try !@set.write.fixed(~w, 1, %src, %stage, @word.write, @word.less)
+	&try icmp eq i64 ~w/pos, 1
+	&try @str.equal(%actual, &s"!.....?")
+	&try @set.write.variable(~w, 2, %src, %stage, @word.write, @word.less)
+	&try icmp eq i64 ~w/pos, 6
+	&try @str.equal(%actual, ~wire)
+}
+
+; Both framing modes must reject an invalid final pair without committing.
+define private i1 @reject.last(%Bytes %wire, i64 %last) {
+	~slots: [3 x i64] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 3)
+	~r: %Reader = @reader.from(%wire)
+	~r/pos = 1
+	; An accepted variable field would consume the count and all three words.
+	&if %variable = @set.read.variable(~r, 3, %dst, @word.read, @word.less) { &ret false }
+	&try icmp eq i64 ~r/pos, 1
+	~r/pos = 2
+	; Start after the count to exercise the same data with fixed cardinality.
+	&if %fixed = @set.read.fixed(~r, 3, %dst, @word.read, @word.less) { &ret false }
+	&try icmp eq i64 ~r/pos, 2
+	~values: [3 x i64] = [i64 1, i64 256, i64 0]
+	~values[2] = %last
+	%src = @slice.from<&const i64>(&addr(~values[0]), 3)
+	~buf: [9 x i8] = c"!.......?"
+	~tmp: [7 x i8] = zeroinitializer
+	%stage = @slice.from(&addr(~tmp[0]), 7)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 9)))
+	~w/pos = 1
+	&try !@set.write.fixed(~w, 3, %src, %stage, @word.write, @word.less)
+	&try !@set.write.variable(~w, 3, %src, %stage, @word.write, @word.less)
+	&try icmp eq i64 ~w/pos, 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 9)
+	&ret @str.equal(%actual, &s"!.......?")
+}
+
+&test "duplicate and descending final words invalidate the whole set" {
+	&try @reject.last(&s"!\03\01\00\00\01\00\01", 256)
+	&try @reject.last(&s"!\03\01\00\00\01\FF\00", 255)
+}
+
+&test "empty and singleton sets need no comparisons" {
+	~r: %Reader = @reader.from(&s"\00\34\12")
+	~slot: i64 = 0
+	%dst = @slice.from(&addr(~slot), 1)
+	%empty = &try @set.read.variable(~r, 0, %dst, @word.read, @word.less)
+	&try icmp eq i64 %empty/len, 0
+	%one = &try @set.read.fixed(~r, 1, %dst, @word.read, @word.less)
+	&try icmp eq i64 %one/data[0], u0x1234
+	&try icmp eq i64 ~r/pos, 3
+	~buf: [3 x i8] = c"..."
+	~tmp: [2 x i8] = zeroinitializer
+	%stage = @slice.from(&addr(~tmp[0]), 2)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 3)))
+	~none: %Slice(&const i64) = zeroinitializer
+	%src = @slice.from<&const i64>(&addr(~slot), 1)
+	&try @set.write.variable(~w, 0, ~none, %stage, @word.write, @word.less)
+	&try @set.write.fixed(~w, 1, %src, %stage, @word.write, @word.less)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 3)
+	&try @str.equal(%actual, &s"\00\34\12")
+}
+
+; Borrow exactly two bytes for each key.
+define private i1 @key.read(&ref %Reader ~r, &ref %Bytes ~slot) {
+	; Publish only complete keys.
+	&if %key = @bytes.read.fixed(~r, 2) {
+		~slot = %key
+		&ret true
+	}
+	; A partial key fails the field.
+	&ret false
+}
+
+; Emit the two bytes verbatim.
+define private i1 @key.write(&ref %Writer ~w, &const %Bytes ~key) {
+	&ret @bytes.write.fixed(~w, 2, ~key)
+}
+
+; Compare well-formed two-byte keys lexicographically as unsigned octets.
+define private i1 @key.less(&const %Bytes ~a, &const %Bytes ~b) {
+	; Writers compare before encoding, so reject malformed keys before indexing.
+	&try icmp eq i64 ~a/len, 2
+	&try icmp eq i64 ~b/len, 2
+	; Only a shared first octet requires the second comparison.
+	&if icmp eq i8 ~a/data[0], ~b/data[0] {
+		&ret icmp ult i8 ~a/data[1], ~b/data[1]
+	}
+	&ret icmp ult i8 ~a/data[0], ~b/data[0]
+}
+
+&test "fixed byte keys use their schema's lexicographic order" {
+	~wire: %Bytes = &s"a\00a\FFb\00"
+	~r: %Reader = @reader.from(~wire)
+	~slots: [3 x %Bytes] = zeroinitializer
+	%dst = @slice.from(&addr(~slots[0]), 3)
+	%keys = &try @set.read.fixed(~r, 3, %dst, @key.read, @key.less)
+	&try @str.equal(%keys/data[1], &s"a\FF")
+	~buf: [6 x i8] = zeroinitializer
+	~tmp: [6 x i8] = zeroinitializer
+	%stage = @slice.from(&addr(~tmp[0]), 6)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 6)))
+	%src = @slice.from<&const %Bytes>(%keys/data, 3)
+	&try @set.write.fixed(~w, 3, %src, %stage, @key.write, @key.less)
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 6)
+	&try @str.equal(%actual, ~wire)
+}
