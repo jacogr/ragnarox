@@ -1,0 +1,127 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:instruction> { %Instruction, @instruction.decode }
+&import <rx-pvm:program> { %Program, @program.validate, @opcode.format }
+&import <lib:slice> { %Bytes, @slice.from }
+
+&test "only decode a marked PC" {
+	%p = &try @program.validate(&s"\00\00\02\00\FF\01")
+	%i = &try @instruction.decode(%p, 0)
+	&try icmp eq i8 %i/op, 0
+	&try(none) @instruction.decode(%p, 1)
+	&try(none) @instruction.decode(%p, -1)
+}
+
+; Each literal starts with unlikely at PC 0 and ends with a marked trap.
+; Check every field, including the zero defaults for unused operands.
+define private i1 @operands(%Bytes %blob, i8 %a, i8 %b, i8 %d,
+		i64 %lx, i64 %x, i64 %ly, i64 %y) {
+	; Decode while the borrowed literal is alive.
+	&if %p = @program.validate(%blob) {
+		; PC 1 makes a relative destination distinguishable from its offset.
+		&if %i = @instruction.decode(%p, 1) {
+			&try icmp eq i8 %i/op, %blob/data[4]
+			&try icmp eq i64 %i/skip, &(sub i64 %p/frame/code/len, 3)
+			&try icmp eq i8 %i/a, %a
+			&try icmp eq i8 %i/b, %b
+			&try icmp eq i8 %i/d, %d
+			&try icmp eq i64 %i/lx, %lx
+			&try icmp eq i64 %i/x, %x
+			&try icmp eq i64 %i/ly, %ly
+			&ret icmp eq i64 %i/y, %y
+		}
+	}
+	&ret false
+}
+
+&test "short fields sign extend, cap at four bytes and add PC only to offsets" {
+	&try @operands(&s"\00\00\04\02\0A\80\00\0B", 0,0,0, 1,-128, 0,0)
+	&try @operands(&s"\00\00\08\02\0A\00\00\00\80\7F\00\83", 0,0,0, 4,-2147483648, 0,0)
+	&try @operands(&s"\00\00\03\02\28\00\07", 0,0,0, 0,1, 0,0)
+	&try @operands(&s"\00\00\05\02\28\FE\FF\00\13", 0,0,0, 2,-1, 0,0)
+	&try @operands(&s"\00\00\07\02\33\FD\00\00\80\00\43", 12,0,0, 3,-8388608, 0,0)
+	&try @operands(&s"\00\00\06\02\78\4E\00\80\00\23", 12,4,0, 2,-32768, 0,0)
+	&try @operands(&s"\00\00\05\02\AA\FF\FF\00\13", 12,12,0, 1,0, 0,0)
+}
+
+&test "paired immediates use descriptor bits for X and remaining span for Y" {
+	&try @operands(&s"\00\00\07\02\1E\F9\80\34\12\00\43", 0,0,0, 1,-128, 2,4660)
+	&try @operands(&s"\00\00\06\02\46\92\FF\80\00\23", 2,0,0, 1,-1, 1,-128)
+	&try @operands(&s"\00\00\06\02\50\1F\7F\FC\00\23", 12,0,0, 1,127, 1,-3)
+	&try @operands(&s"\00\00\05\02\51\83\02\00\13", 3,0,0, 0,0, 1,3)
+	&try @operands(&s"\00\00\0A\02\B4\52\FF\01\00\00\80\FE\00\03\02", 2,5,0, 4,-2147483647, 1,-2)
+	&try @operands(&s"\00\00\09\02\1F\00\01\00\00\00\FF\00\03\01", 0,0,0, 0,0, 4,1)
+}
+
+&test "two-register and three-register tables assign distinct destination nibbles" {
+	&try @operands(&s"\00\00\04\02\64\F2\00\0B", 12,0,2, 0,0, 0,0)
+	&try @operands(&s"\00\00\05\02\BE\32\FD\00\13", 2,3,12, 0,0, 0,0)
+	&try @operands(&s"\00\00\05\02\E6\EF\FC\00\13", 12,12,12, 0,0, 0,0)
+}
+
+&test "extended and descriptor-selected operands cross opcodes before zero padding" {
+	&try @operands(&s"\00\00\0C\02\14\F3\01\02\03\04\05\06\07\80\00\03\08", 3,0,0, 8,-9221395093405892095, 0,0)
+	; The next marked opcode 01 supplies the register. Its operand FF
+	; is the first immediate byte, followed only by synthetic zeroes.
+	%p = &try @program.validate(&s"\00\00\03\14\01\FF\03")
+	%i = &try @instruction.decode(%p, 0)
+	&try icmp eq i8 %i/a, 1
+	&try icmp eq i64 %i/lx, 8
+	&try icmp eq i64 %i/x, 255
+	; X reads the following fallthrough and three zeros despite skip 1.
+	%q = &try @program.validate(&s"\00\00\03\50\F2\01\05")
+	%j = &try @instruction.decode(%q, 0)
+	&try icmp eq i64 %j/lx, 4
+	&try icmp eq i64 %j/x, 1
+	&try icmp eq i64 %j/ly, 0
+	; A final indirect load-and-jump has neither descriptor byte.
+	%r = &try @program.validate(&s"\00\00\01\B4\01")
+	%k = &try @instruction.decode(%r, 0)
+	&try icmp eq i8 %k/a, 0
+	&try icmp eq i8 %k/b, 0
+	&try icmp eq i64 %k/lx, 0
+	&try icmp eq i64 %k/ly, 0
+}
+
+; Compare adjacent instruction-table and reserved spans, including the
+; last reserved byte. Each expected format is its table's first opcode.
+define private i1 @format.span(i64 %start, i64 %end, i8 %expected) {
+	~n: i64 = %start
+	; Use a wide cursor to stop after byte 255 without wrapping.
+	&while icmp ult i64 ~n, %end {
+		%actual = @opcode.format(&(trunc i64 ~n to i8))
+		&try icmp eq i8 %actual, %expected
+		~n = add i64 ~n, 1
+	}
+	&ret true
+}
+
+&test "all 256 bytes map to their instruction table or the reserved value" {
+	&try @format.span(0, 3, 0)
+	&try @format.span(3, 10, 255)
+	&try @format.span(10, 11, 10)
+	&try @format.span(11, 20, 255)
+	&try @format.span(20, 21, 20)
+	&try @format.span(21, 30, 255)
+	&try @format.span(30, 34, 30)
+	&try @format.span(34, 40, 255)
+	&try @format.span(40, 41, 40)
+	&try @format.span(41, 50, 255)
+	&try @format.span(50, 63, 50)
+	&try @format.span(63, 70, 255)
+	&try @format.span(70, 74, 70)
+	&try @format.span(74, 80, 255)
+	&try @format.span(80, 91, 80)
+	&try @format.span(91, 100, 255)
+	&try @format.span(100, 111, 100)
+	&try @format.span(111, 120, 255)
+	&try @format.span(120, 162, 120)
+	&try @format.span(162, 170, 255)
+	&try @format.span(170, 176, 170)
+	&try @format.span(176, 180, 255)
+	&try @format.span(180, 181, 180)
+	&try @format.span(181, 190, 255)
+	&try @format.span(190, 231, 190)
+	&try @format.span(231, 256, 255)
+}

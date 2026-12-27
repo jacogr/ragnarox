@@ -67,3 +67,41 @@ After `make setup`, run the PVM tests from the repository root.
 ```sh
 build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
 ```
+
+## Operand decoding
+
+Call `@instruction.decode(program, pc)` from `<rx-pvm:instruction>` at a valid
+entry PC. An invalid PC returns `none`. The resulting `%Instruction` contains
+only copied values. Its `op` and `skip` identify the opcode and operand span.
+Fields `a`, `b` and `d` hold register indices saturated at 12. Fields `lx`
+and `ly` count encoded octets for `x` and `y`. Unused fields are zero.
+
+The [literal tests](../tests/pvm/instruction.xlls) cover all 13 tables.
+`@opcode.format` identifies each by its first opcode and returns 255 for
+reserved bytes. In the table, low and high refer to the first descriptor's
+nibbles. Short fields are sign-extended to 64 bits. Relative fields include
+the current byte PC and retain negative destinations until target checking.
+
+| Decimal opcodes | Registers | X | Y |
+| --- | --- | --- | --- |
+| 0–2 | | | |
+| 10 | | short | |
+| 20 | A low | eight bytes | |
+| 30–33 | | width from bits 0–2 | remaining short |
+| 40 | | relative | |
+| 50–62 | A low | short | |
+| 70–73 | A low | width from bits 4–6 | remaining short |
+| 80–90 | A low | width from bits 4–6 | remaining relative |
+| 100–110 | D low, A high | | |
+| 120–161 | A low, B high | short | |
+| 170–175 | A low, B high | relative | |
+| 180 | A low, B high | width from second byte bits 0–2 | remaining short |
+| 190–230 | A low, B high, D low in second byte | | |
+
+Short widths saturate at four. Remaining widths subtract descriptor and X
+bytes from skip with a floor of zero. Descriptor reads, descriptor-selected X
+and eight-byte X can cross into subsequent instructions. Only the end of the
+whole code slice supplies zeros, as in the [paper](../vendor/graypaper/text/pvm.tex)
+and [Ragnarök's operand reader](https://github.com/jacogr/ragnarok/blob/master/src/pvm/program.nim).
+For example, code `14 01 FF` with mask `03` decodes at PC 0 as register 1
+and X = 255. The marked fallthrough byte doubles as the register descriptor.
