@@ -26,9 +26,12 @@
 ; A victim records only an evicted materialized slot and its full page base.
 ; Both fit in 32 bits. Empty entries cannot match a legal guest page.
 %Victim = &struct { base: i32, slot: i32 }
+; Each sorted image run maps a nonwrapping byte range to consecutive slots.
+; The protected low 64 KiB bounds even the longest run below 2^32 bytes.
+%ImageRun = &struct { base: i32, size: i32, first: i32 }
 %Memory = &struct {
 	pages: %Slice(%Page), used: i64, hot: %Hint, other: %Hint, image: ptr(%ImagePage),
-	victims: [16 x %Victim]
+	victims: [16 x %Victim], runs: [4 x %ImageRun]
 }
 
 ; Borrow exclusive page slots. Only the initialized prefix is searchable.
@@ -52,6 +55,8 @@ define private i1 @memory.valid.base(i64 %base) {
 define ?%Memory @memory.init.image(%Slice(%Page) %pages, %Slice(%ImagePage) %image) {
 	; Every image needs a reserved destination, including read-only mappings.
 	&if icmp ugt i64 %image/len, %pages/len { &ret(none) }
+	~ram: %Memory = @memory.init(%pages)
+	~runs: i64 = 0
 	~previous: i64 = 0
 	~i: i64 = 0
 	; Touch only the compact table during reset, never the page payloads.
@@ -71,10 +76,23 @@ define ?%Memory @memory.init.image(%Slice(%Page) %pages, %Slice(%ImagePage) %ima
 		; A full page always needs a non-null backing address.
 		&if icmp eq ptr %image/data[~i]/source/data, null { &ret(none) }
 		%image/data[~i]/loaded = false
+		; The first valid base exceeds 4096. Each later gap starts another run.
+		&if icmp ne i64 %base, &(add i64 ~previous, 4096) {
+			; Extra runs remain searchable in the full sorted image.
+			&if icmp ult i64 ~runs, 4 {
+				~ram/runs[~runs]/base = trunc i64 %base to i32
+				~ram/runs[~runs]/first = trunc i64 ~i to i32
+			}
+			~runs = add i64 ~runs, 1
+		}
+		; Include every contiguous page of the fourth run before falling back.
+		&if icmp ule i64 ~runs, 4 {
+			%j = sub i64 ~runs, 1
+			~ram/runs[%j]/size = add i32 ~ram/runs[%j]/size, 4096
+		}
 		~previous = %base
 		~i = add i64 ~i, 1
 	}
-	~ram: %Memory = @memory.init(%pages)
 	~ram/pages/len = %image/len
 	~ram/used = %image/len
 	~ram/image = %image/data
@@ -85,6 +103,23 @@ define ?%Memory @memory.init.image(%Slice(%Page) %pages, %Slice(%ImagePage) %ima
 ; allowing insertion without another traversal. Slot zero is the implicit
 ; root when used > 0 and can never be a child, so zero denotes no child.
 %Lookup = &struct { slot: i64, side: i64, found: i1 }
+
+; Only aligned, unprotected guest bases reach this lookup. Subtraction
+; below the start wraps outside the run, including for the final guest page.
+define private ?i64 @memory.run(&const %Memory ~ram, i64 %base) {
+	~i: i64 = 0
+	; Empty entries have zero size and cannot match.
+	&while icmp ult i64 ~i, 4 {
+		%offset = sub i64 %base, &(zext i32 ~ram/runs[~i]/base to i64)
+		; Sorted gapless keys make the page offset equal to the slot offset.
+		&if icmp ult i64 %offset, &(zext i32 ~ram/runs[~i]/size to i64) {
+			%first = zext i32 ~ram/runs[~i]/first to i64
+			&ret add i64 %first, &(lshr i64 %offset, 12)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
 
 ; Snapshot keys never move or grow. Search the dense table without
 ; consulting uninitialized slots or probing the source payloads.
@@ -229,6 +264,19 @@ define private i1 @memory.allowed(%Access %access, i1 %write) {
 define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinline {
 	%index = and i64 &(lshr i64 %base, 12), 15
 	~slot: i64 = 0
+	; Ordinary pools have no image index. Preserve their sparse lookup.
+	&if icmp ne ptr ~ram/image, null {
+		; Resolve a contiguous image slot without probing any page payload.
+		&if %page = @memory.run(~ram, %base) {
+			; Permissions are per page and may have changed since validation.
+			&if !@memory.allowed(~ram/image[%page]/access, %write) { &ret -1 }
+			@memory.materialize(~ram, %page)
+			~ram/other = ~ram/hot
+			~ram/hot/base = %base
+			~ram/hot/slot = %page
+			&ret %page
+		}
+	}
 	; The caller already masked the address and rejected the protected region.
 	&if icmp eq i64 &(zext i32 ~ram/victims[%index]/base to i64), %base {
 		~slot = zext i32 ~ram/victims[%index]/slot to i64
