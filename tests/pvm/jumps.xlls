@@ -128,7 +128,12 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	%loop = &try @program.validate(&s"\00\00\05\02\50\11\09\FF\03")
 	@prepared.init(~s[0], %loop)
 	&try @compare.jump(%loop, ~m, 1)
+	%initial = ~s[0]/handlers[2]
 	&try @compare.jump(%loop, ~m, 6)
+	&try icmp ne ptr ~s[0]/handlers[2], %initial
+	; A resolved final jump still commits the write before stopping.
+	~m/regs[1] = 123
+	&try @compare.jump(%loop, ~m, 1)
 	%bad = &try @program.validate(&s"\00\00\05\02\50\11\FE\01\03")
 	@prepared.init(~s[0], %bad)
 	&try @compare.jump(%bad, ~m, 2)
@@ -231,6 +236,11 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	~s: ptr(%Prepared) = @jumps.owner
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
+	&try @compare.jump(%p, ~m, 1)
+	%open = ~s[0]/handlers[1]
+	; Equal destinations publish both links on the first successful fetch.
+	&try @compare.jump(%p, ~m, 2)
+	&try icmp ne ptr ~s[0]/handlers[1], %open
 	&try @compare.jump(%p, ~m, 4)
 	&try icmp eq i64 &(lshr i64 ~s[0]/cells[1]/x, 32), &(zext i32 ~s[0]/cells[1]/y to i64)
 	&try icmp ne i32 ~s[0]/cells[1]/y, 131071
@@ -311,5 +321,86 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&while icmp ule i64 ~n, 5 {
 		&try @compare.jump(%p, %m, ~n)
 		~n = add i64 ~n, 1
+	}
+}
+
+&test "prepared branch handlers change only after the last required link publishes" {
+	; Equal registers take PC 5. The other arm leads to PC 3.
+	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	&try @compare.jump(%p, ~m, 1)
+	%open = ~s[0]/handlers[1]
+	; Resolve one arm, then stop on the jump back to header zero.
+	&try @compare.jump(%p, ~m, 2)
+	&try icmp eq ptr ~s[0]/handlers[1], %open
+	%jump = ~s[0]/handlers[3]
+	&try @compare.jump(%p, ~m, 3)
+	&try icmp ne ptr ~s[0]/handlers[3], %jump
+	&try icmp eq ptr ~s[0]/handlers[1], %open
+	; An unpaid final transfer may not publish its other destination.
+	~m/regs[1] = 1
+	&try @compare.jump(%p, ~m, 1)
+	&try icmp eq ptr ~s[0]/handlers[1], %open
+	&try icmp eq i64 ~s[0]/used, 4
+	&try @compare.jump(%p, ~m, 2)
+	%resolved = ~s[0]/handlers[1]
+	&try icmp ne ptr %resolved, %open
+	; Both choices must still use live registers at the last attempt.
+	&try @compare.jump(%p, ~m, 1)
+	~m/regs[1] = 0
+	&try @compare.jump(%p, ~m, 1)
+	&try icmp eq ptr ~s[0]/handlers[1], %resolved
+	; After rebind only the source and one destination fit.
+	@prepared.init(~s[0], %p)
+	~s[0]/used = 131067
+	&try @compare.jump(%p, ~m, 3)
+	~m/regs[1] = 1
+	&try @compare.jump(%p, ~m, 3)
+	&try icmp eq i64 ~s[0]/used, 131071
+	&try icmp eq ptr ~s[0]/handlers[131068], %open
+	~m/regs[1] = 0
+	&try @compare.jump(%p, ~m, 5)
+}
+
+&test "all resolved conditional handlers preserve the live predicate" {
+	; Both formats select a trap at PC 4 or PC 5.
+	~wire: [10 x i8] = c"\00\00\06\51\11\01\05\00\00\31"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 10)
+	~s: ptr(%Prepared) = @jumps.owner
+	~op: i8 = 81
+	; Cover every immediate and register predicate.
+	&while icmp ule i8 ~op, 175 {
+		; Switch from immediate one to register two.
+		&if icmp eq i8 ~op, 91 {
+			~op = 170
+			~wire[4] = 33
+			~wire[5] = 5
+			~wire[6] = 0
+		}
+		~wire[3] = ~op
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[2] = 1
+		&try @compare.jump(%p, ~m, 1)
+		%open = ~s[0]/handlers[1]
+		~lhs: i64 = 0
+		; Compare below, at and above one to publish both destinations.
+		&while icmp ule i64 ~lhs, 2 {
+			~m/regs[1] = ~lhs
+			&try @compare.jump(%p, ~m, 2)
+			~lhs = add i64 ~lhs, 1
+		}
+		&try icmp ne ptr ~s[0]/handlers[1], %open
+		~lhs = -1
+		; A final attempt exposes the selected PC even when both targets trap.
+		&while icmp sle i64 ~lhs, 2 {
+			~m/regs[1] = ~lhs
+			&try @compare.jump(%p, ~m, 1)
+			~lhs = add i64 ~lhs, 1
+		}
+		~op = add i8 ~op, 1
 	}
 }
