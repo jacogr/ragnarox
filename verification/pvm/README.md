@@ -50,7 +50,12 @@ registers. Each program ends in trap. Replay the entire deterministic
 sequence with the command above. Mismatch diagnostics include the wire,
 initial registers, gas and event number for execution comparisons.
 
-Each reference instance stays live. The bridge replays a prefix from the
+Each reference instance stays live. For every execution snapshot the
+single-threaded bridge compares the ordinary runner with two prepared
+replays. The second reuses the first replay's decoded instructions and
+prices. All three start from independent machine and page state and must
+agree on all 18 output words, mapped extent and every mapped byte.
+The bridge replays a prefix from the
 same initial values for each snapshot, with at most 32 attempts (1024 for frozen
 programs), two pages and three interrupts. The reference runs with at
 most 1000 initial gas. Only the frozen loop has a back edge. Its two

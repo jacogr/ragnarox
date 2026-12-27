@@ -1,0 +1,140 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
+&import <rx-pvm:machine> {
+	%Machine, @machine.init, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Limit::Steps
+}
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:program> { @program.validate }
+
+@prepared.storage = private global %Prepared zeroinitializer
+
+&test "prepared rebinding replaces both price and opcode at the same wire address" {
+	~s: ptr(%Prepared) = @prepared.storage
+	~wire: [5 x i8] = c"\00\00\01\28\01"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 5)
+	%loop = &try @program.validate(%blob)
+	@prepared.init(~s[0], %loop)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 14)
+	~budget: i64 = 1
+	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/gas, 14
+	~m = @machine.init(0, 17)
+	~budget = 2
+	%again = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %again/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/gas, 2
+	; End the loop borrow and bind a two-gas trap at PC zero.
+	~wire[3] = 0
+	%trap = &try @program.validate(%blob)
+	@prepared.init(~s[0], %trap)
+	~budget = 1
+	%exit = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %exit/reason, &Reason::Panic
+	&try icmp eq i64 %exit/gas, 0
+}
+
+&test "prepared interior entries pay the full block and reject unmarked and wide PCs" {
+	~s: ptr(%Prepared) = @prepared.storage
+	%p = &try @program.validate(&s"\00\00\05\02\01\01\28\FD\0F")
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 40)
+	~budget: i64 = 2
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/gas, 0
+	~m = @machine.init(1, 39)
+	~budget = 1
+	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 %low/gas, 39
+	~m = @machine.init(4, 99)
+	~budget = 1
+	%unmarked = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %unmarked/reason, &Reason::Panic
+	&try icmp eq i64 %unmarked/gas, 99
+	~m = @machine.init(4294967296, 99)
+	~budget = 1
+	%wide = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %wide/reason, &Reason::Panic
+	&try icmp eq i64 %wide/gas, 99
+}
+
+; Each caller supplies its own accumulator and register file.
+define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~sum, &ref %Reply ~reply) {
+	~sum = add i64 ~sum, %id
+	~regs[7] = add i64 ~regs[7], ~sum
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "prepared host resumes keep the paid flag in the machine and use fresh context" {
+	~s: ptr(%Prepared) = @prepared.storage
+	%p = &try @program.validate(&s"\00\00\06\0A\05\0A\07\32\00\15")
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 101)
+	~m/regs[0] = 4294901760
+	~sum: i64 = 0
+	~budget: i64 = 1
+	&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~sum)
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~m/gas, 0
+	~budget = 2
+	%exit = &try @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~sum)
+	&try icmp eq i8 %exit/reason, &Reason::Halt
+	&try icmp eq i64 ~sum, 12
+	&try icmp eq i64 ~m/regs[7], 17
+	~m = @machine.init(0, 102)
+	~m/regs[0] = 4294901760
+	~other: i64 = 10
+	~budget = 3
+	%next = &try @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~other)
+	&try icmp eq i8 %next/reason, &Reason::Halt
+	&try icmp eq i64 %next/gas, 1
+	&try icmp eq i64 ~other, 22
+	&try icmp eq i64 ~m/regs[7], 37
+}
+
+&test "prepared shrink excludes stale words and growth clears them before use" {
+	~s: ptr(%Prepared) = @prepared.storage
+	~wire: [77 x i8] = zeroinitializer
+	~wire[2] = 65
+	~wire[67] = 40
+	~i: i64 = 68
+	; Mark 64 traps followed by one self-loop in the next validity word.
+	&while icmp ult i64 ~i, 76 {
+		~wire[~i] = 255
+		~i = add i64 ~i, 1
+	}
+	~wire[76] = 1
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 77)
+	%long = &try @program.validate(%blob)
+	@prepared.init(~s[0], %long)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(64, 15)
+	~budget: i64 = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/gas, 0
+	%short = &try @program.validate(&s"\00\00\01\00\01")
+	@prepared.init(~s[0], %short)
+	~m = @machine.init(64, 15)
+	~budget = 1
+	%invalid = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %invalid/reason, &Reason::Panic
+	&try icmp eq i64 %invalid/gas, 15
+	~wire[67] = 0
+	%changed = &try @program.validate(%blob)
+	@prepared.init(~s[0], %changed)
+	~m = @machine.init(64, 15)
+	~budget = 1
+	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %trap/reason, &Reason::Panic
+	&try icmp eq i64 %trap/gas, 13
+}
