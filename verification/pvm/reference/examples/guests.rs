@@ -225,6 +225,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
         _ => 0,
     };
     assert_eq!(c.initialized, expected_restore != 0);
+    // Initialized overrides cover exactly the writable RW and stack ranges.
     if c.initialized {
         assert_eq!(bounds[4] + bounds[7], expected_restore);
     }
@@ -284,6 +285,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
                             bounds.as_ptr(),
                             blob.ro_data().as_ptr(),
                             blob.rw_data().as_ptr(),
+                            // Only initialized guests replay snapshots. Null selects module defaults.
                             if c.initialized {
                                 pages.as_ptr()
                             } else {
