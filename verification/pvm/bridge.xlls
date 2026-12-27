@@ -1,0 +1,82 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Host, &Reason::Fault }
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:gas> { @gas.block }
+&import <rx-pvm:memory> {
+	%Page, %Memory, @memory.init, @memory.map, @memory.capture, &Access::Write
+}
+&import <rx-pvm:interpreter> { @interpreter.run }
+
+; Replay through interrupt N from a fresh machine. Rust lends disjoint live
+; buffers for the wire, 13 seed words, 18 output words and 8192 output bytes.
+; Return 0 for rejection, the page image length for a snapshot and -1 for a broken fixture.
+define i64 @rx_probe(ptr(&const i8) %wire, i64 %len, ptr(&const i64) %seed,
+		i64 %gas, i64 %event, ptr(i64) %out, ptr(i8) %bytes) {
+	; Admission must precede all cost or instruction queries.
+	&if %p = @program.validate(&(@slice.from(%wire, %len))) {
+		; Admission-only witnesses have no reference execution.
+		&if icmp eq i64 %event, -1 { &ret 1 }
+		; Each fixture starts at the first block.
+		&if %cost = @gas.block(%p, 0) {
+			%out[0] = %cost/gas
+		} &else {
+			&ret -1
+		}
+		~slots: [2 x %Page]
+		~ram: %Memory = @memory.init(&(@slice.from(&addr(~slots[0]), 2)))
+		; Only the lower page exists until the scripted repair.
+		&if @memory.map(~ram, 65536, &Access::Write) {} &else %err { &ret -1 }
+		~m: %Machine = @machine.init(0, %gas)
+		~i: i64 = 0
+		; Seed all registers including aliases and unused operands.
+		&while icmp ult i64 ~i, 13 {
+			~m/regs[~i] = %seed[~i]
+			~i = add i64 ~i, 1
+		}
+		~remaining: i64 = 32
+		~n: i64 = 0
+		; Limit replay independently of gas and the reference runner.
+		&while icmp ule i64 ~n, %event {
+			; Never present a local limit as an architectural event.
+			&if %e = @interpreter.run(%p, ~m, ~ram, ~remaining) {
+				; Snapshot before applying any host response or page repair.
+				&if icmp eq i64 ~n, %event {
+					%out[1] = zext i8 %e/reason to i64
+					%out[2] = %e/detail
+					%out[3] = %e/pc
+					%out[4] = %e/gas
+					~i = 0
+					; Include the entire architectural register file.
+					&while icmp ult i64 ~i, 13 {
+						%out[&(add i64 ~i, 5)] = ~m/regs[~i]
+						~i = add i64 ~i, 1
+					}
+					%size = mul i64 ~ram/used, 4096
+					; Return only complete page images.
+					&if %count = @memory.capture(~ram, 65536, %size, &(@slice.from(%bytes, 8192))) {
+						&if icmp eq i64 %count, %size { &ret %size }
+					}
+					&ret -1
+				}
+				; Both fixture host instructions encode a one-byte index.
+				&if icmp eq i8 %e/reason, &Reason::Host {
+					~m/regs[7] = add i64 ~m/regs[7], %e/detail
+					~m/pc = add i64 ~m/pc, 2
+				} &else {
+					; Only an upper-page fault may be retried.
+					&if icmp ne i8 %e/reason, &Reason::Fault { &ret -1 }
+					&if icmp ne i64 %e/detail, 69632 { &ret -1 }
+					&if @memory.map(~ram, 69632, &Access::Write) {} &else %repair { &ret -1 }
+				}
+			} &else %limit {
+				&ret -1
+			}
+			~n = add i64 ~n, 1
+		}
+		&ret -1
+	}
+	&ret 0
+}
