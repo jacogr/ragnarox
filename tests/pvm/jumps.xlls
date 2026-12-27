@@ -1,0 +1,135 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run, @interpreter.step }
+&import <rx-pvm:machine> {
+	%Machine, @machine.init, @machine.finish, &Reason::OutOfGas, &Limit::Steps
+}
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:program> { %Program, @program.validate }
+
+@jumps.owner = private global %Prepared zeroinitializer
+
+; Run the same initial state through direct steps and the current binding.
+; Compare the invocation boundary as well as every register and unused attempt.
+define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
+	~s: ptr(%Prepared) = @jumps.owner
+	~ram: %Memory = zeroinitializer
+	~direct: %Machine = %initial
+	~actual: %Machine = %initial
+	~left: i64 = %limit
+	~budget: i64 = %limit
+	~stopped: i1 = false
+	; Apply the same outer normalization on terminal steps.
+	&while icmp ne i64 ~left, 0 {
+		~left = sub i64 ~left, 1
+		%step = @interpreter.step(%p, ~direct, ~ram)
+		; Compare the terminal reason and detail before the common state checks.
+		&if %exit = @machine.finish(~direct, %step) {
+			; The same budget must produce a terminal result.
+			&if %got = @prepared.run(~s[0], ~actual, ~ram, ~budget) {
+				&try icmp eq i8 %exit/reason, %got/reason
+				&try icmp eq i64 %exit/detail, %got/detail
+			} &else %err {
+				&ret false
+			}
+			~stopped = true
+			&break
+		}
+	}
+	; A bounded stop leaves the next instruction unattempted.
+	&if !~stopped {
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~actual, ~ram, ~budget)
+	}
+	&try icmp eq i64 ~budget, ~left
+	&try icmp eq i64 ~direct/pc, ~actual/pc
+	&try icmp eq i64 ~direct/gas, ~actual/gas
+	&try icmp eq i1 ~direct/charged, ~actual/charged
+	~i: i64 = 0
+	; Aliased writes must survive even a halt or panic.
+	&while icmp ult i64 ~i, 13 {
+		&try icmp eq i64 ~direct/regs[~i], ~actual/regs[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+&test "prepared indirect jumps check the full wrapped key and reprice self loops" {
+	; Ordinals 1 and 257 alias one cache entry and target PC zero and two.
+	~wire: [265 x i8] = zeroinitializer
+	~wire[0] = 129
+	~wire[1] = 1
+	~wire[2] = 1
+	~wire[3] = 3
+	~wire[260] = 2
+	~wire[261] = 50
+	~wire[262] = 1
+	~wire[264] = 5
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 265)
+	%p = &try @program.validate(%blob)
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	&try @compare.jump(%p, ~m, 2)
+	~m/regs[1] = 2
+	&try @compare.jump(%p, ~m, 4)
+	~m/regs[1] = 514
+	&try @compare.jump(%p, ~m, 2)
+	&try @compare.jump(%p, ~m, 1)
+	~m/regs[1] = 4294967298
+	&try @compare.jump(%p, ~m, 3)
+	; An odd address and a missing ordinal share the warm key's index.
+	~m/regs[1] = 3
+	&try @compare.jump(%p, ~m, 1)
+	~m/regs[1] = 1026
+	&try @compare.jump(%p, ~m, 1)
+	; Rebinding at the same address changes the first destination.
+	~wire[4] = 2
+	%other = &try @program.validate(%blob)
+	@prepared.init(~s[0], %other)
+	~m/regs[1] = 2
+	&try @compare.jump(%other, ~m, 2)
+}
+
+&test "prepared write and jump reads the old alias and commits before halt or panic" {
+	; B and A both name r12. The offset is -1 and X is 7.
+	%p = &try @program.validate(&s"\01\01\06\00\02\B4\FF\01\07\FF\03")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(1, 1000)
+	~m/regs[12] = 3
+	&try @compare.jump(%p, ~m, 1)
+	~m/regs[12] = 4294967299
+	&try @compare.jump(%p, ~m, 2)
+	~m/regs[12] = 4294901761
+	&try @compare.jump(%p, ~m, 2)
+	~m/regs[12] = 2
+	&try @compare.jump(%p, ~m, 2)
+	; An unpaid attempt leaves the old base available for retry.
+	~m/regs[12] = 3
+	~m/gas = 0
+	~ram: %Memory = zeroinitializer
+	~budget: i64 = 1
+	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/regs[12], 3
+	~m/gas = 1000
+	~budget = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i64 ~m/regs[12], 7
+	&try icmp eq i1 ~m/charged, false
+}
+
+&test "prepared static write and jump checks the destination before chaining" {
+	~s: ptr(%Prepared) = @jumps.owner
+	~m: %Machine = @machine.init(1, 1000)
+	%loop = &try @program.validate(&s"\00\00\05\02\50\11\09\FF\03")
+	@prepared.init(~s[0], %loop)
+	&try @compare.jump(%loop, ~m, 1)
+	&try @compare.jump(%loop, ~m, 6)
+	%bad = &try @program.validate(&s"\00\00\05\02\50\11\FE\01\03")
+	@prepared.init(~s[0], %bad)
+	&try @compare.jump(%bad, ~m, 2)
+}
