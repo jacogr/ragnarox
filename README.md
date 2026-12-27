@@ -41,7 +41,7 @@ Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The PVM uses
 `-I rx-pvm=pvm` and depends on the codecs. Both use xllc-lib through
 `-I lib=vendor/xllc-lib/lib`. For libc imports such as `<string.h>`, use
-`-I vendor/xllc-bindings/bindings`. See the [codec guide](codecs/README.md) and
+`-I vendor/xllc-bindings/bindings/libc`. See the [codec guide](codecs/README.md) and
 [PVM framing guide](pvm/README.md) for standalone examples.
 
 ## Specification updates
