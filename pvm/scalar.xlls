@@ -9,13 +9,7 @@
 
 ; The seven load rows alternate unsigned and signed at each short width,
 ; then end with one full-width load. Only successful loads overwrite A.
-define private ?%Step @load.scalar(&ref %Memory ~ram, i64 %addr, i8 %row,
-		&ref i64 ~dst) {
-	&ret call %Step @load.fixed(ptr &addr(~ram), i64 %addr, i8 %row, ptr &addr(~dst))
-}
-
-; Keep the selected width visible through sign extension in typed handlers.
-define internal %Step @load.fixed(&ref %Memory ~ram, i64 %addr, i8 %row,
+define private %Step @load.fixed(&ref %Memory ~ram, i64 %addr, i8 %row,
 		&ref i64 ~dst) alwaysinline {
 	%power = lshr i8 %row, 1
 	%width = shl i64 1, &(zext i8 %power to i64)
@@ -33,12 +27,7 @@ define internal %Step @load.fixed(&ref %Memory ~ram, i64 %addr, i8 %row,
 }
 
 ; All four store tables have the same ordering of widths.
-define private ?%Step @store.scalar(&ref %Memory ~ram, i64 %addr, i8 %row, i64 %value) {
-	&ret call %Step @store.fixed(ptr &addr(~ram), i64 %addr, i8 %row, i64 %value)
-}
-
-; Keep the selected width visible through the standard and sparse paths.
-define internal %Step @store.fixed(&ref %Memory ~ram, i64 %addr, i8 %row, i64 %value) alwaysinline {
+define private %Step @store.fixed(&ref %Memory ~ram, i64 %addr, i8 %row, i64 %value) alwaysinline {
 	%width = shl i64 1, &(zext i8 %row to i64)
 	&ret call %Step @memory.store.valid(ptr &addr(~ram), i64 %addr, i64 %width, i64 %value)
 }
@@ -52,28 +41,45 @@ define ?%Step @scalar.apply(&ref %Memory ~ram, &ref %Machine ~m, %Instruction %i
 
 ; Borrow the decoded slot during dispatch. The public by-value API uses the same handler.
 define internal ?%Step @scalar.borrow(&ref %Memory ~ram, &ref %Machine ~m, &const %Instruction ~i) {
-	; Absolute immediate stores use X as address and Y as payload.
-	%imm = sub i8 ~i/op, 30
-	&if icmp ult i8 %imm, 4 { &ret &try @store.scalar(~ram, ~i/x, %imm, ~i/y) }
-	; Absolute loads use X and replace A after successful preflight.
-	%load = sub i8 ~i/op, 52
-	&if icmp ult i8 %load, 7 { &ret &try @load.scalar(~ram, ~i/x, %load, ~m/regs[~i/a]) }
-	; Absolute register stores write the low bytes of A.
-	%store = sub i8 ~i/op, 59
-	&if icmp ult i8 %store, 4 { &ret &try @store.scalar(~ram, ~i/x, %store, ~m/regs[~i/a]) }
+	%immediate = icmp ult i8 &(sub i8 ~i/op, 30), 4
+	%absolute = icmp ult i8 &(sub i8 ~i/op, 52), 11
+	%offset = icmp ult i8 &(sub i8 ~i/op, 70), 4
+	%indirect = icmp ult i8 &(sub i8 ~i/op, 120), 11
+	; No other opcode may supply a row to the fixed-width helpers.
+	&if !&(or i1 &(or i1 %immediate, %absolute), &(or i1 %offset, %indirect)) { &ret(none) }
+	&ret call %Step @scalar.execute(ptr &addr(~ram), ptr &addr(~m), i8 ~i/op, i8 ~i/a, i8 ~i/b, i64 ~i/x, i64 ~i/y)
+}
+
+; Both decoded and prepared instructions use these operand equations. Each
+; prepared handler supplies a constant opcode so only its row remains.
+define internal %Step @scalar.execute(&ref %Memory ~ram, &ref %Machine ~m, i8 %op,
+		i8 %a, i8 %b, i64 %x, i64 %y) alwaysinline {
+	~addr: i64 = %x
+	; Register-indirect loads and stores read B before any update to A.
+	&if icmp uge i8 %op, 120 {
+		~addr = add i64 ~m/regs[%b], %x
 	; Indirect immediate stores use A as the base.
-	%offset = sub i8 ~i/op, 70
-	&if icmp ult i8 %offset, 4 {
-		%base = add i64 ~m/regs[~i/a], ~i/x
-		&ret &try @store.scalar(~ram, %base, %offset, ~i/y)
+	} &else &if icmp uge i8 %op, 70 {
+		~addr = add i64 ~m/regs[%a], %x
 	}
-	; Both indirect register tables read B before any mutation of A.
-	%ind = sub i8 ~i/op, 120
-	&if icmp uge i8 %ind, 11 { &ret(none) }
-	%addr = add i64 ~m/regs[~i/b], ~i/x
-	; The first four indirect rows store A. The final seven load A.
-	&if icmp ult i8 %ind, 4 {
-		&ret &try @store.scalar(~ram, %addr, %ind, ~m/regs[~i/a])
+	; Both load tables have the same ordering of width and sign.
+	%absolute = icmp ult i8 &(sub i8 %op, 52), 7
+	&if or i1 %absolute, &(icmp uge i8 %op, 124) {
+		%first = select i1 %absolute, i8 52, i8 124
+		%load = sub i8 %op, %first
+		&ret call %Step @load.fixed(ptr &addr(~ram), i64 ~addr, i8 %load, ptr &addr(~m/regs[%a]))
 	}
-	&ret &try @load.scalar(~ram, %addr, &(sub i8 %ind, 4), ~m/regs[~i/a])
+	~value: i64 = %y
+	~row: i8 = sub i8 %op, 30
+	; Register stores read the live payload even when it also supplies the base.
+	%direct = icmp ult i8 &(sub i8 %op, 59), 4
+	&if or i1 %direct, &(icmp uge i8 %op, 120) {
+		%start = select i1 %direct, i8 59, i8 120
+		~row = sub i8 %op, %start
+		~value = ~m/regs[%a]
+	; The two immediate tables share the decoded Y payload.
+	} &else &if icmp uge i8 %op, 70 {
+		~row = sub i8 %op, 70
+	}
+	&ret call %Step @store.fixed(ptr &addr(~ram), i64 ~addr, i8 ~row, i64 ~value)
 }

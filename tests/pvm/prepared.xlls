@@ -8,7 +8,7 @@
 &import <rx-pvm:machine> {
 	%Machine, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Reason::Fault, &Reason::Host, &Limit::Steps
 }
-&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.load, @memory.store, &Access::Write }
 &import <rx-pvm:program> { @program.validate }
 
 @prepared.storage = private global %Prepared zeroinitializer
@@ -278,6 +278,110 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		; Both colliding PCs reuse their original cells on the second pass.
 		&try icmp eq i64 ~s[0]/used, 5
 		~pass = add i64 ~pass, 1
+	}
+}
+
+&test "prepared absolute loads preserve the destination on fault and extend the selected field" {
+	; Load through absolute address 65537 into r1, then trap.
+	~wire: [10 x i8] = c"\00\00\06\34\01\01\00\01\00\21"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 10)
+	~s: ptr(%Prepared) = @prepared.storage
+	~want: [7 x i64]
+	~want[0] = 128
+	~want[1] = -128
+	~want[2] = 32896
+	~want[3] = -32640
+	~want[4] = u0x80008080
+	~want[5] = u0xFFFFFFFF80008080
+	~want[6] = u0x1234567880008080
+	~row: i64 = 0
+	; Bind all seven rows to the same wire address one at a time.
+	&while icmp ult i64 ~row, 7 {
+		~wire[3] = trunc i64 &(add i64 ~row, 52) to i8
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pages: [1 x %Page]
+		~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[1] = 77
+		~left: i64 = 2
+		%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i8 %fault/reason, &Reason::Fault
+		&try icmp eq i64 %fault/detail, 65536
+		&try icmp eq i64 %fault/pc, 0
+		&try icmp eq i64 ~m/regs[1], 77
+		&try icmp eq i64 ~left, 1
+		&try @memory.map(~ram, 65536, &Access::Write)
+		%seed = &try @memory.store(~ram, 65537, 8, u0x1234567880008080)
+		&try icmp eq i8 %seed/reason, &Reason::Continue
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i64 ~m/regs[1], ~want[~row]
+		&try icmp eq i64 ~m/pc, 5
+		&try icmp eq i64 ~m/gas, %fault/gas
+		~row = add i64 ~row, 1
+	}
+}
+
+&test "prepared immediate and absolute stores preserve neighboring bytes on reuse" {
+	; Six bytes per operation allow a signed immediate and a distinct offset.
+	~wire: [11 x i8] = c"\00\00\07\1E\03\01\00\01\FE\00\41"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 11)
+	~s: ptr(%Prepared) = @prepared.storage
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~op: i8 = 30
+	~row: i64 = 0
+	; Exercise the four widths of all three store families.
+	&while icmp ule i8 ~op, 73 {
+		; Switch to absolute stores of r1 at the same odd address.
+		&if icmp eq i8 ~op, 34 {
+			~op = 59
+			~wire[4] = 1
+			~wire[8] = 0
+		}
+		; Store -2 through r1 minus four. The base changes on the second pass.
+		&if icmp eq i8 ~op, 63 {
+			~op = 70
+			~wire[4] = 17
+			~wire[5] = 252
+			~wire[6] = 254
+			~wire[7] = 255
+			~wire[8] = 255
+		}
+		~wire[3] = ~op
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pass: i64 = 0
+		; A full eight-byte window detects both narrowing and over-wide stores.
+		&while icmp ult i64 ~pass, 2 {
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[1] = sub i64 -3, ~pass
+			~addr: i64 = 65537
+			~value: i64 = -2
+			; The register payload must remain live on a warm execution.
+			&if icmp ult i8 &(sub i8 ~op, 59), 4 { ~value = ~m/regs[1] }
+			; The indirect base also exercises 32-bit address reduction.
+			&if icmp uge i8 ~op, 70 {
+				~addr = add i64 ~addr, ~pass
+				~m/regs[1] = add i64 ~addr, 4294967300
+			}
+			%clear = &try @memory.store(~ram, ~addr, 8, 0)
+			&try icmp eq i8 %clear/reason, &Reason::Continue
+			%reg = ~m/regs[1]
+			~left: i64 = 1
+			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+			&try icmp eq i64 ~m/regs[1], %reg
+			&try icmp eq i64 ~m/pc, 6
+			~actual: i64 = 0
+			%read = &try @memory.load(~ram, ~addr, 8, ~actual)
+			&try icmp eq i8 %read/reason, &Reason::Continue
+			%shift = sub i64 64, &(shl i64 8, ~row)
+			&try icmp eq i64 ~actual, &(lshr i64 &(shl i64 ~value, %shift), %shift)
+			~pass = add i64 ~pass, 1
+		}
+		~op = add i8 ~op, 1
+		~row = and i64 &(add i64 ~row, 1), 3
 	}
 }
 
