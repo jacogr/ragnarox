@@ -253,3 +253,51 @@
 	&try icmp eq i1 ~m/charged, true
 	&try icmp eq i8 ~slots[0]/bytes[0], 42
 }
+
+&test "alternating starts pay both prices again on hits" {
+	; Fallthrough costs 2, jump -1 costs 15. The last jump is one gas short.
+	%p = &try @program.validate(&s"\00\00\03\01\28\FF\03")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 33)
+	~budget: i64 = 4
+	%exit = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %exit/reason, &Reason::OutOfGas
+	&try icmp eq i64 %exit/pc, 1
+	&try icmp eq i64 %exit/gas, 14
+	&try icmp eq i1 %exit/charged, false
+	&try icmp eq i64 ~budget, 0
+}
+
+&test "three starts evict and reprice the first block after an interior entry" {
+	; Unlikely and fallthrough cost 40 together, then fallthrough costs 2
+	; and jump -3 costs 15. Enter at PC 1 but pay for all of block zero.
+	%p = &try @program.validate(&s"\00\00\05\02\01\01\28\FD\0F")
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(1, 96)
+	~budget: i64 = 4
+	%exit = &try @interpreter.run(%p, ~m, ~ram, ~budget)
+	&try icmp eq i8 %exit/reason, &Reason::OutOfGas
+	&try icmp eq i64 %exit/pc, 0
+	&try icmp eq i64 %exit/gas, 39
+	&try icmp eq i1 %exit/charged, false
+	&try icmp eq i64 ~budget, 0
+}
+
+&test "same wire address and PC get fresh prices after revalidation" {
+	~wire: [5 x i8] = c"\00\00\01\28\01"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 5)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 17)
+	~budget: i64 = 2
+	%loop = &try @program.validate(%blob)
+	%low = &try @interpreter.run(%loop, ~m, ~ram, ~budget)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/gas, 2
+	; The loop's borrow has ended. Replace jump with trap at the same PC.
+	~wire[3] = 0
+	%trap = &try @program.validate(%blob)
+	~budget = 1
+	%exit = &try @interpreter.run(%trap, ~m, ~ram, ~budget)
+	&try icmp eq i8 %exit/reason, &Reason::Panic
+	&try icmp eq i64 %exit/gas, 0
+}
