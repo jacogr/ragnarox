@@ -17,3 +17,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0
   `; SPDX-License-Identifier: MIT OR Apache-2.0`, in that order.
 - Start other checked-in files with the same notices in their own comment syntax.
 - Keep a shebang on the first line when present. Preserve the archived license texts verbatim.
+
+## Test scope
+
+Keep `make check` and `tests/pvm/` fast and deterministic with focused edge cases
+and small fixed examples. Keep fuzzing, full conformance, broad differential
+comparisons, heavyweight reference builds and benchmarks outside the recursively
+discovered `tests/` tree. Run those separately on `master` (see #36).

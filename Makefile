@@ -6,6 +6,9 @@ IMPORTS = -I lib=vendor/xllc-lib/lib -I vendor/xllc-bindings-libc/bindings
 ifneq ($(wildcard codecs),)
 IMPORTS += -I codecs=codecs
 endif
+ifneq ($(wildcard pvm),)
+IMPORTS += -I pvm=pvm
+endif
 
 .PHONY: check setup
 check: setup

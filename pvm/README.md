@@ -1,0 +1,33 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# PVM blob framing
+
+Import `%Frame`, `@frame.decode` and `@frame.jump` from `<pvm:frame>`.
+Supply a live read-only byte slice containing exactly one blob. The returned
+table, code and packed mask point into that slice. Keep its storage alive and
+unchanged until the last use of the frame or any view copied from it.
+Decoding returns `none` on a malformed frame. No allocation or cleanup is needed.
+
+[Gray Paper v0.8.1 deblob](../vendor/graypaper/text/pvm.tex) combines framing
+with validation. This module handles only the wire layout. The inclusive
+[limits](../vendor/graypaper/text/definitions.tex) are 2²⁴ jump entries and
+2²⁵ code bytes. The table width is a single byte from 0 through 4.
+Both counts are canonical general naturals.
+
+For example, `02 02 09 | 34 12 CD AB | 61 62 63 64 65 66 67 68 69 | 81 01`
+has two 2-byte jumps, nine code bytes and nine mask bits. The separators are
+for display. Jump ordinals 0 and 1 return 0x1234 and 0xABCD. Ordinal 2
+returns `none`. Mask bits 0, 7 and 8 are set. Unused high bits must be zero.
+This example makes no claim about valid instructions or jump targets.
+
+- `00 00 00` frames empty code and an empty mask. No instruction counter can
+  satisfy the paper's instruction predicate, so this cannot be executed.
+- `02 00 01 00 01` has two implicit zero entries followed immediately by one
+  code byte and its mask. Indexing uses the declared count even at width zero.
+  [Ragnarök's GP-PVM-006 comparison](https://github.com/jacogr/ragnarok/blob/master/spec/graypaper-discrepancies.md#gp-pvm-006-nonempty-zero-width-jump-tables-disappear-in-polkavm)
+  reports that PolkaVM treats this table as empty. We retain the paper's
+  count. Unlike [Ragnarök's owned program](https://github.com/jacogr/ragnarok/blob/master/src/pvm/program.nim),
+  the frame borrows the original bytes and has no execution profile.
