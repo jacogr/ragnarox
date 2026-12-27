@@ -740,13 +740,39 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	}
 }
 
-&test "a prepared cut spends no attempt at exact, short and full arena boundaries" {
+&test "incomplete blocks publish no cells and leave space for a smaller block" {
+	; The first block has two unlikely instructions and a trap. The second is one trap.
+	%p = &try @program.validate(&s"\00\00\04\02\02\00\00\0F")
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	; An interior entry must account for the entire block reservation.
+	~s[0]/used = 131069
+	~m: %Machine = @machine.init(1, 1000)
+	~left: i64 = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/pc, 2
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i64 ~s[0]/used, 131069
+	&try icmp eq i64 ~s[0]/valid[0], 0
+	; The unpublished suffix remains available for a later entry.
+	~m = @machine.init(3, 1000)
+	~left = 1
+	%stop = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %stop/reason, &Reason::Panic
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i64 ~s[0]/used, 131070
+	&try icmp eq i64 ~s[0]/valid[0], 8
+}
+
+&test "a long block preserves each budget and publishes only when it fits" {
 	; Sixteen unlikely instructions, an increment at 16 and a trap at 19.
 	%p = &try @program.validate(&s"\00\00\14\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\83\11\01\00\FF\FF\09")
 	~s: ptr(%Prepared) = @prepared.storage
 	~ram: %Memory = zeroinitializer
 	~pass: i64 = 0
-	; Repeat with a fresh arena, exactly one remaining run, and no space.
+	; Repeat with a fresh arena, one cell too few, and no space.
 	&while icmp ult i64 ~pass, 3 {
 		@prepared.init(~s[0], %p)
 		&try icmp eq i64 ~s[0]/used, 0
@@ -766,7 +792,7 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			&try icmp eq i64 ~m/gas, ~oracle/gas
 			&try icmp eq i1 ~m/charged, ~oracle/charged
 			&try icmp eq i64 ~m/regs[1], ~oracle/regs[1]
-			; The seventeenth instruction must remain unexecuted at the cut.
+			; The seventeenth instruction must remain unexecuted at this limit.
 			&if icmp eq i64 ~n, 16 {
 				&try icmp eq i64 ~m/regs[1], 0
 				~left = 1
@@ -787,7 +813,8 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i8 %exit/reason, &Reason::Panic
 		&try icmp eq i64 ~budget, 0
 		&try icmp eq i64 ~end/regs[1], 1
-		%used = select i1 &(icmp eq i64 ~pass, 0), i64 19, i64 131071
+		%full = select i1 &(icmp eq i64 ~pass, 1), i64 131054, i64 131071
+		%used = select i1 &(icmp eq i64 ~pass, 0), i64 18, i64 %full
 		&try icmp eq i64 ~s[0]/used, %used
 		~pass = add i64 ~pass, 1
 	}

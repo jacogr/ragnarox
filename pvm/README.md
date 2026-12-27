@@ -551,14 +551,14 @@ following branch have separate slots and consume one attempt each. A pause
 between them preserves the block charge. Resuming at the branch reads the
 current registers. Direct entry at that PC pays for the containing block.
 
-On a miss, prepare up to sixteen consecutive instructions, stopping at
-a terminator. Preparation can continue past a host call because the
-program stays immutable. Each instruction has its own directory entry.
-Within a run the next cell is adjacent, even when a collision replaces
-its directory entry. A cut record at the length limit returns to checked
-fetch without spending an attempt or charging the block again. If a
-complete run and cut no longer fit, an uncached entry resumes through
-the ordinary interpreter with the same machine, RAM, prices and budget.
+On a miss, prepare the containing basic block from its first instruction
+through its terminator. A host call stays in that block. Publish the
+directory entries only after the whole block fits. Interior entry starts
+at the requested instruction, preserving the caller's charge state.
+A directory collision cannot move a prepared block. If the block exceeds
+the remaining capacity, the ordinary interpreter continues with the same
+machine, RAM, prices and budget through all remaining host replies. A
+fresh invocation can still use that space for a smaller block.
 
 A static transfer first checks the remaining budget. On the first
 attempt to enter a destination, checked fetch resolves its exact byte PC.
@@ -586,9 +586,8 @@ returns the next index after checking the remaining budget. The arena
 bound signals a pause or exit, with the reason and remaining attempts in
 the invocation frame. A block transfer requires a known affordable price
 and a fresh debit. A miss returns to the ordinary fetch and charge logic
-without consuming the successor attempt. A cut restores the attempt it
-received. A stop restores the observable PC, charge status and remaining
-attempts before returning to the caller.
+without consuming the successor attempt. A stop restores the observable PC,
+charge status and remaining attempts before returning to the caller.
 
 ## Generic host calls
 
@@ -602,8 +601,8 @@ the caller's responsibility.
 Prepared ecalli suspends at its own PC. The automatic runner keeps the
 causing cell in its invocation frame across the callback. A continuing
 reply advances to the decoded next PC even if the local budget is now
-zero. With another attempt available, it dispatches the adjacent cell
-or reaches a cut. A manual suspension retains no continuation after
+zero. With another attempt available, it dispatches the next
+instruction in the block. A manual suspension retains no continuation after
 return. Local execution and arena fallback use the checked instruction
 mask to advance. Reentrant calls require disjoint owners and live state.
 
