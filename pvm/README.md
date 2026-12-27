@@ -432,8 +432,21 @@ calls the uncached `@gas.block` scheduler and replaces the oldest entry.
 Hits still require the full gas check and debit. Alternating blocks fit,
 while a loop over three distinct blocks can miss on every entry.
 
-The host runner keeps the table across callbacks. Returning to the caller
-discards it, including on faults and step limits. The machine's charged
+The same invocation owns 16 decoded instruction slots. The low four PC
+bits select a slot. A hit requires both its validity bit and the full
+64-bit byte PC to match. PC zero is a normal key. A successful decode
+replaces a colliding entry, so even a short loop can have misses. Each
+hit supplies only the decoded operands and opcode. Execution still reads
+live registers and RAM and consumes an attempt. Standalone
+`@instruction.decode` and `@interpreter.step` always decode directly.
+
+On the 64-bit targets each slot contains an 8-byte PC and a 48-byte
+instruction. Only the 8-byte validity word needs initialization. The
+decoded table takes 904 bytes and both tables together take 936 bytes
+of local storage, independent of program length and iteration count.
+
+The host runner keeps both tables across callbacks. Returning to the caller
+discards both, including on faults and step limits. The machine's charged
 flag still prevents a second debit on a paid continuation. A separate
 `@interpreter.step` has no prior prices. The runners retain no program,
 machine or RAM references after returning.

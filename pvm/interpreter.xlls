@@ -79,28 +79,49 @@ define private %Step @execute(%Program %program, &ref %Machine ~m,
 	&ret @step.result(&Reason::Continue, 0)
 }
 
-; Execute at most one instruction. Observe the single-step successor PC
-; here, before outer invocation normalization or host suspension.
-define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory ~ram) {
-	~prices: %BlockPrices = zeroinitializer
-	&ret @step(%program, ~m, ~ram, ~prices)
+; Direct mapping uses only the low four PC bits to select a candidate.
+; The validity word guards all reads of the otherwise uninitialized slots.
+%DecodedSlot = &struct { pc: i64, ins: %Instruction }
+%Decoded = &struct { valid: i64, slots: [16 x %DecodedSlot] }
+
+; Fill on a successful decode only. No entry survives its immutable program.
+define private ?%Instruction @fetch(%Program %program, i64 %pc, &ref %Decoded ~decoded) {
+	%index = and i64 %pc, 15
+	%bit = shl i64 1, %index
+	; An empty slot has no readable tag, including for PC zero.
+	&if icmp ne i64 &(and i64 ~decoded/valid, %bit), 0 {
+		; A collision must pass through the full decoder before replacement.
+		&if icmp eq i64 ~decoded/slots[%index]/pc, %pc {
+			&ret ~decoded/slots[%index]/ins
+		}
+	}
+	%i = &try @instruction.decode(%program, %pc)
+	~decoded/slots[%index]/pc = %pc
+	~decoded/slots[%index]/ins = %i
+	~decoded/valid = or i64 ~decoded/valid, %bit
+	&ret %i
 }
 
-; Step within the lifetime of a single program's invocation.
-define private %Step @step(%Program %program, &ref %Machine ~m, &ref %Memory ~ram,
-		&ref %BlockPrices ~prices) {
-	; An invalid entry fails deblob before computing a charge.
-	&if %i = @instruction.decode(%program, ~m/pc) {
-		; Gas takes priority over all instruction and memory exceptions.
-		&if !@charge(%program, ~m, ~prices) { &ret @step.result(&Reason::OutOfGas, 0) }
-		%s = @execute(%program, ~m, ~ram, %i)
-		; A successful terminator always requires a fresh charge, even
-		; when it targets its own block. The current host opcode is outside T.
-		%resume = or i1 &(icmp eq i8 %s/reason, &Reason::Continue), &(icmp eq i8 %s/reason, &Reason::Host)
-		&if and i1 %resume, &(@opcode.terminates(%i/op)) { ~m/charged = false }
-		&ret %s
-	}
+; Apply the same charge and execution rules after either decode path.
+define private %Step @step.decoded(%Program %program, &ref %Machine ~m, &ref %Memory ~ram,
+		&ref %BlockPrices ~prices, %Instruction %i) {
+	; Gas takes priority over all instruction and memory exceptions.
+	&if !@charge(%program, ~m, ~prices) { &ret @step.result(&Reason::OutOfGas, 0) }
+	%s = @execute(%program, ~m, ~ram, %i)
+	; A successful terminator always requires a fresh charge, even
+	; when it targets its own block. The current host opcode is outside T.
+	%resume = or i1 &(icmp eq i8 %s/reason, &Reason::Continue), &(icmp eq i8 %s/reason, &Reason::Host)
+	&if and i1 %resume, &(@opcode.terminates(%i/op)) { ~m/charged = false }
+	&ret %s
+}
+
+; Standalone steps always decode directly and start without prior prices.
+define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory ~ram) {
 	; Failed deblob preserves the incoming state until outer Psi normalizes panic.
+	&if %i = @instruction.decode(%program, ~m/pc) {
+		~prices: %BlockPrices = zeroinitializer
+		&ret @step.decoded(%program, ~m, ~ram, ~prices, %i)
+	}
 	&ret @step.result(&Reason::Panic, 0)
 }
 
@@ -109,23 +130,30 @@ define private %Step @step(%Program %program, &ref %Machine ~m, &ref %Memory ~ra
 define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining) {
 	~prices: %BlockPrices = zeroinitializer
-	%result = &try @interpreter.resume(%program, ~m, ~ram, ~remaining, ~prices)
+	~decoded: %Decoded
+	~decoded/valid = 0
+	%result = &try @interpreter.resume(%program, ~m, ~ram, ~remaining, ~prices, ~decoded)
 	&ret %result
 }
 
 ; Internal continuation for the interpreter and host loops. Both keep
-; the same immutable program for the entire lifetime of prices.
+; the same immutable program for the lifetime of both tables.
 define internal !(%Limit)%Invocation @interpreter.resume(%Program %program, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices) {
+		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices,
+		&ref %Decoded ~decoded) {
 	; A zero budget makes no attempt, including no gas charge.
 	&while icmp ne i64 ~remaining, 0 {
 		~remaining = sub i64 ~remaining, 1
 		~cause: i64 = ~m/pc
-		%s = @step(%program, ~m, ~ram, ~prices)
+		~s: %Step = @step.result(&Reason::Panic, 0)
+		; Invalid entries panic before any block charge, including on collisions.
+		&if %i = @fetch(%program, ~cause, ~decoded) {
+			~s = @step.decoded(%program, ~m, ~ram, ~prices, %i)
+		}
 		; Outer Psi suspends at the host instruction, not its successor.
-		&if icmp eq i8 %s/reason, &Reason::Host { ~m/pc = ~cause }
+		&if icmp eq i8 ~s/reason, &Reason::Host { ~m/pc = ~cause }
 		; Continue is the only reason with no outer result.
-		&if %exit = @machine.finish(~m, %s) { &ret %exit }
+		&if %exit = @machine.finish(~m, ~s) { &ret %exit }
 	}
 	&ret(failure) &Limit::Steps
 }
