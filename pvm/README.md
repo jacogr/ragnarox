@@ -494,8 +494,10 @@ fallthrough can use a checked destination. Conditional branches require
 both destinations to be legal block starts. Invalid static transfers and
 dynamic jumps retain the ordinary control checks. Arithmetic and branch
 handlers specialize the same equations as the single-step implementation.
-Common indirect loads and stores select their scalar width at fill time.
-Each attempt still reads the live base and checks memory permissions.
+Indirect register loads and stores (120–130) and absolute loads 57 and 58
+select their width and sign extension at fill time. Each access still checks
+memory permissions. Indirect accesses read the live base before writing
+the destination, including when both registers are the same.
 
 For eleven common combinations of arithmetic followed by a conditional
 branch, one prepared handler can execute both instructions. The arithmetic

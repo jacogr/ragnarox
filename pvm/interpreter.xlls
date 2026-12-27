@@ -354,23 +354,36 @@ pred.ges.reg:
 	}
 	; Unlikely changes the price only.
 	&if icmp eq i8 %op, 2 { &ret @thread.unlikely }
-	; Use the checked store8 row directly.
+	; Select the checked store8 row.
 	&if icmp eq i8 %op, 120 { &ret @thread.store8 }
-	; Use the checked store32 row directly.
+	; Select the checked store16 row.
+	&if icmp eq i8 %op, 121 { &ret @thread.store16 }
+	; Select the checked store32 row.
 	&if icmp eq i8 %op, 122 { &ret @thread.store32 }
-	; Use the checked store64 row directly.
+	; Select the checked store64 row.
 	&if icmp eq i8 %op, 123 { &ret @thread.store64 }
-	; Use the checked load8 row directly.
+	; Select the checked load8 row.
 	&if icmp eq i8 %op, 124 { &ret @thread.load8 }
-	; Use the checked load32s row directly.
+	; Select the checked load8s row.
+	&if icmp eq i8 %op, 125 { &ret @thread.load8s }
+	; Select the checked load16 row.
+	&if icmp eq i8 %op, 126 { &ret @thread.load16 }
+	; Select the checked load16s row.
+	&if icmp eq i8 %op, 127 { &ret @thread.load16s }
+	; Select the checked load32 row.
+	&if icmp eq i8 %op, 128 { &ret @thread.load32 }
+	; Select the checked load32s row.
 	&if icmp eq i8 %op, 129 { &ret @thread.load32s }
-	; Use the checked load64 row directly.
+	; Select the checked load64 row.
 	&if icmp eq i8 %op, 130 { &ret @thread.load64 }
-	; Loads and stores retain the checked memory implementation.
+	; Select the checked absolute32s row.
+	&if icmp eq i8 %op, 57 { &ret @thread.absolute32s }
+	; Select the checked absolute64 row.
+	&if icmp eq i8 %op, 58 { &ret @thread.absolute64 }
+	; Other absolute operations and indirect immediate stores use the shared decoder.
 	%absolute = icmp ult i8 &(sub i8 %op, 30), 4
 	%single = icmp ult i8 &(sub i8 %op, 52), 22
-	%indirect = icmp ult i8 &(sub i8 %op, 120), 11
-	&if or i1 %indirect, &(or i1 %absolute, %single) { &ret @thread.scalar }
+	&if or i1 %absolute, %single { &ret @thread.scalar }
 	; Both literal widths write the decoded X to A.
 	&if or i1 &(icmp eq i8 %op, 20), &(icmp eq i8 %op, 51) { &ret @thread.literal }
 	; Common arithmetic operations use constant-opcode handlers.
@@ -757,95 +770,127 @@ define private %Reason @thread.fault(&ref %Thread ~t, &ref %Machine ~m, i64 %pc,
 	&ret %access/reason
 }
 
-; Scalar handlers read next from the slot after the checked access to
-; avoid keeping the sequential PC in a register across the memory call.
-; Apply indirect store8 after reading the live base register.
+; Match the handler ABI so each wrapper can pass a constant scalar opcode
+; in place of the forwarded PC. Read next after the access to keep it out
+; of the live register set across memory calls.
+define private %Reason @thread.access(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %op, i1 %entry) alwaysinline {
+	~addr: i64 = ~s/x
+	; Indirect operands read the live base before any destination write.
+	&if icmp uge i64 %op, 120 { ~addr = add i64 ~addr, ~m/regs[~s/b] }
+	; Absolute and indirect loads share the same seven width and sign rows.
+	&if or i1 &(icmp ult i64 %op, 120), &(icmp uge i64 %op, 124) {
+		%first = select i1 &(icmp ult i64 %op, 120), i64 52, i64 124
+		%load = trunc i64 &(sub i64 %op, %first) to i8
+		; Each selected row has a defined width.
+		&if %read = @load.scalar(~t/ram[0], ~addr, %load, ~m/regs[~s/a]) {
+			; Leave a failed load at the paid PC.
+			&if icmp ne i8 %read/reason, &Reason::Continue {
+				&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %read)
+			}
+		} &else { unreachable }
+	} &else {
+		%store = trunc i64 &(sub i64 %op, 120) to i8
+		; All four indirect register stores use the checked memory path.
+		&if %write = @store.scalar(~t/ram[0], ~addr, %store, ~m/regs[~s/a]) {
+			; Leave a failed store at the paid PC.
+			&if icmp ne i8 %write/reason, &Reason::Continue {
+				&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %write)
+			}
+		} &else { unreachable }
+	}
+	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked store8 operation.
 define private %Reason @thread.store8(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	%addr = add i64 ~m/regs[~s/b], ~s/x
-	; Only a committed access reaches the next instruction.
-	&if %access = @store.scalar(~t/ram[0], %addr, 0, ~m/regs[~s/a]) {
-		; Keep the original PC and paid status on failure.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
-		}
-	} &else { unreachable }
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 120, i1 false)
 	ret i8 %r
 }
 
-; Apply indirect store32 after reading the live base register.
+; Specialize the checked store16 operation.
+define private %Reason @thread.store16(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 121, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked store32 operation.
 define private %Reason @thread.store32(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	%addr = add i64 ~m/regs[~s/b], ~s/x
-	; Only a committed access reaches the next instruction.
-	&if %access = @store.scalar(~t/ram[0], %addr, 2, ~m/regs[~s/a]) {
-		; Keep the original PC and paid status on failure.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
-		}
-	} &else { unreachable }
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 122, i1 false)
 	ret i8 %r
 }
 
-; Apply indirect store64 after reading the live base register.
+; Specialize the checked store64 operation.
 define private %Reason @thread.store64(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	%addr = add i64 ~m/regs[~s/b], ~s/x
-	; Only a committed access reaches the next instruction.
-	&if %access = @store.scalar(~t/ram[0], %addr, 3, ~m/regs[~s/a]) {
-		; Keep the original PC and paid status on failure.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
-		}
-	} &else { unreachable }
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 123, i1 false)
 	ret i8 %r
 }
 
-; Apply indirect load8 after reading the live base register.
+; Specialize the checked load8 operation.
 define private %Reason @thread.load8(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	%addr = add i64 ~m/regs[~s/b], ~s/x
-	; Only a committed access reaches the next instruction.
-	&if %access = @load.scalar(~t/ram[0], %addr, 0, ~m/regs[~s/a]) {
-		; Keep the original PC and paid status on failure.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
-		}
-	} &else { unreachable }
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 124, i1 false)
 	ret i8 %r
 }
 
-; Apply indirect load32s after reading the live base register.
+; Specialize the checked load8s operation.
+define private %Reason @thread.load8s(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 125, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked load16 operation.
+define private %Reason @thread.load16(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 126, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked load16s operation.
+define private %Reason @thread.load16s(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 127, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked load32 operation.
+define private %Reason @thread.load32(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 128, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked load32s operation.
 define private %Reason @thread.load32s(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	%addr = add i64 ~m/regs[~s/b], ~s/x
-	; Only a committed access reaches the next instruction.
-	&if %access = @load.scalar(~t/ram[0], %addr, 5, ~m/regs[~s/a]) {
-		; Keep the original PC and paid status on failure.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
-		}
-	} &else { unreachable }
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 129, i1 false)
 	ret i8 %r
 }
 
-; Apply indirect load64 after reading the live base register.
+; Specialize the checked load64 operation.
 define private %Reason @thread.load64(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
 		i64 %remaining, i64 %seq, i1 %entry) {
-	%addr = add i64 ~m/regs[~s/b], ~s/x
-	; Only a committed access reaches the next instruction.
-	&if %access = @load.scalar(~t/ram[0], %addr, 6, ~m/regs[~s/a]) {
-		; Keep the original PC and paid status on failure.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, ~m, ~s/pc, %remaining, %access)
-		}
-	} &else { unreachable }
-	%r = musttail call i8 @thread.next(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 ~s/next, i1 false)
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 130, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked absolute32s operation.
+define private %Reason @thread.absolute32s(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 57, i1 false)
+	ret i8 %r
+}
+
+; Specialize the checked absolute64 operation.
+define private %Reason @thread.absolute64(&ref %Thread ~t, &ref %Machine ~m, &ref %Hot ~s,
+		i64 %remaining, i64 %seq, i1 %entry) {
+	%r = musttail call i8 @thread.access(ptr &addr(~t), ptr &addr(~m), ptr &addr(~s), i64 %remaining, i64 58, i1 false)
 	ret i8 %r
 }
 
