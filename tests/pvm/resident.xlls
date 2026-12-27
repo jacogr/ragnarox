@@ -1,0 +1,164 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:machine> {
+	%Machine, @machine.init, &Reason::Continue, &Reason::Fault, &Reason::Panic, &Limit::Steps
+}
+&import <rx-pvm:memory> {
+	%Memory, %Page, %ImagePage, @memory.init, @memory.init.image, @memory.map,
+	@memory.store, &Access::Read, &Access::Write, &Access::Absent
+}
+&import <rx-pvm:program> { @program.validate }
+
+@resident.owner = private global %Prepared zeroinitializer
+
+&test "prepared aliased loads check both hints after remapping and retry at the paid PC" {
+	; Load a full register using the previous value of r1 as the address.
+	%p = &try @program.validate(&s"\00\00\03\82\11\00\05")
+	~s: ptr(%Prepared) = @resident.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~pages[0]/bytes[4088] = 77
+	~m: %Machine = @machine.init(0, 1000)
+	~left: i64 = 1
+	; A cold miss must complete even with exactly one attempt available.
+	~m/regs[1] = 69624
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/regs[1], 77
+	&try icmp eq i64 ~m/pc, 2
+	%price = sub i64 1000, ~m/gas
+	%second = &try @memory.store(~ram, 73720, 1, 88)
+	&try icmp eq i8 %second/reason, &Reason::Continue
+	~base: i64 = 65536
+	; First deny the older hint, then the most recent one.
+	&while icmp ule i64 ~base, 69632 {
+		&try @memory.map(~ram, ~base, &Access::Absent)
+		~m = @machine.init(0, %price)
+		; High register bits do not affect the page key or the exact end fit.
+		%address = add i64 ~base, 4294971384
+		~m/regs[1] = %address
+		~left = 2
+		%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		&try icmp eq i8 %fault/reason, &Reason::Fault
+		&try icmp eq i64 %fault/detail, ~base
+		&try icmp eq i64 %fault/pc, 0
+		&try icmp eq i64 %fault/gas, 0
+		&try icmp eq i1 %fault/charged, true
+		&try icmp eq i64 ~m/regs[1], %address
+		&try icmp eq i64 ~left, 1
+		&try @memory.map(~ram, ~base, &Access::Read)
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		%expected = select i1 &(icmp eq i64 ~base, 65536), i64 77, i64 88
+		&try icmp eq i64 ~m/regs[1], %expected
+		&try icmp eq i64 ~m/pc, 2
+		&try icmp eq i64 ~left, 0
+		~base = add i64 ~base, 4096
+	}
+}
+
+&test "prepared image stores defer an entire crossing and check remapped write permission" {
+	; Store r1 at r2, load it back into r2, then trap.
+	%p = &try @program.validate(&s"\00\00\05\7B\21\82\22\00\15")
+	~s: ptr(%Prepared) = @resident.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~source: [4096 x i8] = zeroinitializer
+	~source[4095] = 97
+	~image: [2 x %ImagePage] = zeroinitializer
+	~image[0]/base = 65536
+	~image[0]/access = &Access::Write
+	~image[0]/source = @slice.from<&const i8>(&addr(~source[0]), 4096)
+	~image[1] = ~image[0]
+	~image[1]/base = 69632
+	~image[1]/access = &Access::Read
+	%pool = @slice.from(&addr(~pages[0]), 2)
+	%init = &try @memory.init.image(%pool, &(@slice.from(&addr(~image[0]), 2)))
+	~ram: %Memory = %init
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 513
+	~m/regs[2] = 69631
+	~left: i64 = 3
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 ~left, 2
+	&try icmp eq i1 ~image[0]/loaded, false
+	&try icmp eq i1 ~image[1]/loaded, false
+	%paid = add i64 ~m/gas, 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/gas, %paid
+	&try icmp eq i64 ~m/pc, 4
+	&try icmp eq i64 ~m/regs[2], 513
+	&try icmp eq i8 ~pages[0]/bytes[4095], 1
+	&try icmp eq i8 ~pages[1]/bytes[0], 2
+	&try icmp eq i8 ~source[4095], 97
+	; A cached crossing must reject the entire write after a remap.
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~m = @machine.init(0, 1000)
+	~m/regs[1] = -1
+	~m/regs[2] = 69631
+	~left = 1
+	%cross = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %cross/reason, &Reason::Fault
+	&try icmp eq i64 %cross/detail, 69632
+	&try icmp eq i64 %cross/gas, %paid
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i8 ~pages[0]/bytes[4095], 1
+	&try icmp eq i8 ~pages[1]/bytes[0], 2
+	; A same-page store must recheck the second hint too.
+	~m = @machine.init(0, 1000)
+	~m/regs[1] = 99
+	~m/regs[2] = 69632
+	~left = 1
+	%denied = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %denied/reason, &Reason::Fault
+	&try icmp eq i64 %denied/detail, 69632
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i8 ~pages[1]/bytes[0], 2
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~left = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/pc, 2
+	&try icmp eq i8 ~pages[1]/bytes[0], 99
+}
+
+&test "prepared boundary stores retain first-page fault priority and wrapping panic" {
+	; Store a 32-bit word using the low address bits of r2.
+	%p = &try @program.validate(&s"\00\00\03\7A\21\00\05")
+	~s: ptr(%Prepared) = @resident.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	%initial = &try @memory.store(~ram, 4294967295, 1, 97)
+	&try icmp eq i8 %initial/reason, &Reason::Continue
+	&try @memory.map(~ram, 4294963200, &Access::Read)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 123
+	~m/regs[2] = -1
+	~left: i64 = 2
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 4294963200
+	&try icmp eq i64 ~left, 1
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	%wrapped = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %wrapped/reason, &Reason::Panic
+	&try icmp eq i64 %wrapped/gas, %fault/gas
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i8 ~pages[0]/bytes[4095], 97
+	; A protected noncrossing address must also panic after exactly one charge.
+	~m = @machine.init(0, 1000)
+	~m/regs[2] = 4294967296
+	~left = 1
+	%protected = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %protected/reason, &Reason::Panic
+	&try icmp eq i64 %protected/gas, %fault/gas
+	&try icmp eq i64 ~left, 0
+}
