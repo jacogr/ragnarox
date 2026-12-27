@@ -1,0 +1,132 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 pvm.tex, eq:instructions and the 13 operand tables.
+; Decoded values own no pointers. A, B and D are register indices.
+; X and Y carry register bits or signed PC-relative destinations.
+
+&import <rx-pvm:program> { %Program, @program.skip, @opcode.format }
+&import <lib:slice> { %Bytes }
+
+%Instruction = &struct {
+	op: i8, a: i8, b: i8, d: i8, skip: i64,
+	lx: i64, ly: i64, x: i64, y: i64
+}
+
+; An operand may span marked instructions. Only the end of code pads
+; with zero. All callers add at most ten to a validated byte PC.
+define private i8 @code.byte(%Bytes %code, i64 %i) {
+	; Never fetch padding from the adjacent opcode mask.
+	&if icmp uge i64 %i, %code/len { &ret 0 }
+	&ret %code/data[%i]
+}
+
+; Saturate a nibble only after discarding all unrelated descriptor bits.
+define private i8 @register.index(i8 %byte) {
+	%r = and i8 %byte, 15
+	&ret select i1 &(icmp ugt i8 %r, 12), i8 12, i8 %r
+}
+
+; Short immediates use between zero and four octets, even if a descriptor
+; consumes more bytes than the instruction span.
+define private i64 @operand.width(i64 %span, i64 %used) {
+	; Saturate before subtracting to avoid unsigned underflow.
+	&if icmp ule i64 %span, %used { &ret 0 }
+	%n = sub i64 %span, %used
+	&ret select i1 &(icmp ugt i64 %n, 4), i64 4, i64 %n
+}
+
+; Sign-extend the high octet, then fold the remaining little-endian digits.
+; For eight octets the final shift discards every extension bit.
+define private i64 @operand.read(%Bytes %code, i64 %start, i64 %width) {
+	; A zero-width field has no sign bit or payload.
+	&if icmp eq i64 %width, 0 { &ret 0 }
+	~i: i64 = add i64 %start, &(sub i64 %width, 1)
+	~value: i64 = sext i8 &(@code.byte(%code, ~i)) to i64
+	; Move down to the least significant octet.
+	&while icmp ugt i64 ~i, %start {
+		~i = sub i64 ~i, 1
+		%byte = zext i8 &(@code.byte(%code, ~i)) to i64
+		~value = or i64 &(shl i64 ~value, 8), %byte
+	}
+	&ret ~value
+}
+
+; Decode one marked PC of an unchanged validated program. Unused fields
+; remain zero. Relative targets are signed i64 values pending jump checks.
+define ?%Instruction @instruction.decode(%Program %program, i64 %pc) {
+	%skip = &try @program.skip(%program, %pc)
+	~ins: %Instruction = zeroinitializer
+	~ins/skip = %skip
+	~ins/op = %program/frame/code/data[%pc]
+	%format = @opcode.format(~ins/op)
+	; The first table has no operands.
+	&if icmp eq i8 %format, 0 { &ret ~ins }
+
+	%first = add i64 %pc, 1
+	%second = add i64 %pc, 2
+	; ecalli and jump use the entire span for X up to the short limit.
+	&if or i1 &(icmp eq i8 %format, 10), &(icmp eq i8 %format, 40) {
+		~ins/lx = @operand.width(%skip, 0)
+		~ins/x = @operand.read(%program/frame/code, %first, ~ins/lx)
+		; Only jump adds the current byte PC to the signed value.
+		&if icmp eq i8 %format, 40 { ~ins/x = add i64 %pc, ~ins/x }
+		&ret ~ins
+	}
+
+	%desc = @code.byte(%program/frame/code, %first)
+	%low = @register.index(%desc)
+	%high = lshr i8 %desc, 4
+	; The two-register table alone assigns D low and A high.
+	&if icmp eq i8 %format, 100 {
+		~ins/d = %low
+		~ins/a = @register.index(%high)
+		&ret ~ins
+	}
+	; Absolute stores use the first byte solely as a length descriptor.
+	&if icmp ne i8 %format, 30 { ~ins/a = %low }
+	; All remaining multi-register tables assign B high.
+	&if icmp uge i8 %format, 120 { ~ins/b = @register.index(%high) }
+	; Three-register instructions place D in a separate low nibble.
+	&if icmp eq i8 %format, 190 {
+		~ins/d = @register.index(&(@code.byte(%program/frame/code, %second)))
+		&ret ~ins
+	}
+	; load_imm_64 always reads eight bytes regardless of skip.
+	&if icmp eq i8 %format, 20 {
+		~ins/lx = 8
+		~ins/x = @operand.read(%program/frame/code, %second, 8)
+		&ret ~ins
+	}
+
+	%scalar = or i1 &(icmp eq i8 %format, 50), &(icmp eq i8 %format, 120)
+	; A single short immediate or offset follows one register descriptor.
+	&if or i1 %scalar, &(icmp eq i8 %format, 170) {
+		~ins/lx = @operand.width(%skip, 1)
+		~ins/x = @operand.read(%program/frame/code, %second, ~ins/lx)
+		; Register branches use a PC-relative X.
+		&if icmp eq i8 %format, 170 { ~ins/x = add i64 %pc, ~ins/x }
+		&ret ~ins
+	}
+
+	; Paired fields use three descriptor bits for X, independent of skip.
+	; One-register forms share the register byte with the length.
+	~length: i8 = %high
+	~used: i64 = 1
+	; Absolute stores use the low three bits instead.
+	&if icmp eq i8 %format, 30 { ~length = %desc }
+	; load_imm_jump_ind has a separate length byte after the registers.
+	&if icmp eq i8 %format, 180 {
+		~length = @code.byte(%program/frame/code, %second)
+		~used = 2
+	}
+	%len = zext i8 &(and i8 ~length, 7) to i64
+	~ins/lx = @operand.width(%len, 0)
+	~ins/ly = @operand.width(%skip, &(add i64 ~used, ~ins/lx))
+	%start = add i64 %first, ~used
+	~ins/x = @operand.read(%program/frame/code, %start, ~ins/lx)
+	~ins/y = @operand.read(%program/frame/code, &(add i64 %start, ~ins/lx), ~ins/ly)
+	; Load-and-jump and immediate branches use a PC-relative Y.
+	&if icmp eq i8 %format, 80 { ~ins/y = add i64 %pc, ~ins/y }
+	&ret ~ins
+}
