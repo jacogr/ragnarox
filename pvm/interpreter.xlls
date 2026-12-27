@@ -84,14 +84,12 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Decoded = &struct { valid: i64, slots: [16 x %DecodedSlot] }
 ; Each handler reads up to four words in its own parameter order.
 %Args = &struct { a0: i32, a1: i32, a2: i32, a3: i32 }
-%CellInfo = &struct { next: i32, debit: i32, pc: i32, target: i32 }
+%CellInfo = &struct { next: i32, debit: i32, pc: i32 }
 ; A compiled target is an unsigned slot index. The all-ones value
 ; returns the interrupt stored in the invocation frame.
 %Target = &alias i32
-; Temporary link requests stay outside the arena and below Exit.
-%Dispatch = &enum i32 {
-	Taken = 131072, Fallthrough = 131073, Direct = 131074, Exit = 4294967295
-}
+; Every non-interrupt result is a ready handler index.
+%Dispatch = &enum i32 { Exit = 4294967295 }
 ; A handler receives the invocation frame and its own index.
 %Handler = &alias ptr(%Target (&ref %Thread, %Target))
 %Table = &struct {
@@ -511,7 +509,7 @@ define private void @thread.mode(&ref %Thread ~t) {
 	&ret
 }
 
-; Choose the predicate once, independently of link publication.
+; Choose the unresolved predicate after validating both destinations.
 define private %Handler @branch.handler(i8 %op) {
 	; Only validated conditional opcodes reach this selector.
 	switch i8 %op, label %invalid [
@@ -535,37 +533,37 @@ define private %Handler @branch.handler(i8 %op) {
 invalid:
 	unreachable
 pred.eq:
-	&ret @thread.eq
+	&ret @thread.unresolved.eq
 pred.ne:
-	&ret @thread.ne
+	&ret @thread.unresolved.ne
 pred.ltu:
-	&ret @thread.ltu
+	&ret @thread.unresolved.ltu
 pred.leu:
-	&ret @thread.leu
+	&ret @thread.unresolved.leu
 pred.geu:
-	&ret @thread.geu
+	&ret @thread.unresolved.geu
 pred.gtu:
-	&ret @thread.gtu
+	&ret @thread.unresolved.gtu
 pred.lts:
-	&ret @thread.lts
+	&ret @thread.unresolved.lts
 pred.les:
-	&ret @thread.les
+	&ret @thread.unresolved.les
 pred.ges:
-	&ret @thread.ges
+	&ret @thread.unresolved.ges
 pred.gts:
-	&ret @thread.gts
+	&ret @thread.unresolved.gts
 pred.eq.reg:
-	&ret @thread.eq.reg
+	&ret @thread.unresolved.eq.reg
 pred.ne.reg:
-	&ret @thread.ne.reg
+	&ret @thread.unresolved.ne.reg
 pred.ltu.reg:
-	&ret @thread.ltu.reg
+	&ret @thread.unresolved.ltu.reg
 pred.lts.reg:
-	&ret @thread.lts.reg
+	&ret @thread.unresolved.lts.reg
 pred.geu.reg:
-	&ret @thread.geu.reg
+	&ret @thread.unresolved.geu.reg
 pred.ges.reg:
-	&ret @thread.ges.reg
+	&ret @thread.unresolved.ges.reg
 }
 
 ; Cold selection uses the program and current RAM mode. Invalid static transfers
@@ -587,7 +585,11 @@ define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i
 		%fall = add i64 %pc, &(add i64 %i/skip, 1)
 		%dest = select i1 &(icmp eq i8 %op, 1), i64 %fall, i64 %i/x
 		; An invalid target still requires the ordinary gas and panic behavior.
-		&if @program.block(~p, %dest) { &ret @thread.jump }
+		&if @program.block(~p, %dest) {
+			; Explicit fallthrough uses the sequential byte PC.
+			&if icmp eq i8 %op, 1 { &ret @thread.unresolved.fallthrough }
+			&ret @thread.unresolved.jump
+		}
 		&ret @thread.control
 	}
 	; Capture the dynamic address from the live register on each attempt.
@@ -597,7 +599,7 @@ define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i
 	; An invalid static target must still commit the immediate before panic.
 	&if icmp eq i8 %op, 80 {
 		; Only a verified block start permits a direct transfer.
-		&if @program.block(~p, %i/y) { &ret @thread.write.jump }
+		&if @program.block(~p, %i/y) { &ret @thread.unresolved.write.jump }
 		&ret @thread.control
 	}
 	; An ecalli always suspends at its own byte PC.
@@ -878,7 +880,7 @@ define private %Args @args.words(i32 %w0, i32 %w1, i32 %w2, i32 %w3) {
 }
 
 ; Match the selected handler's operand shape. Static links start unresolved.
-define private %Args @args.make(%Instruction %i, %Handler %fn, &ref %CellInfo ~e) {
+define private %Args @args.make(%Instruction %i, %Handler %fn, &const %CellInfo ~e) {
 	%pc = ~e/pc
 	%op = %i/op
 	%a = zext i8 %i/a to i32
@@ -888,23 +890,19 @@ define private %Args @args.make(%Instruction %i, %Handler %fn, &ref %CellInfo ~e
 	%y = trunc i64 %i/y to i32
 	; Checked controls recover full-width operands from immutable code.
 	&if icmp eq ptr %fn, @thread.control { &ret @args.words(%pc, 0, 0, 0) }
-	; Plain jumps and explicit fallthrough have one link.
-	&if icmp eq ptr %fn, @thread.jump {
-		~e/target = select i1 &(icmp eq i8 %op, 1), i32 ~e/next, i32 %x
-		&ret @args.words(&(bitcast i32 &Dispatch::Direct to i32), 0, 0, 0)
-	}
-	; A paired write precedes its link.
-	&if icmp eq ptr %fn, @thread.write.jump {
-		~e/target = %y
-		&ret @args.words(%a, %x, &(bitcast i32 &Dispatch::Direct to i32), 0)
-	}
+	; Plain transfers start with source and destination byte PCs.
+	&if icmp eq i8 %op, 1 { &ret @args.words(%pc, ~e/next, 0, 0) }
+	; Direct jumps use the validated relative destination.
+	&if icmp eq i8 %op, 40 { &ret @args.words(%pc, %x, 0, 0) }
+	; The unresolved paired jump also carries the register and value.
+	&if icmp eq i8 %op, 80 { &ret @args.words(%pc, %a, %x, %y) }
 	%imm = icmp ult i8 &(sub i8 %op, 81), 10
 	%reg = icmp ult i8 &(sub i8 %op, 170), 6
 	; Both predicates end with taken and fallthrough targets.
 	&if or i1 %imm, %reg {
-		~e/target = select i1 %imm, i32 %y, i32 %x
+		%target = select i1 %imm, i32 %y, i32 %x
 		%rhs = select i1 %imm, i32 %x, i32 %b
-		&ret @args.words(%a, %rhs, &(bitcast i32 &Dispatch::Taken to i32), &(bitcast i32 &Dispatch::Fallthrough to i32))
+		&ret @args.words(%a, %rhs, %target, ~e/next)
 	}
 	; Unlikely has no operands.
 	&if icmp eq i8 %op, 2 { &ret @args.words(0, 0, 0, 0) }
@@ -1063,35 +1061,84 @@ define private i1 @thread.has.next(&const %Thread ~t) {
 	&ret icmp ne i64 ~t/remaining, 0
 }
 
-; Resolve only the selected static edge after its source operation.
-define private %Target @thread.link(&ref %Thread ~t, %Target %pos, %Target %edge) noinline {
-	%taken = icmp ne i32 %edge, &Dispatch::Fallthrough
-	%branch = icmp ne i32 %edge, &Dispatch::Direct
-	%e = &addr(~t/table/entries[%pos])
-	%dest = select i1 %taken, i32 %e[0]/target, i32 %e[0]/next
-	%pc = zext i32 %dest to i64
-	; No preparation or charge is permitted at the budget boundary.
+; Publish both charge indices together. If either block cannot fit, keep
+; both byte PCs and let the bounded caller resume at the chosen successor.
+define private %Target @thread.bind.branch(&ref %Thread ~t, %Target %pos, %Handler %resolved) {
+	; A final attempt evaluates the live predicate without fetching either arm.
 	&if @thread.has.next(~t) {
-		; Only a stable published debit can be linked.
-		&if %header = @thread.target(~t/program[0], %pc, ~t/table) {
-			%a = &addr(~t/table/hot[%pos])
-			; Paired jumps keep the write operands before the link.
-			&if !%branch {
-				; Plain jumps have no preceding operands.
-				&if icmp eq ptr ~t/table/handlers[%pos], @thread.jump {
-					%a[0]/a0 = %header
-				} &else {
-					%a[0]/a2 = %header
-				}
-				&ret %header
+		%args = ~t/table/hot[%pos]
+		%tt = zext i32 %args/a2 to i64
+		%tf = zext i32 %args/a3 to i64
+		; Resolve in taken-first order regardless of the live comparison.
+		&if %taken = @thread.target(~t/program[0], %tt, ~t/table) {
+			; Equal PCs reuse the debit published by the first lookup.
+			&if %fall = @thread.target(~t/program[0], %tf, ~t/table) {
+				~t/table/hot[%pos] = @args.words(%args/a0, %args/a1, %taken, %fall)
+				~t/table/handlers[%pos] = %resolved
+				&ret %pos
 			}
-			; The comparison operands remain immutable.
-			&if icmp eq i32 %dest, %e[0]/target { %a[0]/a2 = %header }
-			; Equal destinations publish both arms on the same fetch.
-			&if icmp eq i32 %dest, %e[0]/next {
-				%a[0]/a3 = %header
+		}
+		; Free space can only shrink until rebind. Do not retry a failed
+		; reservation on every visit to a branch with an oversized cold arm.
+		~t/table/handlers[%pos] = @thread.branch.pc
+	}
+	; The same predicate selects a byte PC while the slot is unresolved.
+	%pc = %resolved(~t, %pos)
+	&ret @thread.pause(~t, &(zext i32 %pc to i64))
+}
+
+; After a capacity miss both operands remain byte PCs. Evaluate the live
+; predicate and let ordinary entry fetch only the selected destination.
+define private %Target @thread.branch.pc(&ref %Thread ~t, %Target %pos) {
+	%pc = zext i32 ~t/table/entries[%pos]/pc to i64
+	%op = ~t/program[0]/frame/code/data[%pc]
+	%dest = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 %op)
+	&ret @thread.pause(~t, &(zext i32 %dest to i64))
+}
+
+; A jump to the next compiled charge can advance without an operand.
+define private %Target @thread.bind.jump(&ref %Thread ~t, %Target %pos, i32 %dest) {
+	%pc = zext i32 %dest to i64
+	; Do not prepare beyond the current invocation's attempt limit.
+	&if @thread.has.next(~t) {
+		; Only a complete published block can replace this transfer.
+		&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
+			; Adjacency here refers to compiled slots, independent of byte PCs.
+			&if icmp eq i32 %target, &(add i32 %pos, 1) {
+				~t/table/hot[%pos] = @args.words(0, 0, 0, 0)
+				~t/table/handlers[%pos] = @thread.fallthrough
+			} &else {
+				~t/table/hot[%pos] = @args.words(%target, 0, 0, 0)
+				~t/table/handlers[%pos] = @thread.jump
 			}
-			&ret %header
+			&ret %target
+		}
+	}
+	&ret @thread.pause(~t, %pc)
+}
+
+; Resolve a validated direct byte PC.
+define private %Target @thread.unresolved.jump(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.jump(~t, %pos, ~t/table/hot[%pos]/a1)
+}
+
+; Explicit fallthrough was checked against the next legal block at fill.
+define private %Target @thread.unresolved.fallthrough(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.jump(~t, %pos, ~t/table/hot[%pos]/a1)
+}
+
+; Commit the immediate once before resolving or pausing at the destination.
+define private %Target @thread.unresolved.write.jump(&ref %Thread ~t, %Target %pos) {
+	%args = ~t/table/hot[%pos]
+	~t/machine/regs[%args/a1] = sext i32 %args/a2 to i64
+	%pc = zext i32 %args/a3 to i64
+	; Never fetch a successor on the last attempt.
+	&if @thread.has.next(~t) {
+		; Future executions perform their own write using the resolved target.
+		&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
+			~t/table/hot[%pos] = @args.words(%args/a1, %args/a2, %target, 0)
+			~t/table/handlers[%pos] = @thread.write.jump
+			&ret %target
 		}
 	}
 	&ret @thread.pause(~t, %pc)
@@ -1144,25 +1191,22 @@ define private %Reason @thread.dispatch(&ref %Thread ~t, %Target %first,
 	; Ordinary handlers need only the current index and invocation frame.
 	&while true {
 		%fn = ~t/table/handlers[~index]
-		~next: %Target = %fn(~t, ~index)
-		; Only interrupts and unresolved static edges leave the handler range.
-		&if icmp uge i32 ~next, 131071 {
-			; A terminal handler spends the attempt even on a failed charge.
-			&if icmp eq i32 ~next, &Dispatch::Exit { &ret ~t/reason }
-			~next = call i32 @thread.link(ptr &addr(~t), i32 ~index, i32 ~next)
-			; A pause or failed transfer has already recorded the exact PC.
-			&if icmp eq i32 ~next, &Dispatch::Exit { &ret ~t/reason }
-		}
-		; A successful debit shares its attempt with the operation.
-		%cost = zext i1 &(icmp ne ptr %fn, @thread.debit) to i64
+		%next = %fn(~t, ~index)
+		; Interrupts include failed charges and bounded pauses.
+		&if icmp eq i32 %next, &Dispatch::Exit { &ret ~t/reason }
+		; Only a freshly resolved predicate repeats its own slot. Even a
+		; guest self-loop targets a distinct charge and consumes an attempt.
+		%retry = icmp eq i32 %next, ~index
+		%shared = or i1 %retry, &(icmp eq ptr %fn, @thread.debit)
+		%cost = zext i1 &(xor i1 %shared, true) to i64
 		; A stop at a charge header leaves the new block unpaid.
 		&if icmp ult i64 ~t/remaining, %cost {
-			~t/machine/charged = icmp ne ptr ~t/table/handlers[~next], @thread.debit
-			~t/machine/pc = zext i32 ~t/table/entries[~next]/pc to i64
+			~t/machine/charged = icmp ne ptr ~t/table/handlers[%next], @thread.debit
+			~t/machine/pc = zext i32 ~t/table/entries[%next]/pc to i64
 			&ret &Reason::Continue
 		}
 		~t/remaining = sub i64 ~t/remaining, %cost
-		~index = ~next
+		~index = %next
 	}
 	unreachable
 }
@@ -1633,7 +1677,7 @@ define private %Target @thread.region.store.offset64(&ref %Thread ~t, %Target %p
 	&ret %r
 }
 
-; Select the live link even when only one destination has been visited.
+; Select the live destination in byte PCs or resolved charge indices.
 ; Immediate comparisons restore their signed 32-bit operand from word one.
 define private %Target @thread.destination(&ref %Thread ~t, %Target %pos, i8 %predicate) alwaysinline {
 	%a = &addr(~t/table/hot[%pos])
@@ -1645,10 +1689,20 @@ define private %Target @thread.destination(&ref %Thread ~t, %Target %pos, i8 %pr
 	&ret %cell
 }
 
+; Resolve both destinations before comparing with eq.
+define private %Target @thread.unresolved.eq(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.eq)
+}
+
 ; Compare A with X using eq.
 define private %Target @thread.eq(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 81)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with ne.
+define private %Target @thread.unresolved.ne(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.ne)
 }
 
 ; Compare A with X using ne.
@@ -1657,10 +1711,20 @@ define private %Target @thread.ne(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with ltu.
+define private %Target @thread.unresolved.ltu(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.ltu)
+}
+
 ; Compare A with X using ltu.
 define private %Target @thread.ltu(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 83)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with leu.
+define private %Target @thread.unresolved.leu(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.leu)
 }
 
 ; Compare A with X using leu.
@@ -1669,10 +1733,20 @@ define private %Target @thread.leu(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with geu.
+define private %Target @thread.unresolved.geu(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.geu)
+}
+
 ; Compare A with X using geu.
 define private %Target @thread.geu(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 85)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with gtu.
+define private %Target @thread.unresolved.gtu(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.gtu)
 }
 
 ; Compare A with X using gtu.
@@ -1681,10 +1755,20 @@ define private %Target @thread.gtu(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with lts.
+define private %Target @thread.unresolved.lts(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.lts)
+}
+
 ; Compare A with X using lts.
 define private %Target @thread.lts(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 87)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with les.
+define private %Target @thread.unresolved.les(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.les)
 }
 
 ; Compare A with X using les.
@@ -1693,10 +1777,20 @@ define private %Target @thread.les(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with ges.
+define private %Target @thread.unresolved.ges(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.ges)
+}
+
 ; Compare A with X using ges.
 define private %Target @thread.ges(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 89)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with gts.
+define private %Target @thread.unresolved.gts(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.gts)
 }
 
 ; Compare A with X using gts.
@@ -1705,10 +1799,20 @@ define private %Target @thread.gts(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with eq.reg.
+define private %Target @thread.unresolved.eq.reg(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.eq.reg)
+}
+
 ; Compare A with B using eq.
 define private %Target @thread.eq.reg(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 170)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with ne.reg.
+define private %Target @thread.unresolved.ne.reg(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.ne.reg)
 }
 
 ; Compare A with B using ne.
@@ -1717,10 +1821,20 @@ define private %Target @thread.ne.reg(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with ltu.reg.
+define private %Target @thread.unresolved.ltu.reg(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.ltu.reg)
+}
+
 ; Compare A with B using ltu.
 define private %Target @thread.ltu.reg(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 172)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with lts.reg.
+define private %Target @thread.unresolved.lts.reg(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.lts.reg)
 }
 
 ; Compare A with B using lts.
@@ -1729,10 +1843,20 @@ define private %Target @thread.lts.reg(&ref %Thread ~t, %Target %pos) {
 	&ret %next
 }
 
+; Resolve both destinations before comparing with geu.reg.
+define private %Target @thread.unresolved.geu.reg(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.geu.reg)
+}
+
 ; Compare A with B using geu.
 define private %Target @thread.geu.reg(&ref %Thread ~t, %Target %pos) {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 174)
 	&ret %next
+}
+
+; Resolve both destinations before comparing with ges.reg.
+define private %Target @thread.unresolved.ges.reg(&ref %Thread ~t, %Target %pos) {
+	&ret @thread.bind.branch(~t, %pos, @thread.ges.reg)
 }
 
 ; Compare A with B using ges.
@@ -1811,7 +1935,12 @@ define private %Target @thread.write.indirect(&ref %Thread ~t, %Target %pos) {
 	&ret @thread.transfer(~t, %s[0]/a0, %sum, %more)
 }
 
-; Direct jumps and fallthrough were checked at fill time.
+; Advance to the adjacent charge without reading a target.
+define private %Target @thread.fallthrough(&ref %Thread ~t, %Target %pos) {
+	&ret add i32 %pos, 1
+}
+
+; Nonadjacent transfers name a published charge directly.
 define private %Target @thread.jump(&ref %Thread ~t, %Target %pos) {
 	&ret ~t/table/hot[%pos]/a0
 }

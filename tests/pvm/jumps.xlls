@@ -4,7 +4,7 @@
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
 	%Prepared, %Thread, %Target, @prepared.init, @prepared.run, @interpreter.step,
-	&Dispatch::Taken, &Dispatch::Fallthrough, &Dispatch::Direct, &Dispatch::Exit
+	&Dispatch::Exit
 }
 &import <rx-pvm:machine> {
 	%Machine, @machine.init, @machine.finish, &Reason::OutOfGas, &Reason::Host,
@@ -77,12 +77,8 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try icmp eq i32 ~s[0]/cells[2]/a1, -1
 }
 
-&test "prepared targets distinguish the last slot, link requests and the interrupt" {
-	; The temporary requests are distinct and never name a handler.
-	&try icmp ult i32 131070, &Dispatch::Taken
-	&try icmp ult i32 &Dispatch::Taken, &Dispatch::Fallthrough
-	&try icmp ult i32 &Dispatch::Fallthrough, &Dispatch::Direct
-	&try icmp ult i32 &Dispatch::Direct, &Dispatch::Exit
+&test "prepared targets distinguish the last slot and the interrupt" {
+	&try icmp ult i32 131070, &Dispatch::Exit
 	; Publish a charge, unlikely and host call followed by the last slot.
 	%p = &try @program.validate(&s"\00\00\04\02\0A\05\00\0B")
 	~s: ptr(%Prepared) = @jumps.owner
@@ -233,8 +229,15 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	%loop = &try @program.validate(&s"\00\00\05\02\50\11\09\FF\03")
 	@prepared.init(~s[0], %loop)
 	&try @compare.jump(%loop, ~m, 1)
-	&try icmp eq i32 ~s[0]/cells[2]/a2, &Dispatch::Direct
+	%pending = ~s[0]/handlers[2]
+	&try icmp eq i32 ~s[0]/cells[2]/a0, 1
+	&try icmp eq i32 ~s[0]/cells[2]/a1, 1
+	&try icmp eq i32 ~s[0]/cells[2]/a2, 9
+	&try icmp eq i32 ~s[0]/cells[2]/a3, 0
 	&try @compare.jump(%loop, ~m, 6)
+	&try icmp ne ptr ~s[0]/handlers[2], %pending
+	&try icmp eq i32 ~s[0]/cells[2]/a0, 1
+	&try icmp eq i32 ~s[0]/cells[2]/a1, 9
 	&try icmp eq i32 ~s[0]/cells[2]/a2, 0
 	; A resolved final jump still commits the write before stopping.
 	~m/regs[1] = 123
@@ -278,11 +281,10 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	&try @compare.jump(%p, ~m, 1)
 	; The budget stop must not resolve or publish the successor.
 	&try icmp eq i64 ~s[0]/used, 2
-	&try icmp eq i32 ~s[0]/entries[1]/target, 5
-	&try icmp eq i32 ~s[0]/cells[1]/a2, &Dispatch::Taken
-	&try icmp eq i32 ~s[0]/cells[1]/a3, &Dispatch::Fallthrough
+	&try icmp eq i32 ~s[0]/cells[1]/a2, 5
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 3
 	~arm: i64 = 0
-	; Repeat both choices after each has installed its own link.
+	; Repeat both choices after the first resolution installs both links.
 	&while icmp ult i64 ~arm, 4 {
 		~m/regs[1] = and i64 ~arm, 1
 		~limit: i64 = 0
@@ -342,7 +344,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 ~s[0]/cells[1]/a2, &Dispatch::Taken
+	&try icmp eq i32 ~s[0]/cells[1]/a2, 3
 	; Equal destinations publish both links on the first successful fetch.
 	&try @compare.jump(%p, ~m, 2)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 2
@@ -395,7 +397,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	~pass: i64 = 0
-	; Repeat both choices after each index has replaced its empty link.
+	; Repeat both choices after the first resolution.
 	&while icmp ult i64 ~pass, 2 {
 		~m/regs[1] = -2147483648
 		&try @compare.jump(%p, ~m, 1)
@@ -429,28 +431,79 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	}
 }
 
-&test "prepared branches publish only selected links with attempts remaining" {
+&test "unresolved predicate returns its own slot before selecting a charge" {
+	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	&try @compare.jump(%p, ~m, 1)
+	~t: %Thread = zeroinitializer
+	~t/program = &addr(~s[0]/program)
+	~t/table/hot = &addr(~s[0]/cells[0])
+	~t/table/entries = &addr(~s[0]/entries[0])
+	~t/table/handlers = &addr(~s[0]/handlers[0])
+	~t/table/offsets = &addr(~s[0]/offsets[0])
+	~t/table/mapped = &addr(~s[0]/mapped)
+	~t/table/used = &addr(~s[0]/used)
+	~t/table/standard = &addr(~s[0]/standard)
+	~t/machine = ~m
+	~t/machine/charged = true
+	~t/remaining = 1
+	%pending = ~s[0]/handlers[1]
+	%retry: %Target = %pending(~t, 1)
+	&try icmp eq i32 %retry, 1
+	&try icmp eq i64 ~t/remaining, 1
+	&try icmp eq i64 ~t/machine/gas, 1000
+	%resolved = ~s[0]/handlers[1]
+	&try icmp ne ptr %resolved, %pending
+	%taken: %Target = %resolved(~t, 1)
+	&try icmp eq i32 %taken, 2
+	~t/machine/regs[1] = 1
+	%fall: %Target = %resolved(~t, 1)
+	&try icmp eq i32 %fall, 4
+}
+
+&test "explicit fallthrough patches according to compiled adjacency" {
+	; Prepare the same pair of blocks in opposite orders.
+	%p = &try @program.validate(&s"\00\00\03\01\28\FF\03")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	&try @compare.jump(%p, @machine.init(0, 1000), 2)
+	%adjacent = ~s[0]/handlers[1]
+	&try icmp eq i32 ~s[0]/cells[1]/a0, 0
+	&try icmp eq i32 ~s[0]/cells[1]/a1, 0
+	&try @compare.jump(%p, @machine.init(0, 1000), 4)
+	; The jump back to zero needs an explicit target.
+	%indexed = ~s[0]/handlers[3]
+	&try icmp ne ptr %indexed, %adjacent
+	@prepared.init(~s[0], %p)
+	&try @compare.jump(%p, @machine.init(1, 1000), 4)
+	&try icmp eq ptr ~s[0]/handlers[1], %adjacent
+	&try icmp eq ptr ~s[0]/handlers[3], %indexed
+	&try icmp eq i32 ~s[0]/cells[3]/a0, 0
+}
+
+&test "prepared branches replace both byte PCs together and retry in one attempt" {
 	; Equal registers take PC 5. The other arm leads to PC 3.
 	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
 	~s: ptr(%Prepared) = @jumps.owner
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 ~s[0]/cells[1]/a2, &Dispatch::Taken
-	; Resolve one arm, then stop on the jump back to header zero.
-	&try @compare.jump(%p, ~m, 2)
-	&try icmp eq i32 ~s[0]/cells[1]/a2, 2
-	&try icmp eq i32 ~s[0]/cells[3]/a0, &Dispatch::Direct
-	&try @compare.jump(%p, ~m, 3)
-	&try icmp eq i32 ~s[0]/cells[3]/a0, 0
-	&try icmp eq i32 ~s[0]/cells[1]/a3, &Dispatch::Fallthrough
-	; An unpaid final transfer may not publish its other destination.
+	&try icmp eq i32 ~s[0]/cells[1]/a2, 5
+	%pending = ~s[0]/handlers[1]
+	; Select the fallthrough first. Taken still gets the first charge index.
 	~m/regs[1] = 1
-	&try @compare.jump(%p, ~m, 1)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, &Dispatch::Fallthrough
-	&try icmp eq i64 ~s[0]/used, 4
 	&try @compare.jump(%p, ~m, 2)
+	&try icmp ne ptr ~s[0]/handlers[1], %pending
+	&try icmp eq i32 ~s[0]/cells[1]/a2, 2
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 4
+	&try icmp eq i64 ~s[0]/used, 6
+	; The final jump has no remaining attempt to resolve its own destination.
+	&try icmp eq i32 ~s[0]/cells[5]/a0, 3
+	&try icmp eq i32 ~s[0]/cells[5]/a1, 0
+	&try @compare.jump(%p, ~m, 3)
+	&try icmp eq i32 ~s[0]/cells[5]/a0, 0
 	; Both choices must still use live registers at the last attempt.
 	&try @compare.jump(%p, ~m, 1)
 	~m/regs[1] = 0
@@ -463,10 +516,42 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m, 3)
 	&try icmp eq i64 ~s[0]/used, 131071
-	&try icmp eq i32 ~s[0]/cells[131068]/a2, 131069
-	&try icmp eq i32 ~s[0]/cells[131068]/a3, &Dispatch::Fallthrough
+	&try icmp eq i32 ~s[0]/cells[131068]/a2, 5
+	&try icmp eq i32 ~s[0]/cells[131068]/a3, 3
+	&try icmp ne ptr ~s[0]/handlers[131068], %pending
 	~m/regs[1] = 0
 	&try @compare.jump(%p, ~m, 5)
+}
+
+&test "a failed branch reservation leaves the unchosen prefix untouched on later visits" {
+	; Equal registers loop to zero. Only three of the five fallthrough
+	; operations can fit after the second charge.
+	%p = &try @program.validate(&s"\00\00\08\AA\10\00\02\02\02\02\00\F9")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~s[0]/used = 131065
+	~m: %Machine = @machine.init(0, 1000)
+	&try @compare.jump(%p, ~m, 2)
+	&try icmp eq i64 ~s[0]/used, 131067
+	&try icmp eq i32 ~s[0]/cells[131066]/a2, 0
+	&try icmp eq i32 ~s[0]/cells[131066]/a3, 3
+	; A repeated fill would overwrite this unpublished marker with PC three.
+	~s[0]/entries[131068]/pc = -1
+	&try @compare.jump(%p, ~m, 8)
+	&try icmp eq i32 ~s[0]/entries[131068]/pc, -1
+	&try icmp eq i32 ~s[0]/offsets[3], 0
+	&try icmp eq i1 ~s[0]/fallback, false
+	; Changing the live choice still observes the final attempt boundary.
+	~m/regs[1] = 1
+	&try @compare.jump(%p, ~m, 1)
+	&try icmp eq i32 ~s[0]/entries[131068]/pc, -1
+	&try @compare.jump(%p, ~m, 8)
+	&try icmp eq i1 ~s[0]/fallback, true
+	; Rebinding restores capacity and allows both arms to resolve.
+	@prepared.init(~s[0], %p)
+	&try @compare.jump(%p, ~m, 8)
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 2
+	&try icmp eq i1 ~s[0]/fallback, false
 }
 
 &test "all resolved conditional handlers preserve the live predicate" {
@@ -490,20 +575,20 @@ define private i1 @compare.jump(%Program %p, %Machine %initial, i64 %limit) {
 		~m: %Machine = @machine.init(0, 1000)
 		~m/regs[2] = 1
 		&try @compare.jump(%p, ~m, 1)
-		&try icmp eq i32 ~s[0]/cells[1]/a2, &Dispatch::Taken
+		&try icmp eq i32 ~s[0]/cells[1]/a2, 5
 		%before = ~s[0]/cells[1]
 		%handler = ~s[0]/handlers[1]
 		&try icmp eq i32 %before/a0, 1
 		%rhs = select i1 &(icmp ult i8 ~op, 170), i32 1, i32 2
 		&try icmp eq i32 %before/a1, %rhs
 		~lhs: i64 = 0
-		; Compare below, at and above one to publish both destinations.
+		; Compare below, at and above one across cold and warm execution.
 		&while icmp ule i64 ~lhs, 2 {
 			~m/regs[1] = ~lhs
 			&try @compare.jump(%p, ~m, 2)
-			; Check each publication before the other arm can mask a changed byte.
+			; The handler changes while the original comparison operands survive.
 			%after = ~s[0]/cells[1]
-			&try icmp eq ptr ~s[0]/handlers[1], %handler
+			&try icmp ne ptr ~s[0]/handlers[1], %handler
 			&try icmp eq i32 %after/a0, %before/a0
 			&try icmp eq i32 %after/a1, %before/a1
 			~lhs = add i64 ~lhs, 1
