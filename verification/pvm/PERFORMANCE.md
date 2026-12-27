@@ -5,10 +5,33 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # PVM interpreter performance
 
-On `master`, run `make bench-pvm` with Python 3.9+, curl, zstd, stable Rust and the
-normal project toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.yml)
-runs on pushes to master on native Linux x86-64 and ARM64. Each job publishes
-`summary.md` and `results.json` from `build/verification/pvm/performance/`.
+On `master`, use Python 3.9+, curl, zstd, stable Rust and the normal project
+toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.yml)
+runs both modes in sequence on the same runner for each push to master on
+native Linux x86-64 and ARM64. Each mode gets separate binaries, processes,
+owners and reports under `build/verification/pvm/`.
+
+| Command | Ragnaröx public API | Output directory |
+|---|---|---|
+| `make bench-pvm` (default comparison) | `@host.prepared` | `performance/` |
+| `make bench-pvm-gas` | `@host.prepared.gas` | `performance-gas-only/` |
+
+Both modes run with synchronous gas and the same inputs. The bounded
+bridge retains 2,560,128 attempts per synthetic invocation and
+10,000,000,000 per compiled invocation, shared across host replies.
+The gas-only bridge has no instruction budget. PolkaVM uses its normal
+gas-only interpreter in both comparisons. Event and memory limits, host
+validation, process timeouts and all outcome checks apply in both modes.
+
+The driver stages the same [synthetic](perf.xlls) and [compiled](guest.xlls)
+bridge sources with the [bounded](mode.xlls) or [gas-only](gas-only.xlls)
+adapter and tests them before timing. The historical #154 driver and
+locked Rust examples remain unchanged. The workflow reuses the same
+compiler installation for both runs. Compare each mode with its own
+PolkaVM samples because the two runs are sequential.
+
+Each artifact includes `summary.md` and `results.json`. Schema 4 adds
+`rx_mode`, `rx_attempt_limits` (null for gas-only) and `polkavm_mode`.
 The JSON retains every CPU and elapsed observation in nanoseconds, engine
 order, toolchain, revision and input hashes. Incorrect output or missing
 samples fail the run. Timings have no pass threshold.
