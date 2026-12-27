@@ -16,17 +16,17 @@ import bench
 import guests
 
 REVISIONS = (
-    "c81dc08a0ec8927d9f2fb10fa81a478b8753e38b",
     "986cc49c73a510c9529d621b88ea7f39d482dc9a",
     "76cfaa333f31fcbe9f8b8aff5848db6a37816bc1",
+    "00e037e9071a4b048351d28185cf7e3c75024cf9",
 )
 POLKAVM = "acff91f0df4494b576471feb0c031066ab7406df"
 ROOT = Path.cwd()
 OUT = ROOT / "build/verification/pvm/doom"
 LLVM = Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-21/bin"))
-HANDLERS = ("host.loop", "thread.run", "thread.debit", "thread.sum", "thread.right.word",
-            "thread.ne", "thread.add.word", "thread.les", "thread.left", "thread.right",
-            "thread.lts.reg")
+HANDLERS = ("host.loop", "thread.run", "thread.dispatch", "thread.debit", "thread.sum",
+            "thread.right.word", "thread.ne", "thread.add.word", "thread.les", "thread.left",
+            "thread.right", "thread.lts.reg")
 
 
 def symbols(binary):
@@ -67,8 +67,11 @@ def layout(compiler, folder, binary):
         raise ValueError("guest text moved relative to its anchors")
     addresses = {}
     with (OUT / f"{folder.name}.asm").open("w") as report:
-        # Limit disassembly to the two loops, charge and eight hot operations.
+        # Limit disassembly to the dispatch paths, charge and eight hot operations.
         for name in HANDLERS:
+            # Older builds inline dispatch into host.loop and thread.run.
+            if name == "thread.dispatch" and ".Lthread.dispatch" not in local:
+                continue
             offset, size = local[".L" + name]
             # Reject missing extents and ranges beyond the second anchor.
             if size == 0 or offset + size > end:
@@ -142,11 +145,13 @@ def main():
                      sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
         data["builds"].append(build)
         summary.extend([f"### {revision[:7]}", "", *bench.rows(build), ""])
+    labels = [revision[:7] for revision in REVISIONS]
     summary.extend(["### Linked guest addresses before relocation", "",
-                    "| Function | c81dc08 | 986cc49 | 76cfaa3 |", "|---|---:|---:|---:|"])
+                    "| Function | " + " | ".join(labels) + " |", "|---|---:|---:|---:|"])
     # Keep function rows in the same order as the assembly excerpts.
     for name in HANDLERS:
-        values = [b["linked"][name]["address"] for b in data["builds"]]
+        values = [b["linked"][name]["address"] if name in b["linked"] else "—"
+                  for b in data["builds"]]
         summary.append("| " + " | ".join([name, *values]) + " |")
     # Finish every timed pair before starting any optional counter process.
     for build in data["builds"]:
