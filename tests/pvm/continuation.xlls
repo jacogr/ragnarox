@@ -173,3 +173,44 @@ define private void @nested(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i64 ~calls, 1
 	&try icmp eq i64 ~steps, 0
 }
+
+; Change the next branch predicate on every call without changing its code.
+define private void @choose(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref i64 ~choice, &ref %Reply ~reply) {
+	~regs[1] = ~choice
+	~choice = xor i64 ~choice, 1
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "a callback can choose either arm of an adjacent prepared branch" {
+	; Call at zero, branch_eq_imm r1,1,+5 at two, trap at six, halt at seven.
+	%p = &try @program.validate(&s"\00\00\09\0A\05\51\11\01\05\00\32\00\C5\00")
+	~s: ptr(%Prepared) = @outer.owner
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~choice: i64 = 0
+	~pass: i64 = 0
+	; Warm both targets, then stop before and after the branch on each arm.
+	&while icmp ult i64 ~pass, 8 {
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[0] = 4294901760
+		~steps: i64 = 3
+		%take = icmp eq i64 ~choice, 1
+		; Two complete circuits exercise both newly resolved and cached links.
+		&if icmp ult i64 ~pass, 4 {
+			%expected = select i1 %take, i8 &Reason::Halt, i8 &Reason::Panic
+			%exit = &try @host.prepared(~s[0], ~m, ~ram, ~steps, @choose, ~choice)
+			&try icmp eq i8 %exit/reason, %expected
+		} &else {
+			%before = icmp ult i64 ~pass, 6
+			~steps = select i1 %before, i64 1, i64 2
+			&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~steps, @choose, ~choice)
+			%target = select i1 %take, i64 7, i64 6
+			&try icmp eq i64 ~m/pc, &(select i1 %before, i64 2, i64 %target)
+			&try icmp eq i1 ~m/charged, %before
+		}
+		&try icmp eq i64 ~steps, 0
+		~pass = add i64 ~pass, 1
+	}
+}
