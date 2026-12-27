@@ -540,8 +540,10 @@ load-and-jump and explicit fallthrough can use a checked destination.
 Conditional branches require both destinations to be legal block starts.
 Invalid static transfers retain the ordinary control checks. Arithmetic and branch
 handlers specialize the same equations as the single-step implementation.
-Indirect register loads and stores (120–130) and absolute loads 57 and 58
-select their width and sign extension at fill time. Each access still checks
+All 30 scalar loads and stores select their width, signedness and operand
+form at fill time. The prepared and decoded paths share the address and
+payload equations. Both immediate store forms reconstruct the signed
+payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 

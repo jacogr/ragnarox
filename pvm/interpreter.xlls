@@ -448,10 +448,40 @@ pred.ges.reg:
 	&if icmp eq i8 %op, 57 { &ret @thread.absolute32s }
 	; Select the checked absolute64 row.
 	&if icmp eq i8 %op, 58 { &ret @thread.absolute64 }
-	; Other absolute operations and indirect immediate stores use the shared decoder.
-	%absolute = icmp ult i8 &(sub i8 %op, 30), 4
-	%single = icmp ult i8 &(sub i8 %op, 52), 22
-	&if or i1 %absolute, %single { &ret @thread.scalar }
+	; Select the checked store.imm8 row.
+	&if icmp eq i8 %op, 30 { &ret @thread.store.imm8 }
+	; Select the checked store.imm16 row.
+	&if icmp eq i8 %op, 31 { &ret @thread.store.imm16 }
+	; Select the checked store.imm32 row.
+	&if icmp eq i8 %op, 32 { &ret @thread.store.imm32 }
+	; Select the checked store.imm64 row.
+	&if icmp eq i8 %op, 33 { &ret @thread.store.imm64 }
+	; Select the checked absolute8 row.
+	&if icmp eq i8 %op, 52 { &ret @thread.absolute8 }
+	; Select the checked absolute8s row.
+	&if icmp eq i8 %op, 53 { &ret @thread.absolute8s }
+	; Select the checked absolute16 row.
+	&if icmp eq i8 %op, 54 { &ret @thread.absolute16 }
+	; Select the checked absolute16s row.
+	&if icmp eq i8 %op, 55 { &ret @thread.absolute16s }
+	; Select the checked absolute32 row.
+	&if icmp eq i8 %op, 56 { &ret @thread.absolute32 }
+	; Select the checked store.absolute8 row.
+	&if icmp eq i8 %op, 59 { &ret @thread.store.absolute8 }
+	; Select the checked store.absolute16 row.
+	&if icmp eq i8 %op, 60 { &ret @thread.store.absolute16 }
+	; Select the checked store.absolute32 row.
+	&if icmp eq i8 %op, 61 { &ret @thread.store.absolute32 }
+	; Select the checked store.absolute64 row.
+	&if icmp eq i8 %op, 62 { &ret @thread.store.absolute64 }
+	; Select the checked store.offset8 row.
+	&if icmp eq i8 %op, 70 { &ret @thread.store.offset8 }
+	; Select the checked store.offset16 row.
+	&if icmp eq i8 %op, 71 { &ret @thread.store.offset16 }
+	; Select the checked store.offset32 row.
+	&if icmp eq i8 %op, 72 { &ret @thread.store.offset32 }
+	; Select the checked store.offset64 row.
+	&if icmp eq i8 %op, 73 { &ret @thread.store.offset64 }
 	; Both literal widths write the decoded X to A.
 	&if or i1 &(icmp eq i8 %op, 20), &(icmp eq i8 %op, 51) { &ret @thread.literal }
 	; Common arithmetic operations use constant-opcode handlers.
@@ -879,26 +909,13 @@ define private i64 @thread.fault(&ref %Thread ~t, i64 %pos, %Step %access) {
 ; byte PC only if the checked memory operation reports a failure.
 define private i64 @thread.access(&ref %Thread ~t, i64 %pos, i64 %op) alwaysinline {
 	%s = &addr(~t/table/hot[%pos])
-	%m = ~t/machine
-	~addr: i64 = %s[0]/x
-	; Indirect operands read the live base before any destination write.
-	&if icmp uge i64 %op, 120 { ~addr = add i64 ~addr, %m[0]/regs[%s[0]/b] }
-	; Absolute and indirect loads share the same seven width and sign rows.
-	&if or i1 &(icmp ult i64 %op, 120), &(icmp uge i64 %op, 124) {
-		%first = select i1 &(icmp ult i64 %op, 120), i64 52, i64 124
-		%load = trunc i64 &(sub i64 %op, %first) to i8
-		%read: %Step = call %Step @load.fixed(ptr ~t/ram, i64 ~addr, i8 %load, ptr &addr(%m[0]/regs[%s[0]/a]))
-		; Leave a failed load at the paid PC.
-		&if icmp ne i8 %read/reason, &Reason::Continue {
-			&ret @thread.fault(~t, %pos, %read)
-		}
-	} &else {
-		%store = trunc i64 &(sub i64 %op, 120) to i8
-		%write: %Step = call %Step @store.fixed(ptr ~t/ram, i64 ~addr, i8 %store, i64 %m[0]/regs[%s[0]/a])
-		; Leave a failed store at the paid PC.
-		&if icmp ne i8 %write/reason, &Reason::Continue {
-			&ret @thread.fault(~t, %pos, %write)
-		}
+	; Both immediate store formats carry a signed short Y in compact operands.
+	%value = sext i32 %s[0]/y to i64
+	%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr ~t/machine,
+		i8 &(trunc i64 %op to i8), i8 %s[0]/a, i8 %s[0]/b, i64 %s[0]/x, i64 %value)
+	; Restore the causing PC before reporting a fault or panic.
+	&if icmp ne i8 %access/reason, &Reason::Continue {
+		&ret @thread.fault(~t, %pos, %access)
 	}
 	&ret add i64 %pos, 1
 }
@@ -981,18 +998,106 @@ define private i64 @thread.absolute64(&ref %Thread ~t, i64 %pos) {
 	&ret %r
 }
 
-; A failed memory access stops at the paid instruction.
-define private i64 @thread.scalar(&ref %Thread ~t, i64 %pos) {
-	%m = ~t/machine
-	~ins: %Instruction = @thread.operands(~t/table/hot[%pos])
-	; The checked handler commits only successful accesses.
-	&if %access = @scalar.borrow(~t/ram[0], %m[0], ~ins) {
-		; Restore the causing PC before reporting a fault or panic.
-		&if icmp ne i8 %access/reason, &Reason::Continue {
-			&ret @thread.fault(~t, %pos, %access)
-		}
-	} &else { unreachable }
-	&ret add i64 %pos, 1
+; Specialize the checked store.imm8 operation.
+define private i64 @thread.store.imm8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 30)
+	&ret %r
+}
+
+; Specialize the checked store.imm16 operation.
+define private i64 @thread.store.imm16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 31)
+	&ret %r
+}
+
+; Specialize the checked store.imm32 operation.
+define private i64 @thread.store.imm32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 32)
+	&ret %r
+}
+
+; Specialize the checked store.imm64 operation.
+define private i64 @thread.store.imm64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 33)
+	&ret %r
+}
+
+; Specialize the checked absolute8 operation.
+define private i64 @thread.absolute8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 52)
+	&ret %r
+}
+
+; Specialize the checked absolute8s operation.
+define private i64 @thread.absolute8s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 53)
+	&ret %r
+}
+
+; Specialize the checked absolute16 operation.
+define private i64 @thread.absolute16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 54)
+	&ret %r
+}
+
+; Specialize the checked absolute16s operation.
+define private i64 @thread.absolute16s(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 55)
+	&ret %r
+}
+
+; Specialize the checked absolute32 operation.
+define private i64 @thread.absolute32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 56)
+	&ret %r
+}
+
+; Specialize the checked store.absolute8 operation.
+define private i64 @thread.store.absolute8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 59)
+	&ret %r
+}
+
+; Specialize the checked store.absolute16 operation.
+define private i64 @thread.store.absolute16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 60)
+	&ret %r
+}
+
+; Specialize the checked store.absolute32 operation.
+define private i64 @thread.store.absolute32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 61)
+	&ret %r
+}
+
+; Specialize the checked store.absolute64 operation.
+define private i64 @thread.store.absolute64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 62)
+	&ret %r
+}
+
+; Specialize the checked store.offset8 operation.
+define private i64 @thread.store.offset8(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 70)
+	&ret %r
+}
+
+; Specialize the checked store.offset16 operation.
+define private i64 @thread.store.offset16(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 71)
+	&ret %r
+}
+
+; Specialize the checked store.offset32 operation.
+define private i64 @thread.store.offset32(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 72)
+	&ret %r
+}
+
+; Specialize the checked store.offset64 operation.
+define private i64 @thread.store.offset64(&ref %Thread ~t, i64 %pos) {
+	%r = call i64 @thread.access(ptr &addr(~t), i64 %pos, i64 73)
+	&ret %r
 }
 
 ; Both resolved operation indices reside in the compact arguments.
