@@ -1,0 +1,199 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <codecs:discriminator> { @bool.read, @bool.write, @tag.read, @tag.write }
+&import <codecs:bytes> { @bytes.read.variable, @bytes.write.variable }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "only zero and one are Boolean octets" {
+	~buf: [2 x i8] = zeroinitializer
+	%input = @slice.from<&const i8>(&addr(~buf[0]), 2)
+	~i: i64 = 0
+	; Exercise the full octet domain at a nonzero offset.
+	&while icmp ult i64 ~i, 256 {
+		~buf[1] = trunc i64 ~i to i8
+		~r: %Reader = @reader.from(%input)
+		~r/pos = 1
+		; Both valid octets must produce a present result, including false.
+		&if icmp ult i64 ~i, 2 {
+			%got = &try @bool.read(~r)
+			&try icmp eq i1 %got, &(icmp eq i64 ~i, 1)
+			&try icmp eq i64 ~r/pos, 2
+		; Invalid octets must remain available to the caller.
+		} &else {
+			&try(none) @bool.read(~r)
+			&try icmp eq i64 ~r/pos, 1
+		}
+		~i = add i64 ~i, 1
+	}
+}
+
+&test "Boolean writes and exhausted cursors preserve guards" {
+	~buf: [4 x i8] = c"!..?"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 3)))
+	~w/pos = 1
+	&try @bool.write(~w, false)
+	&try @bool.write(~w, true)
+	&try !@bool.write(~w, true)
+	&try icmp eq i64 ~w/pos, 3
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 4)
+	&try @str.equal(%actual, &s"!\00\01?")
+	~r: %Reader = zeroinitializer
+	&try(none) @bool.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+}
+
+&test "bounded tags admit the inclusive maximum across natural widths" {
+	~wire: %Bytes = &s"!\00\7F\80\80\BF\FF\C0\00\40\FF\FF\FF\FF\FF\FF\FF\FF\FF?"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	&try(success = 0) @tag.read(~r, 0)
+	&try(success = 127) @tag.read(~r, 127)
+	&try(success = 128) @tag.read(~r, 128)
+	&try(success = 16383) @tag.read(~r, 16383)
+	&try(success = 16384) @tag.read(~r, 16384)
+	&try(success = -1) @tag.read(~r, -1)
+	&try icmp eq i64 ~r/pos, 19
+	~buf: [20 x i8] = c"!..................?"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 20)))
+	~w/pos = 1
+	&try @tag.write(~w, 0, 0)
+	&try @tag.write(~w, 127, 127)
+	&try @tag.write(~w, 128, 128)
+	&try @tag.write(~w, 16383, 16383)
+	&try @tag.write(~w, 16384, 16384)
+	&try @tag.write(~w, -1, -1)
+	&try icmp eq i64 ~w/pos, 19
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 20)
+	&try @str.equal(%actual, ~wire)
+}
+
+; This example schema assigns only tags 0 and 128 within its numeric bound.
+define private ?i64 @sparse.read(&ref %Reader ~reader) {
+	~trial: %Reader = ~reader
+	; Reject malformed and out-of-domain tags before schema dispatch.
+	%tag = &try @tag.read(~trial, 128)
+	; The gap between the two known tags must not consume input.
+	&if icmp ne i64 %tag, 0 {
+		; The only other defined variant is 128.
+		&if icmp ne i64 %tag, 128 { &ret(none) }
+	}
+	~reader = ~trial
+	&ret %tag
+}
+
+&test "unknown, excessive, truncated and nonminimal tags are atomic" {
+	~r: %Reader = @reader.from(&s"!\7F\80\80\80\01")
+	~r/pos = 1
+	&try(none) @sparse.read(~r)
+	&try icmp eq i64 ~r/pos, 1
+	&try(success = 127) @tag.read(~r, 128)
+	&try(none) @tag.read(~r, 127)
+	&try icmp eq i64 ~r/pos, 2
+	&try(success = 128) @sparse.read(~r)
+	&try(none) @tag.read(~r, 128)
+	&try icmp eq i64 ~r/pos, 4
+	~r/bytes/len = 5
+	&try(none) @tag.read(~r, 128)
+	&try icmp eq i64 ~r/pos, 4
+	~buf: [5 x i8] = c"abcde"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 5)))
+	~w/pos = 1
+	&try !@tag.write(~w, 127, 128)
+	&try !@tag.write(~w, 128, -1)
+	~w/bytes/len = 2
+	&try !@tag.write(~w, 128, 128)
+	&try icmp eq i64 ~w/pos, 1
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 5)
+	&try @str.equal(%actual, &s"abcde")
+}
+
+; Example schema with an optional blob of at most three bytes. The outer
+; optional return reports decode failure. The flag distinguishes absence
+; from a present empty blob without relying on pointer identity.
+%MaybeBlob = &struct { present: i1, payload: %Bytes }
+
+; Commit the presence flag and any dependent payload together.
+define private ?%MaybeBlob @blob.read(&ref %Reader ~reader) {
+	~trial: %Reader = ~reader
+	~blob: %MaybeBlob = zeroinitializer
+	; Missing or invalid flags fail before any payload is inspected.
+	%present = &try @bool.read(~trial)
+	; Absence consumes just 00. Bare none adds no payload bytes.
+	&if %present {
+		; An invalid length or short payload also discards the presence byte.
+		%payload = &try @bytes.read.variable(~trial, 3)
+		~blob/present = true
+		~blob/payload = %payload
+	}
+	~reader = ~trial
+	&ret ~blob
+}
+
+; Reserve the flag and use the atomic byte codec for a present payload.
+define private i1 @blob.write(&ref %Writer ~writer, %MaybeBlob %blob) {
+	; Without space for the flag neither alternative fits.
+	&try icmp ne i64 &(@writer.remaining(~writer)), 0
+	~trial: %Writer = ~writer
+	~trial/pos = add i64 ~trial/pos, 1
+	; Absence skips the payload, including its length discriminator.
+	&if %blob/present {
+		; A failed payload write leaves the reserved byte untouched.
+		&try @bytes.write.variable(~trial, 3, %blob/payload)
+	}
+	; The reserved byte fits and the payload has succeeded.
+	&try @bool.write(~writer, %blob/present)
+	~writer = ~trial
+	&ret true
+}
+
+&test "absent, present empty and present nonempty are distinct" {
+	~wire: %Bytes = &s"\00\01\00\01\02hi"
+	~r: %Reader = @reader.from(~wire)
+	%absent = &try @blob.read(~r)
+	&try icmp eq i1 %absent/present, false
+	&try icmp eq i64 ~r/pos, 1
+	%empty = &try @blob.read(~r)
+	&try icmp eq i1 %empty/present, true
+	&try icmp eq i64 %empty/payload/len, 0
+	&try icmp eq i64 ~r/pos, 3
+	%text = &try @blob.read(~r)
+	&try icmp eq i1 %text/present, true
+	&try @str.equal(%text/payload, &s"hi")
+	&try icmp eq i64 ~r/pos, 7
+	~buf: [7 x i8] = c"......."
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 7)))
+	&try @blob.write(~w, %absent)
+	&try @blob.write(~w, %empty)
+	&try @blob.write(~w, %text)
+	&try icmp eq i64 ~w/pos, 7
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 7)
+	&try @str.equal(%actual, ~wire)
+}
+
+&test "an incomplete present payload never consumes or writes the flag" {
+	~r: %Reader = @reader.from(&s"!\01\02hi")
+	~r/pos = 1
+	~buf: [5 x i8] = c"abcde"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 5)))
+	~w/pos = 1
+	~blob: %MaybeBlob = zeroinitializer
+	~blob/present = true
+	~blob/payload = &s"hi"
+	~len: i64 = 1
+	; Cover missing flag, missing count and both truncated payload lengths.
+	&while icmp ult i64 ~len, 5 {
+		~r/bytes/len = ~len
+		~w/bytes/len = ~len
+		&try(none) @blob.read(~r)
+		&try !@blob.write(~w, ~blob)
+		&try icmp eq i64 ~r/pos, 1
+		&try icmp eq i64 ~w/pos, 1
+		~len = add i64 ~len, 1
+	}
+	%actual = @slice.from<&const i8>(&addr(~buf[0]), 5)
+	&try @str.equal(%actual, &s"abcde")
+}
