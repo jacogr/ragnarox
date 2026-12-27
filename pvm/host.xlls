@@ -46,34 +46,59 @@ define<T> private !(%Limit)%Invocation @host.loop(&ref %Thread ~t, &ref %Machine
 	; Replies resume the same program with the shared budget and both tables.
 	&while true {
 		%exit = &try @interpreter.resume(~t, ~m, ~remaining, ~prices)
-		; Other results, including repairable page faults, bypass the host.
-		&if icmp ne i8 %exit/reason, &Reason::Host { &ret %exit }
-		~reply: %Reply = &Reply::Panic
-		%call(%exit/detail, ~m/gas, ~m/regs, ~t/ram[0], ~context, ~reply)
-		; A successful call advances once, without recharging this block.
-		&if icmp eq i8 ~reply, &Reply::Continue {
-			; Only a prepared suspension has a decoded sequential PC.
-			&if icmp ne i32 ~t/cause, 0 {
-				%slot = zext i32 &(sub i32 ~t/cause, 1) to i64
-				~m/pc = zext i32 ~t/table/entries[%slot]/next to i64
-				&continue
-			}
-			; Local execution and capacity fallback use the marked ecalli.
-			&if %skip = @program.skip(~t/program[0], %exit/pc) {
-				~m/pc = add i64 %exit/pc, &(add i64 %skip, 1)
-				&continue
-			}
-			unreachable
-		}
-		; Host terminal replies retain the calling PC, block charge and
-		; post-callback gas. They do not pass through guest normalization.
-		~stop: %Invocation = %exit
-		~stop/detail = 0
-		~stop/gas = ~m/gas
-		~stop/reason = &Reason::Panic
-		; The only other terminal response is host out-of-gas.
-		&if icmp eq i8 ~reply, &Reply::OutOfGas { ~stop/reason = &Reason::OutOfGas }
-		&ret ~stop
+		; Only a continuing callback needs another bounded resume.
+		&if %done = @host.reply(~t, ~m, %exit, %call, ~context) { &ret %done }
 	}
 	unreachable
+}
+
+; Allow gas-only callers to handle ecalli without a synthetic step budget.
+define<T> %Invocation @host.prepared.gas(&ref %Prepared ~owner, &ref %Machine ~m,
+		&ref %Memory ~ram, %Host(T) %call, &ref T ~context) {
+	%table = @prepared.table(~owner)
+	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
+	~t/machine = ~m
+	&defer @thread.save(~m, ~t/machine)
+	; Re-enter at the paid successor PC after every continuing reply.
+	&while true {
+		%exit = @thread.run.gas(~t, ~owner/prices)
+		; Terminal replies and guest interrupts preserve all caller state.
+		&if %done = @host.reply(~t, ~t/machine, %exit, %call, ~context) { &ret %done }
+		; A later checked suspension must use its own causing byte PC.
+		~t/cause = 0
+	}
+	unreachable
+}
+
+; Share callback effects and terminal normalization across all runners.
+define<T> private ?%Invocation @host.reply(&ref %Thread ~t, &ref %Machine ~m,
+		%Invocation %exit, %Host(T) %call, &ref T ~context) {
+	; Other results, including repairable page faults, bypass the host.
+	&if icmp ne i8 %exit/reason, &Reason::Host { &ret %exit }
+	~reply: %Reply = &Reply::Panic
+	%call(%exit/detail, ~m/gas, ~m/regs, ~t/ram[0], ~context, ~reply)
+	; A successful call advances once, without recharging this block.
+	&if icmp eq i8 ~reply, &Reply::Continue {
+		; Only a prepared suspension has a decoded sequential PC.
+		&if icmp ne i32 ~t/cause, 0 {
+			%slot = zext i32 &(sub i32 ~t/cause, 1) to i64
+			~m/pc = zext i32 ~t/table/entries[%slot]/next to i64
+			&ret(none)
+		}
+		; Local execution and capacity fallback use the marked ecalli.
+		&if %skip = @program.skip(~t/program[0], %exit/pc) {
+			~m/pc = add i64 %exit/pc, &(add i64 %skip, 1)
+			&ret(none)
+		}
+		unreachable
+	}
+	; Host terminal replies retain the calling PC, block charge and
+	; post-callback gas. They do not pass through guest normalization.
+	~stop: %Invocation = %exit
+	~stop/detail = 0
+	~stop/gas = ~m/gas
+	~stop/reason = &Reason::Panic
+	; The only other terminal response is host out-of-gas.
+	&if icmp eq i8 ~reply, &Reply::OutOfGas { ~stop/reason = &Reason::OutOfGas }
+	&ret ~stop
 }

@@ -15,6 +15,7 @@ control you need over execution.
 | Standard layout with custom execution | [`@standard.decode` and `@standard.init`](#standard-initialization) | Image inputs during setup, program bytes and installed pool during execution |
 | Validated program with automatic host replies | [`@host.run`](#generic-host-calls) | Program storage, machine, RAM, callback context and step budget |
 | Repeated execution of one validated program | [`@prepared.run` or `@host.prepared`](#prepared-programs) | Immutable program bytes, exclusive prepared storage and per-run inputs |
+| Gas-only execution with automatic host replies | [`@host.prepared.gas`](#generic-host-calls) | Prepared storage, machine, RAM and callback context |
 | Gas-only execution to the next interrupt | [`@prepared.run.gas`](#gas-only-execution) | Prepared storage, machine and RAM |
 | Stop at each host request, fault or exit | [`@interpreter.run`](#bounded-interpretation) | Program storage, machine, RAM and step budget |
 | Inspect one instruction and its successor PC | [`@interpreter.step`](#bounded-interpretation) | Program storage, machine and RAM |
@@ -724,13 +725,25 @@ reuse the existing machine, RAM and context. Each guest attempt spends one
 step from the same budget, including each ecalli. Callback work itself is
 the caller's responsibility.
 
-Prepared ecalli suspends at its own PC. The automatic runner keeps the
-causing cell in its invocation frame across the callback. A continuing
-reply advances to the decoded next PC even if the local budget is now
-zero. With another attempt available, it dispatches the next
-instruction in the block. A manual suspension retains no continuation after
-return. Local execution and arena fallback use the checked instruction
-mask to advance. Reentrant calls require disjoint owners and live state.
+Use `@host.prepared.gas(owner, machine, ram, callback, context)` for
+[gas-only execution](#gas-only-execution) with automatic replies. It
+returns a `%Invocation` and imposes no instruction limit. A callback can
+replenish gas, so use `@host.prepared` when guest attempts must stay
+bounded. The caller must bound callback work separately in both modes.
+
+Prepared ecalli suspends at its own PC. Both automatic runners keep the
+causing cell across the callback. A continuing reply advances to the
+decoded next PC exactly once. The bounded runner advances even when
+the budget reaches zero and dispatches the adjacent slot only if another
+attempt remains. The gas-only runner follows the
+[PolkaVM host continuation](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L3453-L3469)
+by looking up the successor PC with the existing block payment. Both
+recheck the live RAM backend before returning to prepared code.
+
+A manual suspension retains no continuation after return. Local execution
+and arena fallback use the checked instruction mask to advance. Once
+fallback starts, execution stays checked across all remaining replies
+in that invocation. Reentrant calls require disjoint owners and live state.
 
 Pass a non-null `%Host(T)` callback and disjoint mutable context of type T.
 The callback receives the unsigned index, then exclusive references to gas,
