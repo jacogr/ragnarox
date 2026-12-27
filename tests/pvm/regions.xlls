@@ -2,10 +2,13 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
-&import <rx-pvm:machine> { &Reason::Continue, &Reason::Panic, &Reason::Fault }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Limit::Steps, &Reason::Continue, &Reason::Panic, &Reason::Fault }
 &import <rx-pvm:regions> { %Regions, @regions.reset }
 &import <rx-pvm:memory> {
-	%Memory, @memory.load, @memory.store, @memory.write, @memory.capture,
+	%Memory, %Page, @memory.init, @memory.load, @memory.store, @memory.write, @memory.capture,
 	@memory.map, &Access::Write, &MapError::Invalid
 }
 
@@ -127,4 +130,61 @@ define private %Regions @layout() {
 	~r = @layout()
 	~r/stack/base = 4294963200
 	&try icmp eq i1 &(@regions.reset(~r, %space)), false
+}
+
+@regions.prepared = private global %Prepared zeroinitializer
+
+; Replace the live descriptor at a host boundary without rebinding the code.
+define private void @swap.ram(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref %Memory ~next, &ref %Reply ~reply) {
+	%old = ~ram
+	~ram = ~next
+	~next = %old
+	~reply = &Reply::Continue
+	&ret
+}
+
+&test "prepared fields follow live RAM across host replies and reversed reuse" {
+	; Load i32, swap memory, store u16, load i16 over its own base and halt.
+	%p = &try @program.validate(&s"\00\00\0A\81\31\0A\05\79\32\7F\33\32\00\55\01")
+	~s: ptr(%Prepared) = @regions.prepared
+	@prepared.init(~s[0], %p)
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	~pages: [1 x %Page]
+	~next: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~next, 131072, &Access::Write)
+	&try @memory.write(~ram, 131073, &s"\01\00\00\80")
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 131070
+	~m/regs[3] = 4295098369
+	~left: i64 = 5
+	%first = &try @host.prepared(~s[0], ~m, ~ram, ~left, @swap.ram, ~next)
+	&try icmp eq i8 %first/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[1], -2147483647
+	&try icmp eq i64 ~m/regs[3], -2
+	&try icmp eq i64 ~left, 0
+	; Repeat with sparse input and resident output, pausing just after the swap.
+	~m = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 32769
+	~m/regs[3] = 131073
+	~left = 2
+	&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~left, @swap.ram, ~next)
+	&try icmp eq i64 ~m/regs[1], 65534
+	&try icmp eq i64 ~m/pc, 4
+	%gas = ~m/gas
+	~left = 3
+	%second = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %second/reason, &Reason::Halt
+	&try icmp eq i64 ~m/gas, %gas
+	&try icmp eq i64 ~m/regs[3], -32767
+	&try icmp eq i64 ~left, 0
+	&try icmp eq i8 ~pool[1], 1
+	&try icmp eq i8 ~pool[2], 128
+	&try icmp eq i8 ~pool[4], 128
 }

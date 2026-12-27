@@ -271,6 +271,14 @@ padding. Memory operations check the complete field, including accesses
 that span an internal page boundary. Page remapping is invalid in this mode.
 The public Gray Paper program initializer continues to use ordinary pages.
 
+Scalar instructions carry their selected field width through the checked
+memory operation. A complete field inside the RO source, resident RW
+prefix or resident stack suffix uses the same unaligned little-endian
+transfer as a single page. Padding, partial residency, growth and region
+edges use the general checked region routines. The interpreter reads the
+current memory descriptor on each access, including after a host reply.
+Only the instruction type is fixed when preparing code.
+
 Each slot stores two 32-bit child indices alongside its payload. Empty
 initialization sets the used count to zero without clearing the pool.
 Slot zero becomes the root. A zero child means no link. Mapping checks
