@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Gray Paper v0.8.1 pvm.tex, Host Call Definition. The callback borrows
-; gas, registers, checked RAM and caller context only for this invocation.
+; gas, registers, checked RAM and caller context only during each callback.
 &import <rx-pvm:machine> {
 	%Machine, %Invocation, %Limit, &Reason::Host, &Reason::Panic, &Reason::OutOfGas
 }
@@ -22,7 +22,8 @@ define<T> !(%Limit)%Invocation @host.run(%Program %program, &ref %Machine ~m,
 	~p: %Program = %program
 	~decoded: %Decoded
 	%table = @local.table(~decoded)
-	%exit = &try @host.loop(~p, ~m, ~ram, ~remaining, %call, ~context, ~prices, %table)
+	~t: %Thread = @thread.init(~p, ~ram, %table)
+	%exit = &try @host.loop(~t, ~m, ~remaining, %call, ~context, ~prices)
 	&ret %exit
 }
 
@@ -31,22 +32,24 @@ define<T> !(%Limit)%Invocation @host.run(%Program %program, &ref %Machine ~m,
 define<T> !(%Limit)%Invocation @host.prepared(&ref %Prepared ~owner, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref i64 ~remaining, %Host(T) %call, &ref T ~context) {
 	%table = @prepared.table(~owner)
-	%exit = &try @host.loop(~owner/program, ~m, ~ram, ~remaining, %call, ~context, ~owner/prices, %table)
+	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
+	~t/machine = ~m
+	&defer @thread.save(~m, ~t/machine)
+	%exit = &try @host.loop(~t, ~t/machine, ~remaining, %call, ~context, ~owner/prices)
 	&ret %exit
 }
 
-; Both public host APIs have the same suspension and reply semantics.
-define<T> private !(%Limit)%Invocation @host.loop(&const %Program ~p, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining, %Host(T) %call, &ref T ~context,
-		&ref %BlockPrices ~prices, %Table %table) {
-	~t: %Thread = @thread.init(~p, ~ram, %table)
+; The checked runner borrows the caller's machine directly. Prepared
+; callbacks borrow the frame's live machine through the same interface.
+define<T> private !(%Limit)%Invocation @host.loop(&ref %Thread ~t, &ref %Machine ~m,
+		&ref i64 ~remaining, %Host(T) %call, &ref T ~context, &ref %BlockPrices ~prices) {
 	; Replies resume the same program with the shared budget and both tables.
 	&while true {
 		%exit = &try @interpreter.resume(~t, ~m, ~remaining, ~prices)
 		; Other results, including repairable page faults, bypass the host.
 		&if icmp ne i8 %exit/reason, &Reason::Host { &ret %exit }
 		~reply: %Reply = &Reply::Panic
-		%call(%exit/detail, ~m/gas, ~m/regs, ~ram, ~context, ~reply)
+		%call(%exit/detail, ~m/gas, ~m/regs, ~t/ram[0], ~context, ~reply)
 		; A successful call advances once, without recharging this block.
 		&if icmp eq i8 ~reply, &Reply::Continue {
 			; Only a prepared suspension has a decoded sequential PC.
@@ -55,7 +58,7 @@ define<T> private !(%Limit)%Invocation @host.loop(&const %Program ~p, &ref %Mach
 				&continue
 			}
 			; Local execution and capacity fallback use the marked ecalli.
-			&if %skip = @program.skip(~p, %exit/pc) {
+			&if %skip = @program.skip(~t/program[0], %exit/pc) {
 				~m/pc = add i64 %exit/pc, &(add i64 %skip, 1)
 				&continue
 			}
