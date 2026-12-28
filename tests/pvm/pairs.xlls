@@ -1107,7 +1107,7 @@ define private i32 @store.width() {
 	}
 }
 
-&test "only a full-width self-add of the stored width can join a store" {
+&test "a store stride requires a full-width self-add of its base" {
 	~wire: [12 x i8] = c"\00\00\08\7B\12\00\95\11\08\32\00\49"
 	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
 	~s: ptr(%Prepared) = @pairs.owner
@@ -1121,7 +1121,7 @@ define private i32 @store.width() {
 	~steps: [6 x i8] = c"\04\00\F8\08\08\08"
 	~regs: [6 x i8] = c"\11\11\11\12\21\11"
 	~i: i64 = 0
-	; Reject short, zero and negative strides, different registers and word adds.
+	; Only the stride experiment accepts short, zero and negative steps.
 	&while icmp ult i64 ~i, 6 {
 		~wire[6] = select i1 &(icmp eq i64 ~i, 5), i8 131, i8 149
 		~wire[7] = ~regs[~i]
@@ -1131,7 +1131,15 @@ define private i32 @store.width() {
 		~run: %Machine = ~m
 		%exit = @prepared.run(~s[0], ~run, ~ram)
 		&try icmp eq i8 %exit/reason, &Reason::Halt
-		&try @check.width(~m, ~ram, 1, 1)
+		~width: i32 = 1
+		&cfg(define = "pvm_fusion_store_stride") {
+			~width = select i1 &(icmp ult i64 ~i, 3), i32 2, i32 1
+		}
+		&try @check.width(~m, ~ram, 1, ~width)
+		~expected: %Machine = ~m
+		%oracle = @interpreter.run(%p, ~expected, ~ram)
+		&try icmp eq i8 %oracle/reason, %exit/reason
+		&try icmp eq i64 ~run/regs[1], ~expected/regs[1]
 		~i = add i64 ~i, 1
 	}
 }
@@ -1316,6 +1324,7 @@ define private i1 @check.logic(%Program %p, i32 %width) {
 	~shift: i32 = 1
 	&cfg(define = "pvm_fusion_shift_uw") { ~shift = 2 }
 	~byte: i32 = 1
+	&cfg(define = "pvm_fusion_shr_mask") { ~byte = 2 }
 	&cfg(define = "pvm_fusion_byte2") { ~byte = 2 }
 	%one = &try @program.validate(&s"\00\00\08\97\12\20\98\22\1F\32\00\49")
 	&try @check.extract(%one, ~shift)
@@ -1964,4 +1973,266 @@ define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
 	}
 	&try @check.width(~seed, ~ram, 1, ~first)
 	&try @check.width(~m, ~ram, 2, ~second)
+}
+
+&test "unsigned fields keep live shifts and distinguish low clearing from extraction" {
+	~mask: i32 = 1
+	&cfg(define = "pvm_fusion_shr_mask") { ~mask = 2 }
+	~clear: i32 = 1
+	&cfg(define = "pvm_fusion_clear_low") { ~clear = 2 }
+	~byte: i32 = 1
+	&cfg(define = "pvm_fusion_shr_mask") { ~byte = 2 }
+	&cfg(define = "pvm_fusion_byte2") { ~byte = 2 }
+	%live = &try @program.validate(&s"\00\00\08\8B\12\04\84\23\0F\32\00\49")
+	&try @check.extract(%live, ~mask)
+	%alias = &try @program.validate(&s"\00\00\08\98\12\07\84\22\7F\32\00\49")
+	&try @check.extract(%alias, ~mask)
+	%byte = &try @program.validate(&s"\00\00\09\98\12\08\84\22\FF\00\32\00\89\00")
+	&try @check.extract(%byte, ~byte)
+	%hole = &try @program.validate(&s"\00\00\08\98\12\07\84\22\05\32\00\49")
+	&try @check.extract(%hole, 1)
+	%independent = &try @program.validate(&s"\00\00\08\98\12\07\84\12\0F\32\00\49")
+	&try @check.extract(%independent, 1)
+	%raw = &try @program.validate(&s"\00\00\08\8B\12\20\84\22\0F\32\00\49")
+	&try @check.extract(%raw, 1)
+	%word = &try @program.validate(&s"\00\00\08\8B\12\01\8A\22\01\32\00\49")
+	&try @check.extract(%word, ~clear)
+	%full = &try @program.validate(&s"\00\00\08\98\12\3F\97\22\3F\32\00\49")
+	&try @check.extract(%full, ~clear)
+	%unequal = &try @program.validate(&s"\00\00\08\98\12\03\97\22\04\32\00\49")
+	&try @check.extract(%unequal, 1)
+	%other = &try @program.validate(&s"\00\00\08\98\12\03\97\23\04\32\00\49")
+	&try @check.extract(%other, 1)
+}
+
+&test "upper insertion requires an independent shift and exactly complementary fields" {
+	~insert: i32 = 1
+	&cfg(define = "pvm_fusion_insert_upper") { ~insert = 3 }
+	%word = &try @program.validate(&s"\00\00\0B\84\22\07\8A\13\03\D4\32\02\32\00\49\02")
+	&try @check.extract(%word, ~insert)
+	%full = &try @program.validate(&s"\00\00\0B\84\22\07\97\33\03\D4\23\02\32\00\49\02")
+	&try @check.extract(%full, ~insert)
+	%hole = &try @program.validate(&s"\00\00\0B\84\22\05\97\13\03\D4\32\02\32\00\49\02")
+	&try @check.extract(%hole, 1)
+	%alias = &try @program.validate(&s"\00\00\0B\84\22\07\97\23\03\D4\32\02\32\00\49\02")
+	&try @check.extract(%alias, 1)
+	%gap = &try @program.validate(&s"\00\00\0C\84\22\07\97\13\03\02\D4\32\02\32\00\C9\04")
+	&try @check.extract(%gap, 1)
+	%wrong = &try @program.validate(&s"\00\00\0B\84\22\07\97\13\03\D4\33\02\32\00\49\02")
+	&try @check.extract(%wrong, 1)
+	; Resume at the final OR with live inputs after both earlier writes.
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %full)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	&try @compare.pair(%full, ~m)
+	~m/pc = 6
+	~m/gas = 0
+	~m/charged = true
+	~m/regs[2] = 256
+	~m/regs[3] = 7
+	&try @compare.pair(%full, ~m)
+}
+
+&test "arithmetic right-shift pairs respect operand order and word extension" {
+	~word: i32 = 1
+	&cfg(define = "pvm_fusion_word_shift") { ~word = 2 }
+	~full: i32 = 1
+	&cfg(define = "pvm_fusion_full_shift") { ~full = 2 }
+	%op190shift139 = &try @program.validate(&s"\00\00\08\BE\31\02\8B\22\07\32\00\49")
+	&try @check.extract(%op190shift139, ~word)
+	%op190shift140 = &try @program.validate(&s"\00\00\08\BE\31\02\8C\23\03\32\00\49")
+	&try @check.extract(%op190shift140, ~word)
+	%op191shift139 = &try @program.validate(&s"\00\00\08\BF\31\02\8B\22\07\32\00\49")
+	&try @check.extract(%op191shift139, ~word)
+	%op191shift140 = &try @program.validate(&s"\00\00\08\BF\31\02\8C\23\03\32\00\49")
+	&try @check.extract(%op191shift140, ~word)
+	%op131shift139 = &try @program.validate(&s"\00\00\08\83\12\F9\8B\22\07\32\00\49")
+	&try @check.extract(%op131shift139, ~word)
+	%op131shift140 = &try @program.validate(&s"\00\00\08\83\12\F9\8C\23\03\32\00\49")
+	&try @check.extract(%op131shift140, ~word)
+	%op141shift139 = &try @program.validate(&s"\00\00\08\8D\12\F9\8B\22\07\32\00\49")
+	&try @check.extract(%op141shift139, ~word)
+	%op141shift140 = &try @program.validate(&s"\00\00\08\8D\12\F9\8C\23\03\32\00\49")
+	&try @check.extract(%op141shift140, ~word)
+	%op200shift152 = &try @program.validate(&s"\00\00\08\C8\31\02\98\22\07\32\00\49")
+	&try @check.extract(%op200shift152, ~full)
+	%op200shift153 = &try @program.validate(&s"\00\00\08\C8\31\02\99\23\03\32\00\49")
+	&try @check.extract(%op200shift153, ~full)
+	%op201shift152 = &try @program.validate(&s"\00\00\08\C9\31\02\98\22\07\32\00\49")
+	&try @check.extract(%op201shift152, ~full)
+	%op201shift153 = &try @program.validate(&s"\00\00\08\C9\31\02\99\23\03\32\00\49")
+	&try @check.extract(%op201shift153, ~full)
+	%op149shift152 = &try @program.validate(&s"\00\00\08\95\12\F9\98\22\07\32\00\49")
+	&try @check.extract(%op149shift152, ~full)
+	%op149shift153 = &try @program.validate(&s"\00\00\08\95\12\F9\99\23\03\32\00\49")
+	&try @check.extract(%op149shift153, ~full)
+	%op154shift152 = &try @program.validate(&s"\00\00\08\9A\12\F9\98\22\07\32\00\49")
+	&try @check.extract(%op154shift152, ~full)
+	%op154shift153 = &try @program.validate(&s"\00\00\08\9A\12\F9\99\23\03\32\00\49")
+	&try @check.extract(%op154shift153, ~full)
+	%mixed = &try @program.validate(&s"\00\00\08\BE\31\02\98\22\07\32\00\49")
+	&try @check.extract(%mixed, 1)
+	%raw = &try @program.validate(&s"\00\00\08\BF\31\02\8B\22\20\32\00\49")
+	&try @check.extract(%raw, 1)
+	%gap = &try @program.validate(&s"\00\00\09\C8\31\02\02\98\22\04\32\00\99\00")
+	&try @check.extract(%gap, 1)
+}
+
+&test "register-count shifts use a tied accumulator and an independent count" {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_reg_shift") { ~width = 2 }
+	%op190shift198 = &try @program.validate(&s"\00\00\08\BE\21\02\C6\32\02\32\00\49")
+	&try @check.extract(%op190shift198, ~width)
+	%op190shift199 = &try @program.validate(&s"\00\00\08\BE\21\02\C7\32\02\32\00\49")
+	&try @check.extract(%op190shift199, ~width)
+	%op191shift198 = &try @program.validate(&s"\00\00\08\BF\12\02\C6\32\02\32\00\49")
+	&try @check.extract(%op191shift198, ~width)
+	%op191shift199 = &try @program.validate(&s"\00\00\08\BF\12\02\C7\32\02\32\00\49")
+	&try @check.extract(%op191shift199, ~width)
+	%op200shift208 = &try @program.validate(&s"\00\00\08\C8\21\02\D0\32\02\32\00\49")
+	&try @check.extract(%op200shift208, ~width)
+	%op200shift209 = &try @program.validate(&s"\00\00\08\C8\21\02\D1\32\02\32\00\49")
+	&try @check.extract(%op200shift209, ~width)
+	%op201shift208 = &try @program.validate(&s"\00\00\08\C9\12\02\D0\32\02\32\00\49")
+	&try @check.extract(%op201shift208, ~width)
+	%op201shift209 = &try @program.validate(&s"\00\00\08\C9\12\02\D1\32\02\32\00\49")
+	&try @check.extract(%op201shift209, ~width)
+	%untied = &try @program.validate(&s"\00\00\08\BE\31\02\C6\32\02\32\00\49")
+	&try @check.extract(%untied, 1)
+	%count = &try @program.validate(&s"\00\00\08\BE\12\02\C6\22\02\32\00\49")
+	&try @check.extract(%count, 1)
+	%reverse = &try @program.validate(&s"\00\00\08\BF\21\02\C6\32\02\32\00\49")
+	&try @check.extract(%reverse, 1)
+}
+
+&test "an immediate sum feeding a shift survives memory rebinding" {
+	%p = &try @program.validate(&s"\00\00\08\95\12\01\98\22\04\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = -2
+	~r: %Regions = zeroinitializer
+	~ram: %Memory = zeroinitializer
+	&try @compare.readonly(%p, ~m, ~ram)
+	~ram/regions = &addr(~r)
+	&try @compare.readonly(%p, ~m, ~ram)
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_full_shift") { ~width = 2 }
+	&try @check.width(~m, ~ram, 1, ~width)
+	~ram/regions = null
+	&try @compare.readonly(%p, ~m, ~ram)
+}
+
+&test "register updates use live strides after successful accesses across backend changes" {
+	~wire: [12 x i8] = c"\00\00\08\78\12\FF\C8\31\01\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: %Regions = zeroinitializer
+	~r/ro/base = 65536
+	~r/rw/base = 131072
+	~r/rw/size = 4096
+	~r/stack/base = 262144
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~stores: i32 = 1
+	~loads: i32 = 1
+	&cfg(define = "pvm_fusion_store_update") { ~stores = 2 }
+	&cfg(define = "pvm_fusion_load_update") { ~loads = 2 }
+	~op: i8 = 120
+	; Exercise all four stores and all seven load extensions in both operand orders.
+	&while icmp ule i8 ~op, 130 {
+		~wire[3] = ~op
+		~wire[7] = select i1 &(icmp ult i8 ~op, 124), i8 49, i8 19
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pass: i8 = 0
+		; Switch to standard regions and back without rebuilding the block.
+		&while icmp ult i8 ~pass, 3 {
+			%standard = icmp eq i8 ~pass, 1
+			~ram/regions = select i1 %standard, ptr &addr(~r), ptr null
+			%addr = select i1 %standard, i64 131072, i64 65536
+			%base = add i64 %addr, 4294967297
+			~seed: %Machine = @machine.init(0, 1000)
+			~seed/regs[0] = 4294901760
+			~seed/regs[1] = %base
+			~seed/regs[2] = -1
+			~seed/regs[3] = select i1 %standard, i64 23, i64 -17
+			; Each store starts with zero bytes and each load sees high bits set.
+			%store = icmp ult i8 ~op, 124
+			%x = &try @memory.store(~ram, %addr, 8, &(select i1 %store, i64 0, i64 -1))
+			~m: %Machine = ~seed
+			%exit = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %exit/reason, &Reason::Halt
+			&try icmp eq i64 ~m/regs[1], &(add i64 %base, ~seed/regs[3])
+			; Inspect memory before another invocation can repeat a store.
+			&if %store {
+				%width = shl i64 1, &(zext i8 &(sub i8 ~op, 120) to i64)
+				~v: i64 = 0
+				%read = &try @memory.load(~ram, %addr, 8, ~v)
+				&try icmp eq i64 ~v, &(lshr i64 -1, &(sub i64 64, &(mul i64 %width, 8)))
+			; Compare every load result and its original block debit.
+			} &else {
+				&try @compare.readonly(%p, ~seed, ~ram)
+			}
+			&try @check.width(~seed, ~ram, 1, &(select i1 %store, i32 ~stores, i32 ~loads))
+			&try @check.width(~seed, ~ram, 2, 1)
+			~pass = add i8 ~pass, 1
+		}
+		~op = add i8 ~op, 1
+	}
+}
+
+&test "register updates reject overwritten inputs and leave indexed loads intact" {
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	~m/regs[3] = 4
+	%base = &try @program.validate(&s"\00\00\08\82\11\00\C8\31\01\32\00\49")
+	@prepared.init(~s[0], %base)
+	&try @compare.readonly(%base, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	%stride = &try @program.validate(&s"\00\00\08\82\13\00\C8\31\01\32\00\49")
+	@prepared.init(~s[0], %stride)
+	&try @compare.readonly(%stride, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	%indexed = &try @program.validate(&s"\00\00\0B\82\12\00\C8\31\01\82\14\00\32\00\49\02")
+	@prepared.init(~s[0], %indexed)
+	&try @compare.readonly(%indexed, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	&try @check.width(~m, ~ram, 2, 2)
+}
+
+&test "a paid retry observes a changed stride and stores the original pointer before updating" {
+	%p = &try @program.validate(&s"\00\00\08\7B\11\00\C8\13\01\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	~m/regs[3] = 4
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/pc, 0
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[1], 65536
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m/gas = 0
+	~m/regs[3] = -12
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[1], 65524
+	~v: i64 = 0
+	%read = &try @memory.load(~ram, 65536, 8, ~v)
+	&try icmp eq i64 ~v, 65536
 }

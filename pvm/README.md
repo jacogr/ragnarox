@@ -855,6 +855,41 @@ The [selection rules](fusion-llvm.md) cover six independent experiments
 for indexed stores, literal consumers, multiply-add and logical extraction.
 All require the parent fusion define and are off by default.
 
+### Experimental field operations and pointer updates
+
+The [instruction tables](https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html)
+describe the source operations. These flags independently select adjacent
+PVM equivalents under `-Dpvm_fusion`. All are off by default. Like other
+prepared handlers, they keep the original debit, interrupt PCs and
+interior entries in both dispatch modes.
+
+| Extra define | Table | Eligible operations |
+| --- | ---: | --- |
+| `-Dpvm_fusion_shr_mask` | 31 | Logical right shift and immediate AND with a positive contiguous low mask. Both writes survive when destinations differ. |
+| `-Dpvm_fusion_insert_upper` | 31 | Keep the low N bits of the original destination, shift an independent source left N and OR the two results back into the destination. |
+| `-Dpvm_fusion_clear_low` | 31 | Logical right then left shift with equal nonzero counts, matching widths and an overwritten temporary. |
+| `-Dpvm_fusion_word_shift` | 34 | Word sum or difference followed by a word right shift with an immediate count. |
+| `-Dpvm_fusion_full_shift` | 34 | Full-width counterpart of the word rule. |
+| `-Dpvm_fusion_reg_shift` | 34 | Register sum or difference using the destination as accumulator, then a same-width right shift back into it by an independent register count. |
+| `-Dpvm_fusion_store_stride` | 19 | Extend post-increment stores to any signed immediate stride, including zero. |
+| `-Dpvm_fusion_load_update` | 18 | Indirect load then full register add updating its base. The load must preserve both inputs of the add. |
+| `-Dpvm_fusion_store_update` | 19 | Indirect store then full register add updating its base. The stored value can alias the pointer or stride. |
+
+Only raw immediate counts within the operand width qualify. Upper
+insertion requires N from 1 through 31 so the retained low mask fits a
+positive signed immediate. The shifted temporary remains observable.
+The existing second-byte rule retains its exact subset. A mask alone
+already clears or sets a field where its signed immediate is representable.
+An arbitrary shift and OR does not establish a field boundary.
+
+The arithmetic rules preserve the word or full result before each
+logical or arithmetic shift, including immediate-minus-register order.
+They do not infer rounding, packed field controls or multiplication.
+Each access keeps its displacement and width. A failed access suppresses
+the update. The original memory PC retries with live inputs and the paid
+block charge. An indexed load or enabled indexed store keeps its add. A preceding memory pair
+retains its earlier match.
+
 ### Experimental memory pairs
 
 With `-Dpvm_fusion`, add `-Dpvm_fusion_load_pair` for two indirect 64-bit
