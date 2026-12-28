@@ -12,9 +12,11 @@ import statistics
 import subprocess
 from pathlib import Path
 
+from bench_compiler import FUSION, fusion_enabled
+
 HERE = Path("verification/pvm")
 OUT = Path("build/verification/pvm/performance")
-SCHEMA = 5
+SCHEMA = 6
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
 X86_TARGET = "x86-64-v3"
@@ -84,7 +86,8 @@ def summary(data):
     # Report what the measured build requested, independent of the replay host.
     if "target" in data:
         lines.insert(3, target_label(data["target"]))
-    lines.insert(3, f"Ragnaröx `-{data['optimization']}`, PolkaVM locked release.")
+    setting = FUSION if data["pvm_fusion"] else "unfused"
+    lines.insert(3, f"Ragnaröx `-{data['optimization']} {setting}`, PolkaVM locked release.")
     lines.extend(rows(data))
     lines.extend(["", "### Compiled guests", ""])
     lines.extend(rows(data["guests"]))
@@ -171,7 +174,7 @@ def measure_suite(out, compiler, isa, optimization):
     # Reject dropped or duplicated workloads even if both engines agree.
     if len(cases) != 11 or len(set(cases)) != 11:
         raise ValueError("expected eleven distinct PVMBEN01 cases")
-    data = dict(schema=SCHEMA,
+    data = dict(schema=SCHEMA, pvm_fusion=fusion_enabled(),
                 revision=output("git", "rev-parse", "HEAD"),
                 dirty=bool(output("git", "status", "--porcelain")),
                 os=platform.system(), arch=platform.machine(), compiler=output(compiler, "--version"),
@@ -200,6 +203,11 @@ def measure_suite(out, compiler, isa, optimization):
     data["guests"] = guests.measure(compiler, HERE, out, data["polkavm"])
     data["bridges"] = {name: json.loads((out / f"{name}.json").read_text())
                        for name in ("perf", "guest")}
+    # Require the actual synthetic and guest compiler arguments to match the report.
+    for bridge in data["bridges"].values():
+        # Reject a missing, duplicated or unintended define.
+        if bridge["xllc"].count(FUSION) != int(data["pvm_fusion"]):
+            raise ValueError("inconsistent PVM fusion flags")
     text = summary(data)
     report.write_text(json.dumps(data, indent=2) + "\n")
     table.write_text(text)

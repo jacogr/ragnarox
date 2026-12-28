@@ -609,30 +609,23 @@ payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-By default each emitted operation handler executes one guest instruction.
-Arithmetic and a following branch have separate slots. Direct entry at the
-branch reads the current registers and pays for the containing block
-unless the machine already carries its charge.
+Project builds enable three prepared instruction patterns with
+`-Dpvm_fusion`. Omitting the define removes the preparation pass and
+all combined handlers. Use `make check PVM_FUSION=0` to exercise this
+single-instruction build. The checked interpreter and single-step API
+execute the original instructions in both builds.
 
-Call `@prepared.enable.pairs(owner)` after either initializer to opt in
-for that binding. Rebinding restores the unfused default. A late opt-in
-invalidates published blocks and links. Repeating the call is harmless.
-The [census](../verification/pvm/pairs/README.md) fixes the original
-register families. A shift may feed an add, subtract or another shift. A
-bitwise operation, including byte reversal, may feed a shift. In every
-case the second instruction must read the register written by the first.
-Both widths and immediate, reversed and register forms are eligible.
+Preparation scans each complete unpublished block once from the left.
+At each start it takes the longest match and skips the consumed slots.
+Only the first handler changes. All argument records, interior entries,
+gas charges and arena sizes stay intact. An omitted marker breaks
+adjacency. Arithmetic and a following branch retain separate handlers.
 
-Preparation scans a complete unpublished block from the left. All PCs
-and argument records remain in place. The first register handler
-receives the two opcode bytes in its fourth argument word. An immediate
-left shift feeding a register addition selects one of four direct
-handlers. Each width is independent. A word shift sign extends before a
-full add. A full left shift by 32 feeding a logical full right shift by
-32 writes the intermediate value and then the original low word, zero
-extended. Other eligible combinations use the general register
-equations. A caller entering the second operation sees its original
-handler. Neither the block charge nor the arena capacity changes.
+An immediate left shift feeding either operand of a register addition
+forms an address calculation. Both widths are independent. A word
+shift sign extends before a full add. If both inputs alias the shift
+destination, both read the newly written value. Entry at the add reads
+the live registers without executing the shift.
 
 A register add feeding the base of an indirect load can form an indexed
 load. Both add widths, all seven load forms and every signed offset are

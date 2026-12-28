@@ -14,7 +14,7 @@ import tempfile
 
 import bench
 from doom_init import LLVM, symbols
-from bench_compiler import flags
+from bench_compiler import FUSION, flags, fusion_enabled
 
 OUT = Path("build/verification/pvm/linked")
 COMPILER = Path("build/xllc")
@@ -44,13 +44,17 @@ def text_section(path, scratch):
     return raw.read_bytes()
 
 
-def companion(source, scratch, clang_flags=()):
+def companion(source, scratch, clang_flags=(), *, fusion=None):
     """Recover local labels from the same uninstrumented bridge used for timing."""
     bridge = bench.HERE / f"{source}.xlls"
     imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
     # Only the guest bridge imports the libc bindings.
     if source == "guest":
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    # Expand with the same definitions as the measured object.
+    enabled = fusion_enabled() if fusion is None else fusion
+    if enabled:
+        imports.append(FUSION)
     ir, named = scratch / "bridge.ll", scratch / "named.o"
     subprocess.run([COMPILER, "expand", bridge, *imports, "-o", ir], check=True)
     subprocess.run([LLVM / "clang", "-O3", *clang_flags, "-Wa,-L", "-c", ir, "-o", named], check=True)
@@ -175,7 +179,7 @@ def main():
     folder = bench.OUT
     results = folder / "results.json"
     data = json.loads(results.read_text())
-    expected = dict(revision=revision, dirty=False, schema=bench.SCHEMA, os="Linux", arch="x86_64",
+    expected = dict(revision=revision, dirty=False, pvm_fusion=fusion_enabled(), schema=bench.SCHEMA, os="Linux", arch="x86_64",
                     target=bench.target_info(bench.X86_TARGET), optimization="O3",
                     cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
                     run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))

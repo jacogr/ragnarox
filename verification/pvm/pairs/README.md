@@ -7,7 +7,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 Run on merged `master` from the repository root with the
 [benchmark prerequisites](../PERFORMANCE.md). The diagnostic uses the
-gas-metered interpreter. Only the diagnostic copy retains `unlikely`
+gas-metered interpreter with `PVM_FUSION=0` regardless of the project
+default. Only the diagnostic copy retains `unlikely`
 after metering so every original instruction has a dispatch site. The reference for the experiment is `7edad93`. Reproduce the
 selection at the revision recorded in the report.
 
