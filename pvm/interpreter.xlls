@@ -591,6 +591,42 @@ define private void @thread.mode(&ref %Thread ~t) {
 						&continue
 					}
 				}
+				&cfg(define = "pvm_fusion_load_word_pair") {
+					%wl.op = ~t/program[0]/frame/code/data[%pc]
+					; Post-increment handlers have already rebound. Skip ordinary word loads and suffixes.
+					&if icmp ult i8 &(sub i8 %wl.op, 128), 2 {
+						%wl.scalar = @scalar.handler(%wl.op, &(xor i1 %standard, true))
+						; A published pair always retains its original second record.
+						&if icmp ne ptr ~t/table/handlers[~pos], %wl.scalar {
+							%wl.next = add i64 ~pos, 1
+							%wl.pc = zext i32 ~t/table/entries[%wl.next]/pc to i64
+							%wl.second = ~t/program[0]/frame/code/data[%wl.pc]
+							%wl.up = icmp slt i32 ~t/table/hot[~pos]/a3, ~t/table/hot[%wl.next]/a3
+							~t/table/handlers[~pos] = @loadwords.select(%wl.op, %wl.second, %wl.up, %standard)
+							~pos = add i64 ~pos, 1
+							&continue
+						}
+					}
+				}
+				&cfg(define = "pvm_fusion_store_word_pair") {
+					%ws.old = ~t/table/handlers[~pos]
+					; Retain the ascending word store order on the new backend.
+					&if or i1 &(icmp eq ptr %ws.old, @thread.storewords.dynamic.up),
+							&(icmp eq ptr %ws.old, @thread.storewords.region.up) {
+						~t/table/handlers[~pos] = select i1 %standard,
+							ptr @thread.storewords.region.up, ptr @thread.storewords.dynamic.up
+						~pos = add i64 ~pos, 1
+						&continue
+					}
+					; Retain the descending word store order on the new backend.
+					&if or i1 &(icmp eq ptr %ws.old, @thread.storewords.dynamic.down),
+							&(icmp eq ptr %ws.old, @thread.storewords.region.down) {
+						~t/table/handlers[~pos] = select i1 %standard,
+							ptr @thread.storewords.region.down, ptr @thread.storewords.dynamic.down
+						~pos = add i64 ~pos, 1
+						&continue
+					}
+				}
 				&cfg(define = "pvm_fusion_load_pair") {
 					%load.old = ~t/table/handlers[~pos]
 					; Retain the ascending load order on the new backend.
@@ -1180,6 +1216,37 @@ define private i1 @fusion.load(&const %Program ~p, &ref %Table ~table, i64 %sum,
 	&ret icmp eq i32 ~table/hot[%sum]/a0, ~table/hot[%load]/a2
 }
 
+&cfg(define = "pvm_fusion_load_word_pair") {
+; Bind both extension policies and the access order before dispatch.
+define private %Handler @loadwords.select(i8 %a, i8 %b, i1 %up, i1 %region) {
+	; Read the unsigned first word before the unsigned second word.
+	&if and i1 &(icmp eq i8 %a, 128), &(icmp eq i8 %b, 128) {
+		%uu.up = select i1 %region, ptr @thread.loadwords.uu.region.up, ptr @thread.loadwords.uu.dynamic.up
+		%uu.down = select i1 %region, ptr @thread.loadwords.uu.region.down, ptr @thread.loadwords.uu.dynamic.down
+		&ret select i1 %up, ptr %uu.up, ptr %uu.down
+	}
+	; Read the unsigned first word before the signed second word.
+	&if and i1 &(icmp eq i8 %a, 128), &(icmp eq i8 %b, 129) {
+		%us.up = select i1 %region, ptr @thread.loadwords.us.region.up, ptr @thread.loadwords.us.dynamic.up
+		%us.down = select i1 %region, ptr @thread.loadwords.us.region.down, ptr @thread.loadwords.us.dynamic.down
+		&ret select i1 %up, ptr %us.up, ptr %us.down
+	}
+	; Read the signed first word before the unsigned second word.
+	&if and i1 &(icmp eq i8 %a, 129), &(icmp eq i8 %b, 128) {
+		%su.up = select i1 %region, ptr @thread.loadwords.su.region.up, ptr @thread.loadwords.su.dynamic.up
+		%su.down = select i1 %region, ptr @thread.loadwords.su.region.down, ptr @thread.loadwords.su.dynamic.down
+		&ret select i1 %up, ptr %su.up, ptr %su.down
+	}
+	; Read the signed first word before the signed second word.
+	&if and i1 &(icmp eq i8 %a, 129), &(icmp eq i8 %b, 129) {
+		%ss.up = select i1 %region, ptr @thread.loadwords.ss.region.up, ptr @thread.loadwords.ss.dynamic.up
+		%ss.down = select i1 %region, ptr @thread.loadwords.ss.region.down, ptr @thread.loadwords.ss.dynamic.down
+		&ret select i1 %up, ptr %ss.up, ptr %ss.down
+	}
+	unreachable
+}
+}
+
 ; Adjacent, same-destination patterns from the decode list and FusionDecoder
 ; (lines 87–459 and 507–533). Follow destToRs1 for the shifted word even
 ; where the examples name the original source again.
@@ -1315,6 +1382,58 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 						&continue
 					}
 				}
+			}
+		}
+		; Contiguous fields through one base, adapted to signed offsets in both orders.
+		; Riatti section 3.2.5, Figure 32. Singh et al., MICRO 2022, Table I.
+		; https://hdl.handle.net/2117/425653
+		; https://doi.org/10.1109/MICRO56248.2022.00026
+		&cfg(define = "pvm_fusion_load_word_pair") {
+			; Consider only indirect word loads.
+			&if icmp ult i8 &(sub i8 %op, 128), 2 {
+				%wl.pc = ~table/entries[%j]/pc
+				; An omitted marker separates the two accesses.
+				&if icmp ne i32 ~table/entries[%i]/next, %wl.pc { &continue }
+				%wl.second = ~p/frame/code/data[&(zext i32 %wl.pc to i64)]
+				; Require another word load of the same width.
+				&if icmp uge i8 &(sub i8 %wl.second, 128), 2 { &continue }
+				%wl.base = ~table/hot[%i]/a2
+				; Both displacements must use the same live base.
+				&if icmp ne i32 %wl.base, ~table/hot[%j]/a2 { &continue }
+				; A first write to the base would redirect the second load.
+				&if icmp eq i32 %wl.base, ~table/hot[%i]/a1 { &continue }
+				%wl.x = sext i32 ~table/hot[%i]/a3 to i64
+				%wl.y = sext i32 ~table/hot[%j]/a3 to i64
+				%wl.gap = sub i64 %wl.y, %wl.x
+				; Compare signed displacements without wrapping the difference.
+				&if and i1 &(icmp ne i64 %wl.gap, 4), &(icmp ne i64 %wl.gap, -4) { &continue }
+				~table/handlers[%i] = @loadwords.select(%op, %wl.second, &(icmp eq i64 %wl.gap, 4), ~table/standard[0])
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_store_word_pair") {
+			; Consider only indirect word stores.
+			&if icmp eq i8 %op, 122 {
+				%ws.pc = ~table/entries[%j]/pc
+				; An omitted marker separates the two accesses.
+				&if icmp ne i32 ~table/entries[%i]/next, %ws.pc { &continue }
+				%ws.second = ~p/frame/code/data[&(zext i32 %ws.pc to i64)]
+				; Require another word store of the same width.
+				&if icmp ne i8 %ws.second, 122 { &continue }
+				%ws.base = ~table/hot[%i]/a2
+				; Both displacements must use the same live base.
+				&if icmp ne i32 %ws.base, ~table/hot[%j]/a2 { &continue }
+				%ws.x = sext i32 ~table/hot[%i]/a3 to i64
+				%ws.y = sext i32 ~table/hot[%j]/a3 to i64
+				%ws.gap = sub i64 %ws.y, %ws.x
+				; Compare signed displacements without wrapping the difference.
+				&if and i1 &(icmp ne i64 %ws.gap, 4), &(icmp ne i64 %ws.gap, -4) { &continue }
+				%ws.up = select i1 ~table/standard[0], ptr @thread.storewords.region.up, ptr @thread.storewords.dynamic.up
+				%ws.down = select i1 ~table/standard[0], ptr @thread.storewords.region.down, ptr @thread.storewords.dynamic.down
+				~table/handlers[%i] = select i1 &(icmp eq i64 %ws.gap, 4), ptr %ws.up, ptr %ws.down
+				~at = add i64 %i, 2
+				&continue
 			}
 		}
 		; Singh et al., MICRO 2022, Table I, https://doi.org/10.1109/MICRO56248.2022.00026
@@ -3284,6 +3403,255 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 }
 
 &cfg(define = "pvm_fusion") {
+&cfg(define = "pvm_fusion_load_word_pair") {
+; Preserve both original fault PCs and stop before the second load on failure.
+define private %Target @loadwords.slow(&ref %Thread ~t, %Target %pos, i1 %standard, i64 %a, i64 %b) noinline cold {
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 %a, i1 %standard)
+	; Only a successful first access advances by one.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	&ret call i32 @thread.access(ptr &addr(~t), i32 %next, i64 %b, i1 %standard)
+}
+
+; Both fields are accessible. Extend each independently, with the last write winning.
+define private %Target @loadwords.commit(&ref %Thread ~t, %Target %pos, ptr(&const i8) %src,
+		i64 %first, i64 %a, i64 %b) alwaysinline {
+	%i = zext i32 %pos to i64
+	%j = add i64 %i, 1
+	~x: i64
+	~y: i64
+	@memory.load.field(&addr(%src[%first]), 4, ~x)
+	@memory.load.field(&addr(%src[&(xor i64 %first, 4)]), 4, ~y)
+	~t/machine/regs[&(zext i32 ~t/table/hot[%i]/a1 to i64)] = @scalar.extend(~x, 4, &(icmp eq i64 %a, 129))
+	~t/machine/regs[&(zext i32 ~t/table/hot[%j]/a1 to i64)] = @scalar.extend(~y, 4, &(icmp eq i64 %b, 129))
+	&ret add i32 %pos, 2
+}
+
+; The low offset is chosen at preparation. Reduce to the guest address before the span test.
+define private %Target @loadwords.shared(&ref %Thread ~t, %Target %pos, i1 %standard, i64 %first, i64 %a, i64 %b) alwaysinline {
+	%i = zext i32 %pos to i64
+	%base = zext i32 ~t/table/hot[%i]/a2 to i64
+	%delta = sext i32 ~t/table/hot[%i]/a3 to i64
+	%low = sub i64 &(add i64 ~t/machine/regs[%base], %delta), %first
+	%addr = and i64 %low, 4294967295
+	%at = and i64 %addr, 4095
+	; Both fields must fit on one page, including at the end of guest memory.
+	&if icmp ule i64 %at, 4088 {
+		; Only an already resident span can bypass scalar completion.
+		&if %standard {
+			; Partial RO padding still needs the ordinary reader.
+			&if %src = @memory.readable(~t/regions[0], %addr, 8) {
+				&ret call i32 @loadwords.commit(ptr &addr(~t), i32 %pos, ptr %src, i64 %first, i64 %a, i64 %b)
+			}
+		} &else {
+			; Dynamic pages share one permission check for the full span.
+			%pagebase = and i64 %addr, 4294963200
+			; The scalar path reports protected low addresses in guest order.
+			&if icmp uge i64 %pagebase, 65536 {
+				; The live page must permit both accesses.
+				&if %page = @memory.page(~t/ram[0], %pagebase, false) {
+					&ret call i32 @loadwords.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first, i64 %a, i64 %b)
+				}
+			}
+		}
+	}
+	; A miss can require ordered page checks, padding or growth.
+	&ret call i32 @loadwords.slow(ptr &addr(~t), i32 %pos, i1 %standard, i64 %a, i64 %b)
+}
+
+; Load two unsigned words in ascending order on dynamic pages.
+define private %Target @thread.loadwords.uu.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0, i64 128, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two unsigned words in descending order on dynamic pages.
+define private %Target @thread.loadwords.uu.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 4, i64 128, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two unsigned words in ascending order on standard regions.
+define private %Target @thread.loadwords.uu.region.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0, i64 128, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two unsigned words in descending order on standard regions.
+define private %Target @thread.loadwords.uu.region.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 4, i64 128, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load an unsigned word then a signed word in ascending order on dynamic pages.
+define private %Target @thread.loadwords.us.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0, i64 128, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load an unsigned word then a signed word in descending order on dynamic pages.
+define private %Target @thread.loadwords.us.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 4, i64 128, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load an unsigned word then a signed word in ascending order on standard regions.
+define private %Target @thread.loadwords.us.region.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0, i64 128, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load an unsigned word then a signed word in descending order on standard regions.
+define private %Target @thread.loadwords.us.region.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 4, i64 128, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load a signed word then an unsigned word in ascending order on dynamic pages.
+define private %Target @thread.loadwords.su.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0, i64 129, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load a signed word then an unsigned word in descending order on dynamic pages.
+define private %Target @thread.loadwords.su.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 4, i64 129, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load a signed word then an unsigned word in ascending order on standard regions.
+define private %Target @thread.loadwords.su.region.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0, i64 129, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load a signed word then an unsigned word in descending order on standard regions.
+define private %Target @thread.loadwords.su.region.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 4, i64 129, i64 128)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two signed words in ascending order on dynamic pages.
+define private %Target @thread.loadwords.ss.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0, i64 129, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two signed words in descending order on dynamic pages.
+define private %Target @thread.loadwords.ss.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 4, i64 129, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two signed words in ascending order on standard regions.
+define private %Target @thread.loadwords.ss.region.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0, i64 129, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Load two signed words in descending order on standard regions.
+define private %Target @thread.loadwords.ss.region.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @loadwords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 4, i64 129, i64 129)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+}
+
+&cfg(define = "pvm_fusion_store_word_pair") {
+; Preserve both original fault PCs and stop before the second store on failure.
+define private %Target @storewords.slow(&ref %Thread ~t, %Target %pos, i1 %standard) noinline cold {
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 122, i1 %standard)
+	; Only a successful first access advances by one.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	&ret call i32 @thread.access(ptr &addr(~t), i32 %next, i64 122, i1 %standard)
+}
+
+; Narrow both live sources only after the whole span has write permission.
+define private %Target @storewords.commit(&ref %Thread ~t, %Target %pos, ptr(i8) %dst, i64 %first) alwaysinline {
+	%i = zext i32 %pos to i64
+	%j = add i64 %i, 1
+	%a = zext i32 ~t/table/hot[%i]/a1 to i64
+	%b = zext i32 ~t/table/hot[%j]/a1 to i64
+	@memory.store.field(&addr(%dst[%first]), 4, ~t/machine/regs[%a])
+	@memory.store.field(&addr(%dst[&(xor i64 %first, 4)]), 4, ~t/machine/regs[%b])
+	&ret add i32 %pos, 2
+}
+
+; The low offset is chosen at preparation. Reduce to the guest address before the span test.
+define private %Target @storewords.shared(&ref %Thread ~t, %Target %pos, i1 %standard, i64 %first) alwaysinline {
+	%i = zext i32 %pos to i64
+	%base = zext i32 ~t/table/hot[%i]/a2 to i64
+	%delta = sext i32 ~t/table/hot[%i]/a3 to i64
+	%low = sub i64 &(add i64 ~t/machine/regs[%base], %delta), %first
+	%addr = and i64 %low, 4294967295
+	%at = and i64 %addr, 4095
+	; Both fields must fit on one page, including at the end of guest memory.
+	&if icmp ule i64 %at, 4088 {
+		; Only an already resident span can bypass scalar completion.
+		&if %standard {
+			; Never grow a region before the first store has succeeded.
+			&if %dst = @memory.resident(~t/regions[0], %addr, 8) {
+				&ret call i32 @storewords.commit(ptr &addr(~t), i32 %pos, ptr %dst, i64 %first)
+			}
+		} &else {
+			; Dynamic pages share one permission check for the full span.
+			%pagebase = and i64 %addr, 4294963200
+			; The scalar path reports protected low addresses in guest order.
+			&if icmp uge i64 %pagebase, 65536 {
+				; The live page must permit both accesses.
+				&if %page = @memory.page(~t/ram[0], %pagebase, true) {
+					&ret call i32 @storewords.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first)
+				}
+			}
+		}
+	}
+	; A miss can require ordered page checks, padding or growth.
+	&ret call i32 @storewords.slow(ptr &addr(~t), i32 %pos, i1 %standard)
+}
+
+; Store two words in ascending order on dynamic pages.
+define private %Target @thread.storewords.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @storewords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Store two words in descending order on dynamic pages.
+define private %Target @thread.storewords.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @storewords.shared(ptr &addr(~t), i32 %pos, i1 false, i64 4)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Store two words in ascending order on standard regions.
+define private %Target @thread.storewords.region.up(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @storewords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Store two words in descending order on standard regions.
+define private %Target @thread.storewords.region.down(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @storewords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 4)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+}
+
 &cfg(define = "pvm_fusion_load_pair") {
 ; Retry scalar accesses in guest order on the paid block, preserving each fault PC.
 define private %Target @loadpair.slow.dynamic(&ref %Thread ~t, %Target %pos) noinline cold {

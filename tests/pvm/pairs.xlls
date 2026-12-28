@@ -1424,3 +1424,270 @@ define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
 	%bit = &try @program.validate(&s"\00\00\0B\84\12\01\BE\23\02\82\24\00\32\00\49\02")
 	&try @check.index.priority(%bit, ~ram)
 }
+
+&test "word loads extend independently across page splits and backend changes" {
+	~wire: [12 x i8] = c"\00\00\08\80\12\00\80\11\04\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_load_word_pair") { ~width = 2 }
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~i: i64 = 0
+	; Every possible word is negative when interpreted as signed.
+	&while icmp ult i64 ~i, 24 {
+		%x = &try @memory.store(~ram, &(add i64 69620, ~i), 1, &(add i64 128, ~i))
+		~i = add i64 ~i, 1
+	}
+	~r: %Regions = zeroinitializer
+	~r/rw/base = 131072
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"\01\02\03\84\05\06\07\88\09\0A\0B\8C"
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	~k: i8 = 0
+	; Select both signs and both field orders. The second load may replace the base.
+	&while icmp ult i8 ~k, 8 {
+		~wire[3] = or i8 128, &(and i8 ~k, 1)
+		~wire[6] = or i8 128, &(and i8 &(lshr i8 ~k, 1), 1)
+		~wire[5] = and i8 ~k, 4
+		~wire[8] = sub i8 4, ~wire[5]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~i = 0
+		; Alternate resident words, every page split and read-only padding.
+		&while icmp ult i64 ~i, 13 {
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~m/regs[1] = add i64 4295036916, ~i
+			&try @compare.readonly(%p, ~m, ~ram)
+			&try @check.width(~m, ~ram, 1, ~width)
+			~m/regs[1] = add i64 65536, ~i
+			&try @compare.readonly(%p, ~m, ~standard)
+			&try @check.width(~m, ~standard, 1, ~width)
+			&try @check.width(~m, ~standard, 2, 1)
+			~i = add i64 ~i, 1
+		}
+		~k = add i8 ~k, 1
+	}
+}
+
+&test "a mixed word pair retries only the second load into a repeated destination" {
+	%p = &try @program.validate(&s"\00\00\08\81\12\FC\80\12\00\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 69628, 4, 4294967295)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 69632
+	&try @compare.readonly(%p, ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[2], -1
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%y = &try @memory.store(~ram, 69632, 4, 2147483648)
+	; Enter the load again using the live base and its original unsigned extension.
+	~m/gas = 0
+	%stop = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %stop/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[2], 2147483648
+	~m = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 69632
+	&try @compare.readonly(%p, ~m, ~ram)
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_load_word_pair") { ~width = 2 }
+	&try @check.width(~m, ~ram, 1, ~width)
+	; Move the same pair fully onto the page to exercise ordered resident writes.
+	~m/regs[1] = 69628
+	&try @compare.readonly(%p, ~m, ~ram)
+}
+
+&test "word pairs reject a changed base, omitted markers, mismatched widths and displacements" {
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65536, 4, 65544)
+	%y = &try @memory.store(~ram, 65548, 4, 123)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	~m/regs[2] = 65536
+	%base = &try @program.validate(&s"\00\00\08\80\11\00\81\13\04\32\00\49")
+	@prepared.init(~s[0], %base)
+	&try @compare.readonly(%base, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	%gap = &try @program.validate(&s"\00\00\09\80\12\00\02\81\13\04\32\00\99\00")
+	@prepared.init(~s[0], %gap)
+	&try @compare.readonly(%gap, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	%wide = &try @program.validate(&s"\00\00\08\80\12\00\82\13\04\32\00\49")
+	@prepared.init(~s[0], %wide)
+	&try @compare.readonly(%wide, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	%other = &try @program.validate(&s"\00\00\08\7A\12\00\7A\23\04\32\00\49")
+	@prepared.init(~s[0], %other)
+	~actual: %Machine = ~m
+	%halt = @prepared.run(~s[0], ~actual, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try @check.width(~m, ~ram, 1, 1)
+	; A signed gap of five leaves one intervening byte.
+	%far = &try @program.validate(&s"\00\00\08\81\12\FE\80\13\03\32\00\49")
+	@prepared.init(~s[0], %far)
+	~m/regs[1] = 65540
+	&try @compare.readonly(%far, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	%marker = &try @program.validate(&s"\00\00\09\7A\12\00\02\7A\13\04\32\00\99\00")
+	@prepared.init(~s[0], %marker)
+	~actual = ~m
+	%stop = @prepared.run(~s[0], ~actual, ~ram)
+	&try icmp eq i8 %stop/reason, &Reason::Halt
+	&try @check.width(~m, ~ram, 1, 1)
+}
+
+&test "word stores preserve a first write on denial and retry only the paid suffix" {
+	%p = &try @program.validate(&s"\00\00\08\7A\12\00\7A\13\04\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 69628
+	~m/regs[2] = 4294967337
+	~m/regs[3] = -1
+	~empty: %Machine = ~m
+	~empty/gas = 0
+	%low = @prepared.run(~s[0], ~empty, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	~v: i64 = 0
+	%before = &try @memory.load(~ram, 69628, 8, ~v)
+	&try icmp eq i64 ~v, 0
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	%first = &try @memory.load(~ram, 69628, 8, ~v)
+	&try icmp eq i64 ~v, 41
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~m/gas = 0
+	~m/regs[2] = 99
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	%after = &try @memory.load(~ram, 69628, 8, ~v)
+	&try icmp eq i64 ~v, u0xFFFFFFFF00000029
+}
+
+&test "word stores use live low halves on dynamic, growing and resident spans" {
+	~wire: [12 x i8] = c"\00\00\08\7A\11\00\7A\13\04\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_store_word_pair") { ~width = 2 }
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~r: %Regions = zeroinitializer
+	~r/rw/size = 8192
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/rw/base = 131072
+	~pool: [8192 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 8192)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	~k: i8 = 0
+	; Repeat with the base itself as the high field.
+	&while icmp ult i8 ~k, 2 {
+		~wire[5] = mul i8 ~k, 4
+		~wire[8] = sub i8 4, ~wire[5]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~i: i64 = 69623
+		; Compare both backends across all seven splits of the eight-byte span.
+		&while icmp ult i64 ~i, 69634 {
+			~seed: %Machine = @machine.init(0, 1000)
+			~seed/regs[0] = 4294901760
+			~seed/regs[1] = add i64 4294967296, ~i
+			~seed/regs[3] = u0x1234567887654321
+			~m: %Machine = ~seed
+			%halt = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %halt/reason, &Reason::Halt
+			~v: i64 = 0
+			%first = add i64 ~i, &(zext i8 ~wire[5] to i64)
+			%last = add i64 ~i, &(zext i8 ~wire[8] to i64)
+			%a = &try @memory.load(~ram, %first, 4, ~v)
+			&try icmp eq i64 ~v, ~i
+			%b = &try @memory.load(~ram, %last, 4, ~v)
+			&try icmp eq i64 ~v, 2271560481
+			&try @check.width(~seed, ~ram, 1, ~width)
+			~seed/regs[1] = add i64 ~seed/regs[1], 65536
+			~m = ~seed
+			%stop = @prepared.run(~s[0], ~m, ~standard)
+			&try icmp eq i8 %stop/reason, &Reason::Halt
+			%c = &try @memory.load(~standard, &(add i64 %first, 65536), 4, ~v)
+			&try icmp eq i64 ~v, &(add i64 ~i, 65536)
+			%d = &try @memory.load(~standard, &(add i64 %last, 65536), 4, ~v)
+			&try icmp eq i64 ~v, 2271560481
+			&try @check.width(~seed, ~standard, 1, ~width)
+			&try @check.width(~seed, ~standard, 2, 1)
+			~i = add i64 ~i, 1
+		}
+		~k = add i8 ~k, 1
+	}
+}
+
+&test "a wrapped word obeys guest fault order for both store directions and mixed loads" {
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[1] = 4294967292
+	~seed/regs[2] = -1
+	~seed/regs[3] = 77
+	; The high field wraps to zero and panics before the low store.
+	%down = &try @program.validate(&s"\00\00\08\7A\12\04\7A\13\00\32\00\49")
+	@prepared.init(~s[0], %down)
+	~m: %Machine = ~seed
+	%first = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %first/reason, &Reason::Panic
+	&try icmp eq i64 %first/pc, 0
+	~v: i64 = 0
+	%before = &try @memory.load(~ram, 4294967292, 4, ~v)
+	&try icmp eq i64 ~v, 0
+	; Ascending order commits the low store before the same panic.
+	%up = &try @program.validate(&s"\00\00\08\7A\12\00\7A\13\04\32\00\49")
+	@prepared.init(~s[0], %up)
+	~m = ~seed
+	%last = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %last/reason, &Reason::Panic
+	; Panic clears the public PC even when the first store committed.
+	&try icmp eq i64 %last/pc, 0
+	%after = &try @memory.load(~ram, 4294967292, 4, ~v)
+	&try icmp eq i64 ~v, 4294967295
+	%loads = &try @program.validate(&s"\00\00\08\80\12\00\81\13\04\32\00\49")
+	@prepared.init(~s[0], %loads)
+	&try @compare.readonly(%loads, ~seed, ~ram)
+	%panic = @prepared.run(~s[0], ~seed, ~ram)
+	&try icmp eq i8 %panic/reason, &Reason::Panic
+	&try icmp eq i64 ~seed/regs[2], 4294967295
+	&try icmp eq i64 ~seed/regs[3], 77
+}
