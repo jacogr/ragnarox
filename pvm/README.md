@@ -268,15 +268,22 @@ The [compiled guest bridge](../verification/pvm/guest.xlls) uses a separate
 RO, RW and stack ranges separated by guards. Reset borrows immutable module
 data and a disjoint mutable buffer large enough for RW and stack. Both stay
 live through the last capture. Writes initialize a growing RW prefix or
-stack suffix. Reads of untouched bytes use the original data and zero
-padding. Memory operations check the complete field, including accesses
+stack suffix. RW grows to the next page boundary. Following
+[PolkaVM stack growth](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L490-L540),
+a stack write makes a power-of-two suffix resident, at least one page
+and capped at the mapped stack size. The caller's fixed buffer keeps the
+previous suffix in place. Only newly resident bytes need zeroing.
+Reads of untouched bytes use the original data and zero padding.
+Memory operations check the complete field, including accesses
 that span an internal page boundary. Page remapping is invalid in this mode.
 The public Gray Paper program initializer continues to use ordinary pages.
 
 Scalar instructions carry their selected field width through the checked
-memory operation. A complete field inside the RO source, resident RW
-prefix or resident stack suffix uses the same unaligned little-endian
-transfer as a single page. Padding, partial residency, growth and region
+memory operation. Direct accesses check the resident stack base first,
+then RW and, for loads, RO. An empty resident suffix may start at 2³², so this
+comparison uses a wide address. A complete field inside the RO source,
+resident RW prefix or resident stack suffix uses the same unaligned
+little-endian transfer as a single page. Padding, partial residency, growth and region
 edges use the general checked region routines. The interpreter reads the
 current memory descriptor on each access, including after a host reply.
 Prepared handlers share address, payload, width and extension rules with
