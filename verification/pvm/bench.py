@@ -87,6 +87,7 @@ def summary(data):
     if "target" in data:
         lines.insert(3, target_label(data["target"]))
     setting = FUSION if data["pvm_fusion"] else "unfused"
+    # Old shared-loop reports predate the optional tail field.
     if data.get("pvm_tail"):
         setting += " " + TAIL
     lines.insert(3, f"Ragnaröx `-{data['optimization']} {setting}`, PolkaVM locked release.")
@@ -210,6 +211,7 @@ def measure_suite(out, compiler, isa, optimization):
         # Reject a missing, duplicated or unintended define.
         if bridge["xllc"].count(FUSION) != int(data["pvm_fusion"]):
             raise ValueError("inconsistent PVM fusion flags")
+        # Match the selected dispatch mode in both bridges.
         if bridge["xllc"].count(TAIL) != int(data["pvm_tail"]):
             raise ValueError("inconsistent PVM tail flags")
     text = summary(data)

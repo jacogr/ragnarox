@@ -18,6 +18,7 @@ TAIL = "-Dpvm_tail"
 def tail_enabled():
     """Match the native wrapper's opt-in tail dispatch."""
     value = os.environ.get("PVM_TAIL", "0")
+    # A misspelled dispatch mode would invalidate the comparison.
     if value not in ("0", "1"):
         raise ValueError("PVM_TAIL must be 0 or 1")
     return value == "1"
@@ -49,6 +50,7 @@ def main():
     # Match the checked bridge and the timed object.
     if fusion_enabled():
         args.append(FUSION)
+    # Only the opt-in pass replaces shared dispatch.
     if tail_enabled():
         args.append(TAIL)
     # The archived guest builder still supplies -O2. Replace its flag in place.
