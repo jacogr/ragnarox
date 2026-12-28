@@ -628,8 +628,8 @@ bitwise operation, including byte reversal, may feed a shift. In every
 case the second instruction must read the register written by the first.
 Both widths and immediate, reversed and register forms are eligible.
 
-Preparation scans a complete unpublished block from the left. Both PCs
-and both argument records remain in place. The first register handler
+Preparation scans a complete unpublished block from the left. All PCs
+and argument records remain in place. The first register handler
 receives the two opcode bytes in its fourth argument word. An immediate
 left shift feeding a register addition selects one of four direct
 handlers. Each width is independent. A word shift sign extends before a
@@ -650,6 +650,19 @@ completion. The load uses its own PC and memory backend. A fault leaves
 the sum visible, even when the load destination aliases the base.
 Resumption enters the load with live registers and the block already
 paid. No match crosses a marker, host call or control transfer.
+
+An immediate left shift feeding a register add can extend to a scaled
+load when the next instruction loads through the sum. Preparation takes
+the longest legal match at the current start. A shorter pair remains
+when the load is independent or separated by a marker. An earlier pair
+still takes priority over an overlapping match starting later.
+
+A scaled load commits the shift and sum in order, admitting each
+following attempt separately. Entry at the add skips the shift. Entry
+at the load skips both arithmetic operations. A fault at the load keeps
+all preceding writes. The load uses the same prepared handler as an
+indexed load. Completing the triple saves one additional outer dispatch
+over the address pair.
 
 On a miss, prepare the containing basic block from its first instruction
 through its terminator. A host call stays in that block. Publish the

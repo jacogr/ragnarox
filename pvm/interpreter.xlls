@@ -1101,13 +1101,47 @@ define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
 	&ret true
 }
 
+; Extend a bound effective address only if the third original instruction
+; is an adjacent load through that sum. Both interior handlers stay intact.
+define private i1 @pair.scale(&const %Program ~p, &ref %Table ~table, i64 %i, i64 %end) {
+	%tags = ~table/hot[%i]/a3
+	%shift = trunc i32 %tags to i8
+	; Indexed sums have no shift tag and cannot start another match.
+	&try or i1 &(icmp eq i8 %shift, 138), &(icmp eq i8 %shift, 151)
+	%j = add i64 %i, 1
+	%k = add i64 %i, 2
+	; Never inspect the following block or an unreserved slot.
+	&try icmp ult i64 %k, %end
+	%pc = ~table/entries[%k]/pc
+	; A gas-only marker between addition and load breaks the sequence.
+	&try icmp eq i32 ~table/entries[%j]/next, %pc
+	%sum = trunc i32 &(lshr i32 %tags, 8) to i8
+	%load = ~p/frame/code/data[&(zext i32 %pc to i64)]
+	&try @pair.indexed(%sum, %load, ~table/hot[%j]/a0, ~table/hot[%k]/a2)
+	%word = icmp eq i8 %sum, 190
+	; Choose the two arithmetic widths independently during preparation.
+	&if icmp eq i8 %shift, 138 {
+		~table/handlers[%i] = select i1 %word, ptr @thread.scaled.ww, ptr @thread.scaled.wf
+	} &else {
+		; Full-width shifts feed either a truncated or a full sum.
+		~table/handlers[%i] = select i1 %word, ptr @thread.scaled.fw, ptr @thread.scaled.ff
+	}
+	&ret true
+}
+
 ; Pack from the left within one fully reserved but unpublished block.
 define private void @pair.prepare(&const %Program ~p, &ref %Table ~table, i64 %first, i64 %end) {
 	~i: i64 = %first
 	; The terminator can never begin a pair.
 	&while icmp ult i64 &(add i64 ~i, 1), %end {
-		%bound = @pair.bind(~p, ~table, ~i)
-		~i = add i64 ~i, &(select i1 %bound, i64 2, i64 1)
+		; Prefer the longest legal match at this start.
+		&if @pair.bind(~p, ~table, ~i) {
+			%scaled = @pair.scale(~p, ~table, ~i, %end)
+			~i = add i64 ~i, &(select i1 %scaled, i64 3, i64 2)
+		} &else {
+			; The next slot remains eligible to start its own match.
+			~i = add i64 ~i, 1
+		}
 	}
 	&ret
 }
@@ -2400,31 +2434,54 @@ define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
 
 ; Constant opcode arguments specialize the shared equations. Reload the
 ; second operands after the first write, including when both inputs alias.
-define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right) alwaysinline {
+define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right, i1 %scaled) alwaysinline {
 	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
 	; A bounded stop must expose the shifted value even if overwritten next.
 	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %second }
-	&ret call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
+	%next = call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
+	; Only scaled handlers include the load and its own attempt check.
+	&if %scaled { &ret call i32 @thread.take.load(ptr &addr(~t), i32 %next) }
+	&ret %next
 }
 
 ; Add a shifted word with word truncation.
 define private %Target @thread.address.ww(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190, i1 false)
 }
 
 ; Add a sign-extended shifted word at full width.
 define private %Target @thread.address.wf(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200, i1 false)
 }
 
 ; Add a full-width shift with word truncation.
 define private %Target @thread.address.fw(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190, i1 false)
 }
 
 ; Add a full-width shift at full width.
 define private %Target @thread.address.ff(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200, i1 false)
+}
+
+; Load through the sum of a shifted word and a register with word truncation.
+define private %Target @thread.scaled.ww(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190, i1 true)
+}
+
+; Load through the sum of a sign-extended shifted word and a register at full width.
+define private %Target @thread.scaled.wf(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200, i1 true)
+}
+
+; Load through the sum of a full-width shift and a register with word truncation.
+define private %Target @thread.scaled.fw(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190, i1 true)
+}
+
+; Load through the sum of a full-width shift and a register at full width.
+define private %Target @thread.scaled.ff(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200, i1 true)
 }
 
 ; Clear the high word while retaining the intermediate shift.
