@@ -776,6 +776,8 @@ rebinds the memory handlers, including the original suffix instructions.
 
 | Extra define | Eligible instructions |
 | --- | --- |
+| `-Dpvm_fusion_wide_mul` | High product (signed, unsigned or mixed) then low 64-bit product of the same ordered inputs. The high result must preserve both inputs. |
+| `-Dpvm_fusion_div_rem` | Division then remainder with identical width, signedness and ordered inputs. The quotient must preserve both inputs. |
 | `-Dpvm_fusion_forward` | An address calculation or scaled load where the add reads the shift result exactly once and overwrites it. |
 | `-Dpvm_fusion_load_post` | An indirect load leaving its base intact, then a full-width immediate add reading and writing that base. |
 | `-Dpvm_fusion_add_load` | A full-width immediate add followed by an indirect load through the sum. |

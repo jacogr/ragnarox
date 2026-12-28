@@ -1338,6 +1338,27 @@ define private i1 @fusion.reads(&ref %Table ~table, i64 %i, i64 %j) {
 	&ret or i1 &(icmp eq i32 %d, ~table/hot[%j]/a1), &(icmp eq i32 %d, ~table/hot[%j]/a2)
 }
 
+; RISC-V M, high/low products and quotient/remainder pairs. See also
+; https://webs.um.es/aros/papers/pdfs/ssingh-micro22.pdf#page=3 (Table I).
+; Both equations must see the same inputs in the same order. Only the
+; second write may alias a source. The two destinations may coincide.
+define private i1 @fusion.same.inputs(&const %Program ~p, &const %Table ~table, i64 %i, i64 %j, i8 %second) {
+	%pc = ~table/entries[%j]/pc
+	; An omitted marker breaks bytecode adjacency.
+	&try icmp eq i32 ~table/entries[%i]/next, %pc
+	; Match the low product or the remainder of the selected width and sign.
+	&try icmp eq i8 ~p/frame/code/data[&(zext i32 %pc to i64)], %second
+	%a = ~table/hot[%i]/a1
+	%b = ~table/hot[%i]/a2
+	%dst = ~table/hot[%i]/a0
+	; A first write to either source would change the second calculation.
+	&try icmp ne i32 %dst, %a
+	&try icmp ne i32 %dst, %b
+	; Division and mixed multiplication depend on operand order.
+	&try icmp eq i32 ~table/hot[%j]/a1, %a
+	&ret icmp eq i32 ~table/hot[%j]/a2, %b
+}
+
 ; Replace only the first handler. Keep interior slots for direct entry and retry.
 define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 %first, i64 %end) {
 	~at: i64 = %first
@@ -1385,6 +1406,30 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 		&cfg(define = "pvm_fusion_literal_alu") {
 			; Claim only the dependent arithmetic or logical consumer.
 			&if @fusion.literal(~p, ~table, %i, %j, %op, 2) {
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_wide_mul") {
+			; The low half of the product is independent of signedness.
+			&if icmp ult i8 &(sub i8 %op, 213), 3 {
+				; Preserve an independent multiply when the inputs change.
+				&if !@fusion.same.inputs(~p, ~table, %i, %j, 202) { &continue }
+				%product.other = select i1 &(icmp eq i8 %op, 214), ptr @thread.product.uu, ptr @thread.product.su
+				~table/handlers[%i] = select i1 &(icmp eq i8 %op, 213), ptr @thread.product.ss, ptr %product.other
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_div_rem") {
+			%word.div = icmp ult i8 &(sub i8 %op, 193), 2
+			; For each width and sign, REM is two opcodes after DIV.
+			&if or i1 %word.div, &(icmp ult i8 &(sub i8 %op, 203), 2) {
+				; Mixing signs or widths would change both exceptional cases.
+				&if !@fusion.same.inputs(~p, ~table, %i, %j, &(add i8 %op, 2)) { &continue }
+				%word.fn = select i1 &(icmp eq i8 %op, 193), ptr @thread.divrem.wu, ptr @thread.divrem.ws
+				%full.fn = select i1 &(icmp eq i8 %op, 203), ptr @thread.divrem.fu, ptr @thread.divrem.fs
+				~table/handlers[%i] = select i1 %word.div, ptr %word.fn, ptr %full.fn
 				~at = add i64 %i, 2
 				&continue
 			}
@@ -3778,6 +3823,76 @@ define private %Target @thread.storewords.region.up(&ref %Thread ~t, %Target %po
 define private %Target @thread.storewords.region.down(&ref %Thread ~t, %Target %pos) align 16 {
 	%successor = call i32 @storewords.shared(ptr &addr(~t), i32 %pos, i1 true, i64 4)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+}
+
+; Use both scalar equations with shared operands. Constant opcodes let
+; LLVM combine the arithmetic. In particular the ordinary division guards
+; cover zero, signed overflow and sign extension of both word results.
+define private %Target @thread.two.results(&ref %Thread ~t, %Target %pos, i8 %first, i8 %second) alwaysinline {
+	%i = zext i32 %pos to i64
+	%j = add i64 %i, 1
+	%a = ~t/machine/regs[&(zext i32 ~t/table/hot[%i]/a1 to i64)]
+	%b = ~t/machine/regs[&(zext i32 ~t/table/hot[%i]/a2 to i64)]
+	%dst.x = zext i32 ~t/table/hot[%i]/a0 to i64
+	%dst.y = zext i32 ~t/table/hot[%j]/a0 to i64
+	%x = call i64 @binary.inline(i8 %first, i64 %a, i64 %b, i64 0)
+	%y = call i64 @binary.inline(i8 %second, i64 %a, i64 %b, i64 0)
+	~t/machine/regs[%dst.x] = %x
+	~t/machine/regs[%dst.y] = %y
+	&ret add i32 %pos, 2
+}
+
+&cfg(define = "pvm_fusion_wide_mul") {
+; Write the high then low halves of a signed 64-by-64-bit product.
+define private %Target @thread.product.ss(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 213, i8 202)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
+}
+
+; Write the high then low halves of an unsigned 64-by-64-bit product.
+define private %Target @thread.product.uu(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 214, i8 202)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
+}
+
+; Multiply signed 64-bit A by unsigned 64-bit B and write high then low.
+define private %Target @thread.product.su(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 215, i8 202)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
+}
+}
+
+&cfg(define = "pvm_fusion_div_rem") {
+; Sign-extend both results of unsigned 32-bit division and remainder.
+define private %Target @thread.divrem.wu(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 193, i8 195)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
+}
+
+; Sign-extend both results of signed 32-bit division and remainder.
+define private %Target @thread.divrem.ws(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 194, i8 196)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
+}
+
+; Write the unsigned 64-bit quotient followed by the remainder.
+define private %Target @thread.divrem.fu(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 203, i8 205)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
+}
+
+; Write the signed 64-bit quotient followed by the remainder.
+define private %Target @thread.divrem.fs(&ref %Thread ~t, %Target %pos) align 16 {
+	%next = call i32 @thread.two.results(ptr &addr(~t), i32 %pos, i8 204, i8 206)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
 	ret i32 %dispatched
 }
 }
