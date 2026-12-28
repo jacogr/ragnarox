@@ -662,7 +662,16 @@ entry pays the same price before dispatching directly to the requested
 operation, skipping the prefix. A successful charge and
 its operation share one guest attempt. A failed charge spends that
 attempt at the requested PC, including on an interior entry. Paid
-retries go straight to the operation. Unlikely uses an ordinary
+retries go straight to the operation.
+
+Prepared entry reads the incoming retry flag before marking the dispatch
+paid. No guest operation or callback runs until the required debit succeeds.
+A successful debit subtracts gas and leaves the flag alone. A failed one
+clears it without changing the balance. Hosts and faults retain payment.
+A budget stop before a new charge or a pause for capacity leaves the
+destination unpaid. Halt and panic clear the flag at the invocation boundary.
+
+In bounded execution, unlikely uses an ordinary
 operation handler and spends one attempt. Resolving a destination spends
 no guest step.
 
