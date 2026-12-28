@@ -872,6 +872,23 @@ accesses run in guest order with their own PCs. A first fault suppresses
 the second access. A second fault preserves the first result and resumes
 at the second PC with the block already paid.
 
+For 32-bit fields, enable `-Dpvm_fusion_load_word_pair` or
+`-Dpvm_fusion_store_word_pair` independently under the same parent.
+[Riatti, section 3.2.5, Figure 32](https://hdl.handle.net/2117/425653)
+describes contiguous loads through a common base. The word rules use
+signed displacements four bytes apart in either direction and extend
+the same addressing rule to stores. Each load independently sign- or
+zero-extends its word. Repeated destinations are valid, and only the
+second load may replace the base. Mixed field widths remain separate.
+
+One permission check covers an eight-byte span only when it fits in a
+single resident page. Page splits, address wrap, partial read-only
+padding and region growth use the original accesses in guest order.
+The same fault and retry rules apply as for the 64-bit pairs above.
+A preceding indexed or scaled load, or an enabled immediate add with
+a dependent load, retains its earlier match. A word pair takes priority
+over a pointer update starting at its second slot.
+
 After `make setup`, run the focused tests from the repository root.
 The native wrapper supplies `-Dpvm_fusion` and `-Dpvm_tail`. Add any flags from the table above or omit
 either memory flag to test a subset. Repeat with `-O0` for the unoptimized build.
