@@ -45,7 +45,7 @@ final byte marks PC 0. No mapped pages are needed for this program.
 ```
 
 ```sh
-build/xllc test build/halt.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2
+tools/native-xllc test build/halt.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O3
 ```
 
 The example imports individual symbols. The compiler resolves
@@ -132,10 +132,12 @@ follows the paper and leaves target checks to execution.
 
 Run `make check` for the full ordinary suite at both optimization levels.
 After `make setup`, these commands run just the PVM tests from the repository root.
+The launcher forwards `-march=x86-64-v3 -mtune=generic` on x86-64.
+The CPU and operating system must support v3. ARM64 keeps its default CPU settings.
 
 ```sh
-build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
-build/xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2
+tools/native-xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
+tools/native-xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O3
 ```
 
 ## Operand decoding
@@ -910,7 +912,7 @@ After `make setup`, use the following commands from the root with Python 3.
 
 ```sh
 mkdir -p build/verification/pvm
-build/xllc build verification/pvm/baseline.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2 -o build/verification/pvm/baseline
+tools/native-xllc build verification/pvm/baseline.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O3 -o build/verification/pvm/baseline
 python3 - <<'PY'
 import statistics, subprocess, time
 exe = 'build/verification/pvm/baseline'

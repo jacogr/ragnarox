@@ -14,6 +14,7 @@ import tempfile
 
 import bench
 from doom_init import LLVM, symbols
+from bench_compiler import flags
 
 OUT = Path("build/verification/pvm/linked")
 COMPILER = Path("build/xllc")
@@ -56,7 +57,7 @@ def companion(source, mode, scratch, clang_flags=()):
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
     ir, named = scratch / "bridge.ll", scratch / "named.o"
     subprocess.run([COMPILER, "expand", bridge, *imports, "-o", ir], check=True)
-    subprocess.run([LLVM / "clang", "-O2", *clang_flags, "-Wa,-L", "-c", ir, "-o", named], check=True)
+    subprocess.run([LLVM / "clang", "-O3", *clang_flags, "-Wa,-L", "-c", ir, "-o", named], check=True)
     return named
 
 
@@ -167,6 +168,7 @@ def main():
         results = folder / "results.json"
         data = json.loads(results.read_text())
         expected = dict(revision=revision, dirty=False, rx_mode=mode, os="Linux", arch="x86_64",
+                        target=bench.target_info(bench.X86_TARGET), optimization="O3",
                         cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
                         run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
         # Never combine stale measurements with a new set of links.
@@ -180,7 +182,8 @@ def main():
         for example in ("perf", "guests"):
             # Keep all companion objects outside the artifact directory.
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
-                report["examples"][example] = inspect(mode, folder, example, out, Path(tmp))
+                report["examples"][example] = inspect(
+                    mode, folder, example, out, Path(tmp), flags(data["target"]["march"]))
         (out / "offsets.json").write_text(json.dumps(report, indent=2) + "\n")
         sums = [f"{digest(path)}  {path.name}\n" for path in sorted(out.iterdir())]
         (out / "SHA256SUMS").write_text("".join(sums))

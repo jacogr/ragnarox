@@ -12,8 +12,8 @@ endif
 
 .PHONY: check setup verify-pvm bench-pvm bench-pvm-gas
 check: setup
-	$(XLLC) test tests $(IMPORTS) -O0
-	$(XLLC) test tests $(IMPORTS) -O2
+	XLLC="$(XLLC)" tools/native-xllc test tests $(IMPORTS) -O0
+	XLLC="$(XLLC)" tools/native-xllc test tests $(IMPORTS) -O3
 
 # Run the independent interpreter comparison separately from PR checks.
 verify-pvm: setup

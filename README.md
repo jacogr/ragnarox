@@ -16,13 +16,20 @@ Run `make check` from the repository root on Linux (glibc x86-64 or arm64) or ma
 development toolchain with [Clang supported by xllc](https://github.com/jacogr/xllc/blob/master/docs/distribution.md#host-requirements).
 Set `LLVM_BIN` to the directory containing Clang if needed.
 
+Native x86-64 builds require a CPU and operating system supporting
+**x86-64-v3**. The project selects `-march=x86-64-v3 -mtune=generic`
+through xllc. ARM64 keeps its ordinary CPU settings. These are repository
+defaults and do not change the installed compiler. For standalone tests
+and builds use [tools/native-xllc](tools/native-xllc) from the root, with
+`XLLC=/path/to/xllc` if needed.
+
 `make setup` initializes the Gray Paper, xllc-lib and xllc-bindings at the commits
 recorded in Git. It resolves the xllc nightly once per invocation and verifies the
 archive checksum before installing a new version under `build/`. To reuse a local
 compiler without contacting the nightly service, run `make check XLLC=/path/to/xllc`.
 
 `make check` includes setup and runs all tests under `tests/` at both `-O0` and
-`-O2`. Linux CI runs the same command. The toolchain test exercises both library
+`-O3`. Linux CI runs the same command. The toolchain test exercises both library
 imports.
 
 ## PVM verification

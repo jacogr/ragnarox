@@ -19,6 +19,7 @@ OUTPUTS = {"bounded": Path("build/verification/pvm/performance"),
            "gas-only": Path("build/verification/pvm/performance-gas-only")}
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
+X86_TARGET = "x86-64-v3"
 
 
 # Bound each child process and propagate failures before reading its samples.
@@ -31,7 +32,7 @@ def build(compiler, here, out):
     obj = out.resolve() / "perf.o"
     subprocess.run([compiler, "build", here / "perf.xlls", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
-                    "--emit=obj", "-O2", "-o", obj], check=True)
+                    "--emit=obj", "-O3", "-o", obj], check=True)
     env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(out.parent.resolve() / "cargo-home"),
                CARGO_TARGET_DIR=str(out.resolve() / "target"))
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", "perf",
@@ -60,6 +61,17 @@ def measure(binary, engine, cases):
     return record
 
 
+def target_info(isa):
+    """Record both requested compiler targets without capturing caller environment flags."""
+    return dict(march=isa, mtune="generic", rust_cpu=isa)
+
+
+def target_label(target):
+    """Use one target description in ordinary and optimization comparisons."""
+    return (f"Ragnaröx `-march={target['march']} -mtune={target['mtune']}`, "
+            f"PolkaVM `-C target-cpu={target['rust_cpu']}`.")
+
+
 def summary(data):
     """Use one median per process, retaining all observations in the report."""
     # Older reports used only the bounded Ragnaröx bridge.
@@ -70,6 +82,12 @@ def summary(data):
              "Elapsed microseconds per invocation. Ratios above 1 mean Ragnaröx took longer.",
              "Cold includes admission. Reused calls restore guest state before execution.", "",
              "### Synthetic programs", ""]
+    # Report what the measured build requested, independent of the replay host.
+    if "target" in data:
+        lines.insert(3, target_label(data["target"]))
+    # Pre-default reports may omit the optimization or carry the historical O2 label.
+    if "optimization" in data:
+        lines.insert(3, f"Ragnaröx `-{data['optimization']}`, PolkaVM locked release.")
     lines.extend(rows(data))
     # Allow synthetic-only reports when replaying samples with current engine keys.
     if "guests" in data:
@@ -121,7 +139,33 @@ def main():
     run(mode, OUTPUTS[mode], os.environ.get("XLLC", "build/xllc"))
 
 
-def run(mode, out, compiler):
+def run(mode, out, compiler, *, isa=None, optimization="O3"):
+    """Scope the selected targets to one pass, including the unchanged guest driver."""
+    # The manual ISA workflow supplies one explicit target per pass.
+    if isa is None and platform.machine() == "x86_64":
+        isa = X86_TARGET
+    env = dict(XLLC=os.fspath(compiler), RX_BENCH_OPT=optimization, RX_BENCH_ISA=isa or "")
+    # Preserve caller flags on the channel Cargo reads.
+    if isa:
+        key = "CARGO_ENCODED_RUSTFLAGS" if "CARGO_ENCODED_RUSTFLAGS" in os.environ else "RUSTFLAGS"
+        sep = "\x1f" if key == "CARGO_ENCODED_RUSTFLAGS" else " "
+        prior = os.environ.get(key, "")
+        env[key] = (prior + sep if prior else "") + "-C" + sep + "target-cpu=" + isa
+    previous = {key: os.environ.get(key) for key in env}
+    try:
+        os.environ.update(env)
+        measure_suite(mode, out, HERE / "bench_compiler.py", isa, optimization)
+    finally:
+        # Keep subsequent passes independent even if a compiler fails.
+        for key, value in previous.items():
+            # Restore the distinction between an unset flag and an empty override.
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def measure_suite(mode, out, compiler, isa, optimization):
     """Run the same checked suite with a caller-selected compiler and output directory."""
     import guests
 
@@ -148,6 +192,10 @@ def run(mode, out, compiler):
                 rust=output("rustc", "--version"), fixture=hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
                 lock=hashlib.sha256((HERE / "reference/Cargo.lock").read_bytes()).hexdigest(),
                 cases=cases, rounds=[])
+    data["optimization"] = optimization
+    # Historical reports and hosts using their compiler defaults omit this field.
+    if isa is not None:
+        data["target"] = target_info(isa)
     # Supply the selected adapter without changing the historical guest driver.
     # Only the two bridge roots are staged. Cargo uses the original locked tree.
     with tempfile.TemporaryDirectory(dir=out) as folder:
@@ -160,13 +208,15 @@ def run(mode, out, compiler):
             shutil.copyfile(HERE / source, here / source)
             subprocess.run([compiler, "test", here / source, "-I", "rx-pvm=pvm",
                             "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
-                            "-I", "vendor/xllc-bindings/bindings/libc", "-O2"], check=True)
+                            "-I", "vendor/xllc-bindings/bindings/libc", "-O3"], check=True)
         binary = build(compiler, here, out)
         # Alternate first position to balance transient load and thermal effects.
         for i in range(ROUNDS):
             order = ["rx", "polkavm"] if i % 2 == 0 else ["polkavm", "rx"]
             data["rounds"].append({key: measure(binary, key, cases) for key in order})
         data["guests"] = guests.measure(compiler, here, out, data["polkavm"])
+    data["bridges"] = {name: json.loads((out / f"{name}.json").read_text())
+                       for name in ("perf", "guest")}
     text = summary(data)
     report.write_text(json.dumps(data, indent=2) + "\n")
     table.write_text(text)
