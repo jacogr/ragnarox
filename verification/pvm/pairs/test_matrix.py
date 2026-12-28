@@ -34,7 +34,7 @@ class MatrixTests(unittest.TestCase):
             return [row] * count
 
         sizes = {k: dict(handlers={}, object_text=1, linked_text=2) for k, _ in matrix.BRIDGES}
-        data = dict(revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
+        data = dict(pvm_tail=False, revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
                     rust="test", dirty=False, optimization="O3", schema=matrix.bench.SCHEMA,
                     polkavm=matrix.POLKAVM, rustc_flags={"polkavm": "test"},
                     lock=matrix.linked.digest(matrix.bench.HERE / "reference/Cargo.lock"),
@@ -69,7 +69,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(report.count("| Cold | 1.000 |"), 22)
         self.assertEqual(report.count("| Reuse | 2.000 |"), 22)
         # Change one input at a time to isolate each comparison guard.
-        for key in ("pvm_fusion", "schema", "cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
+        for key in ("pvm_tail", "pvm_fusion", "schema", "cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
             with self.assertRaises(ValueError):
                 matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})))
         # The second compiled pass is mandatory even with complete synthetic rounds.

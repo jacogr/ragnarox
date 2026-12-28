@@ -51,7 +51,7 @@ def companion(source, scratch, clang_flags=(), *, fusion=None):
     # Only the guest bridge imports the libc bindings.
     if source == "guest":
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
-    # Expand with the same definitions as the measured object.
+    # All companion users require shared dispatch. Match their fusion selection.
     enabled = fusion_enabled() if fusion is None else fusion
     if enabled:
         imports.append(FUSION)
@@ -176,10 +176,10 @@ def inspect(folder, example, out, scratch, clang_flags=(), *, memory=False):
 def main():
     """Publish only reports belonging to this checkout and this workflow attempt."""
     revision = bench.output("git", "rev-parse", "HEAD")
-    folder = bench.OUT
+    folder = bench.SHARED
     results = folder / "results.json"
     data = json.loads(results.read_text())
-    expected = dict(revision=revision, dirty=False, pvm_fusion=fusion_enabled(), schema=bench.SCHEMA, os="Linux", arch="x86_64",
+    expected = dict(revision=revision, dirty=False, pvm_tail=False, pvm_fusion=fusion_enabled(), schema=bench.SCHEMA, os="Linux", arch="x86_64",
                     target=bench.target_info(bench.X86_TARGET), optimization="O3",
                     cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
                     run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))

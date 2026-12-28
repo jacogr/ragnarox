@@ -10,7 +10,11 @@ toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.ym
 runs `make bench-pvm` once per native Linux architecture (x86-64 and ARM64)
 on each push to master. Results go to `build/verification/pvm/performance/`.
 
-Current builds use xllc `-O3 -Dpvm_fusion` and locked Rust release.
+Manual dispatch repeats the comparison with `PVM_TAIL=0` after the default
+pass on each runner. The shared-loop report goes to
+`build/verification/pvm/shared/` and the `pvm-shared` artifact.
+
+Current builds use xllc `-O3 -Dpvm_fusion -Dpvm_tail` and locked Rust release.
 Use `make bench-pvm PVM_FUSION=0` for the unfused control. Native x86-64
 requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
 passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
@@ -30,7 +34,7 @@ host API directly. The driver tests both before timing. Event and memory
 limits, host validation, process timeouts and outcome checks still apply.
 
 Each artifact includes `summary.md` and `results.json`. Schema 6 records
-`pvm_fusion` as a boolean and checks the define in both bridge commands. Replay earlier reports
+`pvm_fusion` and `pvm_tail` as booleans and checks both bridge commands. Replay earlier reports
 with the scripts at their recorded revision.
 The JSON retains every CPU and elapsed observation in nanoseconds, engine
 order, toolchain, revision and input hashes. Incorrect output or missing
@@ -157,8 +161,11 @@ the unfused interpreter and reserves independent programs for validation.
 
 ## Manual linked interpreter inspection
 
+Linked inspection and the ISA comparison use `PVM_TAIL=0` to locate
+the shared dispatch call. The memory diagnostics use those same links.
+
 Dispatch [Inspect linked PVM interpreters](../../.github/workflows/pvm-linked.yml)
-on `master` for Linux x86-64. The job runs `make bench-pvm` before
+on `master` for Linux x86-64. The job runs `make bench-pvm PVM_TAIL=0` before
 inspecting the two measured release examples. The
 `pvm-linked-x86_64-<attempt>` artifact expires after three days. Its root
 contains the original `results.json`, `offsets.json`, `perf.asm`, `perf.symbols`,
@@ -313,6 +320,8 @@ memory. The sparse rows therefore include different restoration strategies.
 | blocks-alternating-1000 | 653.563 | 27.250 | 28.000 | 648.479 | 17.636 | 15.875 | 36.77× | 40.85× |
 
 ## Matched pair dispatch comparison
+
+All arms force `PVM_TAIL=0` so the probe can count every outer dispatch.
 
 The manual [pair workflow](../../.github/workflows/pvm-pairs.yml) runs on master. Each architecture
 gets its own runner. Compare variants within one job. Each job

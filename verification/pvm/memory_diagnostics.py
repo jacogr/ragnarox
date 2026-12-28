@@ -102,7 +102,7 @@ def medians(rounds, engine, case):
 
 def main():
     """Bind the diagnostic samples to the inspected links and fixture."""
-    folder = bench.OUT.resolve()
+    folder = bench.SHARED.resolve()
     source = OUT / "offsets.json"
     links = json.loads(source.read_text())["examples"]
     binary = folder / "target/release/examples/guests"

@@ -31,9 +31,10 @@ compiler without contacting the nightly service, run `make check XLLC=/path/to/x
 Use xllc with configuration guards, command-line defines and support for
 `align 16` on typed callbacks and local frames. We tested nightly
 `0.0.261228.2054-5408478`. Setup checks the PVM imports and guards.
-Make and `tools/native-xllc` enable `-Dpvm_fusion` by default. Set
+Make and `tools/native-xllc` enable `-Dpvm_fusion` and `-Dpvm_tail` by default. Set
 `PVM_FUSION=0` for an unfused build, for example `make check PVM_FUSION=0`.
-When invoking xllc directly, pass `-Dpvm_fusion` to match the project default.
+Set `PVM_TAIL=0` for the shared dispatch loop independently of fusion.
+When invoking xllc directly, pass both defines to match the project default.
 
 `make check` includes setup and runs all tests under `tests/` at both `-O0` and
 `-O3`. Linux CI runs the same command. The toolchain test exercises both library

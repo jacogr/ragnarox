@@ -14,6 +14,7 @@ make verify-pvm
 make verify-pvm PVM_FUSION=0
 ```
 
+Both commands use tail dispatch unless you set `PVM_TAIL=0`.
 The first command uses `-Dpvm_fusion`. The second omits it and runs the
 same snapshots with one instruction per prepared operation handler.
 The target runs setup and passes `XLLC` to [run.sh](run.sh). The
