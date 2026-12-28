@@ -9,7 +9,8 @@
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 
-%Region = &struct { base: i64, size: i64, source: %Bytes, live: ptr(i8), lo: i64, hi: i64 }
+; residentBase is an absolute guest address. hi is an exclusive offset from base.
+%Region = &struct { base: i64, size: i64, source: %Bytes, live: ptr(i8), residentBase: i64, hi: i64 }
 %Regions = &struct { ro: %Region, rw: %Region, stack: %Region }
 
 ; Validate guest extents in wide arithmetic before deriving any pointers.
@@ -33,13 +34,13 @@ define i1 @regions.reset(&ref %Regions ~r, %Slice(i8) %pool) {
 	&try icmp ule i64 &(add i64 ~r/rw/size, ~r/stack/size), %pool/len
 	&try icmp ne ptr %pool/data, null
 	~r/ro/live = null
-	~r/ro/lo = 0
+	~r/ro/residentBase = ~r/ro/base
 	~r/ro/hi = 0
 	~r/rw/live = %pool/data
-	~r/rw/lo = 0
+	~r/rw/residentBase = ~r/rw/base
 	~r/rw/hi = 0
 	~r/stack/live = &addr(%pool/data[~r/rw/size])
-	~r/stack/lo = ~r/stack/size
+	~r/stack/residentBase = add i64 ~r/stack/base, ~r/stack/size
 	~r/stack/hi = ~r/stack/size
 	&ret true
 }
@@ -76,13 +77,14 @@ define private void @region.original(&const %Region ~r, i64 %at, i64 %len, ptr(i
 ; Read a checked interval spanning the resident prefix or stack suffix.
 define private void @region.read(&const %Region ~r, i64 %at, i64 %len, ptr(i8) %dst) {
 	%end = add i64 %at, %len
+	%low = sub i64 ~r/residentBase, ~r/base
 	; A resident interval needs only one contiguous transfer.
-	&if and i1 &(icmp uge i64 %at, ~r/lo), &(icmp ule i64 %end, ~r/hi) {
+	&if and i1 &(icmp uge i64 %at, %low), &(icmp ule i64 %end, ~r/hi) {
 		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(~r/live[%at]), i64 %len, i1 false)
 		&ret
 	}
 	@region.original(~r, %at, %len, %dst)
-	%lo = select i1 &(icmp ugt i64 %at, ~r/lo), i64 %at, i64 ~r/lo
+	%lo = select i1 &(icmp ugt i64 %at, %low), i64 %at, i64 %low
 	%hi = select i1 &(icmp ult i64 %end, ~r/hi), i64 %end, i64 ~r/hi
 	; Overlay only the part already initialized by guest or host writes.
 	&if icmp ult i64 %lo, %hi {
@@ -139,12 +141,13 @@ define private %Step @region.write(&ref %Region ~r, i64 %addr, %Bytes %src) {
 	%at = sub i64 %addr, ~r/base
 	%end = add i64 %at, %src/len
 	; Grow the stack down from its high address.
-	&if icmp ult i64 %at, ~r/lo {
+	&if icmp ult i64 %addr, ~r/residentBase {
 		%extent = @stack.extent(&(sub i64 ~r/size, %at), ~r/size)
 		%lo = sub i64 ~r/size, %extent
-		%len = sub i64 ~r/lo, %lo
+		%next = add i64 ~r/base, %lo
+		%len = sub i64 ~r/residentBase, %next
 		call void @llvm.memset.p0.i64(ptr &addr(~r/live[%lo]), i8 0, i64 %len, i1 false)
-		~r/lo = %lo
+		~r/residentBase = %next
 	}
 	; Grow RW upward from its immutable initial data and zero padding.
 	&if icmp ugt i64 %end, ~r/hi {
