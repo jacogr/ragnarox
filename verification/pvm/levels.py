@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Compare two complete gas-only passes on one runner with a shared release build."""
+"""Compare two complete passes on one runner with a shared release build."""
 
 import json
 import os
@@ -57,7 +57,7 @@ def measure(level, target):
     folder = OUT / level
     folder.mkdir()
     (folder / "target").symlink_to(target.resolve(), target_is_directory=True)
-    print(f"Gas-only pass at -{level}", flush=True)
+    print(f"Benchmark pass at -{level}", flush=True)
     run = subprocess.run([sys.executable, __file__, level], text=True, stderr=subprocess.PIPE,
                          env=dict(os.environ, CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never"))
     # Keep verbose dependency logs out of the artifact.
@@ -74,10 +74,10 @@ def measure(level, target):
 def comparison(a, b):
     """Report each case separately using the ordinary timing windows."""
     keys = ("revision", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases")
-    # Compare only the same toolchain, inputs and public gas-only mode.
+    # Compare only the same toolchain, inputs and report schema.
     if (a["optimization"], b["optimization"]) != LEVELS or any(
-            d["rx_mode"] != "gas-only" or d["rx_attempt_limits"] is not None for d in (a, b)):
-        raise ValueError("unexpected execution mode or level")
+            d["schema"] != bench.SCHEMA for d in (a, b)):
+        raise ValueError("unexpected schema or level")
     # Both passes must use the same lockfile, fixtures and runner.
     if any(a[k] != b[k] for k in keys) or a["guests"]["assets"] != b["guests"]["assets"]:
         raise ValueError("different comparison inputs")
@@ -88,7 +88,7 @@ def comparison(a, b):
     # The second pass can reuse the first pass’s locked dependency.
     if "polkavm" not in a["rustc_flags"]:
         raise ValueError("missing fresh PolkaVM release build")
-    lines = [f"## Ragnaröx gas-only on {a['arch']} at `{a['revision']}`", "",
+    lines = [f"## Ragnaröx on {a['arch']} at `{a['revision']}`", "",
              f"{a['compiler']}, {clang.splitlines()[0]}", "",
              f"{a['cargo']}, {a['rust']}, locked release `-C opt-level=3` for PolkaVM and both examples.",
              "", "Elapsed microseconds in run order. Ratios divide O3 by O2. Guest cold times use one call.",
@@ -114,7 +114,7 @@ if __name__ == "__main__":
     # Only the two fixed child passes can select an optimization level.
     if len(sys.argv) == 2 and sys.argv[1] in LEVELS:
         out = OUT / sys.argv[1]
-        bench.run("gas-only", out, "build/xllc", optimization=sys.argv[1])
+        bench.run(out, "build/xllc", optimization=sys.argv[1])
     # A fresh target ensures Cargo prints the actual PolkaVM compile flags.
     elif len(sys.argv) == 1:
         target = OUT / "target"

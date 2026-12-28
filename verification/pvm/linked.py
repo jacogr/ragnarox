@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Locate interpreter paths in the four original Linux benchmark links."""
+"""Locate interpreter paths in the two original Linux benchmark links."""
 
 import hashlib
 import json
@@ -44,13 +44,9 @@ def text_section(path, scratch):
     return raw.read_bytes()
 
 
-def companion(source, mode, scratch, clang_flags=()):
-    """Recover local labels with the same staged adapter and compiler as the benchmark."""
-    # Stage the adapter that produced the measured link for this mode.
-    adapter = "mode.xlls" if mode == "bounded" else "gas-only.xlls"
-    shutil.copyfile(bench.HERE / adapter, scratch / "mode.xlls")
-    bridge = scratch / f"{source}.xlls"
-    shutil.copyfile(bench.HERE / bridge.name, bridge)
+def companion(source, scratch, clang_flags=()):
+    """Recover local labels from the same uninstrumented bridge used for timing."""
+    bridge = bench.HERE / f"{source}.xlls"
     imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
     # Only the guest bridge imports the libc bindings.
     if source == "guest":
@@ -61,12 +57,12 @@ def companion(source, mode, scratch, clang_flags=()):
     return named
 
 
-def inspect(mode, folder, example, out, scratch, clang_flags=(), *, memory=False):
+def inspect(folder, example, out, scratch, clang_flags=(), *, memory=False):
     """Match the bridge between two exported anchors and verify linked hot bodies."""
     source = "guest" if example == "guests" else "perf"
     binary = folder / "target/release/examples" / example
     obj = folder / f"{source}.o"
-    named = companion(source, mode, scratch, clang_flags)
+    named = companion(source, scratch, clang_flags)
     code = text_section(obj, scratch)
     # A companion with different code cannot locate private functions.
     if text_section(named, scratch) != code:
@@ -86,19 +82,18 @@ def inspect(mode, folder, example, out, scratch, clang_flags=(), *, memory=False
                   base=hex(base), anchors={k: hex(linked[k][0]) for k in (first, last)},
                   paths={})
     # Dispatch may be inlined into the entry loop or emitted separately.
-    suffix = ".gas" if mode == "gas-only" else ""
-    loops = ["thread.run" + suffix, "thread.dispatch" + suffix]
+    loops = ["thread.run.gas", "thread.dispatch.gas"]
     names = [f"thread.{name}" for name in PAIRS]
     # The synthetic two-page fixture uses indirect u64 operations on dynamic pages.
     if memory:
         names.extend(["thread.load64", "thread.store64"])
     paths = {}
     # Map the selected handlers and their callers from the companion.
-    for name in names + loops + ["host.loop"]:
+    for name in names + loops:
         # Private labels carry a local prefix while internal names may survive.
         symbol = ".L" + name if ".L" + name in local else name
-        # The inliner may remove a standalone dispatch or host wrapper.
-        if symbol not in local and name in (loops[1], "host.loop"):
+        # The inliner may remove a standalone dispatch.
+        if symbol not in local and name == loops[1]:
             continue
         offset, size = local[symbol]
         # Private ranges must fit completely between the exported anchors.
@@ -177,31 +172,30 @@ def inspect(mode, folder, example, out, scratch, clang_flags=(), *, memory=False
 def main():
     """Publish only reports belonging to this checkout and this workflow attempt."""
     revision = bench.output("git", "rev-parse", "HEAD")
-    # Keep each result with the links from its own benchmark directory.
-    for mode, folder in bench.OUTPUTS.items():
-        results = folder / "results.json"
-        data = json.loads(results.read_text())
-        expected = dict(revision=revision, dirty=False, rx_mode=mode, os="Linux", arch="x86_64",
-                        target=bench.target_info(bench.X86_TARGET), optimization="O3",
-                        cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
-                        run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
-        # Never combine stale measurements with a new set of links.
-        if any(data[key] != value for key, value in expected.items()):
-            raise ValueError(f"{results}: unexpected benchmark metadata")
-        out = OUT / mode
-        out.mkdir(parents=True)
-        shutil.copyfile(results, out / results.name)
-        report = dict(expected, polkavm=data["polkavm"], examples={})
-        # Synthetic and compiled workloads use separately linked bridges.
-        for example in ("perf", "guests"):
-            # Keep all companion objects outside the artifact directory.
-            with tempfile.TemporaryDirectory(dir=folder) as tmp:
-                report["examples"][example] = inspect(
-                    mode, folder, example, out, Path(tmp), flags(data["target"]["march"]),
-                    memory=example == "perf")
-        (out / "offsets.json").write_text(json.dumps(report, indent=2) + "\n")
-        sums = [f"{digest(path)}  {path.name}\n" for path in sorted(out.iterdir())]
-        (out / "SHA256SUMS").write_text("".join(sums))
+    folder = bench.OUT
+    results = folder / "results.json"
+    data = json.loads(results.read_text())
+    expected = dict(revision=revision, dirty=False, schema=bench.SCHEMA, os="Linux", arch="x86_64",
+                    target=bench.target_info(bench.X86_TARGET), optimization="O3",
+                    cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
+                    run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
+    # Never combine stale measurements with a new set of links.
+    if any(data[key] != value for key, value in expected.items()):
+        raise ValueError(f"{results}: unexpected benchmark metadata")
+    out = OUT
+    out.mkdir(parents=True)
+    shutil.copyfile(results, out / results.name)
+    report = dict(expected, polkavm=data["polkavm"], examples={})
+    # Synthetic and compiled workloads use separately linked bridges.
+    for example in ("perf", "guests"):
+        # Keep all companion objects outside the artifact directory.
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            report["examples"][example] = inspect(
+                folder, example, out, Path(tmp), flags(data["target"]["march"]),
+                memory=example == "perf")
+    (out / "offsets.json").write_text(json.dumps(report, indent=2) + "\n")
+    sums = [f"{digest(path)}  {path.name}\n" for path in sorted(out.iterdir())]
+    (out / "SHA256SUMS").write_text("".join(sums))
 
 
 # Importing the inspector must leave existing measurements untouched.

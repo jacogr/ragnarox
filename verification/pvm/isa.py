@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Compare three explicit x86-64 targets in complete, independent gas-only builds."""
+"""Compare three explicit x86-64 targets in complete, independent builds."""
 
 import json
 import os
@@ -98,7 +98,7 @@ def evidence(folder):
         files[source + ".o"] = notes(folder / (source + ".o"))
         with tempfile.TemporaryDirectory(dir=folder) as temp:
             scratch = Path(temp)
-            report = linked.inspect("gas-only", folder, example, scratch, scratch, flags(level))
+            report = linked.inspect(folder, example, scratch, scratch, flags(level))
         # Check both sides of each feature transition, including absence at baseline.
         instructions = {}
         for op, mnemonic, expected in (("pop64", "popcntq", level != "x86-64"),
@@ -125,7 +125,7 @@ def measure(level, support):
     folder.mkdir()
     env = dict(os.environ, CLANG=str(CLANG),
                CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
-    print(f"Gas-only pass at {level}", flush=True)
+    print(f"Benchmark pass at {level}", flush=True)
     run = subprocess.run([sys.executable, __file__, level], text=True, stderr=subprocess.PIPE, env=env)
     # Preserve diagnostic output on failure without publishing full dependency logs.
     if run.returncode:
@@ -151,8 +151,7 @@ def comparison(passes):
     for data in passes:
         # Keep all input, memory restoration and timing windows comparable.
         if (data["dirty"] or data["arch"] != "x86_64" or data["os"] != "Linux"
-                or data["rx_mode"] != "gas-only" or data["polkavm_mode"] != "gas-only"
-                or data["rx_attempt_limits"] is not None or any(data[k] != baseline[k] for k in keys)
+                or data["schema"] != bench.SCHEMA or any(data[k] != baseline[k] for k in keys)
                 or any(data["guests"][k] != baseline["guests"][k] for k in ("cases", "assets", "warmup_ticks"))):
             raise ValueError("inconsistent benchmark inputs")
         # Reject partial process and sample sets before taking medians.
@@ -162,7 +161,7 @@ def comparison(passes):
                     or any(len(r[e][c]) != 13 for r in group["rounds"]
                            for e in ("rx", "polkavm") for c in group["cases"])):
                 raise ValueError("incomplete measurements")
-    lines = [f"## Gas-only ISA comparison at `{baseline['revision']}`", "",
+    lines = [f"## ISA comparison at `{baseline['revision']}`", "",
              f"{baseline['cpu']}, {baseline['compiler']}, {clang.splitlines()[0]}, {baseline['rust']}.",
              "", "Sequential runs in table order. Times in microseconds. Each baseline column divides",
              "the current time by that engine’s x86-64 time. The final ratio compares the same target.",
@@ -215,10 +214,10 @@ def main():
 
 # The workflow accepts no arbitrary target or compiler arguments.
 if __name__ == "__main__":
-    # Each child uses the ordinary checked gas-only driver in its own directory.
+    # Each child uses the ordinary checked driver in its own directory.
     if len(sys.argv) == 2 and sys.argv[1] in LEVELS:
         folder = OUT / sys.argv[1]
-        bench.run("gas-only", folder, "build/xllc", isa=sys.argv[1])
+        bench.run(folder, "build/xllc", isa=sys.argv[1])
     # Only the parent can create the comparison and its summary.
     elif len(sys.argv) == 1:
         main()

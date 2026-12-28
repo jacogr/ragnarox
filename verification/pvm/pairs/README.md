@@ -7,8 +7,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 Run on merged `master` from the repository root with the
 [benchmark prerequisites](../PERFORMANCE.md). The diagnostic uses the
-bounded interpreter, retaining every original instruction including
-`unlikely`. The reference for the experiment is `7edad93`. Reproduce the
+gas-metered interpreter. Only the diagnostic copy retains `unlikely`
+after metering so every original instruction has a dispatch site. The reference for the experiment is `7edad93`. Reproduce the
 selection at the revision recorded in the report.
 
 ```sh
@@ -26,7 +26,7 @@ The latter writes to `validation/` and never calls the ranking function.
 
 The [runner](../census.py) stages the interpreter and locked drivers under
 `build/`. It adds one scan on binding and one counter callback after each
-bounded dispatch. The scan uses the actual decoder and terminator table.
+dispatch. The scan uses the actual decoder and terminator table.
 The drivers run one fresh request per case, check the original outcomes and
 discard timings. Initializers and the independent reference execution stay
 outside the counts. Checked fallback fails the run. The ordinary links and
@@ -37,7 +37,7 @@ wire hex. The remaining columns are PC, next PC, opcode, A, B, D, terminator
 flag, operation count and incoming sequential edge count. A debit clears the
 predecessor. A lazy retry preserves it until the predicate executes. A host
 reply can resume an adjacent instruction inside a block. Neither side of a
-host call is eligible. Compare gas-only operation counts by excluding
+host call is eligible. Compare ordinary operation counts by excluding
 executed markers.
 
 `census.json` includes SHA256 digests, counts by ordered opcode pair,
@@ -49,7 +49,7 @@ read their old destination. Liveness is conservative within a block, with
 all registers observable on exit, interruption or fault. The first result
 counts as live past the second when its register may survive that write and is
 live afterward. Both effects must be preserved even when liveness suggests
-a value could be discarded. A bounded stop or interior entry can expose it.
+a value could be discarded. An interior entry can expose it.
 
 ## Selection
 
@@ -72,7 +72,7 @@ origins. All remaining families stay deferred.
 Pack the selected union with the same leftmost rule. The `joint` totals
 record static pairs and the sum of observed edges at those exact sites.
 One removed dispatch per traversed pair is an estimate. It excludes
-changes to admission, new code size, time and the cost of bounded stops.
+changes to admission, code size and time.
 Dynamic frequency has no vote.
 
 ## Independent validation

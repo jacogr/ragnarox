@@ -46,7 +46,8 @@ The separate [PVM workflow](.github/workflows/verify-pvm.yml) runs only on
 pushes to `master`. Pull requests and `make check` do not require Rust.
 
 Run `make bench-pvm` on `master` to [compare interpreter timings](verification/pvm/PERFORMANCE.md)
-on identical workloads. CI publishes separate ARM64 and x86-64 reports.
+on all 22 workloads. Ragnaröx and PolkaVM use synchronous gas as the sole
+execution budget. CI publishes one report per architecture on ARM64 and x86-64.
 
 ## Import roots
 

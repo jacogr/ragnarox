@@ -8,15 +8,13 @@ import hashlib
 import json
 import os
 import platform
-import shutil
 import statistics
 import subprocess
-import tempfile
 from pathlib import Path
 
 HERE = Path("verification/pvm")
-OUTPUTS = {"bounded": Path("build/verification/pvm/performance"),
-           "gas-only": Path("build/verification/pvm/performance-gas-only")}
+OUT = Path("build/verification/pvm/performance")
+SCHEMA = 5
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
 X86_TARGET = "x86-64-v3"
@@ -27,10 +25,10 @@ def output(*args):
     return subprocess.check_output(args, text=True, timeout=120).strip()
 
 
-def build(compiler, here, out):
+def build(compiler, out):
     """Use the verified PolkaVM lockfile but keep the benchmark link separate."""
     obj = out.resolve() / "perf.o"
-    subprocess.run([compiler, "build", here / "perf.xlls", "-I", "rx-pvm=pvm",
+    subprocess.run([compiler, "build", HERE / "perf.xlls", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
                     "--emit=obj", "-O3", "-o", obj], check=True)
     env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(out.parent.resolve() / "cargo-home"),
@@ -74,10 +72,11 @@ def target_label(target):
 
 def summary(data):
     """Use one median per process, retaining all observations in the report."""
-    # Older reports used only the bounded Ragnaröx bridge.
-    mode = data.get("rx_mode", "bounded")
+    # Replay archived results with the reader from their original revision.
+    if data["schema"] != SCHEMA:
+        raise ValueError("unexpected benchmark schema")
     lines = [f"## PVM interpreters on {data['os']} {data['arch']}", "",
-             f"Ragnaröx **{mode}** and PolkaVM **gas-only**. Both use synchronous gas.",
+             "Ragnaröx and PolkaVM use synchronous gas.",
              f"Commit `{data['revision']}`, {data['compiler']}.",
              "Elapsed microseconds per invocation. Ratios above 1 mean Ragnaröx took longer.",
              "Cold includes admission. Reused calls restore guest state before execution.", "",
@@ -85,14 +84,10 @@ def summary(data):
     # Report what the measured build requested, independent of the replay host.
     if "target" in data:
         lines.insert(3, target_label(data["target"]))
-    # Pre-default reports may omit the optimization or carry the historical O2 label.
-    if "optimization" in data:
-        lines.insert(3, f"Ragnaröx `-{data['optimization']}`, PolkaVM locked release.")
+    lines.insert(3, f"Ragnaröx `-{data['optimization']}`, PolkaVM locked release.")
     lines.extend(rows(data))
-    # Allow synthetic-only reports when replaying samples with current engine keys.
-    if "guests" in data:
-        lines.extend(["", "### Compiled guests", ""])
-        lines.extend(rows(data["guests"]))
+    lines.extend(["", "### Compiled guests", ""])
+    lines.extend(rows(data["guests"]))
     return "\n".join(lines) + "\n"
 
 
@@ -132,14 +127,11 @@ def cpu_model():
 
 # Build once and publish the comparison only after every process succeeds.
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=OUTPUTS, default="bounded",
-                        help="Ragnaröx public execution mode (default bounded)")
-    mode = parser.parse_args().mode
-    run(mode, OUTPUTS[mode], os.environ.get("XLLC", "build/xllc"))
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    run(OUT, os.environ.get("XLLC", "build/xllc"))
 
 
-def run(mode, out, compiler, *, isa=None, optimization="O3"):
+def run(out, compiler, *, isa=None, optimization="O3"):
     """Scope the selected targets to one pass, including the unchanged guest driver."""
     # The manual ISA workflow supplies one explicit target per pass.
     if isa is None and platform.machine() == "x86_64":
@@ -154,7 +146,7 @@ def run(mode, out, compiler, *, isa=None, optimization="O3"):
     previous = {key: os.environ.get(key) for key in env}
     try:
         os.environ.update(env)
-        measure_suite(mode, out, HERE / "bench_compiler.py", isa, optimization)
+        measure_suite(out, HERE / "bench_compiler.py", isa, optimization)
     finally:
         # Keep subsequent passes independent even if a compiler fails.
         for key, value in previous.items():
@@ -165,7 +157,7 @@ def run(mode, out, compiler, *, isa=None, optimization="O3"):
                 os.environ[key] = value
 
 
-def measure_suite(mode, out, compiler, isa, optimization):
+def measure_suite(out, compiler, isa, optimization):
     """Run the same checked suite with a caller-selected compiler and output directory."""
     import guests
 
@@ -179,8 +171,7 @@ def measure_suite(mode, out, compiler, isa, optimization):
     # Reject dropped or duplicated workloads even if both engines agree.
     if len(cases) != 11 or len(set(cases)) != 11:
         raise ValueError("expected eleven distinct PVMBEN01 cases")
-    limits = dict(synthetic=2560128, compiled=10000000000) if mode == "bounded" else None
-    data = dict(schema=4, rx_mode=mode, rx_attempt_limits=limits, polkavm_mode="gas-only",
+    data = dict(schema=SCHEMA,
                 revision=output("git", "rev-parse", "HEAD"),
                 dirty=bool(output("git", "status", "--porcelain")),
                 os=platform.system(), arch=platform.machine(), compiler=output(compiler, "--version"),
@@ -196,25 +187,17 @@ def measure_suite(mode, out, compiler, isa, optimization):
     # Historical reports and hosts using their compiler defaults omit this field.
     if isa is not None:
         data["target"] = target_info(isa)
-    # Supply the selected adapter without changing the historical guest driver.
-    # Only the two bridge roots are staged. Cargo uses the original locked tree.
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        here = Path(folder)
-        (here / "reference").symlink_to((HERE / "reference").resolve(), target_is_directory=True)
-        adapter = "mode.xlls" if mode == "bounded" else "gas-only.xlls"
-        shutil.copyfile(HERE / adapter, here / "mode.xlls")
-        # Exercise each entry point with its actual adapter before timing.
-        for source in ("perf.xlls", "guest.xlls"):
-            shutil.copyfile(HERE / source, here / source)
-            subprocess.run([compiler, "test", here / source, "-I", "rx-pvm=pvm",
-                            "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
-                            "-I", "vendor/xllc-bindings/bindings/libc", "-O3"], check=True)
-        binary = build(compiler, here, out)
-        # Alternate first position to balance transient load and thermal effects.
-        for i in range(ROUNDS):
-            order = ["rx", "polkavm"] if i % 2 == 0 else ["polkavm", "rx"]
-            data["rounds"].append({key: measure(binary, key, cases) for key in order})
-        data["guests"] = guests.measure(compiler, here, out, data["polkavm"])
+    # Check the measured entry points before timing either driver.
+    for source in ("perf.xlls", "guest.xlls"):
+        subprocess.run([compiler, "test", HERE / source, "-I", "rx-pvm=pvm",
+                        "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                        "-I", "vendor/xllc-bindings/bindings/libc", "-O3"], check=True)
+    binary = build(compiler, out)
+    # Alternate first position to balance transient load and thermal effects.
+    for i in range(ROUNDS):
+        order = ["rx", "polkavm"] if i % 2 == 0 else ["polkavm", "rx"]
+        data["rounds"].append({key: measure(binary, key, cases) for key in order})
+    data["guests"] = guests.measure(compiler, HERE, out, data["polkavm"])
     data["bridges"] = {name: json.loads((out / f"{name}.json").read_text())
                        for name in ("perf", "guest")}
     text = summary(data)

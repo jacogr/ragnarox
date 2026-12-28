@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Instrument a disposable bounded interpreter and run each checked input once."""
+"""Instrument a disposable gas-metered interpreter and run each checked input once."""
 
 import argparse
 import json
@@ -33,13 +33,16 @@ def instrument(tmp):
     shutil.copytree("pvm", tmp / "pvm")
     path = tmp / "pvm/interpreter.xlls"
     init = "~owner/program = %program"
-    dispatch = "%next = %fn(~t, ~index)"
     text = replace(path.read_text(), init, init + "\n\t@census.scan(%program)")
-    text = replace(text, dispatch, dispatch + """
-        ; Bounded dispatch retains every marker. Each debit has a valid origin PC.
+    # Emit unlikely after metering so the original PC remains in the adjacency trace.
+    omit = "&if and i1 %gasOnly, &(icmp eq i8 %i/op, 2) { &continue }"
+    text = replace(text, omit, "")
+    # Preserve the incoming index until the handler has returned its successor.
+    text = replace(text, "~index = %fn(~t, ~index)", """%next = %fn(~t, ~index)
         %origin = zext i32 ~t/table/entries[&(zext i32 ~index to i64)]/pc to i64
         call void @census_hit(i64 %origin, i64 &(zext i1 &(icmp eq ptr %fn, @thread.debit) to i64),
-            i64 &(zext i1 &(icmp eq i32 %next, ~index) to i64))""")
+            i64 &(zext i1 &(icmp eq i32 %next, ~index) to i64))
+        ~index = %next""")
     path.write_text(text + "\n" + (ROOT / "count.xlls").read_text())
     shutil.copytree(bench.HERE / "reference", tmp / "reference")
 

@@ -7,7 +7,6 @@
 ; The immutable program wire lives until the next prepare. Snapshot bytes
 ; must stay live and unchanged through the last check of a successful run.
 ; The next run or prepare discards the old snapshot before borrowing another.
-&import "mode.xlls" { @benchmark.invoke, @benchmark.gas }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:endian> { @load.le32, @store.le32 }
 &import <string.h> { @memcmp }
@@ -16,7 +15,7 @@
 &import <rx-pvm:memory> { %Memory, %Access, @memory.write, @memory.capture, &Access::Read, &Access::Write }
 &import <rx-pvm:regions> { %Regions, @regions.reset, @regions.capture }
 &import <rx-pvm:interpreter> { %Prepared, @prepared.init.with_map }
-&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic }
+&import <rx-pvm:host> { %Reply, @host.prepared.gas, &Reply::Continue, &Reply::Panic }
 
 %Guest = &struct {
 	prepared: %Prepared, offsets: [1048576 x i32], ready: i1, halted: i1, count: i64,
@@ -218,26 +217,22 @@ define i64 @rx_guest_run(i64 %pc, i64 %gas, ptr(&const i64) %seed,
 	~ctx/rom = @slice.from(%rom, %rom_len)
 	%limit = select i1 &(icmp ult i64 %capacity, 4194304), i64 %capacity, i64 4194304
 	~ctx/events = @slice.from(%events, %limit)
-	; Both measurement modes use the same host effects and outcome checks.
-	&if %exit = @benchmark.invoke(~g[0]/prepared, ~m, ~ram, @reply, ~ctx, true) {
-		; Only certify runs entirely served by published blocks.
-		&if ~g[0]/prepared/fallback { &ret 5 }
-		; A fault, exhausted gas or panic invalidates the run.
-		&if icmp ne i8 %exit/reason, &Reason::Halt { &ret 3 }
-		~i = 0
-		; Materialize the final registers before the caller stops timing.
-		&while icmp ult i64 ~i, 13 {
-			%out[~i] = ~m/regs[~i]
-			~i = add i64 ~i, 1
-		}
-		%out[13] = %exit/gas
-		%out[14] = ~ctx/used
-		~g[0]/count = %count
-		~g[0]/halted = true
-		&ret 0
-	} &else %exhausted {
-		&ret 4
+	%exit = @host.prepared.gas(~g[0]/prepared, ~m, ~ram, @reply, ~ctx)
+	; Only certify runs entirely served by published blocks.
+	&if ~g[0]/prepared/fallback { &ret 5 }
+	; A fault, exhausted gas or panic invalidates the run.
+	&if icmp ne i8 %exit/reason, &Reason::Halt { &ret 3 }
+	~i = 0
+	; Materialize the final registers before the caller stops timing.
+	&while icmp ult i64 ~i, 13 {
+		%out[~i] = ~m/regs[~i]
+		~i = add i64 ~i, 1
 	}
+	%out[13] = %exit/gas
+	%out[14] = ~ctx/used
+	~g[0]/count = %count
+	~g[0]/halted = true
+	&ret 0
 }
 
 ; Compare the last halted map against the original packed headers and
@@ -306,8 +301,6 @@ define i64 @rx_guest_check(ptr(&const i8) %pages, i64 %count, ptr(&const i8) %ex
 	%result = &addr(~out[0])
 	&try icmp eq i64 &(@rx_guest_prepare(~wire/data, ~wire/len)), 0
 	&try icmp eq i64 &(@rx_guest_run(0, 108, %regs, %bounds, null, null, %map, 2, %ids, ~rom/data, 4, %dst, 7, %result)), 0
-	~owner: ptr(%Guest) = @guest
-	&try icmp eq i1 ~owner[0]/prepared/gasOnly, &(@benchmark.gas())
 	&try icmp eq i64 &(@rx_guest_restored()), 8192
 	&try icmp eq i64 ~out[7], 2
 	&try icmp eq i64 ~out[13], 7
