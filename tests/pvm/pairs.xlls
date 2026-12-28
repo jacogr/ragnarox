@@ -76,6 +76,12 @@ define private i1 @check.width(%Machine %seed, &ref %Memory ~ram, i32 %slot, i32
 	&try @compare.pair(%p, ~m)
 	&try @check.width(~m, ~ram, 1, 2)
 	&try @compare.pair(%p, ~m)
+	; Forwarding caches the other input only when the add replaces the shift.
+	~other: i32 = 0
+	&cfg(define = "pvm_fusion") {
+		&cfg(define = "pvm_fusion_forward") { ~other = 3 }
+	}
+	&try icmp eq i32 ~s[0]/cells[1]/a3, ~other
 	%shift = @interpreter.step(%p, ~m, ~ram)
 	&try icmp eq i8 %shift/reason, &Reason::Continue
 	&try icmp eq i64 ~m/regs[1], 42
@@ -1049,4 +1055,180 @@ define private i32 @store.width() {
 		&try @check.width(~m, ~ram, 1, 1)
 		~i = add i64 ~i, 1
 	}
+}
+
+&test "a forwarded scaled sum survives a fault at the paid load" {
+	%p = &try @program.validate(&s"\00\00\0B\97\21\01\C8\31\01\82\14\00\32\00\49\02")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 2
+	~m/regs[3] = 65532
+	&try @compare.readonly(%p, ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 ~m/pc, 6
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~m/regs[1], 65536
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65536, 8, 77)
+	~m/regs[3] = 0
+	~m/gas = 0
+	&try @compare.readonly(%p, ~m, ~ram)
+}
+
+&test "a fault suppresses a negative load stride until the paid retry" {
+	%p = &try @program.validate(&s"\00\00\08\82\12\00\95\11\E8\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	&try @compare.readonly(%p, ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i64 ~m/regs[1], 65536
+	&try icmp eq i1 ~m/charged, true
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65536, 8, 77)
+	~m/gas = 0
+	&try @compare.readonly(%p, ~m, ~ram)
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_load_post") { ~width = 2 }
+	&try @check.width(~m, ~ram, 1, ~width)
+	~m/pc = 3
+	~m/regs[1] = 13
+	&try @compare.readonly(%p, ~m, ~ram)
+	; A load into the base makes the following update depend on loaded data.
+	%alias = &try @program.validate(&s"\00\00\08\82\11\00\95\11\E8\32\00\49")
+	@prepared.init(~s[0], %alias)
+	~m = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	&try @compare.readonly(%alias, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+}
+
+&test "only the load address wraps when a load overwrites an immediate sum" {
+	%p = &try @program.validate(&s"\00\00\08\95\31\09\82\11\FC\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[3] = 4295032827
+	&try @compare.readonly(%p, ~seed, ~ram)
+	~m: %Machine = ~seed
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~m/regs[1], 4295032836
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65536, 8, 77)
+	~m/regs[3] = 0
+	~m/gas = 0
+	&try @compare.readonly(%p, ~m, ~ram)
+	&try @compare.readonly(%p, ~seed, ~ram)
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_add_load") { ~width = 2 }
+	&try @check.width(~seed, ~ram, 1, ~width)
+}
+
+&test "a dependent load joins the earlier add before its own base update" {
+	%p = &try @program.validate(&s"\00\00\0B\95\31\09\82\12\FC\95\11\E8\32\00\49\02")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[3] = 65531
+	~m/regs[1] = 65540
+	~first: i32 = 1
+	~second: i32 = 1
+	&cfg(define = "pvm_fusion_load_post") { ~second = 2 }
+	&cfg(define = "pvm_fusion_add_load") {
+		~first = 2
+		~second = 1
+	}
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65536, 8, 77)
+	&try @compare.readonly(%p, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, ~first)
+	&try @check.width(~m, ~ram, 2, ~second)
+	; Rebind the same handlers for a standard read-only region and back.
+	~r: %Regions = zeroinitializer
+	~r/rw/base = 131072
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"\01\02\03\04\05\06\07\08"
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	&try @compare.readonly(%p, ~m, ~standard)
+	&try @check.width(~m, ~standard, 1, ~first)
+	&try @check.width(~m, ~standard, 2, ~second)
+	&try @compare.readonly(%p, ~m, ~ram)
+}
+
+; Compare both write policies and enter the original second operation directly.
+define private i1 @check.logic(%Program %p, i32 %width) {
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = u0x81234567ABCDEF01
+	~m/regs[3] = u0xFEDCBA9887654321
+	~m/regs[4] = 1234
+	&try @compare.pair(%p, ~m)
+	&try @check.width(~m, ~ram, 1, %width)
+	&try @check.width(~m, ~ram, 2, 1)
+	~m/regs[2] = -1
+	&try @compare.pair(%p, ~m)
+	~m/regs[2] = 0
+	&try @compare.pair(%p, ~m)
+	~m/pc = 3
+	~m/charged = true
+	~m/gas = 0
+	~m/regs[1] = 2119
+	&ret @compare.pair(%p, ~m)
+}
+
+&test "dependent logic preserves live results and folds overwritten masks" {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_logic") { ~width = 2 }
+	; Four reducible compositions and a mixed mask requiring both operations.
+	%both = &try @program.validate(&s"\00\00\08\84\21\9D\84\11\55\32\00\49")
+	%either = &try @program.validate(&s"\00\00\08\86\21\9D\86\11\55\32\00\49")
+	%flip = &try @program.validate(&s"\00\00\08\85\21\9D\85\11\55\32\00\49")
+	%constant = &try @program.validate(&s"\00\00\08\84\21\04\86\11\04\32\00\49")
+	%mixed = &try @program.validate(&s"\00\00\08\84\21\9D\85\11\55\32\00\49")
+	&try @check.logic(%both, ~width)
+	&try @check.logic(%either, ~width)
+	&try @check.logic(%flip, ~width)
+	&try @check.logic(%constant, ~width)
+	&try @check.logic(%mixed, ~width)
+	; Cover both register orders, a live temporary and an aliased source.
+	%rr = &try @program.validate(&s"\00\00\08\D2\32\01\D4\14\02\32\00\49")
+	%ir = &try @program.validate(&s"\00\00\08\84\21\9D\D3\41\01\32\00\49")
+	%ri = &try @program.validate(&s"\00\00\08\D4\32\01\85\12\FF\32\00\49")
+	&try @check.logic(%rr, ~width)
+	&try @check.logic(%ir, ~width)
+	&try @check.logic(%ri, ~width)
+	; Neither zero nor two uses can bind the single independent operand.
+	%none = &try @program.validate(&s"\00\00\08\D3\32\01\D4\32\01\32\00\49")
+	%twice = &try @program.validate(&s"\00\00\08\84\21\04\D4\11\01\32\00\49")
+	&try @check.logic(%none, 1)
+	&try @check.logic(%twice, 1)
 }
