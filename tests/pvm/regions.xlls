@@ -430,3 +430,51 @@ define private void @swap.ram(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i64 ~r/rw/hi, 4096
 	&try icmp eq i1 ~s[0]/fallback, false
 }
+
+&test "stack growth rounds downward in place and stops at a five-page mapping" {
+	~pool: [28672 x i8]
+	%space = @slice.from(&addr(~pool[0]), 28672)
+	~r: %Regions = @layout()
+	~r/stack/base = 4294946816
+	~r/stack/size = 20480
+	&try @regions.reset(~r, %space)
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	; Poison the low page and the extra page rounded into the next growth.
+	~pool[8192] = 77
+	~pool[12288] = 88
+	&try @memory.write(~ram, 4294967295, &s"Z")
+	&try icmp eq i64 ~r/stack/lo, 16384
+	; A write just below two pages grows the suffix to four pages.
+	%grow = &try @memory.store(~ram, 4294959103, 2, 513)
+	&try icmp eq i8 %grow/reason, &Reason::Continue
+	&try icmp eq i64 ~r/stack/lo, 4096
+	&try icmp eq i8 ~pool[12288], 0
+	&try icmp eq i8 ~pool[8192], 77
+	&try icmp eq i8 ~pool[28671], 90
+	; A read straddling the resident edge must never expose old bytes.
+	~pool[12287] = 99
+	~out: i64 = -1
+	%split = &try @memory.load(~ram, 4294950911, 2, ~out)
+	&try icmp eq i8 %split/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 0
+	&try icmp eq i64 ~r/stack/lo, 4096
+	; A failed preflight cannot publish the last page.
+	%fault = &try @memory.store(~ram, 4294946815, 2, -1)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 ~r/stack/lo, 4096
+	&try icmp eq i8 ~pool[8192], 77
+	; Host writes use the same extent and retain the prior scalar store.
+	&try @memory.write(~ram, 4294946816, &s"A")
+	&try icmp eq i64 ~r/stack/lo, 0
+	&try icmp eq i8 ~pool[8192], 65
+	&try icmp eq i8 ~pool[12287], 0
+	%read = &try @memory.load(~ram, 4294959103, 2, ~out)
+	&try icmp eq i8 %read/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 513
+	&try @regions.reset(~r, %space)
+	&try icmp eq i64 ~r/stack/lo, 20480
+	%fresh = &try @memory.load(~ram, 4294967295, 1, ~out)
+	&try icmp eq i8 %fresh/reason, &Reason::Continue
+	&try icmp eq i64 ~out, 0
+}
