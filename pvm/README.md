@@ -680,7 +680,11 @@ attempt even when the initial budget is 2⁶⁴ − 1.
 
 The [ordinary PolkaVM loop](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L1793-L1809)
 and the gas-only loop check the current published length before each
-handler lookup. A handler can append a block, return a new index or
+handler lookup. During the exclusive loan, the invocation table owns the
+published length. Each successful reservation updates it after filling
+the block and its map entries. All prepared exits return the length to
+the owner alongside machine writeback, including failed step limits.
+A handler can append a block, return a new index or
 retry its own patched slot. Returning 0xffffffff ends dispatch with the
 stored interrupt. The loop never counts attempts. Transfers can always
 prepare a successor while capacity permits. A capacity pause resumes at
