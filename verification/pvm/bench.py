@@ -205,6 +205,7 @@ def measure_suite(out, compiler, isa, optimization):
                        for name in ("perf", "guest")}
     # Require the actual synthetic and guest compiler arguments to match the report.
     for bridge in data["bridges"].values():
+        # Reject a missing, duplicated or unintended define.
         if bridge["xllc"].count(FUSION) != int(data["pvm_fusion"]):
             raise ValueError("inconsistent PVM fusion flags")
     text = summary(data)

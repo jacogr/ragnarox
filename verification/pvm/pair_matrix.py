@@ -142,7 +142,8 @@ def diagnose(folder, data):
     instrument(folder)
     here = folder / bench.HERE
     target = data.get("target", {}).get("rust_cpu", "")
-    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")), XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
+    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
+               XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
                CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
     # Select the identical Rust ISA in the isolated diagnostic build.
     if target:
@@ -187,10 +188,11 @@ def equations(folder, stem, target):
     # Compare all combined handlers with ordinary constant-opcode shift and addition.
     for name in ("thread.left", "thread.add", "thread.sum", *PAIR_HANDLERS, *TRIPLE_HANDLERS):
         symbol = ".L" + name
-        # No fusion code may remain in either control.
-        if symbol in sizes and folder.name != "pairs" and name in PAIR_HANDLERS + TRIPLE_HANDLERS:
-            raise ValueError(f"{stem}: unexpected handler {name}")
-        if symbol not in sizes and folder.name != "pairs" and name in PAIR_HANDLERS + TRIPLE_HANDLERS:
+        # Both controls omit all fusion handlers from the generated object.
+        if folder.name != "pairs" and name in PAIR_HANDLERS + TRIPLE_HANDLERS:
+            # A leaked handler would invalidate the control's size measurement.
+            if symbol in sizes:
+                raise ValueError(f"{stem}: unexpected handler {name}")
             continue
         body, = re.findall(r"^define [^\n]*@" + re.escape(name) + r"\([^\n]*\n(.*?)^}", ir, re.M | re.S)
         result[name] = dict(text_bytes=sizes[symbol][1], switches=body.count("switch i8 "),
@@ -203,7 +205,8 @@ def first(folder, revision):
     command = [sys.executable, "-c",
                "import sys; sys.path.insert(0, 'verification/pvm'); import bench; from pathlib import Path; "
                "bench.run(Path.cwd(), sys.argv[1])", COMPILER]
-    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")), CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
+    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
+               CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     run = subprocess.run(command, cwd=folder, env=env, text=True, stderr=subprocess.PIPE)
     # Surface the full compiler log on failure and discard partial output.
     if run.returncode:
