@@ -1,0 +1,191 @@
+# Copyright (c) 2026 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Locate interpreter paths in the four original Linux benchmark links."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+import bench
+from doom_init import LLVM, symbols
+
+OUT = Path("build/verification/pvm/linked")
+COMPILER = Path("build/xllc")
+# Cover the retained bits loop and the frequent arithmetic and branch handlers.
+PAIRS = {
+    "debit": "charge_gas", "ltu": "branch_less_unsigned_imm",
+    "pop64": "count_set_bits_64", "leading64": "count_leading_zero_bits_64",
+    "trailing64": "count_trailing_zero_bits_64", "reverse": "reverse_byte_64",
+    "rotr64": "rotate_right_64", "xor.reg": "xor", "add": "add_imm_64",
+    "add.word": "add_imm_32", "sum": "add_64", "left": "shift_logical_left_imm_64",
+    "right": "shift_logical_right_imm_64", "right.word": "shift_logical_right_imm_32",
+    "ne": "branch_not_eq_imm", "les": "branch_less_or_equal_signed_imm",
+    "lts.reg": "branch_less_signed",
+}
+
+
+def digest(path):
+    """Hash the complete file, including ELF metadata for linked examples."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def text_section(path, scratch):
+    """Give objcopy a separate output so it never rewrites the measured file."""
+    raw = scratch / "section.bin"
+    subprocess.run([LLVM / "llvm-objcopy", "--dump-section", f".text={raw}",
+                    path, scratch / "copy.o"], check=True)
+    return raw.read_bytes()
+
+
+def companion(source, mode, scratch):
+    """Recover local labels with the same staged adapter and compiler as the benchmark."""
+    # Stage the adapter that produced the measured link for this mode.
+    adapter = "mode.xlls" if mode == "bounded" else "gas-only.xlls"
+    shutil.copyfile(bench.HERE / adapter, scratch / "mode.xlls")
+    bridge = scratch / f"{source}.xlls"
+    shutil.copyfile(bench.HERE / bridge.name, bridge)
+    imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
+    # Only the guest bridge imports the libc bindings.
+    if source == "guest":
+        imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    ir, named = scratch / "bridge.ll", scratch / "named.o"
+    subprocess.run([COMPILER, "expand", bridge, *imports, "-o", ir], check=True)
+    subprocess.run([LLVM / "clang", "-O2", "-Wa,-L", "-c", ir, "-o", named], check=True)
+    return named
+
+
+def inspect(mode, folder, example, out, scratch):
+    """Match the bridge between two exported anchors and verify linked hot bodies."""
+    source = "guest" if example == "guests" else "perf"
+    binary = folder / "target/release/examples" / example
+    obj = folder / f"{source}.o"
+    named = companion(source, mode, scratch)
+    code = text_section(obj, scratch)
+    # A companion with different code cannot locate private functions.
+    if text_section(named, scratch) != code:
+        raise ValueError(f"{obj}: companion text differs")
+    local, linked = symbols(named), symbols(binary)
+    first, last = f"rx_{source}_prepare", "bits.at"
+    base = linked[first][0] - local[first][0]
+    # The second exported anchor must follow the handlers at the same displacement.
+    if linked[last][0] - local[last][0] != base:
+        raise ValueError(f"{binary}: inconsistent bridge displacement")
+    section = bench.output(LLVM / "llvm-objdump", "-h", binary)
+    vma = int(next(line.split()[3] for line in section.splitlines()
+                   if line.split()[1:2] == [".text"]), 16)
+    text = text_section(binary, scratch)
+    report = dict(binary_sha256=digest(binary), object_sha256=digest(obj),
+                  matched_text_sha256=hashlib.sha256(code).hexdigest(),
+                  base=hex(base), anchors={k: hex(linked[k][0]) for k in (first, last)},
+                  paths={})
+    # Dispatch may be inlined into the entry loop or emitted separately.
+    suffix = ".gas" if mode == "gas-only" else ""
+    loops = ["thread.run" + suffix, "thread.dispatch" + suffix]
+    names = [f"thread.{name}" for name in PAIRS]
+    paths = {}
+    # Map the selected handlers and their callers from the companion.
+    for name in names + loops + ["host.loop"]:
+        # Private labels carry a local prefix while internal names may survive.
+        symbol = ".L" + name if ".L" + name in local else name
+        # The inliner may remove a standalone dispatch or host wrapper.
+        if symbol not in local and name in (loops[1], "host.loop"):
+            continue
+        offset, size = local[symbol]
+        # Private ranges must fit completely between the exported anchors.
+        if offset < local[first][0] or not size or offset + size > local[last][0]:
+            raise ValueError(f"{binary}: unanchored {name}")
+        start = base + offset
+        at = start - vma
+        # The selected leaf handlers contain no linker relocations.
+        if name in names and text[at:at + size] != code[offset:offset + size]:
+            raise ValueError(f"{binary}: linked bytes differ for {name}")
+        paths[name] = (start, size)
+
+    # Read the non-debug PolkaVM symbols directly from this same release link.
+    table = bench.output(LLVM / "llvm-nm", "-nSC", "--defined-only", binary)
+    (out / f"{example}.symbols").write_text(table + "\n")
+    rust = {"polkavm::interpreter::raw_handlers::" + op + "::<false>" for op in PAIRS.values()}
+    dispatch = "<polkavm::interpreter::InterpretedInstance>::run_impl::<false>"
+    rust.add(dispatch)
+    # Find release paths by name regardless of their order in the final link.
+    for line in table.splitlines():
+        fields = line.split(maxsplit=3)
+        # Discard data and unrelated code, including debug handlers.
+        if len(fields) == 4 and fields[2] in ("t", "T"):
+            name = fields[3].split(" (.llvm.")[0]
+            # Only the requested non-debug instantiations describe the measured handlers.
+            if name in rust:
+                paths[name] = (int(fields[0], 16), int(fields[1], 16))
+    # A missing non-debug counterpart would leave an unpaired comparison.
+    if rust - paths.keys():
+        raise ValueError(f"{binary}: missing {rust - paths.keys()}")
+
+    with (out / f"{example}.asm").open("w") as stream:
+        # Disassemble the measured image at linked virtual addresses only.
+        for name, (start, size) in paths.items():
+            # Reject empty ranges and addresses outside the linked text section.
+            if size <= 0 or start < vma or start + size > vma + len(text):
+                raise ValueError(f"{binary}: invalid range for {name}")
+            asm = bench.output(LLVM / "llvm-objdump", "-d", "-C",
+                               f"--start-address={start}", f"--stop-address={start + size}", binary)
+            print(f"\n{name} at {start:#x}\n{asm}", file=stream)
+            calls = []
+            # Separate register and indexed calls from RIP-relative library calls.
+            for match in re.finditer(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)"
+                                     r"callq?\s+\*(?:%|\()", asm, re.M):
+                pc = int(match[1], 16)
+                instruction = bytes.fromhex(match[2])
+                offset = pc - base
+                # Check the dispatch call itself even in a relocated function.
+                if name not in rust and instruction != code[offset:offset + len(instruction)]:
+                    raise ValueError(f"{binary}: indirect call differs at {pc:#x}")
+                calls.append(hex(pc))
+            entry = dict(address=hex(start), size=size, indirect_calls=calls)
+            # Private bridge labels need object offsets to reconstruct their linked addresses.
+            if name not in rust:
+                entry.update(object_offset=hex(start - base), bytes_matched=name in names)
+            report["paths"][name] = entry
+    # Each engine must have a linked indirect call in its dispatch path.
+    for candidates in (loops, [dispatch]):
+        # A host callback alone cannot establish that the dispatch loop was located.
+        if not any(report["paths"][n]["indirect_calls"] for n in candidates if n in paths):
+            raise ValueError(f"{binary}: missing dispatch in {candidates}")
+    return report
+
+
+def main():
+    """Publish only reports belonging to this checkout and this workflow attempt."""
+    revision = bench.output("git", "rev-parse", "HEAD")
+    # Keep each result with the links from its own benchmark directory.
+    for mode, folder in bench.OUTPUTS.items():
+        results = folder / "results.json"
+        data = json.loads(results.read_text())
+        expected = dict(revision=revision, dirty=False, rx_mode=mode, os="Linux", arch="x86_64",
+                        cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
+                        run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
+        # Never combine stale measurements with a new set of links.
+        if any(data[key] != value for key, value in expected.items()):
+            raise ValueError(f"{results}: unexpected benchmark metadata")
+        out = OUT / mode
+        out.mkdir(parents=True)
+        shutil.copyfile(results, out / results.name)
+        report = dict(expected, polkavm=data["polkavm"], examples={})
+        # Synthetic and compiled workloads use separately linked bridges.
+        for example in ("perf", "guests"):
+            # Keep all companion objects outside the artifact directory.
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                report["examples"][example] = inspect(mode, folder, example, out, Path(tmp))
+        (out / "offsets.json").write_text(json.dumps(report, indent=2) + "\n")
+        sums = [f"{digest(path)}  {path.name}\n" for path in sorted(out.iterdir())]
+        (out / "SHA256SUMS").write_text("".join(sums))
+
+
+# Importing the inspector must leave existing measurements untouched.
+if __name__ == "__main__":
+    main()

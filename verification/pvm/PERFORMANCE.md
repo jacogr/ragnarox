@@ -150,6 +150,34 @@ Read cold and reused results separately for each architecture. Ratios above
 1 help identify where to investigate invocation costs. Repeat measurements
 when differences are small or results vary across runs.
 
+## Manual linked interpreter inspection
+
+Dispatch [Inspect linked PVM interpreters](../../.github/workflows/pvm-linked.yml)
+on `master` for Linux x86-64. The job runs the two ordinary benchmark
+commands with one compiler before inspecting the four measured release
+examples. The `pvm-linked-x86_64-<attempt>` artifact expires after three
+days. Each of `bounded/` and `gas-only/` contains the original
+`results.json`, `offsets.json`, `perf.asm`, `perf.symbols`, `guests.asm`,
+`guests.symbols` and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` inside
+each directory. Executables, companion objects and input assets stay on
+the runner.
+
+The [inspector](linked.py) matches the entire unlinked bridge text against
+a companion retaining local labels. Two exported symbols anchor its
+offsets in each linked example. The report records executable and object
+SHA256 digests, linked virtual addresses before relocation at load time,
+function sizes, register and indexed call sites, and bridge offsets.
+It checks the bytes of the selected Ragnaröx leaf handlers and indirect
+calls in the linked image. Dispatch functions may contain relocations.
+PolkaVM ranges come from the linked non-debug symbols. Use the named
+headings in the disassembly for private ranges because the disassembler
+may print the nearest surviving symbol.
+
+For bounded dispatch look in `thread.run` or `thread.dispatch`. For gas-only
+dispatch look in `thread.run.gas` or `thread.dispatch.gas`. Both links
+retain the bounded `host.loop` path. Its indirect calls include host
+callbacks and do not identify the gas-only dispatch site.
+
 ## Manual optimization comparison
 
 Run **Compare PVM optimization levels** on `master`. Each Linux job runs
