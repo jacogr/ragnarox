@@ -173,6 +173,11 @@ PolkaVM ranges come from the linked non-debug symbols. Use the named
 headings in the disassembly for private ranges because the disassembler
 may print the nearest surviving symbol.
 
+For bounded dispatch look in `thread.run` or `thread.dispatch`. For gas-only
+dispatch look in `thread.run.gas` or `thread.dispatch.gas`. Both links
+retain the bounded `host.loop` path. Its indirect calls include host
+callbacks and do not identify the gas-only dispatch site.
+
 ## Manual optimization comparison
 
 Run **Compare PVM optimization levels** on `master`. Each Linux job runs

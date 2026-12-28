@@ -45,6 +45,7 @@ def text_section(path, scratch):
 
 def companion(source, mode, scratch):
     """Recover local labels with the same staged adapter and compiler as the benchmark."""
+    # Stage the adapter that produced the measured link for this mode.
     adapter = "mode.xlls" if mode == "bounded" else "gas-only.xlls"
     shutil.copyfile(bench.HERE / adapter, scratch / "mode.xlls")
     bridge = scratch / f"{source}.xlls"
@@ -88,7 +89,9 @@ def inspect(mode, folder, example, out, scratch):
     loops = ["thread.run" + suffix, "thread.dispatch" + suffix]
     names = [f"thread.{name}" for name in PAIRS]
     paths = {}
+    # Map the selected handlers and their callers from the companion.
     for name in names + loops + ["host.loop"]:
+        # Private labels carry a local prefix while internal names may survive.
         symbol = ".L" + name if ".L" + name in local else name
         # The inliner may remove a standalone dispatch or host wrapper.
         if symbol not in local and name in (loops[1], "host.loop"):
@@ -110,26 +113,30 @@ def inspect(mode, folder, example, out, scratch):
     rust = {"polkavm::interpreter::raw_handlers::" + op + "::<false>" for op in PAIRS.values()}
     dispatch = "<polkavm::interpreter::InterpretedInstance>::run_impl::<false>"
     rust.add(dispatch)
+    # Find release paths by name regardless of their order in the final link.
     for line in table.splitlines():
         fields = line.split(maxsplit=3)
         # Discard data and unrelated code, including debug handlers.
         if len(fields) == 4 and fields[2] in ("t", "T"):
             name = fields[3].split(" (.llvm.")[0]
+            # Only the requested non-debug instantiations describe the measured handlers.
             if name in rust:
                 paths[name] = (int(fields[0], 16), int(fields[1], 16))
+    # A missing non-debug counterpart would leave an unpaired comparison.
     if rust - paths.keys():
         raise ValueError(f"{binary}: missing {rust - paths.keys()}")
 
     with (out / f"{example}.asm").open("w") as stream:
         # Disassemble the measured image at linked virtual addresses only.
         for name, (start, size) in paths.items():
+            # Reject empty ranges and addresses outside the linked text section.
             if size <= 0 or start < vma or start + size > vma + len(text):
                 raise ValueError(f"{binary}: invalid range for {name}")
             asm = bench.output(LLVM / "llvm-objdump", "-d", "-C",
                                f"--start-address={start}", f"--stop-address={start + size}", binary)
             print(f"\n{name} at {start:#x}\n{asm}", file=stream)
-            # Separate register and indexed calls from RIP-relative library calls.
             calls = []
+            # Separate register and indexed calls from RIP-relative library calls.
             for match in re.finditer(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)"
                                      r"callq?\s+\*(?:%|\()", asm, re.M):
                 pc = int(match[1], 16)
@@ -140,11 +147,13 @@ def inspect(mode, folder, example, out, scratch):
                     raise ValueError(f"{binary}: indirect call differs at {pc:#x}")
                 calls.append(hex(pc))
             entry = dict(address=hex(start), size=size, indirect_calls=calls)
+            # Private bridge labels need object offsets to reconstruct their linked addresses.
             if name not in rust:
                 entry.update(object_offset=hex(start - base), bytes_matched=name in names)
             report["paths"][name] = entry
     # Each engine must have a linked indirect call in its dispatch path.
     for candidates in (loops, [dispatch]):
+        # A host callback alone cannot establish that the dispatch loop was located.
         if not any(report["paths"][n]["indirect_calls"] for n in candidates if n in paths):
             raise ValueError(f"{binary}: missing dispatch in {candidates}")
     return report
@@ -153,6 +162,7 @@ def inspect(mode, folder, example, out, scratch):
 def main():
     """Publish only reports belonging to this checkout and this workflow attempt."""
     revision = bench.output("git", "rev-parse", "HEAD")
+    # Keep each result with the links from its own benchmark directory.
     for mode, folder in bench.OUTPUTS.items():
         results = folder / "results.json"
         data = json.loads(results.read_text())
@@ -166,6 +176,7 @@ def main():
         out.mkdir(parents=True)
         shutil.copyfile(results, out / results.name)
         report = dict(expected, polkavm=data["polkavm"], examples={})
+        # Synthetic and compiled workloads use separately linked bridges.
         for example in ("perf", "guests"):
             # Keep all companion objects outside the artifact directory.
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -175,5 +186,6 @@ def main():
         (out / "SHA256SUMS").write_text("".join(sums))
 
 
+# Importing the inspector must leave existing measurements untouched.
 if __name__ == "__main__":
     main()
