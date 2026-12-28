@@ -17,9 +17,9 @@ pull requests and reports. Describe performance differences with workload
 names, timings and ratios. Use the Gray Paper to resolve differences in behavior.
 
 Preserve 7edad93 as the historical unfused baseline. Project builds use
-`-Dpvm_fusion` for scaled loads, address calculations, indexed loads and
-bit extraction. Keep these patterns under one define. Without it, compile out the
-matcher and handlers. Reserve `-Dpvm_fusion_*` for future experiments.
+`-Dpvm_fusion` for scaled loads, address calculations, indexed loads,
+bit extraction and post-increment stores. Keep these patterns under one
+define. Without it, compile out the matcher and handlers. Reserve `-Dpvm_fusion_*` for future experiments.
 Keep general register pairs and workload-specific rules out of the default.
 Use the #191 census and compare both builds against checked execution.
 Gate each step on differential checks and independent

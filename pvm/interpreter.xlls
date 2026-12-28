@@ -471,8 +471,41 @@ define private void @thread.mode(&ref %Thread ~t) {
 		; Charge headers contain a price but no initialized opcode.
 		&if icmp ne ptr ~t/table/handlers[~pos], @thread.debit {
 			%pc = zext i32 ~t/table/entries[~pos]/pc to i64
-			; Preserve experimental pair starts while rebinding their scalar suffixes.
+			; Preserve combined store and memory-pair handlers across backend changes.
 			&cfg(define = "pvm_fusion") {
+				%post.old = ~t/table/handlers[~pos]
+				; Rebind the 1-byte store without losing its pointer update.
+				&if or i1 &(icmp eq ptr %post.old, @thread.post.byte.dynamic),
+						&(icmp eq ptr %post.old, @thread.post.byte.region) {
+					~t/table/handlers[~pos] = select i1 %standard,
+						ptr @thread.post.byte.region, ptr @thread.post.byte.dynamic
+					~pos = add i64 ~pos, 1
+					&continue
+				}
+				; Rebind the 2-byte store without losing its pointer update.
+				&if or i1 &(icmp eq ptr %post.old, @thread.post.half.dynamic),
+						&(icmp eq ptr %post.old, @thread.post.half.region) {
+					~t/table/handlers[~pos] = select i1 %standard,
+						ptr @thread.post.half.region, ptr @thread.post.half.dynamic
+					~pos = add i64 ~pos, 1
+					&continue
+				}
+				; Rebind the 4-byte store without losing its pointer update.
+				&if or i1 &(icmp eq ptr %post.old, @thread.post.word.dynamic),
+						&(icmp eq ptr %post.old, @thread.post.word.region) {
+					~t/table/handlers[~pos] = select i1 %standard,
+						ptr @thread.post.word.region, ptr @thread.post.word.dynamic
+					~pos = add i64 ~pos, 1
+					&continue
+				}
+				; Rebind the 8-byte store without losing its pointer update.
+				&if or i1 &(icmp eq ptr %post.old, @thread.post.full.dynamic),
+						&(icmp eq ptr %post.old, @thread.post.full.region) {
+					~t/table/handlers[~pos] = select i1 %standard,
+						ptr @thread.post.full.region, ptr @thread.post.full.dynamic
+					~pos = add i64 ~pos, 1
+					&continue
+				}
 				&cfg(define = "pvm_fusion_load_pair") {
 					%load.old = ~t/table/handlers[~pos]
 					; Retain the ascending load order on the new backend.
@@ -1002,6 +1035,52 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 		~at = %j
 		%pc = ~table/entries[%i]/pc
 		%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+		; CORE-V CV32E40P, Table 23, describes post-increment stores.
+		; https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html
+		; Adapt the load idiom in Singh et al., MICRO 2022, Table I to stores
+		; of 1, 2, 4 or 8 bytes with an independent signed displacement.
+		; https://webs.um.es/aros/papers/pdfs/ssingh-micro22.pdf#page=3
+		%row = sub i8 %op, 120
+		; Only indirect register stores can start this pair.
+		&if icmp ult i8 %row, 4 {
+			%post.pc = ~table/entries[%j]/pc
+			; An omitted marker still breaks bytecode adjacency.
+			&if icmp eq i32 ~table/entries[%i]/next, %post.pc {
+				; Other successors remain eligible for the optional store pair.
+				&if icmp eq i8 ~p/frame/code/data[&(zext i32 %post.pc to i64)], 149 {
+					%post.base = ~table/hot[%i]/a2
+					; The full-width add must update the store base.
+					&if icmp ne i32 %post.base, ~table/hot[%j]/a0 { &continue }
+					; The update reads the same live pointer.
+					&if icmp ne i32 %post.base, ~table/hot[%j]/a1 { &continue }
+					%post.width = shl i32 1, &(zext i8 %row to i32)
+					; Only a positive stride of exactly one field qualifies.
+					&if icmp ne i32 %post.width, ~table/hot[%j]/a2 { &continue }
+					; Select the 1-byte store for the current backend.
+					&if icmp eq i8 %row, 0 {
+						~table/handlers[%i] = select i1 ~table/standard[0],
+							ptr @thread.post.byte.region, ptr @thread.post.byte.dynamic
+					}
+					; Select the 2-byte store for the current backend.
+					&if icmp eq i8 %row, 1 {
+						~table/handlers[%i] = select i1 ~table/standard[0],
+							ptr @thread.post.half.region, ptr @thread.post.half.dynamic
+					}
+					; Select the 4-byte store for the current backend.
+					&if icmp eq i8 %row, 2 {
+						~table/handlers[%i] = select i1 ~table/standard[0],
+							ptr @thread.post.word.region, ptr @thread.post.word.dynamic
+					}
+					; Select the 8-byte store for the current backend.
+					&if icmp eq i8 %row, 3 {
+						~table/handlers[%i] = select i1 ~table/standard[0],
+							ptr @thread.post.full.region, ptr @thread.post.full.dynamic
+					}
+					~at = add i64 %i, 2
+					&continue
+				}
+			}
+		}
 		; Singh et al., MICRO 2022, Table I, https://doi.org/10.1109/MICRO56248.2022.00026
 		; Adjacent 64-bit loads or stores share a base with offsets eight bytes apart.
 		; Extend the +8 idiom to -8 without reversing guest order.
@@ -2442,6 +2521,58 @@ define private %Target @thread.storepair.region.up(&ref %Thread ~t, %Target %pos
 define private %Target @thread.storepair.region.down(&ref %Thread ~t, %Target %pos) {
 	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
 }
+}
+
+; Use the scalar store and forward the original base to the full-width add.
+; A failed store leaves the pointer and fault PC intact.
+define private %Target @post.commit(&ref %Thread ~t, %Target %pos, i64 %op, i1 %standard, i64 %step) alwaysinline {
+	%b = zext i32 ~t/table/hot[&(zext i32 %pos to i64)]/a2 to i64
+	%base = ~t/machine/regs[%b]
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 %op, i1 %standard)
+	; Propagate faults and panics before committing the increment.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	~t/machine/regs[%b] = add i64 %base, %step
+	&ret add i32 %pos, 2
+}
+
+; Advance by 1 after a successful 1-byte store on dynamic pages.
+define private %Target @thread.post.byte.dynamic(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 false, i64 1)
+}
+
+; Advance by 1 after a successful 1-byte store on standard regions.
+define private %Target @thread.post.byte.region(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 true, i64 1)
+}
+
+; Advance by 2 after a successful 2-byte store on dynamic pages.
+define private %Target @thread.post.half.dynamic(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 false, i64 2)
+}
+
+; Advance by 2 after a successful 2-byte store on standard regions.
+define private %Target @thread.post.half.region(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 true, i64 2)
+}
+
+; Advance by 4 after a successful 4-byte store on dynamic pages.
+define private %Target @thread.post.word.dynamic(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 false, i64 4)
+}
+
+; Advance by 4 after a successful 4-byte store on standard regions.
+define private %Target @thread.post.word.region(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 true, i64 4)
+}
+
+; Advance by 8 after a successful 8-byte store on dynamic pages.
+define private %Target @thread.post.full.dynamic(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 false, i64 8)
+}
+
+; Advance by 8 after a successful 8-byte store on standard regions.
+define private %Target @thread.post.full.region(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 true, i64 8)
 }
 
 ; The sum is already committed. Run the prebound load at its own index

@@ -609,7 +609,7 @@ payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-Project builds enable four prepared instruction patterns with
+Project builds enable five prepared instruction patterns with
 `-Dpvm_fusion`. Omitting the define removes the preparation pass and
 all combined handlers. Use `make check PVM_FUSION=0` to exercise this
 single-instruction build. The checked interpreter and single-step API
@@ -620,6 +620,21 @@ At each start it takes the longest match and skips the consumed slots.
 Only the first handler is replaced. Interior entries, gas charges and
 arena sizes stay intact. An omitted marker breaks adjacency. Arithmetic
 and a following branch retain separate handlers.
+
+A post-increment store combines an indirect register store of 1, 2, 4
+or 8 bytes with an adjacent full-width immediate add of that byte count
+to the same base register. The store uses the original source and signed
+displacement even when the source aliases the base. Only a successful
+store advances the original 64-bit pointer. A fault leaves the base
+unchanged for retry at the paid store PC. Entering the add directly
+updates the live pointer without touching memory. A backend change
+rebinds the combined handler for the same width.
+
+[CORE-V CV32E40P, Table 23](https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html)
+describes post-increment stores. The PVM rule adapts the post-increment
+load in [Singh et al., MICRO 2022, Table I](https://webs.um.es/aros/papers/pdfs/ssingh-micro22.pdf#page=3)
+to stores, including 64-bit fields. A following store remains eligible
+for the separate experimental store pair.
 
 The [LLVM RISC-V bit extraction rule](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/RISCV/RISCVMacroFusion.td)
 inspired the immediate left shift followed by a logical or arithmetic
