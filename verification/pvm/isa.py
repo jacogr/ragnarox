@@ -141,7 +141,7 @@ def measure(level, support):
 def comparison(passes):
     """Report each engine against its own baseline and its paired measurement."""
     baseline = passes[0]
-    keys = ("revision", "arch", "os", "cpu", "support", "run_id", "attempt", "compiler",
+    keys = ("revision", "pvm_fusion", "arch", "os", "cpu", "support", "run_id", "attempt", "compiler",
             "rust", "cargo", "lock", "polkavm", "fixture", "cases")
     # Require the fixed sequence and one compiler for every measured bridge.
     if tuple(d["isa"] for d in passes) != LEVELS:

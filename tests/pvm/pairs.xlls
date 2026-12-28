@@ -3,7 +3,7 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
-	%Prepared, %Thread, %Target, @prepared.init, @prepared.init.with_map, @prepared.enable.pairs,
+	%Prepared, %Thread, %Target, @prepared.init, @prepared.init.with_map,
 	@prepared.run, @interpreter.run, @interpreter.step
 }
 &import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Reason::Fault, &Reason::Continue }
@@ -43,56 +43,38 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 	&ret true
 }
 
-&test "opt-in shift and add preserve both entries, all widths and operand orders" {
-	; The first writes r1. The second reads r1 and writes r3, then r0 halts.
-	~wire: [12 x i8] = c"\00\00\08\97\21\01\95\13\03\32\00\49"
-	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
-	~shifts: [18 x i8] = c"\8A\8B\8C\90\91\92\97\98\99\9B\9C\9D\C5\C6\C7\CF\D0\D1"
-	~adds: [8 x i8] = c"\83\8D\95\9A\BE\BF\C8\C9"
+; Observe the actual dispatch width for successful instructions.
+; The prepared handlers run with an already paid block and live operands.
+define private i1 @check.width(%Machine %seed, &ref %Memory ~ram, i32 %slot, i32 %width) {
 	~s: ptr(%Prepared) = @pairs.owner
-	~seed: %Machine = @machine.init(0, 1000)
-	~seed/regs[0] = 4294901760
-	~seed/regs[1] = -3
-	~seed/regs[2] = u0x8000000180000021
-	~seed/regs[3] = 91
-	~i: i64 = 0
-	; Each three-register shift aliases the first input with its destination.
-	&while icmp ult i64 ~i, 18 {
-		~wire[3] = ~shifts[~i]
-		~j: i64 = 0
-		; Register add and subtract consume the shifted value on the right.
-		&while icmp ult i64 ~j, 8 {
-			~wire[6] = ~adds[~j]
-			%p = &try @program.validate(%blob)
-			@prepared.init(~s[0], %p)
-			@prepared.enable.pairs(~s[0])
-			&try @compare.pair(%p, ~seed)
-			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
-			&try icmp eq i32 ~s[0]/offsets[3], 3
-			&try @compare.pair(%p, ~seed)
-			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
-			&try icmp eq i64 ~s[0]/used, 4
-			&try icmp eq i1 ~s[0]/fallback, false
-			~j = add i64 ~j, 1
-		}
-		~i = add i64 ~i, 1
-	}
+	~t: %Thread = zeroinitializer
+	~t/table/hot = &addr(~s[0]/cells[0])
+	~t/table/handlers = &addr(~s[0]/handlers[0])
+	~t/machine = %seed
+	~t/machine/charged = true
+	~t/ram = &addr(~ram)
+	~t/regions = ~ram/regions
+	%fn = ~s[0]/handlers[&(zext i32 %slot to i64)]
+	%next: %Target = %fn(~t, %slot)
+	~expected: i32 = add i32 %slot, 1
+	; An unfused build always advances by one instruction.
+	&cfg(define = "pvm_fusion") { ~expected = add i32 %slot, %width }
+	&ret icmp eq i32 %next, ~expected
 }
 
-&test "pair opt-in rebuilds a warm map and resumes the second operation with live inputs" {
+&test "a warm address map resumes the add with live inputs" {
 	; Both writes target r1. A direct entry must skip the shift.
-	%p = &try @program.validate(&s"\00\00\08\97\21\01\95\11\02\32\00\49")
+	%p = &try @program.validate(&s"\00\00\08\97\21\01\C8\31\01\32\00\49")
 	~s: ptr(%Prepared) = @pairs.owner
 	~words: [9 x i32]
 	&try @prepared.init.with_map(~s[0], %p, &(@slice.from(&addr(~words[0]), 9)))
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[2] = 21
-	&try @compare.pair(%p, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
-	@prepared.enable.pairs(~s[0])
-	&try icmp eq i64 ~s[0]/used, 0
+	~m/regs[3] = 2
 	~ram: %Memory = zeroinitializer
+	&try @compare.pair(%p, ~m)
+	&try @check.width(~m, ~ram, 1, 2)
 	&try @compare.pair(%p, ~m)
 	%shift = @interpreter.step(%p, ~m, ~ram)
 	&try icmp eq i8 %shift/reason, &Reason::Continue
@@ -100,7 +82,6 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 	&try icmp eq i64 ~m/pc, 3
 	&try icmp eq i1 ~m/charged, true
 	&try icmp eq i32 ~words[3], 3
-	@prepared.enable.pairs(~s[0])
 	&try icmp eq i64 ~s[0]/used, 4
 	~m/regs[1] = 97
 	~m/gas = 0
@@ -113,26 +94,22 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 	&try @compare.pair(%p, ~m)
 	~m/gas = 0
 	&try @compare.pair(%p, ~m)
-	@prepared.init(~s[0], %p)
-	&try icmp eq i1 ~s[0]/pairs, false
 }
 
 &test "a following lazy predicate resolves both targets with live inputs" {
 	; Equality after the pair selects the halt at PC ten. Otherwise trap at nine.
-	%p = &try @program.validate(&s"\00\00\0C\97\21\01\95\13\02\AA\34\04\00\32\00\49\06")
+	%p = &try @program.validate(&s"\00\00\0C\97\21\01\C8\11\03\AA\34\04\00\32\00\49\06")
 	~s: ptr(%Prepared) = @pairs.owner
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[2] = 5
 	; Cover both arms, fresh binding, patched reuse and the capacity fallback.
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
-	~m/regs[4] = 12
+	~m/regs[4] = 20
 	&try @compare.pair(%p, ~m)
 	~m/regs[4] = 13
 	&try @compare.pair(%p, ~m)
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
 	~s[0]/used = 131068
 	&try @compare.pair(%p, ~m)
 	&try icmp eq i1 ~s[0]/fallback, true
@@ -142,101 +119,67 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 
 &test "pair preparation respects omitted markers and ignores matching immediate bits" {
 	; The marker separates the shift and add even after omission.
-	%p = &try @program.validate(&s"\00\00\09\97\21\01\02\95\13\02\32\00\99\00")
+	%p = &try @program.validate(&s"\00\00\09\97\21\01\02\C8\11\03\32\00\99\00")
 	~s: ptr(%Prepared) = @pairs.owner
+	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%p, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	&try @check.width(~m, ~ram, 1, 1)
 	&try @compare.pair(%p, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	&try @check.width(~m, ~ram, 1, 1)
 	; The literal one in the add is not a read of r1.
 	%q = &try @program.validate(&s"\00\00\08\97\21\01\95\23\01\32\00\49")
 	@prepared.init(~s[0], %q)
-	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%q, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	&try @check.width(~m, ~ram, 1, 1)
 }
 
 &test "reversed subtraction is not a shift and host entry never becomes a pair suffix" {
 	; Opcode 154 sits between the two full-width immediate shift groups.
 	%p = &try @program.validate(&s"\00\00\08\9A\21\01\95\13\02\32\00\49")
 	~s: ptr(%Prepared) = @pairs.owner
+	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[2] = 9
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%p, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	&try @check.width(~m, ~ram, 1, 1)
 	; An ecalli after a legal pair must retain its own PC and payload.
-	%q = &try @program.validate(&s"\00\00\0A\97\21\01\95\13\02\0A\05\32\00\49\01")
+	%q = &try @program.validate(&s"\00\00\0A\97\21\01\C8\11\03\0A\05\32\00\49\01")
 	@prepared.init(~s[0], %q)
-	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%q, ~m)
 }
 
-&test "dependent shifts consume every shift and bitwise result with aliased registers" {
-	; The second operation reads r1 for every register operand and writes r1.
-	~wire: [12 x i8] = c"\00\00\08\97\21\01\97\11\01\32\00\49"
-	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
-	~ops: [28 x i8] = c"\8A\8B\8C\90\91\92\97\98\99\9B\9C\9D\C5\C6\C7\CF\D0\D1\6E\84\85\86\D2\D3\D4\E0\E1\E2"
+&test "a shift unrelated to the sum leaves the indexed load available" {
+	; The shift writes r5, while the sum reads r1 and r2 and feeds the load.
+	%p = &try @program.validate(&s"\00\00\0B\97\25\01\C8\21\01\82\11\00\32\00\49\02")
 	~s: ptr(%Prepared) = @pairs.owner
-	~seed: %Machine = @machine.init(0, 1000)
-	~seed/regs[0] = 4294901760
-	~seed/regs[1] = -3
-	~seed/regs[2] = u0x8000000180000021
-	~i: i64 = 0
-	; Exercise the unary, immediate and register forms of every producer.
-	&while icmp ult i64 ~i, 28 {
-		~wire[3] = ~ops[~i]
-		~j: i64 = 0
-		; Only the first eighteen opcodes are shift consumers.
-		&while icmp ult i64 ~j, 18 {
-			~wire[6] = ~ops[~j]
-			%p = &try @program.validate(%blob)
-			@prepared.init(~s[0], %p)
-			@prepared.enable.pairs(~s[0])
-			&try @compare.pair(%p, ~seed)
-			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
-			&try @compare.pair(%p, ~seed)
-			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
-			~direct: %Machine = ~seed
-			~direct/pc = 3
-			&try @compare.pair(%p, ~direct)
-			~j = add i64 ~j, 1
-		}
-		~i = add i64 ~i, 1
-	}
-}
-
-&test "overlapping dependencies pack from the left and retain independent suffixes" {
-	; XOR feeds a shift, which feeds a shift, which feeds an add.
-	%p = &try @program.validate(&s"\00\00\0E\85\21\01\97\13\03\98\34\01\95\45\02\32\00\49\12")
-	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
-	~m/regs[2] = 9
+	~m/regs[1] = 65534
+	~m/regs[2] = 2
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @compare.readonly(%p, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	&try @check.width(~m, ~ram, 2, 2)
+}
+
+&test "dependent shifts including clear upper word remain separate" {
+	%p = &try @program.validate(&s"\00\00\08\97\21\20\98\13\20\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = u0xFEDCBA9887654321
+	~ram: %Memory = zeroinitializer
 	&try @compare.pair(%p, ~m)
-	&try icmp ne i32 ~s[0]/cells[1]/a3, 0
-	&try icmp eq i32 ~s[0]/cells[2]/a3, 0
-	&try icmp ne i32 ~s[0]/cells[3]/a3, 0
-	&try icmp eq i32 ~s[0]/cells[4]/a3, 0
-	&try @compare.pair(%p, ~m)
-	~m/pc = 3
-	~m/regs[1] = 31
-	&try @compare.pair(%p, ~m)
-	; A dependent add after XOR falls outside the frozen families.
-	%q = &try @program.validate(&s"\00\00\08\85\21\01\95\13\03\32\00\49")
-	~m/pc = 0
-	@prepared.init(~s[0], %q)
-	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%q, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	&try @check.width(~m, ~ram, 1, 1)
 }
 
 &test "direct effective addresses preserve independent widths and aliased inputs" {
@@ -250,12 +193,7 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 	~m/regs[1] = -9
 	~m/regs[2] = u0x1234567840000001
 	~m/regs[3] = 13
-	; Capture the general handler from a different dependent equation.
-	%general = &try @program.validate(&s"\00\00\08\8A\21\01\BF\31\04\32\00\49")
-	@prepared.init(~s[0], %general)
-	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%general, ~m)
-	%fallback = ~s[0]/handlers[1]
+	~ram: %Memory = zeroinitializer
 	~i: i64 = 0
 	; Vary both widths independently with a sign bit set by the word shift.
 	&while icmp ult i64 ~i, 4 {
@@ -268,10 +206,9 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 			~wire[8] = select i1 &(icmp eq i64 ~j, 2), i8 1, i8 4
 			%p = &try @program.validate(%blob)
 			@prepared.init(~s[0], %p)
-			@prepared.enable.pairs(~s[0])
 			~m/pc = 0
 			&try @compare.pair(%p, ~m)
-			&try icmp ne ptr ~s[0]/handlers[1], %fallback
+			&try @check.width(~m, ~ram, 1, 2)
 			~m/pc = 3
 			&try @compare.pair(%p, ~m)
 			~j = add i64 ~j, 1
@@ -280,52 +217,12 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 	}
 }
 
-&test "clear upper word exposes the left shift and preserves live right-shift entry" {
-	; Include distinct destinations, full aliasing and near misses on either count.
-	~wire: [12 x i8] = c"\00\00\08\97\21\20\98\13\20\32\00\49"
-	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
-	~s: ptr(%Prepared) = @pairs.owner
-	~m: %Machine = @machine.init(0, 1000)
-	~m/regs[0] = 4294901760
-	~m/regs[1] = u0xABCDEF019ABCDEF0
-	~m/regs[2] = u0xFEDCBA9887654321
-	; Capture the general handler from a different dependent equation.
-	%general = &try @program.validate(&s"\00\00\08\97\21\20\99\13\20\32\00\49")
-	@prepared.init(~s[0], %general)
-	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%general, ~m)
-	%fallback = ~s[0]/handlers[1]
-	~i: i64 = 0
-	; Only exact shifts by 32 may replace the second equation with a mask.
-	&while icmp ult i64 ~i, 4 {
-		~wire[4] = select i1 &(icmp eq i64 ~i, 1), i8 17, i8 33
-		~wire[7] = select i1 &(icmp eq i64 ~i, 1), i8 17, i8 19
-		~wire[5] = select i1 &(icmp eq i64 ~i, 2), i8 31, i8 32
-		~wire[8] = select i1 &(icmp eq i64 ~i, 3), i8 33, i8 32
-		%p = &try @program.validate(%blob)
-		@prepared.init(~s[0], %p)
-		@prepared.enable.pairs(~s[0])
-		~m/pc = 0
-		&try @compare.pair(%p, ~m)
-		%direct = icmp ne ptr ~s[0]/handlers[1], %fallback
-		&try icmp eq i1 %direct, &(icmp ult i64 ~i, 2)
-		~m/pc = 3
-		&try @compare.pair(%p, ~m)
-		~i = add i64 ~i, 1
-	}
-}
-
-; Compare an ordinary entry with its replacement and exercise both dispatch loops.
+; Verify the indexed load and independent entry at its second instruction.
 define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram) {
 	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
 	&try @compare.readonly(%p, %seed, ~ram)
-	%add = ~s[0]/handlers[1]
-	%load = ~s[0]/handlers[2]
-	@prepared.enable.pairs(~s[0])
-	&try @compare.readonly(%p, %seed, ~ram)
-	&try icmp ne ptr ~s[0]/handlers[1], %add
-	&try icmp eq ptr ~s[0]/handlers[2], %load
+	&try @check.width(%seed, ~ram, 1, 2)
 	&try @compare.readonly(%p, %seed, ~ram)
 	~direct: %Machine = %seed
 	~direct/pc = 3
@@ -383,7 +280,6 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 	%p = &try @program.validate(&s"\00\00\08\C8\21\01\82\11\00\32\00\49")
 	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
 	~pages: [2 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
 	&try @memory.map(~ram, 65536, &Access::Write)
@@ -416,10 +312,8 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[3] = 65536
 	&try @compare.pair(%p, ~m)
-	%ordinary = ~s[0]/handlers[1]
-	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%p, ~m)
-	&try icmp eq ptr ~s[0]/handlers[1], %ordinary
+	~ram: %Memory = zeroinitializer
+	&try @check.width(~m, ~ram, 1, 1)
 }
 
 ; Compare every boundary, including the two independently published interior entries.
@@ -429,7 +323,6 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	&try @compare.readonly(%p, %seed, ~ram)
 	%add = ~s[0]/handlers[2]
 	%load = ~s[0]/handlers[3]
-	@prepared.enable.pairs(~s[0])
 	; Insufficient block gas must leave every write untouched.
 	~low: %Machine = %seed
 	~low/gas = 0
@@ -437,18 +330,7 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	&try @compare.readonly(%p, %seed, ~ram)
 	&try icmp eq ptr ~s[0]/handlers[2], %add
 	&try icmp eq ptr ~s[0]/handlers[3], %load
-	; A successful triple must reach the halt slot in one outer dispatch.
-	; The checked final state alone cannot distinguish a shorter address pair.
-	~t: %Thread = zeroinitializer
-	~t/table/hot = &addr(~s[0]/cells[0])
-	~t/table/handlers = &addr(~s[0]/handlers[0])
-	~t/machine = %seed
-	~t/machine/charged = true
-	~t/ram = &addr(~ram)
-	~t/regions = ~ram/regions
-	%scaled = ~s[0]/handlers[1]
-	%next: %Target = %scaled(~t, 1)
-	&try icmp eq i32 %next, 4
+	&try @check.width(%seed, ~ram, 1, 3)
 	~direct: %Machine = %seed
 	~direct/pc = 3
 	~direct/regs[1] = 4
@@ -494,9 +376,8 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 		~wire[10] = 101
 		%q = &try @program.validate(%blob)
 		@prepared.init(~s[0], %q)
-		@prepared.enable.pairs(~s[0])
 		&try @compare.readonly(%q, ~m, ~ram)
-		%short = ~s[0]/handlers[1]
+		&try @check.width(~m, ~ram, 1, 2)
 		~op: i8 = 124
 		; Alternate the add inputs and the alias between load base and destination.
 		&while icmp ule i8 ~op, 130 {
@@ -505,9 +386,7 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 			~wire[10] = select i1 &(trunc i8 ~op to i1), i8 68, i8 69
 			%p = &try @program.validate(%blob)
 			&try @check.scaled(%p, ~m, ~ram)
-			&try icmp ne ptr ~s[0]/handlers[1], %short
 			&try @check.scaled(%p, ~m, ~standard)
-			&try icmp ne ptr ~s[0]/handlers[1], %short
 			~op = add i8 ~op, 1
 		}
 		~i = add i8 ~i, 1
@@ -519,7 +398,6 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	%p = &try @program.validate(&s"\00\00\0B\97\11\01\C8\11\01\82\11\00\32\00\49\02")
 	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
 	~pages: [2 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
 	&try @memory.map(~ram, 65536, &Access::Write)
@@ -562,12 +440,9 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[1] = 1
 	@prepared.init(~s[0], %p)
-	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%p, ~m)
-	%scaled = ~s[0]/handlers[1]
+	~ram: %Memory = zeroinitializer
 	@prepared.init(~s[0], %q)
-	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%q, ~m)
-	&try icmp ne ptr ~s[0]/handlers[1], %scaled
-	&try icmp ne i32 ~s[0]/cells[1]/a3, 0
+	&try @check.width(~m, ~ram, 1, 2)
 }

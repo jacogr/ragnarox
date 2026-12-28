@@ -96,7 +96,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args),
 	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
 	used: i64, handlers: ptr(%Handler), entries: ptr(%CellInfo),
-	standard: ptr(i1), pairs: i1
+	standard: ptr(i1)
 }
 ; Keep the live register file at the frame base for indexed access.
 %Thread = &struct {
@@ -111,7 +111,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	program: %Program, prices: %BlockPrices,
 	offsets: [524288 x i32], workspace: %Slice(i32),
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
-	standard: i1, mapped: i1, fallback: i1, pairs: i1
+	standard: i1, mapped: i1, fallback: i1
 }
 
 ; Forget all published offsets and external storage without reading old state.
@@ -123,7 +123,6 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/workspace = zeroinitializer
 	~owner/mapped = false
 	~owner/fallback = false
-	~owner/pairs = false
 	&ret
 }
 
@@ -142,21 +141,9 @@ define i1 @prepared.init.with_map(&ref %Prepared ~owner, %Program %program, %Sli
 	&ret false
 }
 
-; Opt in for this binding only. A late transition must rebuild all published
-; blocks together so entry order cannot affect which handlers are paired.
-define void @prepared.enable.pairs(&ref %Prepared ~owner) {
-	; Repeated opt-in preserves the existing map and resolved links.
-	&if ~owner/pairs { &ret }
-	~owner/pairs = true
-	~owner/mapped = false
-	~owner/used = 0
-	&ret
-}
-
 ; Build short-lived views rather than storing self-pointers in the owner.
 define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
-	~view/pairs = ~owner/pairs
 	~view/mapped = &addr(~owner/mapped)
 	~view/fallback = &addr(~owner/fallback)
 	~view/offsets = ~owner/workspace/data
@@ -941,147 +928,75 @@ define private i1 @thread.fill(&const %Program ~p, i64 %start, &ref %Args ~s,
 	unreachable
 }
 
-; Include immediate, reversed and register shifts at both operand widths.
-define private i1 @pair.shift(i8 %op) {
-	; The two immediate rows contain three shifts in each operand order.
-	&if icmp ult i8 &(sub i8 %op, 138), 3 { &ret true }
-	; Reversed immediates use the register as the shift count.
-	&if icmp ult i8 &(sub i8 %op, 144), 3 { &ret true }
-	; Full-width immediate shifts precede reversed subtraction.
-	&if icmp ult i8 &(sub i8 %op, 151), 3 { &ret true }
-	; Skip opcode 154 before the reversed full-width shifts.
-	&if icmp ult i8 &(sub i8 %op, 155), 3 { &ret true }
-	; Each three-register row contains left, logical right and arithmetic right.
-	&ret or i1 &(icmp ult i8 &(sub i8 %op, 197), 3), &(icmp ult i8 &(sub i8 %op, 207), 3)
+&cfg(define = "pvm_fusion") {
+; The load must use the sum as its base, even if its destination also aliases it.
+define private i1 @fusion.load(&const %Program ~p, &ref %Table ~table, i64 %sum, i64 %end) {
+	%load = add i64 %sum, 1
+	; Never look beyond the prepared block.
+	&try icmp ult i64 %load, %end
+	%pc = ~table/entries[%load]/pc
+	; Omitted markers break bytecode adjacency.
+	&try icmp eq i32 ~table/entries[%sum]/next, %pc
+	%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+	; Only indirect loads use the third operand as their base register.
+	&try icmp ult i8 &(sub i8 %op, 124), 7
+	&ret icmp eq i32 ~table/hot[%sum]/a0, ~table/hot[%load]/a2
 }
 
-; Addition and subtraction include reversed immediate subtraction.
-define private i1 @pair.add(i8 %op) {
-	; Immediate word equations.
-	&if or i1 &(icmp eq i8 %op, 131), &(icmp eq i8 %op, 141) { &ret true }
-	; Immediate full-width equations.
-	&if or i1 &(icmp eq i8 %op, 149), &(icmp eq i8 %op, 154) { &ret true }
-	; Three-register word and full-width equations.
-	&ret or i1 &(icmp ult i8 &(sub i8 %op, 190), 2), &(icmp ult i8 &(sub i8 %op, 200), 2)
-}
-
-; Bitwise equations include byte reversal and complemented register inputs.
-define private i1 @pair.bits(i8 %op) {
-	; Byte reversal is the only unary member.
-	&if icmp eq i8 %op, 110 { &ret true }
-	; Immediate AND, XOR and OR occupy consecutive opcodes.
-	&if icmp ult i8 &(sub i8 %op, 132), 3 { &ret true }
-	; Include both ordinary and complemented register equations.
-	&ret or i1 &(icmp ult i8 &(sub i8 %op, 210), 3), &(icmp ult i8 &(sub i8 %op, 224), 3)
-}
-
-; Bind direct equations only after establishing adjacency and a real dependency.
-define private %Handler @pair.handler(i8 %left, i8 %right, i32 %x, i32 %y) {
-	; A word shift sign extends before either register addition.
-	&if icmp eq i8 %left, 138 {
-		; Both word operations truncate independently.
-		&if icmp eq i8 %right, 190 { &ret @thread.address.ww }
-		; A full sum consumes the sign-extended word.
-		&if icmp eq i8 %right, 200 { &ret @thread.address.wf }
-	}
-	; Full-width left shifts can also start the clear-upper-word idiom.
-	&if icmp eq i8 %left, 151 {
-		; A word sum truncates the shifted value only at addition.
-		&if icmp eq i8 %right, 190 { &ret @thread.address.fw }
-		; Both equations operate on full registers.
-		&if icmp eq i8 %right, 200 { &ret @thread.address.ff }
-		; Require two exact half-width shifts and a logical right shift.
-		&if icmp eq i8 %right, 152 {
-			; Other counts retain the general shift pair.
-			&if and i1 &(icmp eq i32 %x, 32), &(icmp eq i32 %y, 32) { &ret @thread.clear.upper }
+; Replace only the first handler. Keep interior slots for direct entry and retry.
+define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 %first, i64 %end) {
+	~at: i64 = %first
+	; Scan left to right, skipping each complete match exactly once.
+	&while icmp ult i64 &(add i64 ~at, 1), %end {
+		%i = ~at
+		%j = add i64 %i, 1
+		~at = %j
+		%pc = ~table/entries[%i]/pc
+		%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+		; An unclaimed register sum can start an indexed load.
+		&if or i1 &(icmp eq i8 %op, 190), &(icmp eq i8 %op, 200) {
+			; The prebound load retains its original width and memory backend.
+			&if @fusion.load(~p, ~table, %i, %end) {
+				~table/handlers[%i] = select i1 &(icmp eq i8 %op, 190), ptr @thread.indexed.word, ptr @thread.indexed.full
+				~at = add i64 %i, 2
+			}
+			&continue
 		}
-	}
-	&ret @thread.pair
-}
-
-; A register sum must supply the base of an indirect load. Its data
-; register is a destination and cannot establish this dependency.
-define private i1 @pair.indexed(i8 %sum, i8 %load, i32 %dst, i32 %base) {
-	&try or i1 &(icmp eq i8 %sum, 190), &(icmp eq i8 %sum, 200)
-	&try icmp ult i8 &(sub i8 %load, 124), 7
-	&ret icmp eq i32 %dst, %base
-}
-
-; Keep both argument records and replace only the first handler.
-define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
-	%j = add i64 %i, 1
-	%pc = ~table/entries[%i]/pc
-	%next = ~table/entries[%j]/pc
-	; An omitted marker still separates the original instructions.
-	&if icmp ne i32 ~table/entries[%i]/next, %next { &ret false }
-	%left = ~p/frame/code/data[&(zext i32 %pc to i64)]
-	%right = ~p/frame/code/data[&(zext i32 %next to i64)]
-	; The load keeps its original PC, offset and backend-specific handler.
-	&if @pair.indexed(%left, %right, ~table/hot[%i]/a0, ~table/hot[%j]/a2) {
-		~table/handlers[%i] = select i1 &(icmp eq i8 %left, 190), ptr @thread.indexed.word, ptr @thread.indexed.full
-		&ret true
-	}
-	%shift = @pair.shift(%left)
-	; A shift may consume either a shift or a bitwise result.
-	&if @pair.shift(%right) {
-		&try or i1 %shift, &(@pair.bits(%left))
-	} &else {
-		; Only a shift may feed an addition or subtraction.
-		&try %shift
-		&try @pair.add(%right)
-	}
-	%dst = ~table/hot[%i]/a0
-	; The third word is a source register only in three-register equations.
-	%rhs = and i1 &(icmp uge i8 %right, 190), &(icmp eq i32 %dst, ~table/hot[%j]/a2)
-	&try or i1 %rhs, &(icmp eq i32 %dst, ~table/hot[%j]/a1)
-	~table/hot[%i]/a3 = or i32 &(zext i8 %left to i32), &(shl i32 &(zext i8 %right to i32), 8)
-	~table/handlers[%i] = @pair.handler(%left, %right, ~table/hot[%i]/a2, ~table/hot[%j]/a2)
-	&ret true
-}
-
-; Extend a bound effective address only if the third original instruction
-; is an adjacent load through that sum. Both interior handlers stay intact.
-define private i1 @pair.scale(&const %Program ~p, &ref %Table ~table, i64 %i, i64 %end) {
-	%tags = ~table/hot[%i]/a3
-	%shift = trunc i32 %tags to i8
-	; Indexed sums have no shift tag and cannot start another match.
-	&try or i1 &(icmp eq i8 %shift, 138), &(icmp eq i8 %shift, 151)
-	%j = add i64 %i, 1
-	%k = add i64 %i, 2
-	; Never inspect the following block or an unreserved slot.
-	&try icmp ult i64 %k, %end
-	%pc = ~table/entries[%k]/pc
-	; A marker between addition and load breaks the sequence.
-	&try icmp eq i32 ~table/entries[%j]/next, %pc
-	%sum = trunc i32 &(lshr i32 %tags, 8) to i8
-	%load = ~p/frame/code/data[&(zext i32 %pc to i64)]
-	&try @pair.indexed(%sum, %load, ~table/hot[%j]/a0, ~table/hot[%k]/a2)
-	%word = icmp eq i8 %sum, 190
-	; Choose the two arithmetic widths independently during preparation.
-	&if icmp eq i8 %shift, 138 {
-		~table/handlers[%i] = select i1 %word, ptr @thread.scaled.ww, ptr @thread.scaled.wf
-	} &else {
-		; Full-width shifts feed either a truncated or a full sum.
-		~table/handlers[%i] = select i1 %word, ptr @thread.scaled.fw, ptr @thread.scaled.ff
-	}
-	&ret true
-}
-
-; Pack from the left within one fully reserved but unpublished block.
-define private void @pair.prepare(&const %Program ~p, &ref %Table ~table, i64 %first, i64 %end) {
-	~i: i64 = %first
-	; The terminator can never begin a pair.
-	&while icmp ult i64 &(add i64 ~i, 1), %end {
-		; Prefer the longest legal match at this start.
-		&if @pair.bind(~p, ~table, ~i) {
-			%scaled = @pair.scale(~p, ~table, ~i, %end)
-			~i = add i64 ~i, &(select i1 %scaled, i64 3, i64 2)
+		; Only an immediate left shift can begin an address calculation.
+		&if and i1 &(icmp ne i8 %op, 138), &(icmp ne i8 %op, 151) { &continue }
+		%next = ~table/entries[%j]/pc
+		; A marker cannot be crossed even when its slot was omitted.
+		&if icmp ne i32 ~table/entries[%i]/next, %next { &continue }
+		%sum = ~p/frame/code/data[&(zext i32 %next to i64)]
+		; Both word and full register addition can consume the shift.
+		&if and i1 &(icmp ne i8 %sum, 190), &(icmp ne i8 %sum, 200) { &continue }
+		%dst = ~table/hot[%i]/a0
+		; Either or both inputs must read the shifted value.
+		&if and i1 &(icmp ne i32 %dst, ~table/hot[%j]/a1), &(icmp ne i32 %dst, ~table/hot[%j]/a2) { &continue }
+		%word = icmp eq i8 %sum, 190
+		; Prefer the scaled load over either overlapping two-instruction match.
+		&if @fusion.load(~p, ~table, %j, %end) {
+			; Word shifts sign-extend before addition.
+			&if icmp eq i8 %op, 138 {
+				~table/handlers[%i] = select i1 %word, ptr @thread.scaled.ww, ptr @thread.scaled.wf
+			} &else {
+				; Full shifts preserve all bits for the sum.
+				~table/handlers[%i] = select i1 %word, ptr @thread.scaled.fw, ptr @thread.scaled.ff
+			}
+			~at = add i64 %i, 3
+			&continue
+		}
+		; Without a dependent load, stop after the address calculation.
+		&if icmp eq i8 %op, 138 {
+			~table/handlers[%i] = select i1 %word, ptr @thread.address.ww, ptr @thread.address.wf
 		} &else {
-			; The next slot remains eligible to start its own match.
-			~i = add i64 ~i, 1
+			; Full shifts may still feed a word sum.
+			~table/handlers[%i] = select i1 %word, ptr @thread.address.fw, ptr @thread.address.ff
 		}
+		~at = add i64 %i, 2
 	}
 	&ret
+}
 }
 
 ; Prepare a validated block start. No map word is visible before the
@@ -1114,8 +1029,8 @@ define private i1 @thread.prepare(&const %Program ~p, i64 %start, &ref %Table ~t
 	%price = @gas.finish(~meter)
 	; Fall back before publication if a future cost model exceeds one word.
 	&if icmp ugt i64 %price/gas, 4294967295 { &ret false }
-	; Pairing never changes pricing, reservation size or either entry PC.
-	&if ~table/pairs { @pair.prepare(~p, ~table, %first, ~cell) }
+	; Fuse only after metering, without changing reservation size or entry PCs.
+	&cfg(define = "pvm_fusion") { @fusion.prepare(~p, ~table, %first, ~cell) }
 	~table/handlers[%header] = @thread.debit
 	%cost = trunc i64 %price/gas to i32
 	%origin = trunc i64 %start to i32
@@ -2218,6 +2133,7 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 	&ret add i32 %pos, 1
 }
 
+&cfg(define = "pvm_fusion") {
 ; The sum is already committed. Run the prebound load at its own index
 ; so faults preserve that sum and retry only the original load.
 define private %Target @thread.load.prepared(&ref %Thread ~t, %Target %load) alwaysinline {
@@ -2237,82 +2153,56 @@ define private %Target @thread.indexed.full(&ref %Thread ~t, %Target %pos) {
 	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
 
-; Evaluate the original equations in order. Entry at the second PC still
-; uses its ordinary single handler and reads the then-current registers.
-define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
-	%tags = ~t/table/hot[&(zext i32 %pos to i64)]/a3
-	%left = trunc i32 %tags to i8
-	~second: %Target
-	; Byte reversal reads a single register.
-	&if icmp eq i8 %left, 110 {
-		~second = @thread.reverse(~t, %pos)
-	} &else {
-		; All other first equations have two operands.
-		~second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
-	}
-	%right = trunc i32 &(lshr i32 %tags, 8) to i8
-	&ret call i32 @thread.binary(ptr &addr(~t), i32 ~second, i8 %right)
-}
-
 ; Constant opcode arguments specialize the shared equations. Reload the
 ; second operands after the first write, including when both inputs alias.
-define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right, i1 %scaled) alwaysinline {
+define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right) alwaysinline {
 	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
-	%next = call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
-	; Scaled handlers continue directly into the prepared load.
-	&if %scaled { &ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %next) }
-	&ret %next
+	&ret call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
 }
 
 ; Add a shifted word with word truncation.
 define private %Target @thread.address.ww(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190, i1 false)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
 }
 
 ; Add a sign-extended shifted word at full width.
 define private %Target @thread.address.wf(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200, i1 false)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
 }
 
 ; Add a full-width shift with word truncation.
 define private %Target @thread.address.fw(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190, i1 false)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
 }
 
 ; Add a full-width shift at full width.
 define private %Target @thread.address.ff(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200, i1 false)
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
 }
 
 ; Load through the sum of a shifted word and a register with word truncation.
 define private %Target @thread.scaled.ww(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190, i1 true)
+	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
+	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
 
 ; Load through the sum of a sign-extended shifted word and a register at full width.
 define private %Target @thread.scaled.wf(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200, i1 true)
+	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
+	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
 
 ; Load through the sum of a full-width shift and a register with word truncation.
 define private %Target @thread.scaled.fw(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190, i1 true)
+	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
+	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
 
 ; Load through the sum of a full-width shift and a register at full width.
 define private %Target @thread.scaled.ff(&ref %Thread ~t, %Target %pos) {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200, i1 true)
+	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
+	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
-
-; Clear the high word while retaining the intermediate shift.
-define private %Target @thread.clear.upper(&ref %Thread ~t, %Target %pos) {
-	%first = &addr(~t/table/hot[&(zext i32 %pos to i64)])
-	%input = ~t/machine/regs[&(zext i32 %first[0]/a1 to i64)]
-	~t/machine/regs[&(zext i32 %first[0]/a0 to i64)] = shl i64 %input, 32
-	%second = add i32 %pos, 1
-	%dst = ~t/table/hot[&(zext i32 %second to i64)]/a0
-	~t/machine/regs[&(zext i32 %dst to i64)] = and i64 %input, 4294967295
-	&ret add i32 %second, 1
 }
 
 ; Specialize immediate 32-bit addition.

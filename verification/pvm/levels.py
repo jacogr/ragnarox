@@ -73,7 +73,7 @@ def measure(level, target):
 
 def comparison(a, b):
     """Report each case separately using the ordinary timing windows."""
-    keys = ("revision", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases")
+    keys = ("revision", "pvm_fusion", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases")
     # Compare only the same toolchain, inputs and report schema.
     if (a["optimization"], b["optimization"]) != LEVELS or any(
             d["schema"] != bench.SCHEMA for d in (a, b)):

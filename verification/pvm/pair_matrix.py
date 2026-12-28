@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Matched baseline, current and opt-in interpreter passes on one master runner."""
+"""Matched baseline, unfused current and default interpreter passes on one master runner."""
 
 import argparse
 import json
@@ -26,16 +26,16 @@ COMPILER = ROOT / "build/xllc"
 ARMS = ("baseline", "current", "pairs")
 BRIDGES = (("perf", "perf"), ("guest", "guests"))
 
-PAIR_HANDLERS = ("thread.pair", "thread.clear.upper", "thread.address.ww", "thread.address.wf",
+PAIR_HANDLERS = ("thread.address.ww", "thread.address.wf",
                  "thread.address.fw", "thread.address.ff", "thread.indexed.word", "thread.indexed.full")
 TRIPLE_HANDLERS = ("thread.scaled.ww", "thread.scaled.wf", "thread.scaled.fw", "thread.scaled.ff")
 
 
-def width_probe(frozen):
+def width_probe(fused):
     """Classify actual handler entries in a disposable build using the published target."""
     lines = ["define private i64 @probe.width(%Handler %fn) {"]
-    # The frozen source predates every combined handler.
-    if not frozen:
+    # Only the default arm contains combined handlers.
+    if fused:
         # Keep each target explicit so a removed handler fails the diagnostic build.
         for width, names in ((2, PAIR_HANDLERS), (3, TRIPLE_HANDLERS)):
             # Compare the live handler pointer before any call can patch the slot.
@@ -68,15 +68,6 @@ def stage(folder, arm, revision):
         # Restore both the import and call in each disposable bridge.
         for stem, _ in BRIDGES:
             replace(here / f"{stem}.xlls", "@host.prepared", "@host.prepared.gas", 2)
-    # Only the opt-in arm enables pairs, once per successful owner binding.
-    if arm == "pairs":
-        # Both bridges own independent prepared state and become ready after initialization.
-        for stem, owner in (("perf", "~s[0]"), ("guest", "~g[0]")):
-            path = here / f"{stem}.xlls"
-            marker = "&import <rx-pvm:interpreter> { %Prepared, "
-            replace(path, marker, marker + "@prepared.enable.pairs, ")
-            ready = f"\t\t{owner}/ready = true"
-            replace(path, ready, f"\t\t@prepared.enable.pairs({owner}/prepared)\n{ready}")
     (folder / "target").symlink_to(OUT / "target", target_is_directory=True)
 
 
@@ -88,11 +79,11 @@ def instrument(folder):
                     "declare void @pair_dispatch(i64)\n\n")
     frozen = folder.name == "baseline"
     # Count transfers to the prebound load separately from the outer dispatch loop.
-    if not frozen:
+    if folder.name == "pairs":
         declarations += "declare void @pair_load()\n"
         load = "\t&ret %fn(~t, %load)"
         replace(path, load, "\tcall void @pair_load()\n" + load)
-    replace(path, entry, declarations + width_probe(frozen) + entry)
+    replace(path, entry, declarations + width_probe(folder.name == "pairs") + entry)
     begin = "\t%header = ~table/used"
     replace(path, begin, "\tcall void @pair_begin()\n" + begin)
     end = "\t~table/used = ~cell"
@@ -151,7 +142,7 @@ def diagnose(folder, data):
     instrument(folder)
     here = folder / bench.HERE
     target = data.get("target", {}).get("rust_cpu", "")
-    env = dict(os.environ, XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
+    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")), XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
                CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
     # Select the identical Rust ISA in the isolated diagnostic build.
     if target:
@@ -184,7 +175,7 @@ def equations(folder, stem, target):
     scratch = folder / f"inspect-{stem}"
     scratch.mkdir()
     with chdir(folder):
-        named = linked.companion(stem, scratch, flags)
+        named = linked.companion(stem, scratch, flags, fusion=folder.name == "pairs")
     # Private symbols come from the same uninstrumented bridge with labels kept.
     # A different text section invalidates all inferred handler sizes.
     if linked.text_section(named, scratch) != linked.text_section(folder / f"{stem}.o", scratch):
@@ -196,7 +187,9 @@ def equations(folder, stem, target):
     # Compare all combined handlers with ordinary constant-opcode shift and addition.
     for name in ("thread.left", "thread.add", "thread.sum", *PAIR_HANDLERS, *TRIPLE_HANDLERS):
         symbol = ".L" + name
-        # Only the opt-in link must retain every combined handler.
+        # No fusion code may remain in either control.
+        if symbol in sizes and folder.name != "pairs" and name in PAIR_HANDLERS + TRIPLE_HANDLERS:
+            raise ValueError(f"{stem}: unexpected handler {name}")
         if symbol not in sizes and folder.name != "pairs" and name in PAIR_HANDLERS + TRIPLE_HANDLERS:
             continue
         body, = re.findall(r"^define [^\n]*@" + re.escape(name) + r"\([^\n]*\n(.*?)^}", ir, re.M | re.S)
@@ -210,7 +203,7 @@ def first(folder, revision):
     command = [sys.executable, "-c",
                "import sys; sys.path.insert(0, 'verification/pvm'); import bench; from pathlib import Path; "
                "bench.run(Path.cwd(), sys.argv[1])", COMPILER]
-    env = dict(os.environ, CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
+    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")), CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     run = subprocess.run(command, cwd=folder, env=env, text=True, stderr=subprocess.PIPE)
     # Surface the full compiler log on failure and discard partial output.
     if run.returncode:
@@ -276,6 +269,9 @@ def validate(arms):
         # The baseline uses the frozen archive while both current arms use the same revision.
         if data["variant"] != arm or data["interpreter_revision"] != expected or data["dirty"] or data["optimization"] != "O3":
             raise ValueError("unexpected source or optimization")
+        # Both controls omit the define, including the archived interpreter.
+        if data["pvm_fusion"] is not (arm == "pairs"):
+            raise ValueError("unexpected fusion setting")
         # Do not combine reports from older execution contracts.
         if data["schema"] != bench.SCHEMA:
             raise ValueError("unexpected benchmark schema")
@@ -322,7 +318,7 @@ def summary(arms):
             if a["dispatches"] - b["dispatches"] != b["pairs"] + 2 * b["triples"]:
                 raise ValueError(f"{case}: dispatch savings disagree with handler widths")
             saved += a["dispatches"] - b["dispatches"]
-    # A missing setter or stale link must not masquerade as an opt-in measurement.
+    # Require actual dispatch savings from the default build.
     if not saved:
         raise ValueError("no observed pair dispatch savings")
     lines = [f"## Ragnaröx on {base['arch']}", "", base["cpu"], "",
@@ -331,7 +327,7 @@ def summary(arms):
     # Only the x86-64 reports carry explicit target metadata.
     if "target" in base:
         lines.extend([bench.target_label(base["target"]), ""])
-    lines.extend(["Pass order is baseline, current, pairs, pairs, current, baseline.",
+    lines.extend(["Pass order is baseline, current, pairs, pairs, current, baseline. Only pairs uses `-Dpvm_fusion`.",
                   "Synthetic cases have 12 processes per engine per variant. Compiled guests have two.",
                   "Each process contributes one cold call and the median of calls 4–13 for reuse.",
                   "Times are median elapsed microseconds. P/C divides pairs by current.",
@@ -401,7 +397,7 @@ def main():
     OUT.mkdir(parents=True)
     (OUT / "target").mkdir()
     arms = {}
-    # Start with the frozen source and end the first pass with opt-in pairs.
+    # Start with the frozen source and end the first pass with the default build.
     for arm in ARMS:
         commit = BASE if arm == "baseline" else revision
         folder = OUT / arm

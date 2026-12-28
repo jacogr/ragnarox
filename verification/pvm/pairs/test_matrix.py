@@ -44,9 +44,9 @@ class MatrixTests(unittest.TestCase):
                     bridges={k: dict(version="clang") for k in sizes},
                     diagnostics={n: matrix.parse([f"{n},0,5,1,9,0,0,0", f"{n},1,4,0,0,0,0,0"], [n])[n]
                                  for n in cases + guests.CASES})
-        arms = {k: dict(deepcopy(data), variant=k, interpreter_revision="current") for k in matrix.ARMS}
+        arms = {k: dict(deepcopy(data), variant=k, pvm_fusion=k == "pairs", interpreter_revision="current") for k in matrix.ARMS}
         arms["baseline"]["interpreter_revision"] = matrix.BASE
-        # Identical counts across the full suite must flag a missing opt-in.
+        # Identical counts across the full suite must flag a missing fusion build.
         with self.assertRaisesRegex(ValueError, "no observed"):
             matrix.summary(arms)
         pairs = arms["pairs"]
@@ -69,7 +69,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(report.count("| Cold | 1.000 |"), 22)
         self.assertEqual(report.count("| Reuse | 2.000 |"), 22)
         # Change one input at a time to isolate each comparison guard.
-        for key in ("schema", "cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
+        for key in ("pvm_fusion", "schema", "cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
             with self.assertRaises(ValueError):
                 matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})))
         # The second compiled pass is mandatory even with complete synthetic rounds.

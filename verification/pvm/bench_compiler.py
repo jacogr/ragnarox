@@ -11,6 +11,16 @@ import subprocess
 import sys
 
 LEVELS = ("x86-64", "x86-64-v2", "x86-64-v3")
+FUSION = "-Dpvm_fusion"
+
+
+def fusion_enabled():
+    """Match the native wrapper's default and reject ambiguous measurements."""
+    value = os.environ.get("PVM_FUSION", "1")
+    # Only the explicit control build omits the define.
+    if value not in ("0", "1"):
+        raise ValueError("PVM_FUSION must be 0 or 1")
+    return value == "1"
 
 
 def flags(level):
@@ -27,6 +37,9 @@ def main():
     # Let the benchmark record the version of the shared installation.
     if args[1:] == ["--version"]:
         os.execvp(args[0], args)
+    # Match the checked bridge and the timed object.
+    if fusion_enabled():
+        args.append(FUSION)
     # The archived guest builder still supplies -O2. Replace its flag in place.
     original, = [a for a in args if a.startswith("-O")]
     level = "-" + os.environ["RX_BENCH_OPT"]

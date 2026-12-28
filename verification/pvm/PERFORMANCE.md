@@ -10,7 +10,8 @@ toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.ym
 runs `make bench-pvm` once per native Linux architecture (x86-64 and ARM64)
 on each push to master. Results go to `build/verification/pvm/performance/`.
 
-Current builds use xllc `-O3` and locked Rust release. Native x86-64
+Current builds use xllc `-O3 -Dpvm_fusion` and locked Rust release.
+Use `make bench-pvm PVM_FUSION=0` for the unfused control. Native x86-64
 requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
 passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
 objects. Cargo gets `-C target-cpu=x86-64-v3` for the same pass, retaining
@@ -28,8 +29,8 @@ Ragnaröx and PolkaVM use synchronous gas on the same inputs. The
 host API directly. The driver tests both before timing. Event and memory
 limits, host validation, process timeouts and outcome checks still apply.
 
-Each artifact includes `summary.md` and `results.json`. Schema 5 removes
-execution mode and instruction budget fields. Replay earlier reports
+Each artifact includes `summary.md` and `results.json`. Schema 6 records
+`pvm_fusion` as a boolean and checks the define in both bridge commands. Replay earlier reports
 with the scripts at their recorded revision.
 The JSON retains every CPU and elapsed observation in nanoseconds, engine
 order, toolchain, revision and input hashes. Incorrect output or missing
@@ -319,8 +320,10 @@ stages the PVM and codecs from `7edad9300ee3eb8414bafd52db0f21fc8c11391a`
 and the measured revision under `build/`. All variants use the current
 drivers, xllc, vendor inputs, fixtures and locked release PolkaVM. The job
 checks vendor and reference sources against the baseline. The pairs arm
-enables pairs after each successful owner binding. The baseline and
-current arms use their ordinary defaults.
+uses the project default `-Dpvm_fusion` for the measured objects,
+companion expansions and dispatch probes. Both the baseline and the
+current control omit the define. Only the pairs arm contains the ten
+specialized handlers for address calculations, indexed and scaled loads.
 
 The first pass measures baseline, current and pairs. The second runs the
 same binaries in reverse variant order, verifying executable hashes.
@@ -352,14 +355,13 @@ blocks. The probe never enters a measured link.
 The replay identifies two-slot and three-slot handlers at the outer
 dispatch loop. Both unfused controls must have zero combined entries.
 Each checked benchmark completes without faults, so
-the current default must make exactly one more outer call per two-slot
+the current unfused control must make exactly one more outer call per two-slot
 entry and two more per three-slot entry. The separate load count records
 transfers inside indexed and scaled handlers. It includes one per scaled
 entry and one per indexed pair. These internal transfers still execute
 the original load handler. Replay older reports with the scripts at
 their recorded revision.
 
-Keep the unfused default pending independent validation and the matched
-matrix. Evaluate preparation cost, text growth, cold and reused results
+Evaluate preparation cost, text growth, cold and reused results
 on both architectures together. The comparison does not select families or
 change the separate timing goal in #85.
