@@ -76,7 +76,7 @@ def build(tmp, example):
     obj = tmp / f"{source}.o"
     subprocess.run(["tools/native-xllc", "build", bench.HERE / f"{source}.xlls", *imports,
                     "--emit=obj", "-O3", "-o", obj], check=True,
-                   env=dict(os.environ, PVM_FUSION="0"))
+                   env=dict(os.environ, PVM_FUSION="0", PVM_TAIL="0"))
     env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(CARGO), CARGO_TARGET_DIR=str(OUT / "target"))
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", example, *features,
                     "--manifest-path", tmp / "reference/Cargo.toml"], env=env, check=True)

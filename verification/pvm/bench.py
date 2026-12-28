@@ -16,6 +16,7 @@ from bench_compiler import FUSION, TAIL, fusion_enabled, tail_enabled
 
 HERE = Path("verification/pvm")
 OUT = Path("build/verification/pvm/performance")
+SHARED = OUT.with_name("shared")
 SCHEMA = 6
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
@@ -91,6 +92,9 @@ def summary(data):
     if data.get("pvm_tail"):
         setting += " " + TAIL
     lines.insert(3, f"Ragnaröx `-{data['optimization']} {setting}`, PolkaVM locked release.")
+    # Identify the shared control without treating its name as a compiler flag.
+    if data.get("pvm_tail") is False:
+        lines.insert(4, "Dispatch uses the shared loop.")
     lines.extend(rows(data))
     lines.extend(["", "### Compiled guests", ""])
     lines.extend(rows(data["guests"]))
@@ -134,7 +138,7 @@ def cpu_model():
 # Build once and publish the comparison only after every process succeeds.
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
-    run(OUT.with_name("tail") if tail_enabled() else OUT, os.environ.get("XLLC", "build/xllc"))
+    run(OUT if tail_enabled() else SHARED, os.environ.get("XLLC", "build/xllc"))
 
 
 def run(out, compiler, *, isa=None, optimization="O3"):

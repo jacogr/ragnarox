@@ -148,7 +148,7 @@ def diagnose(folder, data):
     instrument(folder)
     here = folder / bench.HERE
     target = data.get("target", {}).get("rust_cpu", "")
-    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
+    env = dict(os.environ, PVM_TAIL="0", PVM_FUSION=str(int(folder.name == "pairs")),
                XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
                CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
     # Select the identical Rust ISA in the isolated diagnostic build.
@@ -211,7 +211,7 @@ def first(folder, revision):
     command = [sys.executable, "-c",
                "import sys; sys.path.insert(0, 'verification/pvm'); import bench; from pathlib import Path; "
                "bench.run(Path.cwd(), sys.argv[1])", COMPILER]
-    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
+    env = dict(os.environ, PVM_TAIL="0", PVM_FUSION=str(int(folder.name == "pairs")),
                CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     run = subprocess.run(command, cwd=folder, env=env, text=True, stderr=subprocess.PIPE)
     # Surface the full compiler log on failure and discard partial output.
@@ -278,7 +278,10 @@ def validate(arms):
         # The baseline uses the frozen archive while both current arms use the same revision.
         if data["variant"] != arm or data["interpreter_revision"] != expected or data["dirty"] or data["optimization"] != "O3":
             raise ValueError("unexpected source or optimization")
-        # Both controls omit the define, including the archived interpreter.
+        # Each probe observes one call per outer loop iteration.
+        if data["pvm_tail"] is not False:
+            raise ValueError("the dispatch probe requires the shared loop")
+        # Only the pairs arm should publish combined handlers.
         if data["pvm_fusion"] is not (arm == "pairs"):
             raise ValueError("unexpected fusion setting")
         # Do not combine reports from older execution contracts.
@@ -336,7 +339,7 @@ def summary(arms):
     # Only the x86-64 reports carry explicit target metadata.
     if "target" in base:
         lines.extend([bench.target_label(base["target"]), ""])
-    lines.extend(["Pass order is baseline, current, pairs, pairs, current, baseline. Only pairs uses `-Dpvm_fusion`.",
+    lines.extend(["All arms use shared dispatch. Pass order is baseline, current, pairs, pairs, current, baseline. Only pairs uses `-Dpvm_fusion`.",
                   "Synthetic cases have 12 processes per engine per variant. Compiled guests have two.",
                   "Each process contributes one cold call and the median of calls 4–13 for reuse.",
                   "Times are median elapsed microseconds. P/C divides pairs by current.",
