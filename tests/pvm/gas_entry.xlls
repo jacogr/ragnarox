@@ -386,3 +386,47 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		~pass = add i64 ~pass, 1
 	}
 }
+
+&test "gas entry retries a denied store and loads the exact last field of a page" {
+	; Store r1 at r2, load through r2 into itself, then halt through r0.
+	~wire: [10 x i8] = c"\00\00\06\78\21\7C\22\32\00\15"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 10)
+	~s: ptr(%Prepared) = @gas.owner
+	~row: i64 = 0
+	; Every width fits exactly without requiring the next page.
+	&while icmp ult i64 ~row, 4 {
+		~wire[3] = trunc i64 &(add i64 120, ~row) to i8
+		~wire[5] = trunc i64 &(add i64 124, &(mul i64 2, ~row)) to i8
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pages: [1 x %Page]
+		~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+		&try @memory.map(~ram, 65536, &Access::Read)
+		~m: %Machine = @machine.init(0, 1000)
+		%width = shl i64 1, ~row
+		; High register bits must not change the page selected on retry.
+		%addr = add i64 4294967296, &(sub i64 69632, %width)
+		~m/regs[0] = 4294901760
+		~m/regs[1] = 17
+		~m/regs[2] = %addr
+		%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+		&try icmp eq i8 %fault/reason, &Reason::Fault
+		&try icmp eq i64 %fault/detail, 65536
+		&try icmp eq i64 %fault/pc, 0
+		&try icmp eq i1 %fault/charged, true
+		&try icmp eq i64 ~m/regs[2], %addr
+		&try icmp eq i8 ~pages[0]/bytes[&(sub i64 4096, %width)], 0
+		; Retry with a fresh payload and the existing block payment.
+		&try @memory.map(~ram, 65536, &Access::Write)
+		~m/regs[1] = -1
+		%exit = @prepared.run.gas(~s[0], ~m, ~ram)
+		&try icmp eq i8 %exit/reason, &Reason::Halt
+		&try icmp eq i64 %exit/gas, %fault/gas
+		%shift = sub i64 64, &(mul i64 8, %width)
+		&try icmp eq i64 ~m/regs[2], &(lshr i64 -1, %shift)
+		&try icmp eq i8 ~pages[0]/bytes[4095], 255
+		&try icmp eq i8 ~pages[0]/bytes[&(sub i64 4095, %width)], 0
+		&try icmp eq i1 ~s[0]/fallback, false
+		~row = add i64 ~row, 1
+	}
+}

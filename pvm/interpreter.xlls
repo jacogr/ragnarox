@@ -7,7 +7,7 @@
 &import <rx-pvm:regions> { %Regions, @llvm.memset.p0.i64, @regions.load }
 &import <rx-pvm:machine> {
 	%Machine, %Reason, %Step, %Invocation, %Limit, @step.result, @machine.finish,
-	&Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
+	&Reason::Continue, &Reason::Panic, &Reason::Fault, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
 }
 &import <rx-pvm:program> { %Program, @program.entry, @program.block, @opcode.terminates }
 &import <rx-pvm:instruction> { %Instruction, @instruction.decode }
@@ -1454,16 +1454,35 @@ define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1
 	%y = select i1 %abs, i32 %s[0]/a2, i32 %s[0]/a3
 	%a = zext i32 %s[0]/a1 to i64
 	%b = zext i32 %s[0]/a2 to i64
-	%f = call %Scalar @scalar.field(ptr &addr(~t/machine), i8 &(trunc i64 %op to i8), i64 %a, i64 %b,
+	%f: %Scalar = call %Scalar @scalar.field(ptr &addr(~t/machine), i8 &(trunc i64 %op to i8), i64 %a, i64 %b,
 		i64 &(sext i32 %x to i64), i64 &(sext i32 %y to i64))
 	; Standard handlers complete both direct hits and checked misses.
 	&if %standard { &ret call i32 @thread.region(ptr &addr(~t), i32 %pos, %Scalar %f, i64 %a) }
-	%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr &addr(~t/machine), %Scalar %f, i64 %a, i1 false)
-	; Restore the causing PC before reporting a fault or panic.
-	&if icmp ne i8 %access/reason, &Reason::Continue {
-		&ret @thread.fault(~t, %pos, %access)
+	%at = and i64 %f/addr, 4095
+	; Preflight both pages in guest order before committing any crossing.
+	&if icmp ugt i64 %f/width, &(sub i64 4096, %at) {
+		%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr &addr(~t/machine), %Scalar %f, i64 %a, i1 false)
+		; Restore the causing PC before reporting a fault or panic.
+		&if icmp ne i8 %access/reason, &Reason::Continue { &ret @thread.fault(~t, %pos, %access) }
+		&ret add i32 %pos, 1
 	}
-	&ret add i32 %pos, 1
+	%base = and i64 %f/addr, 4294963200
+	; Reduce to the guest address before testing the protected low pages.
+	&if icmp ult i64 %base, 65536 { &ret @thread.fault(~t, %pos, @step.result(&Reason::Panic, 0)) }
+	; A permitted page contains the entire field, including an exact end fit.
+	&if %page = @memory.page(~t/ram[0], %base, &(xor i1 %f/load, true)) {
+		%field = &addr(%page[0]/bytes[%at])
+		; The decoded address already captured any aliased base register.
+		&if %f/load {
+			~value: i64
+			@memory.load.field(%field, %f/width, ~value)
+			~t/machine/regs[%a] = @scalar.extend(~value, %f/width, %f/signed)
+		} &else {
+			@memory.store.field(%field, %f/width, %f/value)
+		}
+		&ret add i32 %pos, 1
+	}
+	&ret @thread.fault(~t, %pos, @step.result(&Reason::Fault, %base))
 }
 
 ; Specialize the dynamic store8 operation.
