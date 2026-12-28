@@ -263,8 +263,8 @@ define private i1 @memory.allowed(%Access %access, i1 %write) {
 }
 
 ; Keep both index searches and the potential page copy off the hot path.
-; No page slot can equal the all-ones miss sentinel in the 20-bit domain.
-define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinline {
+; Return a borrowed page only after permission and materialization succeed.
+define private ptr(%Page) @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinline {
 	%index = and i64 &(lshr i64 %base, 12), 15
 	~slot: i64 = 0
 	; Ordinary pools have no image index. Preserve their sparse lookup.
@@ -272,26 +272,26 @@ define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinlin
 		; Resolve a contiguous image slot without probing any page payload.
 		&if %page = @memory.run(~ram, %base) {
 			; Permissions are per page and may have changed since validation.
-			&if !@memory.allowed(~ram/image[%page]/access, %write) { &ret -1 }
+			&if !@memory.allowed(~ram/image[%page]/access, %write) { &ret null }
 			@memory.materialize(~ram, %page)
 			~ram/other = ~ram/hot
 			~ram/hot/base = %base
 			~ram/hot/slot = %page
-			&ret %page
+			&ret &addr(~ram/pages/data[%page])
 		}
 	}
 	; The caller already masked the address and rejected the protected region.
 	&if icmp eq i64 &(zext i32 ~ram/victims[%index]/base to i64), %base {
 		~slot = zext i32 ~ram/victims[%index]/slot to i64
 		; Permission changes also update materialized image pages.
-		&if !@memory.allowed(~ram/pages/data[~slot]/access, %write) { &ret -1 }
+		&if !@memory.allowed(~ram/pages/data[~slot]/access, %write) { &ret null }
 	} &else {
 		%path = @memory.find(~ram, %base)
 		; A missing key must not use the parent returned for insertion.
-		&if !%path/found { &ret -1 }
+		&if !%path/found { &ret null }
 		~slot = %path/slot
 		; Leave both hints and all victims intact on denied transfers.
-		&if !@memory.allowed(&(@memory.access(~ram, ~slot)), %write) { &ret -1 }
+		&if !@memory.allowed(&(@memory.access(~ram, ~slot)), %write) { &ret null }
 		@memory.materialize(~ram, ~slot)
 	}
 	; Snapshot the older hint after consuming a potentially colliding victim.
@@ -302,28 +302,29 @@ define private i64 @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) noinlin
 	~ram/other = ~ram/hot
 	~ram/hot/base = %base
 	~ram/hot/slot = ~slot
-	&ret ~slot
+	&ret &addr(~ram/pages/data[~slot])
 }
 
-; Alternating stack and heap accesses can use either slot without a refill.
-define private ?i64 @memory.slot(&ref %Memory ~ram, i64 %base, i1 %write) {
+; Borrow one page for the permission check and the complete scalar transfer.
+define private ?ptr(%Page) @memory.page(&ref %Memory ~ram, i64 %base, i1 %write) {
+	~slot: i64
 	; Prefer the latest fill for repeated accesses to one page.
 	&if icmp eq i64 ~ram/hot/base, %base {
-		; Permission changes take effect immediately on both hits.
-		&if !@memory.allowed(~ram/pages/data[~ram/hot/slot]/access, %write) { &ret(none) }
-		&ret ~ram/hot/slot
-	}
+		~slot = ~ram/hot/slot
 	; Keep the previous fill in place until another miss.
-	&if icmp eq i64 ~ram/other/base, %base {
-		; The older slot may also have become inaccessible.
-		&if !@memory.allowed(~ram/pages/data[~ram/other/slot]/access, %write) { &ret(none) }
-		&ret ~ram/other/slot
+	} &else &if icmp eq i64 ~ram/other/base, %base {
+		~slot = ~ram/other/slot
+	; Only a miss can materialize a page and replace the hints.
+	} &else {
+		%resolved: ptr(%Page) = call ptr @memory.miss(ptr &addr(~ram), i64 %base, i1 %write)
+		; An absent or denied page leaves the hints unchanged.
+		&if icmp eq ptr %resolved, null { &ret(none) }
+		&ret %resolved
 	}
-	; The noinline helper uses a native call with an explicit reference.
-	%slot = call i64 @memory.miss(ptr &addr(~ram), i64 %base, i1 %write)
-	; Translate an absent or inaccessible slot back to optional failure.
-	&if icmp eq i64 %slot, -1 { &ret(none) }
-	&ret %slot
+	%page = &addr(~ram/pages/data[~slot])
+	; Permission changes take effect immediately on either hit.
+	&if !@memory.allowed(%page[0]/access, %write) { &ret(none) }
+	&ret %page
 }
 
 ; Fill both hints in guest order only after preflighting the entire access.
@@ -399,18 +400,22 @@ define private void @memory.short(ptr(i8) %dst, ptr(&const i8) %src, i64 %n) {
 	&ret
 }
 
-; Assemble the two spans in a zero-filled little-endian register.
-define private %Step @memory.load.cross(&ref %Memory ~ram, i64 %address, i64 %width, &ref i64 ~out) noinline {
-	%s = @memory.resolve(~ram, %address, false)
-	; Leave the caller's output unchanged on either fault.
-	&if icmp ne i8 %s/reason, &Reason::Continue { &ret %s }
+; Keep the crossing buffer local and return its result with the step.
+%CrossLoad = &struct { step: %Step, value: i64 }
+
+; Assemble the two spans only after both permissions pass.
+define private %CrossLoad @memory.load.cross(&ref %Memory ~ram, i64 %address, i64 %width) noinline {
+	~result: %CrossLoad = zeroinitializer
+	~result/step = @memory.resolve(~ram, %address, false)
+	; The caller commits a register only on success.
+	&if icmp ne i8 ~result/step/reason, &Reason::Continue { &ret ~result }
 	%offset = and i64 %address, 4095
 	%split = sub i64 4096, %offset
 	~bytes: [8 x i8] = zeroinitializer
 	@memory.short(&addr(~bytes[0]), &addr(~ram/pages/data[~ram/hot/slot]/bytes[%offset]), %split)
 	@memory.short(&addr(~bytes[%split]), &addr(~ram/pages/data[~ram/other/slot]/bytes[0]), &(sub i64 %width, %split))
-	~out = @load.le64(&addr(~bytes[0]))
-	&ret %s
+	~result/value = @load.le64(&addr(~bytes[0]))
+	&ret ~result
 }
 
 ; Scatter only the low width bytes after both pages permit the store.
@@ -527,15 +532,17 @@ define internal %Step @memory.load.valid(&ref %Memory ~ram, i64 %address, i64 %w
 	%offset = and i64 %address, 4095
 	; An exact page-end fit still permits one unaligned little-endian load.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
-		%cross = call %Step @memory.load.cross(ptr &addr(~ram), i64 %address, i64 %width, ptr &addr(~out))
-		&ret %cross
+		%cross: %CrossLoad = call %CrossLoad @memory.load.cross(ptr &addr(~ram), i64 %address, i64 %width)
+		; Failed preflight leaves the caller's value unchanged.
+		&if icmp eq i8 %cross/step/reason, &Reason::Continue { ~out = %cross/value }
+		&ret %cross/step
 	}
 	%base = and i64 %address, 4294963200
 	; Masking the base also discards register bits above the guest address.
 	&if icmp ult i64 %base, 65536 { &ret @step.result(&Reason::Panic, 0) }
 	; Only a readable page can supply the complete scalar.
-	&if %slot = @memory.slot(~ram, %base, false) {
-		%src = &addr(~ram/pages/data[%slot]/bytes[%offset])
+	&if %page = @memory.page(~ram, %base, false) {
+		%src = &addr(%page[0]/bytes[%offset])
 		@memory.load.field(%src, %width, ~out)
 		&ret @step.result(&Reason::Continue, 0)
 	}
@@ -582,8 +589,8 @@ define internal %Step @memory.store.valid(&ref %Memory ~ram, i64 %address, i64 %
 	; The protected low region panics even if the page pool is empty.
 	&if icmp ult i64 %base, 65536 { &ret @step.result(&Reason::Panic, 0) }
 	; Check live write permission before forming the destination pointer.
-	&if %slot = @memory.slot(~ram, %base, true) {
-		%dst = &addr(~ram/pages/data[%slot]/bytes[%offset])
+	&if %page = @memory.page(~ram, %base, true) {
+		%dst = &addr(%page[0]/bytes[%offset])
 		@memory.store.field(%dst, %width, %value)
 		&ret @step.result(&Reason::Continue, 0)
 	}
