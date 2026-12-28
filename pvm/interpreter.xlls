@@ -96,7 +96,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args),
 	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
 	used: i64, handlers: ptr(%Handler), entries: ptr(%CellInfo),
-	standard: ptr(i1), gasOnly: i1
+	standard: ptr(i1), gasOnly: i1, pairs: i1
 }
 ; Keep the live register file at the frame base for indexed access.
 %Thread = &struct {
@@ -111,7 +111,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	program: %Program, prices: %BlockPrices,
 	offsets: [524288 x i32], workspace: %Slice(i32),
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
-	standard: i1, mapped: i1, fallback: i1, gasOnly: i1
+	standard: i1, mapped: i1, fallback: i1, gasOnly: i1, pairs: i1
 }
 
 ; Forget all published offsets and external storage without reading old state.
@@ -124,6 +124,7 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/mapped = false
 	~owner/fallback = false
 	~owner/gasOnly = false
+	~owner/pairs = false
 	&ret
 }
 
@@ -142,6 +143,17 @@ define i1 @prepared.init.with_map(&ref %Prepared ~owner, %Program %program, %Sli
 	&ret false
 }
 
+; Opt in for this binding only. A late transition must rebuild all published
+; blocks together so entry order cannot affect which handlers are paired.
+define void @prepared.enable.pairs(&ref %Prepared ~owner) {
+	; Repeated opt-in preserves the existing map and resolved links.
+	&if ~owner/pairs { &ret }
+	~owner/pairs = true
+	~owner/mapped = false
+	~owner/used = 0
+	&ret
+}
+
 ; Build short-lived views rather than storing self-pointers in the owner.
 define internal %Table @prepared.table(&ref %Prepared ~owner, i1 %gasOnly) {
 	; Switching layouts invalidates every published offset and patched link.
@@ -152,6 +164,7 @@ define internal %Table @prepared.table(&ref %Prepared ~owner, i1 %gasOnly) {
 	~owner/gasOnly = %gasOnly
 	~view: %Table = zeroinitializer
 	~view/gasOnly = %gasOnly
+	~view/pairs = ~owner/pairs
 	~view/mapped = &addr(~owner/mapped)
 	~view/fallback = &addr(~owner/fallback)
 	~view/offsets = ~owner/workspace/data
@@ -990,6 +1003,63 @@ define private i1 @thread.fill(&const %Program ~p, i64 %start, &ref %Args ~s,
 	unreachable
 }
 
+; Include immediate, reversed and register shifts at both operand widths.
+define private i1 @pair.shift(i8 %op) {
+	; The two immediate rows contain three shifts in each operand order.
+	&if icmp ult i8 &(sub i8 %op, 138), 3 { &ret true }
+	; Reversed immediates use the register as the shift count.
+	&if icmp ult i8 &(sub i8 %op, 144), 3 { &ret true }
+	; Full-width immediate shifts precede reversed subtraction.
+	&if icmp ult i8 &(sub i8 %op, 151), 3 { &ret true }
+	; Skip opcode 154 before the reversed full-width shifts.
+	&if icmp ult i8 &(sub i8 %op, 155), 3 { &ret true }
+	; Each three-register row contains left, logical right and arithmetic right.
+	&ret or i1 &(icmp ult i8 &(sub i8 %op, 197), 3), &(icmp ult i8 &(sub i8 %op, 207), 3)
+}
+
+; Addition and subtraction include reversed immediate subtraction.
+define private i1 @pair.add(i8 %op) {
+	; Immediate word equations.
+	&if or i1 &(icmp eq i8 %op, 131), &(icmp eq i8 %op, 141) { &ret true }
+	; Immediate full-width equations.
+	&if or i1 &(icmp eq i8 %op, 149), &(icmp eq i8 %op, 154) { &ret true }
+	; Three-register word and full-width equations.
+	&ret or i1 &(icmp ult i8 &(sub i8 %op, 190), 2), &(icmp ult i8 &(sub i8 %op, 200), 2)
+}
+
+; Both original slots retain their operands. Only the first gets a new
+; handler and two equation tags in its otherwise unused fourth word.
+define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
+	%j = add i64 %i, 1
+	%pc = ~table/entries[%i]/pc
+	%next = ~table/entries[%j]/pc
+	; An omitted gas-only marker still separates the original instructions.
+	&if icmp ne i32 ~table/entries[%i]/next, %next { &ret false }
+	%left = ~p/frame/code/data[&(zext i32 %pc to i64)]
+	%right = ~p/frame/code/data[&(zext i32 %next to i64)]
+	; Match the frozen shift followed by addition family only during preparation.
+	&try @pair.shift(%left)
+	&try @pair.add(%right)
+	%dst = ~table/hot[%i]/a0
+	; The third word is a source register only in three-register equations.
+	%rhs = and i1 &(icmp uge i8 %right, 190), &(icmp eq i32 %dst, ~table/hot[%j]/a2)
+	&try or i1 %rhs, &(icmp eq i32 %dst, ~table/hot[%j]/a1)
+	~table/hot[%i]/a3 = or i32 &(zext i8 %left to i32), &(shl i32 &(zext i8 %right to i32), 8)
+	~table/handlers[%i] = @thread.pair
+	&ret true
+}
+
+; Pack from the left within one fully reserved but unpublished block.
+define private void @pair.prepare(&const %Program ~p, &ref %Table ~table, i64 %first, i64 %end) {
+	~i: i64 = %first
+	; The terminator can never begin a pair.
+	&while icmp ult i64 &(add i64 ~i, 1), %end {
+		%bound = @pair.bind(~p, ~table, ~i)
+		~i = add i64 ~i, &(select i1 %bound, i64 2, i64 1)
+	}
+	&ret
+}
+
 ; Prepare a validated block start. No map word is visible before the
 ; complete block fits, including when a later smaller reservation succeeds.
 define private i1 @thread.prepare(&const %Program ~p, i64 %start, &ref %Table ~table) {
@@ -1020,6 +1090,8 @@ define private i1 @thread.prepare(&const %Program ~p, i64 %start, &ref %Table ~t
 	%price = @gas.finish(~meter)
 	; Fall back before publication if a future cost model exceeds one word.
 	&if icmp ugt i64 %price/gas, 4294967295 { &ret false }
+	; Pairing never changes pricing, reservation size or either entry PC.
+	&if ~table/pairs { @pair.prepare(~p, ~table, %first, ~cell) }
 	~table/handlers[%header] = @thread.debit
 	%cost = trunc i64 %price/gas to i32
 	%origin = trunc i64 %start to i32
@@ -2222,6 +2294,22 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 	%rhs = ~t/machine/regs[&(zext i32 %s[0]/a2 to i64)]
 	%dst[0] = call i64 @binary.inline(i8 %op, i64 %src, i64 %rhs, i64 %dst[0])
 	&ret add i32 %pos, 1
+}
+
+; Evaluate the original equations in order. Entry at the second PC still
+; uses its ordinary single handler and reads the then-current registers.
+define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
+	%tags = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 &(trunc i32 %tags to i8))
+	; Bounded dispatch already admitted the first attempt. Returning the
+	; second index lets its normal stop path save the exact paid retry PC.
+	&if icmp eq i1 ~t/table/gasOnly, false {
+		; Avoid a second write when only the first attempt was available.
+		&if icmp eq i64 ~t/remaining, 0 { &ret %second }
+		~t/remaining = sub i64 ~t/remaining, 1
+	}
+	%right = trunc i32 &(lshr i32 %tags, 8) to i8
+	&ret call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
 }
 
 ; Specialize immediate 32-bit addition.
