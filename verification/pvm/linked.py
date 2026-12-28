@@ -61,7 +61,7 @@ def companion(source, mode, scratch, clang_flags=()):
     return named
 
 
-def inspect(mode, folder, example, out, scratch, clang_flags=()):
+def inspect(mode, folder, example, out, scratch, clang_flags=(), *, memory=False):
     """Match the bridge between two exported anchors and verify linked hot bodies."""
     source = "guest" if example == "guests" else "perf"
     binary = folder / "target/release/examples" / example
@@ -89,6 +89,9 @@ def inspect(mode, folder, example, out, scratch, clang_flags=()):
     suffix = ".gas" if mode == "gas-only" else ""
     loops = ["thread.run" + suffix, "thread.dispatch" + suffix]
     names = [f"thread.{name}" for name in PAIRS]
+    # The synthetic two-page fixture uses indirect u64 operations on dynamic pages.
+    if memory:
+        names.extend(["thread.load64", "thread.store64"])
     paths = {}
     # Map the selected handlers and their callers from the companion.
     for name in names + loops + ["host.loop"]:
@@ -114,6 +117,17 @@ def inspect(mode, folder, example, out, scratch, clang_flags=()):
     rust = {"polkavm::interpreter::raw_handlers::" + op + "::<false>" for op in PAIRS.values()}
     dispatch = "<polkavm::interpreter::InterpretedInstance>::run_impl::<false>"
     rust.add(dispatch)
+    # Select the dynamic specialization, excluding the standard guest memory path.
+    if memory:
+        rust.update(f"polkavm::interpreter::raw_handlers::{op}_indirect_u64::"
+                    "<polkavm::interpreter::DynamicMemory, false>" for op in ("load", "store"))
+        # Include out-of-line memory operations when the compiler emits them.
+        for op in ("load", "store"):
+            helper = ("<polkavm::interpreter::DynamicMemory as polkavm::interpreter::Memory>"
+                      f"::{op}_impl::<u64, false>")
+            # An inlined operation can leave no separate helper symbol.
+            if helper in table:
+                rust.add(helper)
     # Find release paths by name regardless of their order in the final link.
     for line in table.splitlines():
         fields = line.split(maxsplit=3)
@@ -183,7 +197,8 @@ def main():
             # Keep all companion objects outside the artifact directory.
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 report["examples"][example] = inspect(
-                    mode, folder, example, out, Path(tmp), flags(data["target"]["march"]))
+                    mode, folder, example, out, Path(tmp), flags(data["target"]["march"]),
+                    memory=example == "perf")
         (out / "offsets.json").write_text(json.dumps(report, indent=2) + "\n")
         sums = [f"{digest(path)}  {path.name}\n" for path in sorted(out.iterdir())]
         (out / "SHA256SUMS").write_text("".join(sums))
