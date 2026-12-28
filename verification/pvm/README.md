@@ -55,9 +55,8 @@ single-threaded bridge compares the ordinary runner with two prepared
 replays. The second reuses the first replay's decoded instructions and
 prices. All three start from independent machine and page state and must
 agree on all 18 output words, mapped extent and every mapped byte.
-The bridge replays a prefix from the
-same initial values for each snapshot, with at most 32 attempts (1024 for frozen
-programs), two pages and three interrupts. The reference runs with at
+The bridge replays a prefix from the same initial values for each snapshot,
+with two pages and at most three interrupts. The reference runs with at
 most 1000 initial gas. Only the frozen loop has a back edge. Its two
 blocks have positive prices and the initial balance is 512. Compare first-block price,
 interrupt sequence and detail, remaining gas, PC, all 13 registers, mapped
