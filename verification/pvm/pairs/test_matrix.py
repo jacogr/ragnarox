@@ -14,6 +14,7 @@ class MatrixTests(unittest.TestCase):
         """Cold publication, handler retries and first reuse are separate."""
         lines = ["tiny,0,9,2,27", "tiny,1,8,0,0"]
         self.assertEqual(matrix.parse(lines, ["tiny"])["tiny"][0]["prepare_ns"], 27)
+        # Exercise truncation, reordering, warm publication and missing dispatches.
         for broken in (lines[:1], lines[::-1], [lines[0], "tiny,1,8,1,9"], ["tiny,0,0,2,1", lines[1]]):
             with self.assertRaises(ValueError):
                 matrix.parse(broken, ["tiny"])
@@ -43,6 +44,7 @@ class MatrixTests(unittest.TestCase):
                                  for n in cases + guests.CASES})
         arms = {k: dict(deepcopy(data), variant=k, interpreter_revision="current") for k in matrix.ARMS}
         arms["baseline"]["interpreter_revision"] = matrix.BASE
+        # Identical counts across the full suite must flag a missing opt-in.
         with self.assertRaisesRegex(ValueError, "no observed"):
             matrix.summary(arms, "gas-only")
         pairs = arms["pairs"]
@@ -50,9 +52,11 @@ class MatrixTests(unittest.TestCase):
         report = matrix.summary(arms, "gas-only")
         self.assertEqual(report.count("| Cold | 1.000 |"), 22)
         self.assertEqual(report.count("| Reuse | 2.000 |"), 22)
+        # Change one input at a time to isolate each comparison guard.
         for key in ("cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
             with self.assertRaises(ValueError):
                 matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})), "gas-only")
+        # The second compiled pass is mandatory even with complete synthetic rounds.
         pairs["guests"]["rounds"].pop()
         with self.assertRaises(ValueError):
             matrix.validate(arms, "gas-only")
