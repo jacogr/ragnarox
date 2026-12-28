@@ -1037,6 +1037,30 @@ define private i1 @pair.bits(i8 %op) {
 	&ret or i1 &(icmp ult i8 &(sub i8 %op, 210), 3), &(icmp ult i8 &(sub i8 %op, 224), 3)
 }
 
+; Bind direct equations only after establishing adjacency and a real dependency.
+define private %Handler @pair.handler(i8 %left, i8 %right, i32 %x, i32 %y) {
+	; A word shift sign extends before either register addition.
+	&if icmp eq i8 %left, 138 {
+		; Both word operations truncate independently.
+		&if icmp eq i8 %right, 190 { &ret @thread.address.ww }
+		; A full sum consumes the sign-extended word.
+		&if icmp eq i8 %right, 200 { &ret @thread.address.wf }
+	}
+	; Full-width left shifts can also start the clear-upper-word idiom.
+	&if icmp eq i8 %left, 151 {
+		; A word sum truncates the shifted value only at addition.
+		&if icmp eq i8 %right, 190 { &ret @thread.address.fw }
+		; Both equations operate on full registers.
+		&if icmp eq i8 %right, 200 { &ret @thread.address.ff }
+		; Require two exact half-width shifts and a logical right shift.
+		&if icmp eq i8 %right, 152 {
+			; Other counts retain the general shift pair.
+			&if and i1 &(icmp eq i32 %x, 32), &(icmp eq i32 %y, 32) { &ret @thread.clear.upper }
+		}
+	}
+	&ret @thread.pair
+}
+
 ; Both original slots retain their operands. Only the first gets a new
 ; handler and two equation tags in its otherwise unused fourth word.
 define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
@@ -1061,7 +1085,7 @@ define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
 	%rhs = and i1 &(icmp uge i8 %right, 190), &(icmp eq i32 %dst, ~table/hot[%j]/a2)
 	&try or i1 %rhs, &(icmp eq i32 %dst, ~table/hot[%j]/a1)
 	~table/hot[%i]/a3 = or i32 &(zext i8 %left to i32), &(shl i32 &(zext i8 %right to i32), 8)
-	~table/handlers[%i] = @thread.pair
+	~table/handlers[%i] = @pair.handler(%left, %right, ~table/hot[%i]/a2, ~table/hot[%j]/a2)
 	&ret true
 }
 
@@ -2312,6 +2336,16 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 	&ret add i32 %pos, 1
 }
 
+; Each additional original instruction needs its own bounded attempt.
+define private i1 @thread.take(&ref %Thread ~t) alwaysinline {
+	; Gas-only execution already paid for the whole block.
+	&if ~t/table/gasOnly { &ret true }
+	; Leave the paid successor for the ordinary stop path.
+	&if icmp eq i64 ~t/remaining, 0 { &ret false }
+	~t/remaining = sub i64 ~t/remaining, 1
+	&ret true
+}
+
 ; Evaluate the original equations in order. Entry at the second PC still
 ; uses its ordinary single handler and reads the then-current registers.
 define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
@@ -2325,15 +2359,52 @@ define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
 		; All other first equations have two operands.
 		~second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
 	}
-	; Bounded dispatch already admitted the first attempt. Returning the
-	; second index lets its normal stop path save the exact paid retry PC.
-	&if icmp eq i1 ~t/table/gasOnly, false {
-		; Avoid a second write when only the first attempt was available.
-		&if icmp eq i64 ~t/remaining, 0 { &ret ~second }
-		~t/remaining = sub i64 ~t/remaining, 1
-	}
+	; Both equations remain independently observable.
+	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret ~second }
 	%right = trunc i32 &(lshr i32 %tags, 8) to i8
 	&ret call i32 @thread.binary(ptr &addr(~t), i32 ~second, i8 %right)
+}
+
+; Constant opcode arguments specialize the shared equations. Reload the
+; second operands after the first write, including when both inputs alias.
+define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right) alwaysinline {
+	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
+	; A bounded stop must expose the shifted value even if overwritten next.
+	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %second }
+	&ret call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
+}
+
+; Add a shifted word with word truncation.
+define private %Target @thread.address.ww(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
+}
+
+; Add a sign-extended shifted word at full width.
+define private %Target @thread.address.wf(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
+}
+
+; Add a full-width shift with word truncation.
+define private %Target @thread.address.fw(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
+}
+
+; Add a full-width shift at full width.
+define private %Target @thread.address.ff(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
+}
+
+; Clear the high word while retaining the intermediate shift.
+define private %Target @thread.clear.upper(&ref %Thread ~t, %Target %pos) {
+	%first = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%input = ~t/machine/regs[&(zext i32 %first[0]/a1 to i64)]
+	~t/machine/regs[&(zext i32 %first[0]/a0 to i64)] = shl i64 %input, 32
+	%second = add i32 %pos, 1
+	; Publish the cleared result only when the second shift is admitted.
+	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %second }
+	%dst = ~t/table/hot[&(zext i32 %second to i64)]/a0
+	~t/machine/regs[&(zext i32 %dst to i64)] = and i64 %input, 4294967295
+	&ret add i32 %second, 1
 }
 
 ; Specialize immediate 32-bit addition.

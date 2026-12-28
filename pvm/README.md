@@ -630,8 +630,12 @@ widths and immediate, reversed and register forms are eligible.
 
 Preparation scans a complete unpublished block from the left. Both PCs
 and both argument records remain in place. The first handler receives
-the two opcode bytes in its fourth argument word and evaluates the shared
-register equations in order. A caller entering the second operation sees
+the two opcode bytes in its fourth argument word. An immediate left
+shift feeding a register addition selects one of four direct handlers.
+Each width is independent. A word shift sign extends before a full add.
+A full left shift by 32 feeding a logical full right shift by 32 writes
+the intermediate value and then the original low word, zero extended.
+Other eligible combinations use the general register equations. A caller entering the second operation sees
 its original handler. A final bounded attempt commits only the first
 effect and resumes at the paid second PC. No pair spans a marker, host
 call, memory access or control transfer. Neither the block charge nor the
