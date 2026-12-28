@@ -4,56 +4,33 @@
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
 	%Prepared, %Thread, %Target, @prepared.init, @prepared.init.with_map, @prepared.enable.pairs,
-	@prepared.run, @prepared.run.gas, @interpreter.run
+	@prepared.run, @interpreter.run, @interpreter.step
 }
-&import <rx-pvm:machine> { %Machine, %Invocation, @machine.init, &Limit::Steps, &Reason::Halt, &Reason::Fault, &Reason::Continue }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Reason::Fault, &Reason::Continue }
 &import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.store, &Access::Write }
 &import <rx-pvm:regions> { %Regions, @regions.reset }
 &import <rx-pvm:program> { %Program, @program.validate }
 
 @pairs.owner = private global %Prepared zeroinitializer
 
-; Compare the checked runner at every boundary, including the remaining budget.
-; Gas-only cases use terminating programs and a sufficient oracle attempt limit.
-define private i1 @compare.pair(%Program %p, %Machine %seed, i64 %limit, i1 %gasOnly) {
+; Compare checked and prepared execution at the next interrupt.
+define private i1 @compare.pair(%Program %p, %Machine %seed) {
 	~ram: %Memory = zeroinitializer
-	&ret @compare.readonly(%p, %seed, %limit, %gasOnly, ~ram)
+	&ret @compare.readonly(%p, %seed, ~ram)
 }
 
 ; These programs only read guest memory, so both calls may use the same backing.
-define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 %gasOnly, &ref %Memory ~ram) {
+define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~ram) {
 	~s: ptr(%Prepared) = @pairs.owner
 	~oracle: %Machine = %seed
 	~actual: %Machine = %seed
-	~left: i64 = %limit
-	~budget: i64 = %limit
-	; Terminal and suspended calls must agree on every observable field.
-	&if %exit = @interpreter.run(%p, ~oracle, ~ram, ~left) {
-		~got: %Invocation
-		; Gas-only dispatch consumes no caller attempts.
-		&if %gasOnly {
-			~got = @prepared.run.gas(~s[0], ~actual, ~ram)
-		} &else {
-			; The bounded call must also reach this interrupt.
-			&if %result = @prepared.run(~s[0], ~actual, ~ram, ~budget) {
-				~got = %result
-			} &else %err {
-				; An early stop would drop the interrupt.
-				&ret false
-			}
-		}
-		&try icmp eq i8 ~got/reason, %exit/reason
-		&try icmp eq i64 ~got/detail, %exit/detail
-		&try icmp eq i64 ~got/gas, %exit/gas
-		&try icmp eq i64 ~got/pc, %exit/pc
-		&try icmp eq i1 ~got/charged, %exit/charged
-	} &else %limitHit {
-		; Only bounded cases may stop between the two original instructions.
-		&try icmp eq i1 %gasOnly, false
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~actual, ~ram, ~budget)
-	}
-	; Every bounded stop must leave the same number of attempts unused.
-	&if !%gasOnly { &try icmp eq i64 ~budget, ~left }
+	%exit = @interpreter.run(%p, ~oracle, ~ram)
+	%got = @prepared.run(~s[0], ~actual, ~ram)
+	&try icmp eq i8 %got/reason, %exit/reason
+	&try icmp eq i64 %got/detail, %exit/detail
+	&try icmp eq i64 %got/gas, %exit/gas
+	&try icmp eq i64 %got/pc, %exit/pc
+	&try icmp eq i1 %got/charged, %exit/charged
 	&try icmp eq i64 ~actual/pc, ~oracle/pc
 	&try icmp eq i64 ~actual/gas, ~oracle/gas
 	&try icmp eq i1 ~actual/charged, ~oracle/charged
@@ -89,12 +66,10 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 			%p = &try @program.validate(%blob)
 			@prepared.init(~s[0], %p)
 			@prepared.enable.pairs(~s[0])
-			&try @compare.pair(%p, ~seed, 1, false)
+			&try @compare.pair(%p, ~seed)
 			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
 			&try icmp eq i32 ~s[0]/offsets[3], 3
-			&try @compare.pair(%p, ~seed, 2, false)
-			&try @compare.pair(%p, ~seed, 4, false)
-			&try @compare.pair(%p, ~seed, 4, true)
+			&try @compare.pair(%p, ~seed)
 			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
 			&try icmp eq i64 ~s[0]/used, 4
 			&try icmp eq i1 ~s[0]/fallback, false
@@ -113,13 +88,14 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[2] = 21
-	&try @compare.pair(%p, ~m, 4, false)
+	&try @compare.pair(%p, ~m)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
 	@prepared.enable.pairs(~s[0])
 	&try icmp eq i64 ~s[0]/used, 0
 	~ram: %Memory = zeroinitializer
-	~left: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try @compare.pair(%p, ~m)
+	%shift = @interpreter.step(%p, ~m, ~ram)
+	&try icmp eq i8 %shift/reason, &Reason::Continue
 	&try icmp eq i64 ~m/regs[1], 42
 	&try icmp eq i64 ~m/pc, 3
 	&try icmp eq i1 ~m/charged, true
@@ -128,66 +104,59 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 	&try icmp eq i64 ~s[0]/used, 4
 	~m/regs[1] = 97
 	~m/gas = 0
-	~left = 2
-	%exit = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%exit = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %exit/reason, &Reason::Halt
 	&try icmp eq i64 ~m/regs[1], 99
 	~m = @machine.init(3, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[1] = 13
-	&try @compare.pair(%p, ~m, 2, false)
-	&try @compare.pair(%p, ~m, 2, true)
+	&try @compare.pair(%p, ~m)
 	~m/gas = 0
-	&try @compare.pair(%p, ~m, 2, true)
+	&try @compare.pair(%p, ~m)
 	@prepared.init(~s[0], %p)
 	&try icmp eq i1 ~s[0]/pairs, false
 }
 
-&test "a following lazy predicate retains its own attempt and retries only its slot" {
+&test "a following lazy predicate resolves both targets with live inputs" {
 	; Equality after the pair selects the halt at PC ten. Otherwise trap at nine.
 	%p = &try @program.validate(&s"\00\00\0C\97\21\01\95\13\02\AA\34\04\00\32\00\49\06")
 	~s: ptr(%Prepared) = @pairs.owner
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[2] = 5
-	~limit: i64 = 0
 	; Cover both arms, fresh binding, patched reuse and the capacity fallback.
-	&while icmp ule i64 ~limit, 5 {
-		@prepared.init(~s[0], %p)
-		@prepared.enable.pairs(~s[0])
-		~m/regs[4] = 12
-		&try @compare.pair(%p, ~m, ~limit, false)
-		~m/regs[4] = 13
-		&try @compare.pair(%p, ~m, ~limit, false)
-		~limit = add i64 ~limit, 1
-	}
-	&try @compare.pair(%p, ~m, 5, true)
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	~m/regs[4] = 12
+	&try @compare.pair(%p, ~m)
+	~m/regs[4] = 13
+	&try @compare.pair(%p, ~m)
 	@prepared.init(~s[0], %p)
 	@prepared.enable.pairs(~s[0])
 	~s[0]/used = 131068
-	&try @compare.pair(%p, ~m, 5, false)
+	&try @compare.pair(%p, ~m)
 	&try icmp eq i1 ~s[0]/fallback, true
 	&try icmp eq i64 ~s[0]/used, 131068
 	&try icmp eq i1 ~s[0]/mapped, false
 }
 
 &test "pair preparation respects omitted markers and ignores matching immediate bits" {
-	; The marker separates the shift and add even in the gas-only layout.
+	; The marker separates the shift and add even after omission.
 	%p = &try @program.validate(&s"\00\00\09\97\21\01\02\95\13\02\32\00\99\00")
 	~s: ptr(%Prepared) = @pairs.owner
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	@prepared.init(~s[0], %p)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%p, ~m, 5, true)
+	&try @compare.pair(%p, ~m)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
-	&try @compare.pair(%p, ~m, 5, false)
+	&try @compare.pair(%p, ~m)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
 	; The literal one in the add is not a read of r1.
 	%q = &try @program.validate(&s"\00\00\08\97\21\01\95\23\01\32\00\49")
 	@prepared.init(~s[0], %q)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%q, ~m, 4, true)
+	&try @compare.pair(%q, ~m)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
 }
 
@@ -200,15 +169,13 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 	~m/regs[2] = 9
 	@prepared.init(~s[0], %p)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%p, ~m, 4, true)
+	&try @compare.pair(%p, ~m)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
-	; An ecalli after a legal pair must retain its own PC and attempt.
+	; An ecalli after a legal pair must retain its own PC and payload.
 	%q = &try @program.validate(&s"\00\00\0A\97\21\01\95\13\02\0A\05\32\00\49\01")
 	@prepared.init(~s[0], %q)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%q, ~m, 2, false)
-	&try @compare.pair(%q, ~m, 3, false)
-	&try @compare.pair(%q, ~m, 4, true)
+	&try @compare.pair(%q, ~m)
 }
 
 &test "dependent shifts consume every shift and bitwise result with aliased registers" {
@@ -232,15 +199,13 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 			%p = &try @program.validate(%blob)
 			@prepared.init(~s[0], %p)
 			@prepared.enable.pairs(~s[0])
-			&try @compare.pair(%p, ~seed, 1, false)
+			&try @compare.pair(%p, ~seed)
 			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
-			&try @compare.pair(%p, ~seed, 2, false)
-			&try @compare.pair(%p, ~seed, 4, false)
-			&try @compare.pair(%p, ~seed, 4, true)
+			&try @compare.pair(%p, ~seed)
 			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
 			~direct: %Machine = ~seed
 			~direct/pc = 3
-			&try @compare.pair(%p, ~direct, 2, true)
+			&try @compare.pair(%p, ~direct)
 			~j = add i64 ~j, 1
 		}
 		~i = add i64 ~i, 1
@@ -256,26 +221,21 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 	~m/regs[2] = 9
 	@prepared.init(~s[0], %p)
 	@prepared.enable.pairs(~s[0])
-	~limit: i64 = 1
-	; Stop after each original write and then execute through the halt.
-	&while icmp ule i64 ~limit, 5 {
-		&try @compare.pair(%p, ~m, ~limit, false)
-		~limit = add i64 ~limit, 1
-	}
+	&try @compare.pair(%p, ~m)
 	&try icmp ne i32 ~s[0]/cells[1]/a3, 0
 	&try icmp eq i32 ~s[0]/cells[2]/a3, 0
 	&try icmp ne i32 ~s[0]/cells[3]/a3, 0
 	&try icmp eq i32 ~s[0]/cells[4]/a3, 0
-	&try @compare.pair(%p, ~m, 5, true)
+	&try @compare.pair(%p, ~m)
 	~m/pc = 3
 	~m/regs[1] = 31
-	&try @compare.pair(%p, ~m, 4, true)
+	&try @compare.pair(%p, ~m)
 	; A dependent add after XOR falls outside the frozen families.
 	%q = &try @program.validate(&s"\00\00\08\85\21\01\95\13\03\32\00\49")
 	~m/pc = 0
 	@prepared.init(~s[0], %q)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%q, ~m, 4, false)
+	&try @compare.pair(%q, ~m)
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
 }
 
@@ -294,7 +254,7 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 	%general = &try @program.validate(&s"\00\00\08\8A\21\01\BF\31\04\32\00\49")
 	@prepared.init(~s[0], %general)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%general, ~m, 3, true)
+	&try @compare.pair(%general, ~m)
 	%fallback = ~s[0]/handlers[1]
 	~i: i64 = 0
 	; Vary both widths independently with a sign bit set by the word shift.
@@ -310,12 +270,10 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 			@prepared.init(~s[0], %p)
 			@prepared.enable.pairs(~s[0])
 			~m/pc = 0
-			&try @compare.pair(%p, ~m, 1, false)
-			&try @compare.pair(%p, ~m, 2, false)
-			&try @compare.pair(%p, ~m, 3, true)
+			&try @compare.pair(%p, ~m)
 			&try icmp ne ptr ~s[0]/handlers[1], %fallback
 			~m/pc = 3
-			&try @compare.pair(%p, ~m, 2, true)
+			&try @compare.pair(%p, ~m)
 			~j = add i64 ~j, 1
 		}
 		~i = add i64 ~i, 1
@@ -335,7 +293,7 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 	%general = &try @program.validate(&s"\00\00\08\97\21\20\99\13\20\32\00\49")
 	@prepared.init(~s[0], %general)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%general, ~m, 3, true)
+	&try @compare.pair(%general, ~m)
 	%fallback = ~s[0]/handlers[1]
 	~i: i64 = 0
 	; Only exact shifts by 32 may replace the second equation with a mask.
@@ -348,13 +306,11 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 		@prepared.init(~s[0], %p)
 		@prepared.enable.pairs(~s[0])
 		~m/pc = 0
-		&try @compare.pair(%p, ~m, 1, false)
-		&try @compare.pair(%p, ~m, 2, false)
-		&try @compare.pair(%p, ~m, 3, true)
+		&try @compare.pair(%p, ~m)
 		%direct = icmp ne ptr ~s[0]/handlers[1], %fallback
 		&try icmp eq i1 %direct, &(icmp ult i64 ~i, 2)
 		~m/pc = 3
-		&try @compare.pair(%p, ~m, 2, true)
+		&try @compare.pair(%p, ~m)
 		~i = add i64 ~i, 1
 	}
 }
@@ -363,20 +319,18 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 
 define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram) {
 	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
-	&try @compare.readonly(%p, %seed, 3, false, ~ram)
+	&try @compare.readonly(%p, %seed, ~ram)
 	%add = ~s[0]/handlers[1]
 	%load = ~s[0]/handlers[2]
 	@prepared.enable.pairs(~s[0])
-	&try @compare.readonly(%p, %seed, 1, false, ~ram)
+	&try @compare.readonly(%p, %seed, ~ram)
 	&try icmp ne ptr ~s[0]/handlers[1], %add
 	&try icmp eq ptr ~s[0]/handlers[2], %load
-	&try @compare.readonly(%p, %seed, 2, false, ~ram)
-	&try @compare.readonly(%p, %seed, 4, false, ~ram)
-	&try @compare.readonly(%p, %seed, 4, true, ~ram)
+	&try @compare.readonly(%p, %seed, ~ram)
 	~direct: %Machine = %seed
 	~direct/pc = 3
 	~direct/regs[1] = 65539
-	&ret @compare.readonly(%p, ~direct, 2, true, ~ram)
+	&ret @compare.readonly(%p, ~direct, ~ram)
 }
 
 &test "indexed loads cover both sum widths, all extensions, aliases and RAM backends" {
@@ -414,12 +368,12 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 		; Compare guard faults, protected pages and insufficient block gas.
 		~miss: %Machine = ~m
 		~miss/regs[1] = 69632
-		&try @compare.readonly(%p, ~miss, 4, false, ~standard)
+		&try @compare.readonly(%p, ~miss, ~standard)
 		~miss/regs[1] = 0
-		&try @compare.readonly(%p, ~miss, 4, true, ~standard)
-		&try @compare.readonly(%p, ~miss, 4, false, ~ram)
+		&try @compare.readonly(%p, ~miss, ~standard)
+		&try @compare.readonly(%p, ~miss, ~ram)
 		~miss/gas = 0
-		&try @compare.readonly(%p, ~miss, 4, true, ~ram)
+		&try @compare.readonly(%p, ~miss, ~ram)
 		~i = add i8 ~i, 1
 	}
 }
@@ -437,24 +391,21 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 	~m/regs[0] = 4294901760
 	~m/regs[1] = 65536
 	~m/regs[2] = 4092
-	&try @compare.readonly(%p, ~m, 4, true, ~ram)
-	~budget: i64 = 4
-	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try @compare.readonly(%p, ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %fault/reason, &Reason::Fault
 	&try icmp eq i64 %fault/detail, 69632
 	&try icmp eq i64 %fault/pc, 3
 	&try icmp eq i1 %fault/charged, true
-	&try icmp eq i64 ~budget, 2
 	&try icmp eq i64 ~m/regs[1], 69628
 	&try @memory.map(~ram, 69632, &Access::Write)
 	%store = &try @memory.store(~ram, 69628, 8, 77)
 	&try icmp eq i8 %store/reason, &Reason::Continue
 	~m/regs[2] = 65536
-	%halt = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%halt = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %halt/reason, &Reason::Halt
 	&try icmp eq i64 %halt/gas, %fault/gas
 	&try icmp eq i64 ~m/regs[1], 77
-	&try icmp eq i64 ~budget, 0
 }
 
 &test "a load overwriting a sum without reading it remains independent" {
@@ -464,10 +415,10 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[3] = 65536
-	&try @compare.pair(%p, ~m, 3, true)
+	&try @compare.pair(%p, ~m)
 	%ordinary = ~s[0]/handlers[1]
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%p, ~m, 3, true)
+	&try @compare.pair(%p, ~m)
 	&try icmp eq ptr ~s[0]/handlers[1], %ordinary
 }
 
@@ -475,16 +426,15 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) {
 	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
-	&try @compare.readonly(%p, %seed, 4, false, ~ram)
+	&try @compare.readonly(%p, %seed, ~ram)
 	%add = ~s[0]/handlers[2]
 	%load = ~s[0]/handlers[3]
 	@prepared.enable.pairs(~s[0])
-	~limit: i64 = 0
-	; Stop before the shift, sum, load and halt, then finish the block.
-	&while icmp ule i64 ~limit, 4 {
-		&try @compare.readonly(%p, %seed, ~limit, false, ~ram)
-		~limit = add i64 ~limit, 1
-	}
+	; Insufficient block gas must leave every write untouched.
+	~low: %Machine = %seed
+	~low/gas = 0
+	&try @compare.readonly(%p, ~low, ~ram)
+	&try @compare.readonly(%p, %seed, ~ram)
 	&try icmp eq ptr ~s[0]/handlers[2], %add
 	&try icmp eq ptr ~s[0]/handlers[3], %load
 	; A successful triple must reach the halt slot in one outer dispatch.
@@ -496,20 +446,18 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	~t/machine/charged = true
 	~t/ram = &addr(~ram)
 	~t/regions = ~ram/regions
-	~t/remaining = 2
 	%scaled = ~s[0]/handlers[1]
 	%next: %Target = %scaled(~t, 1)
 	&try icmp eq i32 %next, 4
-	&try icmp eq i64 ~t/remaining, 0
 	~direct: %Machine = %seed
 	~direct/pc = 3
 	~direct/regs[1] = 4
-	&try @compare.readonly(%p, ~direct, 3, false, ~ram)
+	&try @compare.readonly(%p, ~direct, ~ram)
 	~direct/pc = 6
 	~direct/regs[4] = 65540
-	&try @compare.readonly(%p, ~direct, 2, false, ~ram)
-	&try @compare.readonly(%p, %seed, 4, true, ~ram)
-	&ret @compare.readonly(%p, ~direct, 2, true, ~ram)
+	&try @compare.readonly(%p, ~direct, ~ram)
+	&try @compare.readonly(%p, %seed, ~ram)
+	&ret @compare.readonly(%p, ~direct, ~ram)
 }
 
 &test "scaled loads prefer all four width combinations and keep independent interior entry" {
@@ -547,7 +495,7 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 		%q = &try @program.validate(%blob)
 		@prepared.init(~s[0], %q)
 		@prepared.enable.pairs(~s[0])
-		&try @compare.readonly(%q, ~m, 4, true, ~ram)
+		&try @compare.readonly(%q, ~m, ~ram)
 		%short = ~s[0]/handlers[1]
 		~op: i8 = 124
 		; Alternate the add inputs and the alias between load base and destination.
@@ -578,38 +526,35 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[0] = 4294901760
 	~m/regs[1] = 17407
-	&try @compare.readonly(%p, ~m, 4, true, ~ram)
+	&try @compare.readonly(%p, ~m, ~ram)
 	~paused: %Machine = ~m
-	~one: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~paused, ~ram, ~one)
+	%shift = @interpreter.step(%p, ~paused, ~ram)
+	&try icmp eq i8 %shift/reason, &Reason::Continue
 	&try icmp eq i64 ~paused/pc, 3
 	&try icmp eq i64 ~paused/regs[1], 34814
 	&try icmp eq i1 ~paused/charged, true
 	~paused/regs[1] = 34815
-	~one = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~paused, ~ram, ~one)
+	%sum = @interpreter.step(%p, ~paused, ~ram)
+	&try icmp eq i8 %sum/reason, &Reason::Continue
 	&try icmp eq i64 ~paused/pc, 6
 	&try icmp eq i64 ~paused/regs[1], 69630
 	&try icmp eq i1 ~paused/charged, true
-	~budget: i64 = 5
-	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %fault/reason, &Reason::Fault
 	&try icmp eq i64 %fault/detail, 69632
 	&try icmp eq i64 %fault/pc, 6
 	&try icmp eq i1 %fault/charged, true
-	&try icmp eq i64 ~budget, 2
 	&try icmp eq i64 ~m/regs[1], 69628
 	&try @memory.map(~ram, 69632, &Access::Write)
 	%store = &try @memory.store(~ram, 69628, 8, 77)
 	&try icmp eq i8 %store/reason, &Reason::Continue
-	%halt = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%halt = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %halt/reason, &Reason::Halt
 	&try icmp eq i64 %halt/gas, %fault/gas
 	&try icmp eq i64 ~m/regs[1], 77
-	&try icmp eq i64 ~budget, 0
 }
 
-&test "gas-only marker omission cannot extend an address pair into a scaled load" {
+&test "marker omission cannot extend an address pair into a scaled load" {
 	; Compare preparation with and without a marker before the load.
 	%p = &try @program.validate(&s"\00\00\0B\97\11\01\C8\11\01\82\11\00\32\00\49\02")
 	%q = &try @program.validate(&s"\00\00\0C\97\11\01\C8\11\01\02\82\11\00\32\00\C9\04")
@@ -618,11 +563,11 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	~m/regs[1] = 1
 	@prepared.init(~s[0], %p)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%p, ~m, 5, true)
+	&try @compare.pair(%p, ~m)
 	%scaled = ~s[0]/handlers[1]
 	@prepared.init(~s[0], %q)
 	@prepared.enable.pairs(~s[0])
-	&try @compare.pair(%q, ~m, 5, true)
+	&try @compare.pair(%q, ~m)
 	&try icmp ne ptr ~s[0]/handlers[1], %scaled
 	&try icmp ne i32 ~s[0]/cells[1]/a3, 0
 }

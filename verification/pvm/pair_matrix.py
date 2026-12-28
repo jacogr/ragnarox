@@ -63,6 +63,11 @@ def stage(folder, arm, revision):
     (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
     here = folder / bench.HERE
     shutil.copytree(bench.HERE, here, ignore=shutil.ignore_patterns("__pycache__"))
+    # The frozen core exposes gas execution under the original qualified name.
+    if arm == "baseline":
+        # Restore both the import and call in each disposable bridge.
+        for stem, _ in BRIDGES:
+            replace(here / f"{stem}.xlls", "@host.prepared", "@host.prepared.gas", 2)
     # Only the opt-in arm enables pairs, once per successful owner binding.
     if arm == "pairs":
         # Both bridges own independent prepared state and become ready after initialization.
@@ -93,7 +98,7 @@ def instrument(folder):
     end = "\t~table/used = ~cell"
     replace(path, end, end + "\n\tcall void @pair_publish()")
     fetch = "\t\t%fn = ~t/table/handlers[&(zext i32 ~index to i64)]"
-    replace(path, fetch, fetch + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))", 2)
+    replace(path, fetch, fetch + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))", 2 if frozen else 1)
     here = folder / bench.HERE
     # Replay admission and one retained invocation for each input.
     for _, example in BRIDGES:

@@ -3,10 +3,10 @@
 
 &import <lib:slice> { %Slice, @slice.from }
 &import <rx-pvm:regions> { %Regions, @regions.reset }
-&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.init.with_map, @prepared.run, @interpreter.step }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.init.with_map, @prepared.run, @interpreter.run, @interpreter.step }
 &import <rx-pvm:host> { %Reply, @host.prepared, &Reply::Continue }
 &import <rx-pvm:machine> {
-	%Machine, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Reason::Fault, &Reason::Host, &Limit::Steps
+	%Machine, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Halt, &Reason::Fault, &Reason::Host
 }
 &import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.load, @memory.store, &Access::Write }
 &import <rx-pvm:program> { @program.validate }
@@ -21,21 +21,18 @@
 	@prepared.init(~s[0], %loop)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 14)
-	~budget: i64 = 1
-	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%low = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/gas, 14
 	~m = @machine.init(0, 17)
-	~budget = 2
-	%again = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%again = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %again/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/gas, 2
 	; End the loop borrow and bind a two-gas trap at PC zero.
 	~wire[3] = 0
 	%trap = &try @program.validate(%blob)
 	@prepared.init(~s[0], %trap)
-	~budget = 1
-	%exit = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%exit = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %exit/reason, &Reason::Panic
 	&try icmp eq i64 %exit/gas, 0
 }
@@ -45,51 +42,36 @@
 	%p = &try @program.validate(&s"\00\00\05\02\01\01\28\FD\0F")
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
-	; A cold interior entry with zero attempts cannot spend gas.
-	~m: %Machine = @machine.init(1, 40)
-	~budget: i64 = 0
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
-	&try icmp eq i64 ~m/gas, 40
-	&try icmp eq i64 ~m/pc, 1
-	&try icmp eq i1 ~m/charged, false
-	; An underfunded cold suffix spends only its entry attempt.
-	~m/gas = 39
-	~budget = 3
-	%cold = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	; A short balance cannot pay for the containing block.
+	~m: %Machine = @machine.init(1, 39)
+	%cold = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %cold/reason, &Reason::OutOfGas
 	&try icmp eq i64 %cold/pc, 1
 	&try icmp eq i64 %cold/gas, 39
 	&try icmp eq i1 %cold/charged, false
-	&try icmp eq i64 ~budget, 2
 	~m = @machine.init(0, 40)
-	~budget = 2
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%exact = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %exact/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/gas, 0
 	~m = @machine.init(1, 39)
-	~budget = 1
-	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%low = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 %low/gas, 39
 	&try icmp eq i64 %low/pc, 1
 	&try icmp eq i1 %low/charged, false
-	&try icmp eq i64 ~budget, 0
-	; Exactly enough gas and one attempt must execute the fallthrough,
-	; skipping the prefix without spending an extra attempt.
+	; Exactly enough gas executes the fallthrough without replaying the prefix.
 	~m = @machine.init(1, 40)
-	~budget = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%interior = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %interior/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/pc, 2
 	&try icmp eq i64 ~m/gas, 0
 	&try icmp eq i1 ~m/charged, false
-	&try icmp eq i64 ~budget, 0
 	~m = @machine.init(4, 99)
-	~budget = 1
-	%unmarked = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%unmarked = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %unmarked/reason, &Reason::Panic
 	&try icmp eq i64 %unmarked/gas, 99
 	~m = @machine.init(4294967296, 99)
-	~budget = 1
-	%wide = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%wide = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %wide/reason, &Reason::Panic
 	&try icmp eq i64 %wide/gas, 99
 }
@@ -111,20 +93,14 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~m: %Machine = @machine.init(0, 101)
 	~m/regs[0] = 4294901760
 	~sum: i64 = 0
-	~budget: i64 = 1
-	&try(failure = &Limit::Steps) @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~sum)
-	&try icmp eq i1 ~m/charged, true
-	&try icmp eq i64 ~m/gas, 0
-	~budget = 2
-	%exit = &try @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~sum)
+	%exit = @host.prepared(~s[0], ~m, ~ram, @record, ~sum)
 	&try icmp eq i8 %exit/reason, &Reason::Halt
 	&try icmp eq i64 ~sum, 12
 	&try icmp eq i64 ~m/regs[7], 17
 	~m = @machine.init(0, 102)
 	~m/regs[0] = 4294901760
 	~other: i64 = 10
-	~budget = 3
-	%next = &try @host.prepared(~s[0], ~m, ~ram, ~budget, @record, ~other)
+	%next = @host.prepared(~s[0], ~m, ~ram, @record, ~other)
 	&try icmp eq i8 %next/reason, &Reason::Halt
 	&try icmp eq i64 %next/gas, 1
 	&try icmp eq i64 ~other, 22
@@ -148,27 +124,25 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %long)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(64, 15)
-	~budget: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%loop = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %loop/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/gas, 0
 	%short = &try @program.validate(&s"\00\00\01\00\01")
 	@prepared.init(~s[0], %short)
 	~m = @machine.init(64, 15)
-	~budget = 1
-	%invalid = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%invalid = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %invalid/reason, &Reason::Panic
 	&try icmp eq i64 %invalid/gas, 15
 	~wire[67] = 0
 	%changed = &try @program.validate(%blob)
 	@prepared.init(~s[0], %changed)
 	~m = @machine.init(64, 15)
-	~budget = 1
-	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%trap = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %trap/reason, &Reason::Panic
 	&try icmp eq i64 %trap/gas, 13
 }
 
-&test "warm branches use live predicates and debit only attempted successors" {
+&test "warm branches use live predicates and debit only chosen successors" {
 	; branch_eq r0,r1,+4. Trap at 3 and jump_ind r2 at 4.
 	%p = &try @program.validate(&s"\00\00\06\AA\10\04\00\32\02\19")
 	~s: ptr(%Prepared) = @prepared.storage
@@ -176,48 +150,39 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 23)
 	~m/regs[2] = 4294901760
-	~budget: i64 = 2
-	%halt = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%halt = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %halt/reason, &Reason::Halt
 	&try icmp eq i64 %halt/gas, 0
 	~m = @machine.init(0, 3)
 	~m/regs[1] = 1
-	~budget = 2
-	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%trap = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %trap/reason, &Reason::Panic
 	&try icmp eq i64 %trap/gas, 0
 	~m = @machine.init(0, 22)
-	~budget = 2
-	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%low = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 %low/pc, 4
 	&try icmp eq i64 %low/gas, 21
-	&try icmp eq i64 ~budget, 0
-	~m = @machine.init(0, 3)
+	~m = @machine.init(0, 1)
 	~m/regs[1] = 1
-	~budget = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%short = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %short/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/pc, 3
-	&try icmp eq i64 ~m/gas, 2
+	&try icmp eq i64 ~m/gas, 0
 	&try icmp eq i1 ~m/charged, false
 }
 
-&test "a cached back edge stops between arithmetic and jump without an extra debit" {
+&test "a cached back edge charges each complete circuit exactly once" {
 	; Add 3 to r1, then jump back to byte zero.
 	%p = &try @program.validate(&s"\00\00\05\83\11\03\28\FD\09")
 	~s: ptr(%Prepared) = @prepared.storage
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
-	~m: %Machine = @machine.init(0, 100000)
-	~budget: i64 = 2049
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	~m: %Machine = @machine.init(0, 15375)
+	%low = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/regs[1], 3075
-	&try icmp eq i64 ~m/pc, 3
-	&try icmp eq i1 ~m/charged, true
-	%paid = add i64 ~m/gas, 0
-	~budget = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
-	&try icmp eq i64 ~m/gas, %paid
+	&try icmp eq i64 ~m/gas, 0
 	&try icmp eq i64 ~m/pc, 0
 	&try icmp eq i1 ~m/charged, false
 }
@@ -246,20 +211,17 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 0)
-	~budget: i64 = 0
 	~pass: i64 = 0
 	; Both the loop and the fallthrough retain their mappings.
 	&while icmp ult i64 ~pass, 2 {
 		~m = @machine.init(0, 15)
-		~budget = 1
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+		%low = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %low/reason, &Reason::OutOfGas
 		&try icmp eq i64 ~m/gas, 0
 		~m = @machine.init(131056, 4)
-		~budget = 2
-		%exit = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+		%exit = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %exit/reason, &Reason::Panic
 		&try icmp eq i64 %exit/gas, 0
-		&try icmp eq i64 ~budget, 0
 		~pass = add i64 ~pass, 1
 	}
 	; Reuse the same 16-byte spacing. Add 1 to r1 at PC zero, then
@@ -276,16 +238,18 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	%redirected = &try @program.validate(%blob)
 	@prepared.init(~s[0], %redirected)
 	~pass = 0
-	; The first transfer with a spare attempt resolves both trap blocks.
+	; Pay exactly the source block to observe the taken target before its trap.
 	&while icmp ult i64 ~pass, 2 {
-		~m = @machine.init(0, 1000)
-		~budget = 2
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+		~source: %Machine = @machine.init(0, 1000)
+		%add = @interpreter.step(%redirected, ~source, ~ram)
+		&try icmp eq i8 %add/reason, &Reason::Continue
+		~m = @machine.init(0, &(sub i64 1000, ~source/gas))
+		%redirectLow = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %redirectLow/reason, &Reason::OutOfGas
 		&try icmp eq i64 ~m/pc, 131072
 		&try icmp eq i32 ~s[0]/offsets[16], 3
 		~m = @machine.init(0, 1000)
-		~budget = 3
-		%end = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+		%end = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %end/reason, &Reason::Panic
 		&try icmp eq i64 ~m/regs[1], 1
 		; Both starts retain their own debit, including header zero.
@@ -321,19 +285,18 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
 		~m: %Machine = @machine.init(0, 1000)
 		~m/regs[1] = 77
-		~left: i64 = 2
-		%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%fault = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %fault/reason, &Reason::Fault
 		&try icmp eq i64 %fault/detail, 65536
 		&try icmp eq i64 %fault/pc, 0
 		&try icmp eq i64 ~m/regs[1], 77
-		&try icmp eq i64 ~left, 1
 		&try @memory.map(~ram, 65536, &Access::Write)
 		%seed = &try @memory.store(~ram, 65537, 8, u0x1234567880008080)
 		&try icmp eq i8 %seed/reason, &Reason::Continue
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		%repaired = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %repaired/reason, &Reason::Panic
 		&try icmp eq i64 ~m/regs[1], ~want[~row]
-		&try icmp eq i64 ~m/pc, 5
+		&try icmp eq i64 ~m/pc, 0
 		&try icmp eq i64 ~m/gas, %fault/gas
 		~row = add i64 ~row, 1
 	}
@@ -386,10 +349,10 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			%clear = &try @memory.store(~ram, ~addr, 8, 0)
 			&try icmp eq i8 %clear/reason, &Reason::Continue
 			%reg = ~m/regs[1]
-			~left: i64 = 1
-			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+			%stored = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %stored/reason, &Reason::Panic
 			&try icmp eq i64 ~m/regs[1], %reg
-			&try icmp eq i64 ~m/pc, 6
+			&try icmp eq i64 ~m/pc, 0
 			~actual: i64 = 0
 			%read = &try @memory.load(~ram, ~addr, 8, ~actual)
 			&try icmp eq i8 %read/reason, &Reason::Continue
@@ -416,11 +379,10 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		~pages[0]/bytes[7] = 0
 		~m: %Machine = @machine.init(0, 1000)
 		~m/regs[2] = 65536
-		~left: i64 = 2
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		%trap = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %trap/reason, &Reason::Panic
 		&try icmp eq i64 ~m/regs[1], -1
-		&try icmp eq i64 ~m/pc, 8
-		&try icmp eq i64 ~left, 0
+		&try icmp eq i64 ~m/pc, 0
 		~pass = add i64 ~pass, 1
 	}
 }
@@ -436,27 +398,26 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~m: %Machine = @machine.init(0, 25)
 	~m/regs[1] = 777
 	~m/regs[12] = 65537
-	~budget: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%initial = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %initial/reason, &Reason::Panic
 	&try icmp eq i64 ~m/regs[1], 0
 	~m = @machine.init(0, 25)
 	~m/regs[1] = 777
 	~m/regs[12] = 69632
-	~budget = 2
-	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %fault/reason, &Reason::Fault
 	&try icmp eq i64 %fault/detail, 69632
 	&try icmp eq i64 %fault/pc, 0
 	&try icmp eq i64 %fault/gas, 0
 	&try icmp eq i1 %fault/charged, true
 	&try icmp eq i64 ~m/regs[1], 777
-	&try icmp eq i64 ~budget, 1
 	&try @memory.map(~ram, 69632, &Access::Write)
 	~pages[1]/bytes[0] = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%repaired = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %repaired/reason, &Reason::Panic
 	&try icmp eq i64 ~m/regs[1], 256
-	&try icmp eq i64 ~m/pc, 3
-	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i1 ~m/charged, false
 }
 
 &test "an invalid untaken target still panics after the cached debit" {
@@ -465,18 +426,16 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 0)
-	~budget: i64 = 2
-	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%low = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	~m = @machine.init(0, 1)
 	~m/regs[1] = 9
-	%stop = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%stop = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %stop/reason, &Reason::Panic
 	&try icmp eq i64 %stop/gas, 0
-	&try icmp eq i64 ~budget, 0
 }
 
-&test "prepared arithmetic keeps distinct sources and destinations on every warm step limit" {
+&test "prepared arithmetic keeps distinct sources and destinations on every warm interior entry" {
 	; Seven immediate operations read r2. The last two read r1 and r2.
 	; Destinations r3..r11 preserve all results up to the final trap.
 	%p = &try @program.validate(&s"\00\00\1C\83\23\05\84\24\0F\85\25\33\8B\26\04\95\27\FB\97\28\09\98\29\03\C6\21\0A\C8\21\0B\00\49\92\24\09")
@@ -488,23 +447,22 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~seed/regs[2] = 4294967303
 	~oracle: %Machine = ~seed
 	~n: i64 = 1
-	; Each prefix reuses all handlers filled by the previous prefix.
+	; Resume at each paid interior PC and compare every final register.
 	&while icmp ule i64 ~n, 9 {
-		%step = @interpreter.step(%p, ~oracle, ~ram)
-		&try icmp eq i8 %step/reason, &Reason::Continue
-		~m: %Machine = ~seed
-		~left: i64 = ~n
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-		&try icmp eq i64 ~left, 0
-		&try icmp eq i64 ~m/pc, ~oracle/pc
-		&try icmp eq i64 ~m/gas, ~oracle/gas
-		&try icmp eq i1 ~m/charged, ~oracle/charged
+		~m: %Machine = ~oracle
+		~expected: %Machine = ~oracle
+		%exit = @prepared.run(~s[0], ~m, ~ram)
+		%want = @interpreter.run(%p, ~expected, ~ram)
+		&try icmp eq i8 %exit/reason, %want/reason
+		&try icmp eq i64 ~m/gas, ~expected/gas
 		~r: i64 = 0
 		; Compare written and untouched registers.
 		&while icmp ult i64 ~r, 13 {
-			&try icmp eq i64 ~m/regs[~r], ~oracle/regs[~r]
+			&try icmp eq i64 ~m/regs[~r], ~expected/regs[~r]
 			~r = add i64 ~r, 1
 		}
+		%step = @interpreter.step(%p, ~oracle, ~ram)
+		&try icmp eq i8 %step/reason, &Reason::Continue
 		~n = add i64 ~n, 1
 	}
 }
@@ -537,10 +495,11 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			~oracle: %Machine = ~m
 			%step = @interpreter.step(%p, ~oracle, ~ram)
 			&try icmp eq i8 %step/reason, &Reason::Continue
-			~left: i64 = 1
-			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+			~m/gas = sub i64 100, ~oracle/gas
+			%low = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %low/reason, &Reason::OutOfGas
 			&try icmp eq i64 ~m/pc, ~oracle/pc
-			&try icmp eq i64 ~m/gas, ~oracle/gas
+			&try icmp eq i64 ~m/gas, 0
 			&try icmp eq i1 ~m/charged, false
 			~lhs = add i64 ~lhs, 1
 		}
@@ -565,12 +524,12 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		~m/regs[2] = ~base
 		~m/regs[4] = 2147483651
 		~m/regs[6] = 511
-		~left: i64 = 6
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+		%trap = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %trap/reason, &Reason::Panic
 		&try icmp eq i64 ~m/regs[3], -2
 		&try icmp eq i64 ~m/regs[5], -2147483645
 		&try icmp eq i64 ~m/regs[7], 255
-		&try icmp eq i64 ~m/pc, 12
+		&try icmp eq i64 ~m/pc, 0
 		~base = add i64 ~base, 4094
 	}
 }
@@ -583,7 +542,6 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~s: ptr(%Prepared) = @prepared.storage
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = zeroinitializer
-	~budget: i64 = 0
 	~phase: i64 = 0
 	; Warm both paths before rebinding and test both predicates after it.
 	&while icmp ult i64 ~phase, 2 {
@@ -599,22 +557,20 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			~m = @machine.init(0, 1000)
 			~m/regs[1] = ~arm
 			~m/regs[2] = 4294901760
-			~budget = 2
-			%exit = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+			%exit = @prepared.run(~s[0], ~m, ~ram)
 			; A stale hit would execute the old halt instead of the new trap.
 			&if icmp eq i64 ~phase, 0 {
 				&try icmp eq i8 %exit/reason, &Reason::Halt
 			} &else {
 				&try icmp eq i8 %exit/reason, &Reason::Panic
 			}
-			&try icmp eq i64 ~budget, 0
 			~arm = add i64 ~arm, 1
 		}
 		~phase = add i64 ~phase, 1
 	}
 }
 
-&test "prepared arithmetic and branch sequences match stepping at each budget boundary" {
+&test "prepared arithmetic and branch sequences match stepping at the next debit" {
 	; The two instructions start at 0 and 3. Both branch arms lead to traps.
 	~wire: [14 x i8] = c"\00\00\09\83\21\01\53\11\01\05\00\00\89\01"
 	%blob = @slice.from<&const i8>(&addr(~wire[0]), 14)
@@ -647,40 +603,32 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			~seed/regs[2] = ~input
 			~seed/regs[3] = 1
 			~oracle: %Machine = ~seed
-			~n: i64 = 0
-			; The two continuing steps must agree on every prefix.
-			&while icmp ule i64 ~n, 2 {
-				; Standalone steps decode each instruction independently.
-				&if icmp ne i64 ~n, 0 {
-					%step = @interpreter.step(%p, ~oracle, ~ram)
-					&try icmp eq i8 %step/reason, &Reason::Continue
-				}
-				~m: %Machine = ~seed
-				~budget: i64 = ~n
-				&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~budget)
-				&try icmp eq i64 ~budget, 0
-				&try icmp eq i64 ~m/pc, ~oracle/pc
-				&try icmp eq i64 ~m/gas, ~oracle/gas
-				&try icmp eq i1 ~m/charged, ~oracle/charged
-				~r: i64 = 0
-				; Check all sources and destinations, including untouched registers.
-				&while icmp ult i64 ~r, 13 {
-					&try icmp eq i64 ~m/regs[~r], ~oracle/regs[~r]
-					~r = add i64 ~r, 1
-				}
-				~n = add i64 ~n, 1
+			; The exact source price exposes the selected successor before its debit.
+			%first = @interpreter.step(%p, ~oracle, ~ram)
+			&try icmp eq i8 %first/reason, &Reason::Continue
+			%branch = @interpreter.step(%p, ~oracle, ~ram)
+			&try icmp eq i8 %branch/reason, &Reason::Continue
+			~m: %Machine = ~seed
+			~m/gas = sub i64 1000, ~oracle/gas
+			%short = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %short/reason, &Reason::OutOfGas
+			&try icmp eq i64 ~m/pc, ~oracle/pc
+			&try icmp eq i64 ~m/gas, 0
+			&try icmp eq i1 ~m/charged, ~oracle/charged
+			~r: i64 = 0
+			; Check all sources and destinations, including untouched registers.
+			&while icmp ult i64 ~r, 13 {
+				&try icmp eq i64 ~m/regs[~r], ~oracle/regs[~r]
+				~r = add i64 ~r, 1
 			}
-			; The branch has its own slot after the second attempt.
 			&try icmp eq i32 ~s[0]/offsets[3], 3
 			~taken = or i1 ~taken, &(icmp eq i64 ~oracle/pc, 8)
 			~fall = or i1 ~fall, &(icmp eq i64 ~oracle/pc, 7)
 			%terminal = @interpreter.step(%p, ~oracle, ~ram)
 			&try icmp eq i8 %terminal/reason, &Reason::Panic
-			~left: i64 = 3
-			%exit = &try @prepared.run(~s[0], ~seed, ~ram, ~left)
+			%exit = @prepared.run(~s[0], ~seed, ~ram)
 			&try icmp eq i8 %exit/reason, &Reason::Panic
 			&try icmp eq i64 %exit/gas, ~oracle/gas
-			&try icmp eq i64 ~left, 0
 			~input = add i64 ~input, 1
 		}
 		&try and i1 ~taken, ~fall
@@ -695,47 +643,42 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 1000)
-	~left: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	%step = @interpreter.step(%p, ~m, ~ram)
+	&try icmp eq i8 %step/reason, &Reason::Continue
 	&try icmp eq i64 ~m/pc, 3
 	&try icmp eq i1 ~m/charged, true
 	%price = sub i64 1000, ~m/gas
 	; Resume at the branch with a changed register and no further gas.
 	~m/regs[1] = 9
 	~m/gas = 0
-	~left = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	%paid = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %paid/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/pc, 8
 	&try icmp eq i1 ~m/charged, false
 	; Independent interior entry charges the whole block without the add.
 	~m = @machine.init(3, &(sub i64 %price, 1))
-	~left = 1
-	%low = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%low = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 %low/pc, 3
 	~m/gas = %price
-	~left = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	%exact = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %exact/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/regs[1], 0
 	&try icmp eq i64 ~m/pc, 8
 	&try icmp eq i64 ~m/gas, 0
 	; An unpaid first block must not commit arithmetic.
 	~m = @machine.init(0, &(sub i64 %price, 1))
-	~left = 3
-	%first = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%first = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %first/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/regs[1], 0
-	&try icmp eq i64 ~left, 2
-	; Reaching the successor consumes the third attempt, even on a price hit.
+	; A new block requires a fresh payment even on a price hit.
 	~pass: i64 = 0
 	&while icmp ult i64 ~pass, 2 {
 		~m = @machine.init(0, %price)
-		~left = 3
-		%last = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%last = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %last/reason, &Reason::OutOfGas
 		&try icmp eq i64 %last/pc, 7
 		&try icmp eq i64 ~m/regs[1], 1
-		&try icmp eq i64 ~left, 0
 		~pass = add i64 ~pass, 1
 	}
 }
@@ -751,14 +694,12 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %old)
 	~arm: i64 = 0
 	~m: %Machine = zeroinitializer
-	~left: i64 = 0
 	; Warm both halts through r4.
 	&while icmp ult i64 ~arm, 2 {
 		~m = @machine.init(0, 1000)
 		~m/regs[4] = 4294901760
 		~m/regs[2] = ~arm
-		~left = 3
-		%halt = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%halt = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %halt/reason, &Reason::Halt
 		~arm = add i64 ~arm, 1
 	}
@@ -774,14 +715,16 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		~m/regs[4] = 4294901760
 		~m/regs[2] = ~arm
 		~check: %Machine = ~m
-		~left = 2
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~check, ~ram, ~left)
+		~price: %Machine = ~m
+		%add = @interpreter.step(%new, ~price, ~ram)
+		&try icmp eq i8 %add/reason, &Reason::Continue
+		~check/gas = sub i64 1000, ~price/gas
+		%low = @prepared.run(~s[0], ~check, ~ram)
+		&try icmp eq i8 %low/reason, &Reason::OutOfGas
 		%expected = select i1 &(icmp eq i64 ~arm, 0), i64 9, i64 7
 		&try icmp eq i64 ~check/pc, %expected
-		~left = 3
-		%trap = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%trap = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %trap/reason, &Reason::Panic
-		&try icmp eq i64 ~left, 0
 		&try icmp eq i32 ~s[0]/offsets[3], 3
 		~arm = add i64 ~arm, 1
 	}
@@ -791,12 +734,10 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %invalid)
 	~m = @machine.init(0, 1000)
 	~m/regs[2] = 1
-	~left = 2
-	%bad = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%bad = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %bad/reason, &Reason::Panic
 	&try icmp eq i64 ~m/regs[1], 2
 	&try icmp eq i32 ~s[0]/offsets[3], 3
-	&try icmp eq i64 ~left, 0
 }
 
 &test "a back edge reads its updated right operand and pays for each circuit" {
@@ -808,11 +749,6 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~m: %Machine = @machine.init(0, 1000)
 	~m/regs[1] = 3
 	~oracle: %Machine = ~m
-	~left: i64 = 6
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/regs[2], 3
-	&try icmp eq i64 ~m/pc, 6
-	&try icmp eq i1 ~m/charged, false
 	~n: i64 = 0
 	; Independently debit each block with separate arithmetic and branch steps.
 	&while icmp ult i64 ~n, 6 {
@@ -820,7 +756,12 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i8 %step/reason, &Reason::Continue
 		~n = add i64 ~n, 1
 	}
-	&try icmp eq i64 ~m/gas, ~oracle/gas
+	~m/gas = sub i64 1000, ~oracle/gas
+	%low = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/regs[2], 3
+	&try icmp eq i64 ~m/gas, 0
+	&try icmp eq i1 ~m/charged, false
 	&try icmp eq i64 ~m/pc, ~oracle/pc
 }
 
@@ -845,22 +786,19 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			~m: %Machine = @machine.init(0, 1000)
 			~m/regs[1] = ~pass
 			~m/regs[3] = select i1 &(icmp eq i8 %op, 56), i64 4096, i64 0
-			~left: i64 = 4
-			%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+			%fault = @prepared.run(~s[0], ~m, ~ram)
 			&try icmp eq i8 %fault/reason, &Reason::Fault
 			&try icmp eq i64 %fault/pc, 3
 			&try icmp eq i64 %fault/detail, 65536
 			&try icmp eq i1 %fault/charged, true
-			&try icmp eq i64 ~left, 2
 			&try @memory.map(~ram, 65536, &Access::Write)
 			~pages[0]/bytes[3] = 128
-			%host = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+			%host = @prepared.run(~s[0], ~m, ~ram)
 			&try icmp eq i8 %host/reason, &Reason::Host
 			&try icmp eq i64 %host/pc, 8
 			&try icmp eq i64 %host/detail, 5
 			&try icmp eq i64 %host/gas, %fault/gas
 			&try icmp eq i1 %host/charged, true
-			&try icmp eq i64 ~left, 0
 			&try icmp eq i64 ~m/regs[1], &(add i64 ~pass, 1)
 			%expected = select i1 &(icmp ne i8 %op, 129), i64 2147483648, i64 -2147483648
 			&try icmp eq i64 ~m/regs[2], %expected
@@ -871,34 +809,29 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 }
 
 &test "incomplete blocks publish no cells and leave space for a smaller block" {
-	; The first block has two unlikely instructions and a trap. The second is one trap.
-	%p = &try @program.validate(&s"\00\00\04\02\02\00\00\0F")
+	; Two moves and a trap require more space than the following trap.
+	%p = &try @program.validate(&s"\00\00\04\64\64\00\00\0F")
 	~s: ptr(%Prepared) = @prepared.storage
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
 	; An interior entry must account for the entire block reservation.
 	~s[0]/used = 131069
 	~m: %Machine = @machine.init(1, 1000)
-	~left: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/pc, 2
-	&try icmp eq i1 ~m/charged, true
-	&try icmp eq i64 ~left, 0
+	%fallback = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fallback/reason, &Reason::Panic
 	&try icmp eq i64 ~s[0]/used, 131069
 	&try icmp eq i1 ~s[0]/mapped, false
 	&try icmp eq i1 ~s[0]/fallback, true
 	; The unpublished suffix remains available for a later entry.
 	~m = @machine.init(3, 1000)
-	~left = 1
-	%stop = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%stop = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %stop/reason, &Reason::Panic
-	&try icmp eq i64 ~left, 0
 	&try icmp eq i64 ~s[0]/used, 131071
 	&try icmp eq i32 ~s[0]/offsets[0], 0
 	&try icmp eq i32 ~s[0]/offsets[3], 2147614718
 }
 
-&test "a long block preserves each budget and publishes only when it fits" {
+&test "a long block preserves each entry and publishes only when it fits" {
 	; Sixteen unlikely instructions, an increment at 16 and a trap at 19.
 	%p = &try @program.validate(&s"\00\00\14\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\02\83\11\01\00\FF\FF\09")
 	~s: ptr(%Prepared) = @prepared.storage
@@ -910,28 +843,16 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i64 ~s[0]/used, 0
 		; Simulate an occupied prefix without publishing any old cells.
 		&if icmp ne i64 ~pass, 0 {
-			~s[0]/used = select i1 &(icmp eq i64 ~pass, 1), i64 131053, i64 131071
+			~s[0]/used = select i1 &(icmp eq i64 ~pass, 1), i64 131069, i64 131071
 		}
 		~oracle: %Machine = @machine.init(0, 1000)
 		~n: i64 = 0
-		; Each prefix must agree on the exact next PC and paid status.
+		; Compare entry at every original marker, arithmetic operation and trap.
 		&while icmp ule i64 ~n, 17 {
-			~m: %Machine = @machine.init(0, 1000)
-			~left: i64 = ~n
-			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-			&try icmp eq i64 ~left, 0
-			&try icmp eq i64 ~m/pc, ~oracle/pc
-			&try icmp eq i64 ~m/gas, ~oracle/gas
-			&try icmp eq i1 ~m/charged, ~oracle/charged
-			&try icmp eq i64 ~m/regs[1], ~oracle/regs[1]
-			; The seventeenth instruction must remain unexecuted at this limit.
-			&if icmp eq i64 ~n, 16 {
-				&try icmp eq i64 ~m/regs[1], 0
-				~left = 1
-				&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-				&try icmp eq i64 ~m/regs[1], 1
-				&try icmp eq i64 ~m/gas, ~oracle/gas
-			}
+			~m: %Machine = ~oracle
+			%terminal = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %terminal/reason, &Reason::Panic
+			&try icmp eq i64 ~m/regs[1], 1
 			; Advance the reference only through the nonterminal prefix.
 			&if icmp ult i64 ~n, 17 {
 				%step = @interpreter.step(%p, ~oracle, ~ram)
@@ -940,13 +861,11 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 			~n = add i64 ~n, 1
 		}
 		~end: %Machine = @machine.init(0, 1000)
-		~budget: i64 = 18
-		%exit = &try @prepared.run(~s[0], ~end, ~ram, ~budget)
+		%exit = @prepared.run(~s[0], ~end, ~ram)
 		&try icmp eq i8 %exit/reason, &Reason::Panic
-		&try icmp eq i64 ~budget, 0
 		&try icmp eq i64 ~end/regs[1], 1
-		%full = select i1 &(icmp eq i64 ~pass, 1), i64 131053, i64 131071
-		%used = select i1 &(icmp eq i64 ~pass, 0), i64 19, i64 %full
+		%full = select i1 &(icmp eq i64 ~pass, 1), i64 131069, i64 131071
+		%used = select i1 &(icmp eq i64 ~pass, 0), i64 3, i64 %full
 		&try icmp eq i64 ~s[0]/used, %used
 		~pass = add i64 ~pass, 1
 	}
@@ -974,14 +893,12 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		&try icmp eq i8 %add/reason, &Reason::Continue
 		%failed = @interpreter.step(%p, ~oracle, ~ram)
 		&try icmp eq i8 %failed/reason, &Reason::Fault
-		~left: i64 = 4
-		%fault = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%fault = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %fault/reason, &Reason::Fault
 		&try icmp eq i64 %fault/detail, %failed/detail
 		&try icmp eq i64 %fault/pc, ~oracle/pc
 		&try icmp eq i64 %fault/gas, ~oracle/gas
 		&try icmp eq i1 %fault/charged, true
-		&try icmp eq i64 ~left, 2
 		&try @memory.map(~ram, %failed/detail, &Access::Write)
 		~pages[0]/bytes[&(and i64 ~m/regs[3], 4095)] = 77
 		%read = @interpreter.step(%p, ~oracle, ~ram)
@@ -989,48 +906,40 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 		%cause = ~oracle/pc
 		%call = @interpreter.step(%p, ~oracle, ~ram)
 		&try icmp eq i8 %call/reason, &Reason::Host
-		%host = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%host = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %host/reason, &Reason::Host
 		&try icmp eq i64 %host/pc, %cause
 		&try icmp eq i64 %host/detail, %call/detail
 		&try icmp eq i64 %host/gas, ~oracle/gas
 		&try icmp eq i64 ~m/regs[1], ~oracle/regs[1]
 		&try icmp eq i64 ~m/regs[2], 77
-		&try icmp eq i64 ~left, 0
 		~pass = add i64 ~pass, 1
 	}
 }
 
-&test "prepared debit at index zero and unlikely consume the exact budget across repeated transfers" {
+&test "prepared debit at index zero and unlikely preserve exact gas across repeated transfers" {
 	; Unlikely at PC zero followed by a jump back to zero.
 	%p = &try @program.validate(&s"\00\00\03\02\28\FF\03")
 	~s: ptr(%Prepared) = @prepared.storage
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
-	~oracle: %Machine = @machine.init(0, 100000)
-	~actual: %Machine = ~oracle
-	~n: i64 = 1
-	; Resume at both sides of the transfer, with cold and resolved edges.
-	&while icmp ule i64 ~n, 16 {
-		~i: i64 = 0
-		; Only real guest instructions advance the standalone oracle.
-		&while icmp ult i64 ~i, ~n {
-			%step = @interpreter.step(%p, ~oracle, ~ram)
-			&try icmp eq i8 %step/reason, &Reason::Continue
-			~i = add i64 ~i, 1
-		}
-		~left: i64 = ~n
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~actual, ~ram, ~left)
-		&try icmp eq i64 ~left, 0
+	~gas: i64 = 0
+	; Exercise repeated transfers at both sides of successive whole-block prices.
+	&while icmp ule i64 ~gas, 320 {
+		~oracle: %Machine = @machine.init(0, ~gas)
+		~actual: %Machine = ~oracle
+		%want = @interpreter.run(%p, ~oracle, ~ram)
+		%got = @prepared.run(~s[0], ~actual, ~ram)
+		&try icmp eq i8 %got/reason, %want/reason
 		&try icmp eq i64 ~actual/pc, ~oracle/pc
 		&try icmp eq i1 ~actual/charged, ~oracle/charged
 		&try icmp eq i64 ~actual/gas, ~oracle/gas
-		~n = add i64 ~n, 1
+		~gas = add i64 ~gas, 1
 	}
 }
 
 &test "prepared scalar dispatch follows the supplied memory across invocations" {
-	; Load a byte into r1 through r2 and stop before the trap.
+	; Load a byte into r1 through r2 and execute the trap.
 	%p = &try @program.validate(&s"\00\00\03\7C\21\00\05")
 	~s: ptr(%Prepared) = @prepared.storage
 	@prepared.init(~s[0], %p)
@@ -1054,17 +963,17 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&while icmp ult i64 ~pass, 4 {
 		~m: %Machine = @machine.init(0, 1000)
 		~m/regs[2] = 65536
-		~left: i64 = 1
 		%standard = icmp ne i64 &(and i64 ~pass, 1), 0
 		; Both invocations must read the live memory through the same owner.
 		&if %standard {
-			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~fixed, ~left)
+			%fixedExit = @prepared.run(~s[0], ~m, ~fixed)
+			&try icmp eq i8 %fixedExit/reason, &Reason::Panic
 		} &else {
-			&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~sparse, ~left)
+			%sparseExit = @prepared.run(~s[0], ~m, ~sparse)
+			&try icmp eq i8 %sparseExit/reason, &Reason::Panic
 		}
 		&try icmp eq i64 ~m/regs[1], &(select i1 %standard, i64 88, i64 17)
-		&try icmp eq i64 ~m/pc, 2
-		&try icmp eq i64 ~left, 0
+		&try icmp eq i64 ~m/pc, 0
 		~pass = add i64 ~pass, 1
 	}
 }
@@ -1077,14 +986,12 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	@prepared.init(~s[0], %p)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(4, 100)
-	~budget: i64 = 1
-	%low = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%low = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 %low/gas, 100
 	&try icmp eq i64 %low/pc, 4
 	~m = @machine.init(2, 101)
-	~budget = 1
-	%host = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	%host = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %host/reason, &Reason::Host
 	&try icmp eq i64 %host/gas, 0
 	&try icmp eq i64 %host/pc, 2
@@ -1101,51 +1008,46 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try @prepared.init.with_map(~s[0], %p, %pool)
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(1, 1000)
-	~left: i64 = 0
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
 	&try icmp eq i32 ~words[0], 77
-	~left = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/pc, 2
+	%fresh = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fresh/reason, &Reason::Panic
+	&try icmp eq i64 ~m/pc, 0
 	&try icmp eq i32 ~words[0], 2147483649
-	&try icmp eq i32 ~words[1], 3
-	&try icmp eq i32 ~words[2], 4
+	&try icmp eq i32 ~words[1], 2
+	&try icmp eq i32 ~words[2], 2
 	&try icmp eq i32 ~words[3], 0
 	&try icmp eq i32 ~words[4], 99
 	; An already paid first instruction skips its mapped debit.
 	~m = @machine.init(0, 0)
 	~m/charged = true
-	~left = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/pc, 1
+	%paid = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %paid/reason, &Reason::Panic
+	&try icmp eq i64 ~m/pc, 0
 	&try icmp eq i64 ~m/gas, 0
 	; A short rebind clears the new end word only within its prefix.
 	%short = &try @program.validate(&s"\00\00\01\00\01")
 	&try @prepared.init.with_map(~s[0], %short, %pool)
 	~m = @machine.init(0, 1000)
-	~left = 1
-	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%trap = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %trap/reason, &Reason::Panic
 	&try icmp eq i32 ~words[1], 0
-	&try icmp eq i32 ~words[2], 4
+	&try icmp eq i32 ~words[2], 2
 	; Regrowing the binding must ignore stale interior offsets.
 	&try @prepared.init.with_map(~s[0], %p, %pool)
 	~m = @machine.init(2, 1000)
-	~left = 1
-	%again = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%again = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %again/reason, &Reason::Panic
-	&try icmp eq i64 ~s[0]/used, 4
+	&try icmp eq i64 ~s[0]/used, 2
 	&try icmp eq i1 ~s[0]/fallback, false
 	; A missing loan must discard the previous binding and use inline storage.
 	~empty: %Slice(i32) = zeroinitializer
 	&try icmp eq i1 &(@prepared.init.with_map(~s[0], %short, ~empty)), false
 	~m = @machine.init(0, 1000)
-	~left = 1
-	%inline = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%inline = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %inline/reason, &Reason::Panic
 	&try icmp eq i1 ~s[0]/fallback, false
 	&try icmp eq i32 ~s[0]/offsets[0], 2147483649
-	&try icmp eq i32 ~words[1], 3
+	&try icmp eq i32 ~words[1], 2
 }
 
 ; Exactly one word beyond the inline map when including the reserved end.
@@ -1167,23 +1069,19 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	~words[0][524272] = 123
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(524272, 1000)
-	~left: i64 = 1
 	%short = @slice.from(&addr(~words[0][0]), 524288)
 	&try icmp eq i1 &(@prepared.init.with_map(~s[0], %p, %short)), false
-	%checked = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%checked = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %checked/reason, &Reason::Panic
-	&try icmp eq i64 ~left, 0
 	&try icmp eq i1 ~s[0]/fallback, true
 	&try icmp eq i64 ~s[0]/used, 0
 	&try icmp eq i32 ~words[0][524272], 123
 	%exact = @slice.from(&addr(~words[0][0]), 524289)
 	&try @prepared.init.with_map(~s[0], %p, %exact)
 	~m = @machine.init(524272, 1000)
-	~left = 1
-	%cached = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%cached = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %cached/reason, %checked/reason
 	&try icmp eq i64 %cached/gas, %checked/gas
-	&try icmp eq i64 ~left, 0
 	&try icmp eq i1 ~s[0]/fallback, false
 	&try icmp eq i32 ~words[0][524272], 2147483649
 	&try icmp eq i32 ~words[0][524288], 0

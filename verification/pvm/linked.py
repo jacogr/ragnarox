@@ -82,7 +82,7 @@ def inspect(folder, example, out, scratch, clang_flags=(), *, memory=False):
                   base=hex(base), anchors={k: hex(linked[k][0]) for k in (first, last)},
                   paths={})
     # Dispatch may be inlined into the entry loop or emitted separately.
-    loops = ["thread.run.gas", "thread.dispatch.gas"]
+    loops = ["thread.run", "thread.dispatch"]
     names = [f"thread.{name}" for name in PAIRS]
     # The synthetic two-page fixture uses indirect u64 operations on dynamic pages.
     if memory:

@@ -3,37 +3,30 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
-	%Prepared, %Thread, %Target, @prepared.init, @prepared.run, @prepared.run.gas, @interpreter.run
+	%Prepared, %Thread, %Target, @prepared.init, @prepared.run, @interpreter.run, @interpreter.step
 }
 &import <rx-pvm:machine> {
-	%Machine, %Invocation, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::Fault,
-	&Reason::Host, &Reason::Halt, &Reason::OutOfGas, &Limit::Steps
+	%Machine, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::Fault,
+	&Reason::Host, &Reason::Halt, &Reason::OutOfGas
 }
 &import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.store, &Access::Absent, &Access::Read, &Access::Write }
 &import <rx-pvm:program> { %Program, @program.validate }
 
 @gas.owner = private global %Prepared zeroinitializer
 
-; These small programs reach a gas or guest interrupt within 1000 attempts.
+; Compare public runners through the first architectural interrupt.
 define private i1 @compare.gas(%Program %p, %Machine %seed) {
 	~s: ptr(%Prepared) = @gas.owner
 	~ram: %Memory = zeroinitializer
 	~m: %Machine = %seed
 	~oracle: %Machine = %seed
-	~left: i64 = 1000
-	~want: %Invocation
-	; An oracle limit would leave no comparable guest result.
-	&if %exit = @interpreter.run(%p, ~oracle, ~ram, ~left) {
-		~want = %exit
-	} &else %limit {
-		&ret false
-	}
-	%got = @prepared.run.gas(~s[0], ~m, ~ram)
-	&try icmp eq i8 %got/reason, ~want/reason
-	&try icmp eq i64 %got/detail, ~want/detail
-	&try icmp eq i64 %got/pc, ~want/pc
-	&try icmp eq i64 %got/gas, ~want/gas
-	&try icmp eq i1 %got/charged, ~want/charged
+	%want = @interpreter.run(%p, ~oracle, ~ram)
+	%got = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %got/reason, %want/reason
+	&try icmp eq i64 %got/detail, %want/detail
+	&try icmp eq i64 %got/pc, %want/pc
+	&try icmp eq i64 %got/gas, %want/gas
+	&try icmp eq i1 %got/charged, %want/charged
 	&try icmp eq i64 ~m/pc, ~oracle/pc
 	&try icmp eq i64 ~m/gas, ~oracle/gas
 	&try icmp eq i1 ~m/charged, ~oracle/charged
@@ -59,7 +52,7 @@ define private i1 @compare.gas(%Program %p, %Machine %seed) {
 	&try @compare.gas(%p, @machine.init(-1, -1))
 }
 
-&test "gas entry shares resolved predicates without consuming a bounded attempt on retry" {
+&test "gas entry shares resolved predicates with both live choices" {
 	; Equality selects PC five, otherwise the trap at PC three.
 	%p = &try @program.validate(&s"\00\00\06\AA\10\05\00\00\00\39")
 	~s: ptr(%Prepared) = @gas.owner
@@ -72,24 +65,12 @@ define private i1 @compare.gas(%Program %p, %Machine %seed) {
 	~m/regs[1] = 1
 	&try @compare.gas(%p, ~m)
 	~ram: %Memory = zeroinitializer
-	~left: i64 = 0
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/gas, -1
-	&try icmp eq i64 ~s[0]/used, 6
-	~left = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/pc, 3
-	&try icmp eq i64 ~s[0]/used, 2
-	&try icmp eq i1 ~m/charged, false
-	~m = @machine.init(0, -1)
-	~left = -1
-	%trap = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	%trap = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %trap/reason, &Reason::Panic
-	&try icmp eq i64 ~left, -3
 	&try icmp eq i64 ~s[0]/used, 6
 }
 
-&test "a final paired jump wraps the old base without preparing the target" {
+&test "a paid paired jump wraps the old base before a short target debit" {
 	; The only table entry names the trap at PC five.
 	%p = &try @program.validate(&s"\01\01\06\05\B4\FF\01\07\FF\00\21")
 	~s: ptr(%Prepared) = @gas.owner
@@ -98,14 +79,15 @@ define private i1 @compare.gas(%Program %p, %Machine %seed) {
 	; The old r12 minus one wraps to address two before r12 receives seven.
 	~m/regs[12] = 4294967299
 	~ram: %Memory = zeroinitializer
-	~left: i64 = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~left, 0
+	~m/charged = true
+	~m/gas = 0
+	%low = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~m/regs[12], 7
 	&try icmp eq i64 ~m/pc, 5
 	&try icmp eq i1 ~m/charged, false
-	&try icmp eq i64 ~s[0]/used, 2
-	&try icmp eq i32 ~s[0]/offsets[5], 0
+	&try icmp eq i64 ~s[0]/used, 4
+	&try icmp ne i32 ~s[0]/offsets[5], 0
 }
 
 &test "gas entry rechecks live indirect aliases including halt and panic" {
@@ -119,7 +101,7 @@ define private i1 @compare.gas(%Program %p, %Machine %seed) {
 	&try @compare.gas(%p, ~m)
 	~m/regs[12] = 4294901761
 	~ram: %Memory = zeroinitializer
-	%exit = @prepared.run.gas(~s[0], ~m, ~ram)
+	%exit = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %exit/reason, &Reason::Halt
 	&try icmp eq i64 ~m/regs[12], 7
 }
@@ -136,7 +118,7 @@ define private i1 @compare.gas(%Program %p, %Machine %seed) {
 		~pages: [1 x %Page]
 		~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
 		~m: %Machine = @machine.init(0, 1000)
-		%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+		%fault = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %fault/reason, &Reason::Fault
 		%published = select i1 &(icmp eq i64 ~mode, 0), i64 5, i64 131071
 		&try icmp eq i64 ~s[0]/used, %published
@@ -145,7 +127,7 @@ define private i1 @compare.gas(%Program %p, %Machine %seed) {
 		&try icmp eq i1 %fault/charged, true
 		&try @memory.map(~ram, 65536, &Access::Write)
 		~pages[0]/bytes[0] = 9
-		%host = @prepared.run.gas(~s[0], ~m, ~ram)
+		%host = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %host/reason, &Reason::Host
 		&try icmp eq i64 ~s[0]/used, %published
 		&try icmp eq i64 %host/pc, 8
@@ -190,16 +172,16 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 	@prepared.init(~s[0], %p)
 	~m: %Machine = @machine.init(0, 100)
 	~ram: %Memory = zeroinitializer
-	%cold = @prepared.run.gas(~s[0], ~m, ~ram)
+	%cold = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %cold/reason, &Reason::Panic
 	&try icmp eq i64 ~s[0]/used, 2
 	~s[0]/handlers[1] = @gas.end
 	~s[0]/handlers[2] = @gas.unpublished
-	%warm = @prepared.run.gas(~s[0], ~m, ~ram)
+	%warm = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %warm/reason, &Reason::Panic
 }
 
-&test "gas markers share one operation and preserve marked PCs across layout changes" {
+&test "gas markers share one operation and preserve marked PCs on paid retries" {
 	; Four markers precede a trap. Byte one is an unmarked operand.
 	%p = &try @program.validate(&s"\00\00\06\02\FF\02\02\02\00\3D")
 	~s: ptr(%Prepared) = @gas.owner
@@ -221,39 +203,22 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 	}
 	&try @compare.gas(%p, @machine.init(1, 1000))
 	&try icmp eq i1 ~s[0]/fallback, true
-	~ram: %Memory = zeroinitializer
-	~m: %Machine = @machine.init(0, 1000)
-	~left: i64 = 0
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	~paid: %Machine = @machine.init(2, 0)
+	~paid/charged = true
+	&try @compare.gas(%p, ~paid)
 	&try icmp eq i64 ~s[0]/used, 131071
-	~left = 1
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~m/pc, 2
-	&try icmp eq i1 ~m/charged, true
-	&try icmp eq i64 ~s[0]/used, 6
-	&try @compare.gas(%p, ~m)
-	&try icmp eq i64 ~s[0]/used, 2
-	&try icmp eq i1 ~s[0]/fallback, true
-	~left = 4
-	%stop = &try @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i8 %stop/reason, &Reason::Panic
-	&try icmp eq i64 ~left, 0
 }
 
-&test "a marker loop rebuilds patched transfers for each execution layout" {
+&test "a marker loop reuses patched transfers on paid entry" {
 	; A leading marker, fallthrough and backward jump form two blocks.
 	%p = &try @program.validate(&s"\00\00\04\02\01\28\FE\07")
 	~s: ptr(%Prepared) = @gas.owner
 	@prepared.init(~s[0], %p)
-	~ram: %Memory = zeroinitializer
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.gas(%p, ~m)
 	&try icmp eq i64 ~s[0]/used, 4
-	~left: i64 = 7
-	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
-	&try icmp eq i64 ~s[0]/used, 5
-	&try icmp eq i64 ~m/pc, 1
-	&try icmp eq i1 ~m/charged, true
+	~m = @machine.init(1, 0)
+	~m/charged = true
 	&try @compare.gas(%p, ~m)
 	&try icmp eq i64 ~s[0]/used, 4
 	&try icmp eq i1 ~s[0]/fallback, false
@@ -271,30 +236,27 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		&if icmp ne i64 ~pass, 0 { ~s[0]/used = 131069 }
 		~ram: %Memory = zeroinitializer
 		~m: %Machine = @machine.init(0, 1000)
-		~left: i64 = 1
-		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	%fall = @interpreter.step(%p, ~m, ~ram)
+	&try icmp eq i8 %fall/reason, &Reason::Continue
 		&try icmp eq i64 ~m/pc, 1
 		&try icmp eq i1 ~m/charged, false
 		%first = sub i64 1000, ~m/gas
 		; Exactly enough gas for the predecessor leaves the host unpaid.
 		~m = @machine.init(0, %first)
-		~left = 2
-		%low = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%low = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %low/reason, &Reason::OutOfGas
 		&try icmp eq i64 %low/pc, 1
 		&try icmp eq i64 %low/gas, 0
 		&try icmp eq i1 %low/charged, false
 		&try icmp eq i1 ~m/charged, false
-		&try icmp eq i64 ~left, 0
 		&try icmp eq i1 ~s[0]/fallback, &(icmp ne i64 ~pass, 0)
 		; A funded retry reaches the host and a paid retry skips its charge.
 		~m/gas = 1000
-		~left = 2
-		%host = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%host = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %host/reason, &Reason::Host
 		&try icmp eq i1 %host/charged, true
 		&try icmp ult i64 %host/gas, 1000
-		%again = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+		%again = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %again/reason, &Reason::Host
 		&try icmp eq i64 %again/gas, %host/gas
 		; Fresh interior entry pays the same price and retries only the load.
@@ -302,17 +264,17 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		; Exercise the same retry with no available prepared storage.
 		&if icmp ne i64 ~pass, 0 { ~s[0]/used = 131071 }
 		~m = @machine.init(3, 0)
-		%short = @prepared.run.gas(~s[0], ~m, ~ram)
+		%short = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %short/reason, &Reason::OutOfGas
 		&try icmp eq i64 %short/pc, 3
 		&try icmp eq i1 ~m/charged, false
 		~m/gas = 1000
-		%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+		%fault = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %fault/reason, &Reason::Fault
 		&try icmp eq i64 %fault/gas, %host/gas
 		&try icmp eq i1 %fault/charged, true
 		~m/gas = 0
-		%retry = @prepared.run.gas(~s[0], ~m, ~ram)
+		%retry = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %retry/reason, &Reason::Fault
 		&try icmp eq i64 %retry/pc, 3
 		&try icmp eq i64 %retry/gas, 0
@@ -329,14 +291,14 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 	~pages: [1 x %Page]
 	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
 	~m: %Machine = @machine.init(0, 1000)
-	%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %fault/reason, &Reason::Fault
 	&try icmp eq i64 %fault/pc, 1
 	&try icmp eq i1 %fault/charged, true
 	&try @memory.map(~ram, 65536, &Access::Write)
 	~pages[0]/bytes[0] = 42
 	~m/gas = 0
-	%host = @prepared.run.gas(~s[0], ~m, ~ram)
+	%host = @prepared.run(~s[0], ~m, ~ram)
 	&try icmp eq i8 %host/reason, &Reason::Host
 	&try icmp eq i64 %host/pc, 6
 	&try icmp eq i1 %host/charged, true
@@ -371,7 +333,7 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		~m/regs[0] = 4294901760
 		%wide = add i64 4294967296, %address
 		~m/regs[12] = %wide
-		%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+		%fault = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %fault/reason, &Reason::Fault
 		&try icmp eq i64 %fault/detail, %denied
 		&try icmp eq i64 %fault/pc, 0
@@ -379,7 +341,7 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		&try icmp eq i64 ~m/regs[12], %wide
 		&try @memory.map(~ram, %denied, &Access::Read)
 		~m/gas = 0
-		%retry = @prepared.run.gas(~s[0], ~m, ~ram)
+		%retry = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %retry/reason, &Reason::Halt
 		&try icmp eq i64 ~m/regs[12], -2
 		&try icmp eq i1 ~s[0]/fallback, false
@@ -409,7 +371,7 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		~m/regs[0] = 4294901760
 		~m/regs[1] = 17
 		~m/regs[2] = %addr
-		%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+		%fault = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %fault/reason, &Reason::Fault
 		&try icmp eq i64 %fault/detail, 65536
 		&try icmp eq i64 %fault/pc, 0
@@ -419,7 +381,7 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 		; Retry with a fresh payload and the existing block payment.
 		&try @memory.map(~ram, 65536, &Access::Write)
 		~m/regs[1] = -1
-		%exit = @prepared.run.gas(~s[0], ~m, ~ram)
+		%exit = @prepared.run(~s[0], ~m, ~ram)
 		&try icmp eq i8 %exit/reason, &Reason::Halt
 		&try icmp eq i64 %exit/gas, %fault/gas
 		%shift = sub i64 64, &(mul i64 8, %width)

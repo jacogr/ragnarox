@@ -2,12 +2,12 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
-; The caller exclusively owns the machine, RAM pool and remaining step count.
+; The caller exclusively owns the machine and RAM pool.
 &import <lib:slice> { %Slice, @slice.sub }
 &import <rx-pvm:regions> { %Regions, @llvm.memset.p0.i64, @regions.load }
 &import <rx-pvm:machine> {
-	%Machine, %Reason, %Step, %Invocation, %Limit, @step.result, @machine.finish,
-	&Reason::Continue, &Reason::Panic, &Reason::Fault, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
+	%Machine, %Reason, %Step, %Invocation, @step.result, @machine.finish,
+	&Reason::Continue, &Reason::Panic, &Reason::Fault, &Reason::OutOfGas, &Reason::Host
 }
 &import <rx-pvm:program> { %Program, @program.entry, @program.block, @opcode.terminates }
 &import <rx-pvm:instruction> { %Instruction, @instruction.decode }
@@ -96,13 +96,13 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args),
 	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
 	used: i64, handlers: ptr(%Handler), entries: ptr(%CellInfo),
-	standard: ptr(i1), gasOnly: i1, pairs: i1
+	standard: ptr(i1), pairs: i1
 }
 ; Keep the live register file at the frame base for indexed access.
 %Thread = &struct {
 	machine: %Machine,
 	program: ptr(&const %Program), ram: ptr(%Memory), regions: ptr(%Regions), table: %Table,
-	remaining: i64, detail: i64, cause: %Target, checked: i1, reason: %Reason
+	detail: i64, cause: %Target, checked: i1, reason: %Reason
 }
 
 ; Caller-owned storage. Allocate outside the stack, lend exclusively to
@@ -111,7 +111,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	program: %Program, prices: %BlockPrices,
 	offsets: [524288 x i32], workspace: %Slice(i32),
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
-	standard: i1, mapped: i1, fallback: i1, gasOnly: i1, pairs: i1
+	standard: i1, mapped: i1, fallback: i1, pairs: i1
 }
 
 ; Forget all published offsets and external storage without reading old state.
@@ -123,7 +123,6 @@ define void @prepared.init(&ref %Prepared ~owner, %Program %program) {
 	~owner/workspace = zeroinitializer
 	~owner/mapped = false
 	~owner/fallback = false
-	~owner/gasOnly = false
 	~owner/pairs = false
 	&ret
 }
@@ -155,15 +154,8 @@ define void @prepared.enable.pairs(&ref %Prepared ~owner) {
 }
 
 ; Build short-lived views rather than storing self-pointers in the owner.
-define internal %Table @prepared.table(&ref %Prepared ~owner, i1 %gasOnly) {
-	; Switching layouts invalidates every published offset and patched link.
-	&if and i1 ~owner/mapped, &(icmp ne i1 ~owner/gasOnly, %gasOnly) {
-		~owner/mapped = false
-		~owner/used = 0
-	}
-	~owner/gasOnly = %gasOnly
+define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
-	~view/gasOnly = %gasOnly
 	~view/pairs = ~owner/pairs
 	~view/mapped = &addr(~owner/mapped)
 	~view/fallback = &addr(~owner/fallback)
@@ -283,45 +275,31 @@ define %Step @interpreter.step(%Program %program, &ref %Machine ~m, &ref %Memory
 	&ret @step.result(&Reason::Panic, 0)
 }
 
-; Spend one local step per attempt. A bounded stop leaves the exact next
-; machine state and is never translated to a protocol exit.
-define !(%Limit)%Invocation @interpreter.run(%Program %program, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining) {
+; Execute checked instructions until a guest interrupt.
+define %Invocation @interpreter.run(%Program %program, &ref %Machine ~m,
+		&ref %Memory ~ram) {
 	~prices: %BlockPrices = zeroinitializer
 	~p: %Program = %program
 	~decoded: %Decoded
 	%table = @local.table(~decoded)
-	%result = &try @interpreter.checked(~p, ~m, ~ram, ~remaining, ~prices, %table)
+	%result = @interpreter.checked(~p, ~m, ~ram, ~prices, %table)
 	&ret %result
 }
 
-; Copy all state back on both normal return and limit failure.
+; Publish the machine and reservation cursor on every interrupt.
 define internal void @thread.save(&ref %Machine ~caller, &ref i64 ~used, &const %Thread ~t) {
 	~caller = ~t/machine
 	~used = ~t/table/used
 	&ret
 }
 
-; Preserve only the prepared code and price data across public calls.
-define !(%Limit)%Invocation @prepared.run(&ref %Prepared ~owner, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining) {
-	; A zero budget leaves the current layout untouched.
-	&if icmp eq i64 ~remaining, 0 { &ret(failure) &Limit::Steps }
-	%table = @prepared.table(~owner, false)
-	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
-	~t/machine = ~m
-	&defer @thread.save(~m, ~owner/used, ~t)
-	%result = &try @thread.run(~t, ~remaining, ~owner/prices)
-	&ret %result
-}
-
 ; Run until the next guest interrupt with gas as the only execution bound.
-define %Invocation @prepared.run.gas(&ref %Prepared ~owner, &ref %Machine ~m, &ref %Memory ~ram) {
-	%table = @prepared.table(~owner, true)
+define %Invocation @prepared.run(&ref %Prepared ~owner, &ref %Machine ~m, &ref %Memory ~ram) {
+	%table = @prepared.table(~owner)
 	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
 	~t/machine = ~m
 	&defer @thread.save(~m, ~owner/used, ~t)
-	&ret @thread.run.gas(~t, ~owner/prices)
+	&ret @thread.run(~t, ~owner/prices)
 }
 
 ; One invocation owns this frame, including across automatic host replies.
@@ -333,43 +311,8 @@ define internal %Thread @thread.init(&const %Program ~p, &ref %Memory ~ram, %Tab
 	&ret ~t
 }
 
-; Enter a host runner or resume after its single typed callback. Only
-; prepared suspension can supply a cell in the current immutable block.
-define internal !(%Limit)%Invocation @interpreter.resume(&ref %Thread ~t, &ref %Machine ~localMachine,
-		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
-	; The ordinary host runner retains its checked local table.
-	&if icmp eq ptr ~t/table/hot, null {
-		%local = &try @interpreter.checked(~t/program[0], ~localMachine, ~t/ram[0], ~remaining, ~prices, ~t/table)
-		&ret %local
-	}
-	; A failed block reservation stays checked through every reply.
-	; Retrying its unpublished prefix at each interior PC can be quadratic.
-	&if ~t/checked {
-		%fallback = &try @thread.fallback(~t, ~remaining, ~prices)
-		&ret %fallback
-	}
-	; A continuing reply already advanced the PC in the paid block.
-	&if icmp ne i32 ~t/cause, 0 {
-		; An exhausted budget stops before reading the adjacent cell.
-		&if icmp eq i64 ~remaining, 0 { &ret(failure) &Limit::Steps }
-		; A continuing callback may have replaced the memory backend.
-		@thread.mode(~t)
-		%resume = ~t/cause
-		~t/cause = 0
-		; The adjacent cell is another guest instruction in the paid block.
-		~remaining = sub i64 ~remaining, 1
-		%reason = @thread.dispatch(~t, %resume, ~remaining)
-		~remaining = ~t/remaining
-		; A new host suspension has installed its own cause by this point.
-		&if %exit = @machine.finish(~t/machine, @step.result(%reason, ~t/detail)) { &ret %exit }
-	}
-	; Fresh entry and paused transfers require a checked PC lookup.
-	%chain = &try @thread.run(~t, ~remaining, ~prices)
-	&ret %chain
-}
-
 ; Execute one checked instruction, retaining the causing PC on suspension.
-define private ?%Invocation @checked.attempt(&const %Program ~p, &ref %Machine ~m,
+define private ?%Invocation @checked.step(&const %Program ~p, &ref %Machine ~m,
 		&ref %Memory ~ram, &ref %BlockPrices ~prices, %Table %table) {
 	~cause: i64 = ~m/pc
 	~s: %Step = @step.result(&Reason::Panic, 0)
@@ -384,16 +327,15 @@ define private ?%Invocation @checked.attempt(&const %Program ~p, &ref %Machine ~
 }
 
 ; Ordinary runs and exhausted prepared arenas use the same local interpreter.
-define private !(%Limit)%Invocation @interpreter.checked(&const %Program ~p, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining, &ref %BlockPrices ~prices,
+define internal %Invocation @interpreter.checked(&const %Program ~p, &ref %Machine ~m,
+		&ref %Memory ~ram, &ref %BlockPrices ~prices,
 		%Table %table) {
-	; A zero budget makes no attempt, including no gas charge.
-	&while icmp ne i64 ~remaining, 0 {
-		~remaining = sub i64 ~remaining, 1
-		; Both execution modes normalize guest interrupts at the same boundary.
-		&if %exit = @checked.attempt(~p, ~m, ~ram, ~prices, %table) { &ret %exit }
+	; Fresh blocks pay before the first instruction. Paid resumes skip the debit.
+	&while true {
+		; Only guest interrupts end a checked invocation.
+		&if %exit = @checked.step(~p, ~m, ~ram, ~prices, %table) { &ret %exit }
 	}
-	&ret(failure) &Limit::Steps
+	unreachable
 }
 
 ; Check both conditional destinations before selecting a direct handler.
@@ -646,8 +588,6 @@ define private %Handler @handler(&const %Program ~p, i64 %pc, %Instruction %i, i
 	}
 	; An ecalli always suspends at its own byte PC.
 	&if icmp eq i8 %op, 10 { &ret @thread.host }
-	; Unlikely changes the price only.
-	&if icmp eq i8 %op, 2 { &ret @thread.unlikely }
 	; Both initial fill and later RAM changes select the same scalar rows.
 	%scalar = @scalar.handler(%op, %standard)
 	&if icmp ne ptr %scalar, null { &ret %scalar }
@@ -946,8 +886,6 @@ define private %Args @args.make(%Instruction %i, %Handler %fn, &const %CellInfo 
 		%rhs = select i1 %imm, i32 %x, i32 %b
 		&ret @args.words(%a, %rhs, %target, ~e/next)
 	}
-	; Unlikely has no operands.
-	&if icmp eq i8 %op, 2 { &ret @args.words(0, 0, 0, 0) }
 	; Host suspension records the causing PC and ID.
 	&if icmp eq i8 %op, 10 { &ret @args.words(%pc, %x, 0, 0) }
 	; Split wide literals into low and high words.
@@ -980,7 +918,7 @@ define private %Args @args.make(%Instruction %i, %Handler %fn, &const %CellInfo 
 
 ; Fill one unpublished slot and report whether it ends the block.
 define private i1 @thread.fill(&const %Program ~p, i64 %start, &ref %Args ~s,
-		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter, i1 %standard, i1 %gasOnly) noinline {
+		&ref %CellInfo ~e, &ref %Handler ~fn, &ref %BlockMeter ~meter, i1 %standard) noinline {
 	~at: i64 = %start
 	; Every validated block ends with an emitted terminator.
 	&while true {
@@ -989,8 +927,8 @@ define private i1 @thread.fill(&const %Program ~p, i64 %start, &ref %Args ~s,
 		&if %i = @instruction.decode(~p, %pc) {
 			@gas.push(~meter, ~p/frame/code, %pc, %i)
 			~at = add i64 %pc, &(add i64 %i/skip, 1)
-			; Only bounded execution needs a separate attempt for unlikely.
-			&if and i1 %gasOnly, &(icmp eq i8 %i/op, 2) { &continue }
+			; The price includes unlikely even though it has no register effect.
+			&if icmp eq i8 %i/op, 2 { &continue }
 			~e/pc = trunc i64 %pc to i32
 			~fn = @handler(~p, %pc, %i, %standard)
 			~e/next = trunc i64 ~at to i32
@@ -1074,7 +1012,7 @@ define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
 	%j = add i64 %i, 1
 	%pc = ~table/entries[%i]/pc
 	%next = ~table/entries[%j]/pc
-	; An omitted gas-only marker still separates the original instructions.
+	; An omitted marker still separates the original instructions.
 	&if icmp ne i32 ~table/entries[%i]/next, %next { &ret false }
 	%left = ~p/frame/code/data[&(zext i32 %pc to i64)]
 	%right = ~p/frame/code/data[&(zext i32 %next to i64)]
@@ -1113,7 +1051,7 @@ define private i1 @pair.scale(&const %Program ~p, &ref %Table ~table, i64 %i, i6
 	; Never inspect the following block or an unreserved slot.
 	&try icmp ult i64 %k, %end
 	%pc = ~table/entries[%k]/pc
-	; A gas-only marker between addition and load breaks the sequence.
+	; A marker between addition and load breaks the sequence.
 	&try icmp eq i32 ~table/entries[%j]/next, %pc
 	%sum = trunc i32 &(lshr i32 %tags, 8) to i8
 	%load = ~p/frame/code/data[&(zext i32 %pc to i64)]
@@ -1165,7 +1103,7 @@ define private i1 @thread.prepare(&const %Program ~p, i64 %start, &ref %Table ~t
 		%slot = &addr(~table/hot[~cell])
 		%last = call i1 @thread.fill(ptr &addr(~p), i64 ~at, ptr %slot,
 			ptr &addr(~table/entries[~cell]), ptr &addr(~table/handlers[~cell]),
-			ptr &addr(~meter), i1 ~table/standard[0], i1 ~table/gasOnly)
+			ptr &addr(~meter), i1 ~table/standard[0])
 		~table/entries[~cell]/debit = trunc i64 %header to i32
 		~at = zext i32 ~table/entries[~cell]/next to i64
 		~cell = add i64 ~cell, 1
@@ -1253,8 +1191,7 @@ define private ?%Target @thread.target(&const %Program ~p, i64 %pc, &ref %Table 
 	&ret and i32 &(sub i32 ~table/offsets[%pc], 1), 2147483647
 }
 
-; Return to the outer loop before attempting the successor. A transfer
-; has ended the previous charge even when the remaining budget is zero.
+; A transfer ends the charge even if the successor needs checked execution.
 define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 	~t/machine/pc = %pc
 	~t/machine/charged = false
@@ -1262,32 +1199,24 @@ define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 	ret i32 &Dispatch::Exit
 }
 
-; Only the bounded loop can stop a transfer before successor preparation.
-define private i1 @thread.has.next(&const %Thread ~t) {
-	&ret or i1 ~t/table/gasOnly, &(icmp ne i64 ~t/remaining, 0)
-}
-
 ; Publish both charge indices together. If either block cannot fit, keep
-; both byte PCs and let the bounded caller resume at the chosen successor.
+; both byte PCs and let the caller resume at the chosen successor.
 define private %Target @thread.bind.branch(&ref %Thread ~t, %Target %pos, %Handler %resolved) {
-	; A final attempt evaluates the live predicate without fetching either arm.
-	&if @thread.has.next(~t) {
-		%args = ~t/table/hot[&(zext i32 %pos to i64)]
-		%tt = zext i32 %args/a2 to i64
-		%tf = zext i32 %args/a3 to i64
-		; Resolve in taken-first order regardless of the live comparison.
-		&if %taken = @thread.target(~t/program[0], %tt, ~t/table) {
-			; Equal PCs reuse the debit published by the first lookup.
-			&if %fall = @thread.target(~t/program[0], %tf, ~t/table) {
-				~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%args/a0, %args/a1, %taken, %fall)
-				~t/table/handlers[&(zext i32 %pos to i64)] = %resolved
-				&ret %pos
-			}
+	%args = ~t/table/hot[&(zext i32 %pos to i64)]
+	%tt = zext i32 %args/a2 to i64
+	%tf = zext i32 %args/a3 to i64
+	; Resolve in taken-first order regardless of the live comparison.
+	&if %taken = @thread.target(~t/program[0], %tt, ~t/table) {
+		; Equal PCs reuse the debit published by the first lookup.
+		&if %fall = @thread.target(~t/program[0], %tf, ~t/table) {
+			~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%args/a0, %args/a1, %taken, %fall)
+			~t/table/handlers[&(zext i32 %pos to i64)] = %resolved
+			&ret %pos
 		}
-		; Free space can only shrink until rebind. Do not retry a failed
-		; reservation on every visit to a branch with an oversized cold arm.
-		~t/table/handlers[&(zext i32 %pos to i64)] = @thread.branch.pc
 	}
+	; Free space can only shrink until rebind. Do not retry a failed
+	; reservation on every visit to a branch with an oversized cold arm.
+	~t/table/handlers[&(zext i32 %pos to i64)] = @thread.branch.pc
 	; The same predicate selects a byte PC while the slot is unresolved.
 	%pc = %resolved(~t, %pos)
 	&ret @thread.pause(~t, &(zext i32 %pc to i64))
@@ -1305,20 +1234,18 @@ define private %Target @thread.branch.pc(&ref %Thread ~t, %Target %pos) {
 ; A jump to the next compiled charge can advance without an operand.
 define private %Target @thread.bind.jump(&ref %Thread ~t, %Target %pos, i32 %dest) {
 	%pc = zext i32 %dest to i64
-	; Do not prepare beyond the current invocation's attempt limit.
-	&if @thread.has.next(~t) {
-		; Only a complete published block can replace this transfer.
-		&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
-			; Adjacency here refers to compiled slots, independent of byte PCs.
-			&if icmp eq i32 %target, &(add i32 %pos, 1) {
-				~t/table/hot[&(zext i32 %pos to i64)] = @args.words(0, 0, 0, 0)
-				~t/table/handlers[&(zext i32 %pos to i64)] = @thread.fallthrough
-			} &else {
-				~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%target, 0, 0, 0)
-				~t/table/handlers[&(zext i32 %pos to i64)] = @thread.jump
-			}
-			&ret %target
+	; Only a complete published block can replace this transfer.
+	&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
+		; Adjacency here refers to compiled slots, independent of byte PCs.
+		&if icmp eq i32 %target, &(add i32 %pos, 1) {
+			~t/table/hot[&(zext i32 %pos to i64)] = @args.words(0, 0, 0, 0)
+			~t/table/handlers[&(zext i32 %pos to i64)] = @thread.fallthrough
+		} &else {
+			; A nonadjacent jump needs the published debit slot as its operand.
+			~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%target, 0, 0, 0)
+			~t/table/handlers[&(zext i32 %pos to i64)] = @thread.jump
 		}
+		&ret %target
 	}
 	&ret @thread.pause(~t, %pc)
 }
@@ -1338,14 +1265,11 @@ define private %Target @thread.unresolved.write.jump(&ref %Thread ~t, %Target %p
 	%args = ~t/table/hot[&(zext i32 %pos to i64)]
 	~t/machine/regs[&(zext i32 %args/a1 to i64)] = sext i32 %args/a2 to i64
 	%pc = zext i32 %args/a3 to i64
-	; Never fetch a successor on the last attempt.
-	&if @thread.has.next(~t) {
-		; Future executions perform their own write using the resolved target.
-		&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
-			~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%args/a1, %args/a2, %target, 0)
-			~t/table/handlers[&(zext i32 %pos to i64)] = @thread.write.jump
-			&ret %target
-		}
+	; Future executions perform their own write using the resolved target.
+	&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
+		~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%args/a1, %args/a2, %target, 0)
+		~t/table/handlers[&(zext i32 %pos to i64)] = @thread.write.jump
+		&ret %target
 	}
 	&ret @thread.pause(~t, %pc)
 }
@@ -1361,7 +1285,7 @@ define private i1 @thread.pay(&ref %Machine ~m, i64 %price) {
 	&ret true
 }
 
-; Natural entry shares one attempt with the operation after the header.
+; Natural entry pays for the complete block before its first effect.
 define private %Target @thread.debit(&ref %Thread ~t, %Target %pos) {
 	; Only a short balance needs the destination byte PC.
 	&if !@thread.pay(~t/machine, &(zext i32 ~t/table/hot[&(zext i32 %pos to i64)]/a1 to i64)) {
@@ -1394,7 +1318,7 @@ define private ?%Target @thread.start(&ref %Machine ~m, &const %Table ~table, i3
 
 ; A handler can publish more slots. Check the current length on every
 ; lookup, including after a same-index retry or the all-ones interrupt.
-define private %Reason @thread.dispatch.gas(&ref %Thread ~t, %Target %first) {
+define private %Reason @thread.dispatch(&ref %Thread ~t, %Target %first) {
 	~index: %Target = %first
 	; Every published target uses the ordinary shared handler signature.
 	&while icmp ult i64 &(zext i32 ~index to i64), ~t/table/used {
@@ -1404,62 +1328,18 @@ define private %Reason @thread.dispatch.gas(&ref %Thread ~t, %Target %first) {
 	&ret ~t/reason
 }
 
-; The caller already debited the first attempt. Only an admitted successor
-; consumes another attempt.
-define private %Reason @thread.dispatch(&ref %Thread ~t, %Target %first,
-		i64 %remaining) {
-	~index: %Target = %first
-	~t/remaining = %remaining
-	; Ordinary handlers need only the current index and invocation frame.
-	&while true {
-		%fn = ~t/table/handlers[&(zext i32 ~index to i64)]
-		%next = %fn(~t, ~index)
-		; Interrupts include failed charges and bounded pauses.
-		&if icmp eq i32 %next, &Dispatch::Exit { &ret ~t/reason }
-		; Only a freshly resolved predicate repeats its own slot. Even a
-		; guest self-loop targets a distinct charge and consumes an attempt.
-		%retry = icmp eq i32 %next, ~index
-		%shared = or i1 %retry, &(icmp eq ptr %fn, @thread.debit)
-		%cost = zext i1 &(xor i1 %shared, true) to i64
-		; A stop at a charge header leaves the new block unpaid.
-		&if icmp ult i64 ~t/remaining, %cost {
-			~t/machine/charged = icmp ne ptr ~t/table/handlers[&(zext i32 %next to i64)], @thread.debit
-			~t/machine/pc = zext i32 ~t/table/entries[&(zext i32 %next to i64)]/pc to i64
-			&ret &Reason::Continue
-		}
-		~t/remaining = sub i64 ~t/remaining, %cost
-		~index = %next
-	}
-	unreachable
-}
-
-; Borrow a local decode table only while checked execution is active.
-; No stack pointer escapes across a host callback.
-define private !(%Limit)%Invocation @thread.fallback(&ref %Thread ~t,
-		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
-	~local: %Decoded
-	%fallback = @local.table(~local)
-	%checked = &try @interpreter.checked(~t/program[0], ~t/machine, ~t/ram[0], ~remaining, ~prices, %fallback)
-	&ret %checked
-}
-
 ; Keep the checked table local to the fallback and retain paid retries.
-define private %Invocation @thread.fallback.gas(&ref %Thread ~t, &ref %BlockPrices ~prices) {
+define private %Invocation @thread.fallback(&ref %Thread ~t, &ref %BlockPrices ~prices) {
 	~local: %Decoded
 	%table = @local.table(~local)
-	; Gas is charged by the shared checked step at every fresh block.
-	&while true {
-		; Return only at a guest interrupt.
-		&if %exit = @checked.attempt(~t/program[0], ~t/machine, ~t/ram[0], ~prices, %table) { &ret %exit }
-	}
-	unreachable
+	&ret @interpreter.checked(~t/program[0], ~t/machine, ~t/ram[0], ~prices, %table)
 }
 
 ; Enter at the live byte PC. A valid capacity pause can point to an
 ; already published block, so repeat lookup before choosing fallback.
-define internal %Invocation @thread.run.gas(&ref %Thread ~t, &ref %BlockPrices ~prices) {
+define internal %Invocation @thread.run(&ref %Thread ~t, &ref %BlockPrices ~prices) {
 	; Stay checked through replies after an incomplete block reservation.
-	&if ~t/checked { &ret @thread.fallback.gas(~t, ~prices) }
+	&if ~t/checked { &ret @thread.fallback(~t, ~prices) }
 	; A continuing callback can change the live memory backend.
 	@thread.mode(~t)
 	; A continuing transfer has already committed all source effects.
@@ -1469,52 +1349,18 @@ define internal %Invocation @thread.run.gas(&ref %Thread ~t, &ref %BlockPrices ~
 		&if %first = @thread.fetch(~t/program[0], ~t/machine/pc, ~t/table) {
 			; A short interior payment keeps its requested byte PC.
 			&if %start = @thread.start(~t/machine, ~t/table, %first) {
-				~reason = @thread.dispatch.gas(~t, %start)
+				~reason = @thread.dispatch(~t, %start)
 			}
 		; Checked execution handles invalid entries and exhausted storage.
 		} &else {
 			~t/checked = true
 			~t/table/fallback[0] = true
-			&ret @thread.fallback.gas(~t, ~prices)
+			&ret @thread.fallback(~t, ~prices)
 		}
 		; Normalize terminal state once and preserve retryable interrupts.
 		&if %exit = @machine.finish(~t/machine, @step.result(~reason, ~t/detail)) { &ret %exit }
 	}
 	unreachable
-}
-
-; Start or resume after a miss. Keep the fallback table off the reply path.
-define private !(%Limit)%Invocation @thread.run(&ref %Thread ~t,
-		&ref i64 ~remaining, &ref %BlockPrices ~prices) {
-	; Debit one attempt even for a failed fetch or charge.
-	&while icmp ne i64 ~remaining, 0 {
-		~remaining = sub i64 ~remaining, 1
-		~reason: %Reason = &Reason::Panic
-		; Bind before fetching a warm block or preparing a new one.
-		@thread.mode(~t)
-		; Only validated PCs can reach the handler table.
-		&if %first = @thread.fetch(~t/program[0], ~t/machine/pc, ~t/table) {
-			; The public attempt already covers any interior charge.
-			&if %start = @thread.start(~t/machine, ~t/table, %first) {
-				~reason = @thread.dispatch(~t, %start, ~remaining)
-				~remaining = ~t/remaining
-			; An unpaid suffix retains the requested PC.
-			} &else {
-				~reason = &Reason::OutOfGas
-			}
-		; On invalid entry or insufficient capacity, return the attempt
-		; to the checked interpreter with the existing block prices.
-		} &else {
-			~remaining = add i64 ~remaining, 1
-			~t/checked = true
-			~t/table/fallback[0] = true
-			%checked = &try @thread.fallback(~t, ~remaining, ~prices)
-			&ret %checked
-		}
-		; Normalize terminal results once at the public invocation boundary.
-		&if %exit = @machine.finish(~t/machine, @step.result(~reason, ~t/detail)) { &ret %exit }
-	}
-	&ret(failure) &Limit::Steps
 }
 
 ; A manual caller sees the causing PC and ID. Automatic replies may
@@ -1526,11 +1372,6 @@ define private %Target @thread.host(&ref %Thread ~t, %Target %pos) {
 	~t/cause = add i32 %pos, 1
 	~t/reason = &Reason::Host
 	ret i32 &Dispatch::Exit
-}
-
-; Unlikely has no architectural effect after charging.
-define private %Target @thread.unlikely(&ref %Thread ~t, %Target %pos) {
-	&ret add i32 %pos, 1
 }
 
 ; Reassemble both halves of a wide literal.
@@ -2214,7 +2055,7 @@ define private %Target @thread.control(&ref %Thread ~t, %Target %pos) {
 	unreachable
 }
 
-; Commit the immediate before a checked static transfer, even at a budget stop.
+; Commit the immediate before a checked static transfer, even on a capacity miss.
 define private %Target @thread.write.jump(&ref %Thread ~t, %Target %pos) {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = sext i32 %s[0]/a1 to i64
@@ -2222,15 +2063,12 @@ define private %Target @thread.write.jump(&ref %Thread ~t, %Target %pos) {
 }
 
 ; Both indirect handlers decode the live address and return a debit
-; index or an interrupt. Only the bounded caller supplies the attempt gate.
-define private %Target @thread.transfer(&ref %Thread ~t, i32 %pc, i32 %address, i1 %canPrepare) {
+; index or an interrupt.
+define private %Target @thread.transfer(&ref %Thread ~t, i32 %pc, i32 %address) {
 	; A legal target can already have a stable offset in the exact PC map.
 	&if %dest = @control.destination(~t/program[0], %address) {
-		; Never prepare the successor on the last attempted instruction.
-		&if %canPrepare {
-			; Warm hits check the legal bit. Cold hits prepare the whole block.
-			&if %header = @thread.target(~t/program[0], %dest, ~t/table) { &ret %header }
-		}
+		; Warm hits check the legal bit. Cold hits prepare the whole block.
+		&if %header = @thread.target(~t/program[0], %dest, ~t/table) { &ret %header }
 		; Distinguish a valid pause or full arena from a malformed target.
 		&if @program.block(~t/program[0], %dest) { &ret @thread.pause(~t, %dest) }
 		~t/reason = &Reason::Panic
@@ -2248,8 +2086,7 @@ define private %Target @thread.indirect(&ref %Thread ~t, %Target %pos) {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%sum = add i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)], &(sext i32 %s[0]/a2 to i64)
 	%address = trunc i64 %sum to i32
-	%more = @thread.has.next(~t)
-	&ret @thread.transfer(~t, %s[0]/a0, %address, %more)
+	&ret @thread.transfer(~t, %s[0]/a0, %address)
 }
 
 ; Compute B + Y before writing A, including when the transfer halts or panics.
@@ -2260,8 +2097,7 @@ define private %Target @thread.write.indirect(&ref %Thread ~t, %Target %pos) {
 	%sum = add i64 ~t/machine/regs[%base], &(sext i32 %s[0]/a3 to i64)
 	%address = trunc i64 %sum to i32
 	~t/machine/regs[%dst] = sext i32 %s[0]/a2 to i64
-	%more = @thread.has.next(~t)
-	&ret @thread.transfer(~t, %s[0]/a0, %address, %more)
+	&ret @thread.transfer(~t, %s[0]/a0, %address)
 }
 
 ; Advance to the adjacent charge without reading a target.
@@ -2382,21 +2218,9 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 	&ret add i32 %pos, 1
 }
 
-; Each additional original instruction needs its own bounded attempt.
-define private i1 @thread.take(&ref %Thread ~t) alwaysinline {
-	; Gas-only execution already paid for the whole block.
-	&if ~t/table/gasOnly { &ret true }
-	; Leave the paid successor for the ordinary stop path.
-	&if icmp eq i64 ~t/remaining, 0 { &ret false }
-	~t/remaining = sub i64 ~t/remaining, 1
-	&ret true
-}
-
 ; The sum is already committed. Run the prebound load at its own index
 ; so faults preserve that sum and retry only the original load.
-define private %Target @thread.take.load(&ref %Thread ~t, %Target %load) alwaysinline {
-	; The final bounded attempt may have paid only for the addition.
-	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %load }
+define private %Target @thread.load.prepared(&ref %Thread ~t, %Target %load) alwaysinline {
 	%fn = ~t/table/handlers[&(zext i32 %load to i64)]
 	&ret %fn(~t, %load)
 }
@@ -2404,13 +2228,13 @@ define private %Target @thread.take.load(&ref %Thread ~t, %Target %load) alwaysi
 ; Commit the sign-extended word sum before attempting the load.
 define private %Target @thread.indexed.word(&ref %Thread ~t, %Target %pos) {
 	%load = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 190)
-	&ret call i32 @thread.take.load(ptr &addr(~t), i32 %load)
+	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
 
 ; Keep the full sum even when memory addressing wraps to 32 bits.
 define private %Target @thread.indexed.full(&ref %Thread ~t, %Target %pos) {
 	%load = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 200)
-	&ret call i32 @thread.take.load(ptr &addr(~t), i32 %load)
+	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
 }
 
 ; Evaluate the original equations in order. Entry at the second PC still
@@ -2426,8 +2250,6 @@ define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
 		; All other first equations have two operands.
 		~second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
 	}
-	; Both equations remain independently observable.
-	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret ~second }
 	%right = trunc i32 &(lshr i32 %tags, 8) to i8
 	&ret call i32 @thread.binary(ptr &addr(~t), i32 ~second, i8 %right)
 }
@@ -2436,11 +2258,9 @@ define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
 ; second operands after the first write, including when both inputs alias.
 define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right, i1 %scaled) alwaysinline {
 	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
-	; A bounded stop must expose the shifted value even if overwritten next.
-	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %second }
 	%next = call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
-	; Only scaled handlers include the load and its own attempt check.
-	&if %scaled { &ret call i32 @thread.take.load(ptr &addr(~t), i32 %next) }
+	; Scaled handlers continue directly into the prepared load.
+	&if %scaled { &ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %next) }
 	&ret %next
 }
 
@@ -2490,8 +2310,6 @@ define private %Target @thread.clear.upper(&ref %Thread ~t, %Target %pos) {
 	%input = ~t/machine/regs[&(zext i32 %first[0]/a1 to i64)]
 	~t/machine/regs[&(zext i32 %first[0]/a0 to i64)] = shl i64 %input, 32
 	%second = add i32 %pos, 1
-	; Publish the cleared result only when the second shift is admitted.
-	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %second }
 	%dst = ~t/table/hot[&(zext i32 %second to i64)]/a0
 	~t/machine/regs[&(zext i32 %dst to i64)] = and i64 %input, 4294967295
 	&ret add i32 %second, 1
