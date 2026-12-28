@@ -4,7 +4,7 @@
 ; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
 ; The caller exclusively owns the machine, RAM pool and remaining step count.
 &import <lib:slice> { %Slice, @slice.sub }
-&import <rx-pvm:regions> { @llvm.memset.p0.i64 }
+&import <rx-pvm:regions> { @llvm.memset.p0.i64, @regions.load }
 &import <rx-pvm:machine> {
 	%Machine, %Reason, %Step, %Invocation, %Limit, @step.result, @machine.finish,
 	&Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
@@ -1393,6 +1393,49 @@ define private %Target @thread.fault(&ref %Thread ~t, %Target %pos, %Step %acces
 	ret i32 &Dispatch::Exit
 }
 
+; Complete a nonresident load or report the original fault before writeback.
+define private %Target @thread.load.miss(&ref %Thread ~t, %Target %pos, i64 %addr,
+		i64 %a, i64 %width, i1 %signed) noinline cold {
+	~value: i64 = 0
+	%s = @regions.load(~t/ram[0]/regions[0], %addr, %width, ~value)
+	; Keep the destination intact on every failed read.
+	&if icmp ne i8 %s/reason, &Reason::Continue { &ret @thread.fault(~t, %pos, %s) }
+	~t/machine/regs[%a] = @scalar.extend(~value, %width, %signed)
+	&ret add i32 %pos, 1
+}
+
+; Only checked growth and fault paths need a temporary store buffer.
+define private %Target @thread.store.miss(&ref %Thread ~t, %Target %pos, i64 %addr,
+		i64 %width, i64 %value) noinline cold {
+	%s = @memory.store.region(~t/ram[0]/regions[0], %addr, %width, %value)
+	; A failed preflight publishes no bytes.
+	&if icmp ne i8 %s/reason, &Reason::Continue { &ret @thread.fault(~t, %pos, %s) }
+	&ret add i32 %pos, 1
+}
+
+; Complete a resident scalar in the handler. A miss returns its own target.
+define private %Target @thread.region(&ref %Thread ~t, %Target %pos, %Scalar %f, i64 %a) alwaysinline {
+	%addr = and i64 %f/addr, 4294967295
+	%r = ~t/ram[0]/regions
+	; Direct loads include complete fields in the immutable RO image.
+	&if %f/load {
+		; Both the start and the last byte must be readable.
+		&if %src = @memory.readable(%r[0], %addr, %f/width) {
+			~value: i64
+			@memory.load.field(%src, %f/width, ~value)
+			~t/machine/regs[%a] = @scalar.extend(~value, %f/width, %f/signed)
+			&ret add i32 %pos, 1
+		}
+		&ret call i32 @thread.load.miss(ptr &addr(~t), i32 %pos, i64 %addr, i64 %a, i64 %f/width, i1 %f/signed)
+	}
+	; A direct store requires a fully resident writable field.
+	&if %dst = @memory.resident(%r[0], %addr, %f/width) {
+		@memory.store.field(%dst, %f/width, %f/value)
+		&ret add i32 %pos, 1
+	}
+	&ret call i32 @thread.store.miss(ptr &addr(~t), i32 %pos, i64 %addr, i64 %f/width, i64 %f/value)
+}
+
 ; Each wrapper fixes the scalar opcode and RAM mode. Resolve the causing
 ; byte PC only if the checked memory operation reports a failure.
 define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1 %standard) alwaysinline {
@@ -1404,10 +1447,13 @@ define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1
 	%offset = select i1 %ind, i32 %s[0]/a3, i32 %s[0]/a2
 	%x = select i1 %abs, i32 %s[0]/a1, i32 %offset
 	%y = select i1 %abs, i32 %s[0]/a2, i32 %s[0]/a3
-	%a = trunc i32 %s[0]/a1 to i8
-	%b = trunc i32 %s[0]/a2 to i8
-	%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr &addr(~t/machine),
-		i8 &(trunc i64 %op to i8), i8 %a, i8 %b, i64 &(sext i32 %x to i64), i64 &(sext i32 %y to i64), i1 %standard)
+	%a = zext i32 %s[0]/a1 to i64
+	%b = zext i32 %s[0]/a2 to i64
+	%f = call %Scalar @scalar.field(ptr &addr(~t/machine), i8 &(trunc i64 %op to i8), i64 %a, i64 %b,
+		i64 &(sext i32 %x to i64), i64 &(sext i32 %y to i64))
+	; Standard handlers complete both direct hits and checked misses.
+	&if %standard { &ret call i32 @thread.region(ptr &addr(~t), i32 %pos, %Scalar %f, i64 %a) }
+	%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr &addr(~t/machine), %Scalar %f, i64 %a, i1 false)
 	; Restore the causing PC before reporting a fault or panic.
 	&if icmp ne i8 %access/reason, &Reason::Continue {
 		&ret @thread.fault(~t, %pos, %access)
