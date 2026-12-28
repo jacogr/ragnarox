@@ -125,6 +125,7 @@ def inspect(mode, folder, example, out, scratch, clang_flags=(), *, memory=False
         for op in ("load", "store"):
             helper = ("<polkavm::interpreter::DynamicMemory as polkavm::interpreter::Memory>"
                       f"::{op}_impl::<u64, false>")
+            # An inlined operation can leave no separate helper symbol.
             if helper in table:
                 rust.add(helper)
     # Find release paths by name regardless of their order in the final link.

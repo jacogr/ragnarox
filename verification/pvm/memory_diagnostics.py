@@ -30,7 +30,9 @@ def prefix(binary, folder):
         try:
             # Preserve the three preceding workloads and their alternating pair order.
             for case in guests.CASES[:4]:
+                # Read one cold pair, two warmups and ten reused pairs.
                 for i in range(13):
+                    # The driver starts with Ragnaröx and reverses the order each sample.
                     for engine in ENGINES[::1 if i % 2 == 0 else -1]:
                         label, name, index, cpu, wall = child.stdout.readline().strip().split(",")
                         # A short, reordered or invalid prefix cannot supply a cold sample.
@@ -57,6 +59,7 @@ def variants(path):
     rows = []
     # Keep one page pair mapped even for a single iteration.
     for n in COUNTS:
+        # Two aligned addresses flank an unaligned word on the same page.
         for offset in OFFSETS:
             row = base.copy()
             row[0] = f"memory-{n}-{offset}"
@@ -111,6 +114,7 @@ def main():
     out.mkdir()
     # These are the only two input blobs consumed by the checked prefix.
     for name in ("minimal.polkavm", "memset.polkavm"):
+        # Fresh processes reopen the files after the original suite checked them.
         if digest(folder / "guests" / name) != guests.BLOBS[f"pvm-guests/{name}"]:
             raise ValueError(f"{name} changed after measurement")
     guest = [prefix(binary, folder / "guests") for _ in range(ROUNDS)]
@@ -131,6 +135,7 @@ def main():
     for e in ENGINES:
         times = {case: medians(rounds, e, case) for case in cases}
         fits = {}
+        # Pooling offsets would mix alignment effects into the iteration cost.
         for offset in OFFSETS:
             values = [times[f"memory-{n}-{offset}"]["reused_ns"] for n in COUNTS]
             slope, intercept = statistics.linear_regression(COUNTS, values)
