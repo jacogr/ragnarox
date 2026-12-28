@@ -1,0 +1,206 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:interpreter> {
+	%Prepared, @prepared.init, @prepared.init.with_map, @prepared.enable.pairs,
+	@prepared.run, @prepared.run.gas, @interpreter.run
+}
+&import <rx-pvm:machine> { %Machine, %Invocation, @machine.init, &Limit::Steps, &Reason::Halt }
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:program> { %Program, @program.validate }
+
+@pairs.owner = private global %Prepared zeroinitializer
+
+; Compare the checked runner at every boundary, including the remaining budget.
+; Gas-only cases use terminating programs and a sufficient oracle attempt limit.
+define private i1 @compare.pair(%Program %p, %Machine %seed, i64 %limit, i1 %gasOnly) {
+	~s: ptr(%Prepared) = @pairs.owner
+	~ram: %Memory = zeroinitializer
+	~oracle: %Machine = %seed
+	~actual: %Machine = %seed
+	~left: i64 = %limit
+	~budget: i64 = %limit
+	; Terminal and suspended calls must agree on every observable field.
+	&if %exit = @interpreter.run(%p, ~oracle, ~ram, ~left) {
+		~got: %Invocation
+		; Gas-only dispatch consumes no caller attempts.
+		&if %gasOnly {
+			~got = @prepared.run.gas(~s[0], ~actual, ~ram)
+		} &else {
+			; The bounded call must also reach this interrupt.
+			&if %result = @prepared.run(~s[0], ~actual, ~ram, ~budget) {
+				~got = %result
+			} &else %err {
+				; An early stop would drop the interrupt.
+				&ret false
+			}
+		}
+		&try icmp eq i8 ~got/reason, %exit/reason
+		&try icmp eq i64 ~got/detail, %exit/detail
+		&try icmp eq i64 ~got/gas, %exit/gas
+		&try icmp eq i64 ~got/pc, %exit/pc
+		&try icmp eq i1 ~got/charged, %exit/charged
+	} &else %limitHit {
+		; Only bounded cases may stop between the two original instructions.
+		&try icmp eq i1 %gasOnly, false
+		&try(failure = &Limit::Steps) @prepared.run(~s[0], ~actual, ~ram, ~budget)
+	}
+	; Every bounded stop must leave the same number of attempts unused.
+	&if !%gasOnly { &try icmp eq i64 ~budget, ~left }
+	&try icmp eq i64 ~actual/pc, ~oracle/pc
+	&try icmp eq i64 ~actual/gas, ~oracle/gas
+	&try icmp eq i1 ~actual/charged, ~oracle/charged
+	~i: i64 = 0
+	; Both writes and untouched registers are observable even on failure.
+	&while icmp ult i64 ~i, 13 {
+		&try icmp eq i64 ~actual/regs[~i], ~oracle/regs[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+&test "opt-in shift and add preserve both entries, all widths and operand orders" {
+	; The first writes r1. The second reads r1 and writes r3, then r0 halts.
+	~wire: [12 x i8] = c"\00\00\08\97\21\01\95\13\03\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~shifts: [18 x i8] = c"\8A\8B\8C\90\91\92\97\98\99\9B\9C\9D\C5\C6\C7\CF\D0\D1"
+	~adds: [8 x i8] = c"\83\8D\95\9A\BE\BF\C8\C9"
+	~s: ptr(%Prepared) = @pairs.owner
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[1] = -3
+	~seed/regs[2] = u0x8000000180000021
+	~seed/regs[3] = 91
+	~i: i64 = 0
+	; Each three-register shift aliases the first input with its destination.
+	&while icmp ult i64 ~i, 18 {
+		~wire[3] = ~shifts[~i]
+		~j: i64 = 0
+		; Register add and subtract consume the shifted value on the right.
+		&while icmp ult i64 ~j, 8 {
+			~wire[6] = ~adds[~j]
+			%p = &try @program.validate(%blob)
+			@prepared.init(~s[0], %p)
+			@prepared.enable.pairs(~s[0])
+			&try @compare.pair(%p, ~seed, 1, false)
+			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
+			&try icmp eq i32 ~s[0]/offsets[3], 3
+			&try @compare.pair(%p, ~seed, 2, false)
+			&try @compare.pair(%p, ~seed, 4, false)
+			&try @compare.pair(%p, ~seed, 4, true)
+			&try icmp ne i32 ~s[0]/cells[1]/a3, 0
+			&try icmp eq i64 ~s[0]/used, 4
+			&try icmp eq i1 ~s[0]/fallback, false
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+}
+
+&test "pair opt-in rebuilds a warm map and resumes the second operation with live inputs" {
+	; Both writes target r1. A direct entry must skip the shift.
+	%p = &try @program.validate(&s"\00\00\08\97\21\01\95\11\02\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	~words: [9 x i32]
+	&try @prepared.init.with_map(~s[0], %p, &(@slice.from(&addr(~words[0]), 9)))
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 21
+	&try @compare.pair(%p, ~m, 4, false)
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	@prepared.enable.pairs(~s[0])
+	&try icmp eq i64 ~s[0]/used, 0
+	~ram: %Memory = zeroinitializer
+	~left: i64 = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i64 ~m/regs[1], 42
+	&try icmp eq i64 ~m/pc, 3
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i32 ~words[3], 3
+	@prepared.enable.pairs(~s[0])
+	&try icmp eq i64 ~s[0]/used, 4
+	~m/regs[1] = 97
+	~m/gas = 0
+	~left = 2
+	%exit = &try @prepared.run(~s[0], ~m, ~ram, ~left)
+	&try icmp eq i8 %exit/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[1], 99
+	~m = @machine.init(3, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 13
+	&try @compare.pair(%p, ~m, 2, false)
+	&try @compare.pair(%p, ~m, 2, true)
+	~m/gas = 0
+	&try @compare.pair(%p, ~m, 2, true)
+	@prepared.init(~s[0], %p)
+	&try icmp eq i1 ~s[0]/pairs, false
+}
+
+&test "a following lazy predicate retains its own attempt and retries only its slot" {
+	; Equality after the pair selects the halt at PC ten. Otherwise trap at nine.
+	%p = &try @program.validate(&s"\00\00\0C\97\21\01\95\13\02\AA\34\04\00\32\00\49\06")
+	~s: ptr(%Prepared) = @pairs.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 5
+	~limit: i64 = 0
+	; Cover both arms, fresh binding, patched reuse and the capacity fallback.
+	&while icmp ule i64 ~limit, 5 {
+		@prepared.init(~s[0], %p)
+		@prepared.enable.pairs(~s[0])
+		~m/regs[4] = 12
+		&try @compare.pair(%p, ~m, ~limit, false)
+		~m/regs[4] = 13
+		&try @compare.pair(%p, ~m, ~limit, false)
+		~limit = add i64 ~limit, 1
+	}
+	&try @compare.pair(%p, ~m, 5, true)
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	~s[0]/used = 131068
+	&try @compare.pair(%p, ~m, 5, false)
+	&try icmp eq i1 ~s[0]/fallback, true
+	&try icmp eq i64 ~s[0]/used, 131068
+	&try icmp eq i1 ~s[0]/mapped, false
+}
+
+&test "pair preparation respects omitted markers and ignores matching immediate bits" {
+	; The marker separates the shift and add even in the gas-only layout.
+	%p = &try @program.validate(&s"\00\00\09\97\21\01\02\95\13\02\32\00\99\00")
+	~s: ptr(%Prepared) = @pairs.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%p, ~m, 5, true)
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	&try @compare.pair(%p, ~m, 5, false)
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	; The literal one in the add is not a read of r1.
+	%q = &try @program.validate(&s"\00\00\08\97\21\01\95\23\01\32\00\49")
+	@prepared.init(~s[0], %q)
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%q, ~m, 4, true)
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+}
+
+&test "reversed subtraction is not a shift and host entry never becomes a pair suffix" {
+	; Opcode 154 sits between the two full-width immediate shift groups.
+	%p = &try @program.validate(&s"\00\00\08\9A\21\01\95\13\02\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = 9
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%p, ~m, 4, true)
+	&try icmp eq i32 ~s[0]/cells[1]/a3, 0
+	; An ecalli after a legal pair must retain its own PC and attempt.
+	%q = &try @program.validate(&s"\00\00\0A\97\21\01\95\13\02\0A\05\32\00\49\01")
+	@prepared.init(~s[0], %q)
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%q, ~m, 2, false)
+	&try @compare.pair(%q, ~m, 3, false)
+	&try @compare.pair(%q, ~m, 4, true)
+}

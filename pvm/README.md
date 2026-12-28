@@ -614,10 +614,26 @@ payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-Each operation handler executes one guest instruction. Arithmetic and a
+By default each operation handler executes one guest instruction. Arithmetic and a
 following branch have separate slots and consume one attempt each. A pause
 between them preserves the block charge. Resuming at the branch reads the
 current registers. Direct entry at that PC pays for the containing block.
+
+Call `@prepared.enable.pairs(owner)` after either initializer to opt in
+for that binding. Rebinding restores the unfused default. A late opt-in
+invalidates published blocks and links. Repeating the call is harmless.
+The [census](../verification/pvm/pairs/README.md) fixes the eligible
+families. The first implementation pairs a shift with a dependent add or
+subtract, including immediate, reversed and register forms at both widths.
+
+Preparation scans a complete unpublished block from the left. Both PCs
+and both argument records remain in place. The first handler receives
+the two opcode bytes in its fourth argument word and evaluates the shared
+register equations in order. A caller entering the second operation sees
+its original handler. A final bounded attempt commits only the first
+effect and resumes at the paid second PC. No pair spans a marker, host
+call, memory access or control transfer. Neither the block charge nor the
+arena capacity changes.
 
 On a miss, prepare the containing basic block from its first instruction
 through its terminator. A host call stays in that block. Publish the
