@@ -755,6 +755,46 @@ Values below 131,071 index the arena. The all-ones value (0xffffffff)
 returns the interrupt recorded in the frame. Public PCs and gas remain
 64-bit.
 
+### Experimental prepared handlers
+
+The following flags are off by default. Each requires `-Dpvm_fusion`.
+They can be combined with each other and with either memory pair below.
+Preparation selects handlers once per block. Switching memory backends
+rebinds the memory handlers, including the original suffix instructions.
+
+| Extra define | Eligible instructions |
+| --- | --- |
+| `-Dpvm_fusion_forward` | An address calculation or scaled load where the add reads the shift result exactly once and overwrites it. |
+| `-Dpvm_fusion_load_post` | An indirect load leaving its base intact, then a full-width immediate add reading and writing that base. |
+| `-Dpvm_fusion_add_load` | A full-width immediate add followed by an indirect load through the sum. |
+| `-Dpvm_fusion_logic` | Two AND, XOR or OR instructions, each register or immediate, where exactly one source of the second reads the first result. |
+
+The earliest eligible start takes priority. For example, in an immediate
+add, dependent load and base update, the add and load combine first.
+With only the post-increment experiment enabled, the load and update
+can combine instead. A preceding scaled or indexed match can likewise
+claim a load before a post-increment or memory pair. All interior PCs
+retain their original handlers and block pricing.
+
+Forwarding specializes the existing address rules. It keeps both width
+conversions and publishes just the sum, including before a faulting
+scaled load. Dispatch width stays the same.
+
+The post-increment load adapts [Singh et al., Table I](https://doi.org/10.1109/MICRO56248.2022.00026)
+and [CORE-V post-increment loads](https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html).
+The signed stride is independent of the load displacement and width.
+A failed load leaves the pointer unchanged. For an add followed by a
+load, only the effective address wraps to 32 bits. A fault exposes the
+full 64-bit sum and retries at the paid load PC even when the load
+would overwrite that sum. Both rules support all seven indirect forms.
+
+Logic pairs follow the [register operations](registers.xlls). They
+preserve the intermediate when the second destination differs. For
+two immediate operations writing the same destination, preparation
+evaluates the composition on zero and all ones. These two outputs
+describe each bit independently, including sign extension. When
+possible a single AND, OR, XOR or constant produces the result.
+
 ### Experimental memory pairs
 
 With `-Dpvm_fusion`, add `-Dpvm_fusion_load_pair` for two indirect 64-bit
@@ -781,8 +821,8 @@ the second access. A second fault preserves the first result and resumes
 at the second PC with the block already paid.
 
 After `make setup`, run the focused tests from the repository root.
-The native wrapper supplies `-Dpvm_fusion`. Omit either experiment flag
-to test the other alone. Repeat with `-O0` for the unoptimized build.
+The native wrapper supplies `-Dpvm_fusion`. Add any flags from the table above or omit
+either memory flag to test a subset. Repeat with `-O0` for the unoptimized build.
 
 ```sh
 tools/native-xllc test tests/pvm/pairs.xlls -O3 \
