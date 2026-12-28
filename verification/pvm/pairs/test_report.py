@@ -27,6 +27,20 @@ class CensusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.analyze(header, rows, [])
 
+    def test_conditional_overwrite(self):
+        """A conditional move can retain the literal consumed by the final jump."""
+        # Compare both select tables with an unconditional update of the same register.
+        for op, desc, d, family, retained in ((147, 33, 0, "select", 1), (148, 33, 0, "select", 1),
+                                             (218, 33, 1, "select", 1), (219, 33, 1, "select", 1),
+                                             (131, 17, 0, "add", 0)):
+            code = bytes([51, 1, op, desc, 1, 50, 1])
+            rows = [(0, 2, 51, 1, 0, 0, 0, 1, 0), (2, 5, op, 1, desc >> 4, d, 0, 1, 1),
+                    (5, 7, 50, 1, 0, 0, 1, 1, 1)]
+            _, case = report.analyze(["live", "1", "0", "000007" + code.hex() + "25"], rows, [])
+            pair = case["pairs"][f"51+{op}"]
+            self.assertEqual((pair["raw"], pair["waw"], pair["first_live"]), (1, 1, retained))
+            self.assertEqual(case["families"]["constant+" + family]["first_live"], retained)
+
     def test_effects(self):
         """Include retained destinations and conditional aliases in both tables."""
         self.assertEqual(report.effects(147, 1, 2, 0), (6, 2))

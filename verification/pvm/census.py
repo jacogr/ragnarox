@@ -63,6 +63,7 @@ def build(tmp, example):
                        '    if std::env::args().nth(1).as_deref() == Some("--holdout") { heldout(); return; }')
         text += "\n" + (ROOT / "heldout.rs").read_text()
     else:
+        # Synthetic rows already carry independent register and memory oracles.
         text = replace(text, 'println!("{},{},{},{},{}", engine, c.name, sample, cpu, wall);',
                        'let _ = (cpu, wall); census_finish(c.name, &c.wire);')
     path.write_text(text + "\n" + (ROOT / "count.rs").read_text())
@@ -106,6 +107,7 @@ def main():
             commands.append((build(tmp, "guests"), ["--holdout"]))
             expected = heldout.prepare(tmp, CARGO, heldout.REVISION)
         else:
+            # Keep both original suites together for the training vote.
             commands.append((build(tmp, "perf"), ["rx"]))
             commands.append((build(tmp, "guests"), []))
             guests.prepare(tmp, CARGO, heldout.REVISION)

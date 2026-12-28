@@ -35,8 +35,8 @@ pub extern "C" fn census_hit(pc: u64, debit: u64, retry: u64) {
         // Lazy branch binding repeats a slot before executing the predicate.
         if retry != 0 {
             t.retries += 1;
-        // A charge separates blocks regardless of the following byte PC.
         } else if debit != 0 {
+            // A charge separates blocks regardless of the following byte PC.
             t.debits += 1;
             t.next = None;
         } else {

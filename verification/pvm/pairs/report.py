@@ -70,6 +70,7 @@ def traces(path):
                     yield header, rows
                 header, rows = line.split()[1:], []
             else:
+                # Preserve decoder order for sequential edges and packing.
                 rows.append(tuple(map(int, line.split())))
     # The last case has no following header.
     if header:
@@ -138,17 +139,20 @@ def analyze(header, rows, selected):
         r2, w2 = masks[i]
         edge = second[8]
         key = f"{x}+{y}"
+        # Selects and host replies may retain an old destination despite a possible write.
+        killed = 0 if y == 10 or y in CLASSES["select"] else w2
+        first_live = bool(w1 & ~killed & live[i])
         stats = pairs[key]
         stats.update(static=1, executed=edge, raw=bool(w1 & r2), war=bool(r1 & w2),
                      waw=bool(w1 & w2), alias=bool((r1 & w1) | (r2 & w2)),
-                     first_live=bool(w1 & ~w2 & live[i]), second_live=bool(w2 & live[i]))
+                     first_live=first_live, second_live=bool(w2 & live[i]))
         # Exclude independent neighbors and any instruction capable of an interrupt.
         if x not in GROUP or y not in GROUP or not w1 & r2:
             prior = None
             continue
         family = f"{GROUP[x]}+{GROUP[y]}"
         count = families[family]
-        count.update(static=1, executed=edge, waw=bool(w1 & w2), first_live=bool(w1 & ~w2 & live[i]))
+        count.update(static=1, executed=edge, waw=bool(w1 & w2), first_live=first_live)
         # A pair may compete with the previous candidate for its first slot.
         if prior:
             conflicts[f"{prior} / {family}"] += 1
@@ -239,6 +243,7 @@ def publish(out, expected, revision, frozen=None):
         data["selected"] = frozen["selected"]
         data["corpus"] = heldout.DIGEST
     else:
+        # Only the training corpus determines eligibility and order.
         ranking = rank(collect([]))
         data["ranking"] = ranking
         data["selected"] = [r["family"] for r in ranking if r["breadth"] >= 2][:3]

@@ -47,7 +47,7 @@ read-after-write, write-after-read and write-after-write dependencies.
 Alias counts include a destination used as its own input. Conditional moves
 read their old destination. Liveness is conservative within a block, with
 all registers observable on exit, interruption or fault. The first result
-counts as live past the second when its register survives that write and is
+counts as live past the second when its register may survive that write and is
 live afterward. Both effects must be preserved even when liveness suggests
 a value could be discarded. A bounded stop or interior entry can expose it.
 
