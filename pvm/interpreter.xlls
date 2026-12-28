@@ -1027,6 +1027,16 @@ define private i1 @pair.add(i8 %op) {
 	&ret or i1 &(icmp ult i8 &(sub i8 %op, 190), 2), &(icmp ult i8 &(sub i8 %op, 200), 2)
 }
 
+; Bitwise equations include byte reversal and complemented register inputs.
+define private i1 @pair.bits(i8 %op) {
+	; Byte reversal is the only unary member.
+	&if icmp eq i8 %op, 110 { &ret true }
+	; Immediate AND, XOR and OR occupy consecutive opcodes.
+	&if icmp ult i8 &(sub i8 %op, 132), 3 { &ret true }
+	; Include both ordinary and complemented register equations.
+	&ret or i1 &(icmp ult i8 &(sub i8 %op, 210), 3), &(icmp ult i8 &(sub i8 %op, 224), 3)
+}
+
 ; Both original slots retain their operands. Only the first gets a new
 ; handler and two equation tags in its otherwise unused fourth word.
 define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
@@ -1037,9 +1047,15 @@ define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
 	&if icmp ne i32 ~table/entries[%i]/next, %next { &ret false }
 	%left = ~p/frame/code/data[&(zext i32 %pc to i64)]
 	%right = ~p/frame/code/data[&(zext i32 %next to i64)]
-	; Match the frozen shift followed by addition family only during preparation.
-	&try @pair.shift(%left)
-	&try @pair.add(%right)
+	%shift = @pair.shift(%left)
+	; A shift may consume either a shift or a bitwise result.
+	&if @pair.shift(%right) {
+		&try or i1 %shift, &(@pair.bits(%left))
+	} &else {
+		; Only a shift may feed an addition or subtraction.
+		&try %shift
+		&try @pair.add(%right)
+	}
 	%dst = ~table/hot[%i]/a0
 	; The third word is a source register only in three-register equations.
 	%rhs = and i1 &(icmp uge i8 %right, 190), &(icmp eq i32 %dst, ~table/hot[%j]/a2)
@@ -2300,16 +2316,24 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 ; uses its ordinary single handler and reads the then-current registers.
 define private %Target @thread.pair(&ref %Thread ~t, %Target %pos) {
 	%tags = ~t/table/hot[&(zext i32 %pos to i64)]/a3
-	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 &(trunc i32 %tags to i8))
+	%left = trunc i32 %tags to i8
+	~second: %Target
+	; Byte reversal reads a single register.
+	&if icmp eq i8 %left, 110 {
+		~second = @thread.reverse(~t, %pos)
+	} &else {
+		; All other first equations have two operands.
+		~second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
+	}
 	; Bounded dispatch already admitted the first attempt. Returning the
 	; second index lets its normal stop path save the exact paid retry PC.
 	&if icmp eq i1 ~t/table/gasOnly, false {
 		; Avoid a second write when only the first attempt was available.
-		&if icmp eq i64 ~t/remaining, 0 { &ret %second }
+		&if icmp eq i64 ~t/remaining, 0 { &ret ~second }
 		~t/remaining = sub i64 ~t/remaining, 1
 	}
 	%right = trunc i32 &(lshr i32 %tags, 8) to i8
-	&ret call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
+	&ret call i32 @thread.binary(ptr &addr(~t), i32 ~second, i8 %right)
 }
 
 ; Specialize immediate 32-bit addition.

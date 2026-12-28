@@ -623,8 +623,10 @@ Call `@prepared.enable.pairs(owner)` after either initializer to opt in
 for that binding. Rebinding restores the unfused default. A late opt-in
 invalidates published blocks and links. Repeating the call is harmless.
 The [census](../verification/pvm/pairs/README.md) fixes the eligible
-families. The first implementation pairs a shift with a dependent add or
-subtract, including immediate, reversed and register forms at both widths.
+families. A shift may feed an add, subtract or another shift. A bitwise
+operation, including byte reversal, may feed a shift. In every case the
+second instruction must read the register written by the first. Both
+widths and immediate, reversed and register forms are eligible.
 
 Preparation scans a complete unpublished block from the left. Both PCs
 and both argument records remain in place. The first handler receives
