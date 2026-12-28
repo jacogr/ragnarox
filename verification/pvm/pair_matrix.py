@@ -1,0 +1,391 @@
+# Copyright (c) 2026 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Matched baseline, current and opt-in interpreter passes on one master runner."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from contextlib import chdir
+from pathlib import Path
+
+import bench
+import guests
+import levels
+import linked
+from doom_init import POLKAVM
+
+BASE = "7edad9300ee3eb8414bafd52db0f21fc8c11391a"
+ROOT = Path.cwd()
+OUT = ROOT / "build/verification/pvm/pairs"
+COMPILER = ROOT / "build/xllc"
+ARMS = ("baseline", "current", "pairs")
+BRIDGES = (("perf", "perf"), ("guest", "guests"))
+
+
+def replace(path, old, new, count=1):
+    """Stop when a source change invalidates a diagnostic insertion point."""
+    source = path.read_text()
+    # A moved or duplicated hook would silently change the measured boundary.
+    if source.count(old) != count:
+        raise ValueError(f"{path}: expected {count} occurrences of {old!r}")
+    path.write_text(source.replace(old, new))
+
+
+def stage(folder, arm, revision):
+    """Use immutable interpreter sources and the common locked measurement drivers."""
+    folder.mkdir()
+    (folder / "build").mkdir()
+    (folder / "build/xllc").symlink_to(COMPILER)
+    archive = subprocess.check_output(["git", "archive", revision, "pvm", "codecs"])
+    subprocess.run(["tar", "-xf", "-"], cwd=folder, input=archive, check=True)
+    (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+    here = folder / bench.HERE
+    shutil.copytree(bench.HERE, here, ignore=shutil.ignore_patterns("__pycache__"))
+    # Only the opt-in arm enables pairs, once per successful owner binding.
+    if arm == "pairs":
+        # Both bridges own independent prepared state and become ready after initialization.
+        for stem, owner in (("perf", "~s[0]"), ("guest", "~g[0]")):
+            path = here / f"{stem}.xlls"
+            marker = "&import <rx-pvm:interpreter> { %Prepared, "
+            replace(path, marker, marker + "@prepared.enable.pairs, ")
+            ready = f"\t\t{owner}/ready = true"
+            replace(path, ready, f"\t\t@prepared.enable.pairs({owner}/prepared)\n{ready}")
+    (folder / "target").symlink_to(OUT / "target", target_is_directory=True)
+
+
+def instrument(folder):
+    """Modify a disposable copy only after collecting its uninstrumented measurements."""
+    path = folder / "pvm/interpreter.xlls"
+    entry = "define private i1 @thread.prepare("
+    declarations = ("declare void @pair_begin()\ndeclare void @pair_publish()\n"
+                    "declare void @pair_dispatch()\n\n")
+    replace(path, entry, declarations + entry)
+    begin = "\t%header = ~table/used"
+    replace(path, begin, "\tcall void @pair_begin()\n" + begin)
+    end = "\t~table/used = ~cell"
+    replace(path, end, end + "\n\tcall void @pair_publish()")
+    fetch = "\t\t%fn = ~t/table/handlers[&(zext i32 ~index to i64)]"
+    replace(path, fetch, "\t\tcall void @pair_dispatch()\n" + fetch, 2)
+    here = folder / bench.HERE
+    # Replay admission and one retained invocation for each input.
+    for _, example in BRIDGES:
+        source = here / f"reference/examples/{example}.rs"
+        replace(source, "for sample in 0..13", "for sample in 0..2")
+        # Keep the independent expected state and the original post-call checks.
+        if example == "guests":
+            replace(source, "for rx in [sample % 2 == 0, sample % 2 != 0]", "for rx in [true]")
+            output = 'println!("{engine},{},{sample},{elapsed},{wall}", c.name);'
+        else:
+            # Synthetic programs use the register and memory oracle from the fixture.
+            output = 'println!("{},{},{},{},{}", engine, c.name, sample, cpu, wall);'
+        replace(source, output, "report_pair(c.name, sample);")
+        with source.open("a") as stream:
+            stream.write("\n" + (ROOT / bench.HERE / "pairs/probe.rs").read_text())
+
+
+def parse(lines, cases):
+    """Reject missing cases, unordered invocations and incomplete preparation."""
+    # Each input must contribute exactly two records before indexing.
+    if len(lines) != 2 * len(cases):
+        raise ValueError("incomplete diagnostic stream")
+    result = {}
+    # Preserve fixture order so a duplicate cannot replace a missing program.
+    for i, case in enumerate(cases):
+        calls = []
+        # Check the cold index and reuse index even when both call counts agree.
+        for j in range(2):
+            name, sample, dispatches, blocks, ns = lines[2 * i + j].split(",")
+            # Every successful program dispatches at least once.
+            if (name, sample) != (case, str(j)) or int(dispatches) <= 0 or int(ns) < 0:
+                raise ValueError(f"invalid diagnostic for {case}")
+            # Only cold admission should compile new blocks for identical inputs.
+            if (j == 0 and int(blocks) <= 0) or (j == 1 and (int(blocks) or int(ns))):
+                raise ValueError(f"unexpected block publication for {case}")
+            calls.append(dict(dispatches=int(dispatches), blocks=int(blocks), prepare_ns=int(ns)))
+        result[case] = calls
+    return result
+
+
+def diagnose(folder, data):
+    """Count actual handler calls in a separate cold and first-reuse replay."""
+    instrument(folder)
+    here = folder / bench.HERE
+    adapter = "mode.xlls" if data["rx_mode"] == "bounded" else "gas-only.xlls"
+    # The staged driver already imports the bounded adapter by default.
+    if adapter != "mode.xlls":
+        shutil.copyfile(here / adapter, here / "mode.xlls")
+    target = data.get("target", {}).get("rust_cpu", "")
+    env = dict(os.environ, XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
+               CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
+    # Select the identical Rust ISA in the isolated diagnostic build.
+    if target:
+        env["RUSTFLAGS"] = f"-C target-cpu={target}"
+    results = {}
+    # Relink both drivers with counters in separate objects after timing.
+    for stem, example in BRIDGES:
+        obj = folder / f"{stem}-probe.o"
+        subprocess.run([here / "bench_compiler.py", "build", here / f"{stem}.xlls",
+                        "-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                        "-I", "vendor/xllc-bindings/bindings/libc", "--emit=obj", "-O3", "-o", obj],
+                       cwd=folder, env=env, check=True)
+        args = ["cargo", "build", "--release", "--locked", "--example", example,
+                "--manifest-path", here / "reference/Cargo.toml"]
+        binary = OUT / "target/release/examples" / example
+        command, cwd, group = [binary, "rx"], folder, data
+        # The compiled driver also executes the independent reference oracle.
+        if example == "guests":
+            args.extend(["--features", "polkavm-linker"])
+            command, cwd, group = [binary], folder / "guests", data["guests"]
+        subprocess.run(args, env=dict(env, PVM_BRIDGE=str(obj)), cwd=folder, check=True)
+        lines = subprocess.check_output(command, cwd=cwd, text=True, timeout=3300).splitlines()
+        results.update(parse(lines, group["cases"]))
+    return results
+
+
+def equations(folder, stem, mode, target):
+    """Distinguish outer dispatch savings from switches inside an ALU handler."""
+    flags = linked.flags(target["march"]) if target else []
+    scratch = folder / f"inspect-{stem}"
+    scratch.mkdir()
+    with chdir(folder):
+        named = linked.companion(stem, mode, scratch, flags)
+    # Private symbols come from the same uninstrumented bridge with labels kept.
+    # A different text section invalidates all inferred handler sizes.
+    if linked.text_section(named, scratch) != linked.text_section(folder / f"{stem}.o", scratch):
+        raise ValueError(f"{stem}: generated text differs from measured bridge")
+    sizes = linked.symbols(named)
+    ir = bench.output(linked.LLVM / "clang", "-O3", *flags, "-S", "-emit-llvm",
+                      scratch / "bridge.ll", "-o", "-")
+    result = {}
+    # Compare the generic handler with ordinary constant-opcode shift and addition.
+    for name in ("thread.left", "thread.add", "thread.sum", "thread.pair"):
+        symbol = ".L" + name
+        # The frozen baseline predates the pair handler. Dead code may be omitted.
+        if name == "thread.pair" and symbol not in sizes and folder.name != "pairs":
+            continue
+        body, = re.findall(r"^define [^\n]*@" + re.escape(name) + r"\([^\n]*\n(.*?)^}", ir, re.M | re.S)
+        result[name] = dict(text_bytes=sizes[symbol][1], switches=body.count("switch i8 "),
+                            divisions=len(re.findall(r"\b[su](?:div|rem) i\d+", body)))
+    return result
+
+
+def first(folder, mode, revision):
+    """Use the ordinary benchmark process and preserve both measured executables."""
+    command = [sys.executable, "-c",
+               "import sys; sys.path.insert(0, 'verification/pvm'); import bench; from pathlib import Path; "
+               "bench.run(sys.argv[1], Path.cwd(), sys.argv[2])", mode, COMPILER]
+    env = dict(os.environ, CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
+    run = subprocess.run(command, cwd=folder, env=env, text=True, stderr=subprocess.PIPE)
+    # Surface the full compiler log on failure and discard partial output.
+    if run.returncode:
+        sys.stderr.write(run.stderr)
+        run.check_returncode()
+    data = json.loads((folder / "results.json").read_text())
+    data["variant"] = folder.name
+    data["passes"] = [list(ARMS), list(reversed(ARMS))]
+    data["interpreter_revision"] = revision
+    data["rustc_flags"] = levels.release(run.stderr, folder, data.get("target"))
+    data["size"] = {}
+    # The next Cargo build can overwrite both links in the shared target.
+    for stem, example in BRIDGES:
+        obj = folder / f"{stem}.o"
+        binary = folder / example if example == "perf" else folder / "guest-driver"
+        shutil.copy2(OUT / "target/release/examples" / example, binary)
+        data["size"][stem] = dict(handlers=equations(folder, stem, mode, data.get("target")),
+                                  object_text=len(linked.text_section(obj, folder)),
+                                  linked_text=len(linked.text_section(binary, folder)),
+                                  object_sha256=linked.digest(obj), binary_sha256=linked.digest(binary))
+    return data
+
+
+def mirror(folder, data):
+    """Repeat the measured links in reverse variant order, without rebuilding."""
+    # Verify both saved executables before starting the return pass.
+    for stem, example in BRIDGES:
+        binary = folder / example if example == "perf" else folder / "guest-driver"
+        # Changing even one link breaks the matched comparison.
+        if linked.digest(binary) != data["size"][stem]["binary_sha256"]:
+            raise ValueError(f"{example} changed before second pass")
+    # Reverse the synthetic starting engine while retaining equal first positions.
+    for i in range(bench.ROUNDS):
+        order = ["polkavm", "rx"] if i % 2 == 0 else ["rx", "polkavm"]
+        data["rounds"].append({e: bench.measure(folder / "perf", e, data["cases"]) for e in order})
+    lines = subprocess.check_output([folder / "guest-driver"], cwd=folder / "guests",
+                                    text=True, timeout=3300).splitlines()
+    data["guests"]["rounds"].append(guests.parse(lines))
+
+
+def validate(arms, mode):
+    """Require matching drivers, inputs, CPU, samples, limits and compiler settings."""
+    first_pass = arms["baseline"]
+    keys = ("revision", "arch", "cpu", "os", "run_id", "attempt", "compiler", "cargo",
+            "rust", "target", "lock", "polkavm", "fixture", "cases", "rx_attempt_limits")
+    target = bench.target_info(bench.X86_TARGET) if first_pass["arch"] == "x86_64" else None
+    # Only x86-64 uses explicit ISA and tuning flags.
+    if first_pass.get("target") != target or first_pass["arch"] not in ("x86_64", "aarch64"):
+        raise ValueError("unexpected architecture or ISA")
+    limits = None if mode == "gas-only" else dict(synthetic=2560128, compiled=10000000000)
+    # Check the public mode’s limits and immutable input even if all variants agree.
+    if first_pass["rx_attempt_limits"] != limits or first_pass["fixture"] != linked.digest(bench.FIXTURE):
+        raise ValueError("unexpected attempt limits or synthetic inputs")
+    # The reference dependency graph must match the measured checkout.
+    if first_pass["lock"] != linked.digest(bench.HERE / "reference/Cargo.lock"):
+        raise ValueError("unexpected lockfile")
+    # The fresh first build supplies release evidence for the shared dependency.
+    if "polkavm" not in first_pass["rustc_flags"] or first_pass["polkavm"] != POLKAVM:
+        raise ValueError("missing pinned release evidence")
+    # Bind each report to its intended variant and common measurement conditions.
+    for arm in ARMS:
+        data = arms[arm]
+        expected = BASE if arm == "baseline" else first_pass["revision"]
+        # The baseline uses the frozen archive while both current arms use the same revision.
+        if data["variant"] != arm or data["interpreter_revision"] != expected or data["dirty"] or data["optimization"] != "O3":
+            raise ValueError("unexpected source or optimization")
+        # Only Ragnaröx varies its instruction limit between jobs.
+        if data["rx_mode"] != mode or data["polkavm_mode"] != "gas-only":
+            raise ValueError("unexpected mode")
+        # Cross-run or cross-toolchain results cannot form a matched ratio.
+        if any(data.get(k) != first_pass.get(k) for k in keys):
+            raise ValueError("different comparison inputs")
+        # Check every guest asset and the order used to assign its samples.
+        if data["guests"]["assets"] != {**guests.BLOBS, **guests.DOOM} or data["guests"]["cases"] != guests.CASES:
+            raise ValueError("different guest inputs")
+        # Both groups need two complete passes at their own process counts.
+        for group, n in ((data, 2 * bench.ROUNDS), (data["guests"], 2)):
+            if len(group["rounds"]) != n or len(set(group["cases"])) != 11:
+                raise ValueError("incomplete matrix")
+            # Each process round contributes measurements from both engines.
+            for row in group["rounds"]:
+                if set(row) != {"rx", "polkavm"}:
+                    raise ValueError("missing engine")
+                # Require admission, two warmups and ten reuse calls for every case.
+                for samples in row.values():
+                    if list(samples) != group["cases"] or any(len(s) != 13 for s in samples.values()):
+                        raise ValueError("incomplete sample series")
+    clang, = {v["version"] for d in arms.values() for v in d["bridges"].values()}
+    return clang.splitlines()[0]
+
+
+def summary(arms, mode):
+    """Show every call boundary alongside the reference measured in that pass."""
+    clang = validate(arms, mode)
+    base, current, pairs = (arms[k] for k in ARMS)
+    # All variants follow the same program and publish the same blocks.
+    cases = base["cases"] + base["guests"]["cases"]
+    saved = 0
+    # Verify prepared coverage before comparing the two call boundaries.
+    for case in cases:
+        ordinary, fused = [d["diagnostics"][case] for d in (current, pairs)]
+        if len({ordinary[0]["blocks"], fused[0]["blocks"], base["diagnostics"][case][0]["blocks"]}) != 1:
+            raise ValueError(f"{case}: different prepared block counts")
+        # Pairing can only remove outer calls at either boundary.
+        for a, b in zip(ordinary, fused, strict=True):
+            if a["dispatches"] < b["dispatches"]:
+                raise ValueError(f"{case}: more outer dispatches with pairs")
+            saved += a["dispatches"] - b["dispatches"]
+    # A missing setter or stale link must not masquerade as an opt-in measurement.
+    if not saved:
+        raise ValueError("no observed pair dispatch savings")
+    lines = [f"## Ragnaröx {mode} on {base['arch']}", "", base["cpu"], "",
+             f"Baseline `{BASE}`, current and pairs `{current['revision']}`, PolkaVM `{POLKAVM}`.",
+             f"{base['compiler']}, {clang}, O3. {base['cargo']}, {base['rust']}, locked release.", ""]
+    # Only the x86-64 reports carry explicit target metadata.
+    if "target" in base:
+        lines.extend([bench.target_label(base["target"]), ""])
+    lines.extend(["Pass order is baseline, current, pairs, pairs, current, baseline.",
+                  "Synthetic cases have 12 processes per engine per variant. Compiled guests have two.",
+                  "Each process contributes one cold call and the median of calls 4–13 for reuse.",
+                  "Times are median elapsed microseconds. P/C divides pairs by current.",
+                  "Each PolkaVM column belongs to the preceding Ragnaröx variant.", "",
+                  "| Bridge | Variant | Object text bytes | Linked text bytes |",
+                  "|---|---|---:|---:|"])
+    # Group variants by bridge to expose changes in generated text.
+    for stem, _ in BRIDGES:
+        for arm in ARMS:
+            size = arms[arm]["size"][stem]
+            lines.append(f"| {stem} | {arm} | {size['object_text']} | {size['linked_text']} |")
+    lines.extend(["", "Static handler bytes and optimized IR operations. Switch sites and division or",
+                  "remainder sites include untaken paths. Dispatch counts below only cover the outer loop.", "",
+                  "| Bridge | Variant | Handler | Bytes | i8 switches | Div/rem sites |",
+                  "|---|---|---|---:|---:|---:|"])
+    # Separate internal equation selection from the outer dispatch counts.
+    for stem, _ in BRIDGES:
+        for arm in ARMS:
+            # Show only the handlers present in this object.
+            for name, info in arms[arm]["size"][stem]["handlers"].items():
+                lines.append(f"| {stem} | {arm} | {name} | {info['text_bytes']} | "
+                             f"{info['switches']} | {info['divisions']} |")
+    # Keep synthetic and compiled workloads in independent tables.
+    for title, groups in (("Synthetic", [base, current, pairs]),
+                          ("Compiled", [a["guests"] for a in (base, current, pairs)])):
+        lines.extend(["", f"### {title}", "",
+                      "| Case | Window | Baseline | PolkaVM | Current | PolkaVM | Pairs | PolkaVM | P/C |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|---:|"])
+        # Preserve the fixture order in both windows.
+        for case in groups[0]["cases"]:
+            # Exclude both warmups from the reuse median.
+            for name, window in (("Cold", slice(0, 1)), ("Reuse", slice(3, 13))):
+                times = [bench.elapsed(g, e, case, window) for g in groups for e in ("rx", "polkavm")]
+                row = [case, name, *(f"{v/1000:.3f}" for v in times), f"{times[4]/times[2]:.3f}×"]
+                lines.append("| " + " | ".join(row) + " |")
+        lines.extend(["", "Separate checked replay. Triples follow baseline / current / pairs.",
+                      "Preparation is summed elapsed µs inside cold block preparation including timer overhead.",
+                      "Saved calls compare current with pairs and include debits and retries in both totals.", "",
+                      "| Case | Cold blocks | Cold preparation | Cold dispatches | Saved | First reuse dispatches | Saved |",
+                      "|---|---|---|---|---:|---|---:|"])
+        # Match the replay rows to the same order as the timing rows.
+        for case in groups[0]["cases"]:
+            visits = [arm["diagnostics"][case] for arm in (base, current, pairs)]
+            fields = [case, " / ".join(str(v[0]["blocks"]) for v in visits),
+                      " / ".join(f"{v[0]['prepare_ns']/1000:.3f}" for v in visits)]
+            # Report cold retries separately from the retained dispatch path.
+            for j in (0, 1):
+                calls = [v[j]["dispatches"] for v in visits]
+                fields.extend([" / ".join(map(str, calls)), str(calls[1] - calls[2])])
+            lines.append("| " + " | ".join(fields) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(mode):
+    """Collect all timings before adding diagnostics to the temporary sources."""
+    revision = bench.output("git", "rev-parse", "HEAD")
+    subprocess.run(["git", "merge-base", "--is-ancestor", BASE, revision], check=True)
+    subprocess.run(["git", "diff", "--exit-code", "--quiet", BASE, revision, "--",
+                    "vendor", "verification/pvm/reference"], check=True)
+    # The timing and probe builds must receive exactly the same Rust target.
+    if os.getenv("RUSTFLAGS") or "CARGO_ENCODED_RUSTFLAGS" in os.environ:
+        raise ValueError("unexpected external Rust flags")
+    OUT.mkdir(parents=True)
+    (OUT / "target").mkdir()
+    arms = {}
+    # Start with the frozen source and end the first pass with opt-in pairs.
+    for arm in ARMS:
+        commit = BASE if arm == "baseline" else revision
+        folder = OUT / arm
+        stage(folder, arm, commit)
+        # Reuse the first verified inputs and let the driver recheck their hashes.
+        if arms:
+            shutil.copytree(OUT / "baseline/guests", folder / "guests")
+        arms[arm] = first(folder, mode, commit)
+    # Mirror the run order to balance position across the two passes.
+    for arm in reversed(ARMS):
+        mirror(OUT / arm, arms[arm])
+    validate(arms, mode)
+    # Probe only after every uninstrumented link has completed both passes.
+    for arm in ARMS:
+        data = arms[arm]
+        data["diagnostics"] = diagnose(OUT / arm, data)
+        (OUT / arm / "results.json").write_text(json.dumps(data, indent=2) + "\n")
+    (OUT / "summary.md").write_text(summary(arms, mode))
+
+
+# Importing report helpers must never start the matrix.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", required=True, choices=bench.OUTPUTS)
+    main(parser.parse_args().mode)
