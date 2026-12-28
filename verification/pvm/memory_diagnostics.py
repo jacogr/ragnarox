@@ -101,9 +101,9 @@ def medians(rounds, engine, case):
 
 
 def main():
-    """Bind the diagnostic samples to the inspected gas-only links and fixture."""
-    folder = bench.OUTPUTS["gas-only"].resolve()
-    source = OUT / "gas-only/offsets.json"
+    """Bind the diagnostic samples to the inspected links and fixture."""
+    folder = bench.OUT.resolve()
+    source = OUT / "offsets.json"
     links = json.loads(source.read_text())["examples"]
     binary = folder / "target/release/examples/guests"
     # Check both inputs again immediately before the extra processes.

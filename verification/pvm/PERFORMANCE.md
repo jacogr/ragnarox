@@ -7,14 +7,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 On `master`, use Python 3.9+, curl, zstd, stable Rust and the normal project
 toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.yml)
-runs both modes in sequence on the same runner for each push to master on
-native Linux x86-64 and ARM64. Each mode gets separate binaries, processes,
-owners and reports under `build/verification/pvm/`.
-
-| Command | Ragnaröx public API | Output directory |
-|---|---|---|
-| `make bench-pvm` (default comparison) | `@host.prepared` | `performance/` |
-| `make bench-pvm-gas` | `@host.prepared.gas` | `performance-gas-only/` |
+runs `make bench-pvm` once per native Linux architecture (x86-64 and ARM64)
+on each push to master. Results go to `build/verification/pvm/performance/`.
 
 Current builds use xllc `-O3` and locked Rust release. Native x86-64
 requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
@@ -29,22 +23,14 @@ New JSON records `optimization`, both bridge compiler commands under
 reports retain their original labels. Avoid combining measurements
 across changes in compiler settings.
 
-Both modes run with synchronous gas and the same inputs. The bounded
-bridge retains 2,560,128 attempts per synthetic invocation and
-10,000,000,000 per compiled invocation, shared across host replies.
-The gas-only bridge has no instruction budget. PolkaVM uses its normal
-gas-only interpreter in both comparisons. Event and memory limits, host
-validation, process timeouts and all outcome checks apply in both modes.
+Ragnaröx and PolkaVM use synchronous gas on the same inputs. The
+[synthetic](perf.xlls) and [compiled](guest.xlls) bridges call the prepared
+host API directly. The driver tests both before timing. Event and memory
+limits, host validation, process timeouts and outcome checks still apply.
 
-The driver stages the same [synthetic](perf.xlls) and [compiled](guest.xlls)
-bridge sources with the [bounded](mode.xlls) or [gas-only](gas-only.xlls)
-adapter and tests them before timing. The historical #154 driver and
-locked Rust examples remain unchanged. The workflow reuses the same
-compiler installation for both runs. Compare each mode with its own
-PolkaVM samples because the two runs are sequential.
-
-Each artifact includes `summary.md` and `results.json`. Schema 4 adds
-`rx_mode`, `rx_attempt_limits` (null for gas-only) and `polkavm_mode`.
+Each artifact includes `summary.md` and `results.json`. Schema 5 removes
+execution mode and instruction budget fields. Replay earlier reports
+with the scripts at their recorded revision.
 The JSON retains every CPU and elapsed observation in nanoseconds, engine
 order, toolchain, revision and input hashes. Incorrect output or missing
 samples fail the run. Timings have no pass threshold.
@@ -155,7 +141,7 @@ Each invocation starts at offset zero. The PolkaVM driver uses
 `read_memory_into` for the payload. Earlier runs allocated a temporary
 vector for each PolkaVM event and copied it into the output buffer.
 I/O, linking, snapshot preparation
-and comparisons are untimed. Schema 3 uses `rx` and `polkavm` as the engine keys
+and comparisons are untimed. The report uses `rx` and `polkavm` as the engine keys
 in both the synthetic and compiled guest rounds. The top-level `polkavm`
 field identifies the pinned source revision.
 
@@ -171,14 +157,12 @@ the unfused interpreter and reserves independent programs for validation.
 ## Manual linked interpreter inspection
 
 Dispatch [Inspect linked PVM interpreters](../../.github/workflows/pvm-linked.yml)
-on `master` for Linux x86-64. The job runs the two ordinary benchmark
-commands with one compiler before inspecting the four measured release
-examples. The `pvm-linked-x86_64-<attempt>` artifact expires after three
-days. Each of `bounded/` and `gas-only/` contains the original
-`results.json`, `offsets.json`, `perf.asm`, `perf.symbols`, `guests.asm`,
-`guests.symbols` and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` inside
-each directory. Executables, companion objects and input assets stay on
-the runner.
+on `master` for Linux x86-64. The job runs `make bench-pvm` before
+inspecting the two measured release examples. The
+`pvm-linked-x86_64-<attempt>` artifact expires after three days. Its root
+contains the original `results.json`, `offsets.json`, `perf.asm`, `perf.symbols`,
+`guests.asm`, `guests.symbols` and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS`
+there. Executables, companion objects and input assets stay on the runner.
 
 The [inspector](linked.py) matches the entire unlinked bridge text against
 a companion retaining local labels. Two exported symbols anchor its
@@ -191,35 +175,33 @@ PolkaVM ranges come from the linked non-debug symbols. Use the named
 headings in the disassembly for private ranges because the disassembler
 may print the nearest surviving symbol.
 
-For bounded dispatch look in `thread.run` or `thread.dispatch`. For gas-only
-dispatch look in `thread.run.gas` or `thread.dispatch.gas`. Both links
-retain the bounded `host.loop` path. Its indirect calls include host
-callbacks and do not identify the gas-only dispatch site.
+Use the dispatch ranges in `offsets.json` to distinguish the interpreter
+loop from indirect host callbacks.
 
 ### Memory diagnostics
 
 The manual job also records the dynamic u64 load and store handlers in
-both original `perf.asm` files. Look for Ragnaröx `thread.load64` and
+the original `perf.asm` file. Look for Ragnaröx `thread.load64` and
 `thread.store64` and PolkaVM `load_indirect_u64` and `store_indirect_u64`
 with `DynamicMemory, false`. Out-of-line PolkaVM u64 memory helpers are
 included when present. These are static ranges in the original synthetic
-links. They give no execution counts or timings for individual instructions.
+link. They give no execution counts or timings for individual instructions.
 
 After inspection, [memory_diagnostics.py](memory_diagnostics.py) writes
 `diagnostics/memory.json`, `micro.txt` and `SHA256SUMS` separately. The JSON
-binds the runs to the adjacent gas-only `offsets.json` by SHA256 and records
+binds the runs to the adjacent `offsets.json` by SHA256 and records
 the guest executable, synthetic object, diagnostic link, source and fixture
 hashes. Each process contributes sample 0 for cold and the median of samples
 3 through 12 for reuse. The summary takes medians across 16 processes per
 engine and case. Raw samples retain wall and process CPU nanoseconds.
 
-- Each fresh gas-only `guests` process runs the original two minimal cases
+- Each fresh `guests` process runs the original two minimal cases
   and both memset sizes in order. Ragnaröx goes first on sample 0. The
   parent validates all 104 checked rows through `memset-100000`, then sends
   SIGTERM and waits for that exit. Later workloads are outside this sample.
   Cold includes admission after the prefix. It does not imply cold hardware
   caches or isolate scheduler, frequency or page effects.
-- A separate locked build uses unchanged `perf.rs`, the measured gas-only
+- A separate locked build uses unchanged `perf.rs`, the measured
   `perf.o` and a generated fixture. Each paired round alternates which
   engine runs first. The same shuffled cases use 1, 100, 1000 or 4000
   iterations at offsets 0, 4 and 8 within the first of two mapped pages.
@@ -234,7 +216,7 @@ engine and case. Raw samples retain wall and process CPU nanoseconds.
 
 Dispatch [Compare PVM x86-64 ISA levels](../../.github/workflows/pvm-isa.yml)
 on `master`. The [driver](isa.py) checks Linux loader support for v3,
-then runs all 22 gas-only cases in order at `x86-64`, `x86-64-v2` and
+then runs all 22 cases in order at `x86-64`, `x86-64-v2` and
 `x86-64-v3` on one runner. Each pass gets fresh objects and a separate
 Cargo target directory. The [launcher](bench_compiler.py) forwards
 `-march=<level> -mtune=generic` through xllc at `-O3`. Locked release
@@ -259,7 +241,7 @@ can introduce variation. The explicit levels replace the ordinary v3 selection f
 ## Manual optimization comparison
 
 Run **Compare PVM optimization levels** on `master`. Each Linux job runs
-the full gas-only suite at `-O2` and then `-O3` on one runner. The regular
+the full suite at `-O2` and then `-O3` on one runner. The regular
 push series uses `-O3`. Keep these results separate from that series.
 
 The [launcher](bench_compiler.py) selects the level for the same bridge
@@ -332,7 +314,7 @@ memory. The sparse rows therefore include different restoration strategies.
 ## Matched pair dispatch comparison
 
 The manual [pair workflow](../../.github/workflows/pvm-pairs.yml) runs on master. Each architecture
-and mode gets its own runner. Compare variants within one job. Each job
+gets its own runner. Compare variants within one job. Each job
 stages the PVM and codecs from `7edad9300ee3eb8414bafd52db0f21fc8c11391a`
 and the measured revision under `build/`. All variants use the current
 drivers, xllc, vendor inputs, fixtures and locked release PolkaVM. The job
@@ -369,7 +351,7 @@ blocks. The probe never enters a measured link.
 
 The replay identifies two-slot and three-slot handlers at the outer
 dispatch loop. Both unfused controls must have zero combined entries.
-Each checked benchmark completes without faults or attempt stops, so
+Each checked benchmark completes without faults, so
 the current default must make exactly one more outer call per two-slot
 entry and two more per three-slot entry. The separate load count records
 transfers inside indexed and scaled handlers. It includes one per scaled
@@ -379,5 +361,5 @@ their recorded revision.
 
 Keep the unfused default pending independent validation and the matched
 matrix. Evaluate preparation cost, text growth, cold and reused results
-and both modes together. The comparison does not select families or
+on both architectures together. The comparison does not select families or
 change the separate timing goal in #85.

@@ -145,10 +145,6 @@ def diagnose(folder, data):
     """Count actual handler calls in a separate cold and first-reuse replay."""
     instrument(folder)
     here = folder / bench.HERE
-    adapter = "mode.xlls" if data["rx_mode"] == "bounded" else "gas-only.xlls"
-    # The staged driver already imports the bounded adapter by default.
-    if adapter != "mode.xlls":
-        shutil.copyfile(here / adapter, here / "mode.xlls")
     target = data.get("target", {}).get("rust_cpu", "")
     env = dict(os.environ, XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
                CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
@@ -177,13 +173,13 @@ def diagnose(folder, data):
     return results
 
 
-def equations(folder, stem, mode, target):
+def equations(folder, stem, target):
     """Distinguish outer dispatch savings from switches inside an ALU handler."""
     flags = linked.flags(target["march"]) if target else []
     scratch = folder / f"inspect-{stem}"
     scratch.mkdir()
     with chdir(folder):
-        named = linked.companion(stem, mode, scratch, flags)
+        named = linked.companion(stem, scratch, flags)
     # Private symbols come from the same uninstrumented bridge with labels kept.
     # A different text section invalidates all inferred handler sizes.
     if linked.text_section(named, scratch) != linked.text_section(folder / f"{stem}.o", scratch):
@@ -204,11 +200,11 @@ def equations(folder, stem, mode, target):
     return result
 
 
-def first(folder, mode, revision):
+def first(folder, revision):
     """Use the ordinary benchmark process and preserve both measured executables."""
     command = [sys.executable, "-c",
                "import sys; sys.path.insert(0, 'verification/pvm'); import bench; from pathlib import Path; "
-               "bench.run(sys.argv[1], Path.cwd(), sys.argv[2])", mode, COMPILER]
+               "bench.run(Path.cwd(), sys.argv[1])", COMPILER]
     env = dict(os.environ, CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     run = subprocess.run(command, cwd=folder, env=env, text=True, stderr=subprocess.PIPE)
     # Surface the full compiler log on failure and discard partial output.
@@ -226,7 +222,7 @@ def first(folder, mode, revision):
         obj = folder / f"{stem}.o"
         binary = folder / example if example == "perf" else folder / "guest-driver"
         shutil.copy2(OUT / "target/release/examples" / example, binary)
-        data["size"][stem] = dict(handlers=equations(folder, stem, mode, data.get("target")),
+        data["size"][stem] = dict(handlers=equations(folder, stem, data.get("target")),
                                   object_text=len(linked.text_section(obj, folder)),
                                   linked_text=len(linked.text_section(binary, folder)),
                                   object_sha256=linked.digest(obj), binary_sha256=linked.digest(binary))
@@ -250,19 +246,18 @@ def mirror(folder, data):
     data["guests"]["rounds"].append(guests.parse(lines))
 
 
-def validate(arms, mode):
-    """Require matching drivers, inputs, CPU, samples, limits and compiler settings."""
+def validate(arms):
+    """Require matching drivers, inputs, CPU, samples and compiler settings."""
     first_pass = arms["baseline"]
     keys = ("revision", "arch", "cpu", "os", "run_id", "attempt", "compiler", "cargo",
-            "rust", "target", "lock", "polkavm", "fixture", "cases", "rx_attempt_limits")
+            "rust", "target", "lock", "polkavm", "fixture", "cases")
     target = bench.target_info(bench.X86_TARGET) if first_pass["arch"] == "x86_64" else None
     # Only x86-64 uses explicit ISA and tuning flags.
     if first_pass.get("target") != target or first_pass["arch"] not in ("x86_64", "aarch64"):
         raise ValueError("unexpected architecture or ISA")
-    limits = None if mode == "gas-only" else dict(synthetic=2560128, compiled=10000000000)
-    # Check the public mode’s limits and immutable input even if all variants agree.
-    if first_pass["rx_attempt_limits"] != limits or first_pass["fixture"] != linked.digest(bench.FIXTURE):
-        raise ValueError("unexpected attempt limits or synthetic inputs")
+    # Check the immutable input even if all variants share the same wrong fixture.
+    if first_pass["fixture"] != linked.digest(bench.FIXTURE):
+        raise ValueError("unexpected synthetic inputs")
     # The reference dependency graph must match the measured checkout.
     if first_pass["lock"] != linked.digest(bench.HERE / "reference/Cargo.lock"):
         raise ValueError("unexpected lockfile")
@@ -276,9 +271,9 @@ def validate(arms, mode):
         # The baseline uses the frozen archive while both current arms use the same revision.
         if data["variant"] != arm or data["interpreter_revision"] != expected or data["dirty"] or data["optimization"] != "O3":
             raise ValueError("unexpected source or optimization")
-        # Only Ragnaröx varies its instruction limit between jobs.
-        if data["rx_mode"] != mode or data["polkavm_mode"] != "gas-only":
-            raise ValueError("unexpected mode")
+        # Do not combine reports from older execution contracts.
+        if data["schema"] != bench.SCHEMA:
+            raise ValueError("unexpected benchmark schema")
         # Cross-run or cross-toolchain results cannot form a matched ratio.
         if any(data.get(k) != first_pass.get(k) for k in keys):
             raise ValueError("different comparison inputs")
@@ -301,9 +296,9 @@ def validate(arms, mode):
     return clang.splitlines()[0]
 
 
-def summary(arms, mode):
+def summary(arms):
     """Show every call boundary alongside the reference measured in that pass."""
-    clang = validate(arms, mode)
+    clang = validate(arms)
     base, current, pairs = (arms[k] for k in ARMS)
     # All variants follow the same program and publish the same blocks.
     cases = base["cases"] + base["guests"]["cases"]
@@ -318,14 +313,14 @@ def summary(arms, mode):
             # Neither control should ever enter a combined handler.
             if frozen["pairs"] or frozen["triples"] or a["pairs"] or a["triples"]:
                 raise ValueError(f"{case}: combined dispatch in unfused control")
-            # All measured programs finish without faults or attempt stops.
+            # All measured programs finish without faults.
             if a["dispatches"] - b["dispatches"] != b["pairs"] + 2 * b["triples"]:
                 raise ValueError(f"{case}: dispatch savings disagree with handler widths")
             saved += a["dispatches"] - b["dispatches"]
     # A missing setter or stale link must not masquerade as an opt-in measurement.
     if not saved:
         raise ValueError("no observed pair dispatch savings")
-    lines = [f"## Ragnaröx {mode} on {base['arch']}", "", base["cpu"], "",
+    lines = [f"## Ragnaröx on {base['arch']}", "", base["cpu"], "",
              f"Baseline `{BASE}`, current and pairs `{current['revision']}`, PolkaVM `{POLKAVM}`.",
              f"{base['compiler']}, {clang}, O3. {base['cargo']}, {base['rust']}, locked release.", ""]
     # Only the x86-64 reports carry explicit target metadata.
@@ -389,7 +384,7 @@ def summary(arms, mode):
     return "\n".join(lines) + "\n"
 
 
-def main(mode):
+def main():
     """Collect all timings before adding diagnostics to the temporary sources."""
     revision = bench.output("git", "rev-parse", "HEAD")
     subprocess.run(["git", "merge-base", "--is-ancestor", BASE, revision], check=True)
@@ -409,21 +404,20 @@ def main(mode):
         # Reuse the first verified inputs and let the driver recheck their hashes.
         if arms:
             shutil.copytree(OUT / "baseline/guests", folder / "guests")
-        arms[arm] = first(folder, mode, commit)
+        arms[arm] = first(folder, commit)
     # Mirror the run order to balance position across the two passes.
     for arm in reversed(ARMS):
         mirror(OUT / arm, arms[arm])
-    validate(arms, mode)
+    validate(arms)
     # Probe only after every uninstrumented link has completed both passes.
     for arm in ARMS:
         data = arms[arm]
         data["diagnostics"] = diagnose(OUT / arm, data)
         (OUT / arm / "results.json").write_text(json.dumps(data, indent=2) + "\n")
-    (OUT / "summary.md").write_text(summary(arms, mode))
+    (OUT / "summary.md").write_text(summary(arms))
 
 
 # Importing report helpers must never start the matrix.
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=bench.OUTPUTS)
-    main(parser.parse_args().mode)
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    main()

@@ -35,8 +35,8 @@ class MatrixTests(unittest.TestCase):
 
         sizes = {k: dict(handlers={}, object_text=1, linked_text=2) for k, _ in matrix.BRIDGES}
         data = dict(revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
-                    rust="test", dirty=False, optimization="O3", rx_mode="gas-only", rx_attempt_limits=None,
-                    polkavm_mode="gas-only", polkavm=matrix.POLKAVM, rustc_flags={"polkavm": "test"},
+                    rust="test", dirty=False, optimization="O3", schema=matrix.bench.SCHEMA,
+                    polkavm=matrix.POLKAVM, rustc_flags={"polkavm": "test"},
                     lock=matrix.linked.digest(matrix.bench.HERE / "reference/Cargo.lock"),
                     fixture=matrix.linked.digest(matrix.bench.FIXTURE), cases=cases, rounds=rounds(cases, 12),
                     guests=dict(assets={**guests.BLOBS, **guests.DOOM}, cases=guests.CASES,
@@ -48,7 +48,7 @@ class MatrixTests(unittest.TestCase):
         arms["baseline"]["interpreter_revision"] = matrix.BASE
         # Identical counts across the full suite must flag a missing opt-in.
         with self.assertRaisesRegex(ValueError, "no observed"):
-            matrix.summary(arms, "gas-only")
+            matrix.summary(arms)
         pairs = arms["pairs"]
         cold, warm = pairs["diagnostics"][cases[0]]
         cold.update(dispatches=3, triples=1, loads=1)
@@ -56,23 +56,23 @@ class MatrixTests(unittest.TestCase):
         # One triple saves two outer calls even with an internal load transfer.
         cold["dispatches"] += 1
         with self.assertRaisesRegex(ValueError, "handler widths"):
-            matrix.summary(arms, "gas-only")
+            matrix.summary(arms)
         cold["dispatches"] -= 1
         # Both controls must remain unfused.
         control = arms["current"]["diagnostics"][cases[0]][0]
         control["pairs"] = 1
         with self.assertRaisesRegex(ValueError, "unfused control"):
-            matrix.summary(arms, "gas-only")
+            matrix.summary(arms)
         control["pairs"] = 0
-        report = matrix.summary(arms, "gas-only")
+        report = matrix.summary(arms)
         self.assertIn("| 0 / 1 | 1 | 2 | 4 / 4 / 3 | 1 / 0 | 0 | 1 |", report)
         self.assertEqual(report.count("| Cold | 1.000 |"), 22)
         self.assertEqual(report.count("| Reuse | 2.000 |"), 22)
         # Change one input at a time to isolate each comparison guard.
-        for key in ("cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
+        for key in ("schema", "cpu", "interpreter_revision", "lock", "fixture", "target", "variant"):
             with self.assertRaises(ValueError):
-                matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})), "gas-only")
+                matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})))
         # The second compiled pass is mandatory even with complete synthetic rounds.
         pairs["guests"]["rounds"].pop()
         with self.assertRaises(ValueError):
-            matrix.validate(arms, "gas-only")
+            matrix.validate(arms)

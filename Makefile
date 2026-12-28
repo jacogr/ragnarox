@@ -10,7 +10,7 @@ ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif
 
-.PHONY: check setup verify-pvm bench-pvm bench-pvm-gas
+.PHONY: check setup verify-pvm bench-pvm
 check: setup
 	XLLC="$(XLLC)" tools/native-xllc test tests $(IMPORTS) -O0
 	XLLC="$(XLLC)" tools/native-xllc test tests $(IMPORTS) -O3
@@ -20,10 +20,7 @@ verify-pvm: setup
 	XLLC="$(XLLC)" sh verification/pvm/run.sh
 
 bench-pvm: setup
-	XLLC="$(XLLC)" python3 verification/pvm/bench.py --mode bounded
-
-bench-pvm-gas: setup
-	XLLC="$(XLLC)" python3 verification/pvm/bench.py --mode gas-only
+	XLLC="$(XLLC)" python3 verification/pvm/bench.py
 
 setup:
 	git submodule update --init
