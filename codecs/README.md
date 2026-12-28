@@ -13,12 +13,14 @@ From the repository root, `make setup` initializes the pinned submodules and ins
 
 ```sh
 make setup
-build/xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
-build/xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O2
-build/xllc test tests/codecs/composite.xlls -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
+tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
+tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O3
+tools/native-xllc test tests/codecs/composite.xlls -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
 ```
 
-With an existing compiler, use `make setup XLLC=/path/to/xllc` and substitute that executable in the commands. For the full repository suite, run `make check`.
+With an existing compiler, use `make setup XLLC=/path/to/xllc` and prefix each standalone command with `XLLC=/path/to/xllc`.
+The launcher supplies `-march=x86-64-v3 -mtune=generic` on x86-64, which
+requires v3 support. ARM64 keeps its default CPU settings. For the full repository suite, run `make check`.
 
 A separate consumer can point the same named import roots at absolute directories. This example imports only the symbols it uses.
 

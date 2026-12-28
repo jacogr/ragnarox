@@ -16,7 +16,7 @@ OUT = Path("build/verification/pvm/levels")
 LEVELS = ("O2", "O3")
 
 
-def release(log, folder):
+def release(log, folder, target):
     """Keep only the relevant locked Cargo release options and check each relink."""
     flags = {}
     for line in log.splitlines():
@@ -39,6 +39,13 @@ def release(log, folder):
             if f"link-arg={obj}" not in args:
                 raise ValueError(f"wrong bridge for {crate}")
         flags[crate] = "-C " + level
+        # A fresh x86-64 crate must use the same ISA as the linked bridge.
+        if target:
+            cpu = "target-cpu=" + target["rust_cpu"]
+            # Reject missing evidence in either example or the reference library.
+            if cpu not in args:
+                raise ValueError(f"missing {cpu} for {crate}")
+            flags[crate] += " -C " + cpu
     # Each pass requires fresh evidence for both examples.
     if not {"perf", "guests"} <= flags.keys():
         raise ValueError("missing release example builds")
@@ -50,7 +57,6 @@ def measure(level, target):
     folder = OUT / level
     folder.mkdir()
     (folder / "target").symlink_to(target.resolve(), target_is_directory=True)
-    (folder / "xllc").symlink_to(Path(__file__).with_name("level_compiler.py").resolve())
     print(f"Gas-only pass at -{level}", flush=True)
     run = subprocess.run([sys.executable, __file__, level], text=True, stderr=subprocess.PIPE,
                          env=dict(os.environ, CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never"))
@@ -60,10 +66,7 @@ def measure(level, target):
         run.check_returncode()
     report = folder / "results.json"
     data = json.loads(report.read_text())
-    data["optimization"] = level
-    data["rustc_flags"] = release(run.stderr, folder)
-    data["bridges"] = {name: json.loads((folder / f"{name}.json").read_text())
-                       for name in ("perf", "guest")}
+    data["rustc_flags"] = release(run.stderr, folder, data.get("target"))
     report.write_text(json.dumps(data, indent=2) + "\n")
     return data
 
@@ -78,6 +81,9 @@ def comparison(a, b):
     # Both passes must use the same lockfile, fixtures and runner.
     if any(a[k] != b[k] for k in keys) or a["guests"]["assets"] != b["guests"]["assets"]:
         raise ValueError("different comparison inputs")
+    # Do not compare a historical implicit target to a newly selected one.
+    if a.get("target") != b.get("target"):
+        raise ValueError("different compiler targets")
     clang, = {v["version"] for d in (a, b) for v in d["bridges"].values()}
     # The second pass can reuse the first pass’s locked dependency.
     if "polkavm" not in a["rustc_flags"]:
@@ -88,6 +94,9 @@ def comparison(a, b):
              "", "Elapsed microseconds in run order. Ratios divide O3 by O2. Guest cold times use one call.",
              "", "| Case | Cold O2 | Cold O3 | O3/O2 | Reused O2 | Reused O3 | O3/O2 |",
              "|---|---:|---:|---:|---:|---:|---:|"]
+    # Older result pairs keep their original unlabeled target.
+    if "target" in a:
+        lines.insert(2, bench.target_label(a["target"]))
     for first, second in ((a, b), (a["guests"], b["guests"])):
         # Refuse a partial report even if the overlap looks plausible.
         if first["cases"] != second["cases"] or len(first["cases"]) != 11:
@@ -102,10 +111,10 @@ def comparison(a, b):
 
 
 if __name__ == "__main__":
-    # Only the two fixed child passes can select a compiler launcher.
+    # Only the two fixed child passes can select an optimization level.
     if len(sys.argv) == 2 and sys.argv[1] in LEVELS:
         out = OUT / sys.argv[1]
-        bench.run("gas-only", out, out / "xllc")
+        bench.run("gas-only", out, "build/xllc", optimization=sys.argv[1])
     # A fresh target ensures Cargo prints the actual PolkaVM compile flags.
     elif len(sys.argv) == 1:
         target = OUT / "target"

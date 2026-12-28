@@ -14,7 +14,7 @@ import tempfile
 
 import bench
 import linked
-from isa_compiler import LEVELS, flags
+from bench_compiler import LEVELS, flags
 
 OUT = Path("build/verification/pvm/isa")
 CLANG = linked.LLVM / "clang"
@@ -123,8 +123,7 @@ def measure(level, support):
     """Give each level a new Cargo target tree and the same locked benchmark driver."""
     folder = OUT / level
     folder.mkdir()
-    (folder / "xllc").symlink_to(Path(__file__).with_name("isa_compiler.py").resolve())
-    env = dict(os.environ, CLANG=str(CLANG), RUSTFLAGS=f"-C target-cpu={level}",
+    env = dict(os.environ, CLANG=str(CLANG),
                CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     print(f"Gas-only pass at {level}", flush=True)
     run = subprocess.run([sys.executable, __file__, level], text=True, stderr=subprocess.PIPE, env=env)
@@ -169,6 +168,11 @@ def comparison(passes):
              "the current time by that engine’s x86-64 time. The final ratio compares the same target.",
              "", "ISA labels describe code generation only. The toolchain, startup objects and linked",
              "executables may require newer CPUs. See the ELF notes in each results.json.", ""]
+    # Historical ISA reports used O2 and omitted the optimization field.
+    optimization, = {d.get("optimization") for d in passes}
+    # Leave historical summaries unchanged when replaying their raw samples.
+    if optimization:
+        lines.insert(2, f"Ragnaröx `-{optimization}`, PolkaVM locked release.")
     # Surface stronger ELF requirements without excluding any measured target.
     for data in passes:
         # Report requirements separately for tools, startup files, bridges and executables.
@@ -214,7 +218,7 @@ if __name__ == "__main__":
     # Each child uses the ordinary checked gas-only driver in its own directory.
     if len(sys.argv) == 2 and sys.argv[1] in LEVELS:
         folder = OUT / sys.argv[1]
-        bench.run("gas-only", folder, folder / "xllc")
+        bench.run("gas-only", folder, "build/xllc", isa=sys.argv[1])
     # Only the parent can create the comparison and its summary.
     elif len(sys.argv) == 1:
         main()

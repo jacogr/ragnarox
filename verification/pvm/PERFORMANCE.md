@@ -16,6 +16,19 @@ owners and reports under `build/verification/pvm/`.
 | `make bench-pvm` (default comparison) | `@host.prepared` | `performance/` |
 | `make bench-pvm-gas` | `@host.prepared.gas` | `performance-gas-only/` |
 
+Current builds use xllc `-O3` and locked Rust release. Native x86-64
+requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
+passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
+objects. Cargo gets `-C target-cpu=x86-64-v3` for the same pass, retaining
+other flags from `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` in precedence
+order. ARM64 keeps its ordinary CPU settings. The historical DOOM
+comparison uses its original driver and compilation settings.
+
+New JSON records `optimization`, both bridge compiler commands under
+`bridges`, and `target` when an ISA was explicitly selected. Historical
+reports retain their original labels. Avoid combining measurements
+across changes in compiler settings.
+
 Both modes run with synchronous gas and the same inputs. The bounded
 bridge retains 2,560,128 attempts per synthetic invocation and
 10,000,000,000 per compiled invocation, shared across host replies.
@@ -48,7 +61,7 @@ Compare within one job. Scheduling, clock resolution and runner hardware
 can distort small differences, particularly for sub-microsecond calls.
 
 Both engines run the same code, initial registers, gas and memory. We build
-xllc at `-O2` and the locked Rust reference in release mode. PolkaVM uses
+xllc at `-O3` and the locked Rust reference in release mode. PolkaVM uses
 the JamV1 interpreter with synchronous full L2-hit pricing and dynamic
 paging for memory cases. Reused calls keep the program and restore guest
 inputs including mappings inside the timer. Execution includes host replies
@@ -184,8 +197,8 @@ Dispatch [Compare PVM x86-64 ISA levels](../../.github/workflows/pvm-isa.yml)
 on `master`. The [driver](isa.py) checks Linux loader support for v3,
 then runs all 22 gas-only cases in order at `x86-64`, `x86-64-v2` and
 `x86-64-v3` on one runner. Each pass gets fresh objects and a separate
-Cargo target directory. The [launcher](isa_compiler.py) forwards
-`-march=<level> -mtune=generic` through xllc at `-O2`. Locked release
+Cargo target directory. The [launcher](bench_compiler.py) forwards
+`-march=<level> -mtune=generic` through xllc at `-O3`. Locked release
 builds use `-C target-cpu=<level>` for PolkaVM and both examples.
 
 The artifact contains a combined `summary.md` and one `results.json` per
@@ -202,15 +215,15 @@ in the report and limits portability conclusions.
 Read cold and reused windows separately. The two baseline ratios divide
 each interpreter’s time by its own x86-64 time. The paired ratio divides
 Ragnaröx time by PolkaVM time at the same level. Sequential measurement
-can introduce variation. No ordinary compiler defaults change.
+can introduce variation. The explicit levels replace the ordinary v3 selection for this comparison.
 
 ## Manual optimization comparison
 
 Run **Compare PVM optimization levels** on `master`. Each Linux job runs
 the full gas-only suite at `-O2` and then `-O3` on one runner. The regular
-push series stays at `-O2`. Keep these results separate from that series.
+push series uses `-O3`. Keep these results separate from that series.
 
-The [launcher](level_compiler.py) selects the level for the same bridge
+The [launcher](bench_compiler.py) selects the level for the same bridge
 tests and objects. It checks the Clang command emitted by xllc. A fresh
 Cargo target supplies release flags for PolkaVM. The second pass reuses
 that target. Both passes check that Cargo links the correct guest and
