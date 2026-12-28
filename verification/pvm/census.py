@@ -37,9 +37,9 @@ def instrument(tmp):
     # Emit unlikely after metering so the original PC remains in the adjacency trace.
     omit = "&if icmp eq i8 %i/op, 2 { &continue }"
     text = replace(text, omit, "")
-    host = "; An ecalli always suspends at its own byte PC."
-    text = replace(text, host, "; Record the original marker PC without changing machine state.\n"
-                   "\t&if icmp eq i8 %op, 2 { &ret @census.marker }\n\t" + host)
+    host = "&if icmp eq i8 %op, 10 { &ret @thread.host }"
+    text = replace(text, host, host + "\n\t; Record the original marker PC without changing machine state.\n"
+                   "\t&if icmp eq i8 %op, 2 { &ret @census.marker }")
     # Preserve the incoming index until the handler has returned its successor.
     text = replace(text, "~index = %fn(~t, ~index)", """%next = %fn(~t, ~index)
         %origin = zext i32 ~t/table/entries[&(zext i32 ~index to i64)]/pc to i64

@@ -635,8 +635,8 @@ handler. Neither the block charge nor the arena capacity changes.
 
 A register add feeding the base of an indirect load can form an indexed
 load. Both add widths, all seven load forms and every signed offset are
-eligible. The handler commits the sum before
-calling the original load handler through its prepared pointer. This
+eligible. The handler commits the sum before calling the original load
+handler through its prepared pointer. This
 retains one internal indirect call while saving an outer dispatch on
 completion. The load uses its own PC and memory backend. A fault leaves
 the sum visible, even when the load destination aliases the base.
@@ -650,8 +650,8 @@ when the load is independent or separated by a marker. An earlier pair
 still takes priority over an overlapping match starting later.
 
 A scaled load commits the shift and sum in order. Entry at the add
-skips the shift. Entry at the load skips both arithmetic operations. A fault at the load keeps
-all preceding writes. The load uses the same prepared handler as an
+skips the shift. Entry at the load skips both arithmetic operations.
+A fault at the load keeps all preceding writes. The load uses the same prepared handler as an
 indexed load. Completing the triple saves one additional outer dispatch
 over the address pair.
 
