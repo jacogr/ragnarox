@@ -532,9 +532,10 @@ Keep the borrowed bytes live and immutable through the last run for that
 binding. Treat the fields as private. Concurrent or reentrant calls need
 separate owners.
 
-Use `@prepared.run(owner, machine, ram)` or
+Use `@prepared.run(owner, machine, ram)` from `<rx-pvm:interpreter>` to
+stop at each host request. For automatic replies, use
 `@host.prepared(owner, machine, ram, callback, context)` from
-`<rx-pvm:host>` for automatic replies. Both use the prepared interpreter. Only
+`<rx-pvm:host>`. Both use the prepared interpreter. Only
 program data, decoded instructions, prices and handler pointers survive
 in the owner. Supply fresh machine state and RAM for a new
 invocation, or retain them to resume a suspended one.
