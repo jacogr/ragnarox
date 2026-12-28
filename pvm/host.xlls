@@ -4,7 +4,7 @@
 ; Gray Paper v0.8.1 pvm.tex, Host Call Definition. The callback borrows
 ; gas, registers, checked RAM and caller context only during each callback.
 &import <rx-pvm:machine> {
-	%Machine, %Invocation, %Limit, &Limit::Steps, &Reason::Host, &Reason::Panic, &Reason::OutOfGas
+	%Machine, %Invocation, &Reason::Host, &Reason::Panic, &Reason::OutOfGas
 }
 &import <rx-pvm:memory> { %Memory }
 &import <rx-pvm:program> { %Program, @program.skip }
@@ -16,54 +16,32 @@
 
 ; Run Psi_H* from the supplied machine. Fresh machines start uncharged.
 ; On retry retain the charge flag and the exact caller-owned context.
-define<T> !(%Limit)%Invocation @host.run(%Program %program, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining, %Host(T) %call, &ref T ~context) {
+define<T> %Invocation @host.run(%Program %program, &ref %Machine ~m,
+		&ref %Memory ~ram, %Host(T) %call, &ref T ~context) {
 	~prices: %BlockPrices = zeroinitializer
 	~p: %Program = %program
 	~decoded: %Decoded
 	%table = @local.table(~decoded)
 	~t: %Thread = @thread.init(~p, ~ram, %table)
-	%exit = &try @host.loop(~t, ~m, ~remaining, %call, ~context, ~prices)
-	&ret %exit
-}
-
-; Reuse a prepared program across invocations. Host effects stay in the
-; caller's machine, RAM and context and are never part of the owner.
-define<T> !(%Limit)%Invocation @host.prepared(&ref %Prepared ~owner, &ref %Machine ~m,
-		&ref %Memory ~ram, &ref i64 ~remaining, %Host(T) %call, &ref T ~context) {
-	; A zero budget leaves the current layout untouched.
-	&if icmp eq i64 ~remaining, 0 { &ret(failure) &Limit::Steps }
-	%table = @prepared.table(~owner, false)
-	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
-	~t/machine = ~m
-	&defer @thread.save(~m, ~owner/used, ~t)
-	%exit = &try @host.loop(~t, ~t/machine, ~remaining, %call, ~context, ~owner/prices)
-	&ret %exit
-}
-
-; The checked runner borrows the caller's machine directly. Prepared
-; callbacks borrow the frame's live machine through the same interface.
-define<T> private !(%Limit)%Invocation @host.loop(&ref %Thread ~t, &ref %Machine ~m,
-		&ref i64 ~remaining, %Host(T) %call, &ref T ~context, &ref %BlockPrices ~prices) {
-	; Replies resume the same program with the shared budget and both tables.
+	; Continuing replies retain the local decode and price caches.
 	&while true {
-		%exit = &try @interpreter.resume(~t, ~m, ~remaining, ~prices)
-		; Only a continuing callback needs another bounded resume.
+		%exit = @interpreter.checked(~p, ~m, ~ram, ~prices, %table)
+		; Only ecalli can request a continuation.
 		&if %done = @host.reply(~t, ~m, %exit, %call, ~context) { &ret %done }
 	}
 	unreachable
 }
 
-; Allow gas-only callers to handle ecalli without a synthetic step budget.
-define<T> %Invocation @host.prepared.gas(&ref %Prepared ~owner, &ref %Machine ~m,
+; Prepared replies re-enter the paid block with the current memory backend.
+define<T> %Invocation @host.prepared(&ref %Prepared ~owner, &ref %Machine ~m,
 		&ref %Memory ~ram, %Host(T) %call, &ref T ~context) {
-	%table = @prepared.table(~owner, true)
+	%table = @prepared.table(~owner)
 	~t: %Thread = @thread.init(~owner/program, ~ram, %table)
 	~t/machine = ~m
 	&defer @thread.save(~m, ~owner/used, ~t)
 	; Re-enter at the paid successor PC after every continuing reply.
 	&while true {
-		%exit = @thread.run.gas(~t, ~owner/prices)
+		%exit = @thread.run(~t, ~owner/prices)
 		; Terminal replies and guest interrupts preserve all caller state.
 		&if %done = @host.reply(~t, ~t/machine, %exit, %call, ~context) { &ret %done }
 		; A later checked suspension must use its own causing byte PC.

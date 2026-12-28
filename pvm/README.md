@@ -13,12 +13,10 @@ control you need over execution.
 | --- | --- | --- |
 | Standard image and argument bytes, one result | [`@invoke`](#argument-invocation) | Inputs, callback context, page pool and output buffer |
 | Standard layout with custom execution | [`@standard.decode` and `@standard.init`](#standard-initialization) | Image inputs during setup, program bytes and installed pool during execution |
-| Validated program with automatic host replies | [`@host.run`](#generic-host-calls) | Program storage, machine, RAM, callback context and step budget |
+| Validated program with automatic host replies | [`@host.run`](#generic-host-calls) | Program storage, machine, RAM and callback context |
 | Repeated execution of one validated program | [`@prepared.run` or `@host.prepared`](#prepared-programs) | Immutable program bytes, exclusive prepared storage and per-run inputs |
-| Gas-only execution with automatic host replies | [`@host.prepared.gas`](#generic-host-calls) | Prepared storage, machine, RAM and callback context |
-| Gas-only execution to the next interrupt | [`@prepared.run.gas`](#gas-only-execution) | Prepared storage, machine and RAM |
-| Stop at each host request, fault or exit | [`@interpreter.run`](#bounded-interpretation) | Program storage, machine, RAM and step budget |
-| Inspect one instruction and its successor PC | [`@interpreter.step`](#bounded-interpretation) | Program storage, machine and RAM |
+| Stop at each host request, fault or exit | [`@interpreter.run`](#interpretation) | Program storage, machine and RAM |
+| Inspect one instruction and its successor PC | [`@interpreter.step`](#interpretation) | Program storage, machine and RAM |
 
 ## Run a raw program
 
@@ -37,8 +35,7 @@ final byte marks PC 0. No mapped pages are needed for this program.
     ~machine: %Machine = @machine.init(0, 22)
     ~machine/regs[0] = 4294901760
     ~ram: %Memory = zeroinitializer
-    ~steps: i64 = 1
-    %exit = &try @interpreter.run(%program, ~machine, ~ram, ~steps)
+    %exit = @interpreter.run(%program, ~machine, ~ram)
     &try icmp eq i8 %exit/reason, &Reason::Halt
     &try icmp eq i64 %exit/gas, 0
 }
@@ -214,9 +211,9 @@ this conversion. Use the interrupting PC for resumable results.
 | Fault | page base | Retry PC and charge status |
 | Host | host index | Calling PC and charge status before the host reply |
 
-A bounded runner can return `!(%Limit)%Invocation`. Step-budget exhaustion
-and local resource refusal use the failure channel. Neither consumes a guest
-exit code or implies that the machine ran out of gas.
+Execution returns a guest outcome directly. Standard initialization and
+argument invocation can also report local storage or gas validation
+failures through their error channel.
 
 ## Sparse guest memory
 
@@ -479,7 +476,7 @@ original registers. After permission checks, short loads extend to 64 bits
 according to signedness and stores write the low bytes only. A failed
 transfer leaves the destination and all RAM unchanged.
 
-## Bounded interpretation
+## Interpretation
 
 `<rx-pvm:interpreter>` composes the three instruction families. The
 [dispatch test](../tests/pvm/interpreter.xlls) runs all 139 defined
@@ -490,11 +487,8 @@ opcodes with a following trap. This accounts for 85 register mutations,
   exposes the single-step PC. An invalid entry panics before charging.
   The paper's step signature omits out-of-gas, but its explicit transition
   and outer invocation require it, so the step can report it.
-- `@interpreter.run(program, machine, ram, remaining)` returns
-  `!(%Limit)%Invocation`. Pass exclusive references for the machine, RAM
-  and unsigned remaining-attempt count. Each attempted step consumes one
-  unit even if it suspends. Budget exhaustion returns `&Limit::Steps` and
-  preserves the next machine state. Supply a new budget to continue.
+- `@interpreter.run(program, machine, ram)` returns a `%Invocation` at
+  the next guest interrupt. Pass exclusive references for machine and RAM.
 - An uncharged entry pays for the whole containing block, even at an
   interior instruction. A successful terminator clears the flag, including
   a self-jump. Insufficient gas leaves the balance unchanged. Add gas and
@@ -515,18 +509,18 @@ Zero means no price yet. A two-entry FIFO keyed by exact block start plus
 one can supply the price after a slot collision. Otherwise the runner
 finds the start and calls `@gas.block`. Every uncharged entry still checks
 and debits gas. Paid continuations depend only on the machine's charged
-flag. Execution reads live registers and RAM on every attempt.
+flag. Execution reads live registers and RAM at execution time.
 
 The local tables take 1,064 bytes including one validity word and the
 32-byte FIFO. They survive host callbacks and expire on return, including
-faults and step limits. Standalone `@instruction.decode` and
+faults. Standalone `@instruction.decode` and
 `@interpreter.step` always decode directly.
 
-The budget bounds instruction attempts. Pricing a long block still visits
+Pricing a long block visits
 the entire block before the first instruction executes. Entering an
 uncharged interior PC also scans backward to the block start. To bound
 work for a caller, consider the size of the accepted program, page pool,
-output buffer and callback work alongside the attempt budget.
+output buffer and callback work alongside the guest gas balance.
 
 ## Prepared programs
 
@@ -538,8 +532,8 @@ Keep the borrowed bytes live and immutable through the last run for that
 binding. Treat the fields as private. Concurrent or reentrant calls need
 separate owners.
 
-Use `@prepared.run(owner, machine, ram, remaining)` or
-`@host.prepared(owner, machine, ram, remaining, callback, context)` from
+Use `@prepared.run(owner, machine, ram)` or
+`@host.prepared(owner, machine, ram, callback, context)` from
 `<rx-pvm:host>` for automatic replies. Both use the prepared interpreter. Only
 program data, decoded instructions, prices and handler pointers survive
 in the owner. Supply fresh machine state and RAM for a new
@@ -614,10 +608,10 @@ payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-By default each operation handler executes one guest instruction. Arithmetic and a
-following branch have separate slots and consume one attempt each. A pause
-between them preserves the block charge. Resuming at the branch reads the
-current registers. Direct entry at that PC pays for the containing block.
+By default each emitted operation handler executes one guest instruction.
+Arithmetic and a following branch have separate slots. Direct entry at the
+branch reads the current registers and pays for the containing block
+unless the machine already carries its charge.
 
 Call `@prepared.enable.pairs(owner)` after either initializer to opt in
 for that binding. Rebinding restores the unfused default. A late opt-in
@@ -637,13 +631,11 @@ full add. A full left shift by 32 feeding a logical full right shift by
 32 writes the intermediate value and then the original low word, zero
 extended. Other eligible combinations use the general register
 equations. A caller entering the second operation sees its original
-handler. A final bounded attempt commits only the first effect and
-resumes at the paid second PC. Neither the block charge nor the arena
-capacity changes.
+handler. Neither the block charge nor the arena capacity changes.
 
 A register add feeding the base of an indirect load can form an indexed
 load. Both add widths, all seven load forms and every signed offset are
-eligible. The handler commits the sum and checks the next attempt before
+eligible. The handler commits the sum before
 calling the original load handler through its prepared pointer. This
 retains one internal indirect call while saving an outer dispatch on
 completion. The load uses its own PC and memory backend. A fault leaves
@@ -657,9 +649,8 @@ the longest legal match at the current start. A shorter pair remains
 when the load is independent or separated by a marker. An earlier pair
 still takes priority over an overlapping match starting later.
 
-A scaled load commits the shift and sum in order, admitting each
-following attempt separately. Entry at the add skips the shift. Entry
-at the load skips both arithmetic operations. A fault at the load keeps
+A scaled load commits the shift and sum in order. Entry at the add
+skips the shift. Entry at the load skips both arithmetic operations. A fault at the load keeps
 all preceding writes. The load uses the same prepared handler as an
 indexed load. Completing the triple saves one additional outer dispatch
 over the address pair.
@@ -669,24 +660,23 @@ through its terminator. A host call stays in that block. Publish the
 map entries only after the whole block fits. Interior entry starts
 at the requested instruction, preserving the caller's charge state.
 If the map is unavailable or the block exceeds the remaining capacity,
-the ordinary interpreter continues with the same machine, RAM, prices
-and budget through all remaining host replies. A fresh invocation can
+the ordinary interpreter continues with the same machine, RAM and prices
+through all remaining host replies. A fresh invocation can
 still use that space for a smaller block.
 
-Unresolved static handlers store byte PCs until another attempt is
-available. A conditional stores the left register, right register or
+Unresolved static handlers store byte PCs until first execution.
+A conditional stores the left register, right register or
 signed immediate, taken PC and fallthrough PC. Its first resolution
 [prepares both destinations in order](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L3265-L3289).
 Equal PCs share a charge. Once both fit, the handler replaces both PCs
 with charge indices, installs the resolved predicate and returns its
-own slot. Dispatch retries that slot within the same attempt. A guest
-self-loop always targets a separate charge and spends an attempt.
+own slot. Resolving a branch does not charge it again. A guest self-loop
+always targets a separate charge.
 
 If either block cannot fit, the predicate still selects a byte PC.
 The handler retains both byte PCs and skips further two-arm resolution
-until rebind or a layout change resets the arena. Subsequent visits
+until rebind resets the arena. Subsequent visits
 fetch only the chosen successor. Any complete block remains available.
-A final attempt selects the byte PC without preparing either arm.
 
 [Direct jumps and explicit fallthrough](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4779-L4858)
 start with source and destination PCs. If the destination charge is
@@ -704,23 +694,20 @@ halts immediately. Other addresses must be nonzero and even. The handler
 reads entry `address / 2 - 1` from the program jump table on every transfer.
 A declared zero-width entry supplies PC zero under the Gray Paper rules.
 
-With another attempt available, the handler resolves the target through
+The handler resolves the target through
 the same exact PC map as a static jump and returns the debit index directly.
 An interior PC, invalid ordinal or malformed address panics at the source.
-On the final attempt the handler still validates the destination. A legal
-target becomes the unpaid PC without preparation. A full arena also leaves
-a legal destination unpaid so checked execution can continue there.
+A full arena leaves a legal destination unpaid so checked execution can
+continue there.
 
 The dispatch loop passes the invocation frame and current index to each
-handler. Sequential operations return the following index. At a local
-budget stop the loop recovers the successor PC from metadata. A charge
-handler marks an unpaid transfer destination. An operation marks a paid
-sequential continuation.
+handler. Sequential operations return the following index. The loop
+checks the current published length before each lookup because resolving
+a transfer can publish more blocks.
 A fault reports the causing instruction.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
-and copy it back on every exit, including a step limit or fault. On 64-bit
-targets the machine occupies 128 bytes and the frame occupies 264 bytes.
+and copy it back on every exit, including a fault.
 These two copies cover all registers, PC, gas and the charged flag.
 Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.
@@ -728,59 +715,22 @@ Plain `@host.run` operates directly on the caller's machine.
 Each prepared block starts with a charge handler that holds the block
 price and advances one slot to the first operation. A fresh interior
 entry pays the same price before dispatching directly to the requested
-operation, skipping the prefix. A successful charge and
-its operation share one guest attempt. A failed charge spends that
-attempt at the requested PC, including on an interior entry. Paid
+operation, skipping the prefix. A failed charge reports the requested
+PC, including on an interior entry. Paid
 retries go straight to the operation.
 
 Prepared entry reads the incoming retry flag before marking the dispatch
 paid. No guest operation or callback runs until the required debit succeeds.
 A successful debit subtracts gas and leaves the flag alone. A failed one
 clears it without changing the balance. Hosts and faults retain payment.
-A budget stop before a new charge or a pause for capacity leaves the
+A transfer to a block that cannot fit leaves the
 destination unpaid. Halt and panic clear the flag at the invocation boundary.
-
-In bounded execution, unlikely uses an ordinary
-operation handler and spends one attempt. Resolving a destination spends
-no guest step.
 
 The prepared handler argument and result use the same unsigned 32-bit
 target as the ordinary call path in the pinned PolkaVM interpreter.
 Values below 131,071 index the arena. The all-ones value (0xffffffff)
-returns the interrupt recorded in the frame. Byte PCs, gas and public
-attempt counts remain 64-bit.
-The bounded runner keeps the reason and remaining attempts in its frame.
-A transfer with no remaining attempts records the PC without preparing
-or charging its successor.
-
-### Gas-only execution
-
-Use `@prepared.run.gas(owner, machine, ram)` when gas alone should limit
-guest execution. It returns a `%Invocation` at a host call, fault or
-terminal exit. The caller retains the machine and RAM for retry.
-Gas remains an unsigned 64-bit balance. Every fresh block costs at
-least one gas. A large balance can permit a long run. Use the bounded
-APIs for an independent instruction limit. They still count every
-attempt even when the initial budget is 2⁶⁴ − 1.
-
-The [ordinary PolkaVM loop](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L1793-L1809)
-and the gas-only loop check the current published length before each
-handler lookup. During the exclusive loan, the invocation table owns the
-published length. Each successful reservation updates it after filling
-the block and its map entries. All prepared exits return the length to
-the owner alongside machine writeback, including failed step limits.
-A handler can append a block, return a new index or
-retry its own patched slot. Returning 0xffffffff ends dispatch with the
-stored interrupt. The loop never counts attempts. Transfers can always
-prepare a successor while capacity permits. A capacity pause resumes at
-the selected byte PC, using checked execution if that block cannot fit.
-Both modes share the prepared owner and handler functions.
-
-Switching between bounded and gas-only calls discards published slots,
-patched links and map entries together. The next complete block clears
-the active map prefix before publishing its new indices. The program,
-borrowed workspace, price FIFO and fallback diagnostic survive the switch.
-A bounded call with zero attempts leaves the layout untouched.
+returns the interrupt recorded in the frame. Public PCs and gas remain
+64-bit.
 
 ### Interpreter comparison
 
@@ -792,20 +742,12 @@ preparation, resolve both edges and restart the branch. Ragnaröx
 retains separate metadata for arbitrary entry,
 pauses, faults and host continuations.
 
-The bounded loop keeps the remaining attempts in the invocation frame.
-Indirect handlers pass permission to prepare a successor separately from
-the address. Resolution itself spends no attempts. Charge handlers
-share the reserved attempt with the next operation. Only a continuing
-guest operation reserves a new attempt. A failed charge exits with the
-current attempt spent, including at the maximum unsigned budget.
-
-Gas-only preparation follows PolkaVM's
+Preparation follows PolkaVM's
 [`Compiler::unlikely`](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4905).
 Each `unlikely` contributes to pricing and emits no slot. A leading
 marker still names the debit. Interior markers map to the next emitted
 operation. A failed charge reports the requested PC. After payment a
 fault reports the operation's own PC. Operand bytes stay unmapped.
-Bounded preparation retains a slot and an attempt for every marker.
 
 Both interpreters price each block as they prepare it. Ragnaröx feeds each
 original instruction into the same scheduler as `@gas.block` before lowering
@@ -818,27 +760,19 @@ interpreter and arena fallback test the mode per access.
 
 ## Generic host calls
 
-`@host.run` from `<rx-pvm:host>` wraps bounded invocation with the
-[host transition](../vendor/graypaper/text/pvm.tex). Start a fresh run
-with an uncharged machine. When retrying after a fault or local step stop,
-reuse the existing machine, RAM and context. Each guest attempt spends one
-step from the same budget, including each ecalli. Callback work itself is
-the caller's responsibility.
+`@host.run(program, machine, ram, callback, context)` and
+`@host.prepared(owner, machine, ram, callback, context)` implement the
+[host transition](../vendor/graypaper/text/pvm.tex). Each returns a
+`%Invocation`. Start a fresh run with an uncharged machine. When retrying
+after a fault, reuse the existing machine, RAM and context. A callback can
+replenish gas, so the caller controls callback work and replenishment.
 
-Use `@host.prepared.gas(owner, machine, ram, callback, context)` for
-[gas-only execution](#gas-only-execution) with automatic replies. It
-returns a `%Invocation` and imposes no instruction limit. A callback can
-replenish gas, so use `@host.prepared` when guest attempts must stay
-bounded. The caller must bound callback work separately in both modes.
-
-Prepared ecalli suspends at its own PC. Both automatic runners keep the
+Prepared ecalli suspends at its own PC. The prepared runner keeps the
 causing cell across the callback. A continuing reply advances to the
-decoded next PC exactly once. The bounded runner advances even when
-the budget reaches zero and dispatches the adjacent slot only if another
-attempt remains. The gas-only runner follows the
+decoded next PC exactly once. The runner follows the
 [PolkaVM host continuation](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L3453-L3469)
-by looking up the successor PC with the existing block payment. Both
-recheck the live RAM backend before returning to prepared code.
+by looking up the successor PC with the existing block payment. It
+rechecks the live RAM backend before returning to prepared code.
 
 A manual suspension retains no continuation after return. Local execution
 and arena fallback use the checked instruction mask to advance. Once
@@ -899,8 +833,8 @@ malformed lengths, empty regions and large declarations with a tiny pool.
 ## Argument invocation
 
 `@invoke` from `<rx-pvm:invoke>` runs one fresh standard program with the
-container, byte PC, gas, arguments, callback, context, page pool, output
-slice and step count. Keep the inputs live and unchanged and supply disjoint
+container, byte PC, gas, arguments, callback, context, page pool and output
+slice. Keep the inputs live and unchanged and supply disjoint
 mutable context, page pool and output storage. The returned `%Result`
 contains the gas consumed, an outcome and a read-only output view into
 the caller's buffer. Reusing the page pool does not invalidate this view.
@@ -913,7 +847,7 @@ the caller's buffer. Reusing the page pool does not invalidate this view.
   when it exceeds local capacity. Readable data is copied only after the
   entire range and destination capacity pass, as in
   [Ragnarök's capture rules](https://github.com/jacogr/ragnarok/blob/master/src/pvm/output.nim).
-- Local failures use `%Limit`. Steps indicates an exhausted attempt budget.
+- Local failures use `%Limit`.
   Resources means insufficient page or output storage. InvalidGas indicates
   that the final balance exceeded the initial gas and unsigned consumption
   would underflow. Host mutations before a local failure are not rolled back.
@@ -949,8 +883,8 @@ three-register table, with separate fixed programs for other behavior.
 Run the [workload](../verification/pvm/baseline.xlls) on merged master only.
 It validates one raw program, starts with r1 zero and r2 one, and executes
 `add_32` and a backward jump one million times. Each block consumes 15 gas.
-The next attempt stops at PC zero with OutOfGas. The executable checks
-r1 = 1,000,000, zero gas and 2,000,001 attempts. A nonzero process status
+The next debit stops at PC zero with OutOfGas. The executable checks
+r1 = 1,000,000 and zero gas. A nonzero process status
 signals a failed check. Elapsed time has no pass threshold.
 
 After `make setup`, use the following commands from the root with Python 3.

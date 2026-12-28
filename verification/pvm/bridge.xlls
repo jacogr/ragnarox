@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
-&import <rx-pvm:machine> { %Machine, %Invocation, %Limit, @machine.init, &Reason::Host, &Reason::Fault }
+&import <rx-pvm:machine> { %Machine, %Invocation, @machine.init, &Reason::Host, &Reason::Fault }
 &import <rx-pvm:program> { %Program, @program.validate }
 &import <rx-pvm:gas> { @gas.block }
 &import <rx-pvm:memory> {
@@ -83,15 +83,15 @@ define private i64 @compare(%Program %p, &ref %Prepared ~owner, ptr(&const i64) 
 	&ret %size
 }
 
-; Keep the same step budget and host policy for both public entry points.
-define private !(%Limit)%Invocation @run(%Program %p, &ref %Prepared ~owner, i1 %prepared,
-		&ref %Machine ~m, &ref %Memory ~ram, &ref i64 ~remaining) {
+; Use the same host policy for both runners.
+define private %Invocation @run(%Program %p, &ref %Prepared ~owner, i1 %prepared,
+		&ref %Machine ~m, &ref %Memory ~ram) {
 	; Prepared runs retain their table across interrupts.
 	&if %prepared {
-		%cached = &try @prepared.run(~owner, ~m, ~ram, ~remaining)
+		%cached = @prepared.run(~owner, ~m, ~ram)
 		&ret %cached
 	}
-	%ordinary = &try @interpreter.run(%p, ~m, ~ram, ~remaining)
+	%ordinary = @interpreter.run(%p, ~m, ~ram)
 	&ret %ordinary
 }
 
@@ -127,56 +127,50 @@ define private i64 @replay(%Program %p, &ref %Prepared ~owner, i1 %prepared, ptr
 		~m/regs[~i] = %seed[~i]
 		~i = add i64 ~i, 1
 	}
-	; A frozen back edge can consume the whole 512-gas budget.
-	~remaining: i64 = select i1 &(icmp ne i64 %frozen, 0), i64 1024, i64 32
 	~n: i64 = 0
-	; Limit replay independently of gas and the reference runner.
+	; Replay through the requested interrupt and return its snapshot.
 	&while icmp ule i64 ~n, %event {
-		; Never present a local limit as an architectural event.
-		&if %e = @run(%p, ~owner, %prepared, ~m, ~ram, ~remaining) {
-			; Snapshot before applying any host response or page repair.
-			&if icmp eq i64 ~n, %event {
-				%out[1] = zext i8 %e/reason to i64
-				%out[2] = %e/detail
-				%out[3] = %e/pc
-				%out[4] = %e/gas
-				~i = 0
-				; Include the entire architectural register file.
-				&while icmp ult i64 ~i, 13 {
-					%out[&(add i64 ~i, 5)] = ~m/regs[~i]
-					~i = add i64 ~i, 1
-				}
-				; Bound the metadata walk by the two supplied slots.
-				&if icmp ugt i64 ~ram/used, 2 { &ret -1 }
-				~i = 0
-				; Every installed page must still allow writes at this interrupt.
-				&while icmp ult i64 ~i, ~ram/used {
-					; A readable snapshot alone would miss a permission downgrade.
-					&if icmp ne i8 ~slots[~i]/access, &Access::Write { &ret -1 }
-					~i = add i64 ~i, 1
-				}
-				%size = mul i64 ~ram/used, 4096
-				; Return only complete page images.
-				&if %count = @memory.capture(~ram, 65536, %size, &(@slice.from(%bytes, 8192))) {
-					; Reject unreadable or incomplete output.
-					&if icmp eq i64 %count, %size { &ret %size }
-				}
-				&ret -1
+		%e = @run(%p, ~owner, %prepared, ~m, ~ram)
+		; Snapshot before applying any host response or page repair.
+		&if icmp eq i64 ~n, %event {
+			%out[1] = zext i8 %e/reason to i64
+			%out[2] = %e/detail
+			%out[3] = %e/pc
+			%out[4] = %e/gas
+			~i = 0
+			; Include the entire architectural register file.
+			&while icmp ult i64 ~i, 13 {
+				%out[&(add i64 ~i, 5)] = ~m/regs[~i]
+				~i = add i64 ~i, 1
 			}
-			; Both fixture host instructions encode a one-byte index.
-			&if icmp eq i8 %e/reason, &Reason::Host {
-				~m/regs[7] = add i64 ~m/regs[7], %e/detail
-				~m/pc = add i64 ~m/pc, 2
-			} &else {
-				; Only an upper-page fault may be retried.
-				&if icmp ne i8 %e/reason, &Reason::Fault { &ret -1 }
-				; Reject any unexpected fault address.
-				&if icmp ne i64 %e/detail, 69632 { &ret -1 }
-				; Repair the missing mapping before re-execution.
-				&if @memory.map(~ram, 69632, &Access::Write) {} &else %repair { &ret -1 }
+			; Bound the metadata walk by the two supplied slots.
+			&if icmp ugt i64 ~ram/used, 2 { &ret -1 }
+			~i = 0
+			; Every installed page must still allow writes at this interrupt.
+			&while icmp ult i64 ~i, ~ram/used {
+				; A readable snapshot alone would miss a permission downgrade.
+				&if icmp ne i8 ~slots[~i]/access, &Access::Write { &ret -1 }
+				~i = add i64 ~i, 1
 			}
-		} &else %limit {
+			%size = mul i64 ~ram/used, 4096
+			; Return only complete page images.
+			&if %count = @memory.capture(~ram, 65536, %size, &(@slice.from(%bytes, 8192))) {
+				; Reject unreadable or incomplete output.
+				&if icmp eq i64 %count, %size { &ret %size }
+			}
 			&ret -1
+		}
+		; Both fixture host instructions encode a one-byte index.
+		&if icmp eq i8 %e/reason, &Reason::Host {
+			~m/regs[7] = add i64 ~m/regs[7], %e/detail
+			~m/pc = add i64 ~m/pc, 2
+		} &else {
+			; Only an upper-page fault may be retried.
+			&if icmp ne i8 %e/reason, &Reason::Fault { &ret -1 }
+			; Reject any unexpected fault address.
+			&if icmp ne i64 %e/detail, 69632 { &ret -1 }
+			; Repair the missing mapping before re-execution.
+			&if @memory.map(~ram, 69632, &Access::Write) {} &else %repair { &ret -1 }
 		}
 		~n = add i64 ~n, 1
 	}
