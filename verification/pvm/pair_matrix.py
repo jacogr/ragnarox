@@ -26,7 +26,11 @@ COMPILER = ROOT / "build/xllc"
 ARMS = ("baseline", "current", "pairs")
 BRIDGES = (("perf", "perf"), ("guest", "guests"))
 
-PAIR_HANDLERS = ("thread.extract.wl", "thread.extract.wa", "thread.extract.fl", "thread.extract.fa",
+PAIR_HANDLERS = ("thread.post.byte.dynamic", "thread.post.byte.region",
+                 "thread.post.half.dynamic", "thread.post.half.region",
+                 "thread.post.word.dynamic", "thread.post.word.region",
+                 "thread.post.full.dynamic", "thread.post.full.region",
+                 "thread.extract.wl", "thread.extract.wa", "thread.extract.fl", "thread.extract.fa",
                  "thread.address.ww", "thread.address.wf",
                  "thread.address.fw", "thread.address.ff", "thread.indexed.word", "thread.indexed.full")
 TRIPLE_HANDLERS = ("thread.scaled.ww", "thread.scaled.wf", "thread.scaled.fw", "thread.scaled.ff")

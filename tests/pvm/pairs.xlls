@@ -918,3 +918,135 @@ define private i32 @store.width() {
 	; Entering the indexed load suffix must still run one original load.
 	&try @check.width(~m, ~ram, 2, 1)
 }
+
+&test "a denied store retries at the paid PC before advancing its base once" {
+	~wire: [12 x i8] = c"\00\00\08\78\12\00\95\11\01\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~row: i8 = 0
+	; Deny the byte store outright and split each wider store across the boundary.
+	&while icmp ult i8 ~row, 4 {
+		%width = shl i64 1, &(zext i8 ~row to i64)
+		~wire[3] = add i8 120, ~row
+		~wire[8] = trunc i64 %width to i8
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pages: [2 x %Page]
+		~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+		&try @memory.map(~ram, 65536, &Access::Write)
+		&try @memory.map(~ram, 69632, &Access::Read)
+		%base = sub i64 69632, &(lshr i64 %width, 1)
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[0] = 4294901760
+		~m/regs[1] = %base
+		~m/regs[2] = 41
+		~empty: %Machine = ~m
+		~empty/gas = 0
+		%low = @prepared.run(~s[0], ~empty, ~ram)
+		&try icmp eq i8 %low/reason, &Reason::OutOfGas
+		&try icmp eq i64 ~empty/regs[1], %base
+		%fault = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %fault/reason, &Reason::Fault
+		&try icmp eq i64 %fault/detail, 69632
+		&try icmp eq i64 %fault/pc, 0
+		&try icmp eq i1 %fault/charged, true
+		&try icmp eq i64 ~m/regs[1], %base
+		~v: i64 = 0
+		%before = &try @memory.load(~ram, %base, %width, ~v)
+		&try icmp eq i64 ~v, 0
+		; Repair and change the source while keeping the paid block at zero gas.
+		&try @memory.map(~ram, 69632, &Access::Write)
+		~m/gas = 0
+		~m/regs[2] = 99
+		%halt = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %halt/reason, &Reason::Halt
+		&try icmp eq i64 ~m/regs[1], &(add i64 %base, %width)
+		%after = &try @memory.load(~ram, %base, %width, ~v)
+		&try icmp eq i64 ~v, 99
+		; Direct entry at the addition must skip even a store to an invalid address.
+		~m/pc = 3
+		~m/charged = true
+		~m/regs[1] = -1
+		%suffix = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %suffix/reason, &Reason::Halt
+		&try icmp eq i64 ~m/regs[1], &(sub i64 %width, 1)
+		~row = add i8 ~row, 1
+	}
+}
+
+&test "post-increment stores use the old aliased pointer across backend switches" {
+	~wire: [12 x i8] = c"\00\00\08\78\11\FF\95\11\01\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: %Regions = zeroinitializer
+	~r/ro/base = 65536
+	~r/rw/base = 131072
+	~r/rw/size = 4096
+	~r/stack/base = 262144
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~row: i8 = 0
+	; Use a displacement of -1 and preserve high bits in the pointer update.
+	&while icmp ult i8 ~row, 4 {
+		%width = shl i64 1, &(zext i8 ~row to i64)
+		~wire[3] = add i8 120, ~row
+		~wire[8] = trunc i64 %width to i8
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pass: i8 = 0
+		; Reuse one published handler from dynamic pages to regions and back.
+		&while icmp ult i8 ~pass, 3 {
+			%standard = icmp eq i8 ~pass, 1
+			~ram/regions = select i1 %standard, ptr &addr(~r), ptr null
+			%addr = select i1 %standard, i64 131072, i64 65536
+			%base = add i64 %addr, 4294967297
+			~seed: %Machine = @machine.init(0, 1000)
+			~seed/regs[0] = 4294901760
+			~seed/regs[1] = %base
+			~m: %Machine = ~seed
+			%exit = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %exit/reason, &Reason::Halt
+			&try icmp eq i64 ~m/regs[1], &(add i64 %base, %width)
+			~v: i64 = 0
+			%read = &try @memory.load(~ram, %addr, %width, ~v)
+			%mask = lshr i64 -1, &(sub i64 64, &(mul i64 %width, 8))
+			&try icmp eq i64 ~v, &(and i64 %base, %mask)
+			&try @check.width(~seed, ~ram, 1, 2)
+			&try @check.width(~seed, ~ram, 2, 1)
+			~pass = add i8 ~pass, 1
+		}
+		~row = add i8 ~row, 1
+	}
+}
+
+&test "only a full-width self-add of the stored width can join a store" {
+	~wire: [12 x i8] = c"\00\00\08\7B\12\00\95\11\08\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	~m/regs[2] = 123
+	~steps: [6 x i8] = c"\04\00\F8\08\08\08"
+	~regs: [6 x i8] = c"\11\11\11\12\21\11"
+	~i: i64 = 0
+	; Reject short, zero and negative strides, different registers and word adds.
+	&while icmp ult i64 ~i, 6 {
+		~wire[6] = select i1 &(icmp eq i64 ~i, 5), i8 131, i8 149
+		~wire[7] = ~regs[~i]
+		~wire[8] = ~steps[~i]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~run: %Machine = ~m
+		%exit = @prepared.run(~s[0], ~run, ~ram)
+		&try icmp eq i8 %exit/reason, &Reason::Halt
+		&try @check.width(~m, ~ram, 1, 1)
+		~i = add i64 ~i, 1
+	}
+}
