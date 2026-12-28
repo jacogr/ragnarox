@@ -6,10 +6,10 @@
 	%Prepared, %Thread, %Target, @prepared.init, @prepared.run, @prepared.run.gas, @interpreter.run
 }
 &import <rx-pvm:machine> {
-	%Machine, %Invocation, @machine.init, &Reason::Panic, &Reason::Fault,
+	%Machine, %Invocation, @machine.init, &Reason::Continue, &Reason::Panic, &Reason::Fault,
 	&Reason::Host, &Reason::Halt, &Reason::OutOfGas, &Limit::Steps
 }
-&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.store, &Access::Absent, &Access::Read, &Access::Write }
 &import <rx-pvm:program> { %Program, @program.validate }
 
 @gas.owner = private global %Prepared zeroinitializer
@@ -342,4 +342,47 @@ define private %Target @gas.unpublished(&ref %Thread ~t, %Target %pos) {
 	&try icmp eq i1 %host/charged, true
 	&try icmp eq i64 %host/gas, 0
 	&try icmp eq i64 ~m/regs[1], 42
+}
+
+&test "signed loads preserve an aliased address through permission faults and paid retries" {
+	; Load a signed halfword through r12 into r12, then return through r0.
+	%p = &try @program.validate(&s"\00\00\04\7F\CC\32\00\05")
+	~s: ptr(%Prepared) = @gas.owner
+	@prepared.init(~s[0], %p)
+	~pass: i64 = 0
+	; Exercise the latest hint, the older hint at an exact fit and a split.
+	&while icmp ult i64 ~pass, 3 {
+		~pages: [2 x %Page]
+		~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+		&try @memory.map(~ram, 65536, &Access::Write)
+		&try @memory.map(~ram, 69632, &Access::Write)
+		%edge = add i64 69629, ~pass
+		%address = select i1 &(icmp eq i64 ~pass, 0), i64 65537, i64 %edge
+		%seed = &try @memory.store(~ram, %address, 2, 65534)
+		&try icmp eq i8 %seed/reason, &Reason::Continue
+		; Move the exact fit into the older hint.
+		&if icmp eq i64 ~pass, 1 {
+			%touch = &try @memory.store(~ram, 69632, 1, 0)
+			&try icmp eq i8 %touch/reason, &Reason::Continue
+		}
+		%denied = select i1 &(icmp eq i64 ~pass, 2), i64 69632, i64 65536
+		&try @memory.map(~ram, %denied, &Access::Absent)
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[0] = 4294901760
+		%wide = add i64 4294967296, %address
+		~m/regs[12] = %wide
+		%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+		&try icmp eq i8 %fault/reason, &Reason::Fault
+		&try icmp eq i64 %fault/detail, %denied
+		&try icmp eq i64 %fault/pc, 0
+		&try icmp eq i1 %fault/charged, true
+		&try icmp eq i64 ~m/regs[12], %wide
+		&try @memory.map(~ram, %denied, &Access::Read)
+		~m/gas = 0
+		%retry = @prepared.run.gas(~s[0], ~m, ~ram)
+		&try icmp eq i8 %retry/reason, &Reason::Halt
+		&try icmp eq i64 ~m/regs[12], -2
+		&try icmp eq i1 ~s[0]/fallback, false
+		~pass = add i64 ~pass, 1
+	}
 }

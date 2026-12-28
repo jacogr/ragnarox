@@ -240,9 +240,11 @@ even when the source addresses stay the same.
 
 ### Page index
 
-Scalar accesses check up to two slot indices against the full page base
-and live permission. A crossing checks both pages before copying the two
-spans and retains the pair in guest order.
+Scalar accesses compare the full page base against up to two hints.
+On a hit, the same borrowed page supplies the live permission and the
+unaligned little-endian field. Only a crossing needs a temporary buffer.
+It checks both pages before copying either span and retains the pair in
+guest order. A failed load leaves the destination unchanged.
 
 Image validation records the first four runs of consecutive page bases.
 A gap starts a new run. Each record stores the base, byte length and first
