@@ -328,3 +328,46 @@ memory. The sparse rows therefore include different restoration strategies.
 | sparse-aligned-1000 | 1267.479 | 129.292 | 122.228 | 1226.906 | 67.125 | 17.063 | 18.28× | 71.91× |
 | sparse-crossing-1000 | 1227.979 | 119.084 | 78.291 | 1230.614 | 115.781 | 17.782 | 10.63× | 69.21× |
 | blocks-alternating-1000 | 653.563 | 27.250 | 28.000 | 648.479 | 17.636 | 15.875 | 36.77× | 40.85× |
+
+## Matched pair dispatch comparison
+
+The manual [pair workflow](../../.github/workflows/pvm-pairs.yml) runs on master. Each architecture
+and mode gets its own runner. Compare variants within one job. Each job
+stages the PVM and codecs from `7edad9300ee3eb8414bafd52db0f21fc8c11391a`
+and the measured revision under `build/`. All variants use the current
+drivers, xllc, vendor inputs, fixtures and locked release PolkaVM. The job
+checks vendor and reference sources against the baseline. The pairs arm
+enables pairs after each successful owner binding. The baseline and
+current arms use their ordinary defaults.
+
+The first pass measures baseline, current and pairs. The second runs the
+same binaries in reverse variant order, verifying executable hashes.
+Each variant includes a separate PolkaVM measurement in both passes.
+Synthetic results aggregate twelve processes per engine. Compiled guests
+aggregate two processes with both engines per process. Each process
+contributes its first call to cold and the median of calls 4–13 to reuse.
+Take medians across processes. Cold includes admission, guest reset and
+execution, including lazy preparation. Reuse retains prepared code and
+restores guest inputs. Read raw samples in each variant's results.json.
+The first six synthetic rounds and first compiled round are pass one.
+The revision field names the driver checkout. The interpreter_revision
+field names the source archive. Object text measures the whole bridge
+including the interpreter. Linked text also includes the Rust driver and
+reference engine. A companion object with local labels must have identical
+text to the measured object. The summary records individual handler text
+sizes alongside static switch and division sites in optimized IR. These
+include untaken paths. Dispatch counts cover the outer loop only.
+
+After all timed passes, separate instrumented copies replay a cold and
+first reused call with ordinary output checks. Dispatch counts include
+charge handlers and predicate retries. Subtract the pairs count from
+current for observed savings. Cold preparation sums elapsed nanoseconds
+from entry to publication of each lazily prepared block. Probe overhead,
+clock resolution and scheduling affect these totals. Avoid subtracting
+them from independent call timings. First reuse must publish no new
+blocks. The probe never enters a measured link.
+
+Keep the unfused default pending independent validation and the matched
+matrix. Evaluate preparation cost, text growth, cold and reused results
+and both modes together. The comparison does not select families or
+change the separate timing goal in #85.
