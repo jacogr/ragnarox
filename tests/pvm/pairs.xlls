@@ -238,7 +238,10 @@ define private i1 @check.extract(%Program %p, i32 %width) {
 	%other = &try @program.validate(&s"\00\00\08\97\12\08\98\12\08\32\00\49")
 	&try @check.extract(%other, 1)
 	%reverse = &try @program.validate(&s"\00\00\08\97\12\20\98\22\1C\32\00\49")
-	&try @check.extract(%reverse, 1)
+	; Left 32 then right 28 is outside the shifted-word rule.
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_wide_extract") { ~width = 2 }
+	&try @check.extract(%reverse, ~width)
 	%word = &try @program.validate(&s"\00\00\08\8A\12\00\8C\22\20\32\00\49")
 	&try @check.extract(%word, 1)
 	%full = &try @program.validate(&s"\00\00\08\97\12\00\98\22\40\32\00\49")
@@ -1690,4 +1693,206 @@ define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
 	&try icmp eq i8 %panic/reason, &Reason::Panic
 	&try icmp eq i64 ~seed/regs[2], 4294967295
 	&try icmp eq i64 ~seed/regs[3], 77
+}
+
+&test "residual logical extraction requires legal full counts and a dead intermediate" {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_wide_extract") { ~width = 2 }
+	%p = &try @program.validate(&s"\00\00\08\97\12\3F\98\22\00\32\00\49")
+	&try @check.extract(%p, ~width)
+	%arith = &try @program.validate(&s"\00\00\08\97\12\29\99\22\04\32\00\49")
+	&try @check.extract(%arith, 1)
+	%unsafe = &try @program.validate(&s"\00\00\08\97\12\40\98\22\3F\32\00\49")
+	&try @check.extract(%unsafe, 1)
+}
+
+&test "multiply and add preserve the product and require one same-width use" {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_mul_add") { ~width = 2 }
+	; Alias the multiply input and consume either side of the add.
+	%word = &try @program.validate(&s"\00\00\08\C0\21\02\BE\12\03\32\00\49")
+	&try @check.extract(%word, ~width)
+	%full = &try @program.validate(&s"\00\00\08\CA\21\02\C8\21\02\32\00\49")
+	&try @check.extract(%full, ~width)
+	%mixed = &try @program.validate(&s"\00\00\08\CA\21\02\BE\21\02\32\00\49")
+	&try @check.extract(%mixed, 1)
+	%twice = &try @program.validate(&s"\00\00\08\CA\21\02\C8\22\02\32\00\49")
+	&try @check.extract(%twice, 1)
+}
+
+&test "literal consumers preserve signed values and operand order" {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_literal_alu") { ~width = 2 }
+	; A negative literal is the right input to a noncommuting operation.
+	%sub = &try @program.validate(&s"\00\00\08\33\02\FE\C9\21\03\32\00\49")
+	&try @check.extract(%sub, ~width)
+	%imm = &try @program.validate(&s"\00\00\08\33\02\FE\95\22\03\32\00\49")
+	&try @check.extract(%imm, ~width)
+	%two = &try @program.validate(&s"\00\00\08\33\02\FE\D2\22\03\32\00\49")
+	&try @check.extract(%two, 1)
+	%none = &try @program.validate(&s"\00\00\08\33\02\FE\95\13\02\32\00\49")
+	&try @check.extract(%none, 1)
+	; The wide producer must retain both halves when the output differs.
+	%wide = &try @program.validate(&s"\00\00\0F\14\02\01\02\03\04\05\06\07\80\D4\21\03\32\00\01\24")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %wide)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	&try @compare.pair(%wide, ~m)
+	&try @check.width(~m, ~ram, 1, ~width)
+}
+
+&test "literal jumps consume the base before an aliased write and retain direct entry" {
+	; The first literal is independent. Only the second should change handler.
+	%p = &try @program.validate(&s"\00\00\09\33\03\07\33\02\00\B4\22\00\49\00")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	&try @compare.pair(%p, ~m)
+	~combined: i1 = false
+	&cfg(define = "pvm_fusion") {
+		&cfg(define = "pvm_fusion_literal_jump") { ~combined = true }
+	}
+	&try icmp eq i1 ~combined, &(icmp ne ptr ~s[0]/handlers[1], ~s[0]/handlers[2])
+	~m/charged = true
+	~m/pc = 6
+	~m/regs[2] = 4294901760
+	&try @compare.pair(%p, ~m)
+	; A short literal can encode the return sentinel by sign extension.
+	%halt = &try @program.validate(&s"\00\00\07\33\02\00\00\FF\32\02\21")
+	@prepared.init(~s[0], %halt)
+	~m = @machine.init(0, 1000)
+	&try @compare.pair(%halt, ~m)
+}
+
+&test "literal load faults preserve the base and resume at the paid suffix" {
+	%p = &try @program.validate(&s"\00\00\0A\33\01\00\00\01\82\11\00\32\00\21\01")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	&try @compare.readonly(%p, ~m, ~ram)
+	~cold: %Machine = ~m
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/pc, 5
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[1], 65536
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~m/regs[1] = 69632
+	%done = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %done/reason, &Reason::Halt
+	&try icmp eq i64 %done/gas, %fault/gas
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_literal_memory") { ~width = 2 }
+	&try @check.width(~cold, ~ram, 1, ~width)
+}
+
+&test "indexed stores commit the sum before an aliased crossing and retry only the store" {
+	%p = &try @program.validate(&s"\00\00\08\C8\21\01\7B\11\00\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[1] = 4295032832
+	~seed/regs[2] = 4092
+	; No bytes may change while the second page is absent.
+	&try @compare.readonly(%p, ~seed, ~ram)
+	~m: %Machine = ~seed
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[1], 4295036924
+	~value: i64 = 0
+	%low = &try @memory.load(~ram, 69628, 4, ~value)
+	&try icmp eq i64 ~value, 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~m/regs[2] = 1
+	%done = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %done/reason, &Reason::Halt
+	&try icmp eq i64 %done/gas, %fault/gas
+	%read = &try @memory.load(~ram, 69628, 8, ~value)
+	&try icmp eq i64 ~value, 4295036924
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_indexed_store") { ~width = 2 }
+	&try @check.width(~seed, ~ram, 1, ~width)
+	; A nonzero displacement must leave the store separate.
+	%offset = &try @program.validate(&s"\00\00\08\C8\21\01\7B\11\01\32\00\49")
+	@prepared.init(~s[0], %offset)
+	~m = ~seed
+	%ok = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %ok/reason, &Reason::Halt
+	&try @check.width(~seed, ~ram, 1, 1)
+}
+
+&test "scaled and literal stores use the live address as data" {
+	%p = &try @program.validate(&s"\00\00\0B\97\21\01\C8\31\01\7B\11\00\32\00\49\02")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[2] = 4
+	~seed/regs[3] = 65536
+	~m: %Machine = ~seed
+	%ok = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %ok/reason, &Reason::Halt
+	~value: i64 = 0
+	%read = &try @memory.load(~ram, 65544, 8, ~value)
+	&try icmp eq i64 ~value, 65544
+	~width: i32 = 2
+	&cfg(define = "pvm_fusion_indexed_store") { ~width = 3 }
+	&try @check.width(~seed, ~ram, 1, ~width)
+	; The literal overwrites the same base before a displaced store.
+	%literal = &try @program.validate(&s"\00\00\0A\33\01\08\00\01\7B\11\F8\32\00\21\01")
+	@prepared.init(~s[0], %literal)
+	~m = ~seed
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	%stored = &try @memory.load(~ram, 65536, 8, ~value)
+	&try icmp eq i64 ~value, 65544
+	~width = 1
+	&cfg(define = "pvm_fusion_literal_memory") { ~width = 2 }
+	&try @check.width(~seed, ~ram, 1, ~width)
+}
+
+&test "an indexed word store can claim the first store of an adjacent pair" {
+	; The sum in r1 addresses both words. Entering the first store skips the add.
+	%p = &try @program.validate(&s"\00\00\0B\C8\21\01\7A\13\00\7A\14\04\32\00\49\02")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[1] = 65535
+	~seed/regs[2] = 1
+	~seed/regs[3] = 7
+	~seed/regs[4] = 9
+	~m: %Machine = ~seed
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	~word: i64 = 0
+	%read = &try @memory.load(~ram, 65536, 8, ~word)
+	&try icmp eq i64 ~word, u0x0000000900000007
+	~first: i32 = 1
+	~second: i32 = 1
+	&cfg(define = "pvm_fusion_store_word_pair") { ~second = 2 }
+	&cfg(define = "pvm_fusion_indexed_store") {
+		~first = 2
+		~second = 1
+	}
+	&try @check.width(~seed, ~ram, 1, ~first)
+	&try @check.width(~m, ~ram, 2, ~second)
 }

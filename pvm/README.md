@@ -847,6 +847,12 @@ All other matches follow the left-to-right scan. A marker breaks a pair.
 Direct suffix entry reads the live register and retains the original
 block charge. Use the focused test command below with any of these flags.
 
+### Additional prepared combinations
+
+The [selection rules](fusion-llvm.md) cover six independent experiments
+for indexed stores, literal consumers, multiply-add and logical extraction.
+All require the parent fusion define and are off by default.
+
 ### Experimental memory pairs
 
 With `-Dpvm_fusion`, add `-Dpvm_fusion_load_pair` for two indirect 64-bit
