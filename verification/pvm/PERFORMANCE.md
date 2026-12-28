@@ -322,8 +322,9 @@ drivers, xllc, vendor inputs, fixtures and locked release PolkaVM. The job
 checks vendor and reference sources against the baseline. The pairs arm
 uses the project default `-Dpvm_fusion` for the measured objects,
 companion expansions and dispatch probes. Both the baseline and the
-current control omit the define. Only the pairs arm contains the ten
-specialized handlers for address calculations, indexed and scaled loads.
+current control omit the define. Only the pairs arm contains the fourteen
+specialized handlers for bit extraction, address calculations, indexed
+loads and scaled loads.
 
 The first pass measures baseline, current and pairs. The second runs the
 same binaries in reverse variant order, verifying executable hashes.

@@ -1080,13 +1080,42 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 		%next = ~table/entries[%j]/pc
 		; A marker cannot be crossed even when its slot was omitted.
 		&if icmp ne i32 ~table/entries[%i]/next, %next { &continue }
-		%sum = ~p/frame/code/data[&(zext i32 %next to i64)]
+		%consumer = ~p/frame/code/data[&(zext i32 %next to i64)]
+		; LLVM RISC-V TuneFusionShiftBitExtract inspired this same-width idiom.
+		; https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/RISCV/RISCVMacroFusion.td
+		; A right shift and a register add have disjoint opcodes, so no
+		; extraction can displace an address calculation or scaled load.
+		%is32 = icmp eq i8 %op, 138
+		%logical = select i1 %is32, i8 139, i8 152
+		; Each logical right shift is followed in the opcode table by arithmetic right.
+		&if icmp ult i8 &(sub i8 %consumer, %logical), 2 {
+			%tmp = ~table/hot[%i]/a0
+			; The right shift must consume the left shift's result.
+			&if icmp ne i32 %tmp, ~table/hot[%j]/a1 { &continue }
+			; Only an overwritten intermediate can be omitted from the register file.
+			&if icmp ne i32 %tmp, ~table/hot[%j]/a0 { &continue }
+			%left = ~table/hot[%i]/a2
+			%right = ~table/hot[%j]/a2
+			; An extraction discards at least the bits introduced by the left shift.
+			&if icmp ugt i32 %left, %right { &continue }
+			%width = select i1 %is32, i32 32, i32 64
+			; Both raw counts must be legal LLVM shifts without masking.
+			&if icmp uge i32 %right, %width { &continue }
+			; The first record keeps the left count in a2. Preserve the suffix for direct entry.
+			~table/hot[%i]/a3 = %right
+			%unsigned = icmp eq i8 %consumer, %logical
+			%wordfn = select i1 %unsigned, ptr @thread.extract.wl, ptr @thread.extract.wa
+			%fullfn = select i1 %unsigned, ptr @thread.extract.fl, ptr @thread.extract.fa
+			~table/handlers[%i] = select i1 %is32, ptr %wordfn, ptr %fullfn
+			~at = add i64 %i, 2
+			&continue
+		}
 		; Both word and full register addition can consume the shift.
-		&if and i1 &(icmp ne i8 %sum, 190), &(icmp ne i8 %sum, 200) { &continue }
+		&if and i1 &(icmp ne i8 %consumer, 190), &(icmp ne i8 %consumer, 200) { &continue }
 		%dst = ~table/hot[%i]/a0
 		; Either or both inputs must read the shifted value.
 		&if and i1 &(icmp ne i32 %dst, ~table/hot[%j]/a1), &(icmp ne i32 %dst, ~table/hot[%j]/a2) { &continue }
-		%word = icmp eq i8 %sum, 190
+		%word = icmp eq i8 %consumer, 190
 		; Prefer the scaled load over either overlapping two-instruction match.
 		&if @fusion.load(~p, ~table, %j, %end) {
 			; Word shifts sign-extend before addition.
@@ -2439,6 +2468,50 @@ define private %Target @thread.indexed.full(&ref %Thread ~t, %Target %pos) {
 define private %Target @thread.direct(&ref %Thread ~t, %Target %pos, i8 %left, i8 %right) alwaysinline {
 	%second = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 %left)
 	&ret call i32 @thread.binary(ptr &addr(~t), i32 %second, i8 %right)
+}
+
+; Sign-extend the logical word result even when both shifts are zero.
+define private %Target @thread.extract.wl(&ref %Thread ~t, %Target %pos) {
+	%args = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%x = ~t/machine/regs[&(zext i32 %args[0]/a1 to i64)]
+	%dst = &addr(~t/machine/regs[&(zext i32 %args[0]/a0 to i64)])
+	%low = trunc i64 %x to i32
+	%v = shl i32 %low, %args[0]/a2
+	%out = lshr i32 %v, %args[0]/a3
+	%dst[0] = sext i32 %out to i64
+	&ret add i32 %pos, 2
+}
+
+; Propagate the shifted word sign through the right shift and extension.
+define private %Target @thread.extract.wa(&ref %Thread ~t, %Target %pos) {
+	%args = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%x = ~t/machine/regs[&(zext i32 %args[0]/a1 to i64)]
+	%dst = &addr(~t/machine/regs[&(zext i32 %args[0]/a0 to i64)])
+	%low = trunc i64 %x to i32
+	%v = shl i32 %low, %args[0]/a2
+	%out = ashr i32 %v, %args[0]/a3
+	%dst[0] = sext i32 %out to i64
+	&ret add i32 %pos, 2
+}
+
+; Extract an unsigned full-width field from the live source register.
+define private %Target @thread.extract.fl(&ref %Thread ~t, %Target %pos) {
+	%args = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%x = ~t/machine/regs[&(zext i32 %args[0]/a1 to i64)]
+	%dst = &addr(~t/machine/regs[&(zext i32 %args[0]/a0 to i64)])
+	%v = shl i64 %x, &(zext i32 %args[0]/a2 to i64)
+	%dst[0] = lshr i64 %v, &(zext i32 %args[0]/a3 to i64)
+	&ret add i32 %pos, 2
+}
+
+; Extract a signed full-width field before overwriting an aliased source.
+define private %Target @thread.extract.fa(&ref %Thread ~t, %Target %pos) {
+	%args = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%x = ~t/machine/regs[&(zext i32 %args[0]/a1 to i64)]
+	%dst = &addr(~t/machine/regs[&(zext i32 %args[0]/a0 to i64)])
+	%v = shl i64 %x, &(zext i32 %args[0]/a2 to i64)
+	%dst[0] = ashr i64 %v, &(zext i32 %args[0]/a3 to i64)
+	&ret add i32 %pos, 2
 }
 
 ; Add a shifted word with word truncation.
