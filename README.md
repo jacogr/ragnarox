@@ -28,8 +28,9 @@ recorded in Git. It resolves the xllc nightly once per invocation and verifies t
 archive checksum before installing a new version under `build/`. To reuse a local
 compiler without contacting the nightly service, run `make check XLLC=/path/to/xllc`.
 
-Use xllc with configuration guards and command-line defines (tested with
-nightly `0.0.261228.1424-9f91d31`). Setup checks the PVM imports and guards.
+Use xllc with configuration guards, command-line defines and support for
+`align 16` on typed callback definitions. We tested nightly
+`0.0.261228.1919-70cd310`. Setup checks the PVM imports and guards.
 Make and `tools/native-xllc` enable `-Dpvm_fusion` by default. Set
 `PVM_FUSION=0` for an unfused build, for example `make check PVM_FUSION=0`.
 When invoking xllc directly, pass `-Dpvm_fusion` to match the project default.
