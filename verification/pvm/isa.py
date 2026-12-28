@@ -20,6 +20,32 @@ OUT = Path("build/verification/pvm/isa")
 CLANG = linked.LLVM / "clang"
 
 
+def codegen_options(args):
+    """Retain every occurrence of the checked rustc options regardless of spelling."""
+    options = []
+    tokens = iter(args)
+    # Consume separate values once and normalize attached short and long options.
+    for token in tokens:
+        # Rust's optimization shorthand selects level two.
+        if token == "-O":
+            options.append("opt-level=2")
+            continue
+        # Both rustc option names accept the next argument as their value.
+        if token in ("-C", "--codegen"):
+            value = next(tokens)
+        # A compact override can follow Cargo's ordinary split flags.
+        elif token.startswith(("-C", "--codegen=")):
+            value = token.removeprefix("-C").removeprefix("--codegen=").removeprefix("=")
+        else:
+            continue
+        key, _, setting = value.partition("=")
+        key = key.replace("_", "-")
+        # Count duplicates even when they request the same target.
+        if key in ("opt-level", "target-cpu", "target-feature"):
+            options.append(f"{key}={setting}")
+    return sorted(options)
+
+
 def release(log, folder):
     """Match both actual example links to the fresh release library and bridge objects."""
     commands = {}
@@ -33,9 +59,9 @@ def release(log, folder):
         # Omit unrelated dependency commands from public evidence.
         if crate not in ("polkavm", "perf", "guests"):
             continue
-        codegen = [a for a in args if a.startswith(("opt-level=", "target-cpu=", "target-feature="))]
+        codegen = codegen_options(args)
         # Reject overrides and ambiguous builds of any measured component.
-        if crate in commands or sorted(codegen) != ["opt-level=3", f"target-cpu={folder.name}"]:
+        if crate in commands or codegen != ["opt-level=3", f"target-cpu={folder.name}"]:
             raise ValueError(f"{crate}: unexpected release options {codegen}")
         commands[crate] = args
     lib = commands["polkavm"]
