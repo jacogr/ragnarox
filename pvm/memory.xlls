@@ -3,7 +3,7 @@
 
 ; Gray Paper v0.8.1 overview.tex eq:pvmmemory and pvm.tex single-step
 ; memory exception rule. Only allocated pages occupy the caller's pool.
-&import <rx-pvm:regions> { %Regions, @regions.load, @regions.write, @regions.capture }
+&import <rx-pvm:regions> { %Region, %Regions, @regions.load, @regions.write, @regions.capture }
 &import <lib:endian> {
 	@load.byte, @load.le16, @load.le32, @load.le64,
 	@store.byte, @store.le16, @store.le32, @store.le64
@@ -427,32 +427,37 @@ define private %Step @memory.store.cross(&ref %Memory ~ram, i64 %address, i64 %w
 	&ret %s
 }
 
-; Only writable regions have live bytes. A checked miss may grow the RW
-; prefix or stack suffix, or fault without changing either region.
-define internal ?ptr(i8) @memory.resident(&ref %Regions ~r, i64 %addr, i64 %width) {
-	; The empty stack's resident base can be exactly 2^32.
-	%low = add i64 ~r/stack/base, ~r/stack/lo
-	; Only a field starting in the resident suffix can use stack storage.
-	&if icmp uge i64 %addr, %low {
-		%at = sub i64 %addr, ~r/stack/base
-		; Check the upper edge even for an already resident stack.
-		&if icmp ugt i64 &(add i64 %at, %width), ~r/stack/size { &ret(none) }
-		&ret &addr(~r/stack/live[%at])
-	}
-	; RO, guard and gap accesses stay on the checked path.
-	&if icmp ult i64 %addr, ~r/rw/base { &ret(none) }
-	%offset = sub i64 %addr, ~r/rw/base
-	; Include the last byte in the resident prefix check.
-	&if icmp ugt i64 &(add i64 %offset, %width), ~r/rw/hi { &ret(none) }
-	&ret &addr(~r/rw/live[%offset])
+; Select one writable range by its resident low edge. An empty stack
+; can have a resident base of exactly 2^32.
+define private ?ptr(%Region) @memory.writable(&ref %Regions ~r, i64 %addr) {
+	; The stack starts at the low edge of its initialized suffix.
+	&if icmp uge i64 %addr, &(add i64 ~r/stack/base, ~r/stack/lo) { &ret &addr(~r/stack) }
+	; Guards and uninitialized bytes above RW fail the upper bound below.
+	&if icmp uge i64 %addr, ~r/rw/base { &ret &addr(~r/rw) }
+	&ret(none)
 }
 
-; A complete RO field can be read directly from the immutable module.
+; Both the stack suffix and RW prefix end at their live high offset.
+define private ?ptr(i8) @memory.span(&ref %Region ~r, i64 %addr, i64 %width) {
+	%at = sub i64 %addr, ~r/base
+	; Growth, partial fields and faults require the checked routines.
+	&if icmp ugt i64 &(add i64 %at, %width), ~r/hi { &ret(none) }
+	&ret &addr(~r/live[%at])
+}
+
+; Stores never consult the immutable RO source.
+define internal ?ptr(i8) @memory.resident(&ref %Regions ~r, i64 %addr, i64 %width) {
+	%region = &try @memory.writable(~r, %addr)
+	&ret &try @memory.span(%region[0], %addr, %width)
+}
+
+; Only addresses below writable memory can name an immutable RO field.
 define internal ?ptr(&const i8) @memory.readable(&ref %Regions ~r, i64 %addr, i64 %width) {
-	; Check the resident stack and RW before the disjoint RO source.
-	&if %live = @memory.resident(~r, %addr, %width) { &ret %live }
-	; A miss above the RW base cannot belong to RO.
-	&if icmp uge i64 %addr, ~r/rw/base { &ret(none) }
+	; A partial writable field goes directly to checked completion.
+	&if %region = @memory.writable(~r, %addr) {
+		%live = &try @memory.span(%region[0], %addr, %width)
+		&ret %live
+	}
 	; Partial source bytes and logical padding require the general reader.
 	&if icmp ult i64 %addr, ~r/ro/base { &ret(none) }
 	%offset = sub i64 %addr, ~r/ro/base

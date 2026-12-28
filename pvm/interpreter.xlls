@@ -4,7 +4,7 @@
 ; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
 ; The caller exclusively owns the machine, RAM pool and remaining step count.
 &import <lib:slice> { %Slice, @slice.sub }
-&import <rx-pvm:regions> { @llvm.memset.p0.i64, @regions.load }
+&import <rx-pvm:regions> { %Regions, @llvm.memset.p0.i64, @regions.load }
 &import <rx-pvm:machine> {
 	%Machine, %Reason, %Step, %Invocation, %Limit, @step.result, @machine.finish,
 	&Reason::Continue, &Reason::Panic, &Reason::OutOfGas, &Reason::Host, &Limit::Steps
@@ -101,7 +101,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 ; Keep the live register file at the frame base for indexed access.
 %Thread = &struct {
 	machine: %Machine,
-	program: ptr(&const %Program), ram: ptr(%Memory), table: %Table,
+	program: ptr(&const %Program), ram: ptr(%Memory), regions: ptr(%Regions), table: %Table,
 	remaining: i64, detail: i64, cause: %Target, checked: i1, reason: %Reason
 }
 
@@ -516,9 +516,10 @@ define private %Handler @scalar.handler(i8 %op, i1 %standard) {
 }
 
 ; Only a change between dynamic pages and standard regions needs a scan.
-; A replacement within either mode is read through the live RAM descriptor.
+; Borrow the live regions on every prepared entry, including same-mode swaps.
 define private void @thread.mode(&ref %Thread ~t) {
-	%standard = icmp ne ptr ~t/ram[0]/regions, null
+	~t/regions = ~t/ram[0]/regions
+	%standard = icmp ne ptr ~t/regions, null
 	; Reuse all handlers when the backend is unchanged.
 	&if icmp eq i1 ~t/table/standard[0], %standard { &ret }
 	~t/table/standard[0] = %standard
@@ -1401,7 +1402,7 @@ define private %Target @thread.fault(&ref %Thread ~t, %Target %pos, %Step %acces
 define private %Target @thread.load.miss(&ref %Thread ~t, %Target %pos, i64 %addr,
 		i64 %a, i64 %width, i1 %signed) noinline cold {
 	~value: i64 = 0
-	%s = @regions.load(~t/ram[0]/regions[0], %addr, %width, ~value)
+	%s = @regions.load(~t/regions[0], %addr, %width, ~value)
 	; Keep the destination intact on every failed read.
 	&if icmp ne i8 %s/reason, &Reason::Continue { &ret @thread.fault(~t, %pos, %s) }
 	~t/machine/regs[%a] = @scalar.extend(~value, %width, %signed)
@@ -1411,7 +1412,7 @@ define private %Target @thread.load.miss(&ref %Thread ~t, %Target %pos, i64 %add
 ; Only checked growth and fault paths need a temporary store buffer.
 define private %Target @thread.store.miss(&ref %Thread ~t, %Target %pos, i64 %addr,
 		i64 %width, i64 %value) noinline cold {
-	%s = @memory.store.region(~t/ram[0]/regions[0], %addr, %width, %value)
+	%s = @memory.store.region(~t/regions[0], %addr, %width, %value)
 	; A failed preflight publishes no bytes.
 	&if icmp ne i8 %s/reason, &Reason::Continue { &ret @thread.fault(~t, %pos, %s) }
 	&ret add i32 %pos, 1
@@ -1420,7 +1421,7 @@ define private %Target @thread.store.miss(&ref %Thread ~t, %Target %pos, i64 %ad
 ; Complete a resident scalar in the handler. A miss returns its own target.
 define private %Target @thread.region(&ref %Thread ~t, %Target %pos, %Scalar %f, i64 %a) alwaysinline {
 	%addr = and i64 %f/addr, 4294967295
-	%r = ~t/ram[0]/regions
+	%r = ~t/regions
 	; Direct loads include complete fields in the immutable RO image.
 	&if %f/load {
 		; Both the start and the last byte must be readable.

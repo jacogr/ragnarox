@@ -284,8 +284,8 @@ then RW and, for loads, RO. An empty resident suffix may start at 2³², so this
 comparison uses a wide address. A complete field inside the RO source,
 resident RW prefix or resident stack suffix uses the same unaligned
 little-endian transfer as a single page. Padding, partial residency, growth and region
-edges use the general checked region routines. The interpreter reads the
-current memory descriptor on each access, including after a host reply.
+edges use the general checked region routines. A partial writable field
+goes directly to checked completion without consulting RO.
 Prepared handlers share address, payload, width and extension rules with
 the checked interpreter. They widen the unsigned register indices from
 the argument words before reading the machine. Following PolkaVM's
@@ -584,8 +584,12 @@ select a constant opcode at fill time. Conditional moves read the old
 destination before writing, even when it aliases a source.
 All 30 scalar loads and stores select their width, signedness and operand
 form and memory mode at fill time. The owner remembers one mode bit.
-On public entry and after a continuing callback, the interpreter compares
-this bit with the live RAM descriptor before prepared execution resumes.
+Before prepared execution the frame borrows the current region pointer
+from the caller's RAM descriptor. Scalar handlers read the live bounds
+and storage through that pointer. Growth stays visible to the caller.
+The borrow ends before each callback. On re-entry the frame takes a fresh
+pointer even when the memory mode stays the same. Checked fallback uses
+the caller's RAM descriptor directly.
 A switch between dynamic pages and standard regions scans the published
 slots once, reads opcodes from immutable code at saved operation PCs
 and replaces only scalar handlers. A new descriptor in the
@@ -658,7 +662,7 @@ A fault reports the causing instruction.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a step limit or fault. On 64-bit
-targets the machine occupies 128 bytes and the frame occupies 256 bytes.
+targets the machine occupies 128 bytes and the frame occupies 264 bytes.
 These two copies cover all registers, PC, gas and the charged flag.
 Callbacks and checked fallback use the same live state throughout the run.
 Plain `@host.run` operates directly on the caller's machine.
