@@ -191,6 +191,40 @@ dispatch look in `thread.run.gas` or `thread.dispatch.gas`. Both links
 retain the bounded `host.loop` path. Its indirect calls include host
 callbacks and do not identify the gas-only dispatch site.
 
+### Memory diagnostics
+
+The manual job also records the dynamic u64 load and store handlers in
+both original `perf.asm` files. Look for Ragnaröx `thread.load64` and
+`thread.store64` and PolkaVM `load_indirect_u64` and `store_indirect_u64`
+with `DynamicMemory, false`. Out-of-line PolkaVM u64 memory helpers are
+included when present. These are static ranges in the original synthetic
+links. They give no execution counts or timings for individual instructions.
+
+After inspection, [memory_diagnostics.py](memory_diagnostics.py) writes
+`diagnostics/memory.json`, `micro.txt` and `SHA256SUMS` separately. The JSON
+binds the runs to the adjacent gas-only `offsets.json` by SHA256 and records
+the guest executable, synthetic object, diagnostic link, source and fixture
+hashes. Each process contributes sample 0 for cold and the median of samples
+3 through 12 for reuse. The summary takes medians across 16 processes per
+engine and case. Raw samples retain wall and process CPU nanoseconds.
+
+- Each fresh gas-only `guests` process runs the original two minimal cases
+  and both memset sizes in order. Ragnaröx goes first on sample 0. The
+  parent validates all 104 checked rows through `memset-100000`, then sends
+  SIGTERM and waits for that exit. Later workloads are outside this sample.
+  Cold includes admission after the prefix. It does not imply cold hardware
+  caches or isolate scheduler, frequency or page effects.
+- A separate locked build uses unchanged `perf.rs`, the measured gas-only
+  `perf.o` and a generated fixture. Each paired round alternates which
+  engine runs first. The same shuffled cases use 1, 100, 1000 or 4000
+  iterations at offsets 0, 4 and 8 within the first of two mapped pages.
+  Gas starts at `52*n + 29` and finishes at seven. Both engines check the
+  registers, gas, host count and memory. Offset 4 is unaligned and stays
+  within the page. The linear fit of reused wall medians against iteration
+  count estimates fixed cost and incremental loop cost for each offset.
+  The intercept extrapolates to zero iterations. The slope includes
+  arithmetic, control flow and dispatch alongside memory access.
+
 ## Manual x86-64 ISA comparison
 
 Dispatch [Compare PVM x86-64 ISA levels](../../.github/workflows/pvm-isa.yml)
