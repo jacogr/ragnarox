@@ -16,10 +16,12 @@ Use the implementation names Ragnaröx and PolkaVM in documentation, issues,
 pull requests and reports. Describe performance differences with workload
 names, timings and ratios. Use the Gray Paper to resolve differences in behavior.
 
-Measure the base interpreter with one guest instruction per handler. Keep
-instruction fusion and workload-specific shortcuts out of this baseline.
-Defer fusion until the base interpreter meets the timing goal in #85 for
-each workload cold and reused on both ARM64 and x86-64.
+Preserve 7edad93 as the unfused baseline with one guest instruction per
+handler. Under #191, publish the census and freeze general selection before
+implementing opt-in pair fusion. Keep the unfused default and exclude
+workload-specific rules. Gate each step on differential checks and independent
+review. The #85 timing goal remains open for cold and reused calls on both
+ARM64 and x86-64.
 
 ## Import roots
 

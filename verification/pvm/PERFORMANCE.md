@@ -163,6 +163,11 @@ Read cold and reused results separately for each architecture. Ratios above
 1 help identify where to investigate invocation costs. Repeat measurements
 when differences are small or results vary across runs.
 
+## Instruction census
+
+The [pair census](pairs/README.md) runs separately from timing. It uses
+the unfused interpreter and reserves independent programs for validation.
+
 ## Manual linked interpreter inspection
 
 Dispatch [Inspect linked PVM interpreters](../../.github/workflows/pvm-linked.yml)
