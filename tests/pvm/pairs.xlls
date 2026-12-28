@@ -3,7 +3,7 @@
 
 &import <lib:slice> { @slice.from }
 &import <rx-pvm:interpreter> {
-	%Prepared, @prepared.init, @prepared.init.with_map, @prepared.enable.pairs,
+	%Prepared, %Thread, %Target, @prepared.init, @prepared.init.with_map, @prepared.enable.pairs,
 	@prepared.run, @prepared.run.gas, @interpreter.run
 }
 &import <rx-pvm:machine> { %Machine, %Invocation, @machine.init, &Limit::Steps, &Reason::Halt, &Reason::Fault, &Reason::Continue }
@@ -469,4 +469,160 @@ define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram)
 	@prepared.enable.pairs(~s[0])
 	&try @compare.pair(%p, ~m, 3, true)
 	&try icmp eq ptr ~s[0]/handlers[1], %ordinary
+}
+
+; Compare every boundary, including the two independently published interior entries.
+define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) {
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	&try @compare.readonly(%p, %seed, 4, false, ~ram)
+	%add = ~s[0]/handlers[2]
+	%load = ~s[0]/handlers[3]
+	@prepared.enable.pairs(~s[0])
+	~limit: i64 = 0
+	; Stop before the shift, sum, load and halt, then finish the block.
+	&while icmp ule i64 ~limit, 4 {
+		&try @compare.readonly(%p, %seed, ~limit, false, ~ram)
+		~limit = add i64 ~limit, 1
+	}
+	&try icmp eq ptr ~s[0]/handlers[2], %add
+	&try icmp eq ptr ~s[0]/handlers[3], %load
+	; A successful triple must reach the halt slot in one outer dispatch.
+	; The checked final state alone cannot distinguish a shorter address pair.
+	~t: %Thread = zeroinitializer
+	~t/table/hot = &addr(~s[0]/cells[0])
+	~t/table/handlers = &addr(~s[0]/handlers[0])
+	~t/machine = %seed
+	~t/machine/charged = true
+	~t/ram = &addr(~ram)
+	~t/regions = ~ram/regions
+	~t/remaining = 2
+	%scaled = ~s[0]/handlers[1]
+	%next: %Target = %scaled(~t, 1)
+	&try icmp eq i32 %next, 4
+	&try icmp eq i64 ~t/remaining, 0
+	~direct: %Machine = %seed
+	~direct/pc = 3
+	~direct/regs[1] = 4
+	&try @compare.readonly(%p, ~direct, 3, false, ~ram)
+	~direct/pc = 6
+	~direct/regs[4] = 65540
+	&try @compare.readonly(%p, ~direct, 2, false, ~ram)
+	&try @compare.readonly(%p, %seed, 4, true, ~ram)
+	&ret @compare.readonly(%p, ~direct, 2, true, ~ram)
+}
+
+&test "scaled loads prefer all four width combinations and keep independent interior entry" {
+	; Shift r2 into r1, add r3 into r4 and load at r4 minus three.
+	~wire: [16 x i8] = c"\00\00\0B\97\21\01\C8\31\04\82\45\FD\32\00\49\02"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 16)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%store = &try @memory.store(~ram, 65537, 8, u0x1234567880008080)
+	&try icmp eq i8 %store/reason, &Reason::Continue
+	~r: %Regions = zeroinitializer
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"\00\80\80\00\80\78\56\34\12"
+	~r/rw/base = 131072
+	~r/stack/base = 262144
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	~s: ptr(%Prepared) = @pairs.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[2] = u0x1234567840000002
+	~m/regs[3] = 2147549184
+	~m/regs[6] = 65540
+	~i: i8 = 0
+	; A negative shifted word and a large base reduce to the same guest address.
+	&while icmp ult i8 ~i, 4 {
+		~wire[3] = select i1 &(icmp ult i8 ~i, 2), i8 138, i8 151
+		~wire[6] = select i1 &(trunc i8 ~i to i1), i8 200, i8 190
+		; An independent load through r6 must retain the shorter address pair.
+		~wire[10] = 101
+		%q = &try @program.validate(%blob)
+		@prepared.init(~s[0], %q)
+		@prepared.enable.pairs(~s[0])
+		&try @compare.readonly(%q, ~m, 4, true, ~ram)
+		%short = ~s[0]/handlers[1]
+		~op: i8 = 124
+		; Alternate the add inputs and the alias between load base and destination.
+		&while icmp ule i8 ~op, 130 {
+			~wire[7] = select i1 &(trunc i8 ~op to i1), i8 19, i8 49
+			~wire[9] = ~op
+			~wire[10] = select i1 &(trunc i8 ~op to i1), i8 68, i8 69
+			%p = &try @program.validate(%blob)
+			&try @check.scaled(%p, ~m, ~ram)
+			&try icmp ne ptr ~s[0]/handlers[1], %short
+			&try @check.scaled(%p, ~m, ~standard)
+			&try icmp ne ptr ~s[0]/handlers[1], %short
+			~op = add i8 ~op, 1
+		}
+		~i = add i8 ~i, 1
+	}
+}
+
+&test "scaled faults preserve all aliased effects and retry only the paid load" {
+	; Double r1 twice and load through r1 into r1 across a missing page.
+	%p = &try @program.validate(&s"\00\00\0B\97\11\01\C8\11\01\82\11\00\32\00\49\02")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 17407
+	&try @compare.readonly(%p, ~m, 4, true, ~ram)
+	~paused: %Machine = ~m
+	~one: i64 = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~paused, ~ram, ~one)
+	&try icmp eq i64 ~paused/pc, 3
+	&try icmp eq i64 ~paused/regs[1], 34814
+	&try icmp eq i1 ~paused/charged, true
+	~paused/regs[1] = 34815
+	~one = 1
+	&try(failure = &Limit::Steps) @prepared.run(~s[0], ~paused, ~ram, ~one)
+	&try icmp eq i64 ~paused/pc, 6
+	&try icmp eq i64 ~paused/regs[1], 69630
+	&try icmp eq i1 ~paused/charged, true
+	~budget: i64 = 5
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 6
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~budget, 2
+	&try icmp eq i64 ~m/regs[1], 69628
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%store = &try @memory.store(~ram, 69628, 8, 77)
+	&try icmp eq i8 %store/reason, &Reason::Continue
+	%halt = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 %halt/gas, %fault/gas
+	&try icmp eq i64 ~m/regs[1], 77
+	&try icmp eq i64 ~budget, 0
+}
+
+&test "gas-only marker omission cannot extend an address pair into a scaled load" {
+	; Compare preparation with and without a marker before the load.
+	%p = &try @program.validate(&s"\00\00\0B\97\11\01\C8\11\01\82\11\00\32\00\49\02")
+	%q = &try @program.validate(&s"\00\00\0C\97\11\01\C8\11\01\02\82\11\00\32\00\C9\04")
+	~s: ptr(%Prepared) = @pairs.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 1
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%p, ~m, 5, true)
+	%scaled = ~s[0]/handlers[1]
+	@prepared.init(~s[0], %q)
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%q, ~m, 5, true)
+	&try icmp ne ptr ~s[0]/handlers[1], %scaled
+	&try icmp ne i32 ~s[0]/cells[1]/a3, 0
 }
