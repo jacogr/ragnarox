@@ -6,8 +6,9 @@
 	%Prepared, @prepared.init, @prepared.init.with_map, @prepared.enable.pairs,
 	@prepared.run, @prepared.run.gas, @interpreter.run
 }
-&import <rx-pvm:machine> { %Machine, %Invocation, @machine.init, &Limit::Steps, &Reason::Halt }
-&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:machine> { %Machine, %Invocation, @machine.init, &Limit::Steps, &Reason::Halt, &Reason::Fault, &Reason::Continue }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.store, &Access::Write }
+&import <rx-pvm:regions> { %Regions, @regions.reset }
 &import <rx-pvm:program> { %Program, @program.validate }
 
 @pairs.owner = private global %Prepared zeroinitializer
@@ -15,8 +16,13 @@
 ; Compare the checked runner at every boundary, including the remaining budget.
 ; Gas-only cases use terminating programs and a sufficient oracle attempt limit.
 define private i1 @compare.pair(%Program %p, %Machine %seed, i64 %limit, i1 %gasOnly) {
-	~s: ptr(%Prepared) = @pairs.owner
 	~ram: %Memory = zeroinitializer
+	&ret @compare.readonly(%p, %seed, %limit, %gasOnly, ~ram)
+}
+
+; These programs only read guest memory, so both calls may use the same backing.
+define private i1 @compare.readonly(%Program %p, %Machine %seed, i64 %limit, i1 %gasOnly, &ref %Memory ~ram) {
+	~s: ptr(%Prepared) = @pairs.owner
 	~oracle: %Machine = %seed
 	~actual: %Machine = %seed
 	~left: i64 = %limit
@@ -351,4 +357,116 @@ define private i1 @compare.pair(%Program %p, %Machine %seed, i64 %limit, i1 %gas
 		&try @compare.pair(%p, ~m, 2, true)
 		~i = add i64 ~i, 1
 	}
+}
+
+; Compare an ordinary entry with its replacement and exercise both dispatch loops.
+define private i1 @check.indexed(%Program %p, %Machine %seed, &ref %Memory ~ram) {
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	&try @compare.readonly(%p, %seed, 3, false, ~ram)
+	%add = ~s[0]/handlers[1]
+	%load = ~s[0]/handlers[2]
+	@prepared.enable.pairs(~s[0])
+	&try @compare.readonly(%p, %seed, 1, false, ~ram)
+	&try icmp ne ptr ~s[0]/handlers[1], %add
+	&try icmp eq ptr ~s[0]/handlers[2], %load
+	&try @compare.readonly(%p, %seed, 2, false, ~ram)
+	&try @compare.readonly(%p, %seed, 4, false, ~ram)
+	&try @compare.readonly(%p, %seed, 4, true, ~ram)
+	~direct: %Machine = %seed
+	~direct/pc = 3
+	~direct/regs[1] = 65539
+	&ret @compare.readonly(%p, ~direct, 2, true, ~ram)
+}
+
+&test "indexed loads cover both sum widths, all extensions, aliases and RAM backends" {
+	; Add r1 and r2 into r1, then load at r1 minus two into r1 or r3.
+	~wire: [12 x i8] = c"\00\00\08\BE\21\01\7C\11\FE\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%store = &try @memory.store(~ram, 65537, 8, u0x1234567880008080)
+	&try icmp eq i8 %store/reason, &Reason::Continue
+	~r: %Regions = zeroinitializer
+	~r/rw/base = 131072
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"\00\80\80\00\80\78\56\34\12"
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 4295032832
+	~m/regs[2] = 3
+	~i: i8 = 0
+	; Address reduction must leave a distinct full sum visible after the load.
+	&while icmp ult i8 ~i, 14 {
+		~wire[3] = select i1 &(icmp ult i8 ~i, 7), i8 190, i8 200
+		~wire[6] = add i8 124, &(urem i8 ~i, 7)
+		~wire[7] = select i1 &(trunc i8 ~i to i1), i8 17, i8 19
+		%p = &try @program.validate(%blob)
+		&try @check.indexed(%p, ~m, ~ram)
+		&try @check.indexed(%p, ~m, ~standard)
+		; Compare guard faults, protected pages and insufficient block gas.
+		~miss: %Machine = ~m
+		~miss/regs[1] = 69632
+		&try @compare.readonly(%p, ~miss, 4, false, ~standard)
+		~miss/regs[1] = 0
+		&try @compare.readonly(%p, ~miss, 4, true, ~standard)
+		&try @compare.readonly(%p, ~miss, 4, false, ~ram)
+		~miss/gas = 0
+		&try @compare.readonly(%p, ~miss, 4, true, ~ram)
+		~i = add i8 ~i, 1
+	}
+}
+
+&test "an indexed page crossing retries only the aliased load at its paid PC" {
+	; The sum lands four bytes before the end of the mapped page.
+	%p = &try @program.validate(&s"\00\00\08\C8\21\01\82\11\00\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	@prepared.enable.pairs(~s[0])
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	~m/regs[2] = 4092
+	&try @compare.readonly(%p, ~m, 4, true, ~ram)
+	~budget: i64 = 4
+	%fault = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~budget, 2
+	&try icmp eq i64 ~m/regs[1], 69628
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%store = &try @memory.store(~ram, 69628, 8, 77)
+	&try icmp eq i8 %store/reason, &Reason::Continue
+	~m/regs[2] = 65536
+	%halt = &try @prepared.run(~s[0], ~m, ~ram, ~budget)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 %halt/gas, %fault/gas
+	&try icmp eq i64 ~m/regs[1], 77
+	&try icmp eq i64 ~budget, 0
+}
+
+&test "a load overwriting a sum without reading it remains independent" {
+	; The sum writes r1 but the load only reads r3.
+	%p = &try @program.validate(&s"\00\00\08\BE\21\01\82\31\00\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[3] = 65536
+	&try @compare.pair(%p, ~m, 3, true)
+	%ordinary = ~s[0]/handlers[1]
+	@prepared.enable.pairs(~s[0])
+	&try @compare.pair(%p, ~m, 3, true)
+	&try icmp eq ptr ~s[0]/handlers[1], %ordinary
 }

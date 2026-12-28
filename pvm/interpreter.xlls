@@ -1061,8 +1061,15 @@ define private %Handler @pair.handler(i8 %left, i8 %right, i32 %x, i32 %y) {
 	&ret @thread.pair
 }
 
-; Both original slots retain their operands. Only the first gets a new
-; handler and two equation tags in its otherwise unused fourth word.
+; A register sum must supply the base of an indirect load. Its data
+; register is a destination and cannot establish this dependency.
+define private i1 @pair.indexed(i8 %sum, i8 %load, i32 %dst, i32 %base) {
+	&try or i1 &(icmp eq i8 %sum, 190), &(icmp eq i8 %sum, 200)
+	&try icmp ult i8 &(sub i8 %load, 124), 7
+	&ret icmp eq i32 %dst, %base
+}
+
+; Keep both argument records and replace only the first handler.
 define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
 	%j = add i64 %i, 1
 	%pc = ~table/entries[%i]/pc
@@ -1071,6 +1078,11 @@ define private i1 @pair.bind(&const %Program ~p, &ref %Table ~table, i64 %i) {
 	&if icmp ne i32 ~table/entries[%i]/next, %next { &ret false }
 	%left = ~p/frame/code/data[&(zext i32 %pc to i64)]
 	%right = ~p/frame/code/data[&(zext i32 %next to i64)]
+	; The load keeps its original PC, offset and backend-specific handler.
+	&if @pair.indexed(%left, %right, ~table/hot[%i]/a0, ~table/hot[%j]/a2) {
+		~table/handlers[%i] = select i1 &(icmp eq i8 %left, 190), ptr @thread.indexed.word, ptr @thread.indexed.full
+		&ret true
+	}
 	%shift = @pair.shift(%left)
 	; A shift may consume either a shift or a bitwise result.
 	&if @pair.shift(%right) {
@@ -2344,6 +2356,27 @@ define private i1 @thread.take(&ref %Thread ~t) alwaysinline {
 	&if icmp eq i64 ~t/remaining, 0 { &ret false }
 	~t/remaining = sub i64 ~t/remaining, 1
 	&ret true
+}
+
+; The sum is already committed. Run the prebound load at its own index
+; so faults preserve that sum and retry only the original load.
+define private %Target @thread.take.load(&ref %Thread ~t, %Target %load) alwaysinline {
+	; The final bounded attempt may have paid only for the addition.
+	&if !&(call i1 @thread.take(ptr &addr(~t))) { &ret %load }
+	%fn = ~t/table/handlers[&(zext i32 %load to i64)]
+	&ret %fn(~t, %load)
+}
+
+; Commit the sign-extended word sum before attempting the load.
+define private %Target @thread.indexed.word(&ref %Thread ~t, %Target %pos) {
+	%load = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 190)
+	&ret call i32 @thread.take.load(ptr &addr(~t), i32 %load)
+}
+
+; Keep the full sum even when memory addressing wraps to 32 bits.
+define private %Target @thread.indexed.full(&ref %Thread ~t, %Target %pos) {
+	%load = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 200)
+	&ret call i32 @thread.take.load(ptr &addr(~t), i32 %load)
 }
 
 ; Evaluate the original equations in order. Entry at the second PC still

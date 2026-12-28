@@ -622,24 +622,34 @@ current registers. Direct entry at that PC pays for the containing block.
 Call `@prepared.enable.pairs(owner)` after either initializer to opt in
 for that binding. Rebinding restores the unfused default. A late opt-in
 invalidates published blocks and links. Repeating the call is harmless.
-The [census](../verification/pvm/pairs/README.md) fixes the eligible
-families. A shift may feed an add, subtract or another shift. A bitwise
-operation, including byte reversal, may feed a shift. In every case the
-second instruction must read the register written by the first. Both
-widths and immediate, reversed and register forms are eligible.
+The [census](../verification/pvm/pairs/README.md) fixes the original
+register families. A shift may feed an add, subtract or another shift. A
+bitwise operation, including byte reversal, may feed a shift. In every
+case the second instruction must read the register written by the first.
+Both widths and immediate, reversed and register forms are eligible.
 
 Preparation scans a complete unpublished block from the left. Both PCs
-and both argument records remain in place. The first handler receives
-the two opcode bytes in its fourth argument word. An immediate left
-shift feeding a register addition selects one of four direct handlers.
-Each width is independent. A word shift sign extends before a full add.
-A full left shift by 32 feeding a logical full right shift by 32 writes
-the intermediate value and then the original low word, zero extended.
-Other eligible combinations use the general register equations. A caller entering the second operation sees
-its original handler. A final bounded attempt commits only the first
-effect and resumes at the paid second PC. No pair spans a marker, host
-call, memory access or control transfer. Neither the block charge nor the
-arena capacity changes.
+and both argument records remain in place. The first register handler
+receives the two opcode bytes in its fourth argument word. An immediate
+left shift feeding a register addition selects one of four direct
+handlers. Each width is independent. A word shift sign extends before a
+full add. A full left shift by 32 feeding a logical full right shift by
+32 writes the intermediate value and then the original low word, zero
+extended. Other eligible combinations use the general register
+equations. A caller entering the second operation sees its original
+handler. A final bounded attempt commits only the first effect and
+resumes at the paid second PC. Neither the block charge nor the arena
+capacity changes.
+
+A register add feeding the base of an indirect load can form an indexed
+load. Both add widths, all seven load forms and every signed offset are
+eligible. The handler commits the sum and checks the next attempt before
+calling the original load handler through its prepared pointer. This
+retains one internal indirect call while saving an outer dispatch on
+completion. The load uses its own PC and memory backend. A fault leaves
+the sum visible, even when the load destination aliases the base.
+Resumption enters the load with live registers and the block already
+paid. No match crosses a marker, host call or control transfer.
 
 On a miss, prepare the containing basic block from its first instruction
 through its terminator. A host call stays in that block. Publish the
