@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
-&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run }
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init, @prepared.run, @prepared.run.gas }
 &import <rx-pvm:host> { %Reply, @host.prepared, @host.prepared.gas, &Reply::Continue }
 &import <rx-pvm:program> { @program.validate }
 &import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Limit::Steps, &Reason::Continue, &Reason::Panic, &Reason::Fault }
@@ -310,4 +310,123 @@ define private void @swap.ram(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i8 %end/reason, &Reason::Halt
 	&try icmp eq i8 ~pool[4095], 52
 	&try icmp eq i8 ~pool[4096], 18
+}
+
+&test "all prepared region fields agree on initial and resident bytes" {
+	; Six bytes encode each form at RW+1. A jump through r0 halts.
+	~wire: [12 x i8] = c"\00\00\08\1E\03\01\00\02\FE\32\00\41"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @regions.prepared
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	~r/rw/source = &s"\55\80\80\80\80\80\80\80\80\55"
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	~op: i8 = 30
+	; Visit the four tables, retaining the validated code for both passes.
+	&while icmp ule i8 ~op, 130 {
+		; Absolute register loads and stores use r12.
+		&if icmp eq i8 ~op, 34 {
+			~op = 52
+			~wire[4] = 12
+			~wire[8] = 0
+		}
+		; The immediate store uses r11+1 and a signed three-byte payload.
+		&if icmp eq i8 ~op, 63 {
+			~op = 70
+			~wire[4] = 27
+			~wire[6] = 254
+			~wire[7] = 255
+			~wire[8] = 255
+		}
+		; Indirect register operations use r12 and r11+1.
+		&if icmp eq i8 ~op, 74 {
+			~op = 120
+			~wire[4] = 188
+			~wire[6] = 0
+			~wire[7] = 0
+			~wire[8] = 0
+		}
+		~wire[3] = ~op
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~pass: i64 = 0
+		; The first pass starts empty. The second publishes the original bytes.
+		&while icmp ult i64 ~pass, 2 {
+			&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+			; A write on the same page makes the field resident.
+			&if icmp ne i64 ~pass, 0 { &try @memory.write(~ram, 131072, &s"\55") }
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~m/regs[11] = 4295098368
+			~m/regs[12] = -2
+			%exit = @prepared.run.gas(~s[0], ~m, ~ram)
+			&try icmp eq i8 %exit/reason, &Reason::Halt
+			&try icmp eq i1 ~s[0]/fallback, false
+			%absolute = icmp ult i8 &(sub i8 ~op, 52), 7
+			; Loads extend the high bit and never grow the backing interval.
+			&if or i1 %absolute, &(icmp uge i8 ~op, 124) {
+				%row = sub i8 ~op, &(select i1 %absolute, i8 52, i8 124)
+				%bits = shl i64 8, &(zext i8 &(lshr i8 %row, 1) to i64)
+				%shift = sub i64 64, %bits
+				%u = lshr i64 u0x8080808080808080, %shift
+				%i = ashr i64 u0x8080808080808080, %shift
+				&try icmp eq i64 ~m/regs[12], &(select i1 &(trunc i8 %row to i1), i64 %i, i64 %u)
+				&try icmp eq i64 ~r/rw/hi, &(mul i64 ~pass, 4096)
+			; Stores must preserve both neighbors at every width.
+			} &else {
+				%first = select i1 &(icmp ult i8 ~op, 59), i8 30, i8 59
+				%last = select i1 &(icmp ult i8 ~op, 120), i8 70, i8 120
+				%base = select i1 &(icmp ult i8 ~op, 70), i8 %first, i8 %last
+				%width = shl i64 1, &(zext i8 &(sub i8 ~op, %base) to i64)
+				&try icmp eq i8 ~pool[0], 85
+				&try icmp eq i8 ~pool[1], 254
+				~j: i64 = 2
+				; The high bytes of the signed payload are all ones.
+				&while icmp ule i64 ~j, 8 {
+					&try icmp eq i8 ~pool[~j], &(select i1 &(icmp ule i64 ~j, %width), i8 255, i8 128)
+					~j = add i64 ~j, 1
+				}
+				&try icmp eq i8 ~pool[9], 85
+			}
+			~pass = add i64 ~pass, 1
+		}
+		~op = add i8 ~op, 1
+	}
+}
+
+&test "a paid region load retries through its unchanged aliased base" {
+	; Signed halfword load through r12 into r12, then halt.
+	%p = &try @program.validate(&s"\00\00\04\7F\CC\32\00\05")
+	~s: ptr(%Prepared) = @regions.prepared
+	@prepared.init(~s[0], %p)
+	~pool: [16384 x i8]
+	~r: %Regions = @layout()
+	~r/rw/size = 4096
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	&try @memory.write(~ram, 135167, &s"\FE")
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[12] = 135167
+	%fault = @prepared.run.gas(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 135168
+	&try icmp eq i64 %fault/pc, 0
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[12], 135167
+	; Restore a wider region with a nonresident high byte.
+	~source: [4097 x i8] = zeroinitializer
+	~source[4096] = 255
+	~r/rw/source = @slice.from<&const i8>(&addr(~source[0]), 4097)
+	~r/rw/size = 8192
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 16384)))
+	&try @memory.write(~ram, 135167, &s"\FE")
+	~m/gas = 0
+	%end = @prepared.run.gas(~s[0], ~m, ~ram)
+	&try icmp eq i8 %end/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[12], -2
+	&try icmp eq i64 ~r/rw/hi, 4096
+	&try icmp eq i1 ~s[0]/fallback, false
 }

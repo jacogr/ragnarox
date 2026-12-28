@@ -279,7 +279,14 @@ prefix or resident stack suffix uses the same unaligned little-endian
 transfer as a single page. Padding, partial residency, growth and region
 edges use the general checked region routines. The interpreter reads the
 current memory descriptor on each access, including after a host reply.
-Only the instruction type is fixed when preparing code.
+Prepared handlers share address, payload, width and extension rules with
+the checked interpreter. They widen the unsigned register indices from
+the argument words before reading the machine. Following PolkaVM's
+[standard scalar handlers](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L771-L825),
+a direct transfer returns the next handler index. On a miss a separate
+routine completes the transfer and returns that index or reports the
+interrupt at the causing PC. A failed load preserves its destination even
+when that register also supplied the address.
 
 Each slot stores two 32-bit child indices alongside its payload. Empty
 initialization sets the used count to zero without clearing the pool.
