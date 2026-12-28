@@ -580,8 +580,10 @@ Conditional branches require both destinations to be legal block starts.
 Invalid static transfers retain the ordinary control checks. Register and
 branch handlers specialize the same equations as the single-step
 implementation. All 11 unary, 31 immediate and 41 three-register operations
-select a constant opcode at fill time. Conditional moves read the old
-destination before writing, even when it aliases a source.
+select a constant opcode at fill time. Conditional moves test the live
+condition first. A false condition leaves the destination untouched.
+A true condition copies the sign-extended immediate or reads the source
+register before writing, even when the destination aliases an input.
 All 30 scalar loads and stores select their width, signedness and operand
 form and memory mode at fill time. The owner remembers one mode bit.
 Before prepared execution the frame borrows the current region pointer
