@@ -367,6 +367,16 @@ clock resolution and scheduling affect these totals. Avoid subtracting
 them from independent call timings. First reuse must publish no new
 blocks. The probe never enters a measured link.
 
+The replay identifies two-slot and three-slot handlers at the outer
+dispatch loop. Both unfused controls must have zero combined entries.
+Each checked benchmark completes without faults or attempt stops, so
+the current default must make exactly one more outer call per two-slot
+entry and two more per three-slot entry. The separate load count records
+transfers inside indexed and scaled handlers. It includes one per scaled
+entry and one per indexed pair. These internal transfers still execute
+the original load handler. Replay older reports with the scripts at
+their recorded revision.
+
 Keep the unfused default pending independent validation and the matched
 matrix. Evaluate preparation cost, text growth, cold and reused results
 and both modes together. The comparison does not select families or

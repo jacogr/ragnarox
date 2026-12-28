@@ -26,6 +26,23 @@ COMPILER = ROOT / "build/xllc"
 ARMS = ("baseline", "current", "pairs")
 BRIDGES = (("perf", "perf"), ("guest", "guests"))
 
+PAIR_HANDLERS = ("thread.pair", "thread.clear.upper", "thread.address.ww", "thread.address.wf",
+                 "thread.address.fw", "thread.address.ff", "thread.indexed.word", "thread.indexed.full")
+TRIPLE_HANDLERS = ("thread.scaled.ww", "thread.scaled.wf", "thread.scaled.fw", "thread.scaled.ff")
+
+
+def width_probe(frozen):
+    """Classify actual handler entries in a disposable build using the published target."""
+    lines = ["define private i64 @probe.width(%Handler %fn) {"]
+    # The frozen source predates every combined handler.
+    if not frozen:
+        # Keep each target explicit so a removed handler fails the diagnostic build.
+        for width, names in ((2, PAIR_HANDLERS), (3, TRIPLE_HANDLERS)):
+            # Compare the live handler pointer before any call can patch the slot.
+            for name in names:
+                lines.append(f"\t&if icmp eq ptr %fn, @{name} {{ &ret {width} }}")
+    return "\n".join([*lines, "\t&ret 1", "}", ""])
+
 
 def replace(path, old, new, count=1):
     """Stop when a source change invalidates a diagnostic insertion point."""
@@ -63,14 +80,20 @@ def instrument(folder):
     path = folder / "pvm/interpreter.xlls"
     entry = "define private i1 @thread.prepare("
     declarations = ("declare void @pair_begin()\ndeclare void @pair_publish()\n"
-                    "declare void @pair_dispatch()\n\n")
-    replace(path, entry, declarations + entry)
+                    "declare void @pair_dispatch(i64)\n\n")
+    frozen = folder.name == "baseline"
+    # Count transfers to the prebound load separately from the outer dispatch loop.
+    if not frozen:
+        declarations += "declare void @pair_load()\n"
+        load = "\t&ret %fn(~t, %load)"
+        replace(path, load, "\tcall void @pair_load()\n" + load)
+    replace(path, entry, declarations + width_probe(frozen) + entry)
     begin = "\t%header = ~table/used"
     replace(path, begin, "\tcall void @pair_begin()\n" + begin)
     end = "\t~table/used = ~cell"
     replace(path, end, end + "\n\tcall void @pair_publish()")
     fetch = "\t\t%fn = ~t/table/handlers[&(zext i32 ~index to i64)]"
-    replace(path, fetch, "\t\tcall void @pair_dispatch()\n" + fetch, 2)
+    replace(path, fetch, fetch + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))", 2)
     here = folder / bench.HERE
     # Replay admission and one retained invocation for each input.
     for _, example in BRIDGES:
@@ -99,14 +122,21 @@ def parse(lines, cases):
         calls = []
         # Check the cold index and reuse index even when both call counts agree.
         for j in range(2):
-            name, sample, dispatches, blocks, ns = lines[2 * i + j].split(",")
+            name, sample, dispatches, blocks, ns, pairs, triples, loads = lines[2 * i + j].split(",")
             # Every successful program dispatches at least once.
             if (name, sample) != (case, str(j)) or int(dispatches) <= 0 or int(ns) < 0:
                 raise ValueError(f"invalid diagnostic for {case}")
             # Only cold admission should compile new blocks for identical inputs.
             if (j == 0 and int(blocks) <= 0) or (j == 1 and (int(blocks) or int(ns))):
                 raise ValueError(f"unexpected block publication for {case}")
-            calls.append(dict(dispatches=int(dispatches), blocks=int(blocks), prepare_ns=int(ns)))
+            # A single outer call may enter at most one combined handler.
+            if min(int(pairs), int(triples)) < 0 or int(pairs) + int(triples) > int(dispatches):
+                raise ValueError(f"invalid handler counts for {case}")
+            # Each scaled load and a subset of the pairs must enter the load handler.
+            if not int(triples) <= int(loads) <= int(pairs) + int(triples):
+                raise ValueError(f"invalid load transfers for {case}")
+            calls.append(dict(dispatches=int(dispatches), blocks=int(blocks), prepare_ns=int(ns),
+                              pairs=int(pairs), triples=int(triples), loads=int(loads)))
         result[case] = calls
     return result
 
@@ -162,11 +192,11 @@ def equations(folder, stem, mode, target):
     ir = bench.output(linked.LLVM / "clang", "-O3", *flags, "-S", "-emit-llvm",
                       scratch / "bridge.ll", "-o", "-")
     result = {}
-    # Compare the generic handler with ordinary constant-opcode shift and addition.
-    for name in ("thread.left", "thread.add", "thread.sum", "thread.pair"):
+    # Compare all combined handlers with ordinary constant-opcode shift and addition.
+    for name in ("thread.left", "thread.add", "thread.sum", *PAIR_HANDLERS, *TRIPLE_HANDLERS):
         symbol = ".L" + name
-        # The frozen baseline predates the pair handler. Dead code may be omitted.
-        if name == "thread.pair" and symbol not in sizes and folder.name != "pairs":
+        # Only the opt-in link must retain every combined handler.
+        if symbol not in sizes and folder.name != "pairs" and name in PAIR_HANDLERS + TRIPLE_HANDLERS:
             continue
         body, = re.findall(r"^define [^\n]*@" + re.escape(name) + r"\([^\n]*\n(.*?)^}", ir, re.M | re.S)
         result[name] = dict(text_bytes=sizes[symbol][1], switches=body.count("switch i8 "),
@@ -284,9 +314,13 @@ def summary(arms, mode):
         if len({ordinary[0]["blocks"], fused[0]["blocks"], base["diagnostics"][case][0]["blocks"]}) != 1:
             raise ValueError(f"{case}: different prepared block counts")
         # Pairing can only remove outer calls at either boundary.
-        for a, b in zip(ordinary, fused, strict=True):
-            if a["dispatches"] < b["dispatches"]:
-                raise ValueError(f"{case}: more outer dispatches with pairs")
+        for frozen, a, b in zip(base["diagnostics"][case], ordinary, fused, strict=True):
+            # Neither control should ever enter a combined handler.
+            if frozen["pairs"] or frozen["triples"] or a["pairs"] or a["triples"]:
+                raise ValueError(f"{case}: combined dispatch in unfused control")
+            # All measured programs finish without faults or attempt stops.
+            if a["dispatches"] - b["dispatches"] != b["pairs"] + 2 * b["triples"]:
+                raise ValueError(f"{case}: dispatch savings disagree with handler widths")
             saved += a["dispatches"] - b["dispatches"]
     # A missing setter or stale link must not masquerade as an opt-in measurement.
     if not saved:
@@ -333,11 +367,13 @@ def summary(arms, mode):
                 times = [bench.elapsed(g, e, case, window) for g in groups for e in ("rx", "polkavm")]
                 row = [case, name, *(f"{v/1000:.3f}" for v in times), f"{times[4]/times[2]:.3f}×"]
                 lines.append("| " + " | ".join(row) + " |")
-        lines.extend(["", "Separate checked replay. Triples follow baseline / current / pairs.",
+        lines.extend(["", "Separate checked replay. Block counts, preparation and dispatches follow baseline / current / pairs.",
                       "Preparation is summed elapsed µs inside cold block preparation including timer overhead.",
+                      "Hits show two-slot / three-slot entries. Loads count their internal load transfers.",
                       "Saved calls compare current with pairs and include debits and retries in both totals.", "",
-                      "| Case | Cold blocks | Cold preparation | Cold dispatches | Saved | First reuse dispatches | Saved |",
-                      "|---|---|---|---|---:|---|---:|"])
+                      "| Case | Cold blocks | Cold preparation | Cold dispatches | Hits | Loads | Saved |"
+                      " First reuse dispatches | Hits | Loads | Saved |",
+                      "|---|---|---|---|---|---:|---:|---|---|---:|---:|"])
         # Match the replay rows to the same order as the timing rows.
         for case in groups[0]["cases"]:
             visits = [arm["diagnostics"][case] for arm in (base, current, pairs)]
@@ -346,7 +382,9 @@ def summary(arms, mode):
             # Report cold retries separately from the retained dispatch path.
             for j in (0, 1):
                 calls = [v[j]["dispatches"] for v in visits]
-                fields.extend([" / ".join(map(str, calls)), str(calls[1] - calls[2])])
+                hits = visits[2][j]
+                fields.extend([" / ".join(map(str, calls)), f"{hits['pairs']} / {hits['triples']}",
+                               str(hits["loads"]), str(calls[1] - calls[2])])
             lines.append("| " + " | ".join(fields) + " |")
     return "\n".join(lines) + "\n"
 
