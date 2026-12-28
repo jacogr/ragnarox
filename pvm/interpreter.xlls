@@ -4,6 +4,11 @@
 ; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
 ; The caller exclusively owns the machine and RAM pool.
 
+; Every continuing callback must tail-call @thread.next with its new slot.
+; The default returns the slot to the shared loop. -Dpvm_tail chains callbacks
+; directly, with no stack growth. Interrupts return directly in both builds.
+; A fused memory suffix already has a published handler and can tail-call it.
+;
 ; Align every dispatch callback entry to 16 bytes, including optional fusions.
 ; A uniform rule keeps placement independent of the benchmark profile.
 ; Function alignment affects code layout only. The separate LLVM experiment
@@ -1901,9 +1906,12 @@ define private %Target @thread.bind.branch(&ref %Thread ~t, %Target %pos, %Handl
 	; Free space can only shrink until rebind. Do not retry a failed
 	; reservation on every visit to a branch with an oversized cold arm.
 	~t/table/handlers[&(zext i32 %pos to i64)] = @thread.branch.pc
-	; The same predicate selects a byte PC while the slot is unresolved.
-	%pc = %resolved(~t, %pos)
-	&ret @thread.pause(~t, &(zext i32 %pc to i64))
+	; Both cells still hold byte PCs. Never tail-dispatch a byte PC as a slot.
+	&cfg(define = "pvm_tail") { &ret @thread.branch.pc(~t, %pos) }
+	&cfg(define != "pvm_tail") {
+		%pc = %resolved(~t, %pos)
+		&ret @thread.pause(~t, &(zext i32 %pc to i64))
+	}
 }
 
 ; After a capacity miss both operands remain byte PCs. Evaluate the live
@@ -1936,12 +1944,16 @@ define private %Target @thread.bind.jump(&ref %Thread ~t, %Target %pos, i32 %des
 
 ; Resolve a validated direct byte PC.
 define private %Target @thread.unresolved.jump(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.jump(~t, %pos, ~t/table/hot[&(zext i32 %pos to i64)]/a1)
+	%successor = @thread.bind.jump(~t, %pos, ~t/table/hot[&(zext i32 %pos to i64)]/a1)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Explicit fallthrough was checked against the next legal block at fill.
 define private %Target @thread.unresolved.fallthrough(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.jump(~t, %pos, ~t/table/hot[&(zext i32 %pos to i64)]/a1)
+	%successor = @thread.bind.jump(~t, %pos, ~t/table/hot[&(zext i32 %pos to i64)]/a1)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Commit the immediate once before resolving or pausing at the destination.
@@ -1953,7 +1965,8 @@ define private %Target @thread.unresolved.write.jump(&ref %Thread ~t, %Target %p
 	&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
 		~t/table/hot[&(zext i32 %pos to i64)] = @args.words(%args/a1, %args/a2, %target, 0)
 		~t/table/handlers[&(zext i32 %pos to i64)] = @thread.write.jump
-		&ret %target
+		%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %target)
+		ret i32 %dispatched
 	}
 	&ret @thread.pause(~t, %pc)
 }
@@ -1977,7 +1990,9 @@ define private %Target @thread.debit(&ref %Thread ~t, %Target %pos) align 16 {
 		~t/reason = &Reason::OutOfGas
 		ret i32 &Dispatch::Exit
 	}
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Resolve arbitrary public entry without redirecting natural transfers.
@@ -1998,6 +2013,22 @@ define private ?%Target @thread.start(&ref %Machine ~m, &const %Table ~table, i3
 	; A fresh interior entry pays the full price without running the prefix.
 	&if !@thread.pay(~m, &(zext i32 ~table/hot[&(zext i32 %header to i64)]/a1 to i64)) { &ret(none) }
 	&ret %first
+}
+
+; A successful handler transfers through this helper with its own signature.
+; Keep both edges musttail to bound stack use even without inlining. At -O3
+; each handler has its own indirect branch to the next published callback.
+define private %Target @thread.next(&ref %Thread ~t, %Target %next) alwaysinline {
+	&cfg(define = "pvm_tail") {
+		%at = zext i32 %next to i64
+		; Transfers can grow the table. Reject interrupts before looking up a slot.
+		&if icmp ult i64 %at, ~t/table/used {
+			%fn = ~t/table/handlers[%at]
+			%result = musttail call i32 %fn(ptr &addr(~t), i32 %next)
+			ret i32 %result
+		}
+	}
+	&ret %next
 }
 
 ; A handler can publish more slots. Check the current length on every
@@ -2063,14 +2094,18 @@ define private %Target @thread.literal64(&ref %Thread ~t, %Target %pos) align 16
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%hi = zext i32 %s[0]/a2 to i64
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = or i64 &(zext i32 %s[0]/a1 to i64), &(shl i64 %hi, 32)
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Write a signed short literal.
 define private %Target @thread.literal(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = sext i32 %s[0]/a1 to i64
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Restore the causing PC and report a checked memory failure before advancing.
@@ -2172,361 +2207,421 @@ define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1
 ; Specialize the dynamic store8 operation.
 define private %Target @thread.store8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 120, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store8 operation.
 define private %Target @thread.region.store8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 120, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store16 operation.
 define private %Target @thread.store16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 121, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store16 operation.
 define private %Target @thread.region.store16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 121, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store32 operation.
 define private %Target @thread.store32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 122, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store32 operation.
 define private %Target @thread.region.store32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 122, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store64 operation.
 define private %Target @thread.store64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 123, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store64 operation.
 define private %Target @thread.region.store64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 123, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load8 operation.
 define private %Target @thread.load8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 124, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load8 operation.
 define private %Target @thread.region.load8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 124, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load8s operation.
 define private %Target @thread.load8s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 125, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load8s operation.
 define private %Target @thread.region.load8s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 125, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load16 operation.
 define private %Target @thread.load16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 126, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load16 operation.
 define private %Target @thread.region.load16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 126, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load16s operation.
 define private %Target @thread.load16s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 127, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load16s operation.
 define private %Target @thread.region.load16s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 127, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load32 operation.
 define private %Target @thread.load32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 128, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load32 operation.
 define private %Target @thread.region.load32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 128, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load32s operation.
 define private %Target @thread.load32s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 129, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load32s operation.
 define private %Target @thread.region.load32s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 129, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic load64 operation.
 define private %Target @thread.load64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 130, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard load64 operation.
 define private %Target @thread.region.load64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 130, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute32s operation.
 define private %Target @thread.absolute32s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 57, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute32s operation.
 define private %Target @thread.region.absolute32s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 57, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute64 operation.
 define private %Target @thread.absolute64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 58, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute64 operation.
 define private %Target @thread.region.absolute64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 58, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.imm8 operation.
 define private %Target @thread.store.imm8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 30, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.imm8 operation.
 define private %Target @thread.region.store.imm8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 30, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.imm16 operation.
 define private %Target @thread.store.imm16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 31, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.imm16 operation.
 define private %Target @thread.region.store.imm16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 31, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.imm32 operation.
 define private %Target @thread.store.imm32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 32, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.imm32 operation.
 define private %Target @thread.region.store.imm32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 32, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.imm64 operation.
 define private %Target @thread.store.imm64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 33, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.imm64 operation.
 define private %Target @thread.region.store.imm64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 33, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute8 operation.
 define private %Target @thread.absolute8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 52, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute8 operation.
 define private %Target @thread.region.absolute8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 52, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute8s operation.
 define private %Target @thread.absolute8s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 53, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute8s operation.
 define private %Target @thread.region.absolute8s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 53, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute16 operation.
 define private %Target @thread.absolute16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 54, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute16 operation.
 define private %Target @thread.region.absolute16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 54, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute16s operation.
 define private %Target @thread.absolute16s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 55, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute16s operation.
 define private %Target @thread.region.absolute16s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 55, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic absolute32 operation.
 define private %Target @thread.absolute32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 56, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard absolute32 operation.
 define private %Target @thread.region.absolute32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 56, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.absolute8 operation.
 define private %Target @thread.store.absolute8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 59, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.absolute8 operation.
 define private %Target @thread.region.store.absolute8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 59, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.absolute16 operation.
 define private %Target @thread.store.absolute16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 60, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.absolute16 operation.
 define private %Target @thread.region.store.absolute16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 60, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.absolute32 operation.
 define private %Target @thread.store.absolute32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 61, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.absolute32 operation.
 define private %Target @thread.region.store.absolute32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 61, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.absolute64 operation.
 define private %Target @thread.store.absolute64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 62, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.absolute64 operation.
 define private %Target @thread.region.store.absolute64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 62, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.offset8 operation.
 define private %Target @thread.store.offset8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 70, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.offset8 operation.
 define private %Target @thread.region.store.offset8(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 70, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.offset16 operation.
 define private %Target @thread.store.offset16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 71, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.offset16 operation.
 define private %Target @thread.region.store.offset16(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 71, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.offset32 operation.
 define private %Target @thread.store.offset32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 72, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.offset32 operation.
 define private %Target @thread.region.store.offset32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 72, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the dynamic store.offset64 operation.
 define private %Target @thread.store.offset64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 73, i1 false)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize the standard store.offset64 operation.
 define private %Target @thread.region.store.offset64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 73, i1 true)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Select the live destination in byte PCs or resolved charge indices.
@@ -2543,178 +2638,226 @@ define private %Target @thread.destination(&ref %Thread ~t, %Target %pos, i8 %pr
 
 ; Resolve both destinations before comparing with eq.
 define private %Target @thread.unresolved.eq(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.eq)
+	%successor = @thread.bind.branch(~t, %pos, @thread.eq)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using eq.
 define private %Target @thread.eq(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 81)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with ne.
 define private %Target @thread.unresolved.ne(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.ne)
+	%successor = @thread.bind.branch(~t, %pos, @thread.ne)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using ne.
 define private %Target @thread.ne(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 82)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with ltu.
 define private %Target @thread.unresolved.ltu(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.ltu)
+	%successor = @thread.bind.branch(~t, %pos, @thread.ltu)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using ltu.
 define private %Target @thread.ltu(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 83)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with leu.
 define private %Target @thread.unresolved.leu(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.leu)
+	%successor = @thread.bind.branch(~t, %pos, @thread.leu)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using leu.
 define private %Target @thread.leu(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 84)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with geu.
 define private %Target @thread.unresolved.geu(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.geu)
+	%successor = @thread.bind.branch(~t, %pos, @thread.geu)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using geu.
 define private %Target @thread.geu(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 85)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with gtu.
 define private %Target @thread.unresolved.gtu(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.gtu)
+	%successor = @thread.bind.branch(~t, %pos, @thread.gtu)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using gtu.
 define private %Target @thread.gtu(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 86)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with lts.
 define private %Target @thread.unresolved.lts(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.lts)
+	%successor = @thread.bind.branch(~t, %pos, @thread.lts)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using lts.
 define private %Target @thread.lts(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 87)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with les.
 define private %Target @thread.unresolved.les(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.les)
+	%successor = @thread.bind.branch(~t, %pos, @thread.les)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using les.
 define private %Target @thread.les(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 88)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with ges.
 define private %Target @thread.unresolved.ges(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.ges)
+	%successor = @thread.bind.branch(~t, %pos, @thread.ges)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using ges.
 define private %Target @thread.ges(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 89)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with gts.
 define private %Target @thread.unresolved.gts(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.gts)
+	%successor = @thread.bind.branch(~t, %pos, @thread.gts)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with X using gts.
 define private %Target @thread.gts(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 90)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with eq.reg.
 define private %Target @thread.unresolved.eq.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.eq.reg)
+	%successor = @thread.bind.branch(~t, %pos, @thread.eq.reg)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with B using eq.
 define private %Target @thread.eq.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 170)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with ne.reg.
 define private %Target @thread.unresolved.ne.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.ne.reg)
+	%successor = @thread.bind.branch(~t, %pos, @thread.ne.reg)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with B using ne.
 define private %Target @thread.ne.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 171)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with ltu.reg.
 define private %Target @thread.unresolved.ltu.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.ltu.reg)
+	%successor = @thread.bind.branch(~t, %pos, @thread.ltu.reg)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with B using ltu.
 define private %Target @thread.ltu.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 172)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with lts.reg.
 define private %Target @thread.unresolved.lts.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.lts.reg)
+	%successor = @thread.bind.branch(~t, %pos, @thread.lts.reg)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with B using lts.
 define private %Target @thread.lts.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 173)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with geu.reg.
 define private %Target @thread.unresolved.geu.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.geu.reg)
+	%successor = @thread.bind.branch(~t, %pos, @thread.geu.reg)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with B using geu.
 define private %Target @thread.geu.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 174)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Resolve both destinations before comparing with ges.reg.
 define private %Target @thread.unresolved.ges.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret @thread.bind.branch(~t, %pos, @thread.ges.reg)
+	%successor = @thread.bind.branch(~t, %pos, @thread.ges.reg)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compare A with B using ges.
 define private %Target @thread.ges.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 175)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Use the ordinary checked handler for remaining control operations.
@@ -2743,7 +2886,9 @@ define private %Target @thread.control(&ref %Thread ~t, %Target %pos) align 16 {
 define private %Target @thread.write.jump(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = sext i32 %s[0]/a1 to i64
-	&ret %s[0]/a2
+	%successor = %s[0]/a2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Both indirect handlers decode the live address and return a debit
@@ -2770,7 +2915,9 @@ define private %Target @thread.indirect(&ref %Thread ~t, %Target %pos) align 16 
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%sum = add i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)], &(sext i32 %s[0]/a2 to i64)
 	%address = trunc i64 %sum to i32
-	&ret @thread.transfer(~t, %s[0]/a0, %address)
+	%successor = @thread.transfer(~t, %s[0]/a0, %address)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compute B + Y before writing A, including when the transfer halts or panics.
@@ -2781,17 +2928,23 @@ define private %Target @thread.write.indirect(&ref %Thread ~t, %Target %pos) ali
 	%sum = add i64 ~t/machine/regs[%base], &(sext i32 %s[0]/a3 to i64)
 	%address = trunc i64 %sum to i32
 	~t/machine/regs[%dst] = sext i32 %s[0]/a2 to i64
-	&ret @thread.transfer(~t, %s[0]/a0, %address)
+	%successor = @thread.transfer(~t, %s[0]/a0, %address)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance to the adjacent charge without reading a target.
 define private %Target @thread.fallthrough(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Nonadjacent transfers name a published charge directly.
 define private %Target @thread.jump(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret ~t/table/hot[&(zext i32 %pos to i64)]/a0
+	%successor = ~t/table/hot[&(zext i32 %pos to i64)]/a0
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Copy the current source register.
@@ -2799,7 +2952,9 @@ define private %Target @thread.move(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 100, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Count set bits in the full register.
@@ -2807,7 +2962,9 @@ define private %Target @thread.pop64(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 101, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Count set bits in the low word.
@@ -2815,7 +2972,9 @@ define private %Target @thread.pop32(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 102, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Count leading zeros across 64 bits.
@@ -2823,7 +2982,9 @@ define private %Target @thread.leading64(&ref %Thread ~t, %Target %pos) align 16
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 103, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Count leading zeros in the low word.
@@ -2831,7 +2992,9 @@ define private %Target @thread.leading32(&ref %Thread ~t, %Target %pos) align 16
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 104, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Count trailing zeros across 64 bits.
@@ -2839,7 +3002,9 @@ define private %Target @thread.trailing64(&ref %Thread ~t, %Target %pos) align 1
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 105, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Count trailing zeros in the low word.
@@ -2847,7 +3012,9 @@ define private %Target @thread.trailing32(&ref %Thread ~t, %Target %pos) align 1
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 106, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Sign-extend the low byte.
@@ -2855,7 +3022,9 @@ define private %Target @thread.signed8(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 107, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Sign-extend the low halfword.
@@ -2863,7 +3032,9 @@ define private %Target @thread.signed16(&ref %Thread ~t, %Target %pos) align 16 
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 108, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Zero-extend the low halfword.
@@ -2871,7 +3042,9 @@ define private %Target @thread.unsigned16(&ref %Thread ~t, %Target %pos) align 1
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 109, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Reverse the eight bytes of the source.
@@ -2879,7 +3052,9 @@ define private %Target @thread.reverse(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%v = call i64 @unary.inline(i8 110, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Constant opcodes fold the operand order and unused destination reads.
@@ -2970,22 +3145,30 @@ define private %Target @loadpair.shared(&ref %Thread ~t, %Target %pos, i1 %stand
 
 ; Start with the low field on dynamic pages.
 define private %Target @thread.loadpair.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+	%successor = call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Start with the high field on dynamic pages.
 define private %Target @thread.loadpair.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 8)
+	%successor = call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 8)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Start with the low field on standard regions.
 define private %Target @thread.loadpair.region.up(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+	%successor = call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Start with the high field on standard regions.
 define private %Target @thread.loadpair.region.down(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
+	%successor = call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 }
 
@@ -3052,22 +3235,30 @@ define private %Target @storepair.shared(&ref %Thread ~t, %Target %pos, i1 %stan
 
 ; Start with the low field on dynamic pages.
 define private %Target @thread.storepair.dynamic.up(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+	%successor = call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Start with the high field on dynamic pages.
 define private %Target @thread.storepair.dynamic.down(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 8)
+	%successor = call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 8)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Start with the low field on standard regions.
 define private %Target @thread.storepair.region.up(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+	%successor = call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Start with the high field on standard regions.
 define private %Target @thread.storepair.region.down(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
+	%successor = call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 }
 
@@ -3085,42 +3276,58 @@ define private %Target @post.commit(&ref %Thread ~t, %Target %pos, i64 %op, i1 %
 
 ; Advance by 1 after a successful 1-byte store on dynamic pages.
 define private %Target @thread.post.byte.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 false, i64 1)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 false, i64 1)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 1 after a successful 1-byte store on standard regions.
 define private %Target @thread.post.byte.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 true, i64 1)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 true, i64 1)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 2 after a successful 2-byte store on dynamic pages.
 define private %Target @thread.post.half.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 false, i64 2)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 false, i64 2)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 2 after a successful 2-byte store on standard regions.
 define private %Target @thread.post.half.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 true, i64 2)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 true, i64 2)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 4 after a successful 4-byte store on dynamic pages.
 define private %Target @thread.post.word.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 false, i64 4)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 false, i64 4)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 4 after a successful 4-byte store on standard regions.
 define private %Target @thread.post.word.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 true, i64 4)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 true, i64 4)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 8 after a successful 8-byte store on dynamic pages.
 define private %Target @thread.post.full.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 false, i64 8)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 false, i64 8)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Advance by 8 after a successful 8-byte store on standard regions.
 define private %Target @thread.post.full.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 true, i64 8)
+	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 true, i64 8)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 &cfg(define = "pvm_fusion_load_post") {
@@ -3140,72 +3347,100 @@ define private %Target @loadpost.commit(&ref %Thread ~t, %Target %pos, i64 %op, 
 
 ; Load the unsigned byte field from dynamic pages and update the base.
 define private %Target @thread.loadpost.byte.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 124, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 124, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned byte field from standard regions and update the base.
 define private %Target @thread.loadpost.byte.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 124, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 124, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed byte field from dynamic pages and update the base.
 define private %Target @thread.loadpost.bytes.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 125, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 125, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed byte field from standard regions and update the base.
 define private %Target @thread.loadpost.bytes.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 125, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 125, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned halfword field from dynamic pages and update the base.
 define private %Target @thread.loadpost.half.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 126, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 126, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned halfword field from standard regions and update the base.
 define private %Target @thread.loadpost.half.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 126, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 126, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed halfword field from dynamic pages and update the base.
 define private %Target @thread.loadpost.halfs.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 127, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 127, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed halfword field from standard regions and update the base.
 define private %Target @thread.loadpost.halfs.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 127, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 127, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned word field from dynamic pages and update the base.
 define private %Target @thread.loadpost.word.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 128, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 128, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned word field from standard regions and update the base.
 define private %Target @thread.loadpost.word.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 128, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 128, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed word field from dynamic pages and update the base.
 define private %Target @thread.loadpost.words.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 129, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 129, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed word field from standard regions and update the base.
 define private %Target @thread.loadpost.words.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 129, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 129, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the full-width field from dynamic pages and update the base.
 define private %Target @thread.loadpost.full.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 130, i1 false)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 130, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the full-width field from standard regions and update the base.
 define private %Target @thread.loadpost.full.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 130, i1 true)
+	%successor = call i32 @loadpost.commit(ptr &addr(~t), i32 %pos, i64 130, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 }
 
@@ -3238,7 +3473,12 @@ define private %Target @addload.run(&ref %Thread ~t, %Target %pos, i64 %width, i
 	; Commit the sum before transferring to the original load PC.
 	&if icmp eq ptr ~ptr, null {
 		~t/machine/regs[%dst] = %sum
-		&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 &(add i32 %pos, 1))
+		; This helper has a different signature. Let the outer handler
+		; dispatch the load so a miss never nests another chain.
+		&cfg(define = "pvm_tail") { &ret add i32 %pos, 1 }
+		&cfg(define != "pvm_tail") {
+			&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 &(add i32 %pos, 1))
+		}
 	}
 	~value: i64
 	@memory.load.field(~ptr, %width, ~value)
@@ -3257,142 +3497,198 @@ define private %Target @addload.run(&ref %Thread ~t, %Target %pos, i64 %width, i
 
 ; Load the unsigned byte field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.byte.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned byte field from standard regions and retain the sum.
 define private %Target @thread.addload.live.byte.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned byte field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.byte.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned byte field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.byte.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 false, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed byte field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.bytes.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed byte field from standard regions and retain the sum.
 define private %Target @thread.addload.live.bytes.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed byte field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.bytes.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed byte field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.bytes.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 1, i1 true, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned halfword field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.half.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned halfword field from standard regions and retain the sum.
 define private %Target @thread.addload.live.half.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned halfword field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.half.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned halfword field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.half.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 false, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed halfword field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.halfs.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed halfword field from standard regions and retain the sum.
 define private %Target @thread.addload.live.halfs.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed halfword field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.halfs.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed halfword field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.halfs.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 2, i1 true, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned word field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.word.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned word field from standard regions and retain the sum.
 define private %Target @thread.addload.live.word.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned word field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.word.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the unsigned word field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.word.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 false, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed word field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.words.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed word field from standard regions and retain the sum.
 define private %Target @thread.addload.live.words.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed word field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.words.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the signed word field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.words.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 4, i1 true, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the full-width field from dynamic pages and retain the sum.
 define private %Target @thread.addload.live.full.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 false, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 false, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the full-width field from standard regions and retain the sum.
 define private %Target @thread.addload.live.full.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 true, i1 false)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 true, i1 false)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the full-width field from dynamic pages and replace the sum.
 define private %Target @thread.addload.overwrite.full.dynamic(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 false, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 false, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load the full-width field from standard regions and replace the sum.
 define private %Target @thread.addload.overwrite.full.region(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 true, i1 true)
+	%successor = call i32 @addload.run(ptr &addr(~t), i32 %pos, i64 8, i1 false, i1 true, i1 true)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 }
 
@@ -3413,7 +3709,9 @@ define private %Target @thread.logic.fold.and(&ref %Thread ~t, %Target %pos) ali
 	%dst = zext i32 %s[0]/a0 to i64
 	%x = ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)]
 	~t/machine/regs[%dst] = and i64 %x, &(sext i32 %s[0]/a3 to i64)
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Apply the combined XOR mask.
@@ -3423,7 +3721,9 @@ define private %Target @thread.logic.fold.xor(&ref %Thread ~t, %Target %pos) ali
 	%dst = zext i32 %s[0]/a0 to i64
 	%x = ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)]
 	~t/machine/regs[%dst] = xor i64 %x, &(sext i32 %s[0]/a3 to i64)
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Apply the combined OR mask.
@@ -3433,7 +3733,9 @@ define private %Target @thread.logic.fold.or(&ref %Thread ~t, %Target %pos) alig
 	%dst = zext i32 %s[0]/a0 to i64
 	%x = ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)]
 	~t/machine/regs[%dst] = or i64 %x, &(sext i32 %s[0]/a3 to i64)
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; A constant result is independent of every source bit.
@@ -3443,7 +3745,9 @@ define private %Target @thread.logic.fold.constant(&ref %Thread ~t, %Target %pos
 	%dst = zext i32 %s[0]/a0 to i64
 	%x = ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)]
 	~t/machine/regs[%dst] = sext i32 %s[0]/a3 to i64
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and immediate AND, writing only the final result.
@@ -3457,7 +3761,9 @@ define private %Target @thread.logic.ii.and.and.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and immediate AND, retaining both results.
@@ -3474,7 +3780,9 @@ define private %Target @thread.logic.ii.and.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and immediate XOR, writing only the final result.
@@ -3488,7 +3796,9 @@ define private %Target @thread.logic.ii.and.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and immediate XOR, retaining both results.
@@ -3505,7 +3815,9 @@ define private %Target @thread.logic.ii.and.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and immediate OR, writing only the final result.
@@ -3519,7 +3831,9 @@ define private %Target @thread.logic.ii.and.or.dead(&ref %Thread ~t, %Target %po
 	%mid = and i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and immediate OR, retaining both results.
@@ -3536,7 +3850,9 @@ define private %Target @thread.logic.ii.and.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and register AND, writing only the final result.
@@ -3550,7 +3866,9 @@ define private %Target @thread.logic.ir.and.and.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and register AND, retaining both results.
@@ -3567,7 +3885,9 @@ define private %Target @thread.logic.ir.and.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and register XOR, writing only the final result.
@@ -3581,7 +3901,9 @@ define private %Target @thread.logic.ir.and.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and register XOR, retaining both results.
@@ -3598,7 +3920,9 @@ define private %Target @thread.logic.ir.and.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and register OR, writing only the final result.
@@ -3612,7 +3936,9 @@ define private %Target @thread.logic.ir.and.or.dead(&ref %Thread ~t, %Target %po
 	%mid = and i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate AND and register OR, retaining both results.
@@ -3629,7 +3955,9 @@ define private %Target @thread.logic.ir.and.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and immediate AND, writing only the final result.
@@ -3643,7 +3971,9 @@ define private %Target @thread.logic.ii.xor.and.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and immediate AND, retaining both results.
@@ -3660,7 +3990,9 @@ define private %Target @thread.logic.ii.xor.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and immediate XOR, writing only the final result.
@@ -3674,7 +4006,9 @@ define private %Target @thread.logic.ii.xor.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and immediate XOR, retaining both results.
@@ -3691,7 +4025,9 @@ define private %Target @thread.logic.ii.xor.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and immediate OR, writing only the final result.
@@ -3705,7 +4041,9 @@ define private %Target @thread.logic.ii.xor.or.dead(&ref %Thread ~t, %Target %po
 	%mid = xor i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and immediate OR, retaining both results.
@@ -3722,7 +4060,9 @@ define private %Target @thread.logic.ii.xor.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and register AND, writing only the final result.
@@ -3736,7 +4076,9 @@ define private %Target @thread.logic.ir.xor.and.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and register AND, retaining both results.
@@ -3753,7 +4095,9 @@ define private %Target @thread.logic.ir.xor.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and register XOR, writing only the final result.
@@ -3767,7 +4111,9 @@ define private %Target @thread.logic.ir.xor.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and register XOR, retaining both results.
@@ -3784,7 +4130,9 @@ define private %Target @thread.logic.ir.xor.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and register OR, writing only the final result.
@@ -3798,7 +4146,9 @@ define private %Target @thread.logic.ir.xor.or.dead(&ref %Thread ~t, %Target %po
 	%mid = xor i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate XOR and register OR, retaining both results.
@@ -3815,7 +4165,9 @@ define private %Target @thread.logic.ir.xor.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and immediate AND, writing only the final result.
@@ -3829,7 +4181,9 @@ define private %Target @thread.logic.ii.or.and.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and immediate AND, retaining both results.
@@ -3846,7 +4200,9 @@ define private %Target @thread.logic.ii.or.and.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and immediate XOR, writing only the final result.
@@ -3860,7 +4216,9 @@ define private %Target @thread.logic.ii.or.xor.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and immediate XOR, retaining both results.
@@ -3877,7 +4235,9 @@ define private %Target @thread.logic.ii.or.xor.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and immediate OR, writing only the final result.
@@ -3891,7 +4251,9 @@ define private %Target @thread.logic.ii.or.or.dead(&ref %Thread ~t, %Target %pos
 	%mid = or i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and immediate OR, retaining both results.
@@ -3908,7 +4270,9 @@ define private %Target @thread.logic.ii.or.or.live(&ref %Thread ~t, %Target %pos
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and register AND, writing only the final result.
@@ -3922,7 +4286,9 @@ define private %Target @thread.logic.ir.or.and.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and register AND, retaining both results.
@@ -3939,7 +4305,9 @@ define private %Target @thread.logic.ir.or.and.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and register XOR, writing only the final result.
@@ -3953,7 +4321,9 @@ define private %Target @thread.logic.ir.or.xor.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and register XOR, retaining both results.
@@ -3970,7 +4340,9 @@ define private %Target @thread.logic.ir.or.xor.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and register OR, writing only the final result.
@@ -3984,7 +4356,9 @@ define private %Target @thread.logic.ir.or.or.dead(&ref %Thread ~t, %Target %pos
 	%mid = or i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose immediate OR and register OR, retaining both results.
@@ -4001,7 +4375,9 @@ define private %Target @thread.logic.ir.or.or.live(&ref %Thread ~t, %Target %pos
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and immediate AND, writing only the final result.
@@ -4015,7 +4391,9 @@ define private %Target @thread.logic.ri.and.and.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and immediate AND, retaining both results.
@@ -4032,7 +4410,9 @@ define private %Target @thread.logic.ri.and.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and immediate XOR, writing only the final result.
@@ -4046,7 +4426,9 @@ define private %Target @thread.logic.ri.and.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and immediate XOR, retaining both results.
@@ -4063,7 +4445,9 @@ define private %Target @thread.logic.ri.and.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and immediate OR, writing only the final result.
@@ -4077,7 +4461,9 @@ define private %Target @thread.logic.ri.and.or.dead(&ref %Thread ~t, %Target %po
 	%mid = and i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and immediate OR, retaining both results.
@@ -4094,7 +4480,9 @@ define private %Target @thread.logic.ri.and.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and register AND, writing only the final result.
@@ -4108,7 +4496,9 @@ define private %Target @thread.logic.rr.and.and.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and register AND, retaining both results.
@@ -4125,7 +4515,9 @@ define private %Target @thread.logic.rr.and.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and register XOR, writing only the final result.
@@ -4139,7 +4531,9 @@ define private %Target @thread.logic.rr.and.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = and i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and register XOR, retaining both results.
@@ -4156,7 +4550,9 @@ define private %Target @thread.logic.rr.and.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and register OR, writing only the final result.
@@ -4170,7 +4566,9 @@ define private %Target @thread.logic.rr.and.or.dead(&ref %Thread ~t, %Target %po
 	%mid = and i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register AND and register OR, retaining both results.
@@ -4187,7 +4585,9 @@ define private %Target @thread.logic.rr.and.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and immediate AND, writing only the final result.
@@ -4201,7 +4601,9 @@ define private %Target @thread.logic.ri.xor.and.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and immediate AND, retaining both results.
@@ -4218,7 +4620,9 @@ define private %Target @thread.logic.ri.xor.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and immediate XOR, writing only the final result.
@@ -4232,7 +4636,9 @@ define private %Target @thread.logic.ri.xor.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and immediate XOR, retaining both results.
@@ -4249,7 +4655,9 @@ define private %Target @thread.logic.ri.xor.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and immediate OR, writing only the final result.
@@ -4263,7 +4671,9 @@ define private %Target @thread.logic.ri.xor.or.dead(&ref %Thread ~t, %Target %po
 	%mid = xor i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and immediate OR, retaining both results.
@@ -4280,7 +4690,9 @@ define private %Target @thread.logic.ri.xor.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and register AND, writing only the final result.
@@ -4294,7 +4706,9 @@ define private %Target @thread.logic.rr.xor.and.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and register AND, retaining both results.
@@ -4311,7 +4725,9 @@ define private %Target @thread.logic.rr.xor.and.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and register XOR, writing only the final result.
@@ -4325,7 +4741,9 @@ define private %Target @thread.logic.rr.xor.xor.dead(&ref %Thread ~t, %Target %p
 	%mid = xor i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and register XOR, retaining both results.
@@ -4342,7 +4760,9 @@ define private %Target @thread.logic.rr.xor.xor.live(&ref %Thread ~t, %Target %p
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and register OR, writing only the final result.
@@ -4356,7 +4776,9 @@ define private %Target @thread.logic.rr.xor.or.dead(&ref %Thread ~t, %Target %po
 	%mid = xor i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register XOR and register OR, retaining both results.
@@ -4373,7 +4795,9 @@ define private %Target @thread.logic.rr.xor.or.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and immediate AND, writing only the final result.
@@ -4387,7 +4811,9 @@ define private %Target @thread.logic.ri.or.and.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and immediate AND, retaining both results.
@@ -4404,7 +4830,9 @@ define private %Target @thread.logic.ri.or.and.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and immediate XOR, writing only the final result.
@@ -4418,7 +4846,9 @@ define private %Target @thread.logic.ri.or.xor.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and immediate XOR, retaining both results.
@@ -4435,7 +4865,9 @@ define private %Target @thread.logic.ri.or.xor.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and immediate OR, writing only the final result.
@@ -4449,7 +4881,9 @@ define private %Target @thread.logic.ri.or.or.dead(&ref %Thread ~t, %Target %pos
 	%mid = or i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and immediate OR, retaining both results.
@@ -4466,7 +4900,9 @@ define private %Target @thread.logic.ri.or.or.live(&ref %Thread ~t, %Target %pos
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and register AND, writing only the final result.
@@ -4480,7 +4916,9 @@ define private %Target @thread.logic.rr.or.and.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = and i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and register AND, retaining both results.
@@ -4497,7 +4935,9 @@ define private %Target @thread.logic.rr.or.and.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and register XOR, writing only the final result.
@@ -4511,7 +4951,9 @@ define private %Target @thread.logic.rr.or.xor.dead(&ref %Thread ~t, %Target %po
 	%mid = or i64 %x, %y
 	%res = xor i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and register XOR, retaining both results.
@@ -4528,7 +4970,9 @@ define private %Target @thread.logic.rr.or.xor.live(&ref %Thread ~t, %Target %po
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and register OR, writing only the final result.
@@ -4542,7 +4986,9 @@ define private %Target @thread.logic.rr.or.or.dead(&ref %Thread ~t, %Target %pos
 	%mid = or i64 %x, %y
 	%res = or i64 %mid, %other
 	~t/machine/regs[%dst] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Compose register OR and register OR, retaining both results.
@@ -4559,7 +5005,9 @@ define private %Target @thread.logic.rr.or.or.live(&ref %Thread ~t, %Target %pos
 	%out = zext i32 ~t/table/hot[%j]/a0 to i64
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 }
 
@@ -4567,19 +5015,22 @@ define private %Target @thread.logic.rr.or.or.live(&ref %Thread ~t, %Target %pos
 ; so faults preserve that sum and retry only the original load.
 define private %Target @thread.load.prepared(&ref %Thread ~t, %Target %load) alwaysinline {
 	%fn = ~t/table/handlers[&(zext i32 %load to i64)]
-	&ret %fn(~t, %load)
+	%result = musttail call i32 %fn(ptr &addr(~t), i32 %load)
+	ret i32 %result
 }
 
 ; Commit the sign-extended word sum before attempting the load.
 define private %Target @thread.indexed.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%load = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 190)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	ret i32 %dispatched
 }
 
 ; Keep the full sum even when memory addressing wraps to 32 bits.
 define private %Target @thread.indexed.full(&ref %Thread ~t, %Target %pos) align 16 {
 	%load = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 200)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	ret i32 %dispatched
 }
 
 ; Constant opcode arguments specialize the shared equations. Reload the
@@ -4598,7 +5049,9 @@ define private %Target @thread.extract.wl(&ref %Thread ~t, %Target %pos) align 1
 	%v = shl i32 %low, %args[0]/a2
 	%out = lshr i32 %v, %args[0]/a3
 	%dst[0] = sext i32 %out to i64
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Propagate the shifted word sign through the right shift and extension.
@@ -4610,7 +5063,9 @@ define private %Target @thread.extract.wa(&ref %Thread ~t, %Target %pos) align 1
 	%v = shl i32 %low, %args[0]/a2
 	%out = ashr i32 %v, %args[0]/a3
 	%dst[0] = sext i32 %out to i64
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Extract an unsigned full-width field from the live source register.
@@ -4620,7 +5075,9 @@ define private %Target @thread.extract.fl(&ref %Thread ~t, %Target %pos) align 1
 	%dst = &addr(~t/machine/regs[&(zext i32 %args[0]/a0 to i64)])
 	%v = shl i64 %x, &(zext i32 %args[0]/a2 to i64)
 	%dst[0] = lshr i64 %v, &(zext i32 %args[0]/a3 to i64)
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Extract a signed full-width field before overwriting an aliased source.
@@ -4630,7 +5087,9 @@ define private %Target @thread.extract.fa(&ref %Thread ~t, %Target %pos) align 1
 	%dst = &addr(~t/machine/regs[&(zext i32 %args[0]/a0 to i64)])
 	%v = shl i64 %x, &(zext i32 %args[0]/a2 to i64)
 	%dst[0] = ashr i64 %v, &(zext i32 %args[0]/a3 to i64)
-	&ret add i32 %pos, 2
+	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 &cfg(define = "pvm_fusion_forward") {
@@ -4649,191 +5108,227 @@ define private %Target @forward.sum(&ref %Thread ~t, %Target %pos, i8 %shift, i8
 ; Forward a word shift into a word sum.
 define private %Target @thread.forward.address.ww(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 138, i8 190)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a word shift into a full-width sum.
 define private %Target @thread.forward.address.wf(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 138, i8 200)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a full-width shift into a word sum.
 define private %Target @thread.forward.address.fw(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 151, i8 190)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a full-width shift into a full-width sum.
 define private %Target @thread.forward.address.ff(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 151, i8 200)
-	&ret %next
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a word shift into a word sum before the load.
 define private %Target @thread.forward.scaled.ww(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 138, i8 190)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a word shift into a full-width sum before the load.
 define private %Target @thread.forward.scaled.wf(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 138, i8 200)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a full-width shift into a word sum before the load.
 define private %Target @thread.forward.scaled.fw(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 151, i8 190)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 
 ; Forward a full-width shift into a full-width sum before the load.
 define private %Target @thread.forward.scaled.ff(&ref %Thread ~t, %Target %pos) align 16 {
 	%next = call i32 @forward.sum(ptr &addr(~t), i32 %pos, i8 151, i8 200)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %next)
+	ret i32 %dispatched
 }
 }
 
 ; Add a shifted word with word truncation.
 define private %Target @thread.address.ww(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Add a sign-extended shifted word at full width.
 define private %Target @thread.address.wf(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Add a full-width shift with word truncation.
 define private %Target @thread.address.fw(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Add a full-width shift at full width.
 define private %Target @thread.address.ff(&ref %Thread ~t, %Target %pos) align 16 {
-	&ret call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Load through the sum of a shifted word and a register with word truncation.
 define private %Target @thread.scaled.ww(&ref %Thread ~t, %Target %pos) align 16 {
 	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 190)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	ret i32 %dispatched
 }
 
 ; Load through the sum of a sign-extended shifted word and a register at full width.
 define private %Target @thread.scaled.wf(&ref %Thread ~t, %Target %pos) align 16 {
 	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 138, i8 200)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	ret i32 %dispatched
 }
 
 ; Load through the sum of a full-width shift and a register with word truncation.
 define private %Target @thread.scaled.fw(&ref %Thread ~t, %Target %pos) align 16 {
 	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 190)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	ret i32 %dispatched
 }
 
 ; Load through the sum of a full-width shift and a register at full width.
 define private %Target @thread.scaled.ff(&ref %Thread ~t, %Target %pos) align 16 {
 	%load = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 151, i8 200)
-	&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	%dispatched = musttail call i32 @thread.load.prepared(ptr &addr(~t), i32 %load)
+	ret i32 %dispatched
 }
 }
 
 ; Specialize immediate 32-bit addition.
 define private %Target @thread.add.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 131)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate bitwise AND.
 define private %Target @thread.and(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 132)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate bitwise XOR.
 define private %Target @thread.xor(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 133)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate bitwise OR.
 define private %Target @thread.or(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 134)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit multiplication.
 define private %Target @thread.mul.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 135)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate unsigned less-than.
 define private %Target @thread.less.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 136)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate signed less-than.
 define private %Target @thread.less.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 137)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit left shift.
 define private %Target @thread.left.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 138)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit logical right shift.
 define private %Target @thread.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 139)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit arithmetic right shift.
 define private %Target @thread.signed.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 140)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit reverse subtraction.
 define private %Target @thread.sub.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 141)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate unsigned greater-than.
 define private %Target @thread.greater.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 142)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate signed greater-than.
 define private %Target @thread.greater.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 143)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate left shift.
 define private %Target @thread.alt.left.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 144)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate logical right shift.
 define private %Target @thread.alt.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 145)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate arithmetic right shift.
 define private %Target @thread.alt.signed.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 146)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate move if zero.
@@ -4843,7 +5338,9 @@ define private %Target @thread.zero(&ref %Thread ~t, %Target %pos) align 16 {
 	&if icmp eq i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)], 0 {
 		~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = sext i32 %s[0]/a2 to i64
 	}
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate move if nonzero.
@@ -4853,253 +5350,296 @@ define private %Target @thread.nonzero(&ref %Thread ~t, %Target %pos) align 16 {
 	&if icmp ne i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)], 0 {
 		~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = sext i32 %s[0]/a2 to i64
 	}
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit addition.
 define private %Target @thread.add(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 149)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit multiplication.
 define private %Target @thread.mul(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 150)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit left shift.
 define private %Target @thread.left(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 151)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit logical right shift.
 define private %Target @thread.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 152)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit arithmetic right shift.
 define private %Target @thread.signed.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 153)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit reverse subtraction.
 define private %Target @thread.sub(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 154)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate left shift.
 define private %Target @thread.alt.left(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 155)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate logical right shift.
 define private %Target @thread.alt.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 156)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate arithmetic right shift.
 define private %Target @thread.alt.signed.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 157)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit right rotation.
 define private %Target @thread.rotate.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 158)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate right rotation.
 define private %Target @thread.alt.rotate.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 159)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit right rotation.
 define private %Target @thread.rotate.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 160)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate right rotation.
 define private %Target @thread.alt.rotate.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 161)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit addition.
 define private %Target @thread.sum.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 190)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit subtraction.
 define private %Target @thread.diff.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 191)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit multiplication.
 define private %Target @thread.product.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 192)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit unsigned division.
 define private %Target @thread.div.u.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 193)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit signed division.
 define private %Target @thread.div.s.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 194)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit unsigned remainder.
 define private %Target @thread.rem.u.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 195)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit signed remainder.
 define private %Target @thread.rem.s.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 196)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit left shift.
 define private %Target @thread.shl.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 197)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit logical right shift.
 define private %Target @thread.shr.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 198)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit arithmetic right shift.
 define private %Target @thread.sar.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 199)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit addition.
 define private %Target @thread.sum(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 200)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit subtraction.
 define private %Target @thread.diff(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 201)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit multiplication.
 define private %Target @thread.product(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 202)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit unsigned division.
 define private %Target @thread.div.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 203)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit signed division.
 define private %Target @thread.div.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 204)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit unsigned remainder.
 define private %Target @thread.rem.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 205)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit signed remainder.
 define private %Target @thread.rem.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 206)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit left shift.
 define private %Target @thread.shl(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 207)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit logical right shift.
 define private %Target @thread.shr(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 208)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit arithmetic right shift.
 define private %Target @thread.sar(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 209)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise AND.
 define private %Target @thread.and.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 210)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise XOR.
 define private %Target @thread.xor.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 211)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise OR.
 define private %Target @thread.or.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 212)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register signed high product.
 define private %Target @thread.upper.ss(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 213)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned high product.
 define private %Target @thread.upper.uu(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 214)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register signed by unsigned high product.
 define private %Target @thread.upper.su(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 215)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned less-than.
 define private %Target @thread.lt.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 216)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register signed less-than.
 define private %Target @thread.lt.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 217)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register move if zero.
@@ -5109,7 +5649,9 @@ define private %Target @thread.zero.reg(&ref %Thread ~t, %Target %pos) align 16 
 	&if icmp eq i64 ~t/machine/regs[&(zext i32 %s[0]/a2 to i64)], 0 {
 		~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)]
 	}
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register move if nonzero.
@@ -5119,71 +5661,84 @@ define private %Target @thread.nonzero.reg(&ref %Thread ~t, %Target %pos) align 
 	&if icmp ne i64 ~t/machine/regs[&(zext i32 %s[0]/a2 to i64)], 0 {
 		~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)]
 	}
-	&ret add i32 %pos, 1
+	%successor = add i32 %pos, 1
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit left rotation.
 define private %Target @thread.rotl64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 220)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit left rotation.
 define private %Target @thread.rotl32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 221)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit right rotation.
 define private %Target @thread.rotr64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 222)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit right rotation.
 define private %Target @thread.rotr32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 223)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register AND with inverted second input.
 define private %Target @thread.and.inv(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 224)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register OR with inverted second input.
 define private %Target @thread.or.inv(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 225)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise XNOR.
 define private %Target @thread.xnor(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 226)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register signed maximum.
 define private %Target @thread.max.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 227)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned maximum.
 define private %Target @thread.max.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 228)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register signed minimum.
 define private %Target @thread.min.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 229)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned minimum.
 define private %Target @thread.min.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 230)
-	&ret %r
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	ret i32 %dispatched
 }

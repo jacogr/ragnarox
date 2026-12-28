@@ -12,7 +12,7 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from bench_compiler import FUSION, fusion_enabled
+from bench_compiler import FUSION, TAIL, fusion_enabled, tail_enabled
 
 HERE = Path("verification/pvm")
 OUT = Path("build/verification/pvm/performance")
@@ -87,6 +87,9 @@ def summary(data):
     if "target" in data:
         lines.insert(3, target_label(data["target"]))
     setting = FUSION if data["pvm_fusion"] else "unfused"
+    # Old shared-loop reports predate the optional tail field.
+    if data.get("pvm_tail"):
+        setting += " " + TAIL
     lines.insert(3, f"Ragnaröx `-{data['optimization']} {setting}`, PolkaVM locked release.")
     lines.extend(rows(data))
     lines.extend(["", "### Compiled guests", ""])
@@ -131,7 +134,7 @@ def cpu_model():
 # Build once and publish the comparison only after every process succeeds.
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
-    run(OUT, os.environ.get("XLLC", "build/xllc"))
+    run(OUT.with_name("tail") if tail_enabled() else OUT, os.environ.get("XLLC", "build/xllc"))
 
 
 def run(out, compiler, *, isa=None, optimization="O3"):
@@ -174,7 +177,7 @@ def measure_suite(out, compiler, isa, optimization):
     # Reject dropped or duplicated workloads even if both engines agree.
     if len(cases) != 11 or len(set(cases)) != 11:
         raise ValueError("expected eleven distinct PVMBEN01 cases")
-    data = dict(schema=SCHEMA, pvm_fusion=fusion_enabled(),
+    data = dict(schema=SCHEMA, pvm_fusion=fusion_enabled(), pvm_tail=tail_enabled(),
                 revision=output("git", "rev-parse", "HEAD"),
                 dirty=bool(output("git", "status", "--porcelain")),
                 os=platform.system(), arch=platform.machine(), compiler=output(compiler, "--version"),
@@ -208,6 +211,9 @@ def measure_suite(out, compiler, isa, optimization):
         # Reject a missing, duplicated or unintended define.
         if bridge["xllc"].count(FUSION) != int(data["pvm_fusion"]):
             raise ValueError("inconsistent PVM fusion flags")
+        # Match the selected dispatch mode in both bridges.
+        if bridge["xllc"].count(TAIL) != int(data["pvm_tail"]):
+            raise ValueError("inconsistent PVM tail flags")
     text = summary(data)
     report.write_text(json.dumps(data, indent=2) + "\n")
     table.write_text(text)

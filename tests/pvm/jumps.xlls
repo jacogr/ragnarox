@@ -399,7 +399,20 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	&try @compare.jump(%p, @machine.init(0, 0))
 }
 
-&test "unresolved predicate returns its own slot before selecting a charge" {
+&test "prepared self jumps keep bounded stack through a million charges" {
+	%p = &try @program.validate(&s"\00\00\01\28\01")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~m: %Machine = @machine.init(0, 15000001)
+	~ram: %Memory = zeroinitializer
+	%stop = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %stop/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~m/gas, 1
+	&try icmp eq i64 ~m/pc, 0
+	&try icmp eq i1 ~m/charged, false
+}
+
+&test "unresolved predicate retries its own slot before selecting a charge" {
 	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
 	~s: ptr(%Prepared) = @jumps.owner
 	@prepared.init(~s[0], %p)
@@ -416,10 +429,21 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	~t/table/standard = &addr(~s[0]/standard)
 	~t/machine = ~m
 	~t/machine/charged = true
+	; In a chain, stop at the freshly resolved target before its first effect.
+	&cfg(define = "pvm_tail") { ~t/machine/gas = 0 }
 	%pending = ~s[0]/handlers[1]
 	%retry: %Target = %pending(~t, 1)
-	&try icmp eq i32 %retry, 1
-	&try icmp eq i64 ~t/machine/gas, 1000
+	&cfg(define != "pvm_tail") {
+		&try icmp eq i32 %retry, 1
+		&try icmp eq i64 ~t/machine/gas, 1000
+	}
+	&cfg(define = "pvm_tail") {
+		&try icmp eq i32 %retry, &Dispatch::Exit
+		&try icmp eq i8 ~t/reason, &Reason::OutOfGas
+		&try icmp eq i64 ~t/machine/pc, 5
+		; Hide successors to observe both resolved indices in isolation.
+		~t/table/used = 0
+	}
 	%resolved = ~s[0]/handlers[1]
 	&try icmp ne ptr %resolved, %pending
 	%taken: %Target = %resolved(~t, 1)
@@ -570,7 +594,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	}
 }
 
-&test "indirect handlers resolve the live ordinal and return only a debit or interrupt" {
+&test "indirect handlers resolve the live ordinal and select a debit or interrupt" {
 	; PC zero is unlikely, PC one jumps through r1 and PC three traps.
 	; Entries name a cold start, interior, operand, end and header zero.
 	%p = &try @program.validate(&s"\05\01\04\03\01\02\04\00\02\32\01\00\0B")
@@ -594,13 +618,25 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	~t/machine = ~m
 	~t/machine/charged = true
 	%jump = ~s[0]/handlers[1]
+	; Observe the selected header by exhausting its charge in a chain.
+	&cfg(define = "pvm_tail") { ~t/machine/gas = 0 }
 	; A legal cold target publishes and returns the header.
 	%cold: %Target = %jump(~t, 1)
-	&try icmp eq i32 %cold, 2
+	&cfg(define != "pvm_tail") { &try icmp eq i32 %cold, 2 }
+	&cfg(define = "pvm_tail") {
+		&try icmp eq i32 %cold, &Dispatch::Exit
+		&try icmp eq i8 ~t/reason, &Reason::OutOfGas
+		&try icmp eq i64 ~t/machine/pc, 3
+	}
 	&try icmp eq i32 ~s[0]/offsets[3], 2147483651
 	~t/machine/regs[1] = 10
 	%zero: %Target = %jump(~t, 1)
-	&try icmp eq i32 %zero, 0
+	&cfg(define != "pvm_tail") { &try icmp eq i32 %zero, 0 }
+	&cfg(define = "pvm_tail") {
+		&try icmp eq i32 %zero, &Dispatch::Exit
+		&try icmp eq i8 ~t/reason, &Reason::OutOfGas
+		&try icmp eq i64 ~t/machine/pc, 0
+	}
 	; The warm interior and malformed targets panic.
 	~i: i64 = 4
 	&while icmp ule i64 ~i, 8 {

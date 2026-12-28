@@ -86,7 +86,8 @@ def instrument(folder):
     # Count transfers to the prebound load separately from the outer dispatch loop.
     if folder.name == "pairs":
         declarations += "declare void @pair_load()\n"
-        load = "\t&ret %fn(~t, %load)"
+        # Keep the counter before the musttail call and its adjacent return.
+        load = "\t%result = musttail call i32 %fn(ptr &addr(~t), i32 %load)"
         replace(path, load, "\tcall void @pair_load()\n" + load)
     replace(path, entry, declarations + width_probe(folder.name == "pairs") + entry)
     begin = "\t%header = ~table/used"

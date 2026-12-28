@@ -729,6 +729,21 @@ checks the current published length before each lookup because resolving
 a transfer can publish more blocks.
 A fault reports the causing instruction.
 
+Use `-Dpvm_tail` to let each continuing handler dispatch its successor
+through an LLVM `musttail` call. Both sides of the transfer have the same
+signature. The stack stays bounded even if the compiler keeps the helper
+out of line. At `-O3` the helper can inline, giving each handler its own
+indirect branch. An interrupt still returns to the invocation loop.
+An unpublished destination is a byte PC and must go through ordinary
+entry before another handler can run.
+
+Tail dispatch is independent of fusion. Use `make check PVM_TAIL=1` for
+local tests. On master, `make verify-pvm PVM_TAIL=1` and
+`make bench-pvm PVM_TAIL=1` select the same path. Tail benchmark output
+goes to `build/verification/pvm/tail/`. The manual Benchmark PVM workflow
+runs both configurations on each runner. Push benchmarks keep the shared
+dispatch loop.
+
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a fault.
 These two copies cover all registers, PC, gas and the charged flag.
