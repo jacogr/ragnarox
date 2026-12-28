@@ -471,6 +471,47 @@ define private void @thread.mode(&ref %Thread ~t) {
 		; Charge headers contain a price but no initialized opcode.
 		&if icmp ne ptr ~t/table/handlers[~pos], @thread.debit {
 			%pc = zext i32 ~t/table/entries[~pos]/pc to i64
+			; Preserve experimental pair starts while rebinding their scalar suffixes.
+			&cfg(define = "pvm_fusion") {
+				&cfg(define = "pvm_fusion_load_pair") {
+					%load.old = ~t/table/handlers[~pos]
+					; Retain the ascending load order on the new backend.
+					&if or i1 &(icmp eq ptr %load.old, @thread.loadpair.dynamic.up),
+							&(icmp eq ptr %load.old, @thread.loadpair.region.up) {
+						~t/table/handlers[~pos] = select i1 %standard,
+							ptr @thread.loadpair.region.up, ptr @thread.loadpair.dynamic.up
+						~pos = add i64 ~pos, 1
+						&continue
+					}
+					; Retain the descending load order on the new backend.
+					&if or i1 &(icmp eq ptr %load.old, @thread.loadpair.dynamic.down),
+							&(icmp eq ptr %load.old, @thread.loadpair.region.down) {
+						~t/table/handlers[~pos] = select i1 %standard,
+							ptr @thread.loadpair.region.down, ptr @thread.loadpair.dynamic.down
+						~pos = add i64 ~pos, 1
+						&continue
+					}
+				}
+				&cfg(define = "pvm_fusion_store_pair") {
+					%store.old = ~t/table/handlers[~pos]
+					; Retain the ascending store order on the new backend.
+					&if or i1 &(icmp eq ptr %store.old, @thread.storepair.dynamic.up),
+							&(icmp eq ptr %store.old, @thread.storepair.region.up) {
+						~t/table/handlers[~pos] = select i1 %standard,
+							ptr @thread.storepair.region.up, ptr @thread.storepair.dynamic.up
+						~pos = add i64 ~pos, 1
+						&continue
+					}
+					; Retain the descending store order on the new backend.
+					&if or i1 &(icmp eq ptr %store.old, @thread.storepair.dynamic.down),
+							&(icmp eq ptr %store.old, @thread.storepair.region.down) {
+						~t/table/handlers[~pos] = select i1 %standard,
+							ptr @thread.storepair.region.down, ptr @thread.storepair.dynamic.down
+						~pos = add i64 ~pos, 1
+						&continue
+					}
+				}
+			}
 			%fn = @scalar.handler(~t/program[0]/frame/code/data[%pc], %standard)
 			; Preserve every control link and non-memory handler.
 			&if icmp ne ptr %fn, null { ~t/table/handlers[~pos] = %fn }
@@ -961,6 +1002,70 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 		~at = %j
 		%pc = ~table/entries[%i]/pc
 		%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+		; Singh et al., MICRO 2022, Table I, https://doi.org/10.1109/MICRO56248.2022.00026
+		; Adjacent 64-bit loads or stores share a base with offsets eight bytes apart.
+		; Extend the +8 idiom to -8 without reversing guest order.
+		; Scaled and indexed matches have already consumed their loads.
+		&cfg(define = "pvm_fusion_load_pair") {
+			; Only indirect 64-bit loads qualify.
+			&if icmp eq i8 %op, 130 {
+				%load.pc = ~table/entries[%j]/pc
+				; An omitted marker breaks bytecode adjacency.
+				&if icmp ne i32 ~table/entries[%i]/next, %load.pc { &continue }
+				; Both operations must have the same kind and width.
+				&if icmp ne i8 ~p/frame/code/data[&(zext i32 %load.pc to i64)], %op { &continue }
+				%load.base = ~table/hot[%i]/a2
+				; The two addresses must share a live base register.
+				&if icmp ne i32 %load.base, ~table/hot[%j]/a2 { &continue }
+				; A first load into the base changes the second address.
+				&if icmp eq i32 %load.base, ~table/hot[%i]/a1 { &continue }
+				%load.x = sext i32 ~table/hot[%i]/a3 to i64
+				%load.y = sext i32 ~table/hot[%j]/a3 to i64
+				%load.gap = sub i64 %load.y, %load.x
+				; Compare signed offsets before reducing addresses to 32 bits.
+				&if and i1 &(icmp ne i64 %load.gap, 8), &(icmp ne i64 %load.gap, -8) { &continue }
+				; Ascending accesses start at the low field.
+				&if icmp eq i64 %load.gap, 8 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+						ptr @thread.loadpair.region.up, ptr @thread.loadpair.dynamic.up
+				} &else {
+					; Descending accesses must commit the high field first.
+					~table/handlers[%i] = select i1 ~table/standard[0],
+						ptr @thread.loadpair.region.down, ptr @thread.loadpair.dynamic.down
+				}
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_store_pair") {
+			; Only indirect 64-bit stores qualify.
+			&if icmp eq i8 %op, 123 {
+				%store.pc = ~table/entries[%j]/pc
+				; An omitted marker breaks bytecode adjacency.
+				&if icmp ne i32 ~table/entries[%i]/next, %store.pc { &continue }
+				; Both operations must have the same kind and width.
+				&if icmp ne i8 ~p/frame/code/data[&(zext i32 %store.pc to i64)], %op { &continue }
+				%store.base = ~table/hot[%i]/a2
+				; The two addresses must share a live base register.
+				&if icmp ne i32 %store.base, ~table/hot[%j]/a2 { &continue }
+				%store.x = sext i32 ~table/hot[%i]/a3 to i64
+				%store.y = sext i32 ~table/hot[%j]/a3 to i64
+				%store.gap = sub i64 %store.y, %store.x
+				; Compare signed offsets before reducing addresses to 32 bits.
+				&if and i1 &(icmp ne i64 %store.gap, 8), &(icmp ne i64 %store.gap, -8) { &continue }
+				; Ascending accesses start at the low field.
+				&if icmp eq i64 %store.gap, 8 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+						ptr @thread.storepair.region.up, ptr @thread.storepair.dynamic.up
+				} &else {
+					; Descending accesses must commit the high field first.
+					~table/handlers[%i] = select i1 ~table/standard[0],
+						ptr @thread.storepair.region.down, ptr @thread.storepair.dynamic.down
+				}
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
 		; An unclaimed register sum can start an indexed load.
 		&if or i1 &(icmp eq i8 %op, 190), &(icmp eq i8 %op, 200) {
 			; The prebound load retains its original width and memory backend.
@@ -2142,6 +2247,174 @@ define private %Target @thread.binary(&ref %Thread ~t, %Target %pos, i8 %op) alw
 }
 
 &cfg(define = "pvm_fusion") {
+&cfg(define = "pvm_fusion_load_pair") {
+; Retry scalar accesses in guest order on the paid block, preserving each fault PC.
+define private %Target @loadpair.slow.dynamic(&ref %Thread ~t, %Target %pos) noinline cold {
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 130, i1 false)
+	; A first fault or panic suppresses the second access.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	&ret call i32 @thread.access(ptr &addr(~t), i32 %next, i64 130, i1 false)
+}
+
+; Standard memory may require padding or growth on either access.
+define private %Target @loadpair.slow.region(&ref %Thread ~t, %Target %pos) noinline cold {
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 130, i1 true)
+	; A first fault or panic suppresses the second access.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	&ret call i32 @thread.access(ptr &addr(~t), i32 %next, i64 130, i1 true)
+}
+
+; Both fields are readable. The later write wins when destinations alias.
+define private %Target @loadpair.commit(&ref %Thread ~t, %Target %pos, ptr(&const i8) %src, i64 %first) alwaysinline {
+	%i = zext i32 %pos to i64
+	%j = add i64 %i, 1
+	%a = zext i32 ~t/table/hot[%i]/a1 to i64
+	%b = zext i32 ~t/table/hot[%j]/a1 to i64
+	~x: i64
+	~y: i64
+	@memory.load.field(&addr(%src[%first]), 8, ~x)
+	@memory.load.field(&addr(%src[&(xor i64 %first, 8)]), 8, ~y)
+	~t/machine/regs[%a] = ~x
+	~t/machine/regs[%b] = ~y
+	&ret add i32 %pos, 2
+}
+
+; The low offset is chosen at preparation. Reduce to the guest address before the span test.
+define private %Target @loadpair.shared(&ref %Thread ~t, %Target %pos, i1 %standard, i64 %first) alwaysinline {
+	%i = zext i32 %pos to i64
+	%base = zext i32 ~t/table/hot[%i]/a2 to i64
+	%delta = sext i32 ~t/table/hot[%i]/a3 to i64
+	%low = sub i64 &(add i64 ~t/machine/regs[%base], %delta), %first
+	%addr = and i64 %low, 4294967295
+	%at = and i64 %addr, 4095
+	; Both fields must fit on one page, including at the end of guest memory.
+	&if icmp ule i64 %at, 4080 {
+		; Only an already resident span can bypass scalar completion.
+		&if %standard {
+			; Partial RO padding still needs the ordinary reader.
+			&if %src = @memory.readable(~t/regions[0], %addr, 16) {
+				&ret call i32 @loadpair.commit(ptr &addr(~t), i32 %pos, ptr %src, i64 %first)
+			}
+		} &else {
+			; Dynamic pages share one permission check for the full span.
+			%pagebase = and i64 %addr, 4294963200
+			; The scalar path reports protected low addresses in guest order.
+			&if icmp uge i64 %pagebase, 65536 {
+				; The live page must permit both accesses.
+				&if %page = @memory.page(~t/ram[0], %pagebase, false) {
+					&ret call i32 @loadpair.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first)
+				}
+			}
+		}
+	}
+	; Fall back through the same memory backend as the published handler.
+	&if %standard { &ret call i32 @loadpair.slow.region(ptr &addr(~t), i32 %pos) }
+	&ret call i32 @loadpair.slow.dynamic(ptr &addr(~t), i32 %pos)
+}
+
+; Start with the low field on dynamic pages.
+define private %Target @thread.loadpair.dynamic.up(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+}
+
+; Start with the high field on dynamic pages.
+define private %Target @thread.loadpair.dynamic.down(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 8)
+}
+
+; Start with the low field on standard regions.
+define private %Target @thread.loadpair.region.up(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+}
+
+; Start with the high field on standard regions.
+define private %Target @thread.loadpair.region.down(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @loadpair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
+}
+}
+
+&cfg(define = "pvm_fusion_store_pair") {
+; Retry scalar accesses in guest order on the paid block, preserving each fault PC.
+define private %Target @storepair.slow.dynamic(&ref %Thread ~t, %Target %pos) noinline cold {
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 123, i1 false)
+	; A first fault or panic suppresses the second access.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	&ret call i32 @thread.access(ptr &addr(~t), i32 %next, i64 123, i1 false)
+}
+
+; Standard memory may require padding or growth on either access.
+define private %Target @storepair.slow.region(&ref %Thread ~t, %Target %pos) noinline cold {
+	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 123, i1 true)
+	; A first fault or panic suppresses the second access.
+	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
+	&ret call i32 @thread.access(ptr &addr(~t), i32 %next, i64 123, i1 true)
+}
+
+; Both fields are writable. Store the original register values in guest order.
+define private %Target @storepair.commit(&ref %Thread ~t, %Target %pos, ptr(i8) %dst, i64 %first) alwaysinline {
+	%i = zext i32 %pos to i64
+	%j = add i64 %i, 1
+	%a = zext i32 ~t/table/hot[%i]/a1 to i64
+	%b = zext i32 ~t/table/hot[%j]/a1 to i64
+	@memory.store.field(&addr(%dst[%first]), 8, ~t/machine/regs[%a])
+	@memory.store.field(&addr(%dst[&(xor i64 %first, 8)]), 8, ~t/machine/regs[%b])
+	&ret add i32 %pos, 2
+}
+
+; The low offset is chosen at preparation. Reduce to the guest address before the span test.
+define private %Target @storepair.shared(&ref %Thread ~t, %Target %pos, i1 %standard, i64 %first) alwaysinline {
+	%i = zext i32 %pos to i64
+	%base = zext i32 ~t/table/hot[%i]/a2 to i64
+	%delta = sext i32 ~t/table/hot[%i]/a3 to i64
+	%low = sub i64 &(add i64 ~t/machine/regs[%base], %delta), %first
+	%addr = and i64 %low, 4294967295
+	%at = and i64 %addr, 4095
+	; Both fields must fit on one page, including at the end of guest memory.
+	&if icmp ule i64 %at, 4080 {
+		; Only an already resident span can bypass scalar completion.
+		&if %standard {
+			; Never grow a region before the first store has succeeded.
+			&if %dst = @memory.resident(~t/regions[0], %addr, 16) {
+				&ret call i32 @storepair.commit(ptr &addr(~t), i32 %pos, ptr %dst, i64 %first)
+			}
+		} &else {
+			; Dynamic pages share one permission check for the full span.
+			%pagebase = and i64 %addr, 4294963200
+			; The scalar path reports protected low addresses in guest order.
+			&if icmp uge i64 %pagebase, 65536 {
+				; The live page must permit both accesses.
+				&if %page = @memory.page(~t/ram[0], %pagebase, true) {
+					&ret call i32 @storepair.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first)
+				}
+			}
+		}
+	}
+	; Fall back through the same memory backend as the published handler.
+	&if %standard { &ret call i32 @storepair.slow.region(ptr &addr(~t), i32 %pos) }
+	&ret call i32 @storepair.slow.dynamic(ptr &addr(~t), i32 %pos)
+}
+
+; Start with the low field on dynamic pages.
+define private %Target @thread.storepair.dynamic.up(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 0)
+}
+
+; Start with the high field on dynamic pages.
+define private %Target @thread.storepair.dynamic.down(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 false, i64 8)
+}
+
+; Start with the low field on standard regions.
+define private %Target @thread.storepair.region.up(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 0)
+}
+
+; Start with the high field on standard regions.
+define private %Target @thread.storepair.region.down(&ref %Thread ~t, %Target %pos) {
+	&ret call i32 @storepair.shared(ptr &addr(~t), i32 %pos, i1 true, i64 8)
+}
+}
+
 ; The sum is already committed. Run the prebound load at its own index
 ; so faults preserve that sum and retry only the original load.
 define private %Target @thread.load.prepared(&ref %Thread ~t, %Target %load) alwaysinline {

@@ -726,6 +726,41 @@ Values below 131,071 index the arena. The all-ones value (0xffffffff)
 returns the interrupt recorded in the frame. Public PCs and gas remain
 64-bit.
 
+### Experimental memory pairs
+
+With `-Dpvm_fusion`, add `-Dpvm_fusion_load_pair` for two indirect 64-bit
+loads or `-Dpvm_fusion_store_pair` for two indirect 64-bit stores. Both
+experiments are off by default. They can be enabled separately or together.
+The extra defines have no effect without the parent define.
+
+[Singh et al., MICRO 2022, Table I](https://doi.org/10.1109/MICRO56248.2022.00026)
+describe adjacent accesses through one base register at offsets eight
+bytes apart. Ragnaröx also accepts a second offset eight bytes lower.
+Displacements are compared as signed values. The first load cannot
+overwrite the base. The last write wins if destinations alias. Stores
+can use the base as a source.
+
+The existing left-to-right scan gives earlier scaled and indexed loads
+priority. A marker breaks adjacency. Only the first handler changes,
+so the second PC remains independently executable. Switching memory
+backends rebinds the pair and its scalar suffix.
+
+One lookup can serve both accesses when the whole 16-byte span fits on
+one accessible page with resident storage. Otherwise the two ordinary
+accesses run in guest order with their own PCs. A first fault suppresses
+the second access. A second fault preserves the first result and resumes
+at the second PC with the block already paid.
+
+After `make setup`, run the focused tests from the repository root.
+The native wrapper supplies `-Dpvm_fusion`. Omit either experiment flag
+to test the other alone. Repeat with `-O0` for the unoptimized build.
+
+```sh
+tools/native-xllc test tests/pvm/pairs.xlls -O3 \
+  -Dpvm_fusion_load_pair -Dpvm_fusion_store_pair \
+  -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
+```
+
 ### Interpreter comparison
 
 Like the [locked PolkaVM interpreter](../verification/pvm/reference/Cargo.lock),

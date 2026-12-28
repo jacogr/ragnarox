@@ -6,8 +6,8 @@
 	%Prepared, %Thread, %Target, @prepared.init, @prepared.init.with_map,
 	@prepared.run, @interpreter.run, @interpreter.step
 }
-&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Reason::Fault, &Reason::Continue }
-&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.store, &Access::Write }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Reason::Fault, &Reason::Continue, &Reason::OutOfGas, &Reason::Panic }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.load, @memory.store, &Access::Read, &Access::Write }
 &import <rx-pvm:regions> { %Regions, @regions.reset }
 &import <rx-pvm:program> { %Program, @program.validate }
 
@@ -445,4 +445,412 @@ define private i1 @check.scaled(%Program %p, %Machine %seed, &ref %Memory ~ram) 
 	@prepared.init(~s[0], %q)
 	&try @compare.pair(%q, ~m)
 	&try @check.width(~m, ~ram, 1, 2)
+}
+
+; The common width check also accounts for builds without the parent define.
+define private i32 @load.width() {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_load_pair") { ~width = 2 }
+	&ret ~width
+}
+
+; Stores can be selected independently of the load experiment.
+define private i32 @store.width() {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_store_pair") { ~width = 2 }
+	&ret ~width
+}
+
+&test "second load faults and only it retries on a paid block" {
+	%p = &try @program.validate(&s"\00\00\08\82\12\00\82\13\08\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 69624, 8, 41)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 69624
+	~m/regs[3] = 100
+	; Failed payment precedes even the first load.
+	~empty: %Machine = ~m
+	~empty/gas = 0
+	%low = @prepared.run(~s[0], ~empty, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	&try icmp eq i64 ~empty/regs[2], 0
+	&try @compare.readonly(%p, ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[2], 41
+	&try icmp eq i64 ~m/regs[3], 100
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%y = &try @memory.store(~ram, 69624, 8, 99)
+	%z = &try @memory.store(~ram, 69632, 8, 77)
+	~m/gas = 0
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 %halt/gas, 0
+	&try icmp eq i64 ~m/regs[2], 41
+	&try icmp eq i64 ~m/regs[3], 77
+}
+
+&test "descending loads preserve order across backends and direct entry" {
+	%p = &try @program.validate(&s"\00\00\08\82\12\08\82\11\00\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	&try @compare.readonly(%p, ~m, ~ram)
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/pc, 0
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65544, 8, 72)
+	&try @compare.readonly(%p, ~m, ~ram)
+	~m = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	&try @compare.readonly(%p, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, &(@load.width()))
+	~r: %Regions = zeroinitializer
+	~r/rw/base = 131072
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"\01\02\03\04\05\06\07\08\09"
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	&try @compare.readonly(%p, ~m, ~standard)
+	&try @check.width(~m, ~standard, 1, &(@load.width()))
+	&try @compare.readonly(%p, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, &(@load.width()))
+	~m/pc = 3
+	&try @compare.readonly(%p, ~m, ~ram)
+}
+
+&test "signed offsets pair only adjacent full loads with a stable common base" {
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65544, 8, 65544)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65544
+	~m/regs[4] = 65544
+	~s: ptr(%Prepared) = @pairs.owner
+	; A negative displacement and zero are adjacent.
+	%p0 = &try @program.validate(&s"\00\00\08\82\12\F8\82\12\00\32\00\49")
+	@prepared.init(~s[0], %p0)
+	&try @compare.readonly(%p0, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, &(@load.width()))
+	; The first load would overwrite the base.
+	%p1 = &try @program.validate(&s"\00\00\08\82\11\00\82\12\08\32\00\49")
+	@prepared.init(~s[0], %p1)
+	&try @compare.readonly(%p1, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	; Equal values in distinct base registers cannot establish a match.
+	%p2 = &try @program.validate(&s"\00\00\08\82\12\00\82\43\08\32\00\49")
+	@prepared.init(~s[0], %p2)
+	&try @compare.readonly(%p2, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	; Even an omitted marker breaks adjacency.
+	%p3 = &try @program.validate(&s"\00\00\09\82\12\00\02\82\13\08\32\00\99\00")
+	@prepared.init(~s[0], %p3)
+	&try @compare.readonly(%p3, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	; A narrower second load has independent semantics.
+	%p4 = &try @program.validate(&s"\00\00\08\82\12\00\80\13\08\32\00\49")
+	@prepared.init(~s[0], %p4)
+	&try @compare.readonly(%p4, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+	; Nine bytes leave a gap.
+	%p5 = &try @program.validate(&s"\00\00\08\82\12\00\82\13\09\32\00\49")
+	@prepared.init(~s[0], %p5)
+	&try @compare.readonly(%p5, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 1)
+}
+
+&test "load pairs agree with scalar execution at every page split" {
+	~wire: [12 x i8] = c"\00\00\08\82\12\00\82\11\08\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~i: i64 = 0
+	; Give each byte a distinct value to expose order and alignment errors.
+	&while icmp ult i64 ~i, 64 {
+		%st = &try @memory.store(~ram, &(add i64 69600, ~i), 1, &(add i64 1, ~i))
+		~i = add i64 ~i, 1
+	}
+	~k: i8 = 0
+	; Swap the displacements to exercise both guest orders.
+	&while icmp ult i8 ~k, 2 {
+		~wire[5] = mul i8 ~k, 8
+		~wire[8] = sub i8 8, ~wire[5]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~i = 69600
+		; Include exact page ends, every split, and fully resident spans.
+		&while icmp ult i64 ~i, 69648 {
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~m/regs[1] = add i64 4294967296, ~i
+			&try @compare.readonly(%p, ~m, ~ram)
+			&try @check.width(~m, ~ram, 1, &(@load.width()))
+			~i = add i64 ~i, 1
+		}
+		~k = add i8 ~k, 1
+	}
+}
+
+&test "the last load wins for repeated destinations across read-only padding" {
+	~wire: [12 x i8] = c"\00\00\08\82\12\00\82\12\08\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~r: %Regions = zeroinitializer
+	~r/rw/base = 131072
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/ro/size = 4096
+	~r/ro/source = &s"\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F\10\11\12"
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	~k: i8 = 0
+	; Swap the displacements to exercise both guest orders.
+	&while icmp ult i8 ~k, 2 {
+		~wire[5] = mul i8 ~k, 8
+		~wire[8] = sub i8 8, ~wire[5]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~i: i64 = 65536
+		; Move from initialized bytes through partial and complete padding.
+		&while icmp ult i64 ~i, 65559 {
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~m/regs[1] = ~i
+			&try @compare.readonly(%p, ~m, ~standard)
+			&try @check.width(~m, ~standard, 1, &(@load.width()))
+			~i = add i64 ~i, 1
+		}
+		~k = add i8 ~k, 1
+	}
+}
+
+&test "a denied second store preserves the first write through repair" {
+	%p = &try @program.validate(&s"\00\00\08\7B\12\00\7B\13\08\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 69624
+	~m/regs[2] = 41
+	~m/regs[3] = 77
+	; An unpaid block cannot commit its first store.
+	~empty: %Machine = ~m
+	~empty/gas = 0
+	%low = @prepared.run(~s[0], ~empty, ~ram)
+	&try icmp eq i8 %low/reason, &Reason::OutOfGas
+	~before: i64 = 0
+	%first = &try @memory.load(~ram, 69624, 8, ~before)
+	&try icmp eq i64 ~before, 0
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 3
+	&try icmp eq i1 %fault/charged, true
+	~v: i64 = 0
+	%a = &try @memory.load(~ram, 69624, 8, ~v)
+	&try icmp eq i64 ~v, 41
+	%b = &try @memory.load(~ram, 69632, 8, ~v)
+	&try icmp eq i64 ~v, 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~m/gas = 0
+	~m/regs[2] = 99
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	&try icmp eq i64 %halt/gas, 0
+	%c = &try @memory.load(~ram, 69624, 8, ~v)
+	&try icmp eq i64 ~v, 41
+	%d = &try @memory.load(~ram, 69632, 8, ~v)
+	&try icmp eq i64 ~v, 77
+}
+
+&test "a descending store faults on the high field before writing the low field" {
+	%p = &try @program.validate(&s"\00\00\08\7B\12\08\7B\13\00\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 69624
+	~m/regs[2] = 41
+	~m/regs[3] = 77
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 0
+	~v: i64 = 0
+	%a = &try @memory.load(~ram, 69624, 8, ~v)
+	&try icmp eq i64 ~v, 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	%c = &try @memory.load(~ram, 69624, 8, ~v)
+	&try icmp eq i64 ~v, 77
+	%d = &try @memory.load(~ram, 69632, 8, ~v)
+	&try icmp eq i64 ~v, 41
+}
+
+&test "stores in both directions across unaligned boundaries, resident and growing memory" {
+	~wire: [12 x i8] = c"\00\00\08\7B\11\00\7B\13\08\32\00\49"
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 12)
+	~s: ptr(%Prepared) = @pairs.owner
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~r: %Regions = zeroinitializer
+	~r/rw/size = 8192
+	~r/stack/base = 262144
+	~r/ro/base = 65536
+	~r/rw/base = 131072
+	~pool: [8192 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 8192)))
+	~standard: %Memory = zeroinitializer
+	~standard/regions = &addr(~r)
+	~k: i8 = 0
+	; Swap the displacements to exercise both guest orders.
+	&while icmp ult i8 ~k, 2 {
+		~wire[5] = mul i8 ~k, 8
+		~wire[8] = sub i8 8, ~wire[5]
+		%p = &try @program.validate(%blob)
+		@prepared.init(~s[0], %p)
+		~i: i64 = 4064
+		; Rebind the published pair on every change of backend.
+		&while icmp ult i64 ~i, 4112 {
+			~m: %Machine = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~m/regs[1] = add i64 4295032832, ~i
+			~m/regs[3] = add i64 1234, ~i
+			%halt = @prepared.run(~s[0], ~m, ~ram)
+			&try icmp eq i8 %halt/reason, &Reason::Halt
+			~v: i64 = 0
+			%x = add i64 65536, ~i
+			%y = add i64 131072, ~i
+			%off = zext i8 ~wire[5] to i64
+			%other = zext i8 ~wire[8] to i64
+			%a = &try @memory.load(~ram, &(add i64 %x, %off), 8, ~v)
+			&try icmp eq i64 ~v, ~m/regs[1]
+			%b = &try @memory.load(~ram, &(add i64 %x, %other), 8, ~v)
+			&try icmp eq i64 ~v, ~m/regs[3]
+			&try @check.width(~m, ~ram, 1, &(@store.width()))
+			~m = @machine.init(0, 1000)
+			~m/regs[0] = 4294901760
+			~m/regs[1] = %y
+			~m/regs[3] = add i64 5678, ~i
+			%stop = @prepared.run(~s[0], ~m, ~standard)
+			&try icmp eq i8 %stop/reason, &Reason::Halt
+			%c = &try @memory.load(~standard, &(add i64 %y, %off), 8, ~v)
+			&try icmp eq i64 ~v, %y
+			%e = &try @memory.load(~standard, &(add i64 %y, %other), 8, ~v)
+			&try icmp eq i64 ~v, ~m/regs[3]
+			&try @check.width(~m, ~standard, 1, &(@store.width()))
+			~i = add i64 ~i, 1
+		}
+		~k = add i8 ~k, 1
+	}
+}
+
+&test "a paid store pair observes revoked writes and independent second entry" {
+	%p = &try @program.validate(&s"\00\00\08\7B\12\00\7B\13\08\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[1] = 65536
+	~seed/regs[2] = 1
+	~seed/regs[3] = 2
+	~m: %Machine = ~seed
+	%warm = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %warm/reason, &Reason::Halt
+	; A live permission change invalidates both writes on a cached page.
+	&try @memory.map(~ram, 65536, &Access::Read)
+	~m = ~seed
+	~m/regs[2] = 3
+	~m/regs[3] = 4
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/pc, 0
+	&try icmp eq i1 %fault/charged, true
+	~value: i64 = 0
+	%a = &try @memory.load(~ram, 65536, 8, ~value)
+	&try icmp eq i64 ~value, 1
+	%b = &try @memory.load(~ram, 65544, 8, ~value)
+	&try icmp eq i64 ~value, 2
+	; Enter the suffix with the existing charge and a different source.
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m/pc = 3
+	~m/gas = 0
+	%halt = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %halt/reason, &Reason::Halt
+	%c = &try @memory.load(~ram, 65536, 8, ~value)
+	&try icmp eq i64 ~value, 1
+	%d = &try @memory.load(~ram, 65544, 8, ~value)
+	&try icmp eq i64 ~value, 4
+}
+
+&test "the second load wraps into the protected range after a visible first write" {
+	%p = &try @program.validate(&s"\00\00\08\82\12\00\82\13\08\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 4294963200, &Access::Write)
+	%x = &try @memory.store(~ram, 4294967288, 8, 31)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 4294967288
+	~m/regs[3] = 77
+	&try @compare.readonly(%p, ~m, ~ram)
+	%panic = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %panic/reason, &Reason::Panic
+	&try icmp eq i64 ~m/regs[2], 31
+	&try icmp eq i64 ~m/regs[3], 77
+}
+
+&test "an earlier indexed load claims the first of two adjacent loads" {
+	%p = &try @program.validate(&s"\00\00\0B\C8\21\01\82\13\00\82\14\08\32\00\49\02")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 65536
+	&try @compare.readonly(%p, ~m, ~ram)
+	&try @check.width(~m, ~ram, 1, 2)
+	; Entering the indexed load suffix must still run one original load.
+	&try @check.width(~m, ~ram, 2, 1)
 }
