@@ -478,3 +478,56 @@ define private void @swap.ram(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i8 %fresh/reason, &Reason::Continue
 	&try icmp eq i64 ~out, 0
 }
+
+&test "prepared and checked callbacks replace live regions without changing mode" {
+	; Read RO, swap, read RO again, grow RW and read it, swap back and read RW.
+	%p = &try @program.validate(&s"\00\00\10\7C\21\0A\05\7C\23\78\54\7C\56\0A\07\7C\57\32\00\55\55")
+	~s: ptr(%Prepared) = @regions.prepared
+	~mode: i64 = 0
+	; Run bounded and gas-only, then force both through capacity fallback.
+	&while icmp ult i64 ~mode, 4 {
+		@prepared.init(~s[0], %p)
+		%checked = icmp uge i64 ~mode, 2
+		; Simulate a full arena already configured for standard regions.
+		&if %checked {
+			~s[0]/standard = true
+			~s[0]/used = 131071
+		}
+		~first: %Regions = @layout()
+		~second: %Regions = @layout()
+		~second/ro/source = &s"cd"
+		~a: [16384 x i8]
+		~b: [16384 x i8]
+		&try @regions.reset(~first, &(@slice.from(&addr(~a[0]), 16384)))
+		&try @regions.reset(~second, &(@slice.from(&addr(~b[0]), 16384)))
+		~ram: %Memory = zeroinitializer
+		~ram/regions = &addr(~first)
+		~next: %Memory = zeroinitializer
+		~next/regions = &addr(~second)
+		~m: %Machine = @machine.init(0, 1000)
+		~m/regs[0] = 4294901760
+		~m/regs[2] = 65536
+		~m/regs[4] = 73
+		~m/regs[5] = 131072
+		; Both callbacks resume at an operation in the same paid block.
+		&if trunc i64 ~mode to i1 {
+			%gas = @host.prepared.gas(~s[0], ~m, ~ram, @swap.ram, ~next)
+			&try icmp eq i8 %gas/reason, &Reason::Halt
+		; The bounded path resumes by the saved successor index.
+		} &else {
+			~remaining: i64 = 8
+			%stop = &try @host.prepared(~s[0], ~m, ~ram, ~remaining, @swap.ram, ~next)
+			&try icmp eq i8 %stop/reason, &Reason::Halt
+			&try icmp eq i64 ~remaining, 0
+		}
+		&try icmp eq i1 ~s[0]/fallback, %checked
+		&try icmp eq i64 ~m/regs[1], 97
+		&try icmp eq i64 ~m/regs[3], 99
+		&try icmp eq i64 ~m/regs[6], 73
+		&try icmp eq i64 ~m/regs[7], 120
+		&try icmp eq i64 ~first/rw/hi, 0
+		&try icmp eq i64 ~second/rw/hi, 4096
+		&try icmp eq i8 ~b[0], 73
+		~mode = add i64 ~mode, 1
+	}
+}
