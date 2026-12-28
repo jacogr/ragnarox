@@ -1202,7 +1202,7 @@ define private %Handler @addload.select(i8 %load, i1 %same, i1 %region) {
 ; The PVM fuses dispatch only. Each register write remains visible in order,
 ; so the destinations may differ and a load fault preserves the sum.
 
-; The load must use the sum as its base, even if its destination also aliases it.
+; The memory operation must use the sum as its base, even if data aliases it.
 define private i1 @fusion.load(&const %Program ~p, &ref %Table ~table, i64 %sum, i64 %end) {
 	%load = add i64 %sum, 1
 	; Never look beyond the prepared block.
@@ -1211,9 +1211,79 @@ define private i1 @fusion.load(&const %Program ~p, &ref %Table ~table, i64 %sum,
 	; Omitted markers break bytecode adjacency.
 	&try icmp eq i32 ~table/entries[%sum]/next, %pc
 	%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
-	; Only indirect loads use the third operand as their base register.
+	&cfg(define = "pvm_fusion_indexed_store") {
+		; IndexedLoadStore and AddMem also admit zero-displacement stores.
+		; https://github.com/llvm/llvm-project/blob/e019e7d7e5bcc7280b54cfc90c5f24501b9f80d6/llvm/lib/Target/RISCV/RISCVMacroFusionXQCI.td
+		&if icmp ult i8 &(sub i8 %op, 120), 4 {
+			; Only register sums qualify. The immediate-add rule still requires a load.
+			%producer = ~table/entries[%sum]/pc
+			%sum.op = ~p/frame/code/data[&(zext i32 %producer to i64)]
+			&try or i1 &(icmp eq i8 %sum.op, 190), &(icmp eq i8 %sum.op, 200)
+			; The same register may supply the stored value and address.
+			&try icmp eq i32 ~table/hot[%load]/a3, 0
+			&ret icmp eq i32 ~table/hot[%sum]/a0, ~table/hot[%load]/a2
+		}
+	}
+	; The default rule accepts all indirect load widths and displacements.
 	&try icmp ult i8 &(sub i8 %op, 124), 7
 	&ret icmp eq i32 ~table/hot[%sum]/a0, ~table/hot[%load]/a2
+}
+
+; MOVIMM consumer rules adapted to the decoded PVM register positions.
+; https://github.com/llvm/llvm-project/blob/e019e7d7e5bcc7280b54cfc90c5f24501b9f80d6/llvm/lib/Target/RISCV/RISCVMacroFusionXQCI.td
+; Require a real source dependency. Later reads remain valid because the literal commits.
+define private i1 @fusion.literal(&const %Program ~p, &ref %Table ~table, i64 %i, i64 %j, i8 %op, i8 %family) {
+	; Only literal writers can feed this family.
+	&try or i1 &(icmp eq i8 %op, 51), &(icmp eq i8 %op, 20)
+	&try @literal.consumer(~p, ~table, %i, %j, %family)
+	; Short literals are signed even when used as addresses.
+	&if icmp eq i8 %op, 51 {
+		~table/hot[%i]/a2 = ashr i32 ~table/hot[%i]/a1, 31
+	}
+	~table/handlers[%i] = @thread.literal.then
+	&ret true
+}
+
+; The caller supplies a constant selector for memory, control or ALU.
+define private i1 @literal.consumer(&const %Program ~p, &ref %Table ~table, i64 %i, i64 %j, i8 %family) {
+	%pc = ~table/entries[%j]/pc
+	; An omitted marker breaks adjacency.
+	&try icmp eq i32 ~table/entries[%i]/next, %pc
+	%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+	%d = ~table/hot[%i]/a0
+	%a = ~table/hot[%j]/a1
+	%b = ~table/hot[%j]/a2
+	; Check the memory operand layout.
+	&if icmp eq i8 %family, 0 {
+		; Indirect loads and register stores use the second register as base.
+		&if icmp ult i8 &(sub i8 %op, 120), 11 {
+			&ret icmp eq i32 %d, %b
+		}
+		; Immediate stores have no data register.
+		&if icmp ult i8 &(sub i8 %op, 70), 4 { &ret icmp eq i32 %d, %a }
+	}
+	; Check the jump operand layout.
+	&if icmp eq i8 %family, 1 {
+		; A plain jump uses its only register.
+		&if icmp eq i8 %op, 50 { &ret icmp eq i32 %d, %a }
+		; A jump with a write packs the base above the destination.
+		&if icmp eq i8 %op, 180 { &ret icmp eq i32 %d, &(lshr i32 %a, 4) }
+	}
+	; Check the alu operand layout.
+	&if icmp eq i8 %family, 2 {
+		; Immediate add, logic and shifts consume only the live source register.
+		%basic = icmp ult i8 &(sub i8 %op, 131), 4
+		%shift = or i1 &(icmp ult i8 &(sub i8 %op, 138), 3), &(icmp ult i8 &(sub i8 %op, 151), 3)
+		&if or i1 %basic, &(or i1 %shift, &(icmp eq i8 %op, 149)) { &ret icmp eq i32 %d, %a }
+		; Register add, subtract, multiply, logic and extrema require one use.
+		%math = or i1 &(icmp ult i8 &(sub i8 %op, 190), 3), &(icmp ult i8 &(sub i8 %op, 200), 3)
+		%bits = or i1 &(icmp ult i8 &(sub i8 %op, 210), 3), &(icmp ult i8 &(sub i8 %op, 224), 7)
+		; Other register equations have no literal rule.
+		&if or i1 %math, %bits {
+			&ret xor i1 &(icmp eq i32 %d, %a), &(icmp eq i32 %d, %b)
+		}
+	}
+	&ret false
 }
 
 &cfg(define = "pvm_fusion_load_word_pair") {
@@ -1278,6 +1348,46 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 		~at = %j
 		%pc = ~table/entries[%i]/pc
 		%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+		&cfg(define = "pvm_fusion_mul_add") {
+			; TuneFusionMulAdd requires matching widths. Preserve the product
+			; even if a separate destination receives the sum.
+			; https://github.com/llvm/llvm-project/blob/e019e7d7e5bcc7280b54cfc90c5f24501b9f80d6/llvm/lib/Target/RISCV/RISCVMacroFusion.td
+			&if or i1 &(icmp eq i8 %op, 192), &(icmp eq i8 %op, 202) {
+				%ma.pc = ~table/entries[%j]/pc
+				; The next instruction must be the corresponding register add.
+				&if icmp ne i32 ~table/entries[%i]/next, %ma.pc { &continue }
+				&if icmp ne i8 ~p/frame/code/data[&(zext i32 %ma.pc to i64)], &(sub i8 %op, 2) { &continue }
+				%ma.dst = ~table/hot[%i]/a0
+				; Reject independent sums and double use.
+				%ma.lhs = icmp eq i32 %ma.dst, ~table/hot[%j]/a1
+				%ma.rhs = icmp eq i32 %ma.dst, ~table/hot[%j]/a2
+				&if icmp eq i1 %ma.lhs, %ma.rhs { &continue }
+				~table/handlers[%i] = select i1 &(icmp eq i8 %op, 192), ptr @thread.mac.word, ptr @thread.mac.full
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_literal_memory") {
+			; Claim only the dependent memory consumer.
+			&if @fusion.literal(~p, ~table, %i, %j, %op, 0) {
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_literal_jump") {
+			; Claim only the dependent indirect control consumer.
+			&if @fusion.literal(~p, ~table, %i, %j, %op, 1) {
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&cfg(define = "pvm_fusion_literal_alu") {
+			; Claim only the dependent arithmetic or logical consumer.
+			&if @fusion.literal(~p, ~table, %i, %j, %op, 2) {
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
 		; CORE-V CV32E40P, Table 23, describes post-increment stores.
 		; https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html
 		; Adapt the load idiom in Singh et al., MICRO 2022, Table I to stores
@@ -2028,6 +2138,19 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 					}
 				}
 			}
+			&cfg(define = "pvm_fusion_wide_extract") {
+				; TuneBFExtFusion also allows SLLI then SRLI with a residual left shift.
+				; https://github.com/llvm/llvm-project/blob/e019e7d7e5bcc7280b54cfc90c5f24501b9f80d6/llvm/lib/Target/RISCV/RISCVMacroFusion.td
+				&if and i1 &(icmp eq i8 %consumer, 152), &(icmp ugt i32 %left, %right) {
+					; Both counts must fit, and shifted zero extension owns 32 then 29 to 31.
+					&if icmp uge i32 %left, 64 { &continue }
+					&if and i1 &(icmp eq i32 %left, 32), &(icmp uge i32 %right, 29) { &continue }
+					~table/hot[%i]/a3 = %right
+					~table/handlers[%i] = @thread.extract.fl
+					~at = add i64 %i, 2
+					&continue
+				}
+			}
 			; An extraction discards at least the bits introduced by the left shift.
 			&if icmp ugt i32 %left, %right { &continue }
 			%width = select i1 %is32, i32 32, i32 64
@@ -2415,11 +2538,16 @@ define private %Target @thread.host(&ref %Thread ~t, %Target %pos) align 16 {
 }
 
 ; Reassemble both halves of a wide literal.
-define private %Target @thread.literal64(&ref %Thread ~t, %Target %pos) align 16 {
+define private %Target @literal.write(&ref %Thread ~t, %Target %pos) alwaysinline {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	%hi = zext i32 %s[0]/a2 to i64
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = or i64 &(zext i32 %s[0]/a1 to i64), &(shl i64 %hi, 32)
-	%successor = add i32 %pos, 1
+	&ret add i32 %pos, 1
+}
+
+; A standalone wide literal advances to its ordinary successor.
+define private %Target @thread.literal64(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @literal.write(ptr &addr(~t), i32 %pos)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
@@ -5585,8 +5713,32 @@ define private %Target @thread.logic.rr.or.or.live(&ref %Thread ~t, %Target %pos
 }
 }
 
-; The sum is already committed. Run the prebound load at its own index
-; so faults preserve that sum and retry only the original load.
+&cfg(define = "pvm_fusion_mul_add") {
+; Preserve sign extension at each word boundary.
+define private %Target @thread.mac.word(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 192, i8 190)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; The add reads the live product after all multiply inputs were captured.
+define private %Target @thread.mac.full(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 202, i8 200)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+}
+
+; Keep the consumer at its own PC for direct entry, faults and RAM rebinding.
+define private %Target @thread.literal.then(&ref %Thread ~t, %Target %pos) align 16 {
+	%second = call i32 @literal.write(ptr &addr(~t), i32 %pos)
+	%consumer = ~t/table/handlers[&(zext i32 %second to i64)]
+	%dispatched = musttail call i32 %consumer(ptr &addr(~t), i32 %second)
+	ret i32 %dispatched
+}
+
+; Run the prebound scalar at its own index so faults preserve the sum.
+; Indexed stores use the same handoff and retry only the store.
 define private %Target @thread.load.prepared(&ref %Thread ~t, %Target %load) alwaysinline {
 	%fn = ~t/table/handlers[&(zext i32 %load to i64)]
 	%result = musttail call i32 %fn(ptr &addr(~t), i32 %load)
