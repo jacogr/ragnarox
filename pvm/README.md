@@ -609,7 +609,7 @@ payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-Project builds enable three prepared instruction patterns with
+Project builds enable four prepared instruction patterns with
 `-Dpvm_fusion`. Omitting the define removes the preparation pass and
 all combined handlers. Use `make check PVM_FUSION=0` to exercise this
 single-instruction build. The checked interpreter and single-step API
@@ -617,9 +617,23 @@ execute the original instructions in both builds.
 
 Preparation scans each complete unpublished block once from the left.
 At each start it takes the longest match and skips the consumed slots.
-Only the first handler changes. All argument records, interior entries,
-gas charges and arena sizes stay intact. An omitted marker breaks
-adjacency. Arithmetic and a following branch retain separate handlers.
+Only the first handler is replaced. Interior entries, gas charges and
+arena sizes stay intact. An omitted marker breaks adjacency. Arithmetic
+and a following branch retain separate handlers.
+
+The [LLVM RISC-V bit extraction rule](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/RISCV/RISCVMacroFusion.td)
+inspired the immediate left shift followed by a logical or arithmetic
+right shift. Both shifts must use the same width, and the second must
+read and overwrite the first destination. The raw counts must satisfy
+`0 <= left <= right < width`. Equal counts cover zero and sign extension.
+Word results are sign-extended to 64 bits, even for a logical shift by
+zero. Other counts use the ordinary masked shifts.
+
+The first extraction record keeps the destination in `a0`, source in
+`a1` and left count in `a2`. Preparation copies the right count into
+`a3`. The second record and handler remain unchanged for direct entry
+with the live register value. A right shift cannot also be a register
+addition, so this match leaves the address patterns below available.
 
 An immediate left shift feeding either operand of a register addition
 forms an address calculation. Both widths are independent. A word
