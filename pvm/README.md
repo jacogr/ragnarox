@@ -807,6 +807,46 @@ evaluates the composition on zero and all ones. These two outputs
 describe each bit independently, including sign extension. When
 possible a single AND, OR, XOR or constant produces the result.
 
+### Experimental register pairs
+
+The [decode list](https://docs.xiangshan.cc/projects/design/zh-cn/nanhu/frontend/decode/)
+and [decoder conditions](https://github.com/OpenXiangShan/XiangShan/blob/997cd5b35cfbd26586674aa553d0f04b27914cb2/src/main/scala/xiangshan/backend/decode/FusionDecoder.scala#L87-L459)
+describe 26 pairs. Default extraction already covers the four equal-shift
+extensions. Default address calculation covers the four left shifts by
+one through four followed by a register add. The other 18 rows map to
+the independent flags below. Each needs `-Dpvm_fusion` and is off by default.
+
+| Extra define | Rows | First instruction | Second instruction |
+| --- | ---: | --- | --- |
+| `-Dpvm_fusion_shift_uw` | 3 | Full left shift by 32 | Logical full right shift by 29, 30 or 31 |
+| `-Dpvm_fusion_byte2` | 1 | Logical full right shift by 8 | AND with 255 |
+| `-Dpvm_fusion_shr_add` | 4 | Logical full right shift by 29 through 32 | Full register add |
+| `-Dpvm_fusion_bit_add` | 2 | AND with 1 | Word or full register add |
+| `-Dpvm_fusion_clear_or` | 1 | AND with −256 | Register OR |
+| `-Dpvm_fusion_mul7` | 1 | AND with 127 | Word register multiply |
+| `-Dpvm_fusion_add_word` | 4 | Word immediate or register add | AND with 1 or 255, or zero or sign extension of the low halfword |
+| `-Dpvm_fusion_logic_bit` | 1 | Immediate or register AND, XOR or OR | AND with 1 |
+| `-Dpvm_fusion_logic_half` | 1 | Immediate or register AND, XOR or OR | Zero extension of the low halfword |
+
+Each second instruction must read and overwrite the first destination.
+For the shifted word, the decoder requires this dependency even though
+the examples repeat the original source. Both shifts use exact raw
+counts. Register consumers may read the temporary on either side or
+both. The immediate mask for clearing a byte is signed. A positive
+`0xf00` would discard the upper bits. Word sums and products follow
+the [Gray Paper equations](../vendor/graypaper/text/pvm.tex). The low
+16 bits suffice for halfword extraction, including sign extension from
+bit 15. The byte-wise nonzero operation `ORC.B` has no PVM opcode and
+is excluded from both logic rows.
+
+A following indexed load keeps its add even when a preceding low bit
+or right shift could claim it. With `-Dpvm_fusion_logic`, the general
+logic rule handles every low-bit logic pair and single-use clear-byte OR.
+The clear-byte rule can still handle an OR reading the temporary twice.
+All other matches follow the left-to-right scan. A marker breaks a pair.
+Direct suffix entry reads the live register and retains the original
+block charge. Use the focused test command below with any of these flags.
+
 ### Experimental memory pairs
 
 With `-Dpvm_fusion`, add `-Dpvm_fusion_load_pair` for two indirect 64-bit
