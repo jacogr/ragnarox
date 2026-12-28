@@ -178,6 +178,32 @@ dispatch look in `thread.run.gas` or `thread.dispatch.gas`. Both links
 retain the bounded `host.loop` path. Its indirect calls include host
 callbacks and do not identify the gas-only dispatch site.
 
+## Manual x86-64 ISA comparison
+
+Dispatch [Compare PVM x86-64 ISA levels](../../.github/workflows/pvm-isa.yml)
+on `master`. The [driver](isa.py) checks Linux loader support for v3,
+then runs all 22 gas-only cases in order at `x86-64`, `x86-64-v2` and
+`x86-64-v3` on one runner. Each pass gets fresh objects and a separate
+Cargo target directory. The [launcher](isa_compiler.py) forwards
+`-march=<level> -mtune=generic` through xllc at `-O2`. Locked release
+builds use `-C target-cpu=<level>` for PolkaVM and both examples.
+
+The artifact contains a combined `summary.md` and one `results.json` per
+level. Each JSON includes the ordinary samples, compiler arguments,
+hashes, linked addresses, disassembly and ELF notes. The linked 64-bit
+population count handlers must use `popcntq` at v2 and v3 only. The
+leading-zero handlers must use `lzcntq` at v3 only. These checks cover
+both interpreters in both examples. The requested code generation level
+does not establish the minimum CPU for an entire executable. Check the
+reported ISA requirements for xllc, Clang-selected startup objects,
+bridges and final links. A higher ELF requirement leaves the measurement
+in the report and limits portability conclusions.
+
+Read cold and reused windows separately. The two baseline ratios divide
+each interpreter’s time by its own x86-64 time. The paired ratio divides
+Ragnaröx time by PolkaVM time at the same level. Sequential measurement
+can introduce variation. No ordinary compiler defaults change.
+
 ## Manual optimization comparison
 
 Run **Compare PVM optimization levels** on `master`. Each Linux job runs

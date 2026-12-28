@@ -43,7 +43,7 @@ def text_section(path, scratch):
     return raw.read_bytes()
 
 
-def companion(source, mode, scratch):
+def companion(source, mode, scratch, clang_flags=()):
     """Recover local labels with the same staged adapter and compiler as the benchmark."""
     # Stage the adapter that produced the measured link for this mode.
     adapter = "mode.xlls" if mode == "bounded" else "gas-only.xlls"
@@ -56,16 +56,16 @@ def companion(source, mode, scratch):
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
     ir, named = scratch / "bridge.ll", scratch / "named.o"
     subprocess.run([COMPILER, "expand", bridge, *imports, "-o", ir], check=True)
-    subprocess.run([LLVM / "clang", "-O2", "-Wa,-L", "-c", ir, "-o", named], check=True)
+    subprocess.run([LLVM / "clang", "-O2", *clang_flags, "-Wa,-L", "-c", ir, "-o", named], check=True)
     return named
 
 
-def inspect(mode, folder, example, out, scratch):
+def inspect(mode, folder, example, out, scratch, clang_flags=()):
     """Match the bridge between two exported anchors and verify linked hot bodies."""
     source = "guest" if example == "guests" else "perf"
     binary = folder / "target/release/examples" / example
     obj = folder / f"{source}.o"
-    named = companion(source, mode, scratch)
+    named = companion(source, mode, scratch, clang_flags)
     code = text_section(obj, scratch)
     # A companion with different code cannot locate private functions.
     if text_section(named, scratch) != code:
