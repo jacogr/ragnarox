@@ -278,6 +278,13 @@ Memory operations check the complete field, including accesses
 that span an internal page boundary. Page remapping is invalid in this mode.
 The public Gray Paper program initializer continues to use ordinary pages.
 
+**Raw field migration.** The `%Region` field `lo` was an offset from
+`base`. Its replacement `residentBase` is an absolute 64-bit guest address.
+Use `residentBase - base` for the previous offset. The exclusive upper
+offset `hi` is unchanged. Callers still supply `base`, `size` and `source`.
+Call `@regions.reset` to initialize residency. Reset sets the stack
+threshold to the mapped end and the RO and RW thresholds to their bases.
+
 Scalar instructions carry their selected field width through the checked
 memory operation. Direct accesses check the resident stack base first,
 then RW and, for loads, RO. An empty resident suffix may start at 2³², so this
