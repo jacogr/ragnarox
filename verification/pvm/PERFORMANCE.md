@@ -474,7 +474,7 @@ hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
 ## Dispatch placement
 
 Run **Compare PVM dispatch placement** manually on master for native Linux
-x86-64-v3. Both modes use four Ragnaröx builds at `-O3` with fusion off.
+x86-64-v3. All three modes use four Ragnaröx builds at `-O3` with fusion off.
 The default `placement` mode compares the following arms.
 
 | Arm | Change from default |
@@ -531,4 +531,30 @@ Compare with `padded` for the effect of shifting the jump and executing
 the leading NOPs. Compare with `default` for the overall effect including
 code growth. The `pvm-alignment` artifact records each site's addresses
 and padding split in `results.json` and totals in `summary.md`. Replay
-checks the target, build identities, layout and schedule in both modes.
+checks the target, build identities, layout and schedule in all three modes.
+
+### Direct handler packing
+
+Select `packing` or run `python3 verification/pvm/placement.py --mode packing`
+after setup on Linux x86-64-v3. Compare ordinary checked dispatch (`default`)
+and production `direct-next` with two copies of the direct assembly under
+`build/`. Both copies cover all 82 handlers, including the six division and
+remainder handlers with multiple checked exits.
+
+* `restored` adds the difference between the checked and direct spans from
+  each handler entry to the next function symbol in the object. This restores
+  the checked entry offsets even where the next function is outside the set.
+* `plus16` adds 16 bytes after each handler, for 1,312 bytes per bridge.
+
+Padding follows the final unconditional indirect jump and the function's
+unwind directives, before alignment for the next function. No handler executes
+the added NOPs. Before timing, the driver compares the object and linked bytes
+and requires byte-identical handler instructions across the three direct
+builds. It checks 16-byte entry alignment and cumulative shifts separately
+for each bridge, allowing a constant link address shift per build.
+
+The `pvm-packing` artifact records object offsets, linked virtual addresses
+before ASLR, successor symbols, spans, instruction sizes and hashes, and
+padding counts. Replay validates the layout and the same eight balanced
+rounds over 22 workloads. The report includes all six paired comparisons
+for each of the three timing windows.
