@@ -193,3 +193,27 @@ prerequisite count must fit eight slots. Untagged roots do not count.
 The codec checks total imports, exports, extrinsics and both gas sums.
 It cannot establish data availability, resolve references or validate
 anchors against chain history.
+
+## Work results and digests
+
+`<rx-types:digest>` implements the [work result discriminator](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L308-L317)
+and [digest order](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L222-L235).
+
+- `@result.read` and `@result.write` operate on `%WorkResult`. Tag 0
+  precedes a length-prefixed output, including an empty success.
+  Tags 1 through 6 mean out of gas, panic, bad exports, oversize, BAD
+  and BIG respectively. Errors must have an empty output view and
+  encode only their tag.
+- `@digest.read` and `@digest.write` operate on `%WorkDigest`. The
+  accumulation gas allowance is eight bytes. After the result, refinement
+  gas used, imports, extrinsic count, extrinsic size and exports are
+  canonical general naturals. The codec bounds fields individually by
+  the [report limits](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L333-L345).
+  The enclosing report must check combined totals, including the 49,152-byte
+  budget shared by the authorization trace and successful outputs.
+
+Hashes and output borrow live input. Keep it unchanged during use.
+Digest writes take disjoint writable scratch as the third argument.
+As with work items, only `@digest.stage` can leave a partial prefix in
+a disposable writer. Normal reads and writes preserve cursors and output
+on failure and return `none` or `false` respectively.
