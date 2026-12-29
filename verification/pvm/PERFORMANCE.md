@@ -347,8 +347,10 @@ interpreter, so comparisons against it include both differences.
 The manual [pair workflow](../../.github/workflows/pvm-pairs.yml) runs on master. Each architecture
 gets its own runner. Compare variants within one job. Each job
 stages the PVM and codecs from `7edad9300ee3eb8414bafd52db0f21fc8c11391a`
-and the measured revision under `build/`. All variants use the current
-drivers, xllc, vendor inputs, fixtures and locked release PolkaVM. The job
+and the measured revision under `build/`. The historical arm uses the
+synthetic bridge from `19a9652` to preserve its intrinsic signatures and
+module order. All variants use the current Rust drivers, xllc, vendor
+inputs, fixtures and locked release PolkaVM. The job
 checks vendor inputs and pinned reference dependencies against the baseline. The pairs arm
 uses the project default `-Dpvm_fusion` for the measured objects,
 companion expansions and dispatch probes. Both the baseline and the

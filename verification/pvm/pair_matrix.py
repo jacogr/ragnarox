@@ -20,6 +20,7 @@ import linked
 from doom_init import POLKAVM
 
 BASE = "7edad9300ee3eb8414bafd52db0f21fc8c11391a"
+BASE_PERF = "19a9652e3d32522a00a4ed34e040fcb82b141f93"
 ROOT = Path.cwd()
 OUT = ROOT / "build/verification/pvm/pairs"
 COMPILER = ROOT / "build/xllc"
@@ -81,9 +82,10 @@ def stage(folder, arm, revision):
         # Only the frozen sources dispatch through a loop. Label their report
         # without altering compiler arguments or either measurement driver.
         replace(here / "bench.py", 'dispatch="musttail"', 'dispatch="shared loop"')
-        # The frozen core declares memcpy with a mutable source. Use its own
-        # signatures in the disposable bridge to avoid conflicting declarations.
-        replace(here / "perf.xlls", "&import <llvm:memory>", "&import <rx-pvm:regions>")
+        # Keep the frozen core's intrinsic signatures and module order.
+        # Pulling regions into scope earlier changes its generated code.
+        (here / "perf.xlls").write_bytes(subprocess.check_output(
+            ["git", "show", f"{BASE_PERF}:verification/pvm/perf.xlls"]))
         # Restore both the import and call in each disposable bridge.
         for stem, _ in BRIDGES:
             replace(here / f"{stem}.xlls", "@host.prepared", "@host.prepared.gas", 2)
