@@ -917,7 +917,7 @@ retains its earlier match.
 - Upper insertion requires the mask before the shift and writes back
   to the original destination. General middle-field insertion, variable
   field controls and untied register shifts fall outside these rules.
-- The multiply pairs exclude immediate factors and high products.
+- Multiply-add and multiply-subtract exclude immediate factors and high products.
   Product minus accumulator reverses the order in Table 44. The
   halfword operations in Tables 41–43 require explicit operand selection
   and, where applicable, scaling or rounding.
