@@ -11,19 +11,24 @@ import platform
 import shutil
 import statistics
 import subprocess
+import tempfile
+from pathlib import Path
 
 import bench
 import guests
-from bench_compiler import FUSION
+from bench_compiler import FUSION, flags
 from doom_init import POLKAVM
 
 # Only offer builds that differ from the current interpreter.
-ACTIVE = ("map", "branch", "gas", "direct-next", "post-rw")
+ACTIVE = ("map", "branch", "gas", "direct-next", "post-rw", "dispatch-bases")
+BEFORE_BASES = "a2afb12880307a75a6662924d4947e700f3260f0"
+BEFORE_HASH = "abc7b9575fb73818d079a78d672805869d60dca6daec3fef24846f90122b1425"
 # Keep the original flags for validating reports from earlier revisions.
 # Insertion order sets the control first for fixture generation and ratios.
 DIRECTIONAL = "-Dpvm_directional"
 LAZY_BRANCH = "-Dpvm_lazy_branch"
 EXPERIMENTS = {
+    "dispatch-bases": ("dispatch pointers", {"previous": (), "default": ()}),
     "map": ("offset maps", {"default": (), "lazy": ("-Dpvm_lazy_map",)}),
     "branch": ("branch linking", {"default": (), "lazy": (LAZY_BRANCH,)}),
     "gas": ("inlined gas updates", {"default": (), "gas": ("-Dpvm_gas_push",)}),
@@ -45,6 +50,17 @@ DRIVERS = (("perf", "perf"), ("guest", "guests"))
 def digest(path):
     """Identify the exact bytes used for each input or executable."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def dispatch_imports(out):
+    """Use the pre-change interpreter with the current drivers and libraries."""
+    root = out / Path(tempfile.mkdtemp(dir=out)).name / "previous-pvm"
+    shutil.copytree("pvm", root)
+    source = root / "interpreter.xlls"
+    source.write_bytes(subprocess.check_output(["git", "show", f"{BEFORE_BASES}:pvm/interpreter.xlls"]))
+    if digest(source) != BEFORE_HASH:
+        raise ValueError("unexpected dispatch control")
+    return root, [f"rx-pvm={root}" if arg == "rx-pvm=pvm" else arg for arg in IMPORTS]
 
 
 def build(arm, source, example, env, out, defines, *, imports=IMPORTS):
@@ -92,9 +108,37 @@ def check_builds(builds, variants, fused):
             raise ValueError("different compiler or target")
 
 
-def series(source, cases, folder, out, pair):
+def check_dispatch_commands(data, previous):
+    """Only the PVM import and the object destination may vary between arms."""
+    target = flags(bench.X86_TARGET) if data["arch"] == "x86_64" else []
+    builds = data["builds"]
+    tool = builds["default"]["perf"]["compiler"]["xllc"][0]
+    for arm, root in (("previous", previous), ("default", "pvm")):
+        imports = [f"rx-pvm={root}" if arg == "rx-pvm=pvm" else arg for arg in IMPORTS]
+        for src, _ in DRIVERS:
+            compiler = builds[arm][src]["compiler"]
+            argv = compiler["xllc"]
+            extra = LIBC if src == "guest" else []
+            prefix = [tool, "build", str(bench.HERE / f"{src}.xlls"), *imports, *extra,
+                      "-O3", "--emit=obj", "-o"]
+            suffix = [*("--clang-arg=" + arg for arg in target), "--verbose"]
+            if (len(argv) != len(prefix) + 1 + len(suffix) or argv[:len(prefix)] != prefix
+                    or argv[-len(suffix):] != suffix
+                    or Path(argv[len(prefix)]).name != f"{arm}-{src}.o"):
+                raise ValueError("unexpected dispatch command")
+            if [x for x in compiler["clang"] if x.startswith(("-O", "-m"))] != ["-O3", *target]:
+                raise ValueError("unexpected dispatch target")
+
+
+def schedule(pair, experiment):
+    """Keep archived six-pair protocols and give dispatch pointers eight pairs."""
+    rounds = 8 if experiment == "dispatch-bases" else bench.ROUNDS
+    return [list(pair), list(reversed(pair))] * (rounds // 2)
+
+
+def series(source, cases, folder, out, pair, experiment=None):
     """Time adjacent pairs, reversing which implementation launches first each round."""
-    order = [list(pair), list(reversed(pair))] * (bench.ROUNDS // 2)
+    order = schedule(pair, experiment)
     return ordered_series(source, cases, folder, out, order)
 
 
@@ -124,13 +168,22 @@ def summary(data):
     title, variants = EXPERIMENTS[experiment]
     # Archived reports predate the opt-in default and always used fusion.
     # Direct dispatch was introduced after the split and always runs unfused.
-    if experiment == "direct-next" and "pvm_fusion" not in data:
-        raise ValueError("missing direct dispatch fusion setting")
+    if experiment in ("direct-next", "dispatch-bases") and "pvm_fusion" not in data:
+        raise ValueError("missing dispatch fusion setting")
     fused = data.get("pvm_fusion", True)
     # Newly recorded comparisons reserve fusion for the resident store experiment.
     if "pvm_fusion" in data and fused is not (experiment == "post-rw"):
         raise ValueError("unexpected comparison fusion setting")
     check_builds(data["builds"], variants, fused)
+    if experiment == "dispatch-bases":
+        expected = {"previous": BEFORE_HASH, "default": digest(Path("pvm/interpreter.xlls"))}
+        if (data.get("baseline") != BEFORE_BASES or data.get("interpreters") != expected
+                or expected["previous"] == expected["default"]):
+            raise ValueError("unexpected dispatch sources")
+        previous = Path(data.get("previous_root", ""))
+        if previous.name != "previous-pvm" or previous.parent.parent != bench.OUT.with_name("lazy-dispatch-bases"):
+            raise ValueError("unexpected control root")
+        check_dispatch_commands(data, previous)
     pair = tuple(variants)
     control, candidate = pair
     micro = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
@@ -138,16 +191,17 @@ def summary(data):
     if (data["micro"]["cases"] != micro or data["guests"]["cases"] != guests.CASES
             or data["fixture"] != digest(bench.FIXTURE) or set(data["fixtures"]) != set(guests.CASES)):
         raise ValueError("unexpected workload manifest")
+    order = schedule(pair, experiment)
     lines = [f"## Ragnaröx {title}", "", f"{data['cpu']} · {data['arch']} · {data['revision'][:8]}", "",
              f"Median µs, {control} → {candidate} ({candidate}/{control}). Below 1× means less time with the candidate.",
-             f"{bench.ROUNDS} process pairs per case with alternating order. Reuse takes the median of ten calls per process first.",
+             f"{len(order)} process pairs per case with alternating order. Reuse takes the median of ten calls per process first.",
              "", "| Case | Process-first | Fresh admission | Reused |", "|---|---:|---:|---:|"]
     # Older reports identify the control through the recorded revision alone.
     if "baseline" in data:
         lines.insert(3, f"Control uses {data['baseline']}.")
     ratios = [[] for _ in bench.WINDOWS]
     for group in (data["micro"], data["guests"]):
-        bench.validate(group, pair)
+        bench.validate_ordered(group, order)
         for case in group["cases"]:
             row = [case]
             for i, (_, window) in enumerate(bench.WINDOWS):
@@ -209,7 +263,10 @@ def main():
             if fused or defines:
                 subprocess.run([bench.HERE / "bench_compiler.py", "test", "tests/pvm",
                                 *IMPORTS, *LIBC, "-O3", *defines], env=env, check=True)
-    builds = {arm: {s: build(arm, s, e, env, out, defines) for s, e in DRIVERS}
+    roots = dict.fromkeys(pair, IMPORTS)
+    if experiment == "dispatch-bases":
+        previous, roots["previous"] = dispatch_imports(out)
+    builds = {arm: {s: build(arm, s, e, env, out, defines, imports=roots[arm]) for s, e in DRIVERS}
               for arm, defines in variants.items()}
     check_builds(builds, variants, fused)
     folder, paths, fixtures, cases = prepare_inputs(out, cargo, pair[0])
@@ -218,8 +275,13 @@ def main():
                 + ("and fusion" if fused else "without fusion"),
                 cpu=bench.cpu_model(), arch=arch, compiler=bench.output(env["XLLC"], "--version"),
                 rust=bench.output("rustc", "--version"), rustflags=env["RUSTFLAGS"], builds=builds,
-                fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out, pair),
-                guests=series("guest", guests.CASES, folder, out, pair))
+                fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out, pair, experiment),
+                guests=series("guest", guests.CASES, folder, out, pair, experiment))
+    if experiment == "dispatch-bases":
+        data["baseline"] = BEFORE_BASES
+        data["previous_root"] = str(previous)
+        data["interpreters"] = dict(previous=digest(previous / "interpreter.xlls"),
+                                    default=digest(Path("pvm/interpreter.xlls")))
     # Verify inputs and executables again after the last process exits.
     if fixtures != {case: digest(path) for case, path in paths.items()}:
         raise ValueError("changed guest fixtures")
