@@ -141,9 +141,11 @@ def measure(level, support):
 
 def comparison(passes):
     """Report each engine against its own baseline and its paired measurement."""
+    for data in passes:
+        bench.validate_protocol(data)
     baseline = passes[0]
     keys = ("revision", "pvm_fusion", "arch", "os", "cpu", "support", "run_id", "attempt", "compiler",
-            "rust", "cargo", "lock", "polkavm", "fixture", "cases")
+            "rust", "cargo", "lock", "polkavm", "fixture", "cases", "windows")
     # Require the fixed sequence and one compiler for every measured bridge.
     if tuple(d["isa"] for d in passes) != LEVELS:
         raise ValueError("unexpected ISA sequence")
@@ -152,16 +154,12 @@ def comparison(passes):
     for data in passes:
         # Keep all input, memory restoration and timing windows comparable.
         if (data["dirty"] or data["pvm_tail"] is not False or data["arch"] != "x86_64" or data["os"] != "Linux"
-                or data["schema"] != bench.SCHEMA or any(data[k] != baseline[k] for k in keys)
-                or any(data["guests"][k] != baseline["guests"][k] for k in ("cases", "assets", "warmup_ticks"))):
+                or any(data[k] != baseline[k] for k in keys)
+                or any(data["guests"][k] != baseline["guests"][k] for k in ("cases", "assets", "warmup_ticks", "fixtures"))):
             raise ValueError("inconsistent benchmark inputs")
         # Reject partial process and sample sets before taking medians.
-        for group, count in ((data, bench.ROUNDS), (data["guests"], 1)):
-            # One missing sample changes the median window.
-            if (len(group["cases"]) != 11 or len(set(group["cases"])) != 11 or len(group["rounds"]) != count
-                    or any(len(r[e][c]) != 13 for r in group["rounds"]
-                           for e in ("rx", "polkavm") for c in group["cases"])):
-                raise ValueError("incomplete measurements")
+        bench.validate(data)
+        bench.validate(data["guests"])
     lines = [f"## ISA comparison with shared dispatch at `{baseline['revision']}`", "",
              f"{baseline['cpu']}, {baseline['compiler']}, {clang.splitlines()[0]}, {baseline['rust']}.",
              "", "Sequential runs in table order. Times in microseconds. Each baseline column divides",
@@ -183,11 +181,11 @@ def comparison(passes):
                 if "x86 ISA needed" in line:
                     lines.append(f"- {data['isa']} `{name}` — {line.strip()}")
     # Show each cold and reused comparison without combining unrelated workloads.
-    for label, window in (("Cold", slice(0, 1)), ("Reused", slice(3, 13))):
+    for label, window in bench.WINDOWS:
         lines.extend(["", "### " + label, "",
                       "| Case | Target | Ragnaröx | RX/base | PolkaVM | PolkaVM/base | RX/PolkaVM |",
                       "|---|---|---:|---:|---:|---:|---:|"])
-        # Keep the synthetic and compiled process counts separate.
+        # Report synthetic and compiled guests in fixture order.
         for groups in (passes, [d["guests"] for d in passes]):
             # Compare each workload against its own first pass.
             for case in groups[0]["cases"]:

@@ -73,13 +73,15 @@ def measure(level, target):
 
 def comparison(a, b):
     """Report each case separately using the ordinary timing windows."""
-    keys = ("revision", "pvm_fusion", "pvm_tail", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases")
+    keys = ("revision", "pvm_fusion", "pvm_tail", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases", "windows")
     # Compare only the same toolchain, inputs and report schema.
-    if (a["optimization"], b["optimization"]) != LEVELS or any(
-            d["schema"] != bench.SCHEMA for d in (a, b)):
+    for data in (a, b):
+        bench.validate_protocol(data)
+    if (a["optimization"], b["optimization"]) != LEVELS:
         raise ValueError("unexpected schema or level")
     # Both passes must use the same lockfile, fixtures and runner.
-    if any(a[k] != b[k] for k in keys) or a["guests"]["assets"] != b["guests"]["assets"]:
+    if any(a[k] != b[k] for k in keys) or any(
+            a["guests"][k] != b["guests"][k] for k in ("assets", "fixtures", "warmup_ticks")):
         raise ValueError("different comparison inputs")
     # Do not compare a historical implicit target to a newly selected one.
     if a.get("target") != b.get("target"):
@@ -92,19 +94,23 @@ def comparison(a, b):
     lines = [f"## Ragnaröx with {dispatch} on {a['arch']} at `{a['revision']}`", "",
              f"{a['compiler']}, {clang.splitlines()[0]}", "",
              f"{a['cargo']}, {a['rust']}, locked release `-C opt-level=3` for PolkaVM and both examples.",
-             "", "Elapsed microseconds in run order. Ratios divide O3 by O2. Guest cold times use one call.",
-             "", "| Case | Cold O2 | Cold O3 | O3/O2 | Reused O2 | Reused O3 | O3/O2 |",
-             "|---|---:|---:|---:|---:|---:|---:|"]
+             "", "Elapsed microseconds in run order. Ratios divide O3 by O2.", ""]
+    headers = ["Case"]
+    for label, _ in bench.WINDOWS:
+        headers.extend([f"{label} O2", f"{label} O3", "O3/O2"])
+    lines.extend(["| " + " | ".join(headers) + " |", "|---|" + "---:|" * (len(headers) - 1)])
     # Older result pairs keep their original unlabeled target.
     if "target" in a:
         lines.insert(2, bench.target_label(a["target"]))
     for first, second in ((a, b), (a["guests"], b["guests"])):
         # Refuse a partial report even if the overlap looks plausible.
-        if first["cases"] != second["cases"] or len(first["cases"]) != 11:
+        bench.validate(first)
+        bench.validate(second)
+        if first["cases"] != second["cases"]:
             raise ValueError("different or missing workloads")
         for case in first["cases"]:
             cells = [case]
-            for window in (slice(0, 1), slice(3, 13)):
+            for _, window in bench.WINDOWS:
                 x, y = [bench.elapsed(d, "rx", case, window) for d in (first, second)]
                 cells.extend([f"{x / 1000:.3f}", f"{y / 1000:.3f}", f"{y / x:.3f}×"])
             lines.append("| " + " | ".join(cells) + " |")

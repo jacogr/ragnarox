@@ -1,14 +1,13 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Repeat the checked guest prefix and vary two-page work after linked inspection."""
+"""Repeat the checked guest measurements and vary two-page work after linked inspection."""
 
 import json
 import os
 from pathlib import Path
 import random
 import shutil
-import signal
 import statistics
 import subprocess
 import tempfile
@@ -21,32 +20,6 @@ ENGINES = ("rx", "polkavm")
 COUNTS = (1, 100, 1000, 4000)
 OFFSETS = (0, 4, 8)
 ROUNDS = 16
-
-
-def prefix(binary, folder):
-    """The original guest driver prints each row only after checking the whole result."""
-    records = {e: {} for e in ENGINES}
-    with subprocess.Popen([binary], cwd=folder, stdout=subprocess.PIPE, text=True) as child:
-        try:
-            # Preserve the three preceding workloads and their alternating pair order.
-            for case in guests.CASES[:4]:
-                # Read one cold pair, two warmups and ten reused pairs.
-                for i in range(13):
-                    # The driver starts with Ragnaröx and reverses the order each sample.
-                    for engine in ENGINES[::1 if i % 2 == 0 else -1]:
-                        label, name, index, cpu, wall = child.stdout.readline().strip().split(",")
-                        # A short, reordered or invalid prefix cannot supply a cold sample.
-                        if (label, name, int(index)) != (engine, case, i) or int(cpu) < 0 or int(wall) <= 0:
-                            raise ValueError(f"invalid {engine} {case} sample {i}")
-                        records[engine].setdefault(case, []).append(dict(cpu_ns=int(cpu), wall_ns=int(wall)))
-        finally:
-            # Stop only this disposable process, before running the long guest suite.
-            child.terminate()
-            status = child.wait(timeout=10)
-        # A crash or early exit must never look like intentional termination.
-        if status != -signal.SIGTERM:
-            raise ValueError(f"unexpected guests exit {status}")
-    return records
 
 
 def variants(path):
@@ -94,10 +67,8 @@ def build(folder, scratch, fixture):
 
 def medians(rounds, engine, case):
     """Give each process equal weight and exclude both intervening warmups."""
-    samples = [r[engine][case] for r in rounds]
-    cold = [s[0]["wall_ns"] for s in samples]
-    reused = [statistics.median(v["wall_ns"] for v in s[3:]) for s in samples]
-    return dict(cold_ns=statistics.median(cold), reused_ns=statistics.median(reused))
+    return {key: bench.elapsed(rounds, engine, case, window)
+            for key, (_, window) in zip(("process_first_ns", "admission_ns", "reused_ns"), bench.WINDOWS)}
 
 
 def main():
@@ -112,22 +83,19 @@ def main():
         raise ValueError("linked diagnostic inputs changed")
     out = OUT / "diagnostics"
     out.mkdir()
-    # These are the only two input blobs consumed by the checked prefix.
-    for name in ("minimal.polkavm", "memset.polkavm"):
-        # Fresh processes reopen the files after the original suite checked them.
-        if digest(folder / "guests" / name) != guests.BLOBS[f"pvm-guests/{name}"]:
+    # Reuse the exact serialized inputs from the benchmark, without an in-process oracle.
+    fixtures = json.loads((folder / "results.json").read_text())["guests"]["fixtures"]
+    cases = guests.CASES[:4]
+    for name in cases:
+        if digest(folder / "guests" / f"{name}.fixture") != fixtures[name]:
             raise ValueError(f"{name} changed after measurement")
-    guest = [prefix(binary, folder / "guests") for _ in range(ROUNDS)]
+    guest = bench.series(binary, cases, cwd=folder / "guests", count=ROUNDS)
     fixture = out / "micro.txt"
     cases = variants(fixture)
-    rounds = []
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         perf = build(folder, Path(tmp), fixture)
-        # Alternate whole engine processes within each paired round.
-        for i in range(ROUNDS):
-            order = ENGINES if i % 2 == 0 else ENGINES[::-1]
-            rounds.append({e: bench.measure(perf, e, cases) for e in order})
-        hashes = dict(offsets=digest(source), guests=digest(binary), perf_object=digest(folder / "perf.o"),
+        rounds = bench.series(perf, cases, count=ROUNDS)
+        hashes = dict(fixtures=fixtures, offsets=digest(source), guests=digest(binary), perf_object=digest(folder / "perf.o"),
                       diagnostic_perf=digest(perf), micro=digest(fixture),
                       perf_source=digest(bench.FIXTURE.with_name("perf.rs")))
     summary = {}
@@ -141,7 +109,7 @@ def main():
             slope, intercept = statistics.linear_regression(COUNTS, values)
             fits[offset] = dict(ns_per_iteration=slope, intercept_ns=intercept)
         summary[e] = dict(memset_100000=medians(guest, e, "memset-100000"), synthetic=times, fits=fits)
-    report = dict(sha256=hashes, summary=summary, guest_prefix=guest, synthetic_rounds=rounds)
+    report = dict(sha256=hashes, summary=summary, guests=guest, synthetic=rounds)
     (out / "memory.json").write_text(json.dumps(report, indent=2) + "\n")
     sums = [f"{digest(path)}  {path.name}\n" for path in sorted(out.iterdir())]
     (out / "SHA256SUMS").write_text("".join(sums))

@@ -109,6 +109,9 @@ def main():
         raise RuntimeError("requires Linux x86-64")
     OUT.mkdir(parents=True, exist_ok=True)
     compiler = ROOT / "build/xllc"
+    # Keep the original driver and verify that the dependency pins still match.
+    subprocess.run(["git", "diff", "--exit-code", "--quiet", REVISIONS[0], "HEAD", "--",
+                    "vendor", "verification/pvm/reference/Cargo.lock"], check=True)
     lock = bench.HERE / "reference/Cargo.lock"
     data = dict(cpu=bench.cpu_model(), kernel=platform.release(), arch=platform.machine(),
                 run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
@@ -123,21 +126,20 @@ def main():
     # Keep all three builds on this runner in merge order.
     for revision in REVISIONS:
         # Keep the verified driver, dependency pins and vendor trees common to all builds.
-        subprocess.run(["git", "diff", "--exit-code", "--quiet", revision, "HEAD", "--",
-                        "vendor", "verification/pvm/reference",
-                        "verification/pvm/guests.py"], check=True)
+        subprocess.run(["git", "diff", "--exit-code", "--quiet", revision, REVISIONS[0], "--",
+                        "vendor", "verification/pvm/reference", "verification/pvm/guests.py"], check=True)
         # These historical interpreters share the bridge before external PC storage.
         bridge = "verification/pvm/guest.xlls"
         subprocess.run(["git", "diff", "--exit-code", "--quiet", REVISIONS[0], revision,
                         "--", bridge], check=True)
         folder = OUT / revision[:7]
         folder.mkdir()
-        archive = subprocess.check_output(["git", "archive", revision, "pvm", "codecs", bridge])
+        archive = subprocess.check_output(["git", "archive", revision, "pvm", "codecs", bridge,
+                                           "verification/pvm/reference"])
         subprocess.run(["tar", "-xf", "-"], cwd=folder, input=archive, check=True)
         # Resolve the original import roots without copying the shared dependencies.
         (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
         here = folder / "verification/pvm"
-        (here / "reference").symlink_to(bench.HERE / "reference", target_is_directory=True)
         # Recheck the same cached fixtures on each pass through the guest driver.
         if data["builds"]:
             shutil.copytree(OUT / REVISIONS[0][:7] / "guests", folder / "guests")
@@ -149,7 +151,7 @@ def main():
         build = dict(revision=revision, cases=["doom-init"], rounds=[samples], linked=addresses,
                      sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
         data["builds"].append(build)
-        summary.extend([f"### {revision[:7]}", "", *bench.rows(build), ""])
+        summary.extend([f"### {revision[:7]}", "", *bench.rows(build, (("Cold", slice(0, 1)), ("Reused", slice(3, 13)))), ""])
     labels = [revision[:7] for revision in REVISIONS]
     summary.extend(["### Linked guest addresses before relocation", "",
                     "| Function | " + " | ".join(labels) + " |", "|---|---:|---:|---:|"])

@@ -33,21 +33,40 @@ Ragnaröx and PolkaVM use synchronous gas on the same inputs. The
 host API directly. The driver tests both before timing. Event and memory
 limits, host validation, process timeouts and outcome checks still apply.
 
-Each artifact includes `summary.md` and `results.json`. Schema 6 records
-`pvm_fusion` and `pvm_tail` as booleans and checks both bridge commands. Replay earlier reports
-with the scripts at their recorded revision.
-The JSON retains every CPU and elapsed observation in nanoseconds, engine
-order, toolchain, revision and input hashes. Incorrect output or missing
-samples fail the run. Timings have no pass threshold.
+Each artifact includes `summary.md` and `results.json`. Schema 7 records
+the sampling windows, engine order per round, CPU and wall nanoseconds for
+every call, toolchain, revision, fixture hashes and bridge flags. The run
+fails on missing samples or incorrect results. Timings have no pass threshold.
+
+This starts a new series. Earlier synthetic cases shared one process per
+engine, and the compiled reference had already run to generate expected
+results before both engines were timed in one process. The previous cold
+column mixes those effects. Replay older reports with the scripts at their
+recorded revision and keep them separate from schema 7.
 
 ## How to read the comparison
 
-For synthetic workloads each engine gets its own process with all eleven cases in fixture order.
-Six rounds alternate which interpreter starts first. Each case measures
-one cold call including admission, two more warmups and ten reused calls.
-The table reports median elapsed time across processes, taking the median
-of the ten reused samples in each process first. Divide the Ragnaröx time
-by the PolkaVM time. A value of 2× means Ragnaröx took twice as long.
+Each of the 22 workloads gets six paired rounds. A round runs one fresh
+process per engine and case, sequentially on the same runner. Each engine
+goes first three times. No other workload or interpreter runs in that
+process before the first timer starts.
+
+| Window | Zero-based sample | Work inside the timer |
+|---|---|---|
+| Process-first | 0 | Admit and execute the program for the first time in this process. |
+| Fresh admission | 1 | Admit and execute again after discarding the first program state. The process has already completed one checked call. |
+| Warmup | 2–3 | Restore guest inputs and run the second program again. Retain the observations only in JSON. |
+| Reused | 4–13 | Restore guest inputs and run with the second program’s prepared code. |
+
+Each admission includes input setup and lazy preparation during execution.
+Discarding the first instance happens outside the timer. Ragnaröx can
+reuse its backing storage, while PolkaVM constructs a new instance.
+Process-first excludes executable launch and fixture I/O. It can include
+first-touch faults and does not guarantee cold OS or hardware caches.
+
+For each window, take the median wall time in each process, then the
+median of the six results per engine. Ratios divide unrounded Ragnaröx
+time by PolkaVM time. A value of 2× means Ragnaröx took twice as long.
 Compare within one job. Scheduling, clock resolution and runner hardware
 can distort small differences, particularly for sub-microsecond calls.
 
@@ -95,17 +114,24 @@ Ragnarok itself is never built or measured.
   tick after 1,320 warmup ticks separately. The last video output must
   match the upstream 640 × 400 frame, ignoring the unused X channel.
 
-A separate untimed PolkaVM instance provides the input and result snapshots.
-The timed instances run sequentially in one process, alternating first
-position across 13 pairs per case. One cold pair and two additional warmups
-precede ten reused pairs. Treat the single cold observations as indicative.
-Cold admission starts from the extracted JAM wire for Ragnaröx and the
-in-memory module for PolkaVM. Both restore initial state inside the timer.
+A separate `guests prepare` process uses PolkaVM to produce the initial
+state and expected result of each workload once. The parent regenerates
+the files for each build and checks their SHA-256 digests before and after
+measurement. Files remain in the local build directory. Each
+`guests sample ENGINE CASE` child opens only its own fixture. It decodes
+the envelope without constructing a module or running either engine.
+Both engines use the same recorded inputs, registers and expected outputs.
+
+The admission boundary reflects the two APIs. Ragnaröx starts with the
+extracted JAM wire and supplied memory layout. PolkaVM starts with the
+in-memory module bytes and constructs its module and instance. Linking
+and fixture creation are outside both timers. Both restore initial state
+inside the timer.
 Both compiled guest paths use bounded RO, RW and stack regions. The
 module map, initial blob bytes and expected page headers come from the
 untimed input preparation. Ragnaröx validates the map and resets writable
-residency on every call. PolkaVM creates a fresh instance on the cold
-call and resets its memory on reuse. Both read original data and zero
+residency on every call. PolkaVM creates a fresh instance on each admission
+and resets its memory on reuse. Both read original data and zero
 padding until a write extends the resident RW prefix or stack suffix.
 The six synthetic memory cases still use dynamic pages.
 
@@ -119,8 +145,7 @@ For initialized calls each interpreter overwrites every writable page
 in address order after reset and before guest entry. Neither overwrites
 RO. The counts above exclude normal initialization and guest or host
 stores. The [runner](reference/examples/guests.rs) checks completed bytes
-for each interpreter after every timed call and logs the counts for the
-cold and first measured reused pair. The [bridge](guest.xlls) also checks
+for each interpreter after every timed call. The [bridge](guest.xlls) also checks
 the page order and permissions against the module map. Final comparisons
 include all mapped bytes, including untouched data and stack padding.
 
@@ -150,7 +175,7 @@ and comparisons are untimed. The report uses `rx` and `polkavm` as the engine ke
 in both the synthetic and compiled guest rounds. The top-level `polkavm`
 field identifies the pinned source revision.
 
-Read cold and reused results separately for each architecture. Ratios above
+Read all three windows separately for each architecture. Ratios above
 1 help identify where to investigate invocation costs. Repeat measurements
 when differences are small or results vary across runs.
 
@@ -199,16 +224,11 @@ After inspection, [memory_diagnostics.py](memory_diagnostics.py) writes
 `diagnostics/memory.json`, `micro.txt` and `SHA256SUMS` separately. The JSON
 binds the runs to the adjacent `offsets.json` by SHA256 and records
 the guest executable, synthetic object, diagnostic link, source and fixture
-hashes. Each process contributes sample 0 for cold and the median of samples
-3 through 12 for reuse. The summary takes medians across 16 processes per
-engine and case. Raw samples retain wall and process CPU nanoseconds.
+hashes. Each case uses the ordinary three windows across 16 paired rounds.
+Raw samples retain wall and process CPU nanoseconds.
 
-- Each fresh `guests` process runs the original two minimal cases
-  and both memset sizes in order. Ragnaröx goes first on sample 0. The
-  parent validates all 104 checked rows through `memset-100000`, then sends
-  SIGTERM and waits for that exit. Later workloads are outside this sample.
-  Cold includes admission after the prefix. It does not imply cold hardware
-  caches or isolate scheduler, frequency or page effects.
+- The two Minimal cases and both memset sizes use the original guest link
+  and checked fixture hashes. Each child measures one engine and one case.
 - A separate locked build uses unchanged `perf.rs`, the measured
   `perf.o` and a generated fixture. Each paired round alternates which
   engine runs first. The same shuffled cases use 1, 100, 1000 or 4000
@@ -241,7 +261,7 @@ reported ISA requirements for xllc, Clang-selected startup objects,
 bridges and final links. A higher ELF requirement leaves the measurement
 in the report and limits portability conclusions.
 
-Read cold and reused windows separately. The two baseline ratios divide
+Read all three windows separately. The two baseline ratios divide
 each interpreter’s time by its own x86-64 time. The paired ratio divides
 Ragnaröx time by PolkaVM time at the same level. Sequential measurement
 can introduce variation. The explicit levels replace the ordinary v3 selection for this comparison.
@@ -262,9 +282,8 @@ Matching level numbers across compilers do not imply identical code.
 Each architecture artifact contains a summary and separate `O2/results.json`
 and `O3/results.json` files with tool versions, build evidence and raw
 samples for both interpreters. The table divides Ragnaröx elapsed time
-at O3 by elapsed time at O2 using the usual cold and reused windows.
-Runner load can change between passes. Each compiled guest has only one
-cold sample per level. There is no timing threshold.
+at O3 by elapsed time at O2 using the same three windows and six paired
+rounds. Runner load can change between passes. There is no timing threshold.
 
 ## Manual DOOM initialization comparison
 
@@ -328,7 +347,7 @@ gets its own runner. Compare variants within one job. Each job
 stages the PVM and codecs from `7edad9300ee3eb8414bafd52db0f21fc8c11391a`
 and the measured revision under `build/`. All variants use the current
 drivers, xllc, vendor inputs, fixtures and locked release PolkaVM. The job
-checks vendor and reference sources against the baseline. The pairs arm
+checks vendor inputs and pinned reference dependencies against the baseline. The pairs arm
 uses the project default `-Dpvm_fusion` for the measured objects,
 companion expansions and dispatch probes. Both the baseline and the
 current control omit the define. Only the pairs arm contains the 22
@@ -339,13 +358,11 @@ cover four widths on dynamic pages and standard regions.
 The first pass measures baseline, current and pairs. The second runs the
 same binaries in reverse variant order, verifying executable hashes.
 Each variant includes a separate PolkaVM measurement in both passes.
-Synthetic results aggregate twelve processes per engine. Compiled guests
-aggregate two processes with both engines per process. Each process
-contributes its first call to cold and the median of calls 4–13 to reuse.
-Take medians across processes. Cold includes admission, guest reset and
-execution, including lazy preparation. Reuse retains prepared code and
-restores guest inputs. Read raw samples in each variant's results.json.
-The first six synthetic rounds and first compiled round are pass one.
+Each workload aggregates twelve processes per engine across the two
+passes. The first six paired rounds are pass one. The second pass
+reverses engine order as well as variant order. Both passes use the
+same three windows and the same compiled guest fixture files.
+Read raw samples in each variant's results.json.
 The revision field names the driver checkout. The interpreter_revision
 field names the source archive. Object text measures the whole bridge
 including the interpreter. Linked text also includes the Rust driver and
@@ -373,6 +390,6 @@ entry and one per indexed pair. These internal transfers still execute
 the original load handler. Replay older reports with the scripts at
 their recorded revision.
 
-Evaluate preparation cost, text growth, cold and reused results
+Evaluate preparation cost, text growth and all three timing windows
 on both architectures together. The comparison does not select families or
 change the separate timing goal in #85.

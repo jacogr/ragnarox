@@ -174,19 +174,36 @@ fn cpu_ns() -> u64 {
 
 // Run one engine per process and print only fully checked observations.
 fn main() {
-    let engine = std::env::args().nth(1).unwrap();
+    // Historical diagnostics pass only the engine and process the whole fixture.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (engine, selected) = match args.as_slice() {
+        [engine] => (engine, None),
+        [mode, engine, case] if mode == "sample" => (engine, Some(case.as_str())),
+        _ => panic!("expected ENGINE or sample ENGINE CASE"),
+    };
     assert!(matches!(engine.as_str(), "rx" | "polkavm"));
     let rx = engine == "rx";
     let cases: Vec<_> = include_str!("micro.txt")
         .lines()
         .filter(|l| !l.starts_with('#'))
+        .filter(|line| selected.is_none() || line.split_whitespace().next() == selected)
         .map(parse)
         .collect();
+    // A timed child must have exactly one workload and no previous engine calls.
+    if selected.is_some() {
+        assert_eq!(cases.len(), 1);
+    }
+    let calls = if selected.is_some() { 14 } else { 13 };
     // Keep wire buffers live across the entire process and isolate each program.
     for c in &cases {
         let mut vm = None;
-        // Reuse admission after the cold call while restoring guest state every time.
-        for sample in 0..13 {
+        // The second admission follows a checked process-first invocation.
+        for sample in 0..calls {
+            let admit = sample == 0 || (selected.is_some() && sample == 1);
+            // Drop prior state outside the timed interval, before allocating a new instance.
+            if admit {
+                vm = None;
+            }
             let mut out = [0; 15];
             let cpu = cpu_ns();
             let start = Instant::now();
@@ -195,8 +212,8 @@ fn main() {
                 // SAFETY: single thread. The wire stays live through the last check.
                 // All buffers below are disjoint, fixed-size and valid for each call.
                 unsafe {
-                    // Validate the borrowed wire only on the cold path.
-                    if sample == 0 {
+                    // Validate the borrowed wire on both admissions.
+                    if admit {
                         assert_eq!(rx_perf_prepare(c.wire.as_ptr(), c.wire.len() as u64), 0);
                     }
                     assert_eq!(
@@ -212,7 +229,7 @@ fn main() {
                 }
             } else {
                 // Retain the PolkaVM instance and its lowered code for subsequent calls.
-                if sample == 0 {
+                if admit {
                     vm = Some(prepare(c));
                 }
                 invoke(vm.as_mut().unwrap(), c, &mut out);

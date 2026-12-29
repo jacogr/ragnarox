@@ -58,6 +58,14 @@ def replace(path, old, new, count=1):
     path.write_text(source.replace(old, new))
 
 
+def drivers(here):
+    """Fingerprint the shared timing drivers before applying any probe edits."""
+    examples = here / "reference/examples"
+    files = [examples / "perf.rs", examples / "guests.rs"]
+    files.extend(sorted(path for path in (examples / "guests").rglob("*") if path.is_file()))
+    return {str(path.relative_to(examples)): linked.digest(path) for path in files}
+
+
 def stage(folder, arm, revision):
     """Use immutable interpreter sources and the common locked measurement drivers."""
     folder.mkdir()
@@ -100,7 +108,8 @@ def instrument(folder):
     # Replay admission and one retained invocation for each input.
     for _, example in BRIDGES:
         source = here / f"reference/examples/{example}.rs"
-        replace(source, "for sample in 0..13", "for sample in 0..2")
+        limit = "13" if example == "guests" else "calls"
+        replace(source, f"for sample in 0..{limit}", "for sample in 0..2")
         # Keep the independent expected state and the original post-call checks.
         if example == "guests":
             replace(source, "for rx in [sample % 2 == 0, sample % 2 != 0]", "for rx in [true]")
@@ -219,6 +228,7 @@ def first(folder, revision):
         sys.stderr.write(run.stderr)
         run.check_returncode()
     data = json.loads((folder / "results.json").read_text())
+    data["drivers"] = drivers(folder / bench.HERE)
     data["variant"] = folder.name
     data["passes"] = [list(ARMS), list(reversed(ARMS))]
     data["interpreter_revision"] = revision
@@ -238,24 +248,40 @@ def first(folder, revision):
 
 def mirror(folder, data):
     """Repeat the measured links in reverse variant order, without rebuilding."""
+    # Detect driver changes before reusing the measured links.
+    if drivers(folder / bench.HERE) != data["drivers"]:
+        raise ValueError("changed drivers before second pass")
     # Verify both saved executables before starting the return pass.
     for stem, example in BRIDGES:
         binary = folder / example if example == "perf" else folder / "guest-driver"
         # Changing even one link breaks the matched comparison.
         if linked.digest(binary) != data["size"][stem]["binary_sha256"]:
             raise ValueError(f"{example} changed before second pass")
-    # Reverse the synthetic starting engine while retaining equal first positions.
-    for i in range(bench.ROUNDS):
-        order = ["polkavm", "rx"] if i % 2 == 0 else ["rx", "polkavm"]
-        data["rounds"].append({e: bench.measure(folder / "perf", e, data["cases"]) for e in order})
-    lines = subprocess.check_output([folder / "guest-driver"], cwd=folder / "guests",
-                                    text=True, timeout=3300).splitlines()
-    data["guests"]["rounds"].append(guests.parse(lines))
+    cwd = folder / "guests"
+    compiled = data["guests"]
+
+    def check_fixtures():
+        """Bind both passes to the same generated guest snapshots."""
+        # Reject any replacement, including a change during the second series.
+        for case in guests.CASES:
+            # Each independent process must see the exact snapshot prepared for this arm.
+            if linked.digest(cwd / f"{case}.fixture") != compiled["fixtures"][case]:
+                raise ValueError(f"{case} changed between passes")
+
+    check_fixtures()
+    # Reverse first-engine placement in both groups using the saved links.
+    for binary, group, directory in ((folder / "perf", data, None),
+                                     (folder / "guest-driver", compiled, cwd)):
+        back = bench.series(binary, group["cases"], cwd=directory, reverse=True)
+        group["rounds"].extend(back["rounds"])
+        group["order"].extend(back["order"])
+    check_fixtures()
 
 
 def validate(arms):
     """Require matching drivers, inputs, CPU, samples and compiler settings."""
     first_pass = arms["baseline"]
+    expected_drivers = drivers(bench.HERE)
     keys = ("revision", "arch", "cpu", "os", "run_id", "attempt", "compiler", "cargo",
             "rust", "target", "lock", "polkavm", "fixture", "cases")
     target = bench.target_info(bench.X86_TARGET) if first_pass["arch"] == "x86_64" else None
@@ -285,26 +311,30 @@ def validate(arms):
         if data["pvm_fusion"] is not (arm == "pairs"):
             raise ValueError("unexpected fusion setting")
         # Do not combine reports from older execution contracts.
-        if data["schema"] != bench.SCHEMA:
-            raise ValueError("unexpected benchmark schema")
+        bench.validate_protocol(data)
         # Cross-run or cross-toolchain results cannot form a matched ratio.
         if any(data.get(k) != first_pass.get(k) for k in keys):
             raise ValueError("different comparison inputs")
-        # Check every guest asset and the order used to assign its samples.
-        if data["guests"]["assets"] != {**guests.BLOBS, **guests.DOOM} or data["guests"]["cases"] != guests.CASES:
+        # Only the interpreter sources and fusion selection vary between arms.
+        if data["drivers"] != expected_drivers:
+            raise ValueError("different measurement drivers")
+        compiled = data["guests"]
+        # Asset hashes alone cannot detect different generated admission snapshots.
+        if compiled["assets"] != {**guests.BLOBS, **guests.DOOM} or compiled["cases"] != guests.CASES:
             raise ValueError("different guest inputs")
-        # Both groups need two complete passes at their own process counts.
-        for group, n in ((data, 2 * bench.ROUNDS), (data["guests"], 2)):
-            if len(group["rounds"]) != n or len(set(group["cases"])) != 11:
-                raise ValueError("incomplete matrix")
-            # Each process round contributes measurements from both engines.
-            for row in group["rounds"]:
-                if set(row) != {"rx", "polkavm"}:
-                    raise ValueError("missing engine")
-                # Require admission, two warmups and ten reuse calls for every case.
-                for samples in row.values():
-                    if list(samples) != group["cases"] or any(len(s) != 13 for s in samples.values()):
-                        raise ValueError("incomplete sample series")
+        fixtures = compiled["fixtures"]
+        # Every case must carry the same SHA256 across all three builds.
+        if (set(fixtures) != set(guests.CASES) or fixtures != first_pass["guests"]["fixtures"]
+                or any(not re.fullmatch("[0-9a-f]{64}", digest) for digest in fixtures.values())):
+            raise ValueError("different guest fixtures")
+        # Each case runs in a separate process for each engine in both passes.
+        for group in (data, compiled):
+            rounds, order = group["rounds"], group["order"]
+            n = bench.ROUNDS
+            # Validate both halves with the ordinary clock, sample and balance checks.
+            bench.validate(dict(cases=group["cases"], rounds=rounds[:n], order=order[:n]))
+            # With six alternating rounds, read the return pass backwards for the same validator.
+            bench.validate(dict(cases=group["cases"], rounds=rounds[n:][::-1], order=order[n:][::-1]))
     clang, = {v["version"] for d in arms.values() for v in d["bridges"].values()}
     return clang.splitlines()[0]
 
@@ -340,8 +370,8 @@ def summary(arms):
     if "target" in base:
         lines.extend([bench.target_label(base["target"]), ""])
     lines.extend(["All arms use shared dispatch. Pass order is baseline, current, pairs, pairs, current, baseline. Only pairs uses `-Dpvm_fusion`.",
-                  "Synthetic cases have 12 processes per engine per variant. Compiled guests have two.",
-                  "Each process contributes one cold call and the median of calls 4–13 for reuse.",
+                  "Each case has 12 processes per engine per variant. The second pass reverses engine order.",
+                  "Each process contributes its first call, fresh admission on call 2 and the median of calls 5–14 for reuse.",
                   "Times are median elapsed microseconds. P/C divides pairs by current.",
                   "Each PolkaVM column belongs to the preceding Ragnaröx variant.", "",
                   "| Bridge | Variant | Object text bytes | Linked text bytes |",
@@ -368,10 +398,10 @@ def summary(arms):
         lines.extend(["", f"### {title}", "",
                       "| Case | Window | Baseline | PolkaVM | Current | PolkaVM | Pairs | PolkaVM | P/C |",
                       "|---|---|---:|---:|---:|---:|---:|---:|---:|"])
-        # Preserve the fixture order in both windows.
+        # Preserve the fixture order across all three windows.
         for case in groups[0]["cases"]:
             # Exclude both warmups from the reuse median.
-            for name, window in (("Cold", slice(0, 1)), ("Reuse", slice(3, 13))):
+            for name, window in bench.WINDOWS:
                 times = [bench.elapsed(g, e, case, window) for g in groups for e in ("rx", "polkavm")]
                 row = [case, name, *(f"{v/1000:.3f}" for v in times), f"{times[4]/times[2]:.3f}×"]
                 lines.append("| " + " | ".join(row) + " |")
@@ -401,15 +431,19 @@ def main():
     """Collect all timings before adding diagnostics to the temporary sources."""
     revision = bench.output("git", "rev-parse", "HEAD")
     subprocess.run(["git", "merge-base", "--is-ancestor", BASE, revision], check=True)
+    # Only the shared measurement drivers may differ from the frozen reference.
     subprocess.run(["git", "diff", "--exit-code", "--quiet", BASE, revision, "--",
-                    "vendor", "verification/pvm/reference"], check=True)
+                    "vendor", "verification/pvm/reference",
+                    ":(exclude)verification/pvm/reference/examples/perf.rs",
+                    ":(exclude)verification/pvm/reference/examples/guests.rs",
+                    ":(exclude)verification/pvm/reference/examples/guests/**"], check=True)
     # The timing and probe builds must receive exactly the same Rust target.
     if os.getenv("RUSTFLAGS") or "CARGO_ENCODED_RUSTFLAGS" in os.environ:
         raise ValueError("unexpected external Rust flags")
     OUT.mkdir(parents=True)
     (OUT / "target").mkdir()
     arms = {}
-    # Start with the frozen source and end the first pass with the default build.
+    # Measure the frozen source, default build and opt-in build in order.
     for arm in ARMS:
         commit = BASE if arm == "baseline" else revision
         folder = OUT / arm

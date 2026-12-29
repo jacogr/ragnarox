@@ -53,7 +53,8 @@ def instrument(tmp):
 def build(tmp, example):
     """Retain the original oracles, replacing timing output only in the scratch tree."""
     path = tmp / f"reference/examples/{example}.rs"
-    text = replace(path.read_text(), "for sample in 0..13", "for sample in 0..1")
+    loop = "for sample in 0..13" if example == "guests" else "for sample in 0..calls"
+    text = replace(path.read_text(), loop, "for sample in 0..1")
     source = "perf"
     imports = ["-I", f"rx-pvm={tmp}/pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
     features = []
