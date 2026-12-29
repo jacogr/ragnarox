@@ -1469,8 +1469,8 @@ define private i1 @check.logic(%Program %p, i32 %width) {
 	&try @check.extract(%unrelated, 1)
 }
 
-; Both a shifted value and a low bit can feed the add of an indexed load.
-define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
+; Each producer writes one to r2. Check which start claims the shared add.
+define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped, i1 %claimed) {
 	~s: ptr(%Prepared) = @pairs.owner
 	@prepared.init(~s[0], %p)
 	~pages: [1 x %Page]
@@ -1490,9 +1490,9 @@ define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
 	~retry/gas = 0
 	&try @compare.readonly(%p, ~retry, ~mapped)
 	&try @compare.readonly(%p, ~m, ~mapped)
-	&try @check.width(~m, ~mapped, 1, 1)
+	&try @check.width(~m, ~mapped, 1, &(select i1 %claimed, i32 2, i32 1))
 	~m/regs[2] = 1
-	&ret @check.width(~m, ~mapped, 2, 2)
+	&ret @check.width(~m, ~mapped, 2, &(select i1 %claimed, i32 1, i32 2))
 }
 
 &test "the indexed load retains priority over a preceding shift or low bit" {
@@ -1501,9 +1501,26 @@ define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
 	&try @memory.map(~ram, 65536, &Access::Write)
 	%x = &try @memory.store(~ram, 65536, 8, 77)
 	%shift = &try @program.validate(&s"\00\00\0B\98\12\20\C8\32\02\82\24\00\32\00\49\02")
-	&try @check.index.priority(%shift, ~ram)
+	&try @check.index.priority(%shift, ~ram, false)
 	%bit = &try @program.validate(&s"\00\00\0B\84\12\01\BE\23\02\82\24\00\32\00\49\02")
-	&try @check.index.priority(%bit, ~ram)
+	&try @check.index.priority(%bit, ~ram, false)
+}
+
+&test "literal and multiply producers claim the add before a following indexed load" {
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 1)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	%x = &try @memory.store(~ram, 65536, 8, 77)
+	; Disabled producers leave the add available to the default indexed rule.
+	~literal: i1 = false
+	~multiply: i1 = false
+	&cfg(define = "pvm_fusion_literal_alu") { ~literal = true }
+	&cfg(define = "pvm_fusion_mul_add") { ~multiply = true }
+	%one = &try @program.validate(&s"\00\00\0B\33\02\01\C8\32\02\82\24\00\32\00\49\02")
+	&try @check.index.priority(%one, ~ram, ~literal)
+	; Squaring the low word of r1 produces one before the word sum.
+	%product = &try @program.validate(&s"\00\00\0B\C0\11\02\BE\32\02\82\24\00\32\00\49\02")
+	&try @check.index.priority(%product, ~ram, ~multiply)
 }
 
 &test "word loads extend independently across page splits and backend changes" {
