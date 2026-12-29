@@ -3,6 +3,7 @@
 
 """Manual Linux x86-64-v3 experiment on the placement of prepared dispatch."""
 
+import argparse
 from itertools import combinations
 import json
 import os
@@ -18,8 +19,9 @@ import lazy_map as maps
 import linked
 from doom_init import LLVM, symbols
 
-OUT = bench.OUT.with_name("placement")
 ARMS = ("default", "nop", "early", "direct-next")
+ALIGN = {"padded": 1, "align16": 16, "align32": 32}
+MODES = {"placement": ARMS, "alignment": ("default", *ALIGN)}
 EXCLUDED = {"thread.div.u.word", "thread.div.s.word", "thread.div.u", "thread.div.s",
             "thread.rem.u", "thread.rem.s"}
 # Read-only signatures for the emitted compare, short jump, loads and indirect jump.
@@ -27,6 +29,21 @@ GUARD = bytes.fromhex("48 39 b7 c8 00 00 00 76 0d")
 TAIL = bytes.fromhex("48 8b 87 d0 00 00 00 48 8b 04 f0 ff e0")
 NOP = bytes.fromhex("66 0f 1f 84 00 00 00 00 00")
 WINDOW = {"default": GUARD + TAIL, "nop": NOP + TAIL, "early": TAIL + NOP}
+
+# A short jbe must skip both loads, the jump and all 32 bytes of padding.
+CHECKED = GUARD[:-1] + bytes([len(TAIL) + 32]) + TAIL[:-2]
+# LLVM .nops with a nine-byte limit emits full NOPs followed by a remainder.
+REMAINDER = tuple(bytes.fromhex(x) for x in (
+    "", "90", "6690", "0f1f00", "0f1f4000", "0f1f440000", "660f1f440000", "0f1f8000000000", "0f1f840000000000"))
+
+
+def padded(before):
+    """Expected bytes for a checked dispatch with padding around the jump alone."""
+    def nops(count):
+        """Check the exact assembler encoding, including partial NOPs."""
+        return NOP * (count // 9) + REMAINDER[count % 9]
+
+    return CHECKED + nops(before) + TAIL[-2:] + nops(32 - before)
 
 
 def sites():
@@ -40,8 +57,8 @@ def sites():
     return sorted(names - EXCLUDED)
 
 
-def control(assembly, names, early):
-    """Replace only the guard in compiler-emitted assembly, leaving labels intact."""
+def control(assembly, names, early=False, *, padding=None):
+    """Edit compiler-emitted assembly only, leaving labels and both loads intact."""
     lines = assembly.splitlines(keepends=True)
     labels = {line.partition(":")[0]: i for i, line in enumerate(lines) if line.startswith(".Lthread.")}
     # Retain exact instruction boundaries and reject labels or directives inside a window.
@@ -57,19 +74,27 @@ def control(assembly, names, early):
                 or target[1] != branch[1][4:] + ":" or load[1] != "movq 208(%rdi), %rax"
                 or index[1] != "movq (%rax,%rsi,8), %rax" or jump[1] != "jmpq *%rax"):
             raise ValueError(f"unexpected guard in {name}")
+        # Split a fixed budget around just the indirect jump, before the guard target.
+        if padding is not None:
+            before = padding[name]
+            prefix = f"\t.nops {before}, 9\n" if before else ""
+            lines[jump[0]] = prefix + lines[jump[0]] + f"\t.nops {32 - before}, 9\n"
+            continue
         lines[cmp[0]] = lines[branch[0]] = ""
         lines[jump[0] if early else cmp[0]] += "\t.nops 9\n"
     return "".join(lines)
 
 
-def verify(reference, actual, offsets, arm):
+def verify(reference, actual, offsets, arm, *, padding=None):
     """Compare every text byte and check both the opcode and position of each tail."""
     cursor = 0
     # Walk in address order so gaps, adjacent functions and the suffix are checked too.
     for at in sorted(offsets):
-        end = at + len(WINDOW["default"])
+        original = WINDOW["default"] if padding is None else padded(0)
+        expected = WINDOW[arm] if padding is None else padded(padding[at])
+        end = at + len(original)
         if (at < cursor or reference[cursor:at] != actual[cursor:at]
-                or reference[at:end] != WINDOW["default"] or actual[at:end] != WINDOW[arm]):
+                or reference[at:end] != original or actual[at:end] != expected):
             raise ValueError(f"unexpected {arm} text at or before {at:#x}")
         cursor = end
     # Reject any extra code after the last handler.
@@ -86,8 +111,8 @@ def layout(driver, source, local):
     return base, vma
 
 
-def controls(source, example, compiler, env, out):
-    """Assemble two controls and verify their objects and final linked text."""
+def controls(source, example, compiler, env, out, mode="placement"):
+    """Assemble the requested controls and verify their objects and final linked text."""
     names = sites()
     original = out / f"default-{source}"
     asm = original.with_suffix(".s")
@@ -120,6 +145,9 @@ def controls(source, example, compiler, env, out):
         offsets.append(at)
         tail = base + at + len(TAIL) - 2
         addresses[name] = dict(entry=base + start, default=tail + len(GUARD), nop=tail + len(NOP), early=tail)
+    # The alignment experiment retains the guard and derives offsets after linking.
+    if mode == "alignment":
+        return align_controls(source, example, clang, asm.read_text(), addresses, env, out)
     builds = {}
     # The assembler writes fresh objects. Never edit a driver or object in place.
     for arm in ("nop", "early"):
@@ -137,25 +165,161 @@ def controls(source, example, compiler, env, out):
     return builds, addresses
 
 
-def schedule():
+def align_controls(source, example, clang, assembly, original, env, out):
+    """Link the padded control first, then use its actual addresses to split the NOPs."""
+    builds, rows = {}, {}
+    # Only the first link can change handler placement relative to the ordinary build.
+    for arm, boundary in ALIGN.items():
+        dest = out / f"{arm}-{source}"
+        path, obj = dest.with_suffix(".s"), dest.with_suffix(".o")
+        splits = {name: (-rows[name]["padded"]) % boundary if rows else 0 for name in original}
+        path.write_text(control(assembly, original, padding=splits))
+        named = out / "named.o"
+        subprocess.run([*clang, "-Wa,-L", path, "-o", named], check=True)
+        subprocess.run([*clang, path, "-o", obj], check=True)
+        local = symbols(named)
+        code = linked.text_section(obj, out)
+        # Bind private handler offsets to the exact code linked into the driver.
+        if code != linked.text_section(named, out):
+            raise ValueError(f"{arm} symbol companion differs")
+        maps.link(dest, example, env, out)
+        base, vma = layout(dest, source, local)
+        text = linked.text_section(dest, out)
+        offsets = {}
+        # Check each entry and the complete checked tail at its final virtual address.
+        for name, before in splits.items():
+            start, size = local[".L" + name]
+            entry = base + start
+            body = code[start:start + size]
+            window = padded(before)
+            if (body.count(window) != 1 or text[entry - vma:entry - vma + size] != body
+                    or start < local[f"rx_{source}_prepare"][0] or start + size > local["bits.at"][0]):
+                raise ValueError(f"{arm} unexpected checked handler {name}")
+            at = start + body.index(window)
+            guard = base + at
+            jump = guard + len(CHECKED) + before
+            offsets[at] = before
+            # Keep the original entry and jump for the normal comparison.
+            if arm == "padded":
+                rows[name] = dict(default_entry=original[name]["entry"], default=original[name]["default"],
+                                  entry=entry, guard=guard, loads=[guard + len(GUARD), guard + len(GUARD) + 7],
+                                  padding={})
+            row = rows[name]
+            # A shifted entry or guard would also move the two fixed loads.
+            if (entry, guard) != (row["entry"], row["guard"]) or jump % boundary:
+                raise ValueError(f"{arm} changed placement for {name}")
+            row[arm] = jump
+            row["padding"][arm] = [before, 32 - before]
+        # Check the whole object and linked text outside the exact padding windows.
+        if arm == "padded":
+            reference = code, text, base, vma
+        if reference[2:] != (base, vma) or len(offsets) != 76:
+            raise ValueError("inconsistent padded layout")
+        verify(reference[0], code, offsets, arm, padding=offsets)
+        linked_offsets = {base + at - vma: n for at, n in offsets.items()}
+        verify(reference[1], text, linked_offsets, arm, padding=linked_offsets)
+        builds[arm] = dict(assembly=maps.digest(path), object=maps.digest(obj), binary=maps.digest(dest))
+    return builds, rows
+
+
+def schedule(arms=ARMS):
     """Two Williams squares balance positions and every ordered pair of neighbours."""
-    return [[ARMS[(i + shift) % 4] for i in (0, 1, 3, 2)] for shift in range(8)]
+    return [[arms[(i + shift) % 4] for i in (0, 1, 3, 2)] for shift in range(8)]
+
+
+def validate_addresses(rows, mode):
+    """Check address relationships on replay, including both sides of each NOP split."""
+    # Require one entry per handler in the current revision.
+    if set(rows) != set(sites()) or len({r["entry"] for r in rows.values()}) != 76:
+        raise ValueError("unexpected handler set")
+    # Validate each recorded handler before reporting timing ratios.
+    for row in rows.values():
+        entry = row["entry"]
+        # Dispatch callbacks retain their original 16-byte entry alignment.
+        if entry <= 0 or entry % 16:
+            raise ValueError("invalid handler entry")
+        # The earlier jump must move by the entire nine-byte guard.
+        if mode == "placement":
+            if row["early"] <= entry or row["nop"] != row["default"] or row["early"] + 9 != row["default"]:
+                raise ValueError("invalid original placement")
+            continue
+        guard = row["guard"]
+        # The fixed prefix ends immediately before the unshifted jump.
+        if (row["default_entry"] <= 0 or row["default_entry"] % 16 or guard <= entry
+                or row["default"] - row["default_entry"] != row["padded"] - entry
+                or row["loads"] != [guard + len(GUARD), guard + len(GUARD) + 7]
+                or row["padded"] != guard + len(CHECKED) or set(row["padding"]) != set(ALIGN)):
+            raise ValueError("invalid checked dispatch")
+        # Only the minimum forward displacement satisfies this experiment.
+        for arm, boundary in ALIGN.items():
+            before = -row["padded"] % boundary
+            if row[arm] != row["padded"] + before or row["padding"][arm] != [before, 32 - before]:
+                raise ValueError(f"invalid {arm} split")
+
+
+def metadata(data):
+    """Bind the schedule to the recorded host, compiler flags, fixtures and controls."""
+    # Reports from the original placement workflow had no mode field.
+    mode = data.get("mode", "placement")
+    drivers = {src for src, _ in maps.DRIVERS}
+    builds = data.get("builds", {})
+    if (mode not in MODES or data.get("os") != "Linux" or data.get("arch") != "x86_64"
+            or data.get("isa") != bench.X86_TARGET or data.get("rustflags") != f"-C target-cpu={bench.X86_TARGET}"
+            or data.get("pvm_fusion") is not False or data.get("excluded") != sorted(EXCLUDED)
+            or set(builds) != set(MODES[mode]) or any(set(b) != drivers for b in builds.values())
+            or set(data.get("addresses", {})) != drivers or data.get("fixture") != maps.digest(bench.FIXTURE)
+            or set(data.get("fixtures", {})) != set(guests.CASES)
+            or any(not re.fullmatch("[0-9a-f]{64}", h) for h in data["fixtures"].values())):
+        raise ValueError("unexpected dispatch metadata")
+    # Require four distinct measured links for each bridge and checked compiler arguments.
+    for src in drivers:
+        validate_addresses(data["addresses"][src], mode)
+        # Only the generated controls have assembly digests.
+        for key in ("object", "binary", "assembly"):
+            arms = MODES[mode] if key != "assembly" else (("nop", "early") if mode == "placement" else ALIGN)
+            hashes = {builds[a][src].get(key, "") for a in arms}
+            if len(hashes) != len(arms) or any(not re.fullmatch("[0-9a-f]{64}", h) for h in hashes):
+                raise ValueError(f"unexpected {src} {key} identities")
+        args = builds["default"][src]["compiler"]
+        # Keep the checked control unfused and at the native benchmark target.
+        if (any(opt.startswith("-D") for opt in args["xllc"])
+                or [x for x in args["clang"] if x.startswith(("-O", "-m"))] !=
+                ["-O3", "-march=x86-64-v3", "-mtune=generic"]):
+            raise ValueError("unexpected default build")
+    # The original experiment also includes an independently compiled direct arm.
+    if mode == "placement":
+        _, variants = maps.EXPERIMENTS["direct-next"]
+        maps.check_builds({a: builds[a] for a in variants}, variants, False)
+    return mode
 
 
 def summary(data):
     """Derive all six contrasts from the same eight rounds and retain paired wins."""
     bench.validate_protocol(data)
+    mode = metadata(data)
+    arms = MODES[mode]
     cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
     # Verify both manifests and the exact schedule before calculating ratios.
     for source, expected in (("perf", cases), ("guest", guests.CASES)):
-        bench.validate_ordered(data[source], schedule())
+        bench.validate_ordered(data[source], schedule(arms))
         if data[source]["cases"] != expected:
             raise ValueError(f"unexpected {source} workloads")
-    lines = ["## Ragnaröx dispatch placement", "", f"{data['revision']} · {data['cpu']} · x86-64-v3",
-             "", "76 guarded sites in each placement control. Direct-next covers all 82 sites.",
-             "Median wall µs, second/first ratio and rounds with a faster second arm. Lower ratios are faster."]
+    lines = [f"## Ragnaröx dispatch {mode}", "", f"{data['revision']} · {data['cpu']} · x86-64-v3", ""]
+    # Describe the original controls separately from the checked padding experiment.
+    if mode == "placement":
+        lines.append("76 guarded sites in each placement control. Direct-next covers all 82 sites.")
+    else:
+        lines.extend(["76 sites per bridge, 32 NOP bytes per site. Totals below count bytes before and after the jump.",
+                      "", "| Bridge | Arm | Before | After | Zero bytes before |", "| --- | --- | ---: | ---: | ---: |"])
+        # Sum the static byte counts for each independently linked driver.
+        for src, rows in data["addresses"].items():
+            for arm in ALIGN:
+                before = [r["padding"][arm][0] for r in rows.values()]
+                lines.append(f"| {src} | {arm} | {sum(before)} | {32 * len(rows) - sum(before)} | {before.count(0)} |")
+        lines.append("")
+    lines.append("Median wall µs, second/first ratio and rounds with a faster second arm. Lower ratios are faster.")
     # Pair observations within each case and round without timing another process.
-    for first, second in combinations(ARMS, 2):
+    for first, second in combinations(arms, 2):
         lines.extend(["", f"### {first} → {second}", "", "| Case | Process-first | Fresh admission | Reused |",
                       "| --- | ---: | ---: | ---: |"])
         ratios = [[] for _ in bench.WINDOWS]
@@ -176,50 +340,61 @@ def summary(data):
 
 def main():
     """Build on native Linux, check both links, then sample the common inputs."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=MODES, default="placement")
+    mode = parser.parse_args().mode
+    arms = MODES[mode]
+    out = bench.OUT.with_name(mode)
     # Require the same clean host and ISA as the native comparison workflow.
     if platform.system() != "Linux" or platform.machine() != "x86_64" or bench.output("git", "status", "--porcelain"):
         raise ValueError("expected a clean native Linux x86-64 checkout")
-    OUT.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     # A failed run must leave no stale reports.
     for name in ("summary.md", "results.json"):
-        (OUT / name).unlink(missing_ok=True)
+        (out / name).unlink(missing_ok=True)
     revision = bench.output("git", "rev-parse", "HEAD")
-    cargo = OUT.parent.resolve() / "cargo-home"
+    cargo = out.parent.resolve() / "cargo-home"
     env = dict(os.environ, XLLC="build/xllc", PVM_FUSION="0", RX_BENCH_ISA=bench.X86_TARGET, RX_BENCH_OPT="O3",
-               CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(OUT.resolve() / "target"),
+               CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(out.resolve() / "target"),
                RUSTFLAGS=f"-C target-cpu={bench.X86_TARGET}")
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     _, variants = maps.EXPERIMENTS["direct-next"]
-    builds = {arm: {src: maps.build(arm, src, ex, env, OUT, flags) for src, ex in maps.DRIVERS}
+    # All three alignment controls derive from the unfused checked build.
+    if mode == "alignment":
+        variants = {"default": ()}
+    builds = {arm: {src: maps.build(arm, src, ex, env, out, flags) for src, ex in maps.DRIVERS}
               for arm, flags in variants.items()}
-    maps.check_builds(builds, variants, False)
+    # Only the original comparison builds a separate direct-next candidate.
+    if mode == "placement":
+        maps.check_builds(builds, variants, False)
     addresses = {}
-    # Generate both placements from one ordinary assembly per driver.
+    # Generate the controls from one ordinary assembly per driver.
     for src, ex in maps.DRIVERS:
-        extra, addresses[src] = controls(src, ex, builds["default"][src]["compiler"], env, OUT)
-        # Retain hashes for both generated controls alongside the normal builds.
+        extra, addresses[src] = controls(src, ex, builds["default"][src]["compiler"], env, out, mode)
+        # Retain hashes for the generated controls alongside the normal builds.
         for arm, info in extra.items():
             builds.setdefault(arm, {})[src] = info
-    folder, paths, fixtures, cases = maps.prepare_inputs(OUT, cargo, "default")
-    data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, cpu=bench.cpu_model(),
+    folder, paths, fixtures, cases = maps.prepare_inputs(out, cargo, "default")
+    data = dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, cpu=bench.cpu_model(),
                 arch=platform.machine(), os=platform.system(), isa=bench.X86_TARGET,
                 compiler=bench.output(env["XLLC"], "--version"), rust=bench.output("rustc", "--version"),
                 rustflags=env["RUSTFLAGS"], pvm_fusion=False, builds=builds, addresses=addresses,
                 excluded=sorted(EXCLUDED), fixtures=fixtures, fixture=maps.digest(bench.FIXTURE))
+    metadata(data)
     # Time only uninstrumented drivers. Each sample checks its result.
     for src, inputs in (("perf", cases), ("guest", guests.CASES)):
-        data[src] = maps.ordered_series(src, inputs, folder, OUT, schedule())
+        data[src] = maps.ordered_series(src, inputs, folder, out, schedule(arms))
         # Verify the exact drivers after the last launch for this group.
-        for arm in ARMS:
-            if maps.digest(OUT / f"{arm}-{src}") != builds[arm][src]["binary"]:
+        for arm in arms:
+            if maps.digest(out / f"{arm}-{src}") != builds[arm][src]["binary"]:
                 raise ValueError("driver changed")
     # Keep the checked identities bound to the entire measurement.
     if (fixtures != {case: maps.digest(path) for case, path in paths.items()}
             or bench.output("git", "rev-parse", "HEAD") != revision or bench.output("git", "status", "--porcelain")):
         raise ValueError("inputs changed")
     text = summary(data)
-    (OUT / "results.json").write_text(json.dumps(data, indent=2) + "\n")
-    (OUT / "summary.md").write_text(text)
+    (out / "results.json").write_text(json.dumps(data, indent=2) + "\n")
+    (out / "summary.md").write_text(text)
 
 
 if __name__ == "__main__":

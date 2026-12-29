@@ -474,7 +474,8 @@ hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
 ## Dispatch placement
 
 Run **Compare PVM dispatch placement** manually on master for native Linux
-x86-64-v3. The four Ragnaröx builds use `-O3` with fusion off.
+x86-64-v3. Both modes use four Ragnaröx builds at `-O3` with fusion off.
+The default `placement` mode compares the following arms.
 
 | Arm | Change from default |
 | --- | --- |
@@ -503,3 +504,31 @@ the NOP. The normal direct build can also change layout elsewhere.
 The artifact contains `results.json` with raw calls, order, linked
 addresses and build identities, and `summary.md` with all three windows.
 No privileged counters or instrumentation run during sampling.
+
+### Checked jump alignment
+
+Select `alignment` in the same workflow or run
+`python3 verification/pvm/placement.py --mode alignment` after setup
+on native Linux x86-64-v3. This mode retains the bounds check and both
+handler loads at all 76 sites. It uses the same eight rounds, 22 workloads,
+three windows and six pairwise comparisons.
+
+| Arm | NOP bytes before the indirect jump | NOP bytes after the jump |
+| --- | ---: | ---: |
+| `default` | 0 | 0 |
+| `padded` | 0 | 32 |
+| `align16` | Minimum to reach a 16-byte boundary | Remainder of 32 |
+| `align32` | Minimum to reach a 32-byte boundary | Remainder of 32 |
+
+The driver links `padded` first and computes each split from the linked
+jump address. Padding follows the second load and precedes the guard
+target. The indirect jump skips the trailing NOPs. The guard skips the
+loads, jump and all 32 bytes. All three padded builds must have identical
+handler entries, guards, load addresses and surrounding object and linked
+text. The driver checks the jump opcode at its final address before timing.
+
+Compare with `padded` for the effect of shifting the jump and executing
+the leading NOPs. Compare with `default` for the overall effect including
+code growth. The `pvm-alignment` artifact records each site's addresses
+and padding split in `results.json` and totals in `summary.md`. Replay
+checks the target, build identities, layout and schedule in both modes.
