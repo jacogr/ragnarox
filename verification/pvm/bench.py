@@ -17,7 +17,10 @@ from bench_compiler import FUSION, TAIL, fusion_enabled, tail_enabled
 HERE = Path("verification/pvm")
 OUT = Path("build/verification/pvm/performance")
 SHARED = OUT.with_name("shared")
-SCHEMA = 6
+SCHEMA = 7
+ENGINES = ("rx", "polkavm")
+WINDOWS = (("Process-first", slice(0, 1)), ("Fresh admission", slice(1, 2)), ("Reused", slice(4, 14)))
+CALLS = WINDOWS[-1][1].stop
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
 X86_TARGET = "x86-64-v3"
@@ -41,25 +44,82 @@ def build(compiler, out):
     return out / "target/release/examples/perf"
 
 
+def samples(lines, engine, case, count):
+    """Check identity, order and both clocks before accepting any measurement."""
+    if len(lines) != count:
+        raise ValueError(f"{engine} {case}: incomplete measurements")
+    record = []
+    for index, line in enumerate(lines):
+        backend, name, number, cpu, wall = line.split(",")
+        # A quantized CPU clock can read zero even when wall time is positive.
+        if (backend, name, number) != (engine, case, str(index)) or int(cpu) < 0 or int(wall) <= 0:
+            raise ValueError(f"invalid {engine} {case} sample {index}")
+        record.append(dict(cpu_ns=int(cpu), wall_ns=int(wall)))
+    return record
+
+
 def measure(binary, engine, cases):
-    """Reject missing, reordered or invalid samples before calculating any ratios."""
+    """Only the historical memory diagnostic uses a 13-call synthetic prefix."""
     lines = output(binary, engine).splitlines()
-    # Each case must emit one cold call, two warmups and ten reused calls.
     if len(lines) != 13 * len(cases):
         raise ValueError(f"{engine}: incomplete measurements")
-    record = {}
-    # Require the same fixture order in both engines so rows cannot shift.
-    for i, case in enumerate(cases):
-        samples = []
-        # The first three calls include cold admission and two more warmups.
-        for j in range(13):
-            backend, name, index, cpu, wall = lines[13 * i + j].split(",")
-            # Allow a quantized CPU clock but require positive elapsed time.
-            if (backend, name, int(index)) != (engine, case, j) or int(cpu) < 0 or int(wall) <= 0:
-                raise ValueError(f"invalid {engine} {case} sample {j}")
-            samples.append(dict(cpu_ns=int(cpu), wall_ns=int(wall)))
-        record[case] = samples
-    return record
+    return {case: samples(lines[13*i:13*i+13], engine, case, 13) for i, case in enumerate(cases)}
+
+
+def series(binary, cases, cwd=None, reverse=False):
+    """Launch a new process per engine and case. Reverse each pair every round."""
+    binary = Path(binary).resolve()
+    rounds, order = [], []
+    for i in range(ROUNDS):
+        engines = list(ENGINES if (i + int(reverse)) % 2 == 0 else ENGINES[::-1])
+        order.append(engines)
+        record = {engine: {} for engine in engines}
+        for case in cases:
+            for engine in engines:
+                lines = subprocess.check_output([binary, "sample", engine, case], cwd=cwd,
+                                                text=True, timeout=600).splitlines()
+                record[engine][case] = samples(lines, engine, case, CALLS)
+        rounds.append(record)
+    return dict(rounds=rounds, order=order)
+
+
+def compiled(compiler, out, revision):
+    """Generate checked snapshots once in a process that never contributes a timing."""
+    import guests
+
+    binary, folder = guests.build(compiler, HERE, out, revision)
+    paths = {case: folder / f"{case}.fixture" for case in guests.CASES}
+    # A missing output must not silently reuse a fixture from an earlier build.
+    for path in paths.values():
+        path.unlink(missing_ok=True)
+    subprocess.run([binary, "prepare"], cwd=folder, check=True, timeout=3300)
+    fixtures = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
+    measurements = series(binary, guests.CASES, cwd=folder)
+    # Bind the full series to the same inputs, including the initialized memory snapshots.
+    for name, path in paths.items():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != fixtures[name]:
+            raise ValueError(f"changed guest fixture: {name}")
+    return dict(cases=guests.CASES, fixtures=fixtures, assets={**guests.BLOBS, **guests.DOOM},
+                warmup_ticks=1320, **measurements)
+
+
+def validate(group):
+    """Reject partial, mixed or unbalanced series before rendering a comparison."""
+    cases = group["cases"]
+    if len(cases) != 11 or len(set(cases)) != 11 or len(group["rounds"]) != ROUNDS:
+        raise ValueError("incomplete benchmark group")
+    if group["order"] != [list(ENGINES[::1 if i % 2 == 0 else -1]) for i in range(ROUNDS)]:
+        raise ValueError("unexpected engine order")
+    for record in group["rounds"]:
+        if set(record) != set(ENGINES):
+            raise ValueError("unexpected engines")
+        for results in record.values():
+            if set(results) != set(cases):
+                raise ValueError("unexpected workloads")
+            for observations in results.values():
+                if len(observations) != CALLS or any(
+                        s["wall_ns"] <= 0 or s["cpu_ns"] < 0 for s in observations):
+                    raise ValueError("invalid observations")
 
 
 def target_info(isa):
@@ -78,11 +138,16 @@ def summary(data):
     # Replay archived results with the reader from their original revision.
     if data["schema"] != SCHEMA:
         raise ValueError("unexpected benchmark schema")
+    validate(data)
+    validate(data["guests"])
     lines = [f"## PVM interpreters on {data['os']} {data['arch']}", "",
              "Ragnaröx and PolkaVM use synchronous gas.",
              f"Commit `{data['revision']}`, {data['compiler']}.",
              "Elapsed microseconds per invocation. Ratios above 1 mean Ragnaröx took longer.",
-             "Cold includes admission. Reused calls restore guest state before execution.", "",
+             f"{ROUNDS} paired rounds per case, alternating engine order. Each engine runs alone in a new process.",
+             "Process-first includes the first admission and execution. Fresh admission repeats both after one checked call.",
+             "Reused retains the second program and restores inputs. Two warmups precede ten measured calls.",
+             "Process launch, fixture loading, oracle generation and result checks are outside timing.", "",
              "### Synthetic programs", ""]
     # Report what the measured build requested, independent of the replay host.
     if "target" in data:
@@ -107,15 +172,16 @@ def elapsed(data, engine, case, window):
                              for r in data["rounds"])
 
 
-def rows(data):
-    """Apply identical cold and reused windows to both workload groups."""
-    lines = ["| Case | Cold RX | Cold PolkaVM | RX/PolkaVM | Reused RX | Reused PolkaVM | RX/PolkaVM |",
-             "|---|---:|---:|---:|---:|---:|---:|"]
+def rows(data, windows=WINDOWS):
+    """Compute each ratio from unrounded per-engine medians."""
+    header = ["Case"]
+    for label, _ in windows:
+        header.extend([f"{label} RX", f"{label} PolkaVM", "RX/PolkaVM"])
+    lines = ["| " + " | ".join(header) + " |", "|---|" + "---:|" * (len(header) - 1)]
     # Keep workload ratios separate because their operation counts differ.
     for case in data["cases"]:
         cells = [case]
-        # Compare cold calls separately and exclude all three warmups from reuse.
-        for window in (slice(0, 1), slice(3, 13)):
+        for _, window in windows:
             rx, polkavm = [elapsed(data, key, case, window) for key in ("rx", "polkavm")]
             cells.extend([f"{rx / 1000:.3f}", f"{polkavm / 1000:.3f}", f"{rx / polkavm:.2f}×"])
         lines.append("| " + " | ".join(cells) + " |")
@@ -142,7 +208,7 @@ def main():
 
 
 def run(out, compiler, *, isa=None, optimization="O3"):
-    """Scope the selected targets to one pass, including the unchanged guest driver."""
+    """Scope the selected targets to one pass, including the guest driver."""
     # The manual ISA workflow supplies one explicit target per pass.
     if isa is None and platform.machine() == "x86_64":
         isa = X86_TARGET
@@ -169,8 +235,6 @@ def run(out, compiler, *, isa=None, optimization="O3"):
 
 def measure_suite(out, compiler, isa, optimization):
     """Run the same checked suite with a caller-selected compiler and output directory."""
-    import guests
-
     out.mkdir(parents=True, exist_ok=True)
     report = out / "results.json"
     table = out / "summary.md"
@@ -192,7 +256,7 @@ def measure_suite(out, compiler, isa, optimization):
                              if line.startswith('source = "git+https://github.com/paritytech/polkavm?')),
                 rust=output("rustc", "--version"), fixture=hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
                 lock=hashlib.sha256((HERE / "reference/Cargo.lock").read_bytes()).hexdigest(),
-                cases=cases, rounds=[])
+                cases=cases, windows={name: list(range(window.start, window.stop)) for name, window in WINDOWS})
     data["optimization"] = optimization
     # Historical reports and hosts using their compiler defaults omit this field.
     if isa is not None:
@@ -203,11 +267,8 @@ def measure_suite(out, compiler, isa, optimization):
                         "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
                         "-I", "vendor/xllc-bindings/bindings/libc", "-O3"], check=True)
     binary = build(compiler, out)
-    # Alternate first position to balance transient load and thermal effects.
-    for i in range(ROUNDS):
-        order = ["rx", "polkavm"] if i % 2 == 0 else ["polkavm", "rx"]
-        data["rounds"].append({key: measure(binary, key, cases) for key in order})
-    data["guests"] = guests.measure(compiler, HERE, out, data["polkavm"])
+    data.update(series(binary, cases))
+    data["guests"] = compiled(compiler, out, data["polkavm"])
     data["bridges"] = {name: json.loads((out / f"{name}.json").read_text())
                        for name in ("perf", "guest")}
     # Require the actual synthetic and guest compiler arguments to match the report.

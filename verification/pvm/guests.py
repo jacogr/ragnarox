@@ -84,7 +84,7 @@ def parse(lines):
     return samples
 
 
-def measure(compiler, here, out, revision):
+def build(compiler, here, out, revision):
     """Use a separate link to avoid duplicating the exported PVM symbols."""
     obj = out.resolve() / "guest.o"
     cargo = out.parent.resolve() / "cargo-home"
@@ -99,5 +99,11 @@ def measure(compiler, here, out, revision):
                    env=env, check=True)
     prepare(folder, cargo, revision)
     binary = out.resolve() / "target/release/examples/guests"
+    return binary, folder
+
+
+def measure(compiler, here, out, revision):
+    """Preserve the historical DOOM comparison's original 13-call protocol."""
+    binary, folder = build(compiler, here, out, revision)
     lines = subprocess.check_output([binary], cwd=folder, text=True, timeout=3300).splitlines()
     return dict(cases=CASES, rounds=[parse(lines)], assets={**BLOBS, **DOOM}, warmup_ticks=1320)
