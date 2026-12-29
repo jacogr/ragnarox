@@ -1,0 +1,90 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 98–102 and 202–211,
+; reporting_assurance.tex eq:workcontext and the eight dependency limit.
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:primitive> { %Hash, %TimeSlot, @hash.read, @hash.write, @slot.read, @slot.write }
+
+%Context = &struct {
+	anchor: %Hash, time: %TimeSlot, state: %Hash, output: %Hash,
+	lookup: %Hash, lookupTime: %TimeSlot, lookupState: %Hash, prerequisites: %Bytes
+}
+
+; For two complete hashes, compare unsigned octets at the first difference.
+define i1 @hash.less(%Hash %left, %Hash %right) {
+	; Caller-built views may be malformed.
+	&try icmp eq i64 %left/bytes/len, 32
+	&try icmp eq i64 %right/bytes/len, 32
+	~i: i64 = 0
+	; Equal prefixes never decide ordering.
+	&while icmp ult i64 ~i, 32 {
+		%a = load i8, ptr &addr(%left/bytes/data[~i])
+		%b = load i8, ptr &addr(%right/bytes/data[~i])
+		; Compare as unsigned even when the high bit changes.
+		&if icmp ne i8 %a, %b { &ret icmp ult i8 %a, %b }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Check the borrowed set in place without retaining any temporary views.
+define private i1 @prerequisites.valid(%Bytes %bytes) {
+	&try icmp ule i64 %bytes/len, 256
+	&try icmp eq i64 &(urem i64 %bytes/len, 32), 0
+	~reader: %Reader = @reader.from(%bytes)
+	~previous: %Hash = zeroinitializer
+	; Every adjacent pair must be strictly ordered.
+	&while icmp ult i64 ~reader/pos, %bytes/len {
+		; A complete field has already been established by the width check.
+		&if %hash = @hash.read(~reader) {
+			; The first hash has no predecessor.
+			&if icmp ugt i64 ~reader/pos, 32 {
+				&try @hash.less(~previous, %hash)
+			}
+			~previous = %hash
+		; Fail closed if a component cannot be decoded.
+		} &else { &ret false }
+	}
+	&ret true
+}
+
+; Decode both anchors and the count-prefixed set on a single trial reader.
+define ?%Context @context.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	~ctx: %Context = zeroinitializer
+	~ctx/anchor = &try @hash.read(~trial)
+	~ctx/time = &try @slot.read(~trial)
+	~ctx/state = &try @hash.read(~trial)
+	~ctx/output = &try @hash.read(~trial)
+	~ctx/lookup = &try @hash.read(~trial)
+	~ctx/lookupTime = &try @slot.read(~trial)
+	~ctx/lookupState = &try @hash.read(~trial)
+	%count = &try @tag.read(~trial, 8)
+	~ctx/prerequisites = &try @bytes.read.fixed(~trial, &(mul i64 %count, 32))
+	; Duplicates or descending hashes invalidate the complete context.
+	&if !@prerequisites.valid(~ctx/prerequisites) { &ret(none) }
+	~r = ~trial
+	&ret ~ctx
+}
+
+; The maximum encoding is five hashes, two slots, a count and eight hashes.
+define i1 @context.write(&ref %Writer ~w, %Context %ctx) {
+	&try @prerequisites.valid(%ctx/prerequisites)
+	~buf: [425 x i8] = zeroinitializer
+	~stage: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 425)))
+	&try @hash.write(~stage, %ctx/anchor)
+	&try @slot.write(~stage, %ctx/time)
+	&try @hash.write(~stage, %ctx/state)
+	&try @hash.write(~stage, %ctx/output)
+	&try @hash.write(~stage, %ctx/lookup)
+	&try @slot.write(~stage, %ctx/lookupTime)
+	&try @hash.write(~stage, %ctx/lookupState)
+	&try @tag.write(~stage, 8, &(udiv i64 %ctx/prerequisites/len, 32))
+	&try @bytes.write.fixed(~stage, %ctx/prerequisites/len, %ctx/prerequisites)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(&addr(~buf[0]), ~stage/pos)))
+}

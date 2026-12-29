@@ -153,3 +153,20 @@ writes return `false` on failure, preserving the cursor and destination.
 Scratch contents are unspecified. For a larger composite, `@item.stage`
 appends directly to a disposable scratch writer and may leave a partial
 prefix on failure. Discard that writer on failure.
+
+## Refinement contexts
+
+`<rx-types:context>` provides `%Context`, `@context.read(reader)` and
+`@context.write(writer, context)`. The [anchor and lookup fields](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L202-L211)
+occupy 168 bytes. The remaining field is a variable set with up to
+[eight dependencies](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L49-L69).
+The count is followed by concatenated hashes in strictly increasing
+unsigned lexicographic byte order. `@hash.less` compares two complete hashes.
+Duplicate and descending prerequisites are rejected without sorting.
+
+Hashes and the unprefixed `prerequisites` range borrow the input.
+Keep the source alive and unchanged. Writes stage at most 425 bytes
+locally and allow overlap. Failure preserves the cursor and output and
+returns `none` on read or `false` on write. Checking anchors against chain
+history and combining prerequisites with other dependencies are separate
+from decoding a context.
