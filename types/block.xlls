@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 133–140. Wire framing alone
+; does not establish block validity or authorize a state transition.
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:header> { %Header, @header.read, @header.stage }
+&import <rx-types:submissions> { %Submissions, %Preimage, @submissions.read, @submissions.stage, @preimages.read, @preimages.stage }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:guarantee> { %Guarantee, @guarantees.wire.read, @guarantees.wire.stage }
+&import <rx-types:assurance> { %Assurance, @assurances.read, @assurances.stage }
+&import <rx-types:dispute> { %Verdict, %Disputes, @disputes.wire.read, @disputes.wire.stage }
+
+; All slots are caller-owned, mutually disjoint and separate from the input.
+%BlockSlots = &struct {
+	preimages: %Slice(%Preimage), guarantees: %Slice(%Guarantee),
+	digests: %Slice(%WorkDigest), assurances: %Slice(%Assurance), verdicts: %Slice(%Verdict)
+}
+%Extrinsic = &struct {
+	tickets: %Submissions, preimages: %Slice(%Preimage), guarantees: %Slice(%Guarantee),
+	assurances: %Slice(%Assurance), disputes: %Disputes
+}
+%Block = &struct { header: %Header, extrinsic: %Extrinsic }
+
+; Consume one sequence of five components without a wrapper length.
+define ?%Extrinsic @extrinsic.wire.read(&ref %Reader ~r, %Config %config, %BlockSlots %slots) {
+	~trial: %Reader = ~r
+	~xt: %Extrinsic = zeroinitializer
+	~xt/tickets = &try @submissions.read(~trial, %config)
+	~xt/preimages = &try @preimages.read(~trial, %slots/preimages)
+	~xt/guarantees = &try @guarantees.wire.read(~trial, %config, %slots/guarantees, %slots/digests)
+	~xt/assurances = &try @assurances.read(~trial, %config, %slots/assurances)
+	~xt/disputes = &try @disputes.wire.read(~trial, %config, %slots/verdicts)
+	~r = ~trial
+	&ret ~xt
+}
+
+; At the complete block boundary even a single trailing byte is an error.
+define ?%Block @block.wire.decode(%Bytes %input, %Config %config, %BlockSlots %slots) {
+	~r: %Reader = @reader.from(%input)
+	~block: %Block = zeroinitializer
+	~block/header = &try @header.read(~r, %config)
+	~block/extrinsic = &try @extrinsic.wire.read(~r, %config, %slots)
+	; Never silently accept a valid prefix of a larger message.
+	&if icmp ne i64 ~r/pos, %input/len { &ret(none) }
+	&ret ~block
+}
+
+; Use a single disposable writer for all five components.
+define private i1 @extrinsic.wire.stage(&ref %Writer ~stage, %Config %config, %Extrinsic %xt) {
+	&try @submissions.stage(~stage, %config, %xt/tickets)
+	&try @preimages.stage(~stage, %xt/preimages)
+	&try @guarantees.wire.stage(~stage, %config, %xt/guarantees)
+	&try @assurances.stage(~stage, %config, %xt/assurances)
+	&ret @disputes.wire.stage(~stage, %config, %xt/disputes)
+}
+
+; Limit the disjoint staging writer to the destination capacity.
+define private %Writer @block.scratch(%Writer %w, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(%w)
+	; A larger temporary cannot extend the output.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&ret ~stage
+}
+
+; Publish standalone extrinsic bytes only after the final offense list fits.
+define i1 @extrinsic.wire.write(&ref %Writer ~w, %Config %config, %Extrinsic %xt, %Slice(i8) %scratch) {
+	~stage: %Writer = @block.scratch(~w, %scratch)
+	&try @extrinsic.wire.stage(~stage, %config, %xt)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; Commit the signed header and extrinsic together.
+define i1 @block.wire.write(&ref %Writer ~w, %Config %config, %Block %block, %Slice(i8) %scratch) {
+	~stage: %Writer = @block.scratch(~w, %scratch)
+	&try @header.stage(~stage, %config, %block/header)
+	&try @extrinsic.wire.stage(~stage, %config, %block/extrinsic)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}

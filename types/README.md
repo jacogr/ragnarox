@@ -390,3 +390,34 @@ for the lifetime of the views. Supply writable scratch disjoint from the
 output and sources. Failure returns `none` or `false` and preserves the
 cursor and destination. Slots, scratch and `@disputes.wire.stage` writers
 can contain partial results.
+
+## Complete blocks and standalone extrinsics
+
+`<rx-types:block>` composes the [Appendix C block](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L133-L140)
+from a signed header followed by tickets, preimages, guarantees,
+assurances and disputes. No extra length separates those components.
+
+- `@block.wire.decode(bytes, config, slots)` accepts exactly one complete
+  block, rejecting any trailing bytes.
+- `@extrinsic.wire.read(reader, config, slots)` consumes one extrinsic
+  and leaves trailing bytes available to its caller.
+- `@block.wire.write(writer, config, block, scratch)` and
+  `@extrinsic.wire.write(writer, config, extrinsic, scratch)` commit
+  the complete encoding from one disjoint scratch buffer.
+
+Supply a `%BlockSlots` value with mutually disjoint slices of preimages,
+guarantees, work digests, assurances and verdicts. Empty components need
+no slots. Reports share a digest pool in guarantee order. The populated
+slots and original bytes back the decoded views. Keep both live and
+unchanged. Insufficient slots or a malformed field returns `none`.
+Insufficient scratch or destination capacity or an invalid field returns
+`false`. Failure preserves cursors and destination bytes. Slot and scratch
+contents are unspecified.
+
+These operations preserve wire data, including the report and verdict
+examples described above. They do not establish admissibility, verify
+signatures or hashes, or execute a block.
+
+The [pinned JAM codec examples](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd/codec)
+supply independent tiny and full binaries for both headers, each of the
+five components, the combined extrinsic and the complete block.
