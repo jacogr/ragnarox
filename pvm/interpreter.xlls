@@ -3210,6 +3210,12 @@ define private %Target @thread.region(&ref %Thread ~t, %Target %pos, %Scalar %f,
 ; Each wrapper fixes the scalar opcode and RAM mode. Resolve the causing
 ; byte PC only if the checked memory operation reports a failure.
 define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1 %standard, ptr(%Args) %hot) alwaysinline {
+	&ret call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 %op, i1 %standard, ptr %hot, i1 false)
+}
+
+; A probe can only commit a permitted single-page hit. Return the same
+; position on a miss so the caller retries before dispatch or fault reporting.
+define private %Target @thread.scalar.access(&ref %Thread ~t, %Target %pos, i64 %op, i1 %standard, ptr(%Args) %hot, i1 %probe) alwaysinline {
 	%s = &addr(%hot[&(zext i32 %pos to i64)])
 	; Absolute immediate stores omit the register. Indirect register
 	; accesses insert a base before the offset.
@@ -3227,6 +3233,8 @@ define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1
 	%at = and i64 %f/addr, 4095
 	; Preflight both pages in guest order before committing any crossing.
 	&if icmp ugt i64 %f/width, &(sub i64 4096, %at) {
+		; The checked handler owns crossing preflight and fault order.
+		&if %probe { &ret %pos }
 		%access: %Step = call %Step @scalar.execute(ptr ~t/ram, ptr &addr(~t/machine), %Scalar %f, i64 %a, i1 false)
 		; Restore the causing PC before reporting a fault or panic.
 		&if icmp ne i8 %access/reason, &Reason::Continue { &ret @thread.fault(~t, %pos, %access) }
@@ -3234,9 +3242,13 @@ define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1
 	}
 	%base = and i64 %f/addr, 4294963200
 	; Reduce to the guest address before testing the protected low pages.
-	&if icmp ult i64 %base, 65536 { &ret @thread.fault(~t, %pos, @step.result(&Reason::Panic, 0)) }
+	&if icmp ult i64 %base, 65536 {
+		; Report the panic only in the checked handler.
+		&if %probe { &ret %pos }
+		&ret @thread.fault(~t, %pos, @step.result(&Reason::Panic, 0))
+	}
 	; A permitted page contains the entire field, including an exact end fit.
-	&if %page = @memory.page(~t/ram[0], %base, &(xor i1 %f/load, true)) {
+	&if %page = @memory.page(~t/ram[0], %base, &(xor i1 %f/load, true), %probe) {
 		%field = &addr(%page[0]/bytes[%at])
 		; The decoded address already captured any aliased base register.
 		&if %f/load {
@@ -3249,14 +3261,33 @@ define private %Target @thread.access(&ref %Thread ~t, %Target %pos, i64 %op, i1
 		}
 		&ret add i32 %pos, 1
 	}
+	; A denied hint and a cache miss both need the full checked access.
+	&if %probe { &ret %pos }
 	&ret @thread.fault(~t, %pos, @step.result(&Reason::Fault, %base))
 }
 
 ; Specialize the dynamic store8 operation.
 define private %Target @thread.store8(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 120, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 120, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store8.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store8 access before dispatch.
+define private %Target @thread.store8.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 120, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store8 operation.
@@ -3268,9 +3299,26 @@ define private %Target @thread.region.store8(&ref %Thread ~t, %Target %pos, ptr(
 
 ; Specialize the dynamic store16 operation.
 define private %Target @thread.store16(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 121, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 121, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store16.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store16 access before dispatch.
+define private %Target @thread.store16.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 121, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store16 operation.
@@ -3282,9 +3330,26 @@ define private %Target @thread.region.store16(&ref %Thread ~t, %Target %pos, ptr
 
 ; Specialize the dynamic store32 operation.
 define private %Target @thread.store32(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 122, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 122, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store32.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store32 access before dispatch.
+define private %Target @thread.store32.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 122, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store32 operation.
@@ -3296,9 +3361,26 @@ define private %Target @thread.region.store32(&ref %Thread ~t, %Target %pos, ptr
 
 ; Specialize the dynamic store64 operation.
 define private %Target @thread.store64(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 123, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 123, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store64.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store64 access before dispatch.
+define private %Target @thread.store64.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 123, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store64 operation.
@@ -3310,9 +3392,26 @@ define private %Target @thread.region.store64(&ref %Thread ~t, %Target %pos, ptr
 
 ; Specialize the dynamic load8 operation.
 define private %Target @thread.load8(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 124, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 124, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load8.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load8 access before dispatch.
+define private %Target @thread.load8.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 124, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load8 operation.
@@ -3324,9 +3423,26 @@ define private %Target @thread.region.load8(&ref %Thread ~t, %Target %pos, ptr(%
 
 ; Specialize the dynamic load8s operation.
 define private %Target @thread.load8s(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 125, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 125, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load8s.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load8s access before dispatch.
+define private %Target @thread.load8s.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 125, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load8s operation.
@@ -3338,9 +3454,26 @@ define private %Target @thread.region.load8s(&ref %Thread ~t, %Target %pos, ptr(
 
 ; Specialize the dynamic load16 operation.
 define private %Target @thread.load16(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 126, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 126, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load16.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load16 access before dispatch.
+define private %Target @thread.load16.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 126, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load16 operation.
@@ -3352,9 +3485,26 @@ define private %Target @thread.region.load16(&ref %Thread ~t, %Target %pos, ptr(
 
 ; Specialize the dynamic load16s operation.
 define private %Target @thread.load16s(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 127, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 127, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load16s.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load16s access before dispatch.
+define private %Target @thread.load16s.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 127, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load16s operation.
@@ -3366,9 +3516,26 @@ define private %Target @thread.region.load16s(&ref %Thread ~t, %Target %pos, ptr
 
 ; Specialize the dynamic load32 operation.
 define private %Target @thread.load32(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 128, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 128, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load32.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load32 access before dispatch.
+define private %Target @thread.load32.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 128, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load32 operation.
@@ -3380,9 +3547,26 @@ define private %Target @thread.region.load32(&ref %Thread ~t, %Target %pos, ptr(
 
 ; Specialize the dynamic load32s operation.
 define private %Target @thread.load32s(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 129, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 129, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load32s.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load32s access before dispatch.
+define private %Target @thread.load32s.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 129, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load32s operation.
@@ -3394,9 +3578,26 @@ define private %Target @thread.region.load32s(&ref %Thread ~t, %Target %pos, ptr
 
 ; Specialize the dynamic load64 operation.
 define private %Target @thread.load64(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 130, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 130, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.load64.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked load64 access before dispatch.
+define private %Target @thread.load64.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 130, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard load64 operation.
@@ -3408,9 +3609,26 @@ define private %Target @thread.region.load64(&ref %Thread ~t, %Target %pos, ptr(
 
 ; Specialize the dynamic absolute32s operation.
 define private %Target @thread.absolute32s(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 57, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 57, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute32s.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute32s access before dispatch.
+define private %Target @thread.absolute32s.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 57, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute32s operation.
@@ -3422,9 +3640,26 @@ define private %Target @thread.region.absolute32s(&ref %Thread ~t, %Target %pos,
 
 ; Specialize the dynamic absolute64 operation.
 define private %Target @thread.absolute64(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 58, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 58, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute64.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute64 access before dispatch.
+define private %Target @thread.absolute64.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 58, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute64 operation.
@@ -3436,9 +3671,26 @@ define private %Target @thread.region.absolute64(&ref %Thread ~t, %Target %pos, 
 
 ; Specialize the dynamic store.imm8 operation.
 define private %Target @thread.store.imm8(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 30, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 30, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.imm8.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.imm8 access before dispatch.
+define private %Target @thread.store.imm8.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 30, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.imm8 operation.
@@ -3450,9 +3702,26 @@ define private %Target @thread.region.store.imm8(&ref %Thread ~t, %Target %pos, 
 
 ; Specialize the dynamic store.imm16 operation.
 define private %Target @thread.store.imm16(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 31, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 31, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.imm16.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.imm16 access before dispatch.
+define private %Target @thread.store.imm16.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 31, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.imm16 operation.
@@ -3464,9 +3733,26 @@ define private %Target @thread.region.store.imm16(&ref %Thread ~t, %Target %pos,
 
 ; Specialize the dynamic store.imm32 operation.
 define private %Target @thread.store.imm32(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 32, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 32, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.imm32.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.imm32 access before dispatch.
+define private %Target @thread.store.imm32.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 32, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.imm32 operation.
@@ -3478,9 +3764,26 @@ define private %Target @thread.region.store.imm32(&ref %Thread ~t, %Target %pos,
 
 ; Specialize the dynamic store.imm64 operation.
 define private %Target @thread.store.imm64(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 33, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 33, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.imm64.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.imm64 access before dispatch.
+define private %Target @thread.store.imm64.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 33, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.imm64 operation.
@@ -3492,9 +3795,26 @@ define private %Target @thread.region.store.imm64(&ref %Thread ~t, %Target %pos,
 
 ; Specialize the dynamic absolute8 operation.
 define private %Target @thread.absolute8(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 52, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 52, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute8.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute8 access before dispatch.
+define private %Target @thread.absolute8.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 52, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute8 operation.
@@ -3506,9 +3826,26 @@ define private %Target @thread.region.absolute8(&ref %Thread ~t, %Target %pos, p
 
 ; Specialize the dynamic absolute8s operation.
 define private %Target @thread.absolute8s(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 53, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 53, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute8s.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute8s access before dispatch.
+define private %Target @thread.absolute8s.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 53, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute8s operation.
@@ -3520,9 +3857,26 @@ define private %Target @thread.region.absolute8s(&ref %Thread ~t, %Target %pos, 
 
 ; Specialize the dynamic absolute16 operation.
 define private %Target @thread.absolute16(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 54, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 54, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute16.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute16 access before dispatch.
+define private %Target @thread.absolute16.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 54, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute16 operation.
@@ -3534,9 +3888,26 @@ define private %Target @thread.region.absolute16(&ref %Thread ~t, %Target %pos, 
 
 ; Specialize the dynamic absolute16s operation.
 define private %Target @thread.absolute16s(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 55, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 55, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute16s.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute16s access before dispatch.
+define private %Target @thread.absolute16s.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 55, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute16s operation.
@@ -3548,9 +3919,26 @@ define private %Target @thread.region.absolute16s(&ref %Thread ~t, %Target %pos,
 
 ; Specialize the dynamic absolute32 operation.
 define private %Target @thread.absolute32(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 56, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 56, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.absolute32.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked absolute32 access before dispatch.
+define private %Target @thread.absolute32.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 56, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard absolute32 operation.
@@ -3562,9 +3950,26 @@ define private %Target @thread.region.absolute32(&ref %Thread ~t, %Target %pos, 
 
 ; Specialize the dynamic store.absolute8 operation.
 define private %Target @thread.store.absolute8(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 59, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 59, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.absolute8.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.absolute8 access before dispatch.
+define private %Target @thread.store.absolute8.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 59, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.absolute8 operation.
@@ -3576,9 +3981,26 @@ define private %Target @thread.region.store.absolute8(&ref %Thread ~t, %Target %
 
 ; Specialize the dynamic store.absolute16 operation.
 define private %Target @thread.store.absolute16(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 60, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 60, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.absolute16.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.absolute16 access before dispatch.
+define private %Target @thread.store.absolute16.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 60, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.absolute16 operation.
@@ -3590,9 +4012,26 @@ define private %Target @thread.region.store.absolute16(&ref %Thread ~t, %Target 
 
 ; Specialize the dynamic store.absolute32 operation.
 define private %Target @thread.store.absolute32(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 61, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 61, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.absolute32.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.absolute32 access before dispatch.
+define private %Target @thread.store.absolute32.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 61, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.absolute32 operation.
@@ -3604,9 +4043,26 @@ define private %Target @thread.region.store.absolute32(&ref %Thread ~t, %Target 
 
 ; Specialize the dynamic store.absolute64 operation.
 define private %Target @thread.store.absolute64(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 62, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 62, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.absolute64.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.absolute64 access before dispatch.
+define private %Target @thread.store.absolute64.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 62, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.absolute64 operation.
@@ -3618,9 +4074,26 @@ define private %Target @thread.region.store.absolute64(&ref %Thread ~t, %Target 
 
 ; Specialize the dynamic store.offset8 operation.
 define private %Target @thread.store.offset8(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 70, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 70, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.offset8.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.offset8 access before dispatch.
+define private %Target @thread.store.offset8.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 70, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.offset8 operation.
@@ -3632,9 +4105,26 @@ define private %Target @thread.region.store.offset8(&ref %Thread ~t, %Target %po
 
 ; Specialize the dynamic store.offset16 operation.
 define private %Target @thread.store.offset16(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 71, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 71, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.offset16.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.offset16 access before dispatch.
+define private %Target @thread.store.offset16.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 71, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.offset16 operation.
@@ -3646,9 +4136,26 @@ define private %Target @thread.region.store.offset16(&ref %Thread ~t, %Target %p
 
 ; Specialize the dynamic store.offset32 operation.
 define private %Target @thread.store.offset32(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 72, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 72, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.offset32.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.offset32 access before dispatch.
+define private %Target @thread.store.offset32.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 72, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.offset32 operation.
@@ -3660,9 +4167,26 @@ define private %Target @thread.region.store.offset32(&ref %Thread ~t, %Target %p
 
 ; Specialize the dynamic store.offset64 operation.
 define private %Target @thread.store.offset64(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) align 16 {
+	&cfg(define != "pvm_dynamic_tail") { %r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 73, i1 false, ptr %hot) }
+	&cfg(define = "pvm_dynamic_tail") {
+		%r = call i32 @thread.scalar.access(ptr &addr(~t), i32 %pos, i64 73, i1 false, ptr %hot, i1 true)
+		; Retry without advancing the instruction or charging gas again.
+		&if icmp eq i32 %r, %pos {
+			%retry = musttail call i32 @thread.store.offset64.slow(ptr &addr(~t), i32 %pos, ptr %hot, ptr %handlers)
+			ret i32 %retry
+		}
+	}
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
+	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_dynamic_tail") {
+; Complete the checked store.offset64 access before dispatch.
+define private %Target @thread.store.offset64.slow(&ref %Thread ~t, %Target %pos, ptr(%Args) %hot, ptr %handlers) noinline {
 	%r = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 73, i1 false, ptr %hot)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r, ptr %hot, ptr %handlers)
 	ret i32 %dispatched
+}
 }
 
 ; Specialize the standard store.offset64 operation.
@@ -4879,7 +5403,7 @@ define private %Target @loadwords.shared(&ref %Thread ~t, %Target %pos, i1 %stan
 			; The scalar path reports protected low addresses in guest order.
 			&if icmp uge i64 %pagebase, 65536 {
 				; The live page must permit both accesses.
-				&if %page = @memory.page(~t/ram[0], %pagebase, false) {
+				&if %page = @memory.page(~t/ram[0], %pagebase, false, false) {
 					&ret call i32 @loadwords.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first, i64 %a, i64 %b, ptr %hot)
 				}
 			}
@@ -5044,7 +5568,7 @@ define private %Target @storewords.shared(&ref %Thread ~t, %Target %pos, i1 %sta
 			; The scalar path reports protected low addresses in guest order.
 			&if icmp uge i64 %pagebase, 65536 {
 				; The live page must permit both accesses.
-				&if %page = @memory.page(~t/ram[0], %pagebase, true) {
+				&if %page = @memory.page(~t/ram[0], %pagebase, true, false) {
 					&ret call i32 @storewords.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first, ptr %hot)
 				}
 			}
@@ -5207,7 +5731,7 @@ define private %Target @loadpair.shared(&ref %Thread ~t, %Target %pos, i1 %stand
 			; The scalar path reports protected low addresses in guest order.
 			&if icmp uge i64 %pagebase, 65536 {
 				; The live page must permit both accesses.
-				&if %page = @memory.page(~t/ram[0], %pagebase, false) {
+				&if %page = @memory.page(~t/ram[0], %pagebase, false, false) {
 					&ret call i32 @loadpair.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first, ptr %hot)
 				}
 			}
@@ -5297,7 +5821,7 @@ define private %Target @storepair.shared(&ref %Thread ~t, %Target %pos, i1 %stan
 			; The scalar path reports protected low addresses in guest order.
 			&if icmp uge i64 %pagebase, 65536 {
 				; The live page must permit both accesses.
-				&if %page = @memory.page(~t/ram[0], %pagebase, true) {
+				&if %page = @memory.page(~t/ram[0], %pagebase, true, false) {
 					&ret call i32 @storepair.commit(ptr &addr(~t), i32 %pos, ptr &addr(%page[0]/bytes[%at]), i64 %first, ptr %hot)
 				}
 			}
@@ -5663,7 +6187,7 @@ define private %Target @addload.run(&ref %Thread ~t, %Target %pos, i64 %width, i
 		; Protected and crossing fields need the original fault checks.
 		&if and i1 &(icmp uge i64 %pagebase, 65536), &(icmp ule i64 %at, &(sub i64 4096, %width)) {
 			; Borrow only a readable page.
-			&if %page = @memory.page(~t/ram[0], %pagebase, false) { ~ptr = &addr(%page[0]/bytes[%at]) }
+			&if %page = @memory.page(~t/ram[0], %pagebase, false, false) { ~ptr = &addr(%page[0]/bytes[%at]) }
 		}
 	}
 	; Commit the sum before transferring to the original load PC.

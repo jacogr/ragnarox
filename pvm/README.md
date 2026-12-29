@@ -796,6 +796,16 @@ same handler lookup for dispatch counting. The
 [manual direct-next comparison](../verification/pvm/PERFORMANCE.md#preparation-and-dispatch-comparisons)
 runs both arms without fusion.
 
+With `-Dpvm_dynamic_tail`, the 30 standalone dynamic scalar handlers
+check both page hints and live permissions. Only a permitted single-page
+hit can finish in the entry handler. On a miss, denial, protected address
+or crossing, a tail call passes the original instruction position to the
+checked handler. It resolves faults at the causing byte PC and preflights
+both pages before a crossing store. The retry stays in the paid block.
+This build also inlines the crossing helpers to specialize by width.
+The default keeps the crossing helpers out of line and uses the checked
+handler directly.
+
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a fault.
 These two copies cover all registers, PC, gas and the charged flag.
