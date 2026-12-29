@@ -1,0 +1,113 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, C(4), C(6) and C(7)..C(9).
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @bool.read, @bool.write, @tag.read, @tag.write }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey, @validator.key.read, @validator.key.write }
+&import <rx-types:tickets> { %Ticket, @ticket.read, @ticket.write }
+
+%Safrole = &struct {
+	pending: %Slice(%ValidatorKey), root: %Bytes, fallback: i1, sealers: %Bytes, accumulator: %Slice(%Ticket)
+}
+%Entropy = &struct { hashes: %Bytes }
+
+; C(7), C(8) and C(9) each carry their own validator count.
+define ?%Slice(%ValidatorKey) @state.validators.read(&ref %Reader ~r, %Config %config, %Slice(%ValidatorKey) %slots) {
+	~trial: %Reader = ~r
+	%n = &try @natural.read(~trial)
+	; The profile bounds the validator count independently of slot capacity.
+	&if !@config.validators(%config, %n) { &ret(none) }
+	%items = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; Staging order defines validator indices and must be retained.
+	&while icmp ult i64 ~i, %n {
+		%items/data[~i] = &try @validator.key.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret %items
+}
+
+; C(4) starts with the same counted tuple as the standalone chapters.
+define private i1 @validators.stage(&ref %Writer ~stage, %Config %config, %Slice(&const %ValidatorKey) %items) {
+	&try @config.validators(%config, %items/len)
+	&try @natural.write(~stage, %items/len)
+	~i: i64 = 0
+	; Each borrowed key view must match its exact field width.
+	&while icmp ult i64 ~i, %items/len {
+		&try @validator.key.write(~stage, %items/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Disjoint staging protects overlapping key views from earlier writes.
+define i1 @state.validators.write(&ref %Writer ~w, %Config %config, %Slice(&const %ValidatorKey) %items,
+		%Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	&try @validators.stage(~stage, %config, %items)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; Fallback uses one 32-byte key per slot, normal mode a 33-byte ticket.
+define private i64 @sealer.size(%Config %config, i1 %fallback) {
+	%width = select i1 %fallback, i64 32, i64 33
+	&ret mul i64 &(zext i32 %config/epoch to i64), %width
+}
+
+; Borrow the ring root and fixed-width slot sequence exactly as transmitted.
+define ?%Safrole @state.safrole.read(&ref %Reader ~r, %Config %config,
+		%Slice(%ValidatorKey) %keys, %Slice(%Ticket) %tickets) {
+	~trial: %Reader = ~r
+	~state: %Safrole = zeroinitializer
+	~state/pending = &try @state.validators.read(~trial, %config, %keys)
+	~state/root = &try @bytes.read.fixed(~trial, 144)
+	~state/fallback = &try @bool.read(~trial)
+	~state/sealers = &try @bytes.read.fixed(~trial, @sealer.size(%config, ~state/fallback))
+	%n = &try @tag.read(~trial, &(zext i32 %config/epoch to i64))
+	~state/accumulator = &try @slice.sub(%tickets, 0, %n)
+	~i: i64 = 0
+	; The accumulator remains a variable sequence of tickets in both modes.
+	&while icmp ult i64 ~i, %n {
+		%tickets/data[~i] = &try @ticket.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret ~state
+}
+
+; Validate the mode-dependent sealer width and the entire accumulator before commit.
+define i1 @state.safrole.write(&ref %Writer ~w, %Config %config, %Safrole %state, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%pending = @slice.from<&const %ValidatorKey>(%state/pending/data, %state/pending/len)
+	&try @validators.stage(~stage, %config, %pending)
+	&try @bytes.write.fixed(~stage, 144, %state/root)
+	&try @bool.write(~stage, %state/fallback)
+	&try @bytes.write.fixed(~stage, @sealer.size(%config, %state/fallback), %state/sealers)
+	&try @tag.write(~stage, &(zext i32 %config/epoch to i64), %state/accumulator/len)
+	~i: i64 = 0
+	; Stored tickets preserve every entry byte, including the high bit.
+	&while icmp ult i64 ~i, %state/accumulator/len {
+		&try @ticket.write(~stage, %state/accumulator/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; C(6) has the current accumulator and three historical hashes in order.
+define ?%Entropy @state.entropy.read(&ref %Reader ~r) {
+	~entropy: %Entropy = zeroinitializer
+	~entropy/hashes = &try @bytes.read.fixed(~r, 128)
+	&ret ~entropy
+}
+
+; Four fixed hashes carry no count.
+define i1 @state.entropy.write(&ref %Writer ~w, %Entropy %entropy) {
+	&ret @bytes.write.fixed(~w, 128, %entropy/hashes)
+}

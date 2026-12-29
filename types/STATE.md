@@ -150,3 +150,31 @@ Collect one row per present key. For a unique-key slice,
 `@state.lookup(entries, key)` returns the borrowed value, including
 a present empty slice. An omitted key returns `none`. Lookup uses
 exact equality and accepts any row order.
+
+## Safrole, entropy and validator sequences
+
+Import `<rx-types:statesafrole>` for the
+[Safrole state](../vendor/graypaper/text/safrole.tex). The caller selects
+the chain configuration. Reads borrow the input and any supplied slots.
+Keep them live and unchanged while using the decoded values. Supply
+mutually disjoint input, validator and ticket buffers for reads. For
+writes with scratch, reserve the encoded length in storage separate
+from input and destination. The destination can overlap the input.
+Failures preserve the cursor and destination but may modify scratch.
+
+- C(7), C(8) and C(9) encode staging, active and previous validators.
+  `@state.validators.read(reader, config, slots)` and
+  `@state.validators.write(writer, config, items, scratch)` use a natural
+  count and 336 bytes per validator, in index order. Each count must be
+  a multiple of three from 6 through three times the core count.
+- C(4) uses `@state.safrole.read(reader, config, keys, tickets)` and
+  `@state.safrole.write(writer, config, state, scratch)`. The pending
+  validator sequence precedes a 144-byte ring root. Tag zero selects
+  33-byte tickets and tag one selects 32-byte fallback keys. The
+  borrowed `sealers` field has one fixed-width element per epoch slot.
+  The final accumulator has its own count and at most one epoch of
+  stored tickets. The codec preserves ticket entry bytes. It does not
+  validate signatures, derive the ring root or execute ticket selection.
+- C(6) uses `@state.entropy.read(reader)` and
+  `@state.entropy.write(writer, entropy)`. The borrowed `hashes` view
+  contains the accumulator and three historical hashes in order.

@@ -17,6 +17,8 @@ sys.path.insert(0, str(HERE.parent / "trie"))
 import sweep
 import verify
 
+CHAPTERS = (1, 2, 3, 4, 6, 7, 8, 9, 16)
+
 
 def native(out):
     """Compile the state bridge with the same toolchain as raw verification."""
@@ -110,8 +112,8 @@ def check(lib, trie, label, snapshot, totals):
     result = entries.copy()
     key = c.create_string_buffer(31)
     typed = 0
-    # C(1), C(2), C(3) and C(16) are mandatory even when every authorizer pool is empty.
-    for chapter in (1, 2, 3, 16):
+    # Require each supported chapter even when its collections are empty.
+    for chapter in CHAPTERS:
         lib.rx_component(chapter, key)
         # Compare with the independent chapter layout before dictionary lookup.
         if key.raw != bytes([chapter]) + bytes(30) or key.raw not in entries:
@@ -197,7 +199,7 @@ def main():
             check(lib, trie, verify.GENESIS, verify.snapshot(state), totals)
             total = 1
     print(" ".join(f"{key}={value}" for key, value in totals.items()))
-    print(f"{verify.REVISION} C(1), C(2), C(3) and C(16) passed, snapshots={total}")
+    print(f"{verify.REVISION} chapters {CHAPTERS} passed, snapshots={total}")
 
 
 # Keep the adapter importable for generated tests.
