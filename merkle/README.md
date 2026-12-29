@@ -5,6 +5,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Binary Merklization
 
+Use exactly four ASCII bytes for each domain prefix, `node`, `leaf`
+and `peak`. The dollar sign in the equations marks ASCII notation and
+contributes no byte. See [notation](../vendor/graypaper/text/notation.tex#L147),
+the [fixed leaf prefix](../vendor/graypaper/text/merklization.tex#L261)
+and the [upstream clarification](https://github.com/gavofyork/graypaper/issues/509#issuecomment-3706909013).
+
 [Gray Paper v0.8.1](../vendor/graypaper/text/merklization.tex) defines the
 node function `N` and top-down trace `T`. Import `<rx-merkle:node>` for
 `%Digest` (32 bytes) and `%HashFn`. Pass `@blake2b.256` for the default hash,
@@ -17,7 +23,7 @@ Import `<rx-merkle:balanced>` and pass a borrowed slice of byte views.
 The empty root is 32 zero bytes. A single item hashes directly. Larger
 trees split after the ceiling of half the item count, with odd trees
 giving the left child one more item. Each internal node hashes
-`"$node" || left || right`. A one-item child contributes its original
+`"node" || left || right`. A one-item child contributes its original
 bytes. There are no length fields. Use the protocol's expected item
 width or an unambiguous encoding, since different divisions of the same
 bytes can otherwise give the same input to the hash.
@@ -36,9 +42,9 @@ bytes can otherwise give the same input to the hash.
   size, insufficient work space and mismatched roots.
 
 All writable buffers must be disjoint from one another and the inputs.
-Work space is reusable after each call, including failure. Allow five
+Work space is reusable after each call, including failure. Allow four
 bytes plus the sum of the two largest child widths at any split. For
-fixed-width leaves of size `W`, `5 + 2 * max(W, 32)` bytes suffice.
+fixed-width leaves of size `W`, `4 + 2 * max(W, 32)` bytes suffice.
 Empty and singleton roots need no work space. A path has at most
 `ceil(log2(count))` entries for nonempty input. Recursion uses at most
 64 splits with unsigned 64-bit counts.
@@ -53,11 +59,11 @@ tools/native-xllc test tests/merkle/balanced.xlls -O3 \
 
 ## Constant-depth trees
 
-Import `<rx-merkle:constant>`. Each real leaf hashes `"$leaf" || item`.
+Import `<rx-merkle:constant>`. Each real leaf hashes `"leaf" || item`.
 The sequence is padded with zero digests to the next power of two.
-Internal nodes hash `"$node" || left || right` with the selected hash.
+Internal nodes hash `"node" || left || right` with the selected hash.
 The empty tree has a zero root and no valid page. A singleton root is
-the prefixed leaf hash. Use work space of at least 69 bytes or five bytes
+the prefixed leaf hash. Use work space of at least 68 bytes or four bytes
 plus the largest input size, whichever is greater.
 
 - `@constant.root(items, hash, work, out)` and
@@ -94,7 +100,7 @@ distinct from an empty slot. The digest of an empty slot is ignored.
   false before changing the range. One extra slot always suffices.
 - `@mmr.superpeak(peaks, out)` takes just the live prefix. No peaks yield
   zero and one present peak yields its digest. Every later present peak
-  updates the result to Keccak-256 of `"$peak" || result || peak`,
+  updates the result to Keccak-256 of `"peak" || result || peak`,
   regardless of the append hash.
 - `@mmr.encode(peaks, writer)` in `<rx-merkle:encoding>` uses the
   additional import `-I rx-codecs=codecs`. It writes the natural count
