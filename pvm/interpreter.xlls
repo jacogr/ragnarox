@@ -4,7 +4,8 @@
 ; Gray Paper v0.8.1 pvm.tex, Psi and Psi_1. Program bytes remain immutable.
 ; The caller exclusively owns the machine and RAM pool.
 
-; Every continuing callback must tail-call @thread.next with its new slot.
+; Continuing callbacks tail-call @thread.next to check the new slot.
+; A guaranteed successor may use @thread.ready for direct dispatch.
 ; Successive callbacks share a signature and chain without stack growth.
 ; Interrupts return directly to the invocation loop.
 ; A fused memory suffix already has a published handler and can tail-call it.
@@ -3008,7 +3009,7 @@ define private %Target @thread.debit(&ref %Thread ~t, %Target %pos) align 16 {
 		ret i32 &Dispatch::Exit
 	}
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -3032,18 +3033,39 @@ define private ?%Target @thread.start(&ref %Machine ~m, &const %Table ~table, i3
 	&ret %first
 }
 
-; A successful handler transfers through this helper with its own signature.
-; Keep both edges musttail to bound stack use even without inlining. At -O3
-; each handler has its own indirect branch to the next published callback.
+; Only complete blocks publish a debit, at least one operation and a final
+; terminator. A successful debit or an ordinary nonterminating register
+; operation therefore has a published successor. Keep transfers, interrupts,
+; memory operations and external entry on their checked paths.
+define private %Target @thread.ready(&ref %Thread ~t, %Target %next) alwaysinline {
+	&cfg(define = "pvm_direct_next") {
+		%result = musttail call i32 @thread.published(ptr &addr(~t), i32 %next)
+		ret i32 %result
+	}
+	&cfg(define != "pvm_direct_next") {
+		%result = musttail call i32 @thread.next(ptr &addr(~t), i32 %next)
+		ret i32 %result
+	}
+}
+
+; Transfers may grow the table or return an interrupt instead of a slot.
 define private %Target @thread.next(&ref %Thread ~t, %Target %next) alwaysinline {
 	%at = zext i32 %next to i64
-	; Transfers can grow the table. Reject interrupts before looking up a slot.
+	; Reject interrupts before looking up the current slot.
 	&if icmp ult i64 %at, ~t/table/used {
-		%fn = ~t/table/handlers[%at]
-		%result = musttail call i32 %fn(ptr &addr(~t), i32 %next)
+		%result = musttail call i32 @thread.published(ptr &addr(~t), i32 %next)
 		ret i32 %result
 	}
 	&ret %next
+}
+
+; Keep one handler lookup for dispatch instrumentation. Both paths use
+; musttail to bound stack use even when the helpers stay out of line.
+define private %Target @thread.published(&ref %Thread ~t, %Target %next) alwaysinline {
+	%at = zext i32 %next to i64
+	%fn = ~t/table/handlers[%at]
+	%result = musttail call i32 %fn(ptr &addr(~t), i32 %next)
+	ret i32 %result
 }
 
 ; A handler can publish more slots. Check the current length on every
@@ -3115,7 +3137,7 @@ define private %Target @literal.write(&ref %Thread ~t, %Target %pos) alwaysinlin
 ; A standalone wide literal advances to its ordinary successor.
 define private %Target @thread.literal64(&ref %Thread ~t, %Target %pos) align 16 {
 	%successor = call i32 @literal.write(ptr &addr(~t), i32 %pos)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -3124,7 +3146,7 @@ define private %Target @thread.literal(&ref %Thread ~t, %Target %pos) align 16 {
 	%s = &addr(~t/table/hot[&(zext i32 %pos to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = sext i32 %s[0]/a1 to i64
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4681,7 +4703,7 @@ define private %Target @thread.move(&ref %Thread ~t, %Target %pos) align 16 {
 	%v = call i64 @unary.inline(i8 100, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4691,7 +4713,7 @@ define private %Target @thread.pop64(&ref %Thread ~t, %Target %pos) align 16 {
 	%v = call i64 @unary.inline(i8 101, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4701,7 +4723,7 @@ define private %Target @thread.pop32(&ref %Thread ~t, %Target %pos) align 16 {
 	%v = call i64 @unary.inline(i8 102, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4711,7 +4733,7 @@ define private %Target @thread.leading64(&ref %Thread ~t, %Target %pos) align 16
 	%v = call i64 @unary.inline(i8 103, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4721,7 +4743,7 @@ define private %Target @thread.leading32(&ref %Thread ~t, %Target %pos) align 16
 	%v = call i64 @unary.inline(i8 104, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4731,7 +4753,7 @@ define private %Target @thread.trailing64(&ref %Thread ~t, %Target %pos) align 1
 	%v = call i64 @unary.inline(i8 105, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4741,7 +4763,7 @@ define private %Target @thread.trailing32(&ref %Thread ~t, %Target %pos) align 1
 	%v = call i64 @unary.inline(i8 106, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4751,7 +4773,7 @@ define private %Target @thread.signed8(&ref %Thread ~t, %Target %pos) align 16 {
 	%v = call i64 @unary.inline(i8 107, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4761,7 +4783,7 @@ define private %Target @thread.signed16(&ref %Thread ~t, %Target %pos) align 16 
 	%v = call i64 @unary.inline(i8 108, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4771,7 +4793,7 @@ define private %Target @thread.unsigned16(&ref %Thread ~t, %Target %pos) align 1
 	%v = call i64 @unary.inline(i8 109, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -4781,7 +4803,7 @@ define private %Target @thread.reverse(&ref %Thread ~t, %Target %pos) align 16 {
 	%v = call i64 @unary.inline(i8 110, i64 ~t/machine/regs[&(zext i32 %s[0]/a1 to i64)])
 	~t/machine/regs[&(zext i32 %s[0]/a0 to i64)] = %v
 	%successor = add i32 %pos, 1
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
 
@@ -8027,112 +8049,112 @@ define private %Target @thread.scaled.ff(&ref %Thread ~t, %Target %pos) align 16
 ; Specialize immediate 32-bit addition.
 define private %Target @thread.add.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 131)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate bitwise AND.
 define private %Target @thread.and(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 132)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate bitwise XOR.
 define private %Target @thread.xor(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 133)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate bitwise OR.
 define private %Target @thread.or(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 134)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit multiplication.
 define private %Target @thread.mul.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 135)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate unsigned less-than.
 define private %Target @thread.less.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 136)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate signed less-than.
 define private %Target @thread.less.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 137)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit left shift.
 define private %Target @thread.left.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 138)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit logical right shift.
 define private %Target @thread.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 139)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit arithmetic right shift.
 define private %Target @thread.signed.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 140)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit reverse subtraction.
 define private %Target @thread.sub.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 141)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate unsigned greater-than.
 define private %Target @thread.greater.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 142)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate signed greater-than.
 define private %Target @thread.greater.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 143)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate left shift.
 define private %Target @thread.alt.left.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 144)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate logical right shift.
 define private %Target @thread.alt.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 145)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate arithmetic right shift.
 define private %Target @thread.alt.signed.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 146)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
@@ -8163,287 +8185,287 @@ define private %Target @thread.nonzero(&ref %Thread ~t, %Target %pos) align 16 {
 ; Specialize immediate 64-bit addition.
 define private %Target @thread.add(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 149)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit multiplication.
 define private %Target @thread.mul(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 150)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit left shift.
 define private %Target @thread.left(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 151)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit logical right shift.
 define private %Target @thread.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 152)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit arithmetic right shift.
 define private %Target @thread.signed.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 153)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit reverse subtraction.
 define private %Target @thread.sub(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 154)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate left shift.
 define private %Target @thread.alt.left(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 155)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate logical right shift.
 define private %Target @thread.alt.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 156)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate arithmetic right shift.
 define private %Target @thread.alt.signed.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 157)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit right rotation.
 define private %Target @thread.rotate.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 158)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 64-bit alternate right rotation.
 define private %Target @thread.alt.rotate.right(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 159)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit right rotation.
 define private %Target @thread.rotate.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 160)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize immediate 32-bit alternate right rotation.
 define private %Target @thread.alt.rotate.right.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 161)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit addition.
 define private %Target @thread.sum.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 190)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit subtraction.
 define private %Target @thread.diff.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 191)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit multiplication.
 define private %Target @thread.product.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 192)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit unsigned division.
 define private %Target @thread.div.u.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 193)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit signed division.
 define private %Target @thread.div.s.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 194)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit unsigned remainder.
 define private %Target @thread.rem.u.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 195)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit signed remainder.
 define private %Target @thread.rem.s.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 196)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit left shift.
 define private %Target @thread.shl.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 197)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit logical right shift.
 define private %Target @thread.shr.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 198)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit arithmetic right shift.
 define private %Target @thread.sar.word(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 199)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit addition.
 define private %Target @thread.sum(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 200)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit subtraction.
 define private %Target @thread.diff(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 201)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit multiplication.
 define private %Target @thread.product(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 202)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit unsigned division.
 define private %Target @thread.div.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 203)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit signed division.
 define private %Target @thread.div.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 204)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit unsigned remainder.
 define private %Target @thread.rem.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 205)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit signed remainder.
 define private %Target @thread.rem.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 206)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit left shift.
 define private %Target @thread.shl(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 207)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit logical right shift.
 define private %Target @thread.shr(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 208)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit arithmetic right shift.
 define private %Target @thread.sar(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 209)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise AND.
 define private %Target @thread.and.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 210)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise XOR.
 define private %Target @thread.xor.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 211)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise OR.
 define private %Target @thread.or.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 212)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register signed high product.
 define private %Target @thread.upper.ss(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 213)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned high product.
 define private %Target @thread.upper.uu(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 214)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register signed by unsigned high product.
 define private %Target @thread.upper.su(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 215)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned less-than.
 define private %Target @thread.lt.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 216)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register signed less-than.
 define private %Target @thread.lt.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 217)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
@@ -8474,76 +8496,76 @@ define private %Target @thread.nonzero.reg(&ref %Thread ~t, %Target %pos) align 
 ; Specialize three-register 64-bit left rotation.
 define private %Target @thread.rotl64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 220)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit left rotation.
 define private %Target @thread.rotl32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 221)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 64-bit right rotation.
 define private %Target @thread.rotr64(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 222)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register 32-bit right rotation.
 define private %Target @thread.rotr32(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 223)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register AND with inverted second input.
 define private %Target @thread.and.inv(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 224)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register OR with inverted second input.
 define private %Target @thread.or.inv(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 225)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register bitwise XNOR.
 define private %Target @thread.xnor(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 226)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register signed maximum.
 define private %Target @thread.max.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 227)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned maximum.
 define private %Target @thread.max.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 228)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register signed minimum.
 define private %Target @thread.min.s(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 229)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }
 
 ; Specialize three-register unsigned minimum.
 define private %Target @thread.min.u(&ref %Thread ~t, %Target %pos) align 16 {
 	%r = call i32 @thread.binary(ptr &addr(~t), i32 %pos, i8 230)
-	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %r)
+	%dispatched = musttail call i32 @thread.ready(ptr &addr(~t), i32 %r)
 	ret i32 %dispatched
 }

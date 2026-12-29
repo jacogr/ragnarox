@@ -435,13 +435,18 @@ branch candidate changes eager branch linking.
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
 | `gas` | Default | `-Dpvm_gas_push` |
+| `direct-next` | Default | `-Dpvm_direct_next` |
 | `post-rw` | `-Dpvm_fusion` | `-Dpvm_fusion_post_rw -Dpvm_fusion` |
 
 Run `make setup` from a clean checkout, then run
 `python3 verification/pvm/lazy_map.py` for the offset map comparison.
 Add `--experiment branch` to compare eager and lazy branch linking.
 Use `--experiment gas` to inline `@gas.push` at both decode sites with
-the default map, linking and fusion settings. Use `--experiment post-rw`
+the default map, linking and fusion settings. Use `--experiment direct-next`
+to skip the published length check after successful debits, standalone
+literals, unary operations and ordinary binary operations. Both arms
+keep fusion off and use the same dispatch counter site in instrumented
+builds. Use `--experiment post-rw`
 to compare direct post-increment stores into resident writable data
 with the original fused handler. Both builds use the same width-based
 increments and fusion selection. Each comparison uses all

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Matched baseline, unfused current and default interpreter passes on one master runner."""
+"""Matched baseline, unfused current and fused interpreter passes on one master runner."""
 
 import argparse
 import json
@@ -40,7 +40,7 @@ TRIPLE_HANDLERS = ("thread.scaled.ww", "thread.scaled.wf", "thread.scaled.fw", "
 def width_probe(fused):
     """Classify actual handler entries in a disposable build using the published target."""
     lines = ["define private i64 @probe.width(%Handler %fn) {"]
-    # Only the default arm contains combined handlers.
+    # Only the pairs arm contains combined handlers.
     if fused:
         # Keep each target explicit so a removed handler fails the diagnostic build.
         for width, names in ((2, PAIR_HANDLERS), (3, TRIPLE_HANDLERS)):
@@ -112,10 +112,10 @@ def instrument(folder):
     replace(path, end, end + "\n\tcall void @pair_publish()")
     fetch = "\t\t%fn = ~t/table/handlers[&(zext i32 ~index to i64)]"
     replace(path, fetch, fetch + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))", 2 if frozen else 1)
-    # Current handlers chain through thread.next after the entry call.
+    # Checked and direct continuations share the lookup in thread.published.
     if not frozen:
-        tail = "\t\t%fn = ~t/table/handlers[%at]"
-        replace(path, tail, tail + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))")
+        tail = "\t%fn = ~t/table/handlers[%at]"
+        replace(path, tail, tail + "\n\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))")
     here = folder / bench.HERE
     # Replay admission and one retained invocation for each input.
     for _, example in BRIDGES:

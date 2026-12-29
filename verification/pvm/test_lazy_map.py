@@ -110,7 +110,7 @@ class ComparisonTests(unittest.TestCase):
 
     def test_available_experiments(self):
         """Keep historical comparisons replayable without offering identical builds."""
-        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "post-rw"))
+        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "direct-next", "post-rw"))
         self.assertNotIn("Control uses", maps.summary(self.data))
         self.data["baseline"] = "directional dispatch with eager branch linking"
         self.assertIn("Control uses directional dispatch with eager branch linking.", maps.summary(self.data))
@@ -141,6 +141,46 @@ class ComparisonTests(unittest.TestCase):
                 self.data["builds"][arm][source]["compiler"]["xllc"] = list(flags)
                 with self.assertRaises(ValueError):
                     maps.summary(self.data)
+
+    def test_direct_next_windows(self):
+        """Keep all 22 cases, both guest drivers and six balanced process pairs."""
+        self.prepare(("default", "direct-next"), ((), ("-Dpvm_direct_next",)))
+        self.data["experiment"] = "direct-next"
+        text = maps.summary(self.data)
+        self.assertIn("default → direct-next", text)
+        self.assertEqual(len(self.calls), 264)
+        # Both Doom cases follow the same alternating order as the other workloads.
+        for case in ("doom-init", "doom-tick"):
+            launches = [args[0].name for args in self.calls if args[-1] == case]
+            pair = ["default-guest", "direct-next-guest"]
+            self.assertEqual(launches, (pair + pair[::-1]) * 3)
+        # Check each of the three reported windows independently.
+        for value in (1, 2, 3):
+            self.assertEqual(text.count(f"{value}.000 → {2 * value}.000 (2.000×)"), 22)
+
+    def test_direct_next_isolation(self):
+        """Require one extra flag on the candidate and no fusion on either arm."""
+        flag = "-Dpvm_direct_next"
+        # Cover missing and misplaced flags on both driver types.
+        for arm, source, flags in (
+            ("direct-next", "guest", []),
+            ("direct-next", "perf", [flag, maps.FUSION]),
+            ("default", "guest", [maps.FUSION]),
+            ("default", "perf", [flag]),
+        ):
+            with self.subTest(arm=arm, source=source):
+                self.prepare(("default", "direct-next"), ((), (flag,)))
+                self.data["experiment"] = "direct-next"
+                self.data["builds"][arm][source]["compiler"]["xllc"] = flags
+                with self.assertRaises(ValueError):
+                    maps.summary(self.data)
+        self.prepare(("default", "direct-next"), ((), (flag,)), fused=True)
+        self.data["experiment"] = "direct-next"
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
+        del self.data["pvm_fusion"]
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
 
     def test_post_rw_windows(self):
         """Compare resident stores with both arms fused across all three windows."""

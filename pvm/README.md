@@ -775,9 +775,20 @@ indirect branch. An interrupt still returns to the invocation loop.
 An unpublished destination is a byte PC and must go through ordinary
 entry before another handler can run.
 
-Dispatch checks the published length before lookup because transfers can
+By default, dispatch checks the published length before lookup because transfers can
 publish more blocks. Both fused and unfused builds report faults at the
 causing instruction and use the same tail calls.
+
+The opt-in `-Dpvm_direct_next` build skips the length check after a
+successful block debit, a standalone literal, a unary operation or an
+ordinary binary operation. Preparation publishes only complete blocks.
+A debit always precedes the first operation, and each of these
+nonterminating operations has a successor before or at the terminator.
+Conditional moves, memory accesses, combined handlers, transfers,
+interrupts and external entry retain their checks. Both paths use the
+same handler lookup for dispatch counting. The
+[manual direct-next comparison](../verification/pvm/PERFORMANCE.md#preparation-and-dispatch-comparisons)
+runs both arms without fusion.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a fault.
