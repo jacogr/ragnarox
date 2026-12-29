@@ -393,3 +393,24 @@ their recorded revision.
 Evaluate preparation cost, text growth and all three timing windows
 on both architectures together. The comparison does not select families or
 change the separate timing goal in #85.
+
+## Sieve admission diagnostics
+
+Run the manual **Inspect PVM admission** workflow on master for native x86-64.
+For a local run on a clean default checkout, run `make bench-pvm` followed by
+`XLLC=build/xllc python3 verification/pvm/admission.py` with the same compiler.
+The diagnostic stages instrumented copies under `build/verification/pvm/admission/`.
+It repeats the four Sieve workloads with the checked fixtures and engine
+order from the ordinary run, retaining all 14 observations per process
+in `phases.json`. Use the ordinary report for end-to-end comparisons.
+
+Admission covers wire validation and prepared state initialization for
+Ragnaröx, and module and instance creation for PolkaVM. Setup continues to
+the interpreter entry point. Execution includes lazy block preparation.
+The probe separately times the first offset-map clear inside Ragnaröx
+execution and subtracts it from each execution sample before summarizing.
+PolkaVM has no equivalent probe. Its internal allocation work stays in
+the phase that performs it. Minor faults count process-wide events,
+including code, data and probe activity. They do not measure bytes or
+establish how much time was spent handling faults. The probes add overhead,
+so compare first and fresh calls within each engine.
