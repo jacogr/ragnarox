@@ -67,3 +67,40 @@ the preceding post-state root. Each failed link counts as a gap and fails
 the command. A bad pin, invalid frame, digest mismatch or failed round trip
 stops verification immediately. This corpus supplies no full-profile traces.
 Root reconstruction and history checks are separate.
+
+## Tiny and full state components
+
+Use the same pinned checkout for the [authorization](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/stf/authorizations/authorizations.asn)
+and [history](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/stf/history/history.asn)
+STF examples.
+
+```sh
+python3 -B verification/codec/test_components.py
+python3 -B verification/codec/components.py /path/to/jam-test-vectors
+```
+
+Each profile has five authorization and four history cases. The adapter
+authenticates both original files per case with a separate path-sorted
+checksum manifest per family and profile, using the trace manifest format.
+It independently encodes the JSON input prefix and both states, checks
+the NULL output and exact end of file, then passes **original binary spans**
+to the [state codecs](../../types/STATE.md). The projected authorization
+input is specific to the fixture and serves only to locate the first state.
+
+The [Gray Paper state mapping](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/merklization.tex#L22-L30)
+gives the following comparisons per profile, including both pre- and post-state.
+
+| Component | Exact round trips | Wire form |
+| --- | ---: | --- |
+| C(1) | 10 | One counted authorizer pool per core |
+| C(2) | 10 | Eighty hashes per core without count prefixes |
+| C(3) | 8 | Counted history followed by counted optional peaks |
+
+Tiny has two cores and full has 341. Each history record contains the
+header hash, accumulation superpeak (`beefy_root`), state root, four-byte
+little-endian slot and counted hash pairs, in that order. The
+[shared schema](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/lib/jam-types.asn#L431-L462)
+calls the first hash in each pair `WorkReportHash`. The Gray Paper describes
+a work-package hash. This check preserves the supplied 32 bytes and their
+order. It establishes serialization only. It does not derive package identities,
+evaluate a transition or reconstruct a full state root.
