@@ -29,7 +29,8 @@ PACKING = ("default", "direct-next", "restored", "plus16")
 SLOTS = {"slot32": 32, "slot64": 64}
 PACKING_MODES = {"packing": PACKING, "slots": ("default", "direct-next", *SLOTS)}
 ENTRY = {"default": 16, "direct-next": 16, "entry32": 32, "entry64": 64}
-ENTRY_MODES = {"entry": ENTRY, "checked": {"default": 16, "checked32": 32}}
+CHECKED_MODES = {"checked": {"default": 16, "checked32": 32}, "checked64": {"default": 16, "checked64": 64}}
+ENTRY_MODES = {"entry": ENTRY, **CHECKED_MODES}
 MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES,
          **{mode: tuple(arms) for mode, arms in ENTRY_MODES.items()}}
 FULL = (*PACKING_MODES, *ENTRY_MODES)
@@ -384,7 +385,7 @@ def target(mode, arch):
     if arch == "x86_64":
         return bench.X86_TARGET, target_flags(bench.X86_TARGET), f"-C target-cpu={bench.X86_TARGET}"
     # Native Linux ARM64 uses the compiler defaults for both languages.
-    if mode == "checked" and arch == "aarch64":
+    if mode in CHECKED_MODES and arch == "aarch64":
         return "", [], ""
     raise ValueError("unsupported dispatch target")
 
@@ -583,8 +584,9 @@ def summary(data):
     if mode == "placement":
         lines.append("76 guarded sites in each placement control. Direct-next covers all 82 sites.")
     # The source experiment leaves instruction selection and layout to the compiler.
-    elif mode == "checked":
-        lines.append("82 verified entries per bridge. Checked dispatch at 16 and 32 bytes, eight alternating pairs.")
+    elif mode in CHECKED_MODES:
+        boundary = CHECKED_MODES[mode][arms[1]]
+        lines.append(f"82 verified entries per bridge. Checked dispatch at 16 and {boundary} bytes, eight alternating pairs.")
     # The earlier entry mode also includes direct dispatch.
     elif mode == "entry":
         lines.append("82 verified entries per bridge. Checked and direct-next use 16-byte alignment. "

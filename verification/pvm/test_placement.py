@@ -279,16 +279,23 @@ class PlacementTests(unittest.TestCase):
 
     def test_checked(self):
         """Keep both targets checked and unfused across eight alternating pairs."""
-        arms = p.MODES["checked"]
-        self.assertEqual(p.schedule(arms), [["default", "checked32"], ["checked32", "default"]] * 4)
-        self.check_report("checked", arms, "aarch64")
+        # Verify the exact arm names and boundaries independently of the mode table.
+        for mode, candidate, boundary in (("checked", "checked32", 32), ("checked64", "checked64", 64)):
+            with self.subTest(mode=mode):
+                self.check_checked(mode, candidate, boundary)
+
+    def check_checked(self, mode, candidate, boundary):
+        """Check the requested pair and reject weaker candidate alignment."""
+        arms = p.MODES[mode]
+        self.assertEqual(p.schedule(arms), [["default", candidate], [candidate, "default"]] * 4)
+        self.check_report(mode, arms, "aarch64")
         # Reject mixed targets, changed alignment and either opt-in define.
         for arch in ("x86_64", "aarch64"):
-            data = self.evidence("checked", arch)
+            data = self.evidence(mode, arch)
             with self.assertRaises(ValueError):
                 p.metadata(dict(data, arch="x86_64" if arch == "aarch64" else "aarch64"))
             row = data["addresses"]["guest"]["thread.div.s"]
-            with patch.dict(row, checked32=row["checked32"] + 16), self.assertRaises(ValueError):
+            with patch.dict(row, {candidate: row[candidate] + boundary // 2}), self.assertRaises(ValueError):
                 p.metadata(data)
             # Exercise each ordinary object command independently.
             for arm in arms:
@@ -320,15 +327,16 @@ class PlacementTests(unittest.TestCase):
         with patch("subprocess.check_output", side_effect=sample) as calls:
             for src, inputs in (("perf", cases), ("guest", guests.CASES)):
                 data[src] = p.maps.ordered_series(src, inputs, None, Path("test"), p.schedule(arms))
-        self.assertEqual(calls.call_count, 352 if mode == "checked" else 704)
+        self.assertEqual(calls.call_count, 352 if mode in p.CHECKED_MODES else 704)
         text = p.summary(data)
-        contrasts = 1 if mode == "checked" else 6
+        contrasts = 1 if mode in p.CHECKED_MODES else 6
         self.assertEqual(text.count("Geometric mean"), contrasts)
         self.assertEqual(text.count("(0/8)"), contrasts * 22 * 3)
-        self.assertEqual(text.count("3.000 → 6.000 · 2.0000×" if mode == "checked" else "3.000 → 24.000 · 8.0000×"), 22)
+        self.assertEqual(text.count("3.000 → 6.000 · 2.0000×" if mode in p.CHECKED_MODES else "3.000 → 24.000 · 8.0000×"), 22)
         # Check the totals unique to each padding experiment.
-        if mode == "checked":
-            self.assertIn("default → checked32", text)
+        if mode in p.CHECKED_MODES:
+            self.assertIn(f"default → {arms[1]}", text)
+            self.assertIn(f"16 and {arms[1][-2:]} bytes", text)
             self.assertIn("aarch64" if arch == "aarch64" else "x86-64-v3", text)
         elif mode == "entry":
             self.assertIn("82 verified entries per bridge", text)
