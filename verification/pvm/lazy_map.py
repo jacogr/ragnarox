@@ -118,6 +118,7 @@ def main():
     # Avoid recording local edits under the identity of a clean commit.
     if bench.output("git", "status", "--porcelain"):
         raise ValueError("expected a clean checkout")
+    revision = bench.output("git", "rev-parse", "HEAD")
     arch = platform.machine()
     isa = bench.X86_TARGET if arch == "x86_64" else ""
     cargo = OUT.parent.resolve() / "cargo-home"
@@ -136,7 +137,7 @@ def main():
     subprocess.run([(OUT / "default-guest").resolve(), "prepare"], cwd=folder, check=True, timeout=3300)
     fixtures = {case: digest(path) for case, path in paths.items()}
     cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
-    data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=bench.output("git", "rev-parse", "HEAD"),
+    data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision,
                 cpu=bench.cpu_model(), arch=arch, compiler=bench.output(env["XLLC"], "--version"),
                 rust=bench.output("rustc", "--version"), rustflags=env["RUSTFLAGS"], builds=builds,
                 fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder),
@@ -146,8 +147,12 @@ def main():
         raise ValueError("changed guest fixtures")
     for arm in ARMS:
         for source, _ in DRIVERS:
+            # Every process must have used the driver built for its arm.
             if digest(OUT / f"{arm}-{source}") != builds[arm][source]["binary"]:
                 raise ValueError("changed driver")
+    # Do not publish results under a different checkout after a lengthy run.
+    if bench.output("git", "rev-parse", "HEAD") != revision or bench.output("git", "status", "--porcelain"):
+        raise ValueError("checkout changed during measurement")
     text = summary(data)
     (OUT / "results.json").write_text(json.dumps(data, indent=2) + "\n")
     (OUT / "summary.md").write_text(text)
