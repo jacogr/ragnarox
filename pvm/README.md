@@ -388,6 +388,13 @@ and runs the [pinned pipeline](../vendor/graypaper/text/pvm.tex) to retirement.
 `%BlockGas` exposes the elapsed cycles and the charge `max(cycles - 3, 1)`.
 No machine gas is deducted by this query.
 
+The opt-in `-Dpvm_gas_push` build requests inlining at the two calls
+to `@gas.push` in standalone pricing and prepared block decoding.
+Both paths use the same scheduler and original instruction. Pipeline
+advancement and the charge calculation stay unchanged. The
+[manual gas comparison](../verification/pvm/PERFORMANCE.md#preparation-and-dispatch-comparisons)
+selects this flag only for the candidate.
+
 Each cycle decodes up to four slots before issuing the oldest eligible
 instructions, up to five starts. The initial units are four each for ALU,
 load and store and one each for multiply and divide. A move redirects the

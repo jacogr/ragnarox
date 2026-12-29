@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Compare offset maps or branch linking in matched fresh processes."""
+"""Compare offset maps, branch linking or gas metering in matched fresh processes."""
 
 import argparse
 import hashlib
@@ -18,7 +18,7 @@ from bench_compiler import FUSION
 from doom_init import POLKAVM
 
 # Only offer builds that differ from the current interpreter.
-ACTIVE = ("map", "branch")
+ACTIVE = ("map", "branch", "gas")
 # Keep the original flags for validating reports from earlier revisions.
 # Insertion order sets the control first for fixture generation and ratios.
 DIRECTIONAL = "-Dpvm_directional"
@@ -26,6 +26,7 @@ LAZY_BRANCH = "-Dpvm_lazy_branch"
 EXPERIMENTS = {
     "map": ("offset maps", {"default": (), "lazy": ("-Dpvm_lazy_map",)}),
     "branch": ("branch linking", {"default": (), "lazy": (LAZY_BRANCH,)}),
+    "gas": ("inlined gas updates", {"default": (), "gas": ("-Dpvm_gas_push",)}),
     "directional": ("directional dispatch", {"default": (), "directional": (DIRECTIONAL,)}),
     "directional-branch": ("lazy linking with directional dispatch", {
         "directional": (DIRECTIONAL,), "both": (DIRECTIONAL, LAZY_BRANCH),
