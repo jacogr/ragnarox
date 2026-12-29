@@ -96,11 +96,23 @@ class PlacementTests(unittest.TestCase):
             compiler = dict(xllc=["-O3", *flags], clang=["-O3", "-march=x86-64-v3", "-mtune=generic"], version="test")
             builds[arm] = {src: dict(object=str(i) * 64, binary=str(i) * 64, assembly=str(i) * 64, compiler=compiler)
                            for src, _ in p.maps.DRIVERS}
-        # Keep the same guard offset for every synthetic function.
-        for i, name in enumerate(p.sites(), 1):
+        names = sorted(set(p.sites()) | p.EXCLUDED) if mode == "packing" else p.sites()
+        # Provide a consistent layout for each synthetic handler.
+        for i, name in enumerate(names, 1):
             entry = 128 * i
             jump = entry + 59
-            if mode == "placement":
+            # Model a 32-byte span reduction and independent 16-byte control.
+            if mode == "packing":
+                rows[name] = {}
+                # Give the direct builds identical bodies at different offsets.
+                for arm, span, added in (("default", 96, 0), ("direct-next", 64, 0),
+                                         ("restored", 96, 32), ("plus16", 80, 16)):
+                    offset = 128 + (i - 1) * span
+                    rows[name][arm] = dict(entry=65536 + offset, offset=offset, span=span, padding=added,
+                                           following=f"next{i}", size=82 if arm == "default" else 60,
+                                           sha256=("b" if arm == "default" else "a") * 64)
+            # Original placement moves the jump within a fixed span.
+            elif mode == "placement":
                 rows[name] = dict(entry=entry, default=jump, nop=jump, early=jump - 9)
             else:
                 rows[name] = dict(entry=entry, default_entry=entry - 32, default=jump - 32,
@@ -109,7 +121,7 @@ class PlacementTests(unittest.TestCase):
                                   padding=dict(padded=[0, 32], align16=[5, 27], align32=[5, 27]))
         return dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test",
                     arch="x86_64", os="Linux", isa=bench.X86_TARGET, rustflags="-C target-cpu=x86-64-v3",
-                    pvm_fusion=False, builds=builds, excluded=sorted(p.EXCLUDED),
+                    pvm_fusion=False, builds=builds, excluded=[] if mode == "packing" else sorted(p.EXCLUDED),
                     addresses=dict(perf=rows, guest=rows), fixture=p.maps.digest(bench.FIXTURE),
                     fixtures=dict.fromkeys(guests.CASES, "a" * 64))
 
@@ -124,6 +136,9 @@ class PlacementTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 p.metadata({**data, key: bad})
         row = data["addresses"]["guest"]["thread.sum"]
+        duplicate = data["addresses"]["guest"]["thread.add"]["default_entry"]
+        with patch.dict(row, default_entry=duplicate, default=duplicate + row["padded"] - row["entry"]), self.assertRaises(ValueError):
+            p.metadata(data)
         # Moving any address by one byte must invalidate the link evidence.
         for key in ("entry", "guard", "padded", "align16", "align32"):
             with patch.dict(row, {key: row[key] + 1}), self.assertRaises(ValueError):
@@ -134,9 +149,37 @@ class PlacementTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.metadata(data)
 
+    def test_trailing(self):
+        """Keep all padding outside the function and before the next alignment."""
+        asm = (".Lthread.sum:\n\tjmpq\t*%rax # TAILCALL\n.Lfunc_end1:\n"
+               "\t.size\t.Lthread.sum, .Lfunc_end1-.Lthread.sum\n\t.cfi_endproc\n\t.p2align\t4\n")
+        self.assertEqual(p.trailing(asm, {"thread.sum": 0}), asm)
+        self.assertEqual(p.trailing(asm, {"thread.sum": 16}), asm.replace("\t.p2align", "\t.nops 16, 9\n\t.p2align"))
+        # Reject fallthrough and changes to entry alignment.
+        for code, count in ((asm.replace("jmpq", "callq"), 16), (asm, -16), (asm, 8)):
+            with self.assertRaises(ValueError):
+                p.trailing(code, {"thread.sum": count})
+
+    def test_packing(self):
+        """Replay the complete direct handler set and reject changed evidence."""
+        data = self.evidence("packing")
+        self.assertEqual(p.metadata(data), "packing")
+        rows = data["addresses"]["guest"]
+        row = rows["thread.div.s"]["restored"]
+        # Tamper with one property at a time, including a valid but different digest.
+        for key, bad in (("entry", row["entry"] + 16), ("offset", row["offset"] + 16), ("size", 59),
+                         ("padding", 16), ("span", 95), ("following", "other"), ("sha256", "c" * 64)):
+            with self.subTest(key=key), patch.dict(row, {key: bad}), self.assertRaises(ValueError):
+                p.metadata(data)
+        with patch.dict(data["builds"]["direct-next"]["perf"]["compiler"], xllc=["-O3"]), self.assertRaises(ValueError):
+            p.metadata(data)
+        del rows["thread.div.s"]
+        with self.assertRaises(ValueError):
+            p.metadata(data)
+
     def test_report(self):
         """Exercise all 704 launches and six pairwise comparisons in each mode."""
-        # Both selectors must reconstruct the complete comparison.
+        # All selectors must reconstruct the complete comparison.
         for mode, arms in p.MODES.items():
             with self.subTest(mode=mode):
                 self.check_report(mode, arms)
@@ -161,7 +204,11 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(text.count("Geometric mean"), 6)
         self.assertEqual(text.count("(0/8)"), 6 * 22 * 3)
         self.assertEqual(text.count("3.000 → 24.000 · 8.0000×"), 22)
-        if mode == "alignment":
+        # Check the totals unique to each padding experiment.
+        if mode == "packing":
+            self.assertIn("| perf | plus16 | 1312 | 82 |", text)
+            self.assertIn("direct-next → restored", text)
+        elif mode == "alignment":
             self.assertIn("| perf | align16 | 380 | 2052 | 0 |", text)
             self.assertIn("padded → align32", text)
         data["guest"]["order"][1].reverse()
