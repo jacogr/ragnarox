@@ -14,6 +14,9 @@ endif
 ifneq ($(wildcard lib/hash),)
 IMPORTS += -I rx-hash=lib/hash
 endif
+ifneq ($(wildcard merkle),)
+IMPORTS += -I rx-merkle=merkle
+endif
 ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif
