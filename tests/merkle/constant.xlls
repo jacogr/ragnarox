@@ -1,0 +1,119 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-hash:keccak> { @keccak.256 }
+&import <rx-merkle:node> { %Digest, %HashFn }
+&import <rx-merkle:constant> { @constant.root, @constant.page, @constant.trace, @constant.verify }
+
+; Use distinct one-byte leaves so page order is visible.
+define private void @leaves(&ref [5 x %Bytes] ~v) {
+	~v[0] = &s"a"
+	~v[1] = &s"b"
+	~v[2] = &s"c"
+	~v[3] = &s"d"
+	~v[4] = &s"e"
+	ret void
+}
+
+; Match an independent root and every page through the full tree.
+define private i1 @check(i64 %count, %HashFn %hash, %Bytes %expected) {
+	~v: [5 x %Bytes]
+	@leaves(~v)
+	%items = @slice.from<&const %Bytes>(&addr(~v[0]), %count)
+	~buf: [69 x i8]
+	%work = @slice.from(&addr(~buf[0]), 69)
+	~root: %Digest
+	&try @constant.root(%items, %hash, %work, ~root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32), %expected)
+	~page: [5 x %Digest]
+	~trace: [3 x %Digest]
+	%p = @slice.from(&addr(~page[0]), 5)
+	%t = @slice.from(&addr(~trace[0]), 3)
+	~x: i64 = 0
+	; Exercise individual leaves and pages larger than the tree.
+	&while icmp ule i64 ~x, 6 {
+		~i: i64 = 0
+		; Include the last occupied page even when it is partial.
+		&while icmp ult i64 &(shl i64 ~i, ~x), %count {
+			; Use only the populated leaf hashes.
+			&if %n = @constant.page(%items, ~x, ~i, %hash, %work, %p) {
+				; Use only the sibling levels above this page.
+				&if %d = @constant.trace(%items, ~x, ~i, %hash, %work, %t) {
+					%leaves = @slice.from<&const %Digest>(&addr(~page[0]), %n)
+					%proof = @slice.from<&const %Digest>(&addr(~trace[0]), %d)
+					&try @constant.verify(%leaves, %count, ~x, ~i, %proof, %hash, %work, ~root)
+					~page[0][0] = xor i8 ~page[0][0], 1
+					&try !@constant.verify(%leaves, %count, ~x, ~i, %proof, %hash, %work, ~root)
+				; Three slots cover every path in these five-item trees.
+				} &else { &ret false }
+			; The page array holds all real leaves in each fixture.
+			} &else { &ret false }
+			~i = add i64 ~i, 1
+		}
+		&try(none) @constant.page(%items, ~x, ~i, %hash, %work, %p)
+		&try(none) @constant.trace(%items, ~x, ~i, %hash, %work, %t)
+		~x = add i64 ~x, 1
+	}
+	&ret true
+}
+
+; Independent padded trees using Python hashlib.blake2b and OpenSSL Keccak.
+&test "constant depth hashes prefixed leaves and pads to the next power of two" {
+	&try @check(0, @blake2b.256,
+		&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
+	&try @check(1, @blake2b.256,
+		&s"\34\0F\E8\C8\EC\9F\B3\9F\02\36\D8\54\54\49\C7\8A\03\A7\8A\10\24\C8\7C\78\CC\43\6D\ED\64\7C\99\3D")
+	&try @check(2, @blake2b.256,
+		&s"\3A\B9\AC\F5\8B\62\41\43\3E\EC\3B\C7\87\4D\85\44\59\A4\2F\E8\9C\FB\BB\E9\2C\3F\0E\DC\49\08\BC\4D")
+	&try @check(3, @blake2b.256,
+		&s"\B7\85\1D\4F\C1\43\08\99\26\74\C4\B6\36\1E\DC\A5\1E\B4\F3\34\22\E4\C7\D4\06\13\A8\EA\AA\B2\65\1C")
+	&try @check(4, @blake2b.256,
+		&s"\F0\00\AA\A4\44\22\DF\51\A3\0E\88\64\89\8A\EA\64\F9\C4\5E\FD\DD\A0\2D\3A\74\4A\0C\46\01\3A\62\31")
+	&try @check(5, @blake2b.256,
+		&s"\58\BD\F1\44\D3\F1\81\6E\72\54\26\91\EF\C6\59\71\2D\09\C1\41\30\4A\BC\86\D6\B0\75\EA\4B\2B\2F\15")
+	&try @check(5, @keccak.256,
+		&s"\14\92\74\25\43\21\D8\8D\E1\6A\19\25\39\C3\A7\7D\FD\BF\2D\0C\1E\99\F3\E0\40\0C\9A\13\9C\77\00\8A")
+}
+
+&test "a partial final page omits virtual leaves and has a top-down trace" {
+	~v: [5 x %Bytes]
+	@leaves(~v)
+	%items = @slice.from<&const %Bytes>(&addr(~v[0]), 5)
+	~buf: [69 x i8]
+	%work = @slice.from(&addr(~buf[0]), 69)
+	~root: %Digest
+	&try @constant.root(%items, @blake2b.256, %work, ~root)
+	~page: [2 x %Digest] = zeroinitializer
+	~path: [3 x %Digest] = zeroinitializer
+	%p = @slice.from(&addr(~page[0]), 2)
+	%t = @slice.from(&addr(~path[0]), 3)
+	; Page two of size two contains only H("$leaf" || "e").
+	&try(success = 1) @constant.page(%items, 1, 2, @blake2b.256, %work, %p)
+	&try(success = 2) @constant.trace(%items, 1, 2, @blake2b.256, %work, %t)
+	&try @str.equal(@slice.from<&const i8>(&addr(~page[0][0]), 32),
+		&s"\65\39\FC\1A\31\F3\0D\15\62\C7\87\22\25\74\88\59\E9\E3\F8\41\D9\1F\45\19\62\32\B8\83\50\44\A1\54")
+	; Opposite subtrees cover the first four real items, then two zero leaves.
+	&try @str.equal(@slice.from<&const i8>(&addr(~path[0][0]), 32),
+		&s"\F0\00\AA\A4\44\22\DF\51\A3\0E\88\64\89\8A\EA\64\F9\C4\5E\FD\DD\A0\2D\3A\74\4A\0C\46\01\3A\62\31")
+	&try @str.equal(@slice.from<&const i8>(&addr(~path[1][0]), 32),
+		&s"\3D\A7\DA\A8\38\5B\9E\0C\D6\6E\3A\A6\F8\18\0F\60\7A\F1\D5\5C\05\D6\D9\42\AE\7A\84\51\49\95\1D\F5")
+	%one = @slice.from<&const %Digest>(&addr(~page[0]), 1)
+	%two = @slice.from<&const %Digest>(&addr(~page[0]), 2)
+	%proof = @slice.from<&const %Digest>(&addr(~path[0]), 2)
+	%short = @slice.from<&const %Digest>(&addr(~path[0]), 1)
+	%extra = @slice.from<&const %Digest>(&addr(~path[0]), 3)
+	&try @constant.verify(%one, 5, 1, 2, %proof, @blake2b.256, %work, ~root)
+	&try !@constant.verify(%two, 5, 1, 2, %proof, @blake2b.256, %work, ~root)
+	&try !@constant.verify(%one, 5, 1, 2, %short, @blake2b.256, %work, ~root)
+	&try !@constant.verify(%one, 5, 1, 2, %extra, @blake2b.256, %work, ~root)
+	&try !@constant.verify(%one, 5, 1, 3, %proof, @blake2b.256, %work, ~root)
+	&try !@constant.verify(%one, -1, 1, 2, %proof, @blake2b.256, %work, ~root)
+	~path[0][1] = xor i8 ~path[0][1], 1
+	&try !@constant.verify(%one, 5, 1, 2, %proof, @blake2b.256, %work, ~root)
+	&try(none) @constant.trace(%items, 0, 0, @blake2b.256, %work, %p)
+	&try(none) @constant.page(%items, 64, 0, @blake2b.256, %work, %p)
+	&try(none) @constant.page(%items, 1, -1, @blake2b.256, %work, %p)
+}
