@@ -63,3 +63,28 @@ The legacy static tickets-per-validator value of 3 does not apply.
 The independent block limit applies during submission slots. After the
 submission window closes the sequence must be empty. Callers check that
 window and the block count separately.
+
+## Validator keys and signatures
+
+`<rx-types:keys>` follows the [Safrole validator layout](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L106-L112)
+and [signature widths](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/notation.tex#L163-L171).
+Append `.read` or `.write` to each operation below.
+
+| Type | Operation | Octets |
+| --- | --- | ---: |
+| `%BandersnatchKey` | `@bander.key` | 32 |
+| `%Ed25519Key` | `@ed.key` | 32 |
+| `%BlsKey` | `@bls.key` | 144 |
+| `%ValidatorKey` | `@validator.key` | 336 |
+| `%BandersnatchSignature` | `@bander.signature` | 96 |
+| `%Ed25519Signature` | `@ed.signature` | 64 |
+
+A validator key contains `bander`, `ed` and `bls` in that order, then
+128 octets of opaque `metadata`. Each individual key and signature has a
+borrowed `bytes` field. Keep the underlying storage live and unchanged.
+Only lengths are checked. Cryptographic validity is outside this codec.
+
+Writers allow overlap. The tuple writer stages 336 bytes locally before
+copying to caller storage. Truncation or a malformed component leaves
+the cursor and destination unchanged, with the same failure results as
+the primitive operations.
