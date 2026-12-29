@@ -1,0 +1,70 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:availability> { %Availability, @availability.read, @availability.write }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "availability separates bundle, shard and segment widths across profiles" {
+	~wire: %Bytes = &s"<0123456789abcdefghijklmnopqrstuv\01\02\03\00ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\FF\03abcdefghijklmnopqrstuvwxyz012345\00\0C>"
+	%tiny = @config.tiny()
+	%full = @config.full()
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	&try(none) @availability.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 1
+	%spec = &try @availability.read(~r, %full)
+	&try icmp eq i64 ~r/pos, 105
+	&try @str.equal(%spec/package/bytes, &s"0123456789abcdefghijklmnopqrstuv")
+	&try icmp eq i64 %spec/length, u0x030201
+	&try @str.equal(%spec/erasure/bytes, &s"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+	&try icmp eq i64 %spec/shards, 1023
+	&try @str.equal(%spec/root/bytes, &s"abcdefghijklmnopqrstuvwxyz012345")
+	&try icmp eq i64 %spec/segments, 3072
+	~dst: [106 x i8] = zeroinitializer
+	~dst[0] = 60
+	~dst[105] = 62
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 106)))
+	~w/pos = 1
+	&try !@availability.write(~w, %tiny, %spec)
+	&try icmp eq i64 ~w/pos, 1
+	&try @availability.write(~w, %full, %spec)
+	&try icmp eq i64 ~w/pos, 105
+	~r/pos = 3
+	~w/pos = 3
+	&try(none) @availability.read(~r, %full)
+	&try !@availability.write(~w, %full, %spec)
+	&try icmp eq i64 ~r/pos, 3
+	&try icmp eq i64 ~w/pos, 3
+	&try @str.equal(~wire, &(@slice.from<&const i8>(&addr(~dst[0]), 106)))
+}
+
+&test "tiny availability admits six shards and rejects excessive counts" {
+	~src: [104 x i8] = zeroinitializer
+	~src[68] = 6
+	%tiny = @config.tiny()
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 104)))
+	~spec: %Availability = &try @availability.read(~r, %tiny)
+	~dst: [104 x i8] = zeroinitializer
+	~dst[0] = 42
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 104)))
+	~spec/length = 13904951
+	&try !@availability.write(~w, %tiny, ~spec)
+	~spec/length = 13904950
+	~spec/segments = 3073
+	&try !@availability.write(~w, %tiny, ~spec)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+	~spec/segments = 3072
+	&try @availability.write(~w, %tiny, ~spec)
+	~r = @reader.from(&(@slice.from<&const i8>(&addr(~dst[0]), 104)))
+	%max = &try @availability.read(~r, %tiny)
+	&try icmp eq i64 %max/length, 13904950
+	~r/pos = 0
+	~dst[32] = add i8 ~dst[32], 1
+	&try(none) @availability.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 0
+}

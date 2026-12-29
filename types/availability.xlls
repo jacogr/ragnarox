@@ -1,0 +1,53 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 213–220, reporting_assurance.tex
+; eq:avspec and eq:reportrefineload. The active set is a state check.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { @slice.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-types:primitive> { %Hash, @hash.read, @hash.write }
+&import <rx-types:config> { %Config, @config.validators }
+
+%Availability = &struct {
+	package: %Hash, length: i64, erasure: %Hash, shards: i64, root: %Hash, segments: i64
+}
+
+; All three counts are unsigned. The chain profile restricts the shard count.
+define private i1 @availability.valid(%Config %config, %Availability %spec) {
+	&try icmp ule i64 %spec/length, 13904950
+	&try icmp ule i64 %spec/segments, 3072
+	&ret @config.validators(%config, %spec/shards)
+}
+
+; Decode the entire 104-byte tuple before publishing any hash views.
+define ?%Availability @availability.read(&ref %Reader ~r, %Config %config) {
+	~trial: %Reader = ~r
+	~spec: %Availability = zeroinitializer
+	~spec/package = &try @hash.read(~trial)
+	~spec/length = &try @fixed.read(~trial, 4)
+	~spec/erasure = &try @hash.read(~trial)
+	~spec/shards = &try @fixed.read(~trial, 2)
+	~spec/root = &try @hash.read(~trial)
+	~spec/segments = &try @fixed.read(~trial, 2)
+	; Reject impossible counts even when every fixed field fits.
+	&if !@availability.valid(%config, ~spec) { &ret(none) }
+	~r = ~trial
+	&ret ~spec
+}
+
+; Stage fixed fields together to preserve overlapping sources and atomicity.
+define i1 @availability.write(&ref %Writer ~w, %Config %config, %Availability %spec) {
+	&try @availability.valid(%config, %spec)
+	~buf: [104 x i8] = zeroinitializer
+	~stage: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 104)))
+	&try @hash.write(~stage, %spec/package)
+	&try @fixed.write(~stage, 4, %spec/length)
+	&try @hash.write(~stage, %spec/erasure)
+	&try @fixed.write(~stage, 2, %spec/shards)
+	&try @hash.write(~stage, %spec/root)
+	&try @fixed.write(~stage, 2, %spec/segments)
+	&ret @bytes.write.fixed(~w, 104, &(@slice.from<&const i8>(&addr(~buf[0]), 104)))
+}

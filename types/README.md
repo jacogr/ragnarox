@@ -45,9 +45,9 @@ Choose the profile explicitly. The fields below are unsigned 32-bit counts.
 | Source | `cores` | `epoch` (slots) | `maxTickets` (submissions per block) |
 | --- | ---: | ---: | ---: |
 | [Full, Gray Paper v0.8.1 definitions](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/definitions.tex#L261-L272) | 341 | 600 | 16 |
-| [Tiny, legacy fixture parameters](https://github.com/w3f/jamtestvectors/blob/1dc503af37ae8ecc7b6e24a393f6102801c0c80c/README.md#tiny) | 2 | 12 | 3 |
+| [Tiny, v0.8.1 fixture parameters](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/README.md#tiny) | 2 | 12 | 3 |
 
-Tiny borrows only those three test parameters from the v0.7.1 fixtures.
+Tiny borrows only those three test parameters from the v0.8.1 fixtures.
 Both profiles apply [v0.8.1 Safrole](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L299-L319).
 The [validator count rule](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L94-L102)
 allows multiples of three from 6 through three times the core count.
@@ -59,7 +59,7 @@ Pass the **post-transition pending validator count** to
 Use `@config.entry.valid(config, pending, index)` on an already decoded
 unsigned byte. It returns false for invalid parameters or an out-of-range index.
 With six pending validators the tiny bound is 4, so index 3 is valid.
-The legacy static tickets-per-validator value of 3 does not apply.
+The fixture README lists a static tickets-per-validator value of 3. The dynamic bound above governs submissions.
 The independent block limit applies during submission slots. After the
 submission window closes the sequence must be empty. Callers check that
 window and the block count separately.
@@ -217,3 +217,20 @@ Digest writes take disjoint writable scratch as the third argument.
 As with work items, only `@digest.stage` can leave a partial prefix in
 a disposable writer. Normal reads and writes preserve cursors and output
 on failure and return `none` or `false` respectively.
+
+## Availability specifications
+
+`<rx-types:availability>` exposes `%Availability`,
+`@availability.read(reader, config)` and
+`@availability.write(writer, config, spec)`. The
+[104-byte specification](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L213-L220)
+pairs a package hash with a four-byte bundle length, an erasure root
+with a two-byte shard count and a segment root with a two-byte segment
+count. The [report limits](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L333-L345)
+allow up to 13,904,950 bundle bytes and 3,072 segments. The shard count
+must be a valid validator count in the chosen profile. Matching the
+actual active set requires chain state.
+
+The three hashes borrow live input. Keep it unchanged during use.
+Writes stage 104 bytes locally and allow overlap. Failure preserves
+cursors and output and returns `none` or `false` respectively.
