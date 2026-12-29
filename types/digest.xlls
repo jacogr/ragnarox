@@ -1,0 +1,94 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 222–235, 308–317.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-codecs:bytes> { @bytes.read.variable, @bytes.write.variable, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-types:primitive> { %ServiceId, %Hash, @service.read, @service.write, @hash.read, @hash.write }
+
+%WorkResult = &struct { tag: i8, output: %Bytes }
+%WorkDigest = &struct {
+	service: %ServiceId, code: %Hash, payload: %Hash, limit: i64,
+	result: %WorkResult, used: i64, imports: i64, extrinsics: i64,
+	size: i64, exports: i64
+}
+
+; Zero denotes success even for empty output. Errors have no length prefix.
+define ?%WorkResult @result.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	~result: %WorkResult = zeroinitializer
+	%tag = &try @tag.read(~trial, 6)
+	~result/tag = trunc i64 %tag to i8
+	; Bound the blob by the entire trace and result budget.
+	&if icmp eq i64 %tag, 0 {
+		~result/output = &try @bytes.read.variable(~trial, 49152)
+	}
+	~r = ~trial
+	&ret ~result
+}
+
+; Reserve one byte and copy a success payload before filling in its tag.
+define i1 @result.write(&ref %Writer ~w, %WorkResult %result) {
+	; Errors consist solely of their assigned tag.
+	&if icmp ne i8 %result/tag, 0 {
+		&try icmp eq i64 %result/output/len, 0
+		&ret @tag.write(~w, 6, &(zext i8 %result/tag to i64))
+	}
+	&try icmp uge i64 &(@writer.remaining(~w)), 1
+	~trial: %Writer = ~w
+	~trial/pos = add i64 ~trial/pos, 1
+	&try @bytes.write.variable(~trial, 49152, %result/output)
+	~w/bytes/data[~w/pos] = 0
+	~w = ~trial
+	&ret true
+}
+
+; Each activity counter is a general natural bounded by its report total
+; (reporting_assurance.tex eq:reportrefineload).
+define ?%WorkDigest @digest.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	~item: %WorkDigest = zeroinitializer
+	~item/service = &try @service.read(~trial)
+	~item/code = &try @hash.read(~trial)
+	~item/payload = &try @hash.read(~trial)
+	~item/limit = &try @fixed.read(~trial, 8)
+	; The fixed field is the accumulation gas allowance.
+	&if icmp ugt i64 ~item/limit, 47000000 { &ret(none) }
+	~item/result = &try @result.read(~trial)
+	~item/used = &try @tag.read(~trial, 23500000000)
+	~item/imports = &try @tag.read(~trial, 3072)
+	~item/extrinsics = &try @tag.read(~trial, 128)
+	~item/size = &try @tag.read(~trial, 13791360)
+	~item/exports = &try @tag.read(~trial, 3072)
+	~r = ~trial
+	&ret ~item
+}
+
+; Append to a disposable report writer. Failure may leave a partial digest.
+define i1 @digest.stage(&ref %Writer ~stage, %WorkDigest %item) {
+	&try icmp ule i64 %item/limit, 47000000
+	&try @service.write(~stage, %item/service)
+	&try @hash.write(~stage, %item/code)
+	&try @hash.write(~stage, %item/payload)
+	&try @fixed.write(~stage, 8, %item/limit)
+	&try @result.write(~stage, %item/result)
+	&try @tag.write(~stage, 23500000000, %item/used)
+	&try @tag.write(~stage, 3072, %item/imports)
+	&try @tag.write(~stage, 128, %item/extrinsics)
+	&try @tag.write(~stage, 13791360, %item/size)
+	&ret @tag.write(~stage, 3072, %item/exports)
+}
+
+; Commit the entire digest from disjoint caller scratch.
+define i1 @digest.write(&ref %Writer ~w, %WorkDigest %item, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Avoid staging a larger digest than the destination can hold.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @digest.stage(~stage, %item)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
