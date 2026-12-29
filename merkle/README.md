@@ -50,3 +50,32 @@ tools/native-xllc test tests/merkle/balanced.xlls -O3 \
   -I rx-merkle=merkle -I rx-hash=lib/hash \
   -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
 ```
+
+## Constant-depth trees
+
+Import `<rx-merkle:constant>`. Each real leaf hashes `"$leaf" || item`.
+The sequence is padded with zero digests to the next power of two.
+Internal nodes hash `"$node" || left || right` with the selected hash.
+The empty tree has a zero root and no valid page. A singleton root is
+the prefixed leaf hash. Use work space of at least 69 bytes or five bytes
+plus the largest input size, whichever is greater.
+
+- `@constant.root(items, hash, work, out)` and
+  `@constant.leaf(item, hash, work, out)` fill one digest on success.
+- `@constant.page(items, x, index, hash, work, out)` hashes the real
+  items of page `index`, starting at item `index * 2^x`. It returns
+  the number of digests written. The final page excludes padding.
+- `@constant.trace(items, x, index, hash, work, path)` writes the
+  top-down sibling hashes. It returns the number of levels above the
+  page, `max(0, ceil(log2(count)) - x)`. With `x = 0` this is a single
+  item's proof. A page covering the entire tree has an empty proof.
+- `@constant.verify(page, count, x, index, path, hash, work, root)`
+  expects the exact slice of real leaf hashes and the exact trace,
+  plus the trusted item count, page coordinates and root. Compare the
+  relevant leaf with `@constant.leaf` to authenticate a specific item.
+  The verifier checks page length, inserts the required padding and
+  rebuilds the root. Counts above 2^63 are rejected.
+
+All output slices hold caller-owned digests. Insufficient capacity or
+invalid page indices return none. Discard partial page and trace data
+on failure. A false verification result includes insufficient work space.

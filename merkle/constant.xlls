@@ -1,0 +1,177 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, constant-depth binary trees.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-merkle:node> { %HashFn, %Digest, @merkle.hash }
+
+; Live slices of byte views fit below 2^63 items. Width one also covers zero.
+define private i64 @constant.width(i64 %count) {
+	~width: i64 = 1
+	; Double until all leaves fit at the same depth.
+	&while icmp ult i64 ~width, %count { ~width = shl i64 ~width, 1 }
+	&ret ~width
+}
+
+; For a page larger than the tree, page zero covers the complete tree.
+define private i64 @constant.span(i64 %width, i64 %exponent) {
+	; Bound the shift before forming a machine word.
+	&if icmp uge i64 %exponent, 63 { &ret %width }
+	%span = shl i64 1, %exponent
+	&ret select i1 &(icmp ult i64 %span, %width), i64 %span, i64 %width
+}
+
+; Only pages starting inside the real sequence can have a trace.
+define private i1 @constant.valid(i64 %count, i64 %span, i64 %index) {
+	; Bound the index before multiplying, without rounding up the count.
+	&try icmp ne i64 %count, 0
+	&ret icmp ule i64 %index, &(udiv i64 &(sub i64 %count, 1), %span)
+}
+
+; The final page excludes any zero leaves to the right of the real input.
+define private i64 @constant.take(i64 %count, i64 %span, i64 %start) {
+	%remain = sub i64 %count, %start
+	&ret select i1 &(icmp ult i64 %remain, %span), i64 %remain, i64 %span
+}
+
+; Apply the leaf domain only to real items.
+define i1 @constant.leaf(%Bytes %item, %HashFn %hash, %Slice(i8) %work, &ref %Digest ~out) {
+	&ret @merkle.hash(%hash, &s"$leaf", %item, &s"", %work, ~out)
+}
+
+; Return just the real hashed items of the requested page, without padding.
+define ?i64 @constant.page(%Slice(&const %Bytes) %items, i64 %exponent, i64 %index,
+		%HashFn %hash, %Slice(i8) %work, %Slice(%Digest) %out) {
+	%span = @constant.span(@constant.width(%items/len), %exponent)
+	; Empty and entirely padded pages have no real leaf to return.
+	&if !@constant.valid(%items/len, %span, %index) { &ret(none) }
+	%start = mul i64 %index, %span
+	%take = @constant.take(%items/len, %span, %start)
+	; Reserve the complete real page before writing its first digest.
+	&if icmp ugt i64 %take, %out/len { &ret(none) }
+	~i: i64 = 0
+	; Stop at the real end of a partial final page.
+	&while icmp ult i64 ~i, %take {
+		; A short work buffer cannot hold the next prefixed item.
+		&if !@constant.leaf(%items/data[&(add i64 %start, ~i)], %hash, %work, %out/data[~i]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret %take
+}
+
+; Combine two complete node hashes in left-to-right order.
+define private i1 @constant.parent(&const %Digest ~a, &const %Digest ~b, %HashFn %hash,
+		%Slice(i8) %work, &ref %Digest ~out) {
+	%left = @slice.from<&const i8>(&addr(~a[0]), 32)
+	%right = @slice.from<&const i8>(&addr(~b[0]), 32)
+	&ret @merkle.hash(%hash, &s"$node", %left, %right, %work, ~out)
+}
+
+; Reduce either original items or a page of already hashed leaves.
+; The virtual suffix consists of zero leaves, including the empty root.
+define private i1 @constant.reduce(%Slice(&const %Bytes) %items, %Slice(&const %Digest) %page,
+		i64 %start, i64 %width, %HashFn %hash, %Slice(i8) %work, &ref %Digest ~out) {
+	%raw = icmp ne i64 %items/len, 0
+	%len = select i1 %raw, i64 %items/len, i64 %page/len
+	; All descendants of a padded subtree agree at each height.
+	&if icmp uge i64 %start, %len {
+		~zero: %Digest = zeroinitializer
+		~span: i64 = 1
+		; Compute a fully padded subtree with one hash per level.
+		&while icmp ult i64 ~span, %width {
+			~next: %Digest
+			&try @constant.parent(~zero, ~zero, %hash, %work, ~next)
+			~zero = ~next
+			~span = shl i64 ~span, 1
+		}
+		~out = ~zero
+		&ret true
+	}
+	; Page verification receives the already prefixed leaf hashes.
+	&if icmp eq i64 %width, 1 {
+		; Original inputs still need the leaf domain and hash.
+		&if %raw { &ret @constant.leaf(%items/data[%start], %hash, %work, ~out) }
+		~out = %page/data[%start]
+		&ret true
+	}
+	%half = lshr i64 %width, 1
+	~a: %Digest
+	~b: %Digest
+	&try @constant.reduce(%items, %page, %start, %half, %hash, %work, ~a)
+	&try @constant.reduce(%items, %page, &(add i64 %start, %half), %half, %hash, %work, ~b)
+	&ret @constant.parent(~a, ~b, %hash, %work, ~out)
+}
+
+; Compute N(C(items)) with no materialized padding.
+define i1 @constant.root(%Slice(&const %Bytes) %items, %HashFn %hash, %Slice(i8) %work, &ref %Digest ~out) {
+	~empty: %Slice(&const %Digest) = zeroinitializer
+	&ret @constant.reduce(%items, ~empty, 0, @constant.width(%items/len), %hash, %work, ~out)
+}
+
+; Emit top-down sibling hashes down to the requested page boundary.
+define ?i64 @constant.trace(%Slice(&const %Bytes) %items, i64 %exponent, i64 %index,
+		%HashFn %hash, %Slice(i8) %work, %Slice(%Digest) %path) {
+	%width = @constant.width(%items/len)
+	%span = @constant.span(%width, %exponent)
+	; Reject a trace that would navigate only into the padding.
+	&if !@constant.valid(%items/len, %span, %index) { &ret(none) }
+	%target = mul i64 %index, %span
+	~empty: %Slice(&const %Digest) = zeroinitializer
+	~start: i64 = 0
+	~size: i64 = %width
+	~depth: i64 = 0
+	; Each split discards the half opposite the target.
+	&while icmp ugt i64 ~size, %span {
+		; Each discarded half needs one output slot.
+		&if icmp uge i64 ~depth, %path/len { &ret(none) }
+		~size = lshr i64 ~size, 1
+		%mid = add i64 ~start, ~size
+		%left = icmp ult i64 %target, %mid
+		%other = select i1 %left, i64 %mid, i64 ~start
+		; Stop if the opposite subtree exceeds the available work space.
+		&if !@constant.reduce(%items, ~empty, %other, ~size, %hash, %work, %path/data[~depth]) { &ret(none) }
+		~start = select i1 %left, i64 ~start, i64 %mid
+		~depth = add i64 ~depth, 1
+	}
+	&ret ~depth
+}
+
+; Match the real page size and exact trace length before rebuilding the root.
+define i1 @constant.verify(%Slice(&const %Digest) %page, i64 %count, i64 %exponent, i64 %index,
+		%Slice(&const %Digest) %path, %HashFn %hash, %Slice(i8) %work, &const %Digest ~root) {
+	; Bound the supplied count even when there is no corresponding input slice.
+	&try icmp ule i64 %count, u0x8000000000000000
+	%width = @constant.width(%count)
+	%span = @constant.span(%width, %exponent)
+	&try @constant.valid(%count, %span, %index)
+	%take = @constant.take(%count, %span, &(mul i64 %index, %span))
+	&try icmp eq i64 %page/len, %take
+	~depth: i64 = 0
+	~size: i64 = %width
+	; The proof omits levels covered by the page.
+	&while icmp ugt i64 ~size, %span {
+		~size = lshr i64 ~size, 1
+		~depth = add i64 ~depth, 1
+	}
+	&try icmp eq i64 %path/len, ~depth
+	~empty: %Slice(&const %Bytes) = zeroinitializer
+	~value: %Digest
+	&try @constant.reduce(~empty, %page, 0, %span, %hash, %work, ~value)
+	~at: i64 = %index
+	; Walk the proof backward using the low page-index bit at each step.
+	&while icmp ne i64 ~depth, 0 {
+		~depth = sub i64 ~depth, 1
+		~parent: %Digest
+		; An even page is a left child.
+		&if icmp eq i64 &(and i64 ~at, 1), 0 {
+			&try @constant.parent(~value, %path/data[~depth], %hash, %work, ~parent)
+		; An odd page has an older sibling on the left.
+		} &else {
+			&try @constant.parent(%path/data[~depth], ~value, %hash, %work, ~parent)
+		}
+		~value = ~parent
+		~at = lshr i64 ~at, 1
+	}
+	&ret @str.equal(@slice.from<&const i8>(&addr(~value[0]), 32), @slice.from<&const i8>(&addr(~root[0]), 32))
+}
