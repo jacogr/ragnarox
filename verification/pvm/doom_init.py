@@ -48,6 +48,7 @@ def layout(compiler, folder, binary):
     named = folder / "named.o"
     subprocess.run([compiler, "expand", "verification/pvm/guest.xlls", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                    "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                     "-I", "vendor/xllc-bindings/bindings/libc", "-o", ir], check=True)
     subprocess.run([LLVM / "clang", "-O2", "-Wa,-L", "-c", ir, "-o", named], check=True)
     # Compare code separately from symbol tables and object metadata.

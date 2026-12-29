@@ -50,7 +50,8 @@ def text_section(path, scratch):
 def companion(source, scratch, clang_flags=(), *, fusion=None):
     """Recover local labels from the same uninstrumented bridge used for timing."""
     bridge = bench.HERE / f"{source}.xlls"
-    imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
+    imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+               "-I", "llvm=vendor/xllc-bindings/bindings/llvm"]
     # Only the guest bridge imports the libc bindings.
     if source == "guest":
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])

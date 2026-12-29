@@ -66,6 +66,7 @@ def build():
         env["RUSTFLAGS"] = f"-C target-cpu={isa}"
     subprocess.run([here / "bench_compiler.py", "build", bridge, "-I", f"rx-pvm={OUT}/pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                    "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                     "-I", "vendor/xllc-bindings/bindings/libc", "--emit=obj", "-O3",
                     "-o", env["PVM_BRIDGE"]], env=env, check=True)
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", "guests",

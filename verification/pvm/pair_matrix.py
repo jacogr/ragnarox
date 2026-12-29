@@ -20,6 +20,7 @@ import linked
 from doom_init import POLKAVM
 
 BASE = "7edad9300ee3eb8414bafd52db0f21fc8c11391a"
+BASE_PERF = "19a9652e3d32522a00a4ed34e040fcb82b141f93"
 ROOT = Path.cwd()
 OUT = ROOT / "build/verification/pvm/pairs"
 COMPILER = ROOT / "build/xllc"
@@ -81,6 +82,10 @@ def stage(folder, arm, revision):
         # Only the frozen sources dispatch through a loop. Label their report
         # without altering compiler arguments or either measurement driver.
         replace(here / "bench.py", 'dispatch="musttail"', 'dispatch="shared loop"')
+        # Keep the frozen core's intrinsic signatures and module order.
+        # Pulling regions into scope earlier changes its generated code.
+        (here / "perf.xlls").write_bytes(subprocess.check_output(
+            ["git", "show", f"{BASE_PERF}:verification/pvm/perf.xlls"]))
         # Restore both the import and call in each disposable bridge.
         for stem, _ in BRIDGES:
             replace(here / f"{stem}.xlls", "@host.prepared", "@host.prepared.gas", 2)
@@ -176,6 +181,7 @@ def diagnose(folder, data):
         obj = folder / f"{stem}-probe.o"
         subprocess.run([here / "bench_compiler.py", "build", here / f"{stem}.xlls",
                         "-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                        "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                         "-I", "vendor/xllc-bindings/bindings/libc", "--emit=obj", "-O3", "-o", obj],
                        cwd=folder, env=env, check=True)
         args = ["cargo", "build", "--release", "--locked", "--example", example,

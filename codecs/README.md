@@ -13,9 +13,9 @@ From the repository root, `make setup` initializes the pinned submodules and ins
 
 ```sh
 make setup
-tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O0
-tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -O3
-tools/native-xllc test tests/codecs/composite.xlls -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib
+tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O0
+tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O3
+tools/native-xllc test tests/codecs/composite.xlls -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
 ```
 
 With an existing compiler, use `make setup XLLC=/path/to/xllc` and prefix each standalone command with `XLLC=/path/to/xllc`.
