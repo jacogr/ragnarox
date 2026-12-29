@@ -107,6 +107,7 @@ def check_links(counts, path, block, parent, pre, previous_root):
         # Check supplied bytes independently of any re-encoding.
         if actual == expected:
             counts[field] += 1
+        # Record each mismatch and continue with the other comparisons.
         else:
             counts["gaps"] += 1
             print(f"{path}: {field} got {actual.hex()}, expected {expected.hex()}")
@@ -125,18 +126,20 @@ def family_counts(lib, root, family):
         source = json.loads(checked(root, name, checks[name]))
         raw = checked(root, path, binary[path])
         first = index == 0
-        # Identify the source step for framing, digest and native failures.
+        # Compare original framing and signed bytes before the round trip.
         try:
             block, pre, post = frame(raw, source, first)
             header = source["header"] if first else source["block"]["header"]
             digest = signed_hash(lib, block, header)
             counts["signed_hashes"] += 1
             examples.roundtrip(lib, path, 1 if first else 0, False, block)
+        # Identify the source step for framing, digest and native failures.
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
         # Genesis is only a signed header. Its state starts the next step.
         if first:
             counts["genesis"] += 1
+        # Only numbered blocks link to a predecessor.
         else:
             counts["blocks"] += 1
             check_links(counts, path, block, parent, pre, previous_root)
