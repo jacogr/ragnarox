@@ -1,0 +1,109 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @store.le32 }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-hash:keccak> { @keccak.256 }
+&import <rx-merkle:node> { %Digest }
+&import <rx-merkle:balanced> { @balanced.root }
+&import <rx-merkle:mmr> { %Peak, @mmr.append, @mmr.superpeak }
+
+; Python hashlib.blake2b(digest_size=32) combines peaks. OpenSSL Keccak-256
+; folds the present peaks from lowest to highest with the "$peak" prefix.
+&test "mountain range carries cross every peak and preserve storage on failure" {
+	~peaks: [4 x %Peak] = zeroinitializer
+	%slots = @slice.from(&addr(~peaks[0]), 4)
+	~n: i64 = 0
+	~leaf: %Digest = zeroinitializer
+	~out: %Digest
+	%value = @slice.from<&const i8>(&addr(~out[0]), 32)
+	&try @mmr.superpeak(@slice.from<&const %Peak>(&addr(~peaks[0]), 0), ~out)
+	&try @str.equal(%value, @slice.from<&const i8>(&addr(~leaf[0]), 32))
+	; A zero digest occupies a peak even though its superpeak equals the empty one.
+	&try @mmr.append(%slots, ~n, ~leaf, @blake2b.256)
+	&try ~peaks[0]/present
+	&try icmp eq i64 ~n, 1
+	~i: i8 = 1
+	; Append leaves with first byte 1..6 and zero tails.
+	&while icmp ult i8 ~i, 7 {
+		~leaf[0] = ~i
+		&try @mmr.append(%slots, ~n, ~leaf, @blake2b.256)
+		~i = add i8 ~i, 1
+	}
+	&try icmp eq i64 ~n, 3
+	%live = @slice.from<&const %Peak>(&addr(~peaks[0]), 3)
+	&try @mmr.superpeak(%live, ~out)
+	~seven: %Bytes = &s"\FC\91\99\2E\65\D4\B8\B0\BA\0C\AE\6B\BA\CD\76\40\E8\B9\A8\57\5A\B5\22\39\96\90\ED\52\B7\83\11\D9"
+	&try @str.equal(%value, ~seven)
+	; The eighth item requires a fourth slot. No consumed peak may disappear.
+	~leaf[0] = 7
+	&try !@mmr.append(@slice.from(&addr(~peaks[0]), 3), ~n, ~leaf, @blake2b.256)
+	&try icmp eq i64 ~n, 3
+	&try @mmr.superpeak(%live, ~out)
+	&try @str.equal(%value, ~seven)
+	&try @mmr.append(%slots, ~n, ~leaf, @blake2b.256)
+	&try icmp eq i64 ~n, 4
+	&try !~peaks[0]/present
+	&try !~peaks[1]/present
+	&try !~peaks[2]/present
+	&try ~peaks[3]/present
+	&try @mmr.superpeak(@slice.from<&const %Peak>(&addr(~peaks[0]), ~n), ~out)
+	&try @str.equal(%value,
+		&s"\E4\85\50\09\5B\25\87\AD\66\FF\D7\1A\F0\EA\4C\A0\88\9C\DB\9D\15\1B\F2\0B\64\CE\A9\FC\A7\A7\1E\47")
+}
+
+; Gray Paper recent_history.tex. Use Keccak throughout, including the
+; well-balanced tree over 36-byte service index and output pairs.
+&test "recent history appends three accumulation output roots in block order" {
+	~rows: [3 x [36 x i8]] = zeroinitializer
+	@store.le32(&addr(~rows[0][0]), 1)
+	@store.le32(&addr(~rows[1][0]), u0x12345678)
+	@store.le32(&addr(~rows[2][0]), -1)
+	~items: [3 x %Bytes]
+	~i: i64 = 0
+	; Encode output i as a digest beginning with byte i.
+	&while icmp ult i64 ~i, 3 {
+		~rows[~i][4] = trunc i64 ~i to i8
+		~items[~i] = @slice.from<&const i8>(&addr(~rows[~i][0]), 36)
+		~i = add i64 ~i, 1
+	}
+	~buf: [77 x i8]
+	%work = @slice.from(&addr(~buf[0]), 77)
+	~peaks: [2 x %Peak] = zeroinitializer
+	%slots = @slice.from(&addr(~peaks[0]), 2)
+	~n: i64 = 0
+	~root: %Digest
+	&try @balanced.root(@slice.from<&const %Bytes>(&addr(~items[0]), 3), @keccak.256, %work, ~root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32),
+		&s"\B1\0A\90\C3\1C\B5\38\E3\6E\36\CF\72\84\F6\FD\33\8B\B1\AD\D0\20\7A\71\CC\DD\DE\AA\95\B3\64\32\06")
+	&try @mmr.append(%slots, ~n, ~root, @keccak.256)
+	; Follow the initial three outputs with an empty and a singleton sequence.
+	&try @balanced.root(@slice.from<&const %Bytes>(&addr(~items[0]), 0), @keccak.256, %work, ~root)
+	&try @mmr.append(%slots, ~n, ~root, @keccak.256)
+	&try @balanced.root(@slice.from<&const %Bytes>(&addr(~items[0]), 1), @keccak.256, %work, ~root)
+	&try @mmr.append(%slots, ~n, ~root, @keccak.256)
+	&try @mmr.superpeak(@slice.from<&const %Peak>(&addr(~peaks[0]), ~n), ~root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32),
+		&s"\1F\F7\E8\30\15\69\B8\AB\71\2D\CF\8D\BD\2F\CC\78\53\1B\6F\BE\CF\FE\65\59\27\2C\8B\EC\F1\45\88\4D")
+}
+
+&test "a zero peak participates in the fold across interior gaps" {
+	~peaks: [3 x %Peak] = zeroinitializer
+	~peaks[2]/present = true
+	~peaks[2]/digest[0] = 1
+	~peaks[1]/digest[0] = 99
+	~zero: %Digest = zeroinitializer
+	~n: i64 = 3
+	%slots = @slice.from(&addr(~peaks[0]), 3)
+	&try @mmr.append(%slots, ~n, ~zero, @blake2b.256)
+	&try icmp eq i64 ~n, 3
+	&try ~peaks[0]/present
+	&try !~peaks[1]/present
+	~root: %Digest
+	&try @mmr.superpeak(@slice.from<&const %Peak>(&addr(~peaks[0]), 3), ~root)
+	; OpenSSL Keccak-256 of "$peak" followed by both present digests.
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32),
+		&s"\08\AD\B8\A0\BB\77\90\17\0F\81\7C\F3\EC\1B\69\78\98\88\32\B4\9B\3B\83\7D\D3\4E\B8\7F\E8\12\B8\45")
+}
