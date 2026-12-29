@@ -1,0 +1,54 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification-only bridge for independently framed STF state components.
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:stateauth> {
+	%AuthPool, @state.pools.read, @state.pools.write, @state.queues.read, @state.queues.write
+}
+&import <rx-types:statehistory> { %RecentBlock, @state.history.read, @state.history.write }
+&import <rx-merkle:mmr> { %Peak }
+
+; Match examples.roundtrip with separate input, output and staging spans.
+define i1 @rx_roundtrip(i32 %chapter, i1 %full, ptr(&const i8) %data, i64 %len, ptr(i8) %out, ptr(i8) %scratch) {
+	~cfg: %Config = @config.tiny()
+	; Select the profile from the pinned path, never from decoded lengths.
+	&if %full { ~cfg = @config.full() }
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(%data, %len)))
+	~w: %Writer = @writer.from(&(@slice.from(%out, %len)))
+	%tmp = @slice.from(%scratch, %len)
+	; C(1) retains a borrowed hash span per core, up to the full profile.
+	&if icmp eq i32 %chapter, 1 {
+		~pools: [341 x %AuthPool]
+		; Keep the slots live until the last pool has been staged.
+		&if %items = @state.pools.read(~r, ~cfg, @slice.from(&addr(~pools[0]), 341)) {
+			%src = @slice.from<&const %AuthPool>(%items/data, %items/len)
+			&try @state.pools.write(~w, ~cfg, %src, %tmp)
+		; Never emit a partial pool sequence.
+		} &else { &ret false }
+	; C(2) is one fixed span of eighty hashes per core.
+	} &else &if icmp eq i32 %chapter, 2 {
+		; The fixed queue writer consumes the original borrowed span.
+		&if %queues = @state.queues.read(~r, ~cfg) {
+			&try @state.queues.write(~w, ~cfg, %queues)
+		; A short span cannot represent every core.
+		} &else { &ret false }
+	; C(3) contains up to eight records and these fixtures use at most four heights.
+	} &else &if icmp eq i32 %chapter, 3 {
+		~blocks: [8 x %RecentBlock]
+		~peaks: [4 x %Peak]
+		%records = @slice.from(&addr(~blocks[0]), 8)
+		%belt = @slice.from(&addr(~peaks[0]), 4)
+		; Require the block sequence and the entire belt before writing.
+		&if %history = @state.history.read(~r, ~cfg, %records, %belt) {
+			&try @state.history.write(~w, ~cfg, %history, %tmp)
+		; Reject a malformed history even if earlier records decoded.
+		} &else { &ret false }
+	; Unknown chapters are outside the comparison.
+	} &else { &ret false }
+	&try icmp eq i64 ~r/pos, %len
+	&ret icmp eq i64 ~w/pos, %len
+}
