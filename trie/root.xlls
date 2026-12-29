@@ -1,0 +1,71 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, state function M on serialized entries.
+&import <lib:slice> { %Bytes, %Slice }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+
+%Entry = &struct { key: %Key, value: %Bytes }
+
+; Read bit depth, 0..247, with the most significant bit first in each byte.
+define internal i1 @trie.bit(&const %Key ~key, i64 %depth) {
+	%byte = lshr i64 %depth, 3
+	%shift = trunc i64 &(and i64 %depth, 7) to i8
+	%mask = lshr i8 128, %shift
+	&ret icmp ne i8 &(and i8 ~key[%byte], %mask), 0
+}
+
+; Partition a half-open range of indices in place. Unary branches retain
+; the empty child's zero identity through the final shared key bit.
+define private i1 @trie.subtree(%Slice(&const %Entry) %entries, %Slice(i64) %order,
+		i64 %lo, i64 %hi, i64 %depth, &ref %Identity ~out) {
+	; Empty branches have zero identity without hashing.
+	&if icmp eq i64 %lo, %hi {
+		~out = zeroinitializer
+		&ret true
+	}
+	~node: %Node
+	; A singleton ends the path immediately and encodes the complete key.
+	&if icmp eq i64 &(sub i64 %hi, %lo), 1 {
+		%at = %order/data[%lo]
+		@trie.leaf(%entries/data[%at]/key, %entries/data[%at]/value, ~node)
+		@trie.identity(~node, ~out)
+		&ret true
+	}
+	; Two entries with all 248 bits in common are duplicate keys.
+	&try icmp ult i64 %depth, 248
+	~split: i64 = %lo
+	~i: i64 = %lo
+	; Move every zero bit into the growing left partition.
+	&while icmp ult i64 ~i, %hi {
+		%index = %order/data[~i]
+		; Swap only keys belonging on the left of this split.
+		&if !@trie.bit(%entries/data[%index]/key, %depth) {
+			%order/data[~i] = %order/data[~split]
+			%order/data[~split] = %index
+			~split = add i64 ~split, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	%next = add i64 %depth, 1
+	~left: %Identity
+	~right: %Identity
+	&try @trie.subtree(%entries, %order, %lo, ~split, %next, ~left)
+	&try @trie.subtree(%entries, %order, ~split, %hi, %next, ~right)
+	@trie.branch(~left, ~right, ~node)
+	@trie.identity(~node, ~out)
+	&ret true
+}
+
+; Borrow unordered entries and one scratch index per entry. Neither input
+; order nor output changes on failure. The scratch contents are disposable.
+define i1 @trie.root(%Slice(&const %Entry) %entries, %Slice(i64) %order, &ref %Identity ~out) {
+	&try icmp uge i64 %order/len, %entries/len
+	~i: i64 = 0
+	; Only indices move during partitioning.
+	&while icmp ult i64 ~i, %entries/len {
+		%order/data[~i] = ~i
+		~i = add i64 ~i, 1
+	}
+	&ret @trie.subtree(%entries, %order, 0, %entries/len, 0, ~out)
+}
