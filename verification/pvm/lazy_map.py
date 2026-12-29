@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Compare offset maps, branch linking or resolved dispatch in matched fresh processes."""
+"""Compare offset maps or branch linking in matched fresh processes."""
 
 import argparse
 import hashlib
@@ -17,6 +17,9 @@ import guests
 from bench_compiler import FUSION
 from doom_init import POLKAVM
 
+# Only offer builds that differ from the current interpreter.
+ACTIVE = ("map", "branch")
+# Keep the original flags for validating reports from earlier revisions.
 # Insertion order sets the control first for fixture generation and ratios.
 DIRECTIONAL = "-Dpvm_directional"
 LAZY_BRANCH = "-Dpvm_lazy_branch"
@@ -116,6 +119,9 @@ def summary(data):
              f"Median µs, {control} → {candidate} ({candidate}/{control}). Below 1× means less time with the candidate.",
              f"{bench.ROUNDS} process pairs per case with alternating order. Reuse takes the median of ten calls per process first.",
              "", "| Case | Process-first | Fresh admission | Reused |", "|---|---:|---:|---:|"]
+    # Older reports identify the control through the recorded revision alone.
+    if "baseline" in data:
+        lines.insert(3, f"Control uses {data['baseline']}.")
     ratios = [[] for _ in bench.WINDOWS]
     for group in (data["micro"], data["guests"]):
         bench.validate(group, pair)
@@ -133,7 +139,7 @@ def summary(data):
 def main():
     """Generate one checked fixture set for both builds and preserve its identity."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=EXPERIMENTS, default="map")
+    parser.add_argument("--experiment", choices=ACTIVE, default="map")
     parser.add_argument("--check-interpreter", action="store_true",
                         help="run the PVM suite for each selected option build before sampling")
     args = parser.parse_args()
@@ -177,6 +183,7 @@ def main():
     fixtures = {case: digest(path) for case, path in paths.items()}
     cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
     data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, experiment=experiment,
+                baseline="directional dispatch with eager branch linking",
                 cpu=bench.cpu_model(), arch=arch, compiler=bench.output(env["XLLC"], "--version"),
                 rust=bench.output("rustc", "--version"), rustflags=env["RUSTFLAGS"], builds=builds,
                 fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out, pair),
