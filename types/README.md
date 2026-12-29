@@ -363,3 +363,30 @@ and final output and returns `none` or `false`. Slots, scratch and
 These operations use the structural report codec. Protocol consumers must
 also check report limits, core range, validator assignments, rotation,
 signatures and state-dependent requirements separately.
+
+## Disputes
+
+`<rx-types:dispute>` provides `@disputes.wire.read(reader, config, slots)`
+and `@disputes.wire.write(writer, config, disputes, scratch)`.
+The three sequences follow [Appendix C](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L165-L178).
+Each admits at most 16 elements. A `%Verdict` holds a report hash, an
+unsigned four-byte epoch and a borrowed view of 67-byte judgments
+(Boolean, little-endian two-byte index, 64-byte signature). A possible
+quorum has size 2c + 1 for 2 ≤ c ≤ the core count. Culprits are 128-byte
+records containing a report hash, Ed25519 key and signature. Faults insert
+a Boolean after the hash. Views exclude count prefixes.
+
+Preserve order in wire operations. Apply `@disputes.ordered(config, disputes)`
+to check [strict ordering](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/judgments.tex#L77-L87)
+by verdict target, judge index within each verdict and offender key
+within each offense list. Both [v0.8.1 codec examples](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd/codec)
+put a target beginning with DD before one beginning with 2B. They
+round-trip as wire examples and fail the ordering check. Epoch eligibility,
+the actual validator set and quorum, past reports and signatures require
+separate protocol checks.
+
+Keep caller verdict slots disjoint from input and retain both unchanged
+for the lifetime of the views. Supply writable scratch disjoint from the
+output and sources. Failure returns `none` or `false` and preserves the
+cursor and destination. Slots, scratch and `@disputes.wire.stage` writers
+can contain partial results.

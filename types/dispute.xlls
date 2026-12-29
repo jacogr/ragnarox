@@ -1,0 +1,156 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 165–178 and judgments.tex
+; lines 25–87. Preserve wire order and expose ordering validation separately.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:primitive> { %Hash, @hash.read, @hash.write }
+&import <rx-types:context> { @hash.less }
+&import <rx-types:config> { %Config }
+
+%Verdict = &struct { target: %Hash, epoch: i64, votes: %Bytes }
+%Disputes = &struct { verdicts: %Slice(%Verdict), culprits: %Bytes, faults: %Bytes }
+
+; A vote is one Boolean, a two-byte index and an Ed25519 signature.
+; Validator counts are 3c, so a possible quorum is 2c+1 with 2 <= c <= C.
+define private i1 @votes.valid(%Config %config, %Bytes %votes, i1 %ordered) {
+	&try icmp eq i64 &(urem i64 %votes/len, 67), 0
+	%count = udiv i64 %votes/len, 67
+	&try icmp uge i64 %count, 5
+	&try icmp eq i64 &(and i64 %count, 1), 1
+	%cores = zext i32 %config/cores to i64
+	&try icmp ule i64 %count, &(add i64 &(mul i64 %cores, 2), 1)
+	~previous: i64 = 0
+	~offset: i64 = 0
+	; Every record is complete before examining its discriminator and index.
+	&while icmp ult i64 ~offset, %votes/len {
+		&try icmp ule i8 %votes/data[~offset], 1
+		; Compare indices numerically rather than comparing little-endian bytes.
+		&if %ordered {
+			%lo = zext i8 %votes/data[&(add i64 ~offset, 1)] to i64
+			%hi = zext i8 %votes/data[&(add i64 ~offset, 2)] to i64
+			%index = or i64 %lo, &(shl i64 %hi, 8)
+			; The first judge may have index zero.
+			&if icmp ne i64 ~offset, 0 { &try icmp ugt i64 %index, ~previous }
+			~previous = %index
+		}
+		~offset = add i64 ~offset, 67
+	}
+	&ret true
+}
+
+; Culprits carry hash, key, signature. Faults insert one Boolean after the hash.
+define private i1 @offenses.valid(%Bytes %bytes, i1 %faults, i1 %ordered) {
+	%width = select i1 %faults, i64 129, i64 128
+	&try icmp eq i64 &(urem i64 %bytes/len, %width), 0
+	&try icmp ule i64 &(udiv i64 %bytes/len, %width), 16
+	~previous: %Hash = zeroinitializer
+	~offset: i64 = 0
+	; Index only within complete records.
+	&while icmp ult i64 ~offset, %bytes/len {
+		~key: i64 = add i64 ~offset, 32
+		; Fault votes use a canonical Boolean.
+		&if %faults {
+			&try icmp ule i8 %bytes/data[~key], 1
+			~key = add i64 ~key, 1
+		}
+		; A 32-octet key has the same lexicographic ordering as a hash.
+		&if %ordered {
+			~current: %Hash = zeroinitializer
+			~current/bytes = @slice.from<&const i8>(&addr(%bytes/data[~key]), 32)
+			; Each list has its own first key.
+			&if icmp ne i64 ~offset, 0 { &try @hash.less(~previous, ~current) }
+			~previous = ~current
+		}
+		~offset = add i64 ~offset, %width
+	}
+	&ret true
+}
+
+; Apply strict ordering without reordering or discarding wire data.
+define i1 @disputes.ordered(%Config %config, %Disputes %items) {
+	&try icmp ule i64 %items/verdicts/len, 16
+	~i: i64 = 0
+	; Each verdict orders its own judges. Verdicts are ordered by target hash.
+	&while icmp ult i64 ~i, %items/verdicts/len {
+		~v: %Verdict = %items/verdicts/data[~i]
+		&try icmp eq i64 ~v/target/bytes/len, 32
+		; Equal targets also violate strict order.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try @hash.less(%items/verdicts/data[%prev]/target, ~v/target)
+		}
+		&try @votes.valid(%config, ~v/votes, true)
+		~i = add i64 ~i, 1
+	}
+	&try @offenses.valid(%items/culprits, false, true)
+	&ret @offenses.valid(%items/faults, true, true)
+}
+
+; Decode all three counted lists before committing. Only verdicts need slots.
+define ?%Disputes @disputes.wire.read(&ref %Reader ~r, %Config %config, %Slice(%Verdict) %slots) {
+	~trial: %Reader = ~r
+	~items: %Disputes = zeroinitializer
+	%count = &try @tag.read(~trial, 16)
+	~items/verdicts = &try @slice.sub(%slots, 0, %count)
+	%max = add i64 &(mul i64 &(zext i32 %config/cores to i64), 2), 1
+	~i: i64 = 0
+	; Bound the vote count before multiplying by 67.
+	&while icmp ult i64 ~i, %count {
+		~v: %Verdict = zeroinitializer
+		~v/target = &try @hash.read(~trial)
+		~v/epoch = &try @fixed.read(~trial, 4)
+		%n = &try @tag.read(~trial, %max)
+		~v/votes = &try @bytes.read.fixed(~trial, &(mul i64 %n, 67))
+		; Reject impossible quorums and malformed vote bytes.
+		&if !@votes.valid(%config, ~v/votes, false) { &ret(none) }
+		~items/verdicts/data[~i] = ~v
+		~i = add i64 ~i, 1
+	}
+	%culprits = &try @tag.read(~trial, 16)
+	~items/culprits = &try @bytes.read.fixed(~trial, &(mul i64 %culprits, 128))
+	%faults = &try @tag.read(~trial, 16)
+	~items/faults = &try @bytes.read.fixed(~trial, &(mul i64 %faults, 129))
+	; A bad final Boolean invalidates the complete field.
+	&if !@offenses.valid(~items/faults, true, false) { &ret(none) }
+	~r = ~trial
+	&ret ~items
+}
+
+; Stage into disposable block storage, preserving the original order of all lists.
+define i1 @disputes.wire.stage(&ref %Writer ~stage, %Config %config, %Disputes %items) {
+	&try @tag.write(~stage, 16, %items/verdicts/len)
+	%max = add i64 &(mul i64 &(zext i32 %config/cores to i64), 2), 1
+	~i: i64 = 0
+	; Check caller-built ranges before emitting count prefixes.
+	&while icmp ult i64 ~i, %items/verdicts/len {
+		~v: %Verdict = %items/verdicts/data[~i]
+		&try @votes.valid(%config, ~v/votes, false)
+		&try @hash.write(~stage, ~v/target)
+		&try @fixed.write(~stage, 4, ~v/epoch)
+		&try @tag.write(~stage, %max, &(udiv i64 ~v/votes/len, 67))
+		&try @bytes.write.fixed(~stage, ~v/votes/len, ~v/votes)
+		~i = add i64 ~i, 1
+	}
+	&try @offenses.valid(%items/culprits, false, false)
+	&try @tag.write(~stage, 16, &(udiv i64 %items/culprits/len, 128))
+	&try @bytes.write.fixed(~stage, %items/culprits/len, %items/culprits)
+	&try @offenses.valid(%items/faults, true, false)
+	&try @tag.write(~stage, 16, &(udiv i64 %items/faults/len, 129))
+	&ret @bytes.write.fixed(~stage, %items/faults/len, %items/faults)
+}
+
+; Commit only after all three lists fit.
+define i1 @disputes.wire.write(&ref %Writer ~w, %Config %config, %Disputes %items, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Limit staging to final capacity.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @disputes.wire.stage(~stage, %config, %items)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
