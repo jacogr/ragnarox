@@ -72,3 +72,44 @@ mkdir -p "$root/trie"
 curl -fsSL "$base/trie/trie.json" -o "$root/trie/trie.json"
 python3 verification/trie/verify.py "$root" --traces --legacy
 ```
+
+## All tiny raw states on master
+
+Use a local copy of the same revision. The following retrieves a shallow
+repository and extracts just the trace JSON (about 3.60 GB uncompressed)
+and the optional historical file. Run `make setup` first.
+
+```sh
+root=build/trace-source
+git clone --depth 1 --branch v0.8.1 --no-checkout \
+    https://github.com/jam-conformance/jam-test-vectors.git "$root"
+test "$(git -C "$root" rev-parse HEAD)" = 3044cc34256adc5fad4699935d04c24a41e7e5cd &&
+    git -C "$root" restore --source=HEAD --worktree -- 'traces/*/*.json' trie/trie.json
+python3 -B verification/trie/sweep.py "$root"
+```
+
+The runner pins one SHA-256 per family over sorted checksum lines.
+Each line contains the lowercase SHA-256 of the original file, two spaces,
+the repository-relative path and LF. The list includes `genesis.json`
+and every eight-digit step from 1 through the family limit. Check each
+manifest before parsing the family, then verify the bytes again as each
+step loads. No full chain is held in memory.
+
+For each family, compare the pre-state root and key/value map with the
+previous post-state, starting at genesis. Rebuild both roots and check
+both incremental endpoints for each step. The first failure stops the
+run with a nonzero exit. The totals distinguish incomplete files from
+successful comparisons. No steps are optional. The legacy panel runs
+separately.
+
+| Tiny family | Rebuilt roots | Continuity checks | Edit sequences | Deletes | Replacements | Inserts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fallback | 201 | 100 | 100 | 0 | 408 | 0 |
+| fuzzy | 401 | 200 | 200 | 85 | 2,726 | 416 |
+| fuzzy_light | 401 | 200 | 200 | 81 | 1,624 | 243 |
+| preimages | 201 | 100 | 100 | 197 | 1,001 | 418 |
+| preimages_light | 201 | 100 | 100 | 26 | 764 | 183 |
+| safrole | 201 | 100 | 100 | 0 | 468 | 0 |
+| storage | 201 | 100 | 100 | 413 | 938 | 544 |
+| storage_light | 201 | 100 | 100 | 86 | 724 | 222 |
+| **Total** | **2,008** | **1,000** | **1,000** | **888** | **8,653** | **2,026** |
