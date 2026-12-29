@@ -156,6 +156,7 @@ def replay(lib, label, before, after):
     compare(label + " initial", first, before[1])
     compare(label + " final", last, after[1])
     print(f"{label}  deleted {counts[0]}, replaced {counts[1]}, inserted {counts[2]}")
+    return counts
 
 
 def main():
