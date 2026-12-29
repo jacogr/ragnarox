@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Compare eager and lazy offset maps or branch links in matched fresh processes."""
+"""Compare offset maps, branch linking or resolved dispatch in matched fresh processes."""
 
 import argparse
 import hashlib
@@ -17,8 +17,20 @@ import guests
 from bench_compiler import FUSION
 from doom_init import POLKAVM
 
-EXPERIMENTS = {"map": "offset maps", "branch": "branch linking"}
-ARMS = ("default", "lazy")
+# Insertion order sets the control first for fixture generation and ratios.
+DIRECTIONAL = "-Dpvm_directional"
+LAZY_BRANCH = "-Dpvm_lazy_branch"
+EXPERIMENTS = {
+    "map": ("offset maps", {"default": (), "lazy": ("-Dpvm_lazy_map",)}),
+    "branch": ("branch linking", {"default": (), "lazy": (LAZY_BRANCH,)}),
+    "directional": ("directional dispatch", {"default": (), "directional": (DIRECTIONAL,)}),
+    "directional-branch": ("lazy linking with directional dispatch", {
+        "directional": (DIRECTIONAL,), "both": (DIRECTIONAL, LAZY_BRANCH),
+    }),
+}
+IMPORTS = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+           "-I", "llvm=vendor/xllc-bindings/bindings/llvm"]
+LIBC = ["-I", "vendor/xllc-bindings/bindings/libc"]
 DRIVERS = (("perf", "perf"), ("guest", "guests"))
 
 
@@ -27,16 +39,11 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(arm, source, example, env, out, flag):
+def build(arm, source, example, env, out, defines):
     """Reuse Cargo dependencies but retain a separate executable after each link."""
     dest = out / f"{arm}-{source}"
     obj = dest.with_suffix(".o").resolve()
-    defines = [flag] if arm == "lazy" else []
-    imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
-               "-I", "llvm=vendor/xllc-bindings/bindings/llvm"]
-    # The guest harness needs the bindings for its memory checks.
-    if source == "guest":
-        imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    imports = IMPORTS + LIBC if source == "guest" else IMPORTS
     compiler = bench.HERE / "bench_compiler.py"
     args = [bench.HERE / f"{source}.xlls", *imports, "-O3", *defines]
     subprocess.run([compiler, "test", *args], env=env, check=True)
@@ -50,30 +57,33 @@ def build(arm, source, example, env, out, flag):
                 object=digest(obj), binary=digest(dest))
 
 
-def check_builds(builds, flag):
+def check_builds(builds, variants):
     """Reject missing flags, stale links and compiler differences before sampling."""
+    # Reject reports for another comparison before reading either arm.
+    if builds.keys() != variants.keys():
+        raise ValueError("unexpected comparison arms")
     for source, _ in DRIVERS:
-        control, lazy = [builds[arm][source] for arm in ARMS]
+        control, candidate = [builds[arm][source] for arm in variants]
         # An identical object or driver indicates an ineffective define or a stale link.
-        if any(control[key] == lazy[key] for key in ("object", "binary")):
+        if any(control[key] == candidate[key] for key in ("object", "binary")):
             raise ValueError(f"identical {source} builds")
-        for arm, build_info in zip(ARMS, (control, lazy), strict=True):
+        for arm, build_info in zip(variants, (control, candidate), strict=True):
             flags = [a for a in build_info["compiler"]["xllc"] if a.startswith("-D")]
-            expected = [flag, FUSION] if arm == "lazy" else [FUSION]
+            expected = [*variants[arm], FUSION]
             # Both builds keep the same default fusion setting.
             if flags != expected:
                 raise ValueError(f"unexpected {arm} defines")
         # The compiler wrapper also validates the requested optimization and target.
-        if any(control["compiler"][k] != lazy["compiler"][k] for k in ("clang", "version")):
+        if any(control["compiler"][k] != candidate["compiler"][k] for k in ("clang", "version")):
             raise ValueError("different compiler or target")
 
 
-def series(source, cases, folder, out):
+def series(source, cases, folder, out, pair):
     """Time adjacent pairs, reversing which implementation launches first each round."""
     rounds, order = [], []
     # Give each variant three first launches without separating a case pair.
     for i in range(bench.ROUNDS):
-        arms = list(ARMS if i % 2 == 0 else ARMS[::-1])
+        arms = list(pair if i % 2 == 0 else pair[::-1])
         order.append(arms)
         row = {arm: {} for arm in arms}
         for case in cases:
@@ -92,24 +102,27 @@ def summary(data):
     # Earlier offset map reports predate the experiment selector.
     experiment = data.get("experiment", "map")
     if experiment not in EXPERIMENTS:
-        raise ValueError("unknown lazy experiment")
-    check_builds(data["builds"], f"-Dpvm_lazy_{experiment}")
+        raise ValueError("unknown PVM experiment")
+    title, variants = EXPERIMENTS[experiment]
+    check_builds(data["builds"], variants)
+    pair = tuple(variants)
+    control, candidate = pair
     micro = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
     # Use the reader from the measured revision so the fixture manifest agrees.
     if (data["micro"]["cases"] != micro or data["guests"]["cases"] != guests.CASES
             or data["fixture"] != digest(bench.FIXTURE) or set(data["fixtures"]) != set(guests.CASES)):
         raise ValueError("unexpected workload manifest")
-    lines = [f"## Ragnaröx {EXPERIMENTS[experiment]}", "", f"{data['cpu']} · {data['arch']} · {data['revision'][:8]}", "",
-             "Median µs, default → lazy (lazy/default). Below 1× means less time with the opt-in build.",
+    lines = [f"## Ragnaröx {title}", "", f"{data['cpu']} · {data['arch']} · {data['revision'][:8]}", "",
+             f"Median µs, {control} → {candidate} ({candidate}/{control}). Below 1× means less time with the candidate.",
              f"{bench.ROUNDS} process pairs per case with alternating order. Reuse takes the median of ten calls per process first.",
              "", "| Case | Process-first | Fresh admission | Reused |", "|---|---:|---:|---:|"]
     ratios = [[] for _ in bench.WINDOWS]
     for group in (data["micro"], data["guests"]):
-        bench.validate(group, ARMS)
+        bench.validate(group, pair)
         for case in group["cases"]:
             row = [case]
             for i, (_, window) in enumerate(bench.WINDOWS):
-                a, b = [bench.elapsed(group, arm, case, window) for arm in ARMS]
+                a, b = [bench.elapsed(group, arm, case, window) for arm in pair]
                 ratios[i].append(b / a)
                 row.append(f"{a/1000:.3f} → {b/1000:.3f} ({b/a:.3f}×)")
             lines.append("| " + " | ".join(row) + " |")
@@ -121,8 +134,12 @@ def main():
     """Generate one checked fixture set for both builds and preserve its identity."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", choices=EXPERIMENTS, default="map")
-    experiment = parser.parse_args().experiment
-    flag = f"-Dpvm_lazy_{experiment}"
+    parser.add_argument("--check-interpreter", action="store_true",
+                        help="run the PVM suite for each selected option build before sampling")
+    args = parser.parse_args()
+    experiment = args.experiment
+    _, variants = EXPERIMENTS[experiment]
+    pair = tuple(variants)
     out = bench.OUT.with_name(f"lazy-{experiment}")
     out.mkdir(parents=True, exist_ok=True)
     # An interrupted comparison must not leave an earlier report in place.
@@ -140,26 +157,34 @@ def main():
                CARGO_TARGET_DIR=str(out.resolve() / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env["RUSTFLAGS"] = f"-C target-cpu={isa}" if isa else ""
-    builds = {arm: {s: build(arm, s, e, env, out, flag) for s, e in DRIVERS} for arm in ARMS}
-    check_builds(builds, flag)
+    # Exercise the same opt-in configurations and target as the native drivers.
+    if args.check_interpreter:
+        for defines in variants.values():
+            # The normal suite covers the unmodified default.
+            if defines:
+                subprocess.run([bench.HERE / "bench_compiler.py", "test", "tests/pvm",
+                                *IMPORTS, *LIBC, "-O3", *defines], env=env, check=True)
+    builds = {arm: {s: build(arm, s, e, env, out, defines) for s, e in DRIVERS}
+              for arm, defines in variants.items()}
+    check_builds(builds, variants)
     folder = out / "guests"
     guests.prepare(folder, cargo, POLKAVM)
     paths = {case: folder / f"{case}.fixture" for case in guests.CASES}
     # Require the untimed preparation process to recreate every snapshot.
     for path in paths.values():
         path.unlink(missing_ok=True)
-    subprocess.run([(out / "default-guest").resolve(), "prepare"], cwd=folder, check=True, timeout=3300)
+    subprocess.run([(out / f"{pair[0]}-guest").resolve(), "prepare"], cwd=folder, check=True, timeout=3300)
     fixtures = {case: digest(path) for case, path in paths.items()}
     cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
     data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, experiment=experiment,
                 cpu=bench.cpu_model(), arch=arch, compiler=bench.output(env["XLLC"], "--version"),
                 rust=bench.output("rustc", "--version"), rustflags=env["RUSTFLAGS"], builds=builds,
-                fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out),
-                guests=series("guest", guests.CASES, folder, out))
+                fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out, pair),
+                guests=series("guest", guests.CASES, folder, out, pair))
     # Verify inputs and executables again after the last process exits.
     if fixtures != {case: digest(path) for case, path in paths.items()}:
         raise ValueError("changed guest fixtures")
-    for arm in ARMS:
+    for arm in pair:
         for source, _ in DRIVERS:
             # Every process must have used the driver built for its arm.
             if digest(out / f"{arm}-{source}") != builds[arm][source]["binary"]:

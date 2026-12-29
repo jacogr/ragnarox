@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Verify the paired map and branch experiments without building a guest."""
+"""Verify the paired preparation and dispatch experiments without building a guest."""
 
 from pathlib import Path
 import unittest
@@ -12,29 +12,34 @@ import guests
 import lazy_map as maps
 
 
-class MapComparisonTests(unittest.TestCase):
+class ComparisonTests(unittest.TestCase):
     def setUp(self):
+        """Keep coverage for older reports without an experiment name."""
+        self.prepare(("default", "lazy"), ((), ("-Dpvm_lazy_map",)))
+
+    def prepare(self, pair, defines):
         """Build two mock series with known ratios and conspicuously slow warmups."""
         def sample(args, **kwargs):
             """Emit the checked bridge row format for one simulated process."""
             driver, mode, engine, case = args
             self.assertEqual((mode, engine), ("sample", "rx"))
-            factor = 2 if driver.name.startswith("lazy-") else 1
+            factor = 2 if driver.name.startswith(pair[1] + "-") else 1
             ns = [1000, 2000, 99000, 99000] + [3000] * 10
             return "\n".join(f"rx,{case},{i},0,{t * factor}" for i, t in enumerate(ns))
 
         builds = {}
-        for arm in maps.ARMS:
-            flags = ["-Dpvm_lazy_map"] if arm == "lazy" else []
-            compiler = dict(xllc=flags + [maps.FUSION], clang=["clang"], version="test")
-            builds[arm] = {s: dict(compiler=compiler, object=arm, binary=arm) for s, _ in maps.DRIVERS}
+        for arm, flags in zip(pair, defines, strict=True):
+            builds[arm] = {}
+            for source, _ in maps.DRIVERS:
+                compiler = dict(xllc=[*flags, maps.FUSION], clang=["clang"], version="test")
+                builds[arm][source] = dict(compiler=compiler, object=arm, binary=arm)
         cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
         with patch("subprocess.check_output", side_effect=sample) as calls:
             self.data = dict(schema=bench.SCHEMA, windows=bench.INDICES, cpu="test", arch="x86_64",
                              revision="test", builds=builds, fixture=maps.digest(bench.FIXTURE),
                              fixtures=dict.fromkeys(guests.CASES, "test"),
-                             micro=maps.series("perf", cases, None, Path("lazy-map")),
-                             guests=maps.series("guest", guests.CASES, None, Path("lazy-map")))
+                             micro=maps.series("perf", cases, None, Path("test"), pair),
+                             guests=maps.series("guest", guests.CASES, None, Path("test"), pair))
         self.calls = [call.args[0] for call in calls.call_args_list]
 
     def test_schedule_and_windows(self):
@@ -68,6 +73,36 @@ class MapComparisonTests(unittest.TestCase):
         self.data["experiment"] = "branch"
         self.data["builds"]["lazy"]["perf"]["compiler"] = dict(
             xllc=["-Dpvm_lazy_branch", maps.FUSION], clang=["clang"], version="test")
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
+
+    def test_directional_comparisons(self):
+        """Each comparison uses its actual control for all 22 workload ratios."""
+        direct = ("-Dpvm_directional",)
+        for experiment, pair, defines in (
+            ("directional", ("default", "directional"), ((), direct)),
+            ("directional-branch", ("directional", "both"), (direct, (*direct, "-Dpvm_lazy_branch"))),
+        ):
+            with self.subTest(experiment=experiment):
+                self.prepare(pair, defines)
+                self.data["experiment"] = experiment
+                text = maps.summary(self.data)
+                self.assertIn(f"{pair[0]} → {pair[1]}", text)
+                self.assertEqual(text.count("(2.000×)"), 66)
+                self.assertEqual(len(self.calls), 264)
+                self.assertEqual(self.calls[0][0].name, pair[0] + "-perf")
+                self.assertEqual(self.calls[22][0].name, pair[1] + "-perf")
+                # Neither arm may silently drop or inherit an unrelated option.
+                self.data["builds"][pair[0]]["perf"]["compiler"]["xllc"] = ["-Dpvm_lazy_branch", maps.FUSION]
+                with self.assertRaises(ValueError):
+                    maps.summary(self.data)
+
+    def test_combined_requires_directional(self):
+        """A lazy-only guest cannot represent the combined candidate."""
+        self.prepare(("directional", "both"),
+                     (("-Dpvm_directional",), ("-Dpvm_directional", "-Dpvm_lazy_branch")))
+        self.data["experiment"] = "directional-branch"
+        self.data["builds"]["both"]["guest"]["compiler"]["xllc"].remove("-Dpvm_directional")
         with self.assertRaises(ValueError):
             maps.summary(self.data)
 

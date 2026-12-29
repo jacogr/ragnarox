@@ -723,6 +723,14 @@ successful link dispatches straight to the successor charge. If gas runs
 out there, retry starts at that unpaid successor. The option is independent
 of offset map initialization and fusion.
 
+The independent `-Dpvm_directional` option changes dispatch after both
+arms are linked. Each of the 16 resolved predicates dispatches the taken
+slot inline and tail-calls a shared dispatcher for fallthrough. The choice
+of inline arm is fixed, regardless of which arm ran first. Both paths
+read live operands and reach the original successor charge. The default
+selects a slot and dispatches it from one call site. See the
+[manual comparisons](../verification/pvm/PERFORMANCE.md#preparation-and-dispatch-comparisons).
+
 [Direct jumps and explicit fallthrough](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4779-L4858)
 start with source and destination PCs. If the destination charge is
 adjacent in the arena, the resolved handler advances one slot. Otherwise
