@@ -1,0 +1,214 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:report> { %WorkReport, @report.read, @report.write, @report.wire.read, @report.wire.write }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:digest> { %WorkDigest }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "report core and authorization gas are general naturals" {
+	~src: [398 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[102] = 1
+	~src[104] = 9
+	~src[273] = u0x81
+	~src[274] = u0x54
+	~src[275] = 11
+	~src[307] = u0x80
+	~src[308] = u0x80
+	~src[309] = 2
+	~src[310] = 10
+	~src[311] = 12
+	~src[313] = 1
+	~src[314] = 7
+	~src[396] = 1
+	~src[397] = 42
+	%wire = @slice.from<&const i8>(&addr(~src[0]), 398)
+	~r: %Reader = @reader.from(%wire)
+	~digests: [1 x %WorkDigest] = zeroinitializer
+	%slots = @slice.from(&addr(~digests[0]), 1)
+	%full = @config.full()
+	&try(none) @report.read(~r, &(@config.tiny()), %slots)
+	&try icmp eq i64 ~r/pos, 0
+	%report = &try @report.read(~r, %full, %slots)
+	&try icmp eq i64 ~r/pos, 397
+	&try icmp eq i64 %report/core/value, 340
+	&try icmp eq i64 %report/gas, 128
+	&try icmp eq i8 %report/context/anchor/bytes/data[0], 9
+	&try icmp eq i8 %report/authorizer/bytes/data[0], 11
+	&try @str.equal(%report/trace, &s"\0A\0C")
+	&try icmp eq i32 %report/digests/data[0]/service/value, 7
+	~dst: [398 x i8] = zeroinitializer
+	~dst[397] = 42
+	~scratch: [397 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 398)))
+	&try @report.write(~w, %full, %report, &(@slice.from(&addr(~scratch[0]), 397)))
+	&try icmp eq i64 ~w/pos, 397
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 398)))
+}
+
+&test "one lookup count precedes sorted pairs and exactly one digest count" {
+	~src: [521 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[308] = 2
+	~src[309] = 1
+	~src[341] = 9
+	~src[373] = 2
+	~src[405] = 8
+	~src[437] = 1
+	~src[438] = 7
+	%wire = @slice.from<&const i8>(&addr(~src[0]), 521)
+	~r: %Reader = @reader.from(%wire)
+	~digests: [1 x %WorkDigest] = zeroinitializer
+	%slots = @slice.from(&addr(~digests[0]), 1)
+	%tiny = @config.tiny()
+	%report = &try @report.read(~r, %tiny, %slots)
+	&try icmp eq i64 ~r/pos, 521
+	&try icmp eq i64 %report/lookup/len, 128
+	&try icmp eq i64 %report/digests/len, 1
+	&try icmp eq i32 ~digests[0]/service/value, 7
+	~dst: [521 x i8] = zeroinitializer
+	~scratch: [521 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 521)))
+	&try @report.write(~w, %tiny, %report, &(@slice.from(&addr(~scratch[0]), 521)))
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 521)))
+	; Different roots cannot distinguish duplicate or descending package keys.
+	~r/pos = 0
+	~src[373] = 1
+	&try(none) @report.read(~r, %tiny, %slots)
+	~src[373] = 0
+	&try(none) @report.read(~r, %tiny, %slots)
+	; With an empty dictionary the next octet must be a nonzero digest count.
+	~src[308] = 0
+	~src[309] = 0
+	~src[310] = 1
+	&try(none) @report.read(~r, %tiny, %slots)
+	&try icmp eq i64 ~r/pos, 0
+}
+
+&test "report aggregate checks preserve the cursor and destination" {
+	~src: [476 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[309] = 2
+	~src[392] = 1
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 476)))
+	~digests: [2 x %WorkDigest] = zeroinitializer
+	%slots = @slice.from(&addr(~digests[0]), 2)
+	%tiny = @config.tiny()
+	; Segment count must equal the sum of all digest exports.
+	&try(none) @report.read(~r, %tiny, %slots)
+	~src[102] = 1
+	~r/bytes/len = 475
+	&try(none) @report.read(~r, %tiny, %slots)
+	~r/bytes/len = 476
+	&try(none) @report.read(~r, %tiny, &(@slice.from(&addr(~digests[0]), 1)))
+	&try icmp eq i64 ~r/pos, 0
+	%report = &try @report.read(~r, %tiny, %slots)
+	~dst: [512 x i8] = zeroinitializer
+	~dst[0] = 42
+	~scratch: [512 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 512)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 512)))
+	~digests[0]/limit = 47000000
+	~digests[1]/limit = 1
+	&try !@report.write(~w, %tiny, %report, %tmp)
+	~digests[1]/limit = 0
+	~digests[0]/imports = 3072
+	~digests[1]/size = 4225
+	&try !@report.write(~w, %tiny, %report, %tmp)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+	~digests[1]/size = 4224
+	&try @report.write(~w, %tiny, %report, %tmp)
+}
+
+&test "two digests follow exactly one dictionary count in both lookup forms" {
+	~src: [540 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[308] = 1
+	~src[309] = 11
+	~src[341] = 12
+	~src[373] = 2
+	~src[374] = 7
+	~src[457] = 8
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 540)))
+	~digests: [2 x %WorkDigest] = zeroinitializer
+	%slots = @slice.from(&addr(~digests[0]), 2)
+	%tiny = @config.tiny()
+	%one = &try @report.read(~r, %tiny, %slots)
+	&try icmp eq i64 ~r/pos, 540
+	&try icmp eq i64 %one/lookup/len, 64
+	&try icmp eq i32 ~digests[0]/service/value, 7
+	&try icmp eq i32 ~digests[1]/service/value, 8
+	~dst: [540 x i8] = zeroinitializer
+	~scratch: [540 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 540)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 540)))
+	&try @report.write(~w, %tiny, %one, %tmp)
+	&try icmp eq i64 ~w/pos, 540
+	&try @str.equal(~r/bytes, &(@slice.from<&const i8>(&addr(~dst[0]), 540)))
+	; Removing one pair shifts the count exactly 64 bytes to the left.
+	~empty: %WorkReport = %one
+	~empty/lookup/len = 0
+	~w/pos = 0
+	&try @report.write(~w, %tiny, ~empty, %tmp)
+	&try icmp eq i64 ~w/pos, 476
+	&try icmp eq i8 ~dst[308], 0
+	&try icmp eq i8 ~dst[309], 2
+	&try icmp eq i8 ~dst[310], 7
+	&try icmp eq i8 ~dst[393], 8
+	; An additional count before a single pair shifts the digest count
+	; onto the last byte of the root. Never retry with alternate framing.
+	~shifted: [541 x i8] = zeroinitializer
+	~shifted[68] = 6
+	~shifted[308] = 1
+	~shifted[309] = 1
+	~shifted[310] = 11
+	~shifted[342] = 12
+	~shifted[374] = 2
+	~shifted[375] = 7
+	~shifted[458] = 8
+	~r = @reader.from(&(@slice.from<&const i8>(&addr(~shifted[0]), 541)))
+	&try(none) @report.read(~r, %tiny, %slots)
+	&try icmp eq i64 ~r/pos, 0
+}
+
+&test "wire reports retain inadmissible core and segment fields independently" {
+	~src: [393 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[273] = 3
+	~src[309] = 1
+	%tiny = @config.tiny()
+	%wire = @slice.from<&const i8>(&addr(~src[0]), 393)
+	~r: %Reader = @reader.from(%wire)
+	~digests: [1 x %WorkDigest] = zeroinitializer
+	%slots = @slice.from(&addr(~digests[0]), 1)
+	&try(none) @report.read(~r, %tiny, %slots)
+	%core = &try @report.wire.read(~r, %tiny, %slots)
+	&try icmp eq i64 %core/core/value, 3
+	~dst: [393 x i8] = zeroinitializer
+	~scratch: [393 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 393)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 393)))
+	&try !@report.write(~w, %tiny, %core, %tmp)
+	&try @report.wire.write(~w, %tiny, %core, %tmp)
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 393)))
+	; A legal core leaves the segment mismatch as the only rejection reason.
+	~src[273] = 1
+	~src[102] = 69
+	~r/pos = 0
+	~w/pos = 0
+	&try(none) @report.read(~r, %tiny, %slots)
+	%count = &try @report.wire.read(~r, %tiny, %slots)
+	&try !@report.write(~w, %tiny, %count, %tmp)
+	&try @report.wire.write(~w, %tiny, %count, %tmp)
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 393)))
+	; Neither path may accept noncanonical zero as a two-byte core.
+	~src[273] = u0x80
+	~r/pos = 0
+	&try(none) @report.wire.read(~r, %tiny, %slots)
+	&try icmp eq i64 ~r/pos, 0
+}

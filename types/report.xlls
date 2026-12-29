@@ -1,0 +1,179 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 81–96 and 237–246.
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.read.variable, @bytes.write.fixed, @bytes.write.variable }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-types:primitive> { %Hash, %CoreIndex, @hash.read, @hash.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:context> { %Context, @context.read, @context.write, @hash.less }
+&import <rx-types:availability> { %Availability, @availability.read, @availability.write }
+&import <rx-types:digest> { %WorkDigest, @digest.read, @digest.stage }
+
+%WorkReport = &struct {
+	availability: %Availability, context: %Context, core: %CoreIndex,
+	authorizer: %Hash, gas: i64, trace: %Bytes, lookup: %Bytes, digests: %Slice(%WorkDigest)
+}
+
+; Compare only the package hash keys in complete 64-byte lookup pairs.
+define private i1 @lookup.valid(%Bytes %pairs, i64 %prerequisites) {
+	&try icmp eq i64 &(urem i64 %pairs/len, 64), 0
+	; The context has already checked up to eight 32-byte prerequisites.
+	%remaining = sub i64 8, &(udiv i64 %prerequisites, 32)
+	&try icmp ule i64 &(udiv i64 %pairs/len, 64), %remaining
+	~r: %Reader = @reader.from(%pairs)
+	~previous: %Hash = zeroinitializer
+	; Restrict each key after the first to a strictly larger value.
+	&while icmp ult i64 ~r/pos, %pairs/len {
+		; Both the key and following root fit in this complete pair.
+		&if %key = @hash.read(~r) {
+			; The first pair establishes the lower bound for the next key.
+			&if icmp ugt i64 ~r/pos, 32 { &try @hash.less(~previous, %key) }
+			~previous = %key
+			~r/pos = add i64 ~r/pos, 32
+		; Do not advance past a missing key.
+		} &else { &ret false }
+	}
+	&ret true
+}
+
+; Single-count #263 interpretation of serialization.tex line 244. The outer
+; variable marker identifies the dictionary count already present at line 86.
+; Consume exactly one count. Never retry a rejected report with another framing.
+define private ?%Bytes @lookup.read(&ref %Reader ~trial, i64 %prerequisites) {
+	%count = &try @tag.read(~trial, 8)
+	%pairs = &try @bytes.read.fixed(~trial, &(mul i64 %count, 64))
+	; Reject duplicate keys or a combined dependency excess before digest slots.
+	&if !@lookup.valid(%pairs, %prerequisites) { &ret(none) }
+	&ret %pairs
+}
+
+; Emit the same single pair count even for an empty lookup.
+define private i1 @lookup.stage(&ref %Writer ~stage, %Bytes %pairs, i64 %prerequisites) {
+	&try @lookup.valid(%pairs, %prerequisites)
+	&try @tag.write(~stage, 8, &(udiv i64 %pairs/len, 64))
+	&ret @bytes.write.fixed(~stage, %pairs/len, %pairs)
+}
+
+; reporting_assurance.tex eq:limitworkreportsize and eq:reportrefineload.
+; Called after checking all fields, so up to sixteen bounded terms fit in u64.
+define private i1 @report.limits(%Config %config, %WorkReport %report) {
+	; Structural wire examples can name cores absent from this profile.
+	&try icmp ult i64 %report/core/value, &(zext i32 %config/cores to i64)
+	~output: i64 = %report/trace/len
+	~input: i64 = 0
+	~refine: i64 = 0
+	~accumulate: i64 = 0
+	~imports: i64 = 0
+	~exports: i64 = 0
+	~extrinsics: i64 = 0
+	~i: i64 = 0
+	; Error results contribute zero bytes. Import costs are per segment.
+	&while icmp ult i64 ~i, %report/digests/len {
+		~digest: %WorkDigest = %report/digests/data[~i]
+		~output = add i64 ~output, ~digest/result/output/len
+		~input = add i64 ~input, ~digest/size
+		~refine = add i64 ~refine, ~digest/used
+		~accumulate = add i64 ~accumulate, ~digest/limit
+		~imports = add i64 ~imports, ~digest/imports
+		~exports = add i64 ~exports, ~digest/exports
+		~extrinsics = add i64 ~extrinsics, ~digest/extrinsics
+		~i = add i64 ~i, 1
+	}
+	&try icmp ule i64 ~output, 49152
+	&try icmp ule i64 ~refine, 23500000000
+	&try icmp ule i64 ~accumulate, 47000000
+	&try icmp ule i64 ~imports, 3072
+	&try icmp ule i64 ~extrinsics, 128
+	&try icmp ule i64 &(add i64 ~input, &(mul i64 ~imports, 4488)), 13791360
+	; The specification already enforces the segment ceiling.
+	&ret icmp eq i64 ~exports, %report/availability/segments
+}
+
+; Borrow the ordered dictionary bytes and populate caller-provided digest slots.
+define ?%WorkReport @report.wire.read(&ref %Reader ~r, %Config %config, %Slice(%WorkDigest) %slots) {
+	~trial: %Reader = ~r
+	~report: %WorkReport = zeroinitializer
+	~report/availability = &try @availability.read(~trial, %config)
+	~report/context = &try @context.read(~trial)
+	~report/core/value = &try @natural.read(~trial)
+	~report/authorizer = &try @hash.read(~trial)
+	~report/gas = &try @tag.read(~trial, 235000000)
+	~report/trace = &try @bytes.read.variable(~trial, 49152)
+	~report/lookup = &try @lookup.read(~trial, ~report/context/prerequisites/len)
+	%count = &try @tag.read(~trial, 16)
+	; Every package contributes at least one digest.
+	&if icmp eq i64 %count, 0 { &ret(none) }
+	~report/digests = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	; Decode only into slots covered by the checked count.
+	&while icmp ult i64 ~i, %count {
+		~report/digests/data[~i] = &try @digest.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret ~report
+}
+
+; Protocol callers additionally require a configured core and aggregate limits.
+define ?%WorkReport @report.read(&ref %Reader ~r, %Config %config, %Slice(%WorkDigest) %slots) {
+	~trial: %Reader = ~r
+	%report = &try @report.wire.read(~trial, %config, %slots)
+	; Aggregate failures leave the original cursor unchanged.
+	&if !@report.limits(%config, %report) { &ret(none) }
+	~r = ~trial
+	&ret %report
+}
+
+; Append to disposable scratch when composing a guarantee or state entry.
+define i1 @report.wire.stage(&ref %Writer ~stage, %Config %config, %WorkReport %report) {
+	&try icmp uge i64 %report/digests/len, 1
+	&try icmp ule i64 %report/digests/len, 16
+	&try @availability.write(~stage, %config, %report/availability)
+	&try @context.write(~stage, %report/context)
+	&try @natural.write(~stage, %report/core/value)
+	&try @hash.write(~stage, %report/authorizer)
+	&try @tag.write(~stage, 235000000, %report/gas)
+	&try @bytes.write.variable(~stage, 49152, %report/trace)
+	&try @lookup.stage(~stage, %report/lookup, %report/context/prerequisites/len)
+	&try @tag.write(~stage, 16, %report/digests/len)
+	~i: i64 = 0
+	; Staging avoids a separate temporary for each variable output.
+	&while icmp ult i64 ~i, %report/digests/len {
+		&try @digest.stage(~stage, %report/digests/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Validate every field while staging before checking sums across digests.
+define i1 @report.stage(&ref %Writer ~stage, %Config %config, %WorkReport %report) {
+	&try @report.wire.stage(~stage, %config, %report)
+	&ret @report.limits(%config, %report)
+}
+
+; Commit only a fully validated report from disjoint caller scratch.
+define private i1 @report.commit(i1 %checked, &ref %Writer ~w, %Config %config, %WorkReport %report, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Do not stage beyond final output capacity.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @report.wire.stage(~stage, %config, %report)
+	; Only explicit wire callers may omit the protocol checks.
+	&if %checked { &try @report.limits(%config, %report) }
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; Reproduce structurally decodable bytes even for inadmissible reports.
+define i1 @report.wire.write(&ref %Writer ~w, %Config %config, %WorkReport %report, %Slice(i8) %scratch) {
+	&ret @report.commit(false, ~w, %config, %report, %scratch)
+}
+
+; Default to the same protocol checks as the checked reader.
+define i1 @report.write(&ref %Writer ~w, %Config %config, %WorkReport %report, %Slice(i8) %scratch) {
+	&ret @report.commit(true, ~w, %config, %report, %scratch)
+}

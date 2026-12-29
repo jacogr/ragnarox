@@ -234,3 +234,45 @@ actual active set requires chain state.
 The three hashes borrow live input. Keep it unchanged during use.
 Writes stage 104 bytes locally and allow overlap. Failure preserves
 cursors and output and returns `none` or `false` respectively.
+
+## Work reports
+
+`<rx-types:report>` provides `%WorkReport`, `@report.read(reader, config, slots)`
+and `@report.write(writer, config, report, scratch)`. Provide up to 16
+caller-owned digest slots disjoint from the input. The result borrows the
+filled slots and live input. Keep source bytes unchanged during use.
+The destination may overlap input bytes. Writable scratch must be disjoint
+from the sources and destination and large enough for the complete report.
+On failure, reads return `none` and writes return `false`. Cursors and
+destination stay unchanged. Scratch and slots may hold partial results.
+`@report.stage` appends to disposable staging storage only.
+
+**Lookup framing.** [The report equation](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L237-L246)
+marks the segment-root lookup as variable, while [dictionary encoding](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L81-L96)
+already counts the pairs. Literal expansion would give two counts.
+We interpret the marker as identifying the dictionary's own count.
+The codec consumes and emits one count, then pairs of package hash and
+segment root in strictly increasing package hash order, then the digest
+count. The borrowed `lookup` excludes the count. There is no alternate
+framing fallback. The [pinned v0.8.1 conformance suite](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd)
+confirms a single count in both profiles. At zero-based offset 313 in
+`codec/{tiny,full}/work_report.bin`, an empty lookup precedes two digests.
+In `stf/reports/{tiny,full}/many_dependencies-1.bin`, byte 437 counts
+four pairs, followed by one digest at count offset 694.
+
+The checked reader and writer enforce the configured core range, [combined dependency and output budgets](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L32-L135)
+and [incoming report limits](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L325-L346),
+including agreement between total exports and the segment count.
+State-dependent checks such as membership in the authorizer pool, active
+validator count and service-specific gas requirements remain with callers.
+
+For structural interoperability, use `@report.wire.read` and
+`@report.wire.write` with the same arguments. These share the codec
+and enforce canonical encodings, field widths and ceilings, storage,
+ordered keys, the combined dependency bound and valid profile shard
+counts. They skip the core range and aggregate digest checks.
+`@report.wire.stage` is the corresponding disposable writer operation.
+The standalone conformance reports encode 69 segments but their digests
+export zero. Both name core 3, outside tiny's two cores. The wire methods
+preserve those bytes. The checked methods reject these reports. Use
+checked methods for protocol consumption.
