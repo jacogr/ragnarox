@@ -1,0 +1,106 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:primitive> {
+	%Hash, %TimeSlot, %ServiceId, %CoreIndex,
+	@hash.read, @hash.write, @slot.read, @slot.write,
+	@service.read, @service.write, @report.core.read, @report.core.write
+}
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "unaligned slot and service fields retain all unsigned bits" {
+	~wire: %Bytes = &s"\AA\01\02\03\80\FF\FF\FF\FF\BB"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	%slot = &try @slot.read(~r)
+	&try icmp eq i32 %slot/value, u0x80030201
+	%id = &try @service.read(~r)
+	&try icmp eq i32 %id/value, -1
+	&try icmp eq i64 ~r/pos, 9
+	~buf: [10 x i8] = c"\AA........\BB"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 10)))
+	~w/pos = 1
+	&try @slot.write(~w, %slot)
+	&try @service.write(~w, %id)
+	&try icmp eq i64 ~w/pos, 9
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~buf[0]), 10)), ~wire)
+}
+
+&test "short fixed fields leave both cursors and destination intact" {
+	~r: %Reader = @reader.from(&s"abcd")
+	~r/pos = 1
+	&try(none) @slot.read(~r)
+	&try(none) @service.read(~r)
+	&try icmp eq i64 ~r/pos, 1
+	~slot: %TimeSlot = zeroinitializer
+	~id: %ServiceId = zeroinitializer
+	~buf: [4 x i8] = c"abcd"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 4)))
+	~w/pos = 1
+	&try !@slot.write(~w, ~slot)
+	&try !@service.write(~w, ~id)
+	&try icmp eq i64 ~w/pos, 1
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~buf[0]), 4)), &s"abcd")
+}
+
+&test "hash borrows exactly 32 octets and copies without a prefix" {
+	~wire: %Bytes = &s"<0123456789abcdefABCDEFGHIJKLMNOP>"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	%hash = &try @hash.read(~r)
+	&try icmp eq ptr %hash/bytes/data, &addr(~wire/data[1])
+	&try icmp eq i64 %hash/bytes/len, 32
+	&try icmp eq i64 ~r/pos, 33
+	~buf: [34 x i8] = c"<................................>"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 34)))
+	~w/pos = 1
+	&try @hash.write(~w, %hash)
+	&try icmp eq i64 ~w/pos, 33
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~buf[0]), 34)), ~wire)
+	; Leave 31 octets, then test malformed views against a full destination.
+	~r/pos = 3
+	~w/pos = 3
+	&try(none) @hash.read(~r)
+	&try !@hash.write(~w, %hash)
+	&try icmp eq i64 ~r/pos, 3
+	&try icmp eq i64 ~w/pos, 3
+	~w/pos = 1
+	~bad: %Hash = %hash
+	~bad/bytes/len = 31
+	&try !@hash.write(~w, ~bad)
+	~bad/bytes/len = 33
+	&try !@hash.write(~w, ~bad)
+	&try icmp eq i64 ~w/pos, 1
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~buf[0]), 34)), ~wire)
+}
+
+&test "work report core checks the exclusive count before committing" {
+	~wire: %Bytes = &s"\00\7F\80\80\80"
+	~r: %Reader = @reader.from(~wire)
+	&try(none) @report.core.read(~r, 0)
+	%zero = &try @report.core.read(~r, 1)
+	%low = &try @report.core.read(~r, 128)
+	&try(none) @report.core.read(~r, 128)
+	&try icmp eq i64 ~r/pos, 2
+	%high = &try @report.core.read(~r, 129)
+	&try icmp eq i64 %zero/value, 0
+	&try icmp eq i64 %low/value, 127
+	&try icmp eq i64 %high/value, 128
+	&try(none) @report.core.read(~r, 129)
+	&try icmp eq i64 ~r/pos, 4
+	~buf: [5 x i8] = c"....\80"
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 5)))
+	&try !@report.core.write(~w, 0, %zero)
+	&try @report.core.write(~w, 1, %zero)
+	&try @report.core.write(~w, 128, %low)
+	&try !@report.core.write(~w, 128, %high)
+	&try icmp eq i64 ~w/pos, 2
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~buf[0]), 5)), &s"\00\7F..\80")
+	&try @report.core.write(~w, 129, %high)
+	&try !@report.core.write(~w, 129, %high)
+	&try icmp eq i64 ~w/pos, 4
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~buf[0]), 5)), ~wire)
+}

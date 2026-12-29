@@ -8,6 +8,9 @@ IMPORTS = -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm 
 ifneq ($(wildcard codecs),)
 IMPORTS += -I rx-codecs=codecs
 endif
+ifneq ($(wildcard types),)
+IMPORTS += -I rx-types=types
+endif
 ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif
