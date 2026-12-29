@@ -13,9 +13,9 @@
 ; Neither state can count down or release resources.
 %Phase = &enum i8 { Empty, Decoding, Waiting, Executing, Finished }
 %Pipeline = &struct {
-	free: %Units, head: i64, count: i64, writer: [13 x i64],
+	free: i16, head: i64, count: i64, writer: [13 x i64],
 	deps: [32 x i32], phase: [32 x %Phase], left: [32 x i8],
-	alu: [32 x i8], loads: [32 x i8], stores: [32 x i8], mul: [32 x i8], div: [32 x i8]
+	units: [32 x i16]
 }
 
 declare i32 @llvm.cttz.i32(i32, i1)
@@ -57,22 +57,21 @@ define private void @decode(&ref %Pipeline ~p, %Cost %cost, i1 %move) {
 	~p/phase[%tail] = &Phase::Decoding
 	~p/left[%tail] = %cost/cycles
 	~p/deps[%tail] = ~deps
-	~p/alu[%tail] = %cost/units/alu
-	~p/loads[%tail] = %cost/units/loads
-	~p/stores[%tail] = %cost/units/stores
-	~p/mul[%tail] = %cost/units/mul
-	~p/div[%tail] = %cost/units/div
+	~p/units[%tail] = @pack.units(%cost/units)
 	~p/count = add i64 ~p/count, 1
 	&ret
 }
 
-; All five resources must fit simultaneously.
-define private i1 @fits(&const %Pipeline ~p, i64 %slot) {
-	&try icmp ule i8 ~p/alu[%slot], ~p/free/alu
-	&try icmp ule i8 ~p/loads[%slot], ~p/free/loads
-	&try icmp ule i8 ~p/stores[%slot], ~p/free/stores
-	&try icmp ule i8 ~p/mul[%slot], ~p/free/mul
-	&ret icmp ule i8 ~p/div[%slot], ~p/free/div
+; Pack ALU, load, store, multiply and divide demands from low to high.
+; The first three fields have four bits each and the last two have two.
+; Capacities 4,4,4,1,1 leave the top bit of every field for a borrow.
+define private i16 @pack.units(%Units %u) {
+	%a = zext i8 %u/alu to i16
+	%l = shl i16 &(zext i8 %u/loads to i16), 4
+	%s = shl i16 &(zext i8 %u/stores to i16), 8
+	%m = shl i16 &(zext i8 %u/mul to i16), 12
+	%d = shl i16 &(zext i8 %u/div to i16), 14
+	&ret or i16 &(or i16 %a, %l), &(or i16 %s, &(or i16 %m, %d))
 }
 
 ; Start up to five oldest eligible instructions. Starting only reduces
@@ -97,12 +96,12 @@ define private i1 @issue(&ref %Pipeline ~p) {
 		; Newly decoded and already running instructions cannot start.
 		&if and i1 %waiting, %ready {
 			; A blocked resource does not prevent younger instructions issuing.
-			&if @fits(~p, %slot) {
-				~p/free/alu = sub i8 ~p/free/alu, ~p/alu[%slot]
-				~p/free/loads = sub i8 ~p/free/loads, ~p/loads[%slot]
-				~p/free/stores = sub i8 ~p/free/stores, ~p/stores[%slot]
-				~p/free/mul = sub i8 ~p/free/mul, ~p/mul[%slot]
-				~p/free/div = sub i8 ~p/free/div, ~p/div[%slot]
+			; Free counts carry guard bits 0xA888. A deficient field clears
+			; its guard without borrowing from the next field. Commit only
+			; when all five guards survive the same subtraction.
+			%remaining = sub i16 ~p/free, ~p/units[%slot]
+			&if icmp eq i16 &(and i16 %remaining, u0xA888), u0xA888 {
+				~p/free = %remaining
 				~p/phase[%slot] = &Phase::Executing
 				~started = add i8 ~started, 1
 				; The start budget is independent of available resources.
@@ -158,11 +157,7 @@ define private i64 @idle(&ref %Pipeline ~p) {
 ; Only executing instructions hold units, so the release sums are bounded
 ; by the available capacity of each resource.
 define private void @advance(&ref %Pipeline ~p) {
-	~alu: i8 = 0
-	~loads: i8 = 0
-	~stores: i8 = 0
-	~mul: i8 = 0
-	~div: i8 = 0
+	~released: i16 = 0
 	~i: i64 = 0
 	; Use the old counter for both events. One releases units and zero
 	; finishes. A newly decoded instruction can only become Waiting.
@@ -177,18 +172,12 @@ define private void @advance(&ref %Pipeline ~p) {
 		~p/phase[~i] = select i1 %finish, i8 &Phase::Finished, i8 %next
 		~p/left[~i] = sub i8 %n, &(zext i1 %dec to i8)
 
-		~alu = add i8 ~alu, &(select i1 %release, i8 ~p/alu[~i], i8 0)
-		~loads = add i8 ~loads, &(select i1 %release, i8 ~p/loads[~i], i8 0)
-		~stores = add i8 ~stores, &(select i1 %release, i8 ~p/stores[~i], i8 0)
-		~mul = add i8 ~mul, &(select i1 %release, i8 ~p/mul[~i], i8 0)
-		~div = add i8 ~div, &(select i1 %release, i8 ~p/div[~i], i8 0)
+		; Only held units can return. No partial sum exceeds a capacity,
+		; so the packed reduction cannot carry into a guard bit.
+		~released = add i16 ~released, &(select i1 %release, i16 ~p/units[~i], i16 0)
 		~i = add i64 ~i, 1
 	}
-	~p/free/alu = add i8 ~p/free/alu, ~alu
-	~p/free/loads = add i8 ~p/free/loads, ~loads
-	~p/free/stores = add i8 ~p/free/stores, ~stores
-	~p/free/mul = add i8 ~p/free/mul, ~mul
-	~p/free/div = add i8 ~p/free/div, ~div
+	~p/free = add i16 ~p/free, ~released
 	&ret
 }
 
@@ -213,11 +202,8 @@ define internal void @gas.begin(&ref %BlockMeter ~meter) {
 	~meter = zeroinitializer
 	~meter/slots = 4
 	~meter/pipeline/head = 1
-	~meter/pipeline/free/alu = 4
-	~meter/pipeline/free/loads = 4
-	~meter/pipeline/free/stores = 4
-	~meter/pipeline/free/mul = 1
-	~meter/pipeline/free/div = 1
+	; Packed capacities 0x5444 with all five guards set.
+	~meter/pipeline/free = u0xFCCC
 	&ret
 }
 
