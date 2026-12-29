@@ -857,13 +857,13 @@ The [selection rules](fusion-llvm.md) cover six independent experiments
 for indexed stores, literal consumers, multiply-add and logical extraction.
 All require the parent fusion define and are off by default.
 
-### Experimental field operations and pointer updates
+### Experimental CORE-V arithmetic, field operations and pointer updates
 
 The [instruction tables](https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html)
 describe the source operations. These flags independently select adjacent
 PVM equivalents under `-Dpvm_fusion`. All are off by default. Like other
 prepared handlers, they keep the original debit, interrupt PCs and
-interior entries in both dispatch modes.
+interior entries.
 
 | Extra define | Table | Eligible operations |
 | --- | ---: | --- |
@@ -873,6 +873,7 @@ interior entries in both dispatch modes.
 | `-Dpvm_fusion_word_shift` | 34 | Word sum or difference followed by a word right shift with an immediate count. |
 | `-Dpvm_fusion_full_shift` | 34 | Full-width counterpart of the word rule. |
 | `-Dpvm_fusion_reg_shift` | 34 | Register sum or difference using the destination as accumulator, then a same-width right shift back into it by an independent register count. |
+| `-Dpvm_fusion_mul_sub` | 44 | Register multiply followed by a same-width register subtraction with the product as its right operand only. |
 | `-Dpvm_fusion_store_stride` | 19 | Extend post-increment stores to any signed immediate stride, including zero. |
 | `-Dpvm_fusion_load_update` | 18 | Indirect load then full register add updating its base. The load must preserve both inputs of the add. |
 | `-Dpvm_fusion_store_update` | 19 | Indirect store then full register add updating its base. The stored value can alias the pointer or stride. |
@@ -884,13 +885,42 @@ The existing second-byte rule retains its exact subset. A mask alone
 already clears or sets a field where its signed immediate is representable.
 An arbitrary shift and OR does not establish a field boundary.
 
-The arithmetic rules preserve the word or full result before each
+The shift rules preserve the word or full result before each
 logical or arithmetic shift, including immediate-minus-register order.
-They do not infer rounding, packed field controls or multiplication.
+Rounding requires an explicit bias.
+
+[CORE-V CV32E40P v1.8.3, Table 44](https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html#bit-x-32-bit-multiply-accumulate-operations)
+defines `cv.msu` as accumulator minus product. Ragnaröx also accepts a
+separate result register and full-width operands. The multiply writes
+first, even when it overwrites a factor or the subtraction overwrites
+the product. Word operations sign-extend after each write. Direct entry
+at the subtraction reads the live registers and skips the multiply.
+A marker breaks the pair. The pair takes precedence over a following
+subtract-and-shift match and is independent of `-Dpvm_fusion_mul_add`.
+
 Each access keeps its displacement and width. A failed access suppresses
 the update. The original memory PC retries with live inputs and the paid
 block charge. An indexed load or enabled indexed store keeps its add. A preceding memory pair
 retains its earlier match.
+
+### Coverage limits for [#214](https://github.com/jacogr/ragnarox/issues/214)
+
+- The two Nanhu logic families have no PVM `ORC.B` operation. The
+  [LLVM rules](fusion-llvm.md) require explicit zero extension for
+  `ADD_UW`. PVM lacks floating-point operations and a dedicated
+  accumulator move. The two PC-relative `AUIPC` cases in Singh et al.,
+  Table I require an already resolved literal.
+- Indexed stores require zero displacement. Indexed and post-increment
+  store rules require register data. A register post-increment load
+  cannot overwrite the base or stride because the add reads both
+  registers after the load.
+- Upper insertion requires the mask before the shift and writes back
+  to the original destination. General middle-field insertion, variable
+  field controls and untied register shifts fall outside these rules.
+- Multiply-add and multiply-subtract exclude immediate factors and high products.
+  Product minus accumulator reverses the order in Table 44. The
+  halfword operations in Tables 41–43 require explicit operand selection
+  and, where applicable, scaling or rounding.
 
 ### Experimental memory pairs
 
