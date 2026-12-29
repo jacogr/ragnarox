@@ -13,7 +13,9 @@ import lazy_map as maps
 
 class MapComparisonTests(unittest.TestCase):
     def setUp(self):
+        """Build two mock series with known ratios and conspicuously slow warmups."""
         def sample(args, **kwargs):
+            """Emit the checked bridge row format for one simulated process."""
             driver, mode, engine, case = args
             self.assertEqual((mode, engine), ("sample", "rx"))
             factor = 2 if driver.name.startswith("lazy-") else 1
@@ -35,6 +37,7 @@ class MapComparisonTests(unittest.TestCase):
         self.calls = [call.args[0] for call in calls.call_args_list]
 
     def test_schedule_and_windows(self):
+        """Check paired launch order, medians and exclusion of warmups."""
         self.assertEqual(len(self.calls), 264)
         for i in range(0, len(self.calls), 2):
             a, b = self.calls[i:i + 2]
@@ -48,17 +51,20 @@ class MapComparisonTests(unittest.TestCase):
         self.assertEqual(text.count("3.000 → 6.000 (2.000×)"), 22)
 
     def test_bad_order(self):
+        """Reject a repeated launch order even if the schedule metadata is correct."""
         group = self.data["guests"]
         group["rounds"][1] = group["rounds"][0]
         with self.assertRaises(ValueError):
             maps.summary(self.data)
 
     def test_stale_binary(self):
+        """Catch a driver copied before the candidate link completed."""
         self.data["builds"]["lazy"]["guest"]["binary"] = "default"
         with self.assertRaises(ValueError):
             maps.summary(self.data)
 
     def test_missing_define(self):
+        """Require the opt-in flag on both candidate bridges."""
         self.data["builds"]["lazy"]["perf"]["compiler"]["xllc"].remove(maps.FLAG)
         with self.assertRaises(ValueError):
             maps.summary(self.data)

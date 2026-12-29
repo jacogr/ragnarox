@@ -23,6 +23,7 @@ DRIVERS = (("perf", "perf"), ("guest", "guests"))
 
 
 def digest(path):
+    """Identify the exact bytes used for each input or executable."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -69,6 +70,7 @@ def check_builds(builds):
 def series(source, cases, folder):
     """Time adjacent pairs, reversing which implementation launches first each round."""
     rounds, order = [], []
+    # Give each variant three first launches without separating a case pair.
     for i in range(bench.ROUNDS):
         arms = list(ARMS if i % 2 == 0 else ARMS[::-1])
         order.append(arms)
@@ -113,6 +115,7 @@ def summary(data):
 def main():
     """Generate one checked fixture set for both builds and preserve its identity."""
     OUT.mkdir(parents=True, exist_ok=True)
+    # An interrupted comparison must not leave an earlier report in place.
     for name in ("summary.md", "results.json"):
         (OUT / name).unlink(missing_ok=True)
     # Avoid recording local edits under the identity of a clean commit.
@@ -132,6 +135,7 @@ def main():
     folder = OUT / "guests"
     guests.prepare(folder, cargo, POLKAVM)
     paths = {case: folder / f"{case}.fixture" for case in guests.CASES}
+    # Require the untimed preparation process to recreate every snapshot.
     for path in paths.values():
         path.unlink(missing_ok=True)
     subprocess.run([(OUT / "default-guest").resolve(), "prepare"], cwd=folder, check=True, timeout=3300)
