@@ -16,10 +16,13 @@ Use the implementation names Ragnaröx and PolkaVM in documentation, issues,
 pull requests and reports. Describe performance differences with workload
 names, timings and ratios. Use the Gray Paper to resolve differences in behavior.
 
-Preserve 7edad93 as the historical unfused baseline. Project builds use
-`-Dpvm_fusion` for scaled loads, address calculations, indexed loads,
-bit extraction and post-increment stores. Keep these patterns under one
-define. Without it, compile out the matcher and handlers. Reserve `-Dpvm_fusion_*` for future experiments.
+Preserve 7edad93 as the historical unfused baseline. Keep normal builds,
+checks, verification and measurements unfused. Use `PVM_FUSION=1` to opt
+into `-Dpvm_fusion` for scaled loads, address calculations, indexed loads,
+bit extraction and post-increment stores. Keep the matcher and combined
+handlers behind that define. Reserve `-Dpvm_fusion_*` for experiments.
+The pair matrix enables fusion only in its pairs arm. The post-rw
+comparison enables it on both arms.
 Keep general register pairs and workload-specific rules out of the default.
 Use the #191 census and compare both builds against checked execution.
 Gate each step on differential checks and independent

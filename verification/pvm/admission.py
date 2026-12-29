@@ -13,6 +13,7 @@ import subprocess
 
 import bench
 import guests
+from bench_compiler import fusion_enabled
 
 OUT = bench.OUT.with_name("admission")
 CASES = [name for name in guests.CASES if name.startswith("sieve-")]
@@ -57,7 +58,7 @@ def build():
     insert(driver, "(elapsed, wall, restored)\n", before="admission::report(sample, rx && admit);\n        ")
 
     isa = bench.X86_TARGET if platform.machine() == "x86_64" else ""
-    env = dict(os.environ, PVM_FUSION="1", RX_BENCH_ISA=isa, RX_BENCH_OPT="O3",
+    env = dict(os.environ, RX_BENCH_ISA=isa, RX_BENCH_OPT="O3",
                CARGO_HOME=str(bench.OUT.parent.resolve() / "cargo-home"),
                CARGO_TARGET_DIR=str(OUT.resolve() / "target"), PVM_BRIDGE=str(OUT.resolve() / "guest.o"))
     # Use the same explicit x86 target as the ordinary release measurements.
@@ -139,15 +140,16 @@ def summary(results):
 
 
 def main():
-    """Bind the diagnostic to a checked default report from the same host and checkout."""
+    """Bind the diagnostic to a matching benchmark report from the same host and checkout."""
     data = json.loads((bench.OUT / "results.json").read_text())
     bench.summary(data)
-    # A probe replay must describe the same default build and checkout.
+    # A probe replay must describe the same build and checkout.
     if (data["arch"] != platform.machine() or data["os"] != platform.system()
             or data["compiler"] != bench.output(os.environ["XLLC"], "--version")
             or data["revision"] != bench.output("git", "rev-parse", "HEAD") or data["dirty"]
-            or data["dispatch"] != "musttail" or not data["pvm_fusion"] or data["optimization"] != "O3"):
-        raise ValueError("expected a clean default benchmark at HEAD")
+            or data["dispatch"] != "musttail" or data["pvm_fusion"] is not fusion_enabled()
+            or data["optimization"] != "O3"):
+        raise ValueError("expected a clean matching benchmark at HEAD")
     OUT.mkdir(parents=True, exist_ok=True)
     for name in ("summary.md", "phases.json"):
         (OUT / name).unlink(missing_ok=True)

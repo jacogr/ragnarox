@@ -62,7 +62,7 @@ def build(arm, source, example, env, out, defines):
                 object=digest(obj), binary=digest(dest))
 
 
-def check_builds(builds, variants):
+def check_builds(builds, variants, fused):
     """Reject missing flags, stale links and compiler differences before sampling."""
     # Reject reports for another comparison before reading either arm.
     if builds.keys() != variants.keys():
@@ -74,8 +74,8 @@ def check_builds(builds, variants):
             raise ValueError(f"identical {source} builds")
         for arm, build_info in zip(variants, (control, candidate), strict=True):
             flags = [a for a in build_info["compiler"]["xllc"] if a.startswith("-D")]
-            expected = [*variants[arm], FUSION]
-            # Both builds keep the same default fusion setting.
+            expected = [*variants[arm], FUSION] if fused else list(variants[arm])
+            # Both builds keep the same fusion setting.
             if flags != expected:
                 raise ValueError(f"unexpected {arm} defines")
         # The compiler wrapper also validates the requested optimization and target.
@@ -109,7 +109,12 @@ def summary(data):
     if experiment not in EXPERIMENTS:
         raise ValueError("unknown PVM experiment")
     title, variants = EXPERIMENTS[experiment]
-    check_builds(data["builds"], variants)
+    # Archived reports predate the opt-in default and always used fusion.
+    fused = data.get("pvm_fusion", True)
+    # Newly recorded comparisons reserve fusion for the resident store experiment.
+    if "pvm_fusion" in data and fused is not (experiment == "post-rw"):
+        raise ValueError("unexpected comparison fusion setting")
+    check_builds(data["builds"], variants, fused)
     pair = tuple(variants)
     control, candidate = pair
     micro = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
@@ -160,7 +165,9 @@ def main():
     arch = platform.machine()
     isa = bench.X86_TARGET if arch == "x86_64" else ""
     cargo = out.parent.resolve() / "cargo-home"
-    env = dict(os.environ, XLLC=os.getenv("XLLC", "build/xllc"), PVM_FUSION="1",
+    # The resident store handler requires the parent flag on both arms.
+    fused = experiment == "post-rw"
+    env = dict(os.environ, XLLC=os.getenv("XLLC", "build/xllc"), PVM_FUSION=str(int(fused)),
                RX_BENCH_ISA=isa, RX_BENCH_OPT="O3", CARGO_HOME=str(cargo),
                CARGO_TARGET_DIR=str(out.resolve() / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
@@ -169,12 +176,12 @@ def main():
     if args.check_interpreter:
         for defines in variants.values():
             # The normal suite covers the unmodified default.
-            if defines:
+            if fused or defines:
                 subprocess.run([bench.HERE / "bench_compiler.py", "test", "tests/pvm",
                                 *IMPORTS, *LIBC, "-O3", *defines], env=env, check=True)
     builds = {arm: {s: build(arm, s, e, env, out, defines) for s, e in DRIVERS}
               for arm, defines in variants.items()}
-    check_builds(builds, variants)
+    check_builds(builds, variants, fused)
     folder = out / "guests"
     guests.prepare(folder, cargo, POLKAVM)
     paths = {case: folder / f"{case}.fixture" for case in guests.CASES}
@@ -185,7 +192,8 @@ def main():
     fixtures = {case: digest(path) for case, path in paths.items()}
     cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
     data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, experiment=experiment,
-                baseline="directional dispatch with eager branch linking",
+                pvm_fusion=fused, baseline="directional dispatch with eager branch linking "
+                + ("and fusion" if fused else "without fusion"),
                 cpu=bench.cpu_model(), arch=arch, compiler=bench.output(env["XLLC"], "--version"),
                 rust=bench.output("rustc", "--version"), rustflags=env["RUSTFLAGS"], builds=builds,
                 fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out, pair),

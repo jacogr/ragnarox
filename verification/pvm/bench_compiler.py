@@ -16,8 +16,8 @@ FUSION = "-Dpvm_fusion"
 
 def fusion_enabled():
     """Match the native wrapper's default and reject ambiguous measurements."""
-    value = os.environ.get("PVM_FUSION", "1")
-    # Only the explicit control build omits the define.
+    value = os.environ.get("PVM_FUSION", "0")
+    # Reject typos before recording the build settings.
     if value not in ("0", "1"):
         raise ValueError("PVM_FUSION must be 0 or 1")
     return value == "1"

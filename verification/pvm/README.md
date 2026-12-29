@@ -11,12 +11,12 @@ host. Use a system linker, stable Rust and Cargo (PolkaVM requires Rust
 
 ```sh
 make verify-pvm
-make verify-pvm PVM_FUSION=0
+make verify-pvm PVM_FUSION=1
 ```
 
 Both commands use LLVM `musttail` dispatch.
-The first command uses `-Dpvm_fusion`. The second omits it and runs the
-same snapshots with one instruction per prepared operation handler.
+The first command runs with one instruction per prepared operation
+handler. The second runs the same snapshots with `-Dpvm_fusion`.
 The target runs setup and passes `XLLC` to [run.sh](run.sh). The
 [verification workflow](../../.github/workflows/verify-pvm.yml) runs only
 on pushes to master. The optional runner builds one optimized xllc object and uses Cargo

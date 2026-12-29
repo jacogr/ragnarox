@@ -11,9 +11,11 @@ runs `make bench-pvm` once per native Linux architecture (x86-64 and ARM64)
 on each push to master. Results go to `build/verification/pvm/performance/`.
 
 Manual runs use the same comparison and artifact paths. Prepared handlers
-always use LLVM `musttail`. Current builds use xllc `-O3 -Dpvm_fusion` and
-the locked Rust release profile.
-Use `make bench-pvm PVM_FUSION=0` for the unfused control. Native x86-64
+always use LLVM `musttail`. Ordinary runs use xllc `-O3` without fusion
+and the locked Rust release profile. On both architectures the automatic
+workflow compares Ragnaröx with PolkaVM across all 22 workloads in the
+process-first, fresh admission and reused windows.
+Use `make bench-pvm PVM_FUSION=1` for an explicit fused run. Native x86-64
 requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
 passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
 objects. Cargo gets `-C target-cpu=x86-64-v3` for the same pass, retaining
@@ -352,7 +354,7 @@ synthetic bridge from `19a9652` to preserve its intrinsic signatures and
 module order. All variants use the current Rust drivers, xllc, vendor
 inputs, fixtures and locked release PolkaVM. The job
 checks vendor inputs and pinned reference dependencies against the baseline. The pairs arm
-uses the project default `-Dpvm_fusion` for the measured objects,
+explicitly enables `-Dpvm_fusion` for the measured objects,
 companion expansions and dispatch probes. Both the baseline and the
 current control omit the define. Only the pairs arm contains the 22
 specialized handlers for bit extraction, address calculations, indexed
@@ -425,15 +427,15 @@ Run **Compare PVM preparation and dispatch** manually on master. The
 workflow `.github/workflows/pvm-lazy-map.yml` runs natively on x86-64
 with `x86-64-v3` for both the bridge and Rust driver. Choose one
 `experiment` input. Each row lists the extra defines on top of the
-normal build with default fusion, directional dispatch, eager branch
-linking and `-O3`.
+unfused build. All arms use directional dispatch and `-O3`. Only the
+branch candidate changes eager branch linking.
 
 | Experiment | Control | Candidate |
 | --- | --- | --- |
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
 | `gas` | Default | `-Dpvm_gas_push` |
-| `post-rw` | Default | `-Dpvm_fusion_post_rw` |
+| `post-rw` | `-Dpvm_fusion` | `-Dpvm_fusion_post_rw -Dpvm_fusion` |
 
 Run `make setup` from a clean checkout, then run
 `python3 verification/pvm/lazy_map.py` for the offset map comparison.
@@ -441,7 +443,7 @@ Add `--experiment branch` to compare eager and lazy branch linking.
 Use `--experiment gas` to inline `@gas.push` at both decode sites with
 the default map, linking and fusion settings. Use `--experiment post-rw`
 to compare direct post-increment stores into resident writable data
-with the default store handler. Both builds use the same width-based
+with the original fused handler. Both builds use the same width-based
 increments and fusion selection. Each comparison uses all
 three timing windows for all 22 workloads, including `doom-init` and
 `doom-tick`. Reports go to `build/verification/pvm/lazy-<experiment>/`.

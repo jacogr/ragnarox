@@ -22,7 +22,7 @@ class CompilerTests(unittest.TestCase):
                 # Absence exercises the native and benchmark defaults.
                 if value is not None:
                     os.environ["PVM_FUSION"] = value
-                expected = [] if value == "0" else [bench_compiler.FUSION]
+                expected = [bench_compiler.FUSION] if value == "1" else []
                 for wrapper in ("tools/native-xllc", "verification/pvm/bench_compiler.py"):
                     args = subprocess.check_output([wrapper, "test", "-O3"], text=True).split()
                     self.assertEqual([a for a in args if a.startswith("-D")], expected)
