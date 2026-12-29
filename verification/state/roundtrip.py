@@ -7,6 +7,7 @@
 import argparse
 from collections import Counter
 import ctypes as c
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -25,6 +26,9 @@ def native(out):
     lib.rx_component.restype = None
     lib.rx_account.argtypes = [c.c_uint32, c.c_void_p]
     lib.rx_account.restype = None
+    lib.rx_preimage.argtypes = [c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint64, c.c_void_p]
+    lib.rx_request.argtypes = [c.c_uint32, c.c_void_p, c.c_uint32, c.c_void_p, c.c_uint64, c.c_void_p, c.c_void_p]
+    lib.rx_preimage.restype = lib.rx_request.restype = c.c_bool
     lib.rx_roundtrip.argtypes = [c.c_uint8, c.c_void_p, c.c_uint64, c.c_void_p, c.c_void_p]
     lib.rx_roundtrip.restype = c.c_bool
     lib.rx_history.argtypes = [c.c_void_p, c.c_uint64] * 3
@@ -56,6 +60,50 @@ def encode(lib, label, chapter, value):
     return out.raw
 
 
+def record_key(service, prefix, digest):
+    """Independently identify a candidate with all 31 bytes before native checks."""
+    suffix = hashlib.blake2b(prefix.to_bytes(4, "little") + digest, digest_size=32).digest()
+    key = bytearray(31)
+    key[:8:2] = service
+    key[1:8:2] = suffix[:4]
+    key[8:] = suffix[4:27]
+    return bytes(key)
+
+
+def records(lib, label, entries, result):
+    """Recognize self-identifying preimages and their hash/length request rows."""
+    key = c.create_string_buffer(31)
+    preimages = requests = 0
+    # Retain opaque keys unless all details of their logical input are known.
+    for raw, value in entries.items():
+        # Chapters and accounts have no hashed tail.
+        if not any(raw[8:]):
+            continue
+        service = raw[:8:2]
+        digest = hashlib.blake2b(value, digest_size=32).digest()
+        # A leading service index alone cannot distinguish storage from preimages.
+        if raw != record_key(service, 0xfffffffe, digest):
+            continue
+        index = int.from_bytes(service, "little")
+        # Check the protocol constructor and raw payload independently.
+        if not lib.rx_preimage(index, digest, value, len(value), key) or key.raw != raw:
+            raise ValueError(f"{label} preimage {raw.hex()}: mapping mismatch")
+        result[key.raw] = value
+        preimages += 1
+        request = record_key(service, len(value), digest)
+        # accounts.tex requires a request for every live preimage.
+        if request not in entries:
+            raise ValueError(f"{label} preimage {raw.hex()}: missing request")
+        times = entries[request]
+        encoded = c.create_string_buffer(len(times))
+        # Check the exact native key and independently re-encoded slot sequence.
+        if not lib.rx_request(index, digest, len(value), times, len(times), key, encoded) or key.raw != request:
+            raise ValueError(f"{label} request {request.hex()}: mapping mismatch")
+        result[key.raw] = encoded.raw
+        requests += 1
+    return preimages, requests
+
+
 def check(lib, trie, label, snapshot, totals):
     """Replace typed entries, preserve opaque records and verify the resulting root."""
     entries, expected = snapshot
@@ -83,8 +131,11 @@ def check(lib, trie, label, snapshot, totals):
             raise ValueError(f"{label} account {service}: key mismatch")
         result[key.raw] = encode(lib, f"{label} service {service}", 255, value)
         accounts += 1
+    preimages, requests = records(lib, label, entries, result)
     verify.rebuild(trie, label, (result, expected), verbose=False)
-    totals.update(chapters=typed, accounts=accounts, passthrough=len(entries) - typed - accounts, roots=1)
+    opaque = len(entries) - typed - accounts - preimages - requests
+    totals.update(chapters=typed, accounts=accounts, preimages=preimages, requests=requests,
+                  passthrough=opaque, roots=1)
 
 
 def family_checks(lib, trie, root, checks, totals):
