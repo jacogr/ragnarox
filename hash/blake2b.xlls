@@ -1,0 +1,116 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 notation.tex, cryptography. RFC 7693 sections 2 and 3.
+&import <lib:slice> { %Bytes }
+&import <lib:endian> { @load.le64, @store.le64 }
+&import <llvm:bit> { @llvm.fshr.i64 }
+
+; Each row selects two message words per mix. Rounds 10 and 11 reuse rows 0 and 1.
+@blake2b.sigma = private constant [10 x [16 x i8]] [
+	[16 x i8] c"\00\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F",
+	[16 x i8] c"\0E\0A\04\08\09\0F\0D\06\01\0C\00\02\0B\07\05\03",
+	[16 x i8] c"\0B\08\0C\00\05\02\0F\0D\0A\0E\03\06\07\01\09\04",
+	[16 x i8] c"\07\09\03\01\0D\0C\0B\0E\02\06\05\0A\04\00\0F\08",
+	[16 x i8] c"\09\00\05\07\02\04\0A\0F\0E\01\0B\0C\06\08\03\0D",
+	[16 x i8] c"\02\0C\06\0A\00\0B\08\03\04\0D\07\05\0F\0E\01\09",
+	[16 x i8] c"\0C\05\01\0F\0E\0D\04\0A\00\07\06\03\09\02\08\0B",
+	[16 x i8] c"\0D\0B\07\0E\0C\01\03\09\05\00\0F\04\08\06\02\0A",
+	[16 x i8] c"\06\0F\0E\09\0B\03\00\08\0C\02\0D\07\01\04\0A\05",
+	[16 x i8] c"\0A\02\08\04\07\06\01\05\0F\0B\09\0E\03\0C\0D\00"
+]
+
+; G mixes four distinct lanes with two scheduled words modulo 2^64.
+define private void @blake2b.mix(&ref i64 ~a, &ref i64 ~b, &ref i64 ~c, &ref i64 ~d, i64 %x, i64 %y) {
+	~a = add i64 &(add i64 ~a, ~b), %x
+	%p = xor i64 ~d, ~a
+	~d = @llvm.fshr.i64(%p, %p, 32)
+	~c = add i64 ~c, ~d
+	%q = xor i64 ~b, ~c
+	~b = @llvm.fshr.i64(%q, %q, 24)
+	~a = add i64 &(add i64 ~a, ~b), %y
+	%r = xor i64 ~d, ~a
+	~d = @llvm.fshr.i64(%r, %r, 16)
+	~c = add i64 ~c, ~d
+	%s = xor i64 ~b, ~c
+	~b = @llvm.fshr.i64(%s, %s, 63)
+	ret void
+}
+
+; Every input fits a single unsigned 64-bit byte count, so the high counter is zero.
+define private void @blake2b.compress(&ref [8 x i64] ~h, &const [8 x i64] ~iv,
+	ptr(&const i8) %block, i64 %count, i1 %last) {
+	~v: [16 x i64]
+	~m: [16 x i64]
+	~i: i64 = 0
+	; Decode even unaligned blocks as little-endian words.
+	&while icmp ult i64 ~i, 16 {
+		~m[~i] = @load.le64(&addr(%block[&(mul i64 ~i, 8)]))
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Initialize both halves before applying the counter and final flag.
+	&while icmp ult i64 ~i, 8 {
+		~v[~i] = ~h[~i]
+		~v[&(add i64 ~i, 8)] = ~iv[~i]
+		~i = add i64 ~i, 1
+	}
+	~v[12] = xor i64 ~v[12], %count
+	~v[14] = xor i64 ~v[14], &(sext i1 %last to i64)
+	~round: i64 = 0
+	; Mix columns first, then diagonals, in each of twelve rounds.
+	&while icmp ult i64 ~round, 12 {
+		%row = urem i64 ~round, 10
+		%s: ptr(&const i8) = getelementptr [10 x [16 x i8]], ptr @blake2b.sigma, i64 0, i64 %row, i64 0
+		@blake2b.mix(~v[0], ~v[4], ~v[8], ~v[12], ~m[&(zext i8 %s[0] to i64)], ~m[&(zext i8 %s[1] to i64)])
+		@blake2b.mix(~v[1], ~v[5], ~v[9], ~v[13], ~m[&(zext i8 %s[2] to i64)], ~m[&(zext i8 %s[3] to i64)])
+		@blake2b.mix(~v[2], ~v[6], ~v[10], ~v[14], ~m[&(zext i8 %s[4] to i64)], ~m[&(zext i8 %s[5] to i64)])
+		@blake2b.mix(~v[3], ~v[7], ~v[11], ~v[15], ~m[&(zext i8 %s[6] to i64)], ~m[&(zext i8 %s[7] to i64)])
+		@blake2b.mix(~v[0], ~v[5], ~v[10], ~v[15], ~m[&(zext i8 %s[8] to i64)], ~m[&(zext i8 %s[9] to i64)])
+		@blake2b.mix(~v[1], ~v[6], ~v[11], ~v[12], ~m[&(zext i8 %s[10] to i64)], ~m[&(zext i8 %s[11] to i64)])
+		@blake2b.mix(~v[2], ~v[7], ~v[8], ~v[13], ~m[&(zext i8 %s[12] to i64)], ~m[&(zext i8 %s[13] to i64)])
+		@blake2b.mix(~v[3], ~v[4], ~v[9], ~v[14], ~m[&(zext i8 %s[14] to i64)], ~m[&(zext i8 %s[15] to i64)])
+		~round = add i64 ~round, 1
+	}
+	~i = 0
+	; Fold both halves into the chaining value.
+	&while icmp ult i64 ~i, 8 {
+		~h[~i] = xor i64 ~h[~i], &(xor i64 ~v[~i], ~v[&(add i64 ~i, 8)])
+		~i = add i64 ~i, 1
+	}
+	ret void
+}
+
+; Borrow the message and fill the caller's separate 32-byte digest.
+define void @blake2b.256(%Bytes %input, &ref [32 x i8] ~out) {
+	~iv: [8 x i64] = [
+		i64 u0x6A09E667F3BCC908, i64 u0xBB67AE8584CAA73B, i64 u0x3C6EF372FE94F82B, i64 u0xA54FF53A5F1D36F1,
+		i64 u0x510E527FADE682D1, i64 u0x9B05688C2B3E6C1F, i64 u0x1F83D9ABFB41BD6B, i64 u0x5BE0CD19137E2179
+	]
+	~h: [8 x i64] = ~iv
+	; Digest length 32, no key, fanout and depth one.
+	~h[0] = xor i64 ~h[0], u0x01010020
+	~used: i64 = 0
+	; Keep the last full block for finalization at exact multiples of 128.
+	&while icmp ugt i64 &(sub i64 %input/len, ~used), 128 {
+		%end = add i64 ~used, 128
+		@blake2b.compress(~h, ~iv, &addr(%input/data[~used]), %end, false)
+		~used = %end
+	}
+	~tail: [128 x i8] = zeroinitializer
+	~i: i64 = 0
+	; Empty input compresses a single all-zero block with count zero.
+	&while icmp ult i64 ~used, %input/len {
+		~tail[~i] = %input/data[~used]
+		~used = add i64 ~used, 1
+		~i = add i64 ~i, 1
+	}
+	@blake2b.compress(~h, ~iv, &addr(~tail[0]), %input/len, true)
+	~i = 0
+	; Emit the four low words in message byte order.
+	&while icmp ult i64 ~i, 4 {
+		@store.le64(&addr(~out[&(mul i64 ~i, 8)]), ~h[~i])
+		~i = add i64 ~i, 1
+	}
+	ret void
+}

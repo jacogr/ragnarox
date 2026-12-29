@@ -11,6 +11,9 @@ endif
 ifneq ($(wildcard types),)
 IMPORTS += -I rx-types=types
 endif
+ifneq ($(wildcard hash),)
+IMPORTS += -I rx-hash=hash
+endif
 ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif
