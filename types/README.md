@@ -170,3 +170,26 @@ locally and allow overlap. Failure preserves the cursor and output and
 returns `none` on read or `false` on write. Checking anchors against chain
 history and combining prerequisites with other dependencies are separate
 from decoding a context.
+
+## Work packages
+
+`<rx-types:package>` exposes `%WorkPackage`, `@package.read(reader, slots)`
+and `@package.write(writer, package, scratch)`. [Appendix C](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L258-L266)
+puts the authorization host and code hash first, then the context, token,
+configuration and one to sixteen work items.
+
+Supply a mutable slice of work item slots disjoint from the input.
+A successful read borrows the populated slots and input bytes. Keep both
+live until their last use. Writes use a caller-provided byte slice large
+enough for the complete encoding and disjoint from all sources and output.
+A failed read returns `none` and a failed write returns `false`. Cursors
+and final output are unchanged. Slots and scratch may contain partial data.
+
+The [package bounds](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/work_packages_and_reports.tex#L88-L136)
+apply across items. Input cost includes token, configuration, payloads,
+4,488 bytes per import and all declared external lengths. Distinct tagged
+package hashes count once each across all items. Their count plus the
+prerequisite count must fit eight slots. Untagged roots do not count.
+The codec checks total imports, exports, extrinsics and both gas sums.
+It cannot establish data availability, resolve references or validate
+anchors against chain history.
