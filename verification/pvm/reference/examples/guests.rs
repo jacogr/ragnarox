@@ -11,6 +11,9 @@ use polkavm::{
 use polkavm_common::{program::InstructionSetKind, utils::ArcBytes};
 use std::{fs, time::Instant};
 
+#[path = "guests/fixture.rs"]
+mod fixture;
+
 const GAS: u64 = 1_000_000_000_000;
 const LIMIT: usize = 4 * 1024 * 1024;
 const IMPORTS: [&str; 5] = [
@@ -188,29 +191,32 @@ fn cpu() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-// Extract the mapped ranges in address order and keep the permission per page.
-fn layout(m: &Module) -> Vec<(u32, u8)> {
-    let map = m.memory_map();
-    let mut pages = Vec::new();
-    // The module has no dynamic heap or auxiliary mappings in this suite.
-    for (range, access) in [
-        (map.ro_data_range(), 1),
-        (map.rw_data_range(), 2),
-        (map.stack_range(), 2),
-    ] {
-        pages.extend(range.step_by(4096).map(|a| (a, access)));
+// Keep preparation independent of both measured engines and their retained state.
+struct Fixture<'a> {
+    call: &'a Call<'a>,
+    wire: &'a [u8],
+    ro: &'a [u8],
+    rw: &'a [u8],
+    bounds: [u64; 8],
+    layout: Vec<(u32, u8)>,
+    pages: &'a [u8],
+    memory: &'a [u8],
+    expected: [u64; 15],
+    expected_events: &'a [u8],
+}
+
+// Count only writes of post-initialization snapshots.
+fn restore_bytes(name: &str) -> u64 {
+    match name {
+        "pinky" => 134 * 4096,
+        "doom-tick" => 4189 * 4096,
+        _ => 0,
     }
-    pages.sort();
-    assert!((1..=16384).contains(&pages.len()));
-    assert!(pages.windows(2).all(|p| p[0].0 < p[1].0));
-    pages
 }
 
 // Capture independent expected output in a fresh untimed interpreter.
 // The retained instance used for measurements has never executed guest code.
 fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) {
-    let layout = layout(m);
-    let n = layout.len() as u64;
     let blob = ProgramBlob::parse(c.raw.clone()).unwrap();
     let map = m.memory_map();
     assert_eq!(map.aux_data_size(), 0);
@@ -224,17 +230,7 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
         u64::from(map.stack_address_low()),
         u64::from(map.stack_size()),
     ];
-    // These are fixture assertions only. The module map drives both restores.
-    let expected_restore = match c.name {
-        "pinky" => 134 * 4096,
-        "doom-tick" => 4189 * 4096,
-        _ => 0,
-    };
-    assert_eq!(c.initialized, expected_restore != 0);
-    // Initialized overrides cover exactly the writable RW and stack ranges.
-    if c.initialized {
-        assert_eq!(bounds[4] + bounds[7], expected_restore);
-    }
+    let layout = fixture::layout(&bounds, c);
     let wire = ProgramParts::from_bytes(c.raw.clone())
         .unwrap()
         .code_and_jump_table;
@@ -262,107 +258,34 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
     for &(addr, _) in &layout {
         memory.extend(source.read_memory(addr, 4096).unwrap());
     }
+    let f = Fixture {
+        call: c,
+        wire: &wire,
+        ro: blob.ro_data(),
+        rw: blob.rw_data(),
+        bounds,
+        layout,
+        pages: &pages,
+        memory: &memory,
+        expected,
+        expected_events: &expected_events,
+    };
+    // Oracle mode stops before either measured invocation.
+    if std::env::args().nth(1).as_deref() == Some("prepare") {
+        fixture::save(&f);
+        return;
+    }
     let mut retained = None;
     let mut events = vec![0u8; LIMIT];
     let mut rx_events = vec![0u8; LIMIT];
-    let hosts = c.hosts.as_ref().map_or(std::ptr::null(), |h| h.as_ptr());
-    // Alternate engine order and retain two warmups after the cold sample.
+    // Preserve the instrumented legacy run and its alternating order.
     for sample in 0..13 {
-        // Both engines run sequentially on the same thread.
+        // The two interpreters retain separate event buffers.
         for rx in [sample % 2 == 0, sample % 2 != 0] {
-            let mut out = [0u64; 15];
-            let mut restored = 0u64;
-            let before = cpu();
-            let start = Instant::now();
-            // Admission and guest reset are part of the full call boundary.
-            if rx {
-                // SAFETY: immutable wire lives across all invocations. Each aligned ABI
-                // array and byte buffer is distinct and sized for the bridge contract.
-                unsafe {
-                    // Reuse the validated program after admission.
-                    if sample == 0 {
-                        assert_eq!(rx_guest_prepare(wire.as_ptr(), wire.len() as u64), 0);
-                    }
-                    assert_eq!(
-                        rx_guest_run(
-                            c.pc.0.into(),
-                            GAS,
-                            c.seed.as_ptr(),
-                            bounds.as_ptr(),
-                            blob.ro_data().as_ptr(),
-                            blob.rw_data().as_ptr(),
-                            // Only initialized guests replay snapshots. Null selects module defaults.
-                            if c.initialized {
-                                pages.as_ptr()
-                            } else {
-                                std::ptr::null()
-                            },
-                            n,
-                            hosts,
-                            c.rom.as_ptr(),
-                            c.rom.len() as u64,
-                            rx_events.as_mut_ptr(),
-                            LIMIT as u64,
-                            out.as_mut_ptr()
-                        ),
-                        0,
-                        "{}",
-                        c.name
-                    );
-                }
-            } else {
-                // Cold construction already provides the original memory image.
-                if sample == 0 {
-                    retained = Some(module(c.raw.clone()).instantiate().unwrap());
-                } else {
-                    retained.as_mut().unwrap().reset_memory().unwrap();
-                }
-                let vm = retained.as_mut().unwrap();
-                // Only the two post-initialization calls override default writable data.
-                if c.initialized {
-                    // Do not impose an extra memory copy on ordinary PolkaVM calls.
-                    for (&(addr, perm), record) in layout.iter().zip(pages.chunks_exact(4101)) {
-                        // The public write API cannot alter read-only pages.
-                        if perm == 2 {
-                            vm.write_memory(addr, &record[5..]).unwrap();
-                            restored += record[5..].len() as u64;
-                        }
-                    }
-                }
-                enter(vm, c);
-                out = run(vm, c, Some(&mut events));
-            }
-            let wall = start.elapsed().as_nanos();
-            let elapsed = cpu() - before;
-            // Read the bridge count outside timing. Only completed writes count.
-            if rx {
-                // SAFETY: this thread owns the last successful invocation.
-                restored = unsafe { rx_guest_restored() };
-            }
-            assert_eq!(
-                restored, expected_restore,
-                "{} sample {sample} rx={rx}",
-                c.name
-            );
-            assert_eq!(out, expected, "{} sample {sample} rx={rx}", c.name);
-            // No sample is published until all output has been consumed and checked.
-            let engine = if rx {
-                assert!(rx_events[..out[14] as usize] == expected_events[..]);
-                // SAFETY: retained run is current and the image covers n full pages.
-                assert_eq!(
-                    unsafe { rx_guest_check(pages.as_ptr(), n, memory.as_ptr()) },
-                    0
-                );
-                "rx"
-            } else {
-                assert!(events[..out[14] as usize] == expected_events[..]);
-                let vm = retained.as_mut().unwrap();
-                // Every mapped byte must match the independent preparation instance.
-                for (&(addr, _), image) in layout.iter().zip(memory.chunks_exact(4096)) {
-                    assert!(vm.read_memory(addr, 4096).unwrap() == image);
-                }
-                "polkavm"
-            };
+            let engine = if rx { "rx" } else { "polkavm" };
+            let buffer = if rx { &mut rx_events } else { &mut events };
+            let (elapsed, wall, restored) =
+                f.invoke(rx, sample, sample == 0, &mut retained, buffer);
             // Record cold and reused restoration without changing the CSV schema.
             if sample == 0 || sample == 3 {
                 eprintln!(
@@ -373,9 +296,133 @@ fn measure(c: &Call, m: &Module, source: &mut RawInstance, answer: Option<u64>) 
             println!("{engine},{},{sample},{elapsed},{wall}", c.name);
         }
     }
-    // SAFETY: invalidate the retained view before releasing the wire buffer.
-    // Empty input cannot be a valid program.
-    assert_ne!(unsafe { rx_guest_prepare(wire.as_ptr(), 0) }, 0);
+    f.invalidate();
+}
+
+impl Fixture<'_> {
+    // Drop the borrowed wire view before release or a second full admission.
+    fn invalidate(&self) {
+        // SAFETY: empty input cannot be a valid program and reads no bytes.
+        assert_ne!(unsafe { rx_guest_prepare(self.wire.as_ptr(), 0) }, 0);
+    }
+
+    // Both drivers time only admission or reset, restoration, execution and outputs.
+    fn invoke(
+        &self,
+        rx: bool,
+        sample: usize,
+        admit: bool,
+        retained: &mut Option<RawInstance>,
+        events: &mut [u8],
+    ) -> (u64, u128, u64) {
+        let c = self.call;
+        let (layout, pages, memory) = (&self.layout, self.pages, self.memory);
+        let (bounds, wire) = (&self.bounds, self.wire);
+        let n = layout.len() as u64;
+        let hosts = c.hosts.as_ref().map_or(std::ptr::null(), |h| h.as_ptr());
+        assert_eq!(events.len(), LIMIT);
+        let mut out = [0u64; 15];
+        let mut restored = 0u64;
+        let before = cpu();
+        let start = Instant::now();
+        // Admission and guest reset are part of the full call boundary.
+        if rx {
+            // SAFETY: immutable wire lives across all invocations. Each aligned ABI
+            // array and byte buffer is distinct and sized for the bridge contract.
+            unsafe {
+                // Reuse the validated program after admission.
+                if admit {
+                    assert_eq!(rx_guest_prepare(wire.as_ptr(), wire.len() as u64), 0);
+                }
+                assert_eq!(
+                    rx_guest_run(
+                        c.pc.0.into(),
+                        GAS,
+                        c.seed.as_ptr(),
+                        bounds.as_ptr(),
+                        self.ro.as_ptr(),
+                        self.rw.as_ptr(),
+                        // Only initialized guests replay snapshots. Null selects module defaults.
+                        if c.initialized {
+                            pages.as_ptr()
+                        } else {
+                            std::ptr::null()
+                        },
+                        n,
+                        hosts,
+                        c.rom.as_ptr(),
+                        c.rom.len() as u64,
+                        events.as_mut_ptr(),
+                        LIMIT as u64,
+                        out.as_mut_ptr()
+                    ),
+                    0,
+                    "{}",
+                    c.name
+                );
+            }
+        } else {
+            // Cold construction already provides the original memory image.
+            if admit {
+                *retained = Some(module(c.raw.clone()).instantiate().unwrap());
+            } else {
+                retained.as_mut().unwrap().reset_memory().unwrap();
+            }
+            let vm = retained.as_mut().unwrap();
+            // Only the two post-initialization calls override default writable data.
+            if c.initialized {
+                // Do not impose an extra memory copy on ordinary PolkaVM calls.
+                for (&(addr, perm), record) in layout.iter().zip(pages.chunks_exact(4101)) {
+                    // The public write API cannot alter read-only pages.
+                    if perm == 2 {
+                        vm.write_memory(addr, &record[5..]).unwrap();
+                        restored += record[5..].len() as u64;
+                    }
+                }
+            }
+            enter(vm, c);
+            out = run(vm, c, Some(events));
+        }
+        let wall = start.elapsed().as_nanos();
+        let elapsed = cpu() - before;
+        // Read the bridge count outside timing. Only completed writes count.
+        if rx {
+            // SAFETY: this thread owns the last successful invocation.
+            restored = unsafe { rx_guest_restored() };
+        }
+        assert_eq!(
+            restored,
+            restore_bytes(c.name),
+            "{} sample {sample} rx={rx}",
+            c.name
+        );
+        assert_eq!(out, self.expected, "{} sample {sample} rx={rx}", c.name);
+        // No sample is published until all output has been consumed and checked.
+        assert!(events[..out[14] as usize] == self.expected_events[..]);
+        if rx {
+            // SAFETY: retained run is current and the image covers n full pages.
+            assert_eq!(
+                unsafe { rx_guest_check(pages.as_ptr(), n, memory.as_ptr()) },
+                0
+            );
+        } else {
+            let vm = retained.as_mut().unwrap();
+            // Every mapped byte must match the independent preparation instance.
+            for (&(addr, _), image) in layout.iter().zip(memory.chunks_exact(4096)) {
+                assert!(vm.read_memory(addr, 4096).unwrap() == image);
+            }
+        }
+        (elapsed, wall, restored)
+    }
+}
+
+// Bind the checked entry to its stack top, return sentinel and workload size.
+fn entry_seed(stack_top: u64, limit: u64) -> [u64; 13] {
+    let mut seed = [0; 13];
+    seed[0] = 0xffff0000;
+    seed[1] = stack_top;
+    seed[7] = limit;
+    seed
 }
 
 // Prepare the checked benchmark ABI, keeping initialized data out of cold admission.
@@ -389,10 +436,7 @@ fn guest(name: &str, raw: &[u8], rom: &[u8], limit: u64, answer: Option<u64>) {
             .unwrap()
             .program_counter()
     };
-    let mut seed = [0; 13];
-    seed[0] = 0xffff0000;
-    seed[1] = m.memory_map().stack_address_high().into();
-    seed[7] = limit;
+    let seed = entry_seed(m.memory_map().stack_address_high().into(), limit);
     let mut vm = m.instantiate().unwrap();
     // Only the DOOM module may issue external requests.
     if !rom.is_empty() {
@@ -445,26 +489,39 @@ fn guest(name: &str, raw: &[u8], rom: &[u8], limit: u64, answer: Option<u64>) {
     }
 }
 
-// Link the original upstream ELF for JamV1 and run all eleven compiled cases.
+const CASES: [(&str, u64, u64); 9] = [
+    ("minimal", 1000, 2000),
+    ("minimal", 100000, 200000),
+    ("memset", 1000, 999),
+    ("memset", 100000, 99999),
+    ("sieve", 1000, 168),
+    ("sieve", 10000, 1229),
+    ("sieve", 100000, 9592),
+    ("pinky", 1, 1),
+    ("sieve", 10000000, 664579),
+];
+
+// Pinky has one frame workload with no size suffix.
+fn case_name(family: &str, limit: u64) -> String {
+    if family == "pinky" {
+        family.to_owned()
+    } else {
+        format!("{family}-{limit}")
+    }
+}
+
+// Dispatch isolated samples before touching any oracle or linker inputs.
 fn main() {
-    // The published guest blobs expose independently checked entry points.
-    for (family, limit, answer) in [
-        ("minimal", 1000, 2000),
-        ("minimal", 100000, 200000),
-        ("memset", 1000, 999),
-        ("memset", 100000, 99999),
-        ("sieve", 1000, 168),
-        ("sieve", 10000, 1229),
-        ("sieve", 100000, 9592),
-        ("pinky", 1, 1),
-        ("sieve", 10000000, 664579),
-    ] {
-        // Pinky has one frame workload with no size suffix.
-        let name = if family == "pinky" {
-            family.to_owned()
-        } else {
-            format!("{family}-{limit}")
-        };
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => (),
+        [cmd] if cmd == "prepare" => (),
+        [cmd, engine, name] if cmd == "sample" => return fixture::sample(engine, name),
+        _ => panic!("usage: guests [prepare | sample ENGINE CASE]"),
+    }
+    // Link the original upstream ELF for JamV1 and run all eleven compiled cases.
+    for (family, limit, answer) in CASES {
+        let name = case_name(family, limit);
         guest(
             &name,
             &fs::read(format!("{family}.polkavm")).unwrap(),
