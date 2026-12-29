@@ -326,3 +326,20 @@ slots disjoint from input and writable scratch disjoint from all sources
 and destination. Failure preserves cursor and destination and returns
 `none` or `false`. Slots and scratch may be partially populated. Use
 `.stage` variants only with disposable writers.
+
+## Assurances
+
+`<rx-types:assurance>` provides `@assurances.read(reader, config, slots)`
+and `@assurances.write(writer, config, items, scratch)`.
+Each `%Assurance` holds a packed bit per core, an unsigned two-byte
+validator index and an Ed25519 signature. Check unused high bits,
+[validator order](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L149-L162)
+and the maximum possible validator count for the selected profile.
+The active set, availability assignments and signatures require separate
+validation.
+
+Caller slots and unchanged input back the returned views. Keep slots
+separate from input. Supply disjoint writable scratch for the entire
+encoding. Failure returns `none` or `false` and preserves cursors and
+output. Slots, scratch and disposable `@assurances.stage` writers can
+hold partial data after failure.

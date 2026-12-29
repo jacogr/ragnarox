@@ -1,0 +1,77 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex lines 149–162 and
+; serialization.tex lines 158–163. Validator membership requires state.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Slice, @slice.from, @slice.sub }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:bits> { %Bits, @bits.read.fixed, @bits.write.fixed }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:keys> { %Ed25519Signature, @ed.signature.read, @ed.signature.write }
+
+%Assurance = &struct { available: %Bits, validator: i64, signature: %Ed25519Signature }
+
+; A validator can appear once. The active set has at most three per core.
+define ?%Slice(%Assurance) @assurances.read(&ref %Reader ~r, %Config %config, %Slice(%Assurance) %slots) {
+	~trial: %Reader = ~r
+	%cores = zext i32 %config/cores to i64
+	%limit = mul i64 %cores, 3
+	%count = &try @tag.read(~trial, %limit)
+	%items = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	; Each bitmap has a profile-defined width and zero high padding.
+	&while icmp ult i64 ~i, %count {
+		~item: %Assurance = zeroinitializer
+		~item/available = &try @bits.read.fixed(~trial, %cores)
+		~item/validator = &try @fixed.read(~trial, 2)
+		; Reject indices impossible under any active set of this profile.
+		&if icmp uge i64 ~item/validator, %limit { &ret(none) }
+		; No duplicates or descending indices are allowed.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&if icmp ule i64 ~item/validator, %items/data[%prev]/validator { &ret(none) }
+		}
+		~item/signature = &try @ed.signature.read(~trial)
+		%items/data[~i] = ~item
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret %items
+}
+
+; Append to a disposable block writer. Failure may leave a partial sequence.
+define i1 @assurances.stage(&ref %Writer ~stage, %Config %config, %Slice(%Assurance) %items) {
+	%cores = zext i32 %config/cores to i64
+	%limit = mul i64 %cores, 3
+	&try @tag.write(~stage, %limit, %items/len)
+	~i: i64 = 0
+	; Preserve caller order after checking the same index and padding rules.
+	&while icmp ult i64 ~i, %items/len {
+		~item: %Assurance = %items/data[~i]
+		&try icmp ult i64 ~item/validator, %limit
+		; The first validator has no predecessor.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try icmp ugt i64 ~item/validator, %items/data[%prev]/validator
+		}
+		&try @bits.write.fixed(~stage, %cores, ~item/available)
+		&try @fixed.write(~stage, 2, ~item/validator)
+		&try @ed.signature.write(~stage, ~item/signature)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Stage in disjoint caller scratch so a bad final record commits nothing.
+define i1 @assurances.write(&ref %Writer ~w, %Config %config, %Slice(%Assurance) %items, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Limit staging to final capacity.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @assurances.stage(~stage, %config, %items)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
