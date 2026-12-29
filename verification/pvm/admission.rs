@@ -51,6 +51,7 @@ pub fn report(index: usize, mapped: bool) {
     };
     assert_eq!(row[3].is_some(), mapped);
     assert_eq!(row[4].is_some(), mapped);
+    // Only the first block publication of each bridge admission clears the map.
     let (map, faults, bytes) = if mapped {
         let (ns, faults) = delta(3, 4);
         (ns, faults, row[3].unwrap().bytes)

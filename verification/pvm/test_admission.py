@@ -38,7 +38,10 @@ class PhaseTests(unittest.TestCase):
 
     def test_invalid_records(self):
         """Missing, reordered and impossible nested measurements cannot be published."""
+        with self.assertRaises(ValueError):
+            self.series("polkavm", lambda rows: rows.__setitem__(0, "0,1,0,1,0,10,4,9,3,0"))
         for mutate in (lambda rows: rows.pop(), lambda rows: rows.reverse(),
+                       lambda rows: rows.__setitem__(0, "0,100,0,1,0,10,4,5,3,4"),
                        lambda rows: rows.__setitem__(0, "0,1,0,1,0,10,4,11,2,4"),
                        lambda rows: rows.__setitem__(0, "0,1,0,1,0,10,4,3,5,4"),
                        lambda rows: rows.__setitem__(0, "0,1,0,1,0,10,4,0,0,0")):
