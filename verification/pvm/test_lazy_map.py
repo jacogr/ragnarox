@@ -17,7 +17,7 @@ class ComparisonTests(unittest.TestCase):
         """Exercise the ordinary unfused offset map comparison."""
         self.prepare(("default", "lazy"), ((), ("-Dpvm_lazy_map",)))
 
-    def prepare(self, pair, defines, *, fused=False):
+    def prepare(self, pair, defines, *, fused=False, experiment=None):
         """Build two mock series with known ratios and conspicuously slow warmups."""
         def sample(args, **kwargs):
             """Emit the checked bridge row format for one simulated process."""
@@ -38,8 +38,8 @@ class ComparisonTests(unittest.TestCase):
             self.data = dict(schema=bench.SCHEMA, windows=bench.INDICES, cpu="test", arch="x86_64",
                              revision="test", pvm_fusion=fused, builds=builds, fixture=maps.digest(bench.FIXTURE),
                              fixtures=dict.fromkeys(guests.CASES, "test"),
-                             micro=maps.series("perf", cases, None, Path("test"), pair),
-                             guests=maps.series("guest", guests.CASES, None, Path("test"), pair))
+                             micro=maps.series("perf", cases, None, Path("test"), pair, experiment),
+                             guests=maps.series("guest", guests.CASES, None, Path("test"), pair, experiment))
         self.calls = [call.args[0] for call in calls.call_args_list]
 
     def test_schedule_and_windows(self):
@@ -110,10 +110,30 @@ class ComparisonTests(unittest.TestCase):
 
     def test_available_experiments(self):
         """Keep historical comparisons replayable without offering identical builds."""
-        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "direct-next", "post-rw"))
+        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "direct-next", "post-rw", "dispatch-bases"))
         self.assertNotIn("Control uses", maps.summary(self.data))
         self.data["baseline"] = "directional dispatch with eager branch linking"
         self.assertIn("Control uses directional dispatch with eager branch linking.", maps.summary(self.data))
+
+    def test_dispatch_sources(self):
+        """Require distinct sources and eight alternating pairs on both bridges."""
+        self.prepare(("previous", "default"), ((), ()), experiment="dispatch-bases")
+        root = str(bench.OUT.with_name("lazy-dispatch-bases") / "temp" / "previous-pvm")
+        self.data.update(experiment="dispatch-bases", baseline=maps.BEFORE_BASES, previous_root=root,
+                         interpreters=dict(previous="previous", default=maps.digest(Path("pvm/interpreter.xlls"))))
+        for arm, path in (("previous", root), ("default", "pvm")):
+            for info in self.data["builds"][arm].values():
+                info["compiler"]["xllc"] = ["-I", "rx-pvm=" + path]
+        self.assertEqual(len(self.calls), 352)
+        with patch.object(maps, "BEFORE_HASH", "previous"):
+            self.assertIn("8 process pairs", maps.summary(self.data))
+            self.data["interpreters"]["previous"] = self.data["interpreters"]["default"]
+            with self.assertRaisesRegex(ValueError, "sources"):
+                maps.summary(self.data)
+            self.data["interpreters"]["previous"] = maps.BEFORE_HASH
+            self.data["builds"]["previous"]["guest"]["compiler"]["xllc"] = ["-I", "rx-pvm=pvm"]
+            with self.assertRaisesRegex(ValueError, "import"):
+                maps.summary(self.data)
 
     def test_gas_windows(self):
         """Keep all 22 cases, both Doom guests and six balanced process pairs."""

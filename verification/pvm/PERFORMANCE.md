@@ -432,6 +432,7 @@ branch candidate changes eager branch linking.
 
 | Experiment | Control | Candidate |
 | --- | --- | --- |
+| `dispatch-bases` | Interpreter from `a2afb12` | Default |
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
 | `gas` | Default | `-Dpvm_gas_push` |
@@ -455,13 +456,22 @@ three timing windows for all 22 workloads, including `doom-init` and
 The local command runs the driver tests. The workflow adds
 `--check-interpreter` for the full PVM suite before sampling.
 
+Use `--experiment dispatch-bases` to compare the previous frame-based
+lookups with passing both array bases through checked tail calls. This
+comparison requires commit `a2afb12` in the local history. Only
+`pvm/interpreter.xlls` comes from that commit. Both builds use the
+same current libraries, fixtures and drivers without extra defines.
+The report records both source hashes and eight alternating pairs per
+case. Replay with `lazy_map.summary(data)` at the measured revision.
+
 Earlier comparisons remain available through `lazy_map.summary(data)`.
 Only options that change the current interpreter appear in the runner.
 Use the measured revision for earlier benchmark schemas.
 
 The control generates checked guest fixtures once. For each of the 22
 workloads, it launches the two variants in adjacent independent processes
-and alternates their order across six rounds. Each process uses the same
+and alternates their order across six rounds (eight for `dispatch-bases`).
+Each process uses the same
 14 checked calls and three windows as the ordinary benchmark. Each ratio
 divides the candidate median by the control median before rounding. The
 geometric mean weights each workload equally, including sub-microsecond
