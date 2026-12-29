@@ -52,3 +52,33 @@ readers leave trailing bytes for the caller to check.
 
 See [state verification](../verification/state/README.md) for the independent
 tiny snapshot comparisons.
+
+## Recent history
+
+Import `<rx-types:statehistory>` with `-I rx-merkle=merkle` for C(3).
+[The serialization rule](../vendor/graypaper/text/merklization.tex)
+orders the block fields as header hash, accumulation superpeak, state
+root, four-byte little-endian slot and package dictionary. The abstract
+[history tuple](../vendor/graypaper/text/recent_history.tex) lists the
+state root earlier. In the pinned storage step 20 post-state, the
+penultimate record's third hash matches the supplied pre-state root.
+
+There are at most eight blocks. Each dictionary has one canonical count
+and up to one 64-byte pair per core. The first 32 bytes of each pair are
+the package hash. Keys must increase strictly in unsigned byte order.
+The second hash is the corresponding segment root. The counted belt
+follows the blocks and preserves every optional peak position.
+
+- `@state.history.read(reader, config, blocks, peaks)` returns a
+  `%RecentHistory` backed by caller-provided `%RecentBlock` and `%Peak`
+  slots. Provide disjoint live slots for both sequences. Block hashes
+  and package pairs borrow the input. The reader copies peak digests.
+  Keep input and slots live and unchanged while using the result.
+  A short or invalid field preserves the reader but may change slots.
+- `@state.history.write(writer, config, history, scratch)` stages the
+  full value, including [MMR encoding](../merkle/README.md), in disjoint
+  byte scratch. Provide at least the encoded length. Failure preserves
+  the writer and destination. The input and destination may overlap.
+
+The field codec checks shape and ordering. Comparing entries across
+blocks requires separate checks of the supplied history and output log.

@@ -18,10 +18,11 @@ import verify
 
 def native(out):
     """Compile the state bridge with the same toolchain as raw verification."""
-    lib = verify.build_library(out, HERE / "bridge.xlls", ["-I", "rx-types=types", "-I", "rx-codecs=codecs"])
+    imports = ["-I", "rx-types=types", "-I", "rx-codecs=codecs", "-I", "rx-merkle=merkle"]
+    lib = verify.build_library(out, HERE / "bridge.xlls", imports)
     lib.rx_component.argtypes = [c.c_uint8, c.c_void_p]
     lib.rx_component.restype = None
-    lib.rx_roundtrip.argtypes = [c.c_uint8, c.c_void_p, c.c_uint64, c.c_void_p]
+    lib.rx_roundtrip.argtypes = [c.c_uint8, c.c_void_p, c.c_uint64, c.c_void_p, c.c_void_p]
     lib.rx_roundtrip.restype = c.c_bool
     return lib
 
@@ -29,16 +30,17 @@ def native(out):
 def check(lib, label, entries):
     """Derive each expected key, decode its value and compare every re-encoded byte."""
     key = c.create_string_buffer(31)
-    # C(1) and C(2) are mandatory even when every authorizer pool is empty.
-    for chapter in (1, 2):
+    # C(1), C(2) and C(3) are mandatory even when every authorizer pool is empty.
+    for chapter in (1, 2, 3):
         lib.rx_component(chapter, key)
         # Compare with the independent chapter layout before dictionary lookup.
         if key.raw != bytes([chapter]) + bytes(30) or key.raw not in entries:
             raise ValueError(f"{label} C({chapter}): missing or incorrect key")
         value = entries[key.raw]
         out = c.create_string_buffer(len(value))
+        stage = c.create_string_buffer(len(value))
         # The native bridge requires complete consumption of input and output.
-        if not lib.rx_roundtrip(chapter, value, len(value), out):
+        if not lib.rx_roundtrip(chapter, value, len(value), out, stage):
             raise ValueError(f"{label} C({chapter}): codec rejected {len(value)} bytes")
         # A successful parse alone cannot detect field reordering on write.
         if out.raw != value:
@@ -85,7 +87,7 @@ def main():
             state = verify.load_file(args.root, verify.GENESIS)["state"]
             check(lib, verify.GENESIS, verify.snapshot(state)[0])
             total = 1
-    print(f"{verify.REVISION} C(1) and C(2) passed, snapshots={total}")
+    print(f"{verify.REVISION} C(1), C(2) and C(3) passed, snapshots={total}")
 
 
 # Keep the adapter importable for generated tests.

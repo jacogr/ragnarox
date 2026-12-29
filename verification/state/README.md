@@ -24,10 +24,10 @@ On master, after extracting all eight tiny families, run
 python3 -B verification/state/roundtrip.py build/trace-source --all
 ```
 
-Both commands derive C(1) and C(2) keys, require the entries to be present
-and check that the [authorization codecs](../../types/STATE.md) consume
+Both commands derive C(1), C(2) and C(3) keys, require the entries to be present
+and check that the [authorization and history codecs](../../types/STATE.md) consume
 each supplied value and reproduce every byte. The wider check visits all
 eight genesis states and the pre-state and post-state of each of 1,000
-steps. Repeated entries count once per snapshot. This covers the two
+steps. Repeated entries count once per snapshot. This covers these three
 tiny state chapters only. Full configuration, other chapters and block
 execution remain outside the check.
