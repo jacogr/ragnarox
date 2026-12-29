@@ -731,7 +731,7 @@ An interior PC, invalid ordinal or malformed address panics at the source.
 A full arena leaves a legal destination unpaid so checked execution can
 continue there.
 
-Project builds use `-Dpvm_tail` by default. Each continuing handler
+Each continuing handler
 dispatches its successor through an LLVM `musttail` call. Both sides of
 the transfer have the same signature. The stack stays bounded even if the compiler keeps the helper
 out of line. At `-O3` the helper can inline, giving each handler its own
@@ -739,15 +739,9 @@ indirect branch. An interrupt still returns to the invocation loop.
 An unpublished destination is a byte PC and must go through ordinary
 entry before another handler can run.
 
-Tail dispatch is independent of fusion. Set `PVM_TAIL=0` to return
-successor indices to a shared loop, for example `make check PVM_TAIL=0`.
-Both paths check the published length before lookup because transfers can
-publish more blocks. Both report faults at the causing instruction.
-
-On master, `make verify-pvm` and `make bench-pvm` use the default path.
-Add `PVM_TAIL=0` for the shared loop. The manual benchmark workflow runs
-the default first and then checks and measures the shared loop on the
-same runner.
+Dispatch checks the published length before lookup because transfers can
+publish more blocks. Both fused and unfused builds report faults at the
+causing instruction and use the same tail calls.
 
 Prepared runs copy the caller's machine into the invocation frame at entry
 and copy it back on every exit, including a fault.
@@ -941,7 +935,7 @@ a dependent load, retains its earlier match. A word pair takes priority
 over a pointer update starting at its second slot.
 
 After `make setup`, run the focused tests from the repository root.
-The native wrapper supplies `-Dpvm_fusion` and `-Dpvm_tail`. Add any flags from the table above or omit
+The native wrapper supplies `-Dpvm_fusion`. Add any flags from the table above or omit
 either memory flag to test a subset. Repeat with `-O0` for the unoptimized build.
 
 ```sh

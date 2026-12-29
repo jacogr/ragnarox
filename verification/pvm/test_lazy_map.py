@@ -25,7 +25,7 @@ class MapComparisonTests(unittest.TestCase):
         builds = {}
         for arm in maps.ARMS:
             flags = [maps.FLAG] if arm == "lazy" else []
-            compiler = dict(xllc=flags + [maps.FUSION, maps.TAIL], clang=["clang"], version="test")
+            compiler = dict(xllc=flags + [maps.FUSION], clang=["clang"], version="test")
             builds[arm] = {s: dict(compiler=compiler, object=arm, binary=arm) for s, _ in maps.DRIVERS}
         cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
         with patch("subprocess.check_output", side_effect=sample) as calls:

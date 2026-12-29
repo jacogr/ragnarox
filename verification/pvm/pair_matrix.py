@@ -78,6 +78,9 @@ def stage(folder, arm, revision):
     shutil.copytree(bench.HERE, here, ignore=shutil.ignore_patterns("__pycache__"))
     # The frozen core exposes gas execution under the original qualified name.
     if arm == "baseline":
+        # Only the frozen sources dispatch through a loop. Label their report
+        # without altering compiler arguments or either measurement driver.
+        replace(here / "bench.py", 'dispatch="musttail"', 'dispatch="shared loop"')
         # Restore both the import and call in each disposable bridge.
         for stem, _ in BRIDGES:
             replace(here / f"{stem}.xlls", "@host.prepared", "@host.prepared.gas", 2)
@@ -91,7 +94,7 @@ def instrument(folder):
     declarations = ("declare void @pair_begin()\ndeclare void @pair_publish()\n"
                     "declare void @pair_dispatch(i64)\n\n")
     frozen = folder.name == "baseline"
-    # Count transfers to the prebound load separately from the outer dispatch loop.
+    # Count transfers to the prebound load separately from ordinary handler dispatch.
     if folder.name == "pairs":
         declarations += "declare void @pair_load()\n"
         # Keep the counter before the musttail call and its adjacent return.
@@ -104,6 +107,10 @@ def instrument(folder):
     replace(path, end, end + "\n\tcall void @pair_publish()")
     fetch = "\t\t%fn = ~t/table/handlers[&(zext i32 ~index to i64)]"
     replace(path, fetch, fetch + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))", 2 if frozen else 1)
+    # Current handlers chain through thread.next after the entry call.
+    if not frozen:
+        tail = "\t\t%fn = ~t/table/handlers[%at]"
+        replace(path, tail, tail + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))")
     here = folder / bench.HERE
     # Replay admission and one retained invocation for each input.
     for _, example in BRIDGES:
@@ -157,7 +164,7 @@ def diagnose(folder, data):
     instrument(folder)
     here = folder / bench.HERE
     target = data.get("target", {}).get("rust_cpu", "")
-    env = dict(os.environ, PVM_TAIL="0", PVM_FUSION=str(int(folder.name == "pairs")),
+    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
                XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
                CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
     # Select the identical Rust ISA in the isolated diagnostic build.
@@ -220,7 +227,7 @@ def first(folder, revision):
     command = [sys.executable, "-c",
                "import sys; sys.path.insert(0, 'verification/pvm'); import bench; from pathlib import Path; "
                "bench.run(Path.cwd(), sys.argv[1])", COMPILER]
-    env = dict(os.environ, PVM_TAIL="0", PVM_FUSION=str(int(folder.name == "pairs")),
+    env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
                CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     run = subprocess.run(command, cwd=folder, env=env, text=True, stderr=subprocess.PIPE)
     # Surface the full compiler log on failure and discard partial output.
@@ -304,9 +311,9 @@ def validate(arms):
         # The baseline uses the frozen archive while both current arms use the same revision.
         if data["variant"] != arm or data["interpreter_revision"] != expected or data["dirty"] or data["optimization"] != "O3":
             raise ValueError("unexpected source or optimization")
-        # Each probe observes one call per outer loop iteration.
-        if data["pvm_tail"] is not False:
-            raise ValueError("the dispatch probe requires the shared loop")
+        # Only the current control and pairs share the same dispatch mechanism.
+        if data["dispatch"] != ("shared loop" if arm == "baseline" else "musttail"):
+            raise ValueError("unexpected dispatch for interpreter revision")
         # Only the pairs arm should publish combined handlers.
         if data["pvm_fusion"] is not (arm == "pairs"):
             raise ValueError("unexpected fusion setting")
@@ -369,7 +376,8 @@ def summary(arms):
     # Only the x86-64 reports carry explicit target metadata.
     if "target" in base:
         lines.extend([bench.target_label(base["target"]), ""])
-    lines.extend(["All arms use shared dispatch. Pass order is baseline, current, pairs, pairs, current, baseline. Only pairs uses `-Dpvm_fusion`.",
+    lines.extend(["The historical baseline uses a shared loop. Only current and pairs isolate fusion with musttail dispatch.",
+                  "Pass order is baseline, current, pairs, pairs, current, baseline. Only pairs uses `-Dpvm_fusion`.",
                   "Each case has 12 processes per engine per variant. The second pass reverses engine order.",
                   "Each process contributes its first call, fresh admission on call 2 and the median of calls 5–14 for reuse.",
                   "Times are median elapsed microseconds. P/C divides pairs by current.",
@@ -382,7 +390,7 @@ def summary(arms):
             size = arms[arm]["size"][stem]
             lines.append(f"| {stem} | {arm} | {size['object_text']} | {size['linked_text']} |")
     lines.extend(["", "Static handler bytes and optimized IR operations. Switch sites and division or",
-                  "remainder sites include untaken paths. Dispatch counts below only cover the outer loop.", "",
+                  "remainder sites include untaken paths. Dispatch counts exclude internal load transfers.", "",
                   "| Bridge | Variant | Handler | Bytes | i8 switches | Div/rem sites |",
                   "|---|---|---|---:|---:|---:|"])
     # Separate internal equation selection from the outer dispatch counts.

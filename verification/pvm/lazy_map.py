@@ -13,7 +13,7 @@ import subprocess
 
 import bench
 import guests
-from bench_compiler import FUSION, TAIL
+from bench_compiler import FUSION
 from doom_init import POLKAVM
 
 OUT = bench.OUT.with_name("lazy-map")
@@ -58,8 +58,8 @@ def check_builds(builds):
             raise ValueError(f"identical {source} builds")
         for arm, build_info in zip(ARMS, (control, lazy), strict=True):
             flags = [a for a in build_info["compiler"]["xllc"] if a.startswith("-D")]
-            expected = [FLAG, FUSION, TAIL] if arm == "lazy" else [FUSION, TAIL]
-            # Both builds keep the same default fusion and tail settings.
+            expected = [FLAG, FUSION] if arm == "lazy" else [FUSION]
+            # Both builds keep the same default fusion setting.
             if flags != expected:
                 raise ValueError(f"unexpected {arm} defines")
         # The compiler wrapper also validates the requested optimization and target.
@@ -125,7 +125,7 @@ def main():
     arch = platform.machine()
     isa = bench.X86_TARGET if arch == "x86_64" else ""
     cargo = OUT.parent.resolve() / "cargo-home"
-    env = dict(os.environ, XLLC=os.getenv("XLLC", "build/xllc"), PVM_FUSION="1", PVM_TAIL="1",
+    env = dict(os.environ, XLLC=os.getenv("XLLC", "build/xllc"), PVM_FUSION="1",
                RX_BENCH_ISA=isa, RX_BENCH_OPT="O3", CARGO_HOME=str(cargo),
                CARGO_TARGET_DIR=str(OUT.resolve() / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)

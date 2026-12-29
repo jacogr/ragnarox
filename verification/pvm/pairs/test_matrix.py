@@ -67,7 +67,7 @@ class MatrixTests(unittest.TestCase):
             return dict(rounds=rounds, order=order)
 
         sizes = {k: dict(handlers={}, object_text=1, linked_text=2) for k, _ in matrix.BRIDGES}
-        data = dict(pvm_tail=False, revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
+        data = dict(dispatch="musttail", revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
                     rust="test", dirty=False, optimization="O3", schema=matrix.bench.SCHEMA,
                     windows=matrix.bench.INDICES,
                     polkavm=matrix.POLKAVM, rustc_flags={"polkavm": "test"},
@@ -81,6 +81,7 @@ class MatrixTests(unittest.TestCase):
                                  for n in cases + guests.CASES})
         arms = {k: dict(deepcopy(data), variant=k, pvm_fusion=k == "pairs", interpreter_revision="current") for k in matrix.ARMS}
         arms["baseline"]["interpreter_revision"] = matrix.BASE
+        arms["baseline"]["dispatch"] = "shared loop"
         # Identical counts across the full suite must flag a missing fusion build.
         with self.assertRaisesRegex(ValueError, "no observed"):
             matrix.summary(arms)
@@ -104,8 +105,12 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(report.count("| Process-first | 1.000 |"), 22)
         self.assertEqual(report.count("| Fresh admission | 2.000 |"), 22)
         self.assertEqual(report.count("| Reused | 7.500 |"), 22)
+        # Never attribute the historical dispatch path to a current arm or vice versa.
+        for arm, wrong in (("baseline", "musttail"), ("current", "shared loop")):
+            with self.assertRaisesRegex(ValueError, "unexpected dispatch"):
+                matrix.validate({**arms, arm: dict(arms[arm], dispatch=wrong)})
         # Change one input at a time to isolate each comparison guard.
-        for key in ("drivers", "pvm_tail", "pvm_fusion", "schema", "windows", "cpu", "interpreter_revision",
+        for key in ("drivers", "dispatch", "pvm_fusion", "schema", "windows", "cpu", "interpreter_revision",
                     "lock", "fixture", "target", "variant"):
             with self.assertRaises(ValueError):
                 matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})))

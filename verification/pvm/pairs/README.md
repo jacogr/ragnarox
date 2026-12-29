@@ -7,8 +7,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 Run on merged `master` from the repository root with the
 [benchmark prerequisites](../PERFORMANCE.md). The diagnostic uses the
-gas-metered interpreter with `PVM_FUSION=0 PVM_TAIL=0`. The shared loop
-observes each original handler return. Only the diagnostic copy retains `unlikely`
+gas-metered interpreter with `PVM_FUSION=0`. It counts each handler on
+entry, including successors reached by tail calls. Only the diagnostic copy retains `unlikely`
 after metering so every original instruction has a dispatch site. The reference for the experiment is `7edad93`. Reproduce the
 selection at the revision recorded in the report.
 
@@ -26,8 +26,9 @@ The latter writes to `validation/` and never calls the ranking function.
 ## Evidence
 
 The [runner](../census.py) stages the interpreter and locked drivers under
-`build/`. It adds one scan on binding and one counter callback after each
-dispatch. The scan uses the actual decoder and terminator table.
+`build/`. It adds one scan on binding and a counter callback before
+each handler call. A repeated slot identifies a lazy retry. Even a jump
+back to the current instruction must first enter a separate debit slot. The scan uses the actual decoder and terminator table.
 The drivers run one fresh request per case, check the original outcomes and
 discard timings. Initializers and the independent reference execution stay
 outside the counts. Checked fallback fails the run. The ordinary links and

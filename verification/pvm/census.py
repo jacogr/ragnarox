@@ -29,7 +29,7 @@ def replace(text, old, new):
 
 
 def instrument(tmp):
-    """Count after the handler returns so same-slot retries stay separate."""
+    """Observe each entry and continuation without breaking the tail call."""
     shutil.copytree("pvm", tmp / "pvm")
     path = tmp / "pvm/interpreter.xlls"
     init = "~owner/program = %program"
@@ -40,12 +40,14 @@ def instrument(tmp):
     host = "&if icmp eq i8 %op, 10 { &ret @thread.host }"
     text = replace(text, host, host + "\n\t; Record the original marker PC without changing machine state.\n"
                    "\t&if icmp eq i8 %op, 2 { &ret @census.marker }")
-    # Preserve the incoming index until the handler has returned its successor.
-    text = replace(text, "~index = %fn(~t, ~index)", """%next = %fn(~t, ~index)
-        %origin = zext i32 ~t/table/entries[&(zext i32 ~index to i64)]/pc to i64
+    # Sample the original handler before it can patch its own slot. Keep
+    # every musttail immediately adjacent to its return.
+    for slot in ("&(zext i32 ~index to i64)", "%at"):
+        fetch = f"%fn = ~t/table/handlers[{slot}]"
+        text = replace(text, fetch, fetch + f"""
+        %origin = zext i32 ~t/table/entries[{slot}]/pc to i64
         call void @census_hit(i64 %origin, i64 &(zext i1 &(icmp eq ptr %fn, @thread.debit) to i64),
-            i64 &(zext i1 &(icmp eq i32 %next, ~index) to i64))
-        ~index = %next""")
+            i64 {slot})""")
     path.write_text(text + "\n" + (ROOT / "count.xlls").read_text())
     shutil.copytree(bench.HERE / "reference", tmp / "reference")
 
@@ -77,7 +79,7 @@ def build(tmp, example):
     obj = tmp / f"{source}.o"
     subprocess.run(["tools/native-xllc", "build", bench.HERE / f"{source}.xlls", *imports,
                     "--emit=obj", "-O3", "-o", obj], check=True,
-                   env=dict(os.environ, PVM_FUSION="0", PVM_TAIL="0"))
+                   env=dict(os.environ, PVM_FUSION="0"))
     env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(CARGO), CARGO_TARGET_DIR=str(OUT / "target"))
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", example, *features,
                     "--manifest-path", tmp / "reference/Cargo.toml"], env=env, check=True)

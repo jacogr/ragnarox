@@ -57,7 +57,7 @@ def build():
     insert(driver, "(elapsed, wall, restored)\n", before="admission::report(sample, rx && admit);\n        ")
 
     isa = bench.X86_TARGET if platform.machine() == "x86_64" else ""
-    env = dict(os.environ, PVM_FUSION="1", PVM_TAIL="1", RX_BENCH_ISA=isa, RX_BENCH_OPT="O3",
+    env = dict(os.environ, PVM_FUSION="1", RX_BENCH_ISA=isa, RX_BENCH_OPT="O3",
                CARGO_HOME=str(bench.OUT.parent.resolve() / "cargo-home"),
                CARGO_TARGET_DIR=str(OUT.resolve() / "target"), PVM_BRIDGE=str(OUT.resolve() / "guest.o"))
     # Use the same explicit x86 target as the ordinary release measurements.
@@ -145,7 +145,7 @@ def main():
     if (data["arch"] != platform.machine() or data["os"] != platform.system()
             or data["compiler"] != bench.output(os.environ["XLLC"], "--version")
             or data["revision"] != bench.output("git", "rev-parse", "HEAD") or data["dirty"]
-            or not data["pvm_tail"] or not data["pvm_fusion"] or data["optimization"] != "O3"):
+            or data["dispatch"] != "musttail" or not data["pvm_fusion"] or data["optimization"] != "O3"):
         raise ValueError("expected a clean default benchmark at HEAD")
     OUT.mkdir(parents=True, exist_ok=True)
     for name in ("summary.md", "phases.json"):

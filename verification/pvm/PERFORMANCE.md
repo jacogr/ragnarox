@@ -10,11 +10,9 @@ toolchain on Linux or macOS. The [workflow](../../.github/workflows/bench-pvm.ym
 runs `make bench-pvm` once per native Linux architecture (x86-64 and ARM64)
 on each push to master. Results go to `build/verification/pvm/performance/`.
 
-Manual dispatch repeats the comparison with `PVM_TAIL=0` after the default
-pass on each runner. The shared-loop report goes to
-`build/verification/pvm/shared/` and the `pvm-shared` artifact.
-
-Current builds use xllc `-O3 -Dpvm_fusion -Dpvm_tail` and locked Rust release.
+Manual runs use the same comparison and artifact paths. Prepared handlers
+always use LLVM `musttail`. Current builds use xllc `-O3 -Dpvm_fusion` and
+the locked Rust release profile.
 Use `make bench-pvm PVM_FUSION=0` for the unfused control. Native x86-64
 requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
 passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
@@ -33,16 +31,17 @@ Ragnaröx and PolkaVM use synchronous gas on the same inputs. The
 host API directly. The driver tests both before timing. Event and memory
 limits, host validation, process timeouts and outcome checks still apply.
 
-Each artifact includes `summary.md` and `results.json`. Schema 7 records
+Each artifact includes `summary.md` and `results.json`. Schema 8 records
 the sampling windows, engine order per round, CPU and wall nanoseconds for
 every call, toolchain, revision, fixture hashes and bridge flags. The run
 fails on missing samples or incorrect results. Timings have no pass threshold.
 
-This starts a new series. Earlier synthetic cases shared one process per
+Schema 8 names the dispatch mechanism in `dispatch`. It retains the isolated
+sampling windows introduced in schema 7. Before schema 7, synthetic cases shared one process per
 engine, and the compiled reference had already run to generate expected
 results before both engines were timed in one process. The previous cold
 column mixes those effects. Replay older reports with the scripts at their
-recorded revision and keep them separate from schema 7.
+recorded revision and keep those earlier cold samples separate.
 
 ## How to read the comparison
 
@@ -186,11 +185,12 @@ the unfused interpreter and reserves independent programs for validation.
 
 ## Manual linked interpreter inspection
 
-Linked inspection and the ISA comparison use `PVM_TAIL=0` to locate
-the shared dispatch call. The memory diagnostics use those same links.
+Linked inspection and the ISA comparison locate both the initial indirect
+call and the indirect tail jump from the debit handler. The memory
+diagnostics use those same links.
 
 Dispatch [Inspect linked PVM interpreters](../../.github/workflows/pvm-linked.yml)
-on `master` for Linux x86-64. The job runs `make bench-pvm PVM_TAIL=0` before
+on `master` for Linux x86-64. The job runs `make bench-pvm` before
 inspecting the two measured release examples. The
 `pvm-linked-x86_64-<attempt>` artifact expires after three days. Its root
 contains the original `results.json`, `offsets.json`, `perf.asm`, `perf.symbols`,
@@ -201,9 +201,9 @@ The [inspector](linked.py) matches the entire unlinked bridge text against
 a companion retaining local labels. Two exported symbols anchor its
 offsets in each linked example. The report records executable and object
 SHA256 digests, linked virtual addresses before relocation at load time,
-function sizes, register and indexed call sites, and bridge offsets.
+function sizes, register and indexed calls and jumps, and bridge offsets.
 It checks the bytes of the selected Ragnaröx leaf handlers and indirect
-calls in the linked image. Dispatch functions may contain relocations.
+transfers in the linked image. Dispatch functions may contain relocations.
 PolkaVM ranges come from the linked non-debug symbols. Use the named
 headings in the disassembly for private ranges because the disassembler
 may print the nearest surviving symbol.
@@ -340,7 +340,9 @@ memory. The sparse rows therefore include different restoration strategies.
 
 ## Matched pair dispatch comparison
 
-All arms force `PVM_TAIL=0` so the probe can count every outer dispatch.
+Only the two current arms isolate the cost of fusion. Both use `musttail`
+dispatch. The historical baseline uses a shared loop and an older
+interpreter, so comparisons against it include both differences.
 
 The manual [pair workflow](../../.github/workflows/pvm-pairs.yml) runs on master. Each architecture
 gets its own runner. Compare variants within one job. Each job
@@ -369,7 +371,7 @@ including the interpreter. Linked text also includes the Rust driver and
 reference engine. A companion object with local labels must have identical
 text to the measured object. The summary records individual handler text
 sizes alongside static switch and division sites in optimized IR. These
-include untaken paths. Dispatch counts cover the outer loop only.
+include untaken paths. Dispatch counts exclude internal load transfers.
 
 After all timed passes, separate instrumented copies replay a cold and
 first reused call with ordinary output checks. Dispatch counts include
@@ -380,8 +382,8 @@ clock resolution and scheduling affect these totals. Avoid subtracting
 them from independent call timings. First reuse must publish no new
 blocks. The probe never enters a measured link.
 
-The replay identifies two-slot and three-slot handlers at the outer
-dispatch loop. Both unfused controls must have zero combined entries.
+The replay identifies two-slot and three-slot handlers on initial entry
+and at each chained handler lookup. Both unfused controls must have zero combined entries.
 Each checked benchmark completes without faults, so
 the current unfused control must make exactly one more outer call per two-slot
 entry and two more per three-slot entry. The separate load count records

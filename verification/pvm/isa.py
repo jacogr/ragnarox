@@ -123,8 +123,7 @@ def measure(level, support):
     """Give each level a new Cargo target tree and the same locked benchmark driver."""
     folder = OUT / level
     folder.mkdir()
-    # The companion and linked inspection require the shared dispatch loop.
-    env = dict(os.environ, PVM_TAIL="0", CLANG=str(CLANG),
+    env = dict(os.environ, CLANG=str(CLANG),
                CARGO_TERM_VERBOSE="true", CARGO_TERM_COLOR="never")
     print(f"Benchmark pass at {level}", flush=True)
     run = subprocess.run([sys.executable, __file__, level], text=True, stderr=subprocess.PIPE, env=env)
@@ -153,14 +152,14 @@ def comparison(passes):
     # Compare the three complete runs on the same host.
     for data in passes:
         # Keep all input, memory restoration and timing windows comparable.
-        if (data["dirty"] or data["pvm_tail"] is not False or data["arch"] != "x86_64" or data["os"] != "Linux"
+        if (data["dirty"] or data["dispatch"] != "musttail" or data["arch"] != "x86_64" or data["os"] != "Linux"
                 or any(data[k] != baseline[k] for k in keys)
                 or any(data["guests"][k] != baseline["guests"][k] for k in ("cases", "assets", "warmup_ticks", "fixtures"))):
             raise ValueError("inconsistent benchmark inputs")
         # Reject partial process and sample sets before taking medians.
         bench.validate(data)
         bench.validate(data["guests"])
-    lines = [f"## ISA comparison with shared dispatch at `{baseline['revision']}`", "",
+    lines = [f"## ISA comparison with musttail dispatch at `{baseline['revision']}`", "",
              f"{baseline['cpu']}, {baseline['compiler']}, {clang.splitlines()[0]}, {baseline['rust']}.",
              "", "Sequential runs in table order. Times in microseconds. Each baseline column divides",
              "the current time by that engine’s x86-64 time. The final ratio compares the same target.",

@@ -12,16 +12,6 @@ import sys
 
 LEVELS = ("x86-64", "x86-64-v2", "x86-64-v3")
 FUSION = "-Dpvm_fusion"
-TAIL = "-Dpvm_tail"
-
-
-def tail_enabled():
-    """Match the native wrapper's default tail dispatch."""
-    value = os.environ.get("PVM_TAIL", "1")
-    # A misspelled dispatch mode would invalidate the comparison.
-    if value not in ("0", "1"):
-        raise ValueError("PVM_TAIL must be 0 or 1")
-    return value == "1"
 
 
 def fusion_enabled():
@@ -50,9 +40,6 @@ def main():
     # Match the checked bridge and the timed object.
     if fusion_enabled():
         args.append(FUSION)
-    # The explicit shared-loop control omits the tail define.
-    if tail_enabled():
-        args.append(TAIL)
     # The archived guest builder still supplies -O2. Replace its flag in place.
     original, = [a for a in args if a.startswith("-O")]
     level = "-" + os.environ["RX_BENCH_OPT"]

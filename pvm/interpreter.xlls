@@ -5,8 +5,8 @@
 ; The caller exclusively owns the machine and RAM pool.
 
 ; Every continuing callback must tail-call @thread.next with its new slot.
-; The default returns the slot to the shared loop. -Dpvm_tail chains callbacks
-; directly, with no stack growth. Interrupts return directly in both builds.
+; Successive callbacks share a signature and chain without stack growth.
+; Interrupts return directly to the invocation loop.
 ; A fused memory suffix already has a published handler and can tail-call it.
 ;
 ; Align every dispatch callback entry to 16 bytes, including optional fusions.
@@ -2869,11 +2869,7 @@ define private %Target @thread.bind.branch(&ref %Thread ~t, %Target %pos, %Handl
 	; reservation on every visit to a branch with an oversized cold arm.
 	~t/table/handlers[&(zext i32 %pos to i64)] = @thread.branch.pc
 	; Both cells still hold byte PCs. Never tail-dispatch a byte PC as a slot.
-	&cfg(define = "pvm_tail") { &ret @thread.branch.pc(~t, %pos) }
-	&cfg(define != "pvm_tail") {
-		%pc = %resolved(~t, %pos)
-		&ret @thread.pause(~t, &(zext i32 %pc to i64))
-	}
+	&ret @thread.branch.pc(~t, %pos)
 }
 
 ; After a capacity miss both operands remain byte PCs. Evaluate the live
@@ -2981,14 +2977,12 @@ define private ?%Target @thread.start(&ref %Machine ~m, &const %Table ~table, i3
 ; Keep both edges musttail to bound stack use even without inlining. At -O3
 ; each handler has its own indirect branch to the next published callback.
 define private %Target @thread.next(&ref %Thread ~t, %Target %next) alwaysinline {
-	&cfg(define = "pvm_tail") {
-		%at = zext i32 %next to i64
-		; Transfers can grow the table. Reject interrupts before looking up a slot.
-		&if icmp ult i64 %at, ~t/table/used {
-			%fn = ~t/table/handlers[%at]
-			%result = musttail call i32 %fn(ptr &addr(~t), i32 %next)
-			ret i32 %result
-		}
+	%at = zext i32 %next to i64
+	; Transfers can grow the table. Reject interrupts before looking up a slot.
+	&if icmp ult i64 %at, ~t/table/used {
+		%fn = ~t/table/handlers[%at]
+		%result = musttail call i32 %fn(ptr &addr(~t), i32 %next)
+		ret i32 %result
 	}
 	&ret %next
 }
@@ -4766,10 +4760,7 @@ define private %Target @addload.run(&ref %Thread ~t, %Target %pos, i64 %width, i
 		~t/machine/regs[%dst] = %sum
 		; This helper has a different signature. Let the outer handler
 		; dispatch the load so a miss never nests another chain.
-		&cfg(define = "pvm_tail") { &ret add i32 %pos, 1 }
-		&cfg(define != "pvm_tail") {
-			&ret call i32 @thread.load.prepared(ptr &addr(~t), i32 &(add i32 %pos, 1))
-		}
+		&ret add i32 %pos, 1
 	}
 	~value: i64
 	@memory.load.field(~ptr, %width, ~value)
