@@ -470,3 +470,36 @@ calls where clock resolution can have a large effect.
 The artifact includes `summary.md` and `results.json` with the process
 order, raw clocks, fixture hashes, compiler arguments and executable
 hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
+
+## Dispatch placement
+
+Run **Compare PVM dispatch placement** manually on master for native Linux
+x86-64-v3. The four Ragnaröx builds use `-O3` with fusion off.
+
+| Arm | Change from default |
+| --- | --- |
+| `default` | Ordinary checked dispatch |
+| `nop` | Replace the nine-byte length check and branch with one nine-byte NOP. Keep the indirect jump at its original address. |
+| `early` | Move the same NOP just past the indirect tail jump. The jump moves nine bytes earlier. |
+| `direct-next` | Compile normally with `-Dpvm_direct_next` at all 82 sites. |
+
+Only the two placement controls change generated assembly under `build/`.
+They cover 76 single-guard handlers. Both leave word division and full-width
+division and remainder unchanged because those six handlers have multiple
+exits. Word remainder has one guard and is included. Before sampling, the
+driver checks the exact instruction sequences, unchanged handler entries
+and all surrounding object and linked `.text` bytes against the default.
+Addresses are linked virtual addresses before the ASLR slide.
+
+Two four-round Williams squares balance launch positions and ordered
+neighbours. Each of the 22 workloads runs in a fresh process for each
+arm in each round. The six pairwise comparisons share the same 704
+processes. Each window reports the ratio of medians and the number of
+rounds in which the second arm took less time. Reuse takes the median
+of calls 5 through 14 within each process first. Compare `nop` with
+`early` to assess jump placement together with the cost of executing
+the NOP. The normal direct build can also change layout elsewhere.
+
+The artifact contains `results.json` with raw calls, order, linked
+addresses and build identities, and `summary.md` with all three windows.
+No privileged counters or instrumentation run during sampling.

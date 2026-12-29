@@ -105,12 +105,17 @@ def validate_protocol(data):
 
 def validate(group, participants=ENGINES):
     """Reject partial, mixed or unbalanced series before rendering a comparison."""
+    validate_ordered(group, [list(participants), list(reversed(participants))] * (ROUNDS // 2))
+
+
+def validate_ordered(group, order):
+    """Check all calls against the experiment's fixed launch schedule."""
     cases = group["cases"]
     # Every workload contributes exactly one series per round.
-    if len(cases) != 11 or len(set(cases)) != 11 or len(group["rounds"]) != ROUNDS:
+    if len(cases) != 11 or len(set(cases)) != 11 or len(group["rounds"]) != len(order):
         raise ValueError("incomplete benchmark group")
-    # Balance which engine launches first.
-    if group["order"] != [list(participants), list(reversed(participants))] * (ROUNDS // 2):
+    # Reject any change to the expected position of each driver.
+    if group["order"] != order:
         raise ValueError("unexpected engine order")
     for record, engines in zip(group["rounds"], group["order"], strict=True):
         # Cross-check the insertion order captured by the launcher against the schedule.
