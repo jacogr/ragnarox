@@ -3,13 +3,35 @@
 
 """Verify the paired preparation and dispatch experiments without building a guest."""
 
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import bench
 import guests
 import lazy_map as maps
+
+
+class DispatchCompatibilityTests(unittest.TestCase):
+    def test_staged_bridges(self):
+        """Check the pinned interpreter against current modules after setup."""
+        compiler = shutil.which(os.environ.get("XLLC", "build/xllc"))
+        # Protocol-only runs can precede setup or use a shallow checkout.
+        if not compiler:
+            self.skipTest("requires xllc")
+        if subprocess.run(["git", "cat-file", "-e", maps.BEFORE_BASES], capture_output=True).returncode:
+            self.skipTest("requires dispatch-bases history")
+        Path("build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir="build") as directory:
+            _, imports = maps.dispatch_imports(Path(directory))
+            for src, _ in maps.DRIVERS:
+                extra = maps.LIBC if src == "guest" else []
+                with self.subTest(driver=src):
+                    subprocess.run([compiler, "check", bench.HERE / f"{src}.xlls", *imports, *extra], check=True)
 
 
 class ComparisonTests(unittest.TestCase):
