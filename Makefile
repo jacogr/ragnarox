@@ -17,6 +17,9 @@ endif
 ifneq ($(wildcard merkle),)
 IMPORTS += -I rx-merkle=merkle
 endif
+ifneq ($(wildcard trie),)
+IMPORTS += -I rx-trie=trie
+endif
 ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif

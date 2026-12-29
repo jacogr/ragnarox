@@ -66,7 +66,8 @@ use `-I rx-types=types` and the PVM uses `-I rx-pvm=pvm`. Both depend on
 the codecs. The [hash functions](lib/hash/README.md) use `-I rx-hash=lib/hash`
 independently of these modules. [Merkle trees](merkle/README.md) use
 `-I rx-merkle=merkle` and take a hash function as an argument.
-These modules use xllc-lib through
+The [state trie](trie/README.md) uses `-I rx-trie=trie` and Blake2b-256
+from `rx-hash`. These modules use xllc-lib through
 `-I lib=vendor/xllc-lib/lib` and LLVM intrinsics through
 `-I llvm=vendor/xllc-bindings/bindings/llvm`. For libc imports such as `<string.h>`, use
 `-I vendor/xllc-bindings/bindings/libc`. See the [codec guide](codecs/README.md) and

@@ -1,0 +1,65 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+
+&test "branch clears just the first bit of the left identity" {
+	~left: %Identity
+	~right: %Identity
+	~i: i64 = 0
+	; Exercise the high bit of both halves in every byte.
+	&while icmp ult i64 ~i, 32 {
+		~left[~i] = trunc i64 &(add i64 128, ~i) to i8
+		~right[~i] = trunc i64 &(sub i64 255, ~i) to i8
+		~i = add i64 ~i, 1
+	}
+	~node: %Node
+	@trie.branch(~left, ~right, ~node)
+	&try icmp eq i8 ~node[0], 0
+	&try icmp eq i8 ~left[0], 128
+	&try @str.equal(@slice.from<&const i8>(&addr(~node[1]), 31), @slice.from<&const i8>(&addr(~left[1]), 31))
+	&try @str.equal(@slice.from<&const i8>(&addr(~node[32]), 32), @slice.from<&const i8>(&addr(~right[0]), 32))
+}
+
+&test "leaf embeds values through 32 bytes and hashes all 33 bytes above the boundary" {
+	~key: %Key
+	~data: [33 x i8]
+	~i: i64 = 0
+	; Use independent byte sequences for the key and value.
+	&while icmp ult i64 ~i, 31 {
+		~key[~i] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Include every byte up to the first hashed length.
+	&while icmp ult i64 ~i, 33 {
+		~data[~i] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	~node: %Node
+	@trie.leaf(~key, @slice.from<&const i8>(&addr(~data[0]), 33), ~node)
+	&try icmp eq i8 ~node[0], 192
+	; Independent Python hashlib.blake2b answers for the value and complete leaf.
+	&try @str.equal(@slice.from<&const i8>(&addr(~node[32]), 32),
+		&s"\B7\63\4F\E1\3C\7A\CA\39\14\EE\89\6E\22\CF\AB\C9\DA\5B\4F\13\E7\2A\2C\CB\EC\B6\D4\4B\BD\A9\5B\CC")
+	~digest: %Identity
+	@trie.identity(~node, ~digest)
+	&try @str.equal(@slice.from<&const i8>(&addr(~digest[0]), 32), &s"\06\C1\90\DE\40\D9\5A\3C\40\73\A6\7C\AA\EA\66\57\12\84\76\30\80\D8\D4\D6\F6\E9\94\3B\55\BA\DE\41")
+	~n: i64 = 33
+	; Shrink the same destination to ensure stale bytes are cleared.
+	&while icmp ne i64 ~n, 0 {
+		~n = sub i64 ~n, 1
+		@trie.leaf(~key, @slice.from<&const i8>(&addr(~data[0]), ~n), ~node)
+		&try icmp eq i8 ~node[0], &(trunc i64 &(add i64 128, ~n) to i8)
+		&try @str.equal(@slice.from<&const i8>(&addr(~node[1]), 31), @slice.from<&const i8>(&addr(~key[0]), 31))
+		~i = 0
+		; Compare each value byte and the complete padding suffix.
+		&while icmp ult i64 ~i, 32 {
+			%expected = select i1 &(icmp ult i64 ~i, ~n), i8 ~data[~i], i8 0
+			&try icmp eq i8 ~node[&(add i64 ~i, 32)], %expected
+			~i = add i64 ~i, 1
+		}
+	}
+}
