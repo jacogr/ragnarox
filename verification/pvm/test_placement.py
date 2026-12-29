@@ -96,20 +96,22 @@ class PlacementTests(unittest.TestCase):
             compiler = dict(xllc=["-O3", *flags], clang=["-O3", "-march=x86-64-v3", "-mtune=generic"], version="test")
             builds[arm] = {src: dict(object=str(i) * 64, binary=str(i) * 64, assembly=str(i) * 64, compiler=compiler)
                            for src, _ in p.maps.DRIVERS}
-        names = sorted(set(p.sites()) | p.EXCLUDED) if mode == "packing" else p.sites()
+        names = sorted(set(p.sites()) | p.EXCLUDED) if mode in ("packing", "slots") else p.sites()
         # Provide a consistent layout for each synthetic handler.
         for i, name in enumerate(names, 1):
             entry = 128 * i
             jump = entry + 59
-            # Model a 32-byte span reduction and independent 16-byte control.
-            if mode == "packing":
+            # Use entries offset by 16 bytes from a slot boundary.
+            if mode in ("packing", "slots"):
                 rows[name] = {}
+                direct = 80 if mode == "slots" else 64
+                spans = (96, direct, 96, 128 if mode == "slots" else 80)
                 # Give the direct builds identical bodies at different offsets.
-                for arm, span, added in (("default", 96, 0), ("direct-next", 64, 0),
-                                         ("restored", 96, 32), ("plus16", 80, 16)):
-                    offset = 128 + (i - 1) * span
+                for arm, span in zip(p.MODES[mode], spans, strict=True):
+                    added = 0 if arm == "default" else span - direct
+                    offset = 144 + (i - 1) * span
                     rows[name][arm] = dict(entry=65536 + offset, offset=offset, span=span, padding=added,
-                                           following=f"next{i}", size=82 if arm == "default" else 60,
+                                           following=f"next{i}", size=82 if arm == "default" else direct - 4,
                                            sha256=("b" if arm == "default" else "a") * 64)
             # Original placement moves the jump within a fixed span.
             elif mode == "placement":
@@ -121,7 +123,7 @@ class PlacementTests(unittest.TestCase):
                                   padding=dict(padded=[0, 32], align16=[5, 27], align32=[5, 27]))
         return dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test",
                     arch="x86_64", os="Linux", isa=bench.X86_TARGET, rustflags="-C target-cpu=x86-64-v3",
-                    pvm_fusion=False, builds=builds, excluded=[] if mode == "packing" else sorted(p.EXCLUDED),
+                    pvm_fusion=False, builds=builds, excluded=[] if mode in ("packing", "slots") else sorted(p.EXCLUDED),
                     addresses=dict(perf=rows, guest=rows), fixture=p.maps.digest(bench.FIXTURE),
                     fixtures=dict.fromkeys(guests.CASES, "a" * 64))
 
@@ -177,6 +179,23 @@ class PlacementTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.metadata(data)
 
+    def test_slots(self):
+        """Count existing alignment once and leave exact multiples unchanged."""
+        # Exercise both sides of the 64-byte boundary and an exact 32-byte slot.
+        for size, span, pad32, pad64 in ((32, 32, 0, 32), (63, 64, 0, 0), (64, 64, 0, 0), (65, 80, 16, 48)):
+            row = {"direct-next": dict(size=size, span=span)}
+            self.assertEqual(p.extra_padding("slot32", row), pad32)
+            self.assertEqual(p.extra_padding("slot64", row), pad64)
+        data = self.evidence("slots")
+        self.assertEqual(p.metadata(data), "slots")
+        rows = data["addresses"]["guest"]
+        last = max(rows.values(), key=lambda r: r["slot64"]["entry"])
+        # An extra whole slot at the end preserves alignment and all entry deltas.
+        with patch.dict(last["slot64"], span=192, padding=112), self.assertRaises(ValueError):
+            p.metadata(data)
+        with patch.dict(last["slot32"], sha256="d" * 64), self.assertRaises(ValueError):
+            p.metadata(data)
+
     def test_report(self):
         """Exercise all 704 launches and six pairwise comparisons in each mode."""
         # All selectors must reconstruct the complete comparison.
@@ -205,7 +224,11 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(text.count("(0/8)"), 6 * 22 * 3)
         self.assertEqual(text.count("3.000 → 24.000 · 8.0000×"), 22)
         # Check the totals unique to each padding experiment.
-        if mode == "packing":
+        if mode == "slots":
+            self.assertIn("| perf | slot32 | 1312 | 82 |", text)
+            self.assertIn("| guest | slot64 | 3936 | 82 |", text)
+            self.assertIn("slot32 → slot64", text)
+        elif mode == "packing":
             self.assertIn("| perf | plus16 | 1312 | 82 |", text)
             self.assertIn("direct-next → restored", text)
         elif mode == "alignment":

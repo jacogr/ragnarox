@@ -23,7 +23,9 @@ from doom_init import LLVM, symbols
 ARMS = ("default", "nop", "early", "direct-next")
 ALIGN = {"padded": 1, "align16": 16, "align32": 32}
 PACKING = ("default", "direct-next", "restored", "plus16")
-MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), "packing": PACKING}
+SLOTS = {"slot32": 32, "slot64": 64}
+PACKING_MODES = {"packing": PACKING, "slots": ("default", "direct-next", *SLOTS)}
+MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES}
 EXCLUDED = {"thread.div.u.word", "thread.div.s.word", "thread.div.u", "thread.div.s",
             "thread.rem.u", "thread.rem.s"}
 # Read-only signatures for the emitted compare, short jump, loads and indirect jump.
@@ -257,12 +259,23 @@ def trailing(assembly, pads):
     return "".join(lines)
 
 
-def packing(source, example, builds, env, out):
+def extra_padding(arm, row):
+    """Count only bytes beyond the existing direct span, which already includes alignment."""
+    direct = row["direct-next"]
+    # Round the body length independently of the entry or jump address.
+    if arm in SLOTS:
+        quantum = SLOTS[arm]
+        slot = (direct["size"] + quantum - 1) // quantum * quantum
+        return slot - direct["span"]
+    return {"direct-next": 0, "plus16": 16, "restored": row["default"]["span"] - direct["span"]}[arm]
+
+
+def packing(source, example, builds, env, out, arms):
     """Recover spacing from adjacent function symbols and verify every linked leaf."""
     rows = {name: {} for name in sorted(set(sites()) | EXCLUDED)}
     extra, bodies = {}, {}
     # Measure the ordinary builds first. Generate both variants from direct-next.
-    for arm in PACKING:
+    for arm in arms:
         dest = out / f"{arm}-{source}"
         pads = dict.fromkeys(rows, 0)
         # Retain the direct assembly and its assembler flags for both padded arms.
@@ -271,8 +284,7 @@ def packing(source, example, builds, env, out):
         # Generate the two controls from that same direct build.
         else:
             # Include the following function even when it is outside the 82 sites.
-            pads = {name: 16 if arm == "plus16" else row["default"]["span"] - row["direct-next"]["span"]
-                    for name, row in rows.items()}
+            pads = {name: extra_padding(arm, row) for name, row in rows.items()}
             path, obj = dest.with_suffix(".s"), dest.with_suffix(".o")
             path.write_text(trailing(assembly, pads))
             subprocess.run([*clang, path, "-o", obj], check=True)
@@ -305,13 +317,13 @@ def packing(source, example, builds, env, out):
     return extra, rows
 
 
-def validate_packing(rows):
-    """Require the checked gaps, cumulative direct offsets and one slide per link."""
+def validate_packing(rows, arms):
+    """Require the requested spans, cumulative direct offsets and one slide per link."""
     # Reject incomplete site or arm inventories.
-    if set(rows) != set(sites()) | EXCLUDED or any(set(row) != set(PACKING) for row in rows.values()):
+    if set(rows) != set(sites()) | EXCLUDED or any(set(row) != set(arms) for row in rows.values()):
         raise ValueError("unexpected packing sites")
     # Account for every inserted byte, including between groups of direct handlers.
-    for arm in PACKING:
+    for arm in arms:
         slide, = {r[arm]["entry"] - r[arm]["offset"] for r in rows.values()}
         delta = end = 0
         # Traverse handlers in their original direct order.
@@ -333,7 +345,7 @@ def validate_packing(rows):
                 if current["padding"]:
                     raise ValueError("padded default")
                 continue
-            pad = {"direct-next": 0, "plus16": 16, "restored": checked["span"] - direct["span"]}[arm]
+            pad = extra_padding(arm, row)
             # Only trailing padding may differ across direct builds.
             if (pad < 0 or pad % 16 or current["padding"] != pad or current["span"] != direct["span"] + pad
                     or start != direct["offset"] + delta or size != direct["size"]
@@ -350,8 +362,8 @@ def schedule(arms=ARMS):
 def validate_addresses(rows, mode):
     """Check address relationships on replay, including both sides of each NOP split."""
     # Packing covers all ready handlers. The two guard experiments use 76.
-    if mode == "packing":
-        return validate_packing(rows)
+    if mode in PACKING_MODES:
+        return validate_packing(rows, MODES[mode])
     # Reject duplicate original entries even if their recorded jump offsets agree.
     if mode == "alignment" and len({r["default_entry"] for r in rows.values()}) != 76:
         raise ValueError("duplicate default entry")
@@ -391,7 +403,8 @@ def metadata(data):
     builds = data.get("builds", {})
     if (mode not in MODES or data.get("os") != "Linux" or data.get("arch") != "x86_64"
             or data.get("isa") != bench.X86_TARGET or data.get("rustflags") != f"-C target-cpu={bench.X86_TARGET}"
-            or data.get("pvm_fusion") is not False or data.get("excluded") != ([] if mode == "packing" else sorted(EXCLUDED))
+            or data.get("pvm_fusion") is not False
+            or data.get("excluded") != ([] if mode in PACKING_MODES else sorted(EXCLUDED))
             or set(builds) != set(MODES[mode]) or any(set(b) != drivers for b in builds.values())
             or set(data.get("addresses", {})) != drivers or data.get("fixture") != maps.digest(bench.FIXTURE)
             or set(data.get("fixtures", {})) != set(guests.CASES)
@@ -435,13 +448,13 @@ def summary(data):
     if mode == "placement":
         lines.append("76 guarded sites in each placement control. Direct-next covers all 82 sites.")
     # Count the trailing bytes added to the direct handlers.
-    elif mode == "packing":
+    elif mode in PACKING_MODES:
         lines.extend(["82 handlers per bridge. Only unexecuted trailing padding changes across the direct builds.",
                       "", "| Bridge | Arm | Added bytes | Padded handlers |", "| --- | --- | ---: | ---: |"])
         # Report added bytes separately for each bridge.
         for src, rows in data["addresses"].items():
             # Include the two unmodified controls in the totals.
-            for arm in PACKING:
+            for arm in arms:
                 pads = [row[arm]["padding"] for row in rows.values()]
                 lines.append(f"| {src} | {arm} | {sum(pads)} | {sum(bool(n) for n in pads)} |")
         lines.append("")
@@ -509,8 +522,8 @@ def main():
     # Packing changes only the direct assembly. Other experiments edit the checked assembly.
     for src, ex in maps.DRIVERS:
         # Direct padding requires symbol spans from both ordinary builds.
-        if mode == "packing":
-            extra, addresses[src] = packing(src, ex, builds, env, out)
+        if mode in PACKING_MODES:
+            extra, addresses[src] = packing(src, ex, builds, env, out, arms)
         # Guard controls use the ordinary checked build alone.
         else:
             extra, addresses[src] = controls(src, ex, builds["default"][src]["compiler"], env, out, mode)
@@ -522,7 +535,8 @@ def main():
                 arch=platform.machine(), os=platform.system(), isa=bench.X86_TARGET,
                 compiler=bench.output(env["XLLC"], "--version"), rust=bench.output("rustc", "--version"),
                 rustflags=env["RUSTFLAGS"], pvm_fusion=False, builds=builds, addresses=addresses,
-                excluded=[] if mode == "packing" else sorted(EXCLUDED), fixtures=fixtures, fixture=maps.digest(bench.FIXTURE))
+                excluded=[] if mode in PACKING_MODES else sorted(EXCLUDED),
+                fixtures=fixtures, fixture=maps.digest(bench.FIXTURE))
     metadata(data)
     # Time only uninstrumented drivers. Each sample checks its result.
     for src, inputs in (("perf", cases), ("guest", guests.CASES)):
