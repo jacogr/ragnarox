@@ -6,6 +6,7 @@
 from collections import Counter
 from itertools import permutations
 from pathlib import Path
+import hashlib
 import unittest
 from unittest.mock import patch
 
@@ -96,11 +97,27 @@ class PlacementTests(unittest.TestCase):
             compiler = dict(xllc=["-O3", *flags], clang=["-O3", "-march=x86-64-v3", "-mtune=generic"], version="test")
             builds[arm] = {src: dict(object=str(i) * 64, binary=str(i) * 64, assembly=str(i) * 64, compiler=compiler)
                            for src, _ in p.maps.DRIVERS}
-        names = sorted(set(p.sites()) | p.EXCLUDED) if mode in ("packing", "slots") else p.sites()
+            # Model the ordinary object path and isolated candidate roots.
+            if mode == "entry":
+                boundary = p.ENTRY[arm]
+                root = "pvm" if boundary == 16 else f"build/{arm}-test/pvm"
+                source = hashlib.sha256(p.entry_source(boundary)).hexdigest()
+                # Both drivers use the same tree and distinct object filenames.
+                for src, info in builds[arm].items():
+                    del info["assembly"]
+                    opts = [] if arm == "default" else ["-Dpvm_direct_next"]
+                    info["compiler"] = dict(compiler, xllc=["xllc", "build", f"{src}.xlls", "-I", f"rx-pvm={root}",
+                                                          "-O3", *opts, "--emit=obj", "-o", f"build/{arm}-{src}.o"])
+                    info["interpreter"] = source
+        names = sorted(set(p.sites()) | p.EXCLUDED) if mode in p.FULL else p.sites()
         # Provide a consistent layout for each synthetic handler.
         for i, name in enumerate(names, 1):
             entry = 128 * i
             jump = entry + 59
+            # Distribute source-aligned entries across all allowed residues.
+            if mode == "entry":
+                rows[name] = {arm: boundary * i for arm, boundary in p.ENTRY.items()}
+                continue
             # Use entries offset by 16 bytes from a slot boundary.
             if mode in ("packing", "slots"):
                 rows[name] = {}
@@ -123,7 +140,7 @@ class PlacementTests(unittest.TestCase):
                                   padding=dict(padded=[0, 32], align16=[5, 27], align32=[5, 27]))
         return dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test",
                     arch="x86_64", os="Linux", isa=bench.X86_TARGET, rustflags="-C target-cpu=x86-64-v3",
-                    pvm_fusion=False, builds=builds, excluded=[] if mode in ("packing", "slots") else sorted(p.EXCLUDED),
+                    pvm_fusion=False, builds=builds, excluded=[] if mode in p.FULL else sorted(p.EXCLUDED),
                     addresses=dict(perf=rows, guest=rows), fixture=p.maps.digest(bench.FIXTURE),
                     fixtures=dict.fromkeys(guests.CASES, "a" * 64))
 
@@ -196,6 +213,42 @@ class PlacementTests(unittest.TestCase):
         with patch.dict(last["slot32"], sha256="d" * 64), self.assertRaises(ValueError):
             p.metadata(data)
 
+    def test_entry_source(self):
+        """Check that the only changed bytes belong to ready caller declarations."""
+        original = Path("pvm/interpreter.xlls").read_bytes()
+        self.assertEqual(p.entry_source(16), original)
+        # Compare each edited declaration with the untouched checkout.
+        for boundary in (32, 64):
+            changed = set()
+            lines = zip(original.splitlines(True), p.entry_source(boundary).splitlines(True), strict=True)
+            # Ignore all untouched lines, including other aligned handlers.
+            for old, new in lines:
+                if old != new:
+                    self.assertEqual(new, old.replace(b"align 16", f"align {boundary}".encode()))
+                    changed.add(old.decode().split("@")[1].split("(")[0])
+            self.assertEqual(changed, set(p.sites()) | p.EXCLUDED)
+
+    def test_entry_replay(self):
+        """Reject wrong alignment, duplicate entries and compiler changes."""
+        data = self.evidence("entry")
+        self.assertEqual(p.metadata(data), "entry")
+        rows = data["addresses"]["perf"]
+        row = rows["thread.div.s"]
+        # A weaker alignment or a duplicate address invalidates the run.
+        for arm, boundary in p.ENTRY.items():
+            for value in (row[arm] + boundary // 2, rows["thread.sum"][arm]):
+                with patch.dict(row, {arm: value}), self.assertRaises(ValueError):
+                    p.metadata(data)
+        info = data["builds"]["entry64"]["guest"]
+        with patch.dict(info, interpreter="a" * 64), self.assertRaises(ValueError):
+            p.metadata(data)
+        args = info["compiler"]["xllc"]
+        # Neither an assembly build nor a fallback to checkout imports is valid.
+        for old, new in (("--emit=obj", "--emit=asm"), ("-Dpvm_direct_next", "-Dpvm_fusion"),
+                         ("rx-pvm=build/entry64-test/pvm", "rx-pvm=pvm")):
+            with patch.dict(info["compiler"], xllc=[new if x == old else x for x in args]), self.assertRaises(ValueError):
+                p.metadata(data)
+
     def test_report(self):
         """Exercise all 704 launches and six pairwise comparisons in each mode."""
         # All selectors must reconstruct the complete comparison.
@@ -224,7 +277,10 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(text.count("(0/8)"), 6 * 22 * 3)
         self.assertEqual(text.count("3.000 → 24.000 · 8.0000×"), 22)
         # Check the totals unique to each padding experiment.
-        if mode == "slots":
+        if mode == "entry":
+            self.assertIn("82 verified entries per bridge", text)
+            self.assertIn("entry32 → entry64", text)
+        elif mode == "slots":
             self.assertIn("| perf | slot32 | 1312 | 82 |", text)
             self.assertIn("| guest | slot64 | 3936 | 82 |", text)
             self.assertIn("slot32 → slot64", text)

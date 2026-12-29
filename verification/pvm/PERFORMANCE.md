@@ -474,7 +474,7 @@ hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
 ## Dispatch placement
 
 Run **Compare PVM dispatch placement** manually on master for native Linux
-x86-64-v3. All four modes use four Ragnaröx builds at `-O3` with fusion off.
+x86-64-v3. All five modes use four Ragnaröx builds at `-O3` with fusion off.
 The default `placement` mode compares the following arms.
 
 | Arm | Change from default |
@@ -531,7 +531,7 @@ Compare with `padded` for the effect of shifting the jump and executing
 the leading NOPs. Compare with `default` for the overall effect including
 code growth. The `pvm-alignment` artifact records each site's addresses
 and padding split in `results.json` and totals in `summary.md`. Replay
-checks the target, build identities, layout and schedule in all four modes.
+checks the target, build identities, layout and schedule in all five modes.
 
 ### Direct handler packing
 
@@ -574,3 +574,22 @@ retain the original 16-byte entry alignment. The driver adds no alignment direct
 for the entry or jump. The same linked instruction checks,
 eight rounds, 22 workloads and three windows apply. Replay checks each
 span against the original direct body size in the `pvm-slots` artifact.
+
+### Compiler entry alignment
+
+Select `entry` or run `python3 verification/pvm/placement.py --mode entry`
+on Linux x86-64-v3. The four unfused builds compare ordinary checked
+dispatch and direct-next at the existing 16-byte alignment with direct-next
+at 32 and 64 bytes. Each candidate uses a fresh copy of `pvm/` under
+`build/`. Only the `align 16` declarations of the 82 callers of
+`thread.ready` change. All four use ordinary xllc `--emit=obj` and Cargo
+links. The compiler chooses the instruction layout and padding.
+
+After linking, a separate compilation of expanded LLVM IR retains private
+symbols for inspection. Its entire text section must match the measured
+object. Two exported symbols locate the bridge in the final executable.
+The driver checks every handler body against that link and records its
+entry address before ASLR. Replay checks all 82 distinct aligned addresses
+per bridge and build, the candidate source hashes and compiler arguments.
+The `pvm-entry` artifact uses the same eight rounds, 22 workloads and three
+windows as the other modes.

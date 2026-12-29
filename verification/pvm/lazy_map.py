@@ -47,11 +47,11 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(arm, source, example, env, out, defines):
+def build(arm, source, example, env, out, defines, *, imports=IMPORTS):
     """Reuse Cargo dependencies but retain a separate executable after each link."""
     dest = out / f"{arm}-{source}"
     obj = dest.with_suffix(".o").resolve()
-    imports = IMPORTS + LIBC if source == "guest" else IMPORTS
+    imports = imports + LIBC if source == "guest" else imports
     compiler = bench.HERE / "bench_compiler.py"
     args = [bench.HERE / f"{source}.xlls", *imports, "-O3", *defines]
     subprocess.run([compiler, "test", *args], env=env, check=True)

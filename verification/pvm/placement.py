@@ -11,8 +11,10 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import statistics
 import subprocess
+import tempfile
 
 import bench
 import guests
@@ -25,7 +27,9 @@ ALIGN = {"padded": 1, "align16": 16, "align32": 32}
 PACKING = ("default", "direct-next", "restored", "plus16")
 SLOTS = {"slot32": 32, "slot64": 64}
 PACKING_MODES = {"packing": PACKING, "slots": ("default", "direct-next", *SLOTS)}
-MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES}
+ENTRY = {"default": 16, "direct-next": 16, "entry32": 32, "entry64": 64}
+MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES, "entry": tuple(ENTRY)}
+FULL = (*PACKING_MODES, "entry")
 EXCLUDED = {"thread.div.u.word", "thread.div.s.word", "thread.div.u", "thread.div.s",
             "thread.rem.u", "thread.rem.s"}
 # Read-only signatures for the emitted compare, short jump, loads and indirect jump.
@@ -133,11 +137,16 @@ def inspect_link(original, source, clang, out):
     asm = original.with_suffix(".s")
     named = out / "named.o"
     subprocess.run([*clang, "-Wa,-L", asm, "-o", named], check=True)
+    return inspect_named(original, source, named, out)
+
+
+def inspect_named(original, source, named, out):
+    """Use inspection symbols only if the entire measured text matches."""
     local = symbols(named)
     code = linked.text_section(original.with_suffix(".o"), out)
-    # Private symbols are useful only if their assembly reproduces the measured text.
+    # Private symbols are useful only if the companion reproduces the measured text.
     if code != linked.text_section(named, out):
-        raise ValueError("assembly differs from object")
+        raise ValueError("companion differs from object")
     base, vma = layout(original, source, local)
     text = linked.text_section(original, out)
     return local, code, base, vma, text
@@ -354,6 +363,66 @@ def validate_packing(rows, arms):
             delta += pad
 
 
+def entry_source(boundary):
+    """Change only the declaration alignment on the exact ready caller set."""
+    source = Path("pvm/interpreter.xlls").read_text()
+    names = set(sites()) | EXCLUDED
+    pattern = re.compile(r"^(define private %Target @(thread\.[\w.]+)\(.*\) align )16( \{)$", re.M)
+    found = [m[2] for m in pattern.finditer(source) if m[2] in names]
+    # Require exactly one aligned declaration for each selected handler.
+    if sorted(found) != sorted(names):
+        raise ValueError("unexpected handler declarations")
+    return pattern.sub(lambda m: f"{m[1]}{boundary}{m[3]}" if m[2] in names else m[0], source).encode()
+
+
+def entry_builds(builds, env, out):
+    """Compile fresh PVM trees through the ordinary object and Cargo path."""
+    flags = maps.EXPERIMENTS["direct-next"][1]["direct-next"]
+    # Fresh roots prevent stale modules from affecting import resolution.
+    for arm, boundary in ENTRY.items():
+        # Both 16-byte controls already use the checkout.
+        if boundary == 16:
+            continue
+        root = Path(tempfile.mkdtemp(prefix=arm + "-", dir=out)) / "pvm"
+        shutil.copytree("pvm", root)
+        (root / "interpreter.xlls").write_bytes(entry_source(boundary))
+        imports = [f"rx-pvm={root}" if arg == "rx-pvm=pvm" else arg for arg in maps.IMPORTS]
+        builds[arm] = {src: maps.build(arm, src, ex, env, out, flags, imports=imports) for src, ex in maps.DRIVERS}
+        # Bind the measured objects to the declaration changes for replay.
+        for info in builds[arm].values():
+            info["interpreter"] = maps.digest(root / "interpreter.xlls")
+
+
+def entries(source, builds, out):
+    """Locate private entries using an unlinked, symbol-preserving IR companion."""
+    rows = {name: {} for name in sorted(set(sites()) | EXCLUDED)}
+    ir, named = out / "inspect.ll", out / "inspect.o"
+    # Inspect only after all ordinary object builds and links have completed.
+    for arm in ENTRY:
+        dest = out / f"{arm}-{source}"
+        compiler = builds[arm][source]["compiler"]
+        args = compiler["xllc"]
+        inputs = [a for a in args[2:args.index("--emit=obj")] if a != "-O3"]
+        subprocess.run([args[0], "expand", *inputs, "-o", ir], check=True)
+        subprocess.run([compiler["clang"][0], "-O3", "-march=x86-64-v3", "-mtune=generic",
+                        "-Wa,-L", "-c", ir, "-o", named], check=True)
+        local, code, base, vma, text = inspect_named(dest, source, named, out)
+        # Inspection must leave both measured files intact before sampling.
+        if (maps.digest(dest.with_suffix(".o")) != builds[arm][source]["object"]
+                or maps.digest(dest) != builds[arm][source]["binary"]):
+            raise ValueError(f"changed {arm} build during inspection")
+        # Match every handler in the final link between two exported anchors.
+        for name, row in rows.items():
+            start, size = local[".L" + name]
+            at = base + start - vma
+            # Reject missing bodies or any disagreement with the actual linked bytes.
+            if (size <= 0 or start < local[f"rx_{source}_prepare"][0] or start + size > local["bits.at"][0]
+                    or text[at:at + size] != code[start:start + size]):
+                raise ValueError(f"unverified {arm} entry {name}")
+            row[arm] = base + start
+    return rows
+
+
 def schedule(arms=ARMS):
     """Two Williams squares balance positions and every ordered pair of neighbours."""
     return [[arms[(i + shift) % 4] for i in (0, 1, 3, 2)] for shift in range(8)]
@@ -361,6 +430,18 @@ def schedule(arms=ARMS):
 
 def validate_addresses(rows, mode):
     """Check address relationships on replay, including both sides of each NOP split."""
+    # Source alignment applies to every ready caller, including multi-exit handlers.
+    if mode == "entry":
+        # Require the full Cartesian product of handlers and builds.
+        if set(rows) != set(sites()) | EXCLUDED or any(set(row) != set(ENTRY) for row in rows.values()):
+            raise ValueError("unexpected entry sites")
+        # Enforce each requested minimum even when the linker gives stronger alignment.
+        for arm, boundary in ENTRY.items():
+            addresses = {row[arm] for row in rows.values()}
+            # Distinct handlers must have distinct, positive, aligned addresses.
+            if len(addresses) != 82 or any(at <= 0 or at % boundary for at in addresses):
+                raise ValueError(f"invalid {arm} entries")
+        return
     # Packing covers all ready handlers. The two guard experiments use 76.
     if mode in PACKING_MODES:
         return validate_packing(rows, MODES[mode])
@@ -404,7 +485,7 @@ def metadata(data):
     if (mode not in MODES or data.get("os") != "Linux" or data.get("arch") != "x86_64"
             or data.get("isa") != bench.X86_TARGET or data.get("rustflags") != f"-C target-cpu={bench.X86_TARGET}"
             or data.get("pvm_fusion") is not False
-            or data.get("excluded") != ([] if mode in PACKING_MODES else sorted(EXCLUDED))
+            or data.get("excluded") != ([] if mode in FULL else sorted(EXCLUDED))
             or set(builds) != set(MODES[mode]) or any(set(b) != drivers for b in builds.values())
             or set(data.get("addresses", {})) != drivers or data.get("fixture") != maps.digest(bench.FIXTURE)
             or set(data.get("fixtures", {})) != set(guests.CASES)
@@ -414,7 +495,7 @@ def metadata(data):
     for src in drivers:
         validate_addresses(data["addresses"][src], mode)
         # Only the generated controls have assembly digests.
-        for key in ("object", "binary", "assembly"):
+        for key in (("object", "binary") if mode == "entry" else ("object", "binary", "assembly")):
             arms = MODES[mode] if key != "assembly" else [a for a in MODES[mode] if a not in ("default", "direct-next")]
             hashes = {builds[a][src].get(key, "") for a in arms}
             if len(hashes) != len(arms) or any(not re.fullmatch("[0-9a-f]{64}", h) for h in hashes):
@@ -425,7 +506,26 @@ def metadata(data):
                 or [x for x in args["clang"] if x.startswith(("-O", "-m"))] !=
                 ["-O3", "-march=x86-64-v3", "-mtune=generic"]):
             raise ValueError("unexpected default build")
-    # Check the production direct-next build in both experiments that use it.
+    # Entry candidates must use the ordinary direct flags and the exact source edits.
+    if mode == "entry":
+        # Compare each candidate with the unmodified direct build on both bridges.
+        for arm in ("entry32", "entry64"):
+            digest = hashlib.sha256(entry_source(ENTRY[arm])).hexdigest()
+            # Require the same backend command and a distinct isolated source root.
+            for src in drivers:
+                info = builds[arm][src]
+                direct = builds["direct-next"][src]["compiler"]
+                expected = direct["xllc"].copy()
+                root, = [a for a in info["compiler"]["xllc"] if a.startswith("rx-pvm=")]
+                expected[expected.index("rx-pvm=pvm")] = root
+                output = expected.index("-o") + 1
+                expected[output] = str(Path(expected[output]).with_name(f"{arm}-{src}.o"))
+                # Only the PVM import and output path may differ from ordinary direct-next.
+                if (info.get("interpreter") != digest or "assembly" in info or "--emit=obj" not in expected
+                        or not Path(root).parent.name.startswith(arm + "-") or Path(root).name != "pvm"
+                        or info["compiler"] != dict(direct, xllc=expected)):
+                    raise ValueError(f"unexpected {arm} compiler inputs")
+    # Check the production direct-next build in every experiment that uses it.
     if mode != "alignment":
         _, variants = maps.EXPERIMENTS["direct-next"]
         maps.check_builds({a: builds[a] for a in variants}, variants, False)
@@ -447,6 +547,10 @@ def summary(data):
     # Describe the original controls separately from the checked padding experiment.
     if mode == "placement":
         lines.append("76 guarded sites in each placement control. Direct-next covers all 82 sites.")
+    # The source experiment leaves instruction selection and layout to the compiler.
+    elif mode == "entry":
+        lines.append("82 verified entries per bridge. Checked and direct-next use 16-byte alignment. "
+                     "entry32 and entry64 request 32 and 64 bytes on direct-next.")
     # Count the trailing bytes added to the direct handlers.
     elif mode in PACKING_MODES:
         lines.extend(["82 handlers per bridge. Only unexecuted trailing padding changes across the direct builds.",
@@ -515,12 +619,19 @@ def main():
         variants = {"default": ()}
     builds = {arm: {src: maps.build(arm, src, ex, env, out, flags) for src, ex in maps.DRIVERS}
               for arm, flags in variants.items()}
-    # Packing and placement use the normal direct-next build.
+    # Every mode except checked jump alignment uses the normal direct-next build.
     if mode != "alignment":
         maps.check_builds(builds, variants, False)
     addresses = {}
-    # Packing changes only the direct assembly. Other experiments edit the checked assembly.
+    # Finish all source-only builds before compiling any inspection companions.
+    if mode == "entry":
+        entry_builds(builds, env, out)
+    # Locate handlers separately for the two bridges.
     for src, ex in maps.DRIVERS:
+        # Entry alignment needs only read-only verification of the ordinary links.
+        if mode == "entry":
+            addresses[src] = entries(src, builds, out)
+            continue
         # Direct padding requires symbol spans from both ordinary builds.
         if mode in PACKING_MODES:
             extra, addresses[src] = packing(src, ex, builds, env, out, arms)
@@ -535,7 +646,7 @@ def main():
                 arch=platform.machine(), os=platform.system(), isa=bench.X86_TARGET,
                 compiler=bench.output(env["XLLC"], "--version"), rust=bench.output("rustc", "--version"),
                 rustflags=env["RUSTFLAGS"], pvm_fusion=False, builds=builds, addresses=addresses,
-                excluded=[] if mode in PACKING_MODES else sorted(EXCLUDED),
+                excluded=[] if mode in FULL else sorted(EXCLUDED),
                 fixtures=fixtures, fixture=maps.digest(bench.FIXTURE))
     metadata(data)
     # Time only uninstrumented drivers. Each sample checks its result.
