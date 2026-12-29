@@ -108,7 +108,7 @@ class ComparisonTests(unittest.TestCase):
 
     def test_available_experiments(self):
         """Keep historical comparisons replayable without offering identical builds."""
-        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas"))
+        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "post-rw"))
         self.assertNotIn("Control uses", maps.summary(self.data))
         self.data["baseline"] = "directional dispatch with eager branch linking"
         self.assertIn("Control uses directional dispatch with eager branch linking.", maps.summary(self.data))
@@ -136,6 +136,36 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(arm=arm, source=source):
                 self.prepare(("default", "gas"), ((), ("-Dpvm_gas_push",)))
                 self.data["experiment"] = "gas"
+                self.data["builds"][arm][source]["compiler"]["xllc"] = [*flags, maps.FUSION]
+                with self.assertRaises(ValueError):
+                    maps.summary(self.data)
+
+    def test_post_rw_windows(self):
+        """Compare resident stores against default fusion across all three windows."""
+        self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)))
+        self.data["experiment"] = "post-rw"
+        text = maps.summary(self.data)
+        self.assertIn("default → post-rw", text)
+        self.assertEqual(len(self.calls), 264)
+        # Both Doom guests must follow the same balanced schedule.
+        for case in ("doom-init", "doom-tick"):
+            launches = [args[0].name for args in self.calls if args[-1] == case]
+            self.assertEqual(launches, ["default-guest", "post-rw-guest", "post-rw-guest", "default-guest"] * 3)
+        # Each window covers all 22 workloads.
+        for value in (1, 2, 3):
+            self.assertEqual(text.count(f"{value}.000 → {2 * value}.000 (2.000×)"), 22)
+
+    def test_post_rw_isolation(self):
+        """Require the resident store flag alone on the candidate."""
+        # Reject missing, combined and misplaced defines on both driver types.
+        for arm, source, flags in (
+            ("post-rw", "guest", []),
+            ("post-rw", "perf", ["-Dpvm_fusion_post_rw", "-Dpvm_fusion_store_stride"]),
+            ("default", "perf", ["-Dpvm_fusion_post_rw"]),
+        ):
+            with self.subTest(arm=arm, source=source):
+                self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)))
+                self.data["experiment"] = "post-rw"
                 self.data["builds"][arm][source]["compiler"]["xllc"] = [*flags, maps.FUSION]
                 with self.assertRaises(ValueError):
                     maps.summary(self.data)

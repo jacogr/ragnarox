@@ -5309,6 +5309,40 @@ define private %Target @thread.storepair.region.down(&ref %Thread ~t, %Target %p
 }
 }
 
+; Apply the decoded signed stride only after the store has committed.
+define private void @post.advance(&ref %Thread ~t, %Target %next, i64 %b, i64 %base, i64 %step) alwaysinline {
+	&cfg(define != "pvm_fusion_store_stride") { ~t/machine/regs[%b] = add i64 %base, %step }
+	&cfg(define = "pvm_fusion_store_stride") {
+		%suffix = zext i32 %next to i64
+		%stride = sext i32 ~t/table/hot[%suffix]/a2 to i64
+		~t/machine/regs[%b] = add i64 %base, %stride
+	}
+	&ret
+}
+
+&cfg(define = "pvm_fusion_post_rw") {
+; The writable region is resident from its base through the exclusive hi offset.
+; Leave cold pages, stack accesses and failed checks to the original handler.
+define private i1 @post.rw(&ref %Thread ~t, %Target %pos, i64 %width) alwaysinline {
+	%args = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%b = zext i32 %args[0]/a2 to i64
+	%base = ~t/machine/regs[%b]
+	%addr = zext i32 &(add i32 &(trunc i64 %base to i32), %args[0]/a3) to i64
+	%r = ~t/regions
+	%off = sub i64 %addr, %r[0]/rw/base
+	%hi = %r[0]/rw/hi
+	; An address below the base wraps to a large unsigned offset.
+	&try icmp ult i64 %off, %hi
+	; Require the entire field before deriving the backing pointer.
+	&try icmp ule i64 &(add i64 %off, %width), %hi
+	; Read the original value even when the data register is the base.
+	%a = zext i32 %args[0]/a1 to i64
+	@memory.store.field(&addr(%r[0]/rw/live[%off]), %width, ~t/machine/regs[%a])
+	call void @post.advance(ptr &addr(~t), i32 &(add i32 %pos, 1), i64 %b, i64 %base, i64 %width)
+	&ret true
+}
+}
+
 ; Use the scalar store and forward the original base to the full-width add.
 ; A failed store leaves the pointer and fault PC intact.
 define private %Target @post.commit(&ref %Thread ~t, %Target %pos, i64 %op, i1 %standard, i64 %step) alwaysinline {
@@ -5317,12 +5351,7 @@ define private %Target @post.commit(&ref %Thread ~t, %Target %pos, i64 %op, i1 %
 	%next = call i32 @thread.access(ptr &addr(~t), i32 %pos, i64 %op, i1 %standard)
 	; Propagate faults and panics before committing the increment.
 	&if icmp ne i32 %next, &(add i32 %pos, 1) { &ret %next }
-	&cfg(define != "pvm_fusion_store_stride") { ~t/machine/regs[%b] = add i64 %base, %step }
-	&cfg(define = "pvm_fusion_store_stride") {
-		%suffix = zext i32 %next to i64
-		%stride = sext i32 ~t/table/hot[%suffix]/a2 to i64
-		~t/machine/regs[%b] = add i64 %base, %stride
-	}
+	call void @post.advance(ptr &addr(~t), i32 %next, i64 %b, i64 %base, i64 %step)
 	&ret add i32 %pos, 2
 }
 
@@ -5335,9 +5364,30 @@ define private %Target @thread.post.byte.dynamic(&ref %Thread ~t, %Target %pos) 
 
 ; Advance the base after a successful 1-byte store on standard regions.
 define private %Target @thread.post.byte.region(&ref %Thread ~t, %Target %pos) align 16 {
+	&cfg(define = "pvm_fusion_post_rw") {
+		; Dispatch both slots only after a resident 1-byte write.
+		%hit = call i1 @post.rw(ptr &addr(~t), i32 %pos, i64 1)
+		&if %hit {
+			%go = musttail call i32 @thread.next(ptr &addr(~t), i32 &(add i32 %pos, 2))
+			ret i32 %go
+		}
+		%retry = musttail call i32 @thread.post.byte.region.slow(ptr &addr(~t), i32 %pos) noinline
+		ret i32 %retry
+	}
+	&cfg(define != "pvm_fusion_post_rw") {
+		%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 true, i64 1)
+		%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+		ret i32 %dispatched
+	}
+}
+
+&cfg(define = "pvm_fusion_post_rw") {
+; Preserve scalar residency checks, faults and paid retries on a miss.
+define private %Target @thread.post.byte.region.slow(&ref %Thread ~t, %Target %pos) align 16 {
 	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 120, i1 true, i64 1)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
 }
 
 ; Advance the base after a successful 2-byte store on dynamic pages.
@@ -5349,9 +5399,30 @@ define private %Target @thread.post.half.dynamic(&ref %Thread ~t, %Target %pos) 
 
 ; Advance the base after a successful 2-byte store on standard regions.
 define private %Target @thread.post.half.region(&ref %Thread ~t, %Target %pos) align 16 {
+	&cfg(define = "pvm_fusion_post_rw") {
+		; Dispatch both slots only after a resident 2-byte write.
+		%hit = call i1 @post.rw(ptr &addr(~t), i32 %pos, i64 2)
+		&if %hit {
+			%go = musttail call i32 @thread.next(ptr &addr(~t), i32 &(add i32 %pos, 2))
+			ret i32 %go
+		}
+		%retry = musttail call i32 @thread.post.half.region.slow(ptr &addr(~t), i32 %pos) noinline
+		ret i32 %retry
+	}
+	&cfg(define != "pvm_fusion_post_rw") {
+		%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 true, i64 2)
+		%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+		ret i32 %dispatched
+	}
+}
+
+&cfg(define = "pvm_fusion_post_rw") {
+; Preserve scalar residency checks, faults and paid retries on a miss.
+define private %Target @thread.post.half.region.slow(&ref %Thread ~t, %Target %pos) align 16 {
 	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 121, i1 true, i64 2)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
 }
 
 ; Advance the base after a successful 4-byte store on dynamic pages.
@@ -5363,9 +5434,30 @@ define private %Target @thread.post.word.dynamic(&ref %Thread ~t, %Target %pos) 
 
 ; Advance the base after a successful 4-byte store on standard regions.
 define private %Target @thread.post.word.region(&ref %Thread ~t, %Target %pos) align 16 {
+	&cfg(define = "pvm_fusion_post_rw") {
+		; Dispatch both slots only after a resident 4-byte write.
+		%hit = call i1 @post.rw(ptr &addr(~t), i32 %pos, i64 4)
+		&if %hit {
+			%go = musttail call i32 @thread.next(ptr &addr(~t), i32 &(add i32 %pos, 2))
+			ret i32 %go
+		}
+		%retry = musttail call i32 @thread.post.word.region.slow(ptr &addr(~t), i32 %pos) noinline
+		ret i32 %retry
+	}
+	&cfg(define != "pvm_fusion_post_rw") {
+		%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 true, i64 4)
+		%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+		ret i32 %dispatched
+	}
+}
+
+&cfg(define = "pvm_fusion_post_rw") {
+; Preserve scalar residency checks, faults and paid retries on a miss.
+define private %Target @thread.post.word.region.slow(&ref %Thread ~t, %Target %pos) align 16 {
 	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 122, i1 true, i64 4)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
 }
 
 ; Advance the base after a successful 8-byte store on dynamic pages.
@@ -5377,9 +5469,30 @@ define private %Target @thread.post.full.dynamic(&ref %Thread ~t, %Target %pos) 
 
 ; Advance the base after a successful 8-byte store on standard regions.
 define private %Target @thread.post.full.region(&ref %Thread ~t, %Target %pos) align 16 {
+	&cfg(define = "pvm_fusion_post_rw") {
+		; Dispatch both slots only after a resident 8-byte write.
+		%hit = call i1 @post.rw(ptr &addr(~t), i32 %pos, i64 8)
+		&if %hit {
+			%go = musttail call i32 @thread.next(ptr &addr(~t), i32 &(add i32 %pos, 2))
+			ret i32 %go
+		}
+		%retry = musttail call i32 @thread.post.full.region.slow(ptr &addr(~t), i32 %pos) noinline
+		ret i32 %retry
+	}
+	&cfg(define != "pvm_fusion_post_rw") {
+		%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 true, i64 8)
+		%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+		ret i32 %dispatched
+	}
+}
+
+&cfg(define = "pvm_fusion_post_rw") {
+; Preserve scalar residency checks, faults and paid retries on a miss.
+define private %Target @thread.post.full.region.slow(&ref %Thread ~t, %Target %pos) align 16 {
 	%successor = call i32 @post.commit(ptr &addr(~t), i32 %pos, i64 123, i1 true, i64 8)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
 }
 
 &cfg(define = "pvm_fusion_load_post") {

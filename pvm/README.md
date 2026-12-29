@@ -645,6 +645,15 @@ unchanged for retry at the paid store PC. Entering the add directly
 updates the live pointer without touching memory. A backend change
 rebinds the combined handler for the same width.
 
+With `-Dpvm_fusion`, the opt-in `-Dpvm_fusion_post_rw` handler writes
+directly when the whole field lies in the resident prefix of the
+standard writable data region. Cold data, stack writes and invalid
+addresses use the original checked store path. Dynamic pages keep
+their existing handler. With `-Dpvm_fusion_store_stride`, both paths
+apply the signed immediate after success, including zero and negative
+steps. The [manual post-rw comparison](../verification/pvm/PERFORMANCE.md#preparation-and-dispatch-comparisons)
+changes only the resident store path.
+
 [CORE-V CV32E40P, Table 23](https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html)
 describes post-increment stores. The PVM rule adapts the post-increment
 load in [Singh et al., MICRO 2022, Table I](https://webs.um.es/aros/papers/pdfs/ssingh-micro22.pdf#page=3)

@@ -1088,6 +1088,11 @@ define private i32 @store.width() {
 			~ram/regions = select i1 %standard, ptr &addr(~r), ptr null
 			%addr = select i1 %standard, i64 131072, i64 65536
 			%base = add i64 %addr, 4294967297
+			; Make every width hit the resident prefix with distinct prior bytes.
+			&if %standard {
+				%warm = &try @memory.store(~ram, %addr, 8, -1)
+				&try icmp uge i64 ~r/rw/hi, 8
+			}
 			~seed: %Machine = @machine.init(0, 1000)
 			~seed/regs[0] = 4294901760
 			~seed/regs[1] = %base
@@ -1105,6 +1110,45 @@ define private i32 @store.width() {
 		}
 		~row = add i8 ~row, 1
 	}
+}
+
+&test "a post-increment store crossing the writable guard leaves the paid pointer intact" {
+	%p = &try @program.validate(&s"\00\00\08\7B\12\00\95\11\08\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~r: %Regions = zeroinitializer
+	~r/ro/base = 65536
+	~r/rw/base = 131072
+	~r/rw/size = 4096
+	~r/stack/base = 262144
+	~pool: [4096 x i8]
+	&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+	~ram: %Memory = zeroinitializer
+	~ram/regions = &addr(~r)
+	%warm = &try @memory.store(~ram, 135160, 8, -1)
+	&try icmp eq i64 ~r/rw/hi, 4096
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[0] = 4294901760
+	~m/regs[1] = 135161
+	~m/regs[2] = 123
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 135168
+	&try icmp eq i64 %fault/pc, 0
+	&try icmp eq i1 ~m/charged, true
+	&try icmp eq i64 ~m/regs[1], 135161
+	~v: i64 = 0
+	%before = &try @memory.load(~ram, 135160, 8, ~v)
+	&try icmp eq i64 ~v, -1
+	; Retry at the last complete field using live registers and no more gas.
+	~m/regs[1] = 135160
+	~m/regs[2] = 456
+	~m/gas = 0
+	%done = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %done/reason, &Reason::Halt
+	&try icmp eq i64 ~m/regs[1], 135168
+	%after = &try @memory.load(~ram, 135160, 8, ~v)
+	&try icmp eq i64 ~v, 456
 }
 
 &test "a store stride requires a full-width self-add of its base" {
@@ -1140,6 +1184,25 @@ define private i32 @store.width() {
 		%oracle = @interpreter.run(%p, ~expected, ~ram)
 		&try icmp eq i8 %oracle/reason, %exit/reason
 		&try icmp eq i64 ~run/regs[1], ~expected/regs[1]
+		; Repeat each step on a resident region, including zero and negative strides.
+		~r: %Regions = zeroinitializer
+		~r/ro/base = 65536
+		~r/rw/base = 131072
+		~r/rw/size = 4096
+		~r/stack/base = 262144
+		~pool: [4096 x i8]
+		&try @regions.reset(~r, &(@slice.from(&addr(~pool[0]), 4096)))
+		~ram/regions = &addr(~r)
+		%warm = &try @memory.store(~ram, 131072, 8, 0)
+		~run = ~m
+		~run/regs[1] = 131072
+		~expected = ~run
+		%resident = @prepared.run(~s[0], ~run, ~ram)
+		%checked = @interpreter.run(%p, ~expected, ~ram)
+		&try icmp eq i8 %resident/reason, &Reason::Halt
+		&try icmp eq i8 %checked/reason, %resident/reason
+		&try icmp eq i64 ~run/regs[1], ~expected/regs[1]
+		~ram/regions = null
 		~i = add i64 ~i, 1
 	}
 }
