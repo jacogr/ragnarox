@@ -56,13 +56,19 @@ def build(arm, source, example, env, out, defines):
     args = [bench.HERE / f"{source}.xlls", *imports, "-O3", *defines]
     subprocess.run([compiler, "test", *args], env=env, check=True)
     subprocess.run([compiler, "build", *args, "--emit=obj", "-o", obj], env=env, check=True)
-    features = ["--features", "polkavm-linker"] if source == "guest" else []
+    link(dest, example, env, out)
+    return dict(compiler=json.loads(dest.with_suffix(".json").read_text()),
+                object=digest(obj), binary=digest(dest))
+
+
+def link(dest, example, env, out):
+    """Relink the checked driver against exactly one bridge object."""
+    obj = dest.with_suffix(".o").resolve()
+    features = ["--features", "polkavm-linker"] if example == "guests" else []
     subprocess.run(["cargo", "build", "--release", "--locked", "--example", example, *features,
                     "--manifest-path", bench.HERE / "reference/Cargo.toml"],
                    env=dict(env, PVM_BRIDGE=str(obj)), check=True)
     shutil.copy2(out / "target/release/examples" / example, dest)
-    return dict(compiler=json.loads(dest.with_suffix(".json").read_text()),
-                object=digest(obj), binary=digest(dest))
 
 
 def check_builds(builds, variants, fused):
@@ -88,11 +94,15 @@ def check_builds(builds, variants, fused):
 
 def series(source, cases, folder, out, pair):
     """Time adjacent pairs, reversing which implementation launches first each round."""
-    rounds, order = [], []
-    # Give each variant three first launches without separating a case pair.
-    for i in range(bench.ROUNDS):
-        arms = list(pair if i % 2 == 0 else pair[::-1])
-        order.append(arms)
+    order = [list(pair), list(reversed(pair))] * (bench.ROUNDS // 2)
+    return ordered_series(source, cases, folder, out, order)
+
+
+def ordered_series(source, cases, folder, out, order):
+    """Launch a fresh checked process per arm and case in the specified order."""
+    rounds = []
+    # Keep every case together within each round.
+    for arms in order:
         row = {arm: {} for arm in arms}
         for case in cases:
             for arm in arms:
@@ -149,6 +159,20 @@ def summary(data):
     return "\n".join(lines) + "\n"
 
 
+def prepare_inputs(out, cargo, control):
+    """Share one checked set of guest snapshots and synthetic inputs across all arms."""
+    folder = out / "guests"
+    guests.prepare(folder, cargo, POLKAVM)
+    paths = {case: folder / f"{case}.fixture" for case in guests.CASES}
+    # Require the untimed preparation process to recreate every snapshot.
+    for path in paths.values():
+        path.unlink(missing_ok=True)
+    subprocess.run([(out / f"{control}-guest").resolve(), "prepare"], cwd=folder, check=True, timeout=3300)
+    fixtures = {case: digest(path) for case, path in paths.items()}
+    cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
+    return folder, paths, fixtures, cases
+
+
 def main():
     """Generate one checked fixture set for both builds and preserve its identity."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -188,15 +212,7 @@ def main():
     builds = {arm: {s: build(arm, s, e, env, out, defines) for s, e in DRIVERS}
               for arm, defines in variants.items()}
     check_builds(builds, variants, fused)
-    folder = out / "guests"
-    guests.prepare(folder, cargo, POLKAVM)
-    paths = {case: folder / f"{case}.fixture" for case in guests.CASES}
-    # Require the untimed preparation process to recreate every snapshot.
-    for path in paths.values():
-        path.unlink(missing_ok=True)
-    subprocess.run([(out / f"{pair[0]}-guest").resolve(), "prepare"], cwd=folder, check=True, timeout=3300)
-    fixtures = {case: digest(path) for case, path in paths.items()}
-    cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
+    folder, paths, fixtures, cases = prepare_inputs(out, cargo, pair[0])
     data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, experiment=experiment,
                 pvm_fusion=fused, baseline="directional dispatch with eager branch linking "
                 + ("and fusion" if fused else "without fusion"),
