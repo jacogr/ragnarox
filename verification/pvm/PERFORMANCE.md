@@ -474,7 +474,7 @@ hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
 ## Dispatch placement
 
 Run **Compare PVM dispatch placement** manually on master for native Linux
-x86-64-v3. All three modes use four Ragnaröx builds at `-O3` with fusion off.
+x86-64-v3. All four modes use four Ragnaröx builds at `-O3` with fusion off.
 The default `placement` mode compares the following arms.
 
 | Arm | Change from default |
@@ -531,7 +531,7 @@ Compare with `padded` for the effect of shifting the jump and executing
 the leading NOPs. Compare with `default` for the overall effect including
 code growth. The `pvm-alignment` artifact records each site's addresses
 and padding split in `results.json` and totals in `summary.md`. Replay
-checks the target, build identities, layout and schedule in all three modes.
+checks the target, build identities, layout and schedule in all four modes.
 
 ### Direct handler packing
 
@@ -558,3 +558,19 @@ before ASLR, successor symbols, spans, instruction sizes and hashes, and
 padding counts. Replay validates the layout and the same eight balanced
 rounds over 22 workloads. The report includes all six paired comparisons
 for each of the three timing windows.
+
+### Direct handler slots
+
+Select `slots` or run `python3 verification/pvm/placement.py --mode slots`
+on the same host. The checked and compact direct builds stay unchanged.
+For each of the 82 direct handlers, `slot32` and `slot64` round its
+instruction size up to a multiple of 32 or 64 bytes respectively. A
+70-byte body with an 80-byte span needs 16 extra bytes for a 96-byte
+slot or 48 extra bytes for a 128-byte slot. The existing alignment gap
+counts toward the slot.
+
+Both variants use the packing experiment's unexecuted trailing NOPs and
+retain the original 16-byte entry alignment. The driver adds no alignment directive
+for the entry or jump. The same linked instruction checks,
+eight rounds, 22 workloads and three windows apply. Replay checks each
+span against the original direct body size in the `pvm-slots` artifact.
