@@ -103,14 +103,14 @@ def validate_protocol(data):
         raise ValueError("unexpected benchmark schema or windows")
 
 
-def validate(group):
+def validate(group, participants=ENGINES):
     """Reject partial, mixed or unbalanced series before rendering a comparison."""
     cases = group["cases"]
     # Every workload contributes exactly one series per round.
     if len(cases) != 11 or len(set(cases)) != 11 or len(group["rounds"]) != ROUNDS:
         raise ValueError("incomplete benchmark group")
     # Balance which engine launches first.
-    if group["order"] != [list(ENGINES), list(reversed(ENGINES))] * (ROUNDS // 2):
+    if group["order"] != [list(participants), list(reversed(participants))] * (ROUNDS // 2):
         raise ValueError("unexpected engine order")
     for record, engines in zip(group["rounds"], group["order"], strict=True):
         # Cross-check the insertion order captured by the launcher against the schedule.

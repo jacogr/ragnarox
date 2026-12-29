@@ -105,11 +105,20 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 %Dispatch = &enum i32 { Exit = 4294967295 }
 ; A handler receives the invocation frame and its own index.
 %Handler = &alias ptr(%Target (&ref %Thread, %Target))
+; A prepared owner lends chunk flags only to the lazy offset map.
+&cfg(define = "pvm_lazy_map") {
+%MapChunks = &alias [1024 x i8]
+%MapView = &alias ptr(i8)
+}
+&cfg(define != "pvm_lazy_map") {
+%MapChunks = &alias [0 x i8]
+%MapView = &alias [0 x i8]
+}
 %Table = &struct {
 	valid: ptr(i64), slots: ptr(%DecodedSlot), hot: ptr(%Args),
 	offsets: ptr(i32), mapped: ptr(i1), fallback: ptr(i1),
 	used: i64, handlers: ptr(%Handler), entries: ptr(%CellInfo),
-	standard: ptr(i1)
+	standard: ptr(i1), chunks: %MapView
 }
 ; Keep the live register file at the frame base for indexed access.
 %Thread = &struct {
@@ -124,7 +133,7 @@ define private i1 @charge(&const %Program ~program, &ref %Machine ~m, &ref %Bloc
 	program: %Program, prices: %BlockPrices,
 	offsets: [524288 x i32], workspace: %Slice(i32),
 	used: i64, cells: [131071 x %Args], handlers: [131071 x %Handler], entries: [131071 x %CellInfo],
-	standard: i1, mapped: i1, fallback: i1
+	standard: i1, mapped: i1, fallback: i1, chunks: %MapChunks
 }
 
 ; Forget all published offsets and external storage without reading old state.
@@ -158,6 +167,7 @@ define i1 @prepared.init.with_map(&ref %Prepared ~owner, %Program %program, %Sli
 define internal %Table @prepared.table(&ref %Prepared ~owner) {
 	~view: %Table = zeroinitializer
 	~view/mapped = &addr(~owner/mapped)
+	&cfg(define = "pvm_lazy_map") { ~view/chunks = &addr(~owner/chunks[0]) }
 	~view/fallback = &addr(~owner/fallback)
 	~view/offsets = ~owner/workspace/data
 	; The inline map also reserves one word past the last code byte.
@@ -2672,6 +2682,52 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 }
 }
 
+&cfg(define = "pvm_lazy_map") {
+; Each flag covers 1024 offsets. The last flag also covers any excess
+; in a caller-supplied workspace larger than the normal four MiB.
+define private i64 @map.chunk(i64 %pc) {
+	%index = lshr i64 %pc, 10
+	&ret select i1 &(icmp ult i64 %index, 1023), i64 %index, i64 1023
+}
+
+; Clear a whole chunk before its first publication. A block can span
+; chunks, and the final one must stay inside the borrowed prefix.
+define private void @map.cover(&ref %Table ~table, i64 %start, i64 %last, i64 %len) {
+	; A rebind invalidates all chunks without touching their stale words.
+	&if icmp eq i1 ~table/mapped[0], false {
+		%count = add i64 &(@map.chunk(&(sub i64 %len, 1))), 1
+		call void @llvm.memset.p0.i64(ptr ~table/chunks, i8 0, i64 %count, i1 false)
+		~table/offsets[%len] = 0
+		~table/mapped[0] = true
+	}
+	~chunk: i64 = @map.chunk(%start)
+	%end = @map.chunk(%last)
+	; Cover intermediate chunks even when they contain only omitted markers.
+	&while icmp ule i64 ~chunk, %end {
+		; Previously published offsets must survive another block in this chunk.
+		&if icmp eq i8 ~table/chunks[~chunk], 0 {
+			%base = shl i64 ~chunk, 10
+			%remaining = sub i64 %len, %base
+			%clip = or i1 &(icmp ult i64 %remaining, 1024), &(icmp eq i64 ~chunk, 1023)
+			%words = select i1 %clip, i64 %remaining, i64 1024
+			%bytes = shl i64 %words, 2
+			call void @llvm.memset.p0.i64(ptr &addr(~table/offsets[%base]), i8 0, i64 %bytes, i1 false)
+			~table/chunks[~chunk] = 1
+		}
+		~chunk = add i64 ~chunk, 1
+	}
+	&ret
+}
+}
+
+; Never inspect uninitialized or stale words in an untouched chunk.
+define private i32 @map.read(&const %Table ~table, i64 %pc) {
+	&cfg(define = "pvm_lazy_map") {
+		&if icmp eq i8 ~table/chunks[&(@map.chunk(%pc))], 0 { &ret 0 }
+	}
+	&ret ~table/offsets[%pc]
+}
+
 ; Prepare a validated block start. No map word is visible before the
 ; complete block fits, including when a later smaller reservation succeeds.
 define private i1 @thread.prepare(&const %Program ~p, i64 %start, &ref %Table ~table) {
@@ -2709,11 +2765,18 @@ define private i1 @thread.prepare(&const %Program ~p, i64 %start, &ref %Table ~t
 	%origin = trunc i64 %start to i32
 	~table/hot[%header] = @args.words(%origin, %cost, 0, 0)
 	~table/entries[%header]/pc = trunc i64 %start to i32
-	; Initialize exactly code_len + 1 words on the first successful insertion.
-	&if icmp eq i1 ~table/mapped[0], false {
-		%bytes = shl i64 &(add i64 ~p/frame/code/len, 1), 2
-		call void @llvm.memset.p0.i64(ptr ~table/offsets, i8 0, i64 %bytes, i1 false)
-		~table/mapped[0] = true
+	&cfg(define = "pvm_lazy_map") {
+		; Include omitted markers before the last emitted instruction.
+		%last_pc = zext i32 ~table/entries[&(sub i64 ~cell, 1)]/pc to i64
+		@map.cover(~table, %start, %last_pc, ~p/frame/code/len)
+	}
+	&cfg(define != "pvm_lazy_map") {
+		; Initialize exactly code_len + 1 words on the first successful insertion.
+		&if icmp eq i1 ~table/mapped[0], false {
+			%bytes = shl i64 &(add i64 ~p/frame/code/len, 1), 2
+			call void @llvm.memset.p0.i64(ptr ~table/offsets, i8 0, i64 %bytes, i1 false)
+			~table/mapped[0] = true
+		}
 	}
 	~i: i64 = %first
 	~cursor: i64 = %start
@@ -2748,7 +2811,7 @@ define private ?i32 @thread.fetch(&const %Program ~p, i64 %pc, &ref %Table ~tabl
 	&if icmp eq ptr ~table/offsets, null { &ret(none) }
 	; No word belongs to this binding until the first block is published.
 	&if ~table/mapped[0] {
-		%word = ~table/offsets[%pc]
+		%word = @map.read(~table, %pc)
 		; Subtract the empty encoding bias before testing the legal bit.
 		&if icmp ne i32 %word, 0 { &ret sub i32 %word, 1 }
 	}
@@ -2764,7 +2827,7 @@ define private ?i32 @thread.fetch(&const %Program ~p, i64 %pc, &ref %Table ~tabl
 define private ?%Target @thread.target(&const %Program ~p, i64 %pc, &ref %Table ~table) {
 	; A live transfer always originates in a published block.
 	&if icmp uge i64 %pc, ~p/frame/code/len { &ret(none) }
-	%word = ~table/offsets[%pc]
+	%word = @map.read(~table, %pc)
 	; Resolve an existing destination only when its legal bit is set.
 	&if icmp ne i32 %word, 0 {
 		%tagged = sub i32 %word, 1

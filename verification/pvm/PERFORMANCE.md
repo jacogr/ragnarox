@@ -414,3 +414,24 @@ the phase that performs it. Minor faults count process-wide events,
 including code, data and probe activity. They do not measure bytes or
 establish how much time was spent handling faults. The probes add overhead,
 so compare first and fresh calls within each engine.
+
+## Offset map comparison
+
+Run **Compare PVM offset maps** manually on master for native x86-64.
+For a local comparison, run `make setup` then
+`python3 verification/pvm/lazy_map.py` from a clean checkout.
+Both variants use the current Ragnaröx interpreter with default fusion,
+tail dispatch and `-O3`. Only the candidate adds `-Dpvm_lazy_map`.
+The ordinary benchmark and production defaults stay unchanged.
+
+The driver generates checked guest fixtures once. For each of the 22
+workloads, it launches the two variants in adjacent independent processes
+and alternates their order across six rounds. Each process uses the same
+14 checked calls and three windows as the ordinary benchmark. Each ratio
+divides the lazy median by the default median before rounding. The
+geometric mean weights each workload equally, including sub-microsecond
+calls where clock resolution can have a large effect.
+
+The artifact includes `summary.md` and `results.json` with the process
+order, raw clocks, fixture hashes, compiler arguments and executable
+hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.

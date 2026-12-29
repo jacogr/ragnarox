@@ -559,8 +559,16 @@ machine, memory and callback buffers. The component never allocates or
 frees the slice. The owner stores no pointers into itself.
 
 Binding resets the arena cursor and two-entry price FIFO.
-The first complete block clears exactly the active map prefix before
-publication. A zero word means absent. Subtract one from a nonzero word
+By default the first complete block clears exactly the active map prefix
+before publication. The experimental `-Dpvm_lazy_map` build clears the
+reserved end word and resets one flag per active chunk at that point.
+Each complete block clears any untouched chunks it spans before publishing
+its offsets. An untouched chunk may contain stale words. Lookups treat it
+as empty until cleared. Each chunk holds 1,024 words, except that the
+last of the 1,024 flags covers the entire remaining prefix of larger
+external loans, starting at PC 1,047,552.
+
+A zero word means absent. Subtract one from a nonzero word
 to recover the legal jump bit (bit 31) and stable index (bits 0–30).
 A block start names its debit handler. An interior PC names the next
 operation at or after that PC.
