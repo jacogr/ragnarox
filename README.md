@@ -62,7 +62,8 @@ execution budget. CI publishes one report per architecture on ARM64 and x86-64.
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The PVM uses
 `-I rx-pvm=pvm` and depends on the codecs. Both use xllc-lib through
-`-I lib=vendor/xllc-lib/lib`. For libc imports such as `<string.h>`, use
+`-I lib=vendor/xllc-lib/lib` and LLVM intrinsics through
+`-I llvm=vendor/xllc-bindings/bindings/llvm`. For libc imports such as `<string.h>`, use
 `-I vendor/xllc-bindings/bindings/libc`. See the [codec guide](codecs/README.md) and
 [PVM framing guide](pvm/README.md) for standalone examples.
 

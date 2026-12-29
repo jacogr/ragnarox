@@ -36,6 +36,7 @@ def build(compiler, out):
     obj = out.resolve() / "perf.o"
     subprocess.run([compiler, "build", HERE / "perf.xlls", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                    "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                     "--emit=obj", "-O3", "-o", obj], check=True)
     env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(out.parent.resolve() / "cargo-home"),
                CARGO_TARGET_DIR=str(out.resolve() / "target"))
@@ -262,6 +263,7 @@ def measure_suite(out, compiler, isa, optimization):
     for source in ("perf.xlls", "guest.xlls"):
         subprocess.run([compiler, "test", HERE / source, "-I", "rx-pvm=pvm",
                         "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                        "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                         "-I", "vendor/xllc-bindings/bindings/libc", "-O3"], check=True)
     binary = build(compiler, out)
     data.update(series(binary, cases))

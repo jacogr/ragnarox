@@ -81,6 +81,9 @@ def stage(folder, arm, revision):
         # Only the frozen sources dispatch through a loop. Label their report
         # without altering compiler arguments or either measurement driver.
         replace(here / "bench.py", 'dispatch="musttail"', 'dispatch="shared loop"')
+        # The frozen core declares memcpy with a mutable source. Use its own
+        # signatures in the disposable bridge to avoid conflicting declarations.
+        replace(here / "perf.xlls", "&import <llvm:memory>", "&import <rx-pvm:regions>")
         # Restore both the import and call in each disposable bridge.
         for stem, _ in BRIDGES:
             replace(here / f"{stem}.xlls", "@host.prepared", "@host.prepared.gas", 2)
@@ -176,6 +179,7 @@ def diagnose(folder, data):
         obj = folder / f"{stem}-probe.o"
         subprocess.run([here / "bench_compiler.py", "build", here / f"{stem}.xlls",
                         "-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                        "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                         "-I", "vendor/xllc-bindings/bindings/libc", "--emit=obj", "-O3", "-o", obj],
                        cwd=folder, env=env, check=True)
         args = ["cargo", "build", "--release", "--locked", "--example", example,

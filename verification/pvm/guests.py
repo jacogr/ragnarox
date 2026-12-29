@@ -91,6 +91,7 @@ def build(compiler, here, out, revision):
     folder = out / "guests"
     subprocess.run([compiler, "build", here / "guest.xlls", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+                    "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                     "-I", "vendor/xllc-bindings/bindings/libc", "--emit=obj", "-O2", "-o", obj], check=True)
     env = dict(os.environ, PVM_BRIDGE=str(obj), CARGO_HOME=str(cargo),
                CARGO_TARGET_DIR=str(out.resolve() / "target"))

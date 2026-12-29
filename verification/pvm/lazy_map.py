@@ -32,7 +32,8 @@ def build(arm, source, example, env):
     dest = OUT / f"{arm}-{source}"
     obj = dest.with_suffix(".o").resolve()
     defines = [FLAG] if arm == "lazy" else []
-    imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
+    imports = ["-I", "rx-pvm=pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+               "-I", "llvm=vendor/xllc-bindings/bindings/llvm"]
     # The guest harness needs the bindings for its memory checks.
     if source == "guest":
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])

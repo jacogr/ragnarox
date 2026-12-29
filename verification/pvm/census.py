@@ -58,7 +58,8 @@ def build(tmp, example):
     loop = "for sample in 0..13" if example == "guests" else "for sample in 0..calls"
     text = replace(path.read_text(), loop, "for sample in 0..1")
     source = "perf"
-    imports = ["-I", f"rx-pvm={tmp}/pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib"]
+    imports = ["-I", f"rx-pvm={tmp}/pvm", "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
+               "-I", "llvm=vendor/xllc-bindings/bindings/llvm"]
     features = []
     # The compiled suite checks both engines and includes independent RV64 tests.
     if example == "guests":
