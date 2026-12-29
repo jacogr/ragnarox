@@ -2,10 +2,15 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Local tiny-profile state verification. Borrow one complete value per call.
-&import <lib:slice> { @slice.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:keccak> { @keccak.256 }
+&import <rx-merkle:node> { %Digest }
+&import <rx-merkle:balanced> { @balanced.root }
+&import <rx-types:stateoutput> { %AccOutput, @state.outputs.read, @state.outputs.write, @state.output.stage }
 &import <lib:reader> { %Reader, @reader.from, @reader.empty }
 &import <lib:writer> { %Writer, @writer.from, @writer.full }
-&import <rx-merkle:mmr> { %Peak }
+&import <rx-merkle:mmr> { %Peak, @mmr.append, @mmr.superpeak }
 &import <rx-types:statehistory> { %RecentBlock, @state.history.read, @state.history.write }
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:statekey> { %StateKey, @state.key.component }
@@ -52,8 +57,105 @@ define i1 @rx_roundtrip(i8 %index, ptr(&const i8) %input, i64 %length, ptr(i8) %
 			&try @state.history.write(~w, %tiny, %history, @slice.from(%stage, %length))
 		; An invalid history must fail the snapshot comparison.
 		} &else { &ret false }
+	; The pinned output logs contain zero through four service results.
+	} &else &if icmp eq i8 %index, 16 {
+		~items: [4 x %AccOutput]
+		; Retain the supplied order through the complete write.
+		&if %log = @state.outputs.read(~r, @slice.from(&addr(~items[0]), 4)) {
+			%results = @slice.from<&const %AccOutput>(%log/data, %log/len)
+			&try @state.outputs.write(~w, %results, @slice.from(%stage, %length))
+		; A malformed count or partial output invalidates the log.
+		} &else { &ret false }
 	; Unsupported chapters cannot count as checked.
 	} &else { &ret false }
 	&try @reader.empty(~r)
 	&ret @writer.full(~w)
+}
+
+; Re-encode every supplied output as a leaf, then append its balanced root
+; to the decoded pre-state belt. The pinned panel has at most four outputs.
+define private i1 @append.outputs(%Slice(%Peak) %slots, &ref i64 ~length, %Slice(%AccOutput) %outputs) {
+	~rows: [4 x [36 x i8]]
+	~leaves: [4 x %Bytes]
+	~i: i64 = 0
+	; Sequence order is significant even when service identifiers decrease.
+	&while icmp ult i64 ~i, %outputs/len {
+		~leaf: %Writer = @writer.from(&(@slice.from(&addr(~rows[~i][0]), 36)))
+		&try @state.output.stage(~leaf, %outputs/data[~i])
+		&try @writer.full(~leaf)
+		~leaves[~i] = @slice.from<&const i8>(&addr(~rows[~i][0]), 36)
+		~i = add i64 ~i, 1
+	}
+	~work: [77 x i8]
+	~root: %Digest
+	%items = @slice.from<&const %Bytes>(&addr(~leaves[0]), %outputs/len)
+	&try @balanced.root(%items, @keccak.256, @slice.from(&addr(~work[0]), 77), ~root)
+	&ret @mmr.append(%slots, ~length, ~root, @keccak.256)
+}
+
+; Compare every height, ignoring unused digest storage only in absent slots.
+define private i1 @same.belt(%Slice(&const %Peak) %actual, %Slice(%Peak) %expected) {
+	&try icmp eq i64 %actual/len, %expected/len
+	~i: i64 = 0
+	; Comparing just the overall superpeak would lose empty height positions.
+	&while icmp ult i64 ~i, %actual/len {
+		&try icmp eq i1 %actual/data[~i]/present, %expected/data[~i]/present
+		; Compare the full digest even for a present all-zero peak.
+		&if %actual/data[~i]/present {
+			%a = @slice.from<&const i8>(&addr(%actual/data[~i]/digest[0]), 32)
+			%b = @slice.from<&const i8>(&addr(%expected/data[~i]/digest[0]), 32)
+			&try @str.equal(%a, %b)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Nonnegative results count supplied outputs. Negative values identify
+; the first failed comparison, with absence reserved for invalid inputs.
+define private ?i32 @check.history(%Bytes %prior, %Bytes %next, %Bytes %log) {
+	~a: %Reader = @reader.from(%prior)
+	~b: %Reader = @reader.from(%next)
+	~c: %Reader = @reader.from(%log)
+	~old: [8 x %RecentBlock]
+	~new: [8 x %RecentBlock]
+	~left: [8 x %Peak]
+	~right: [8 x %Peak]
+	~items: [4 x %AccOutput]
+	%slots = @slice.from(&addr(~left[0]), 8)
+	%pre = &try @state.history.read(~a, @config.tiny(), @slice.from(&addr(~old[0]), 8), %slots)
+	%post = &try @state.history.read(~b, @config.tiny(), @slice.from(&addr(~new[0]), 8), @slice.from(&addr(~right[0]), 8))
+	%outputs = &try @state.outputs.read(~c, @slice.from(&addr(~items[0]), 4))
+	; All three dictionary values must contain exactly one complete field.
+	&if !@reader.empty(~a) { &ret(none) }
+	; A suffix in the expected history could hide a second belt.
+	&if !@reader.empty(~b) { &ret(none) }
+	; Every supplied output must be included in the Merkle root.
+	&if !@reader.empty(~c) { &ret(none) }
+	~length: i64 = %pre/peaks/len
+	; Never compare a partially updated range.
+	&if !@append.outputs(%slots, ~length, %outputs) { &ret(none) }
+	%actual = @slice.from<&const %Peak>(&addr(~left[0]), ~length)
+	; Report belt mismatches separately from the newest block commitment.
+	&if !@same.belt(%actual, %post/peaks) { &ret -2 }
+	; Every numbered step must have a newest history record.
+	&if icmp eq i64 %post/blocks/len, 0 { &ret -3 }
+	~peak: %Digest
+	; A successful fold supplies all bytes of the expected commitment.
+	&if !@mmr.superpeak(%actual, ~peak) { &ret(none) }
+	%last = sub i64 %post/blocks/len, 1
+	%computed = @slice.from<&const i8>(&addr(~peak[0]), 32)
+	; Use the supplied block's superpeak field independently of its belt.
+	&if !@str.equal(%computed, %post/blocks/data[%last]/superpeak/bytes) { &ret -4 }
+	&ret trunc i64 %outputs/len to i32
+}
+
+; Keep native optional representations behind a plain signed result.
+define i32 @rx_history(ptr(&const i8) %prior, i64 %a, ptr(&const i8) %next, i64 %b, ptr(&const i8) %log, i64 %c) {
+	%pre = @slice.from<&const i8>(%prior, %a)
+	%post = @slice.from<&const i8>(%next, %b)
+	%outputs = @slice.from<&const i8>(%log, %c)
+	; Preserve distinct comparison failures from the typed checker.
+	&if %status = @check.history(%pre, %post, %outputs) { &ret %status }
+	&ret -1
 }

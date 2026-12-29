@@ -24,10 +24,30 @@ On master, after extracting all eight tiny families, run
 python3 -B verification/state/roundtrip.py build/trace-source --all
 ```
 
-Both commands derive C(1), C(2) and C(3) keys, require the entries to be present
-and check that the [authorization and history codecs](../../types/STATE.md) consume
+Both commands derive C(1), C(2), C(3) and C(16) keys, require the entries to be present
+and check that the [state codecs](../../types/STATE.md) consume
 each supplied value and reproduce every byte. The wider check visits all
 eight genesis states and the pre-state and post-state of each of 1,000
-steps. Repeated entries count once per snapshot. This covers these three
+steps. Repeated entries count once per snapshot. This covers these four
 tiny state chapters only. Full configuration, other chapters and block
 execution remain outside the check.
+
+## History commitments
+
+For every numbered step, the wider runner starts with the pre-state
+C(3) belt. It encodes the supplied post-state C(16) outputs as 36-byte
+leaves in their original order, computes the well-balanced Keccak-256
+root and appends it with Keccak-256. It compares all resulting heights,
+presence tags and digests against the post-state belt. It separately
+checks the folded superpeak against the newest block in post-state C(3).
+
+The runner reports nonempty logs separately. The pinned panel needs at
+most eight peak slots and four outputs. These are local fixture limits.
+The field codecs accept caller-supplied capacity. Exceeding capacity
+fails verification. The checker uses supplied accumulation results and
+does not run service code.
+
+Run the separate generated checks with
+`python3 -B -m unittest discover -s verification/state` after setup.
+They exercise empty logs, reversed output order, missing peaks, altered
+superpeaks and trailing data.

@@ -82,3 +82,21 @@ follows the blocks and preserves every optional peak position.
 
 The field codec checks shape and ordering. Comparing entries across
 blocks requires separate checks of the supplied history and output log.
+
+## Accumulation outputs
+
+C(16) in `<rx-types:stateoutput>` encodes a natural count followed by
+`%AccOutput` tuples in supplied sequence order. Each tuple has a four-byte
+little-endian service identifier and a 32-byte output hash. Empty logs
+encode as a single zero count.
+
+- `@state.outputs.read(reader, slots)` borrows caller slots and the
+  hash bytes in the original input. Supply disjoint slots for every
+  tuple and retain both buffers while using the result. A failed read
+  preserves the cursor and can modify slots.
+- `@state.outputs.write(writer, items, scratch)` requires disjoint
+  scratch for the complete encoding. The input and destination may
+  overlap. Failure preserves the destination and cursor.
+- `@state.output.stage(stage, item)` encodes a single 36-byte leaf
+  into separate temporary storage without a count. Discard the stage
+  on failure because it can contain a partial tuple.
