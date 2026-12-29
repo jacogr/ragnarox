@@ -303,3 +303,26 @@ in a disposable block writer.
 Author indices are unsigned two-byte fields. Checking active membership,
 marker timing and contents, signatures and commitments requires separate
 protocol validation.
+
+## Ticket and preimage extrinsics
+
+`<rx-types:submissions>` follows [Appendix C](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L142-L154).
+`@submissions.read(reader, config)` yields `%Submissions`. The unprefixed
+`entries` view contains whole 785-byte records for `@submission.read`.
+`@submissions.write(writer, config, submissions, scratch)` emits the count
+and those records. Both enforce the profile's per-block maximum. Checking
+the submission window, individual entry indices, proofs and order by implied
+ticket identifier requires state or cryptographic operations.
+
+`@preimages.read(reader, slots)` populates a caller slice of `%Preimage`
+pairs. `@preimages.write(writer, items, scratch)` emits the sequence.
+[Preimage constraints](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/accumulation.tex#L470-L475)
+allow 256 pairs and 33,554,432 data bytes in total. Order is strictly
+increasing by unsigned service ID and then unsigned lexicographic data.
+Checking whether the service requested the data requires prior state.
+
+Read views borrow unchanged, live input and any populated slots. Keep
+slots disjoint from input and writable scratch disjoint from all sources
+and destination. Failure preserves cursor and destination and returns
+`none` or `false`. Slots and scratch may be partially populated. Use
+`.stage` variants only with disposable writers.

@@ -1,0 +1,117 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 142–154, accumulation.tex
+; lines 470–475 and safrole.tex eq:enforceticketlimit.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.read.variable, @bytes.write.fixed, @bytes.write.variable }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:primitive> { %ServiceId, @service.read, @service.write }
+&import <rx-types:config> { %Config }
+
+%Submissions = &struct { entries: %Bytes }
+%Preimage = &struct { service: %ServiceId, data: %Bytes }
+
+; Every 785-byte record has a wire interpretation. Proof checks require state.
+define ?%Submissions @submissions.read(&ref %Reader ~r, %Config %config) {
+	~trial: %Reader = ~r
+	%count = &try @tag.read(~trial, &(zext i32 %config/maxTickets to i64))
+	; A u32 count times the fixed entry width always fits u64.
+	~items: %Submissions = zeroinitializer
+	~items/entries = &try @bytes.read.fixed(~trial, &(mul i64 %count, 785))
+	~r = ~trial
+	&ret ~items
+}
+
+; Emit an element count, then the flat entry and proof pairs.
+define i1 @submissions.stage(&ref %Writer ~stage, %Config %config, %Submissions %items) {
+	&try icmp eq i64 &(urem i64 %items/entries/len, 785), 0
+	&try @tag.write(~stage, &(zext i32 %config/maxTickets to i64), &(udiv i64 %items/entries/len, 785))
+	&ret @bytes.write.fixed(~stage, %items/entries/len, %items/entries)
+}
+
+; Commit the entire sequence from disjoint scratch.
+define i1 @submissions.write(&ref %Writer ~w, %Config %config, %Submissions %items, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	&try @submissions.stage(~stage, %config, %items)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; Compare service IDs numerically, then data lexicographically as unsigned bytes.
+define private i1 @preimage.less(%Preimage %left, %Preimage %right) {
+	; Different service indices decide the order without reading either blob.
+	&if icmp ne i32 %left/service/value, %right/service/value {
+		&ret icmp ult i32 %left/service/value, %right/service/value
+	}
+	~i: i64 = 0
+	; An equal prefix sorts before its proper extension.
+	&while icmp ult i64 ~i, %left/data/len {
+		; A shorter or equal right side cannot follow this left side.
+		&if icmp uge i64 ~i, %right/data/len { &ret false }
+		%a = load i8, ptr &addr(%left/data/data[~i])
+		%b = load i8, ptr &addr(%right/data/data[~i])
+		; The first differing byte decides the order.
+		&if icmp ne i8 %a, %b { &ret icmp ult i8 %a, %b }
+		~i = add i64 ~i, 1
+	}
+	&ret icmp ult i64 ~i, %right/data/len
+}
+
+; Charge only blob bytes to the shared budget. Slots are disposable on failure.
+define ?%Slice(%Preimage) @preimages.read(&ref %Reader ~r, %Slice(%Preimage) %slots) {
+	~trial: %Reader = ~r
+	%count = &try @tag.read(~trial, 256)
+	%items = &try @slice.sub(%slots, 0, %count)
+	~budget: i64 = 33554432
+	~i: i64 = 0
+	; Each variable blob is bounded by the unspent budget.
+	&while icmp ult i64 ~i, %count {
+		~item: %Preimage = zeroinitializer
+		~item/service = &try @service.read(~trial)
+		~item/data = &try @bytes.read.variable(~trial, ~budget)
+		~budget = sub i64 ~budget, ~item/data/len
+		; Reject duplicate and descending pairs before publishing this element.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&if !@preimage.less(%items/data[%prev], ~item) { &ret(none) }
+		}
+		%items/data[~i] = ~item
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret %items
+}
+
+; Append to a disposable block writer. A failed stage may contain a prefix.
+define i1 @preimages.stage(&ref %Writer ~stage, %Slice(%Preimage) %items) {
+	&try @tag.write(~stage, 256, %items/len)
+	~budget: i64 = 33554432
+	~i: i64 = 0
+	; Bound the length before comparing any caller-provided blob.
+	&while icmp ult i64 ~i, %items/len {
+		~item: %Preimage = %items/data[~i]
+		&try icmp ule i64 ~item/data/len, ~budget
+		; The first item establishes the lower bound.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try @preimage.less(%items/data[%prev], ~item)
+		}
+		&try @service.write(~stage, ~item/service)
+		&try @bytes.write.variable(~stage, ~budget, ~item/data)
+		~budget = sub i64 ~budget, ~item/data/len
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Never expose partial output when a later preimage is invalid.
+define i1 @preimages.write(&ref %Writer ~w, %Slice(%Preimage) %items, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Limit copying to what the destination could hold.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @preimages.stage(~stage, %items)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
