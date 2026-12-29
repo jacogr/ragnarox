@@ -24,7 +24,8 @@ On master, after extracting all eight tiny families, run
 python3 -B verification/state/roundtrip.py build/trace-source --all
 ```
 
-Both commands derive C(1), C(2), C(3) and C(16) keys, require the entries to be present
+Both commands derive the C(1)–C(4), C(6)–C(9) and C(16) keys,
+require the entries to be present
 and check that the [state codecs](../../types/STATE.md) consume
 each supplied value and reproduce every byte. The wider check visits all
 eight genesis states and the pre-state and post-state of each of 1,000
@@ -43,8 +44,8 @@ The runner rebuilds the trie from the combined mapping and compares the
 result with the supplied root. Storage keys and requests without known
 preimages pass through unchanged because the original logical inputs
 are unavailable. Generated tests cover storage keys separately. Fallback
-genesis has four typed chapter rows, one account, two preimages, two
-associated requests and twelve unchanged rows.
+genesis has nine typed chapter rows, one account, two preimages, two
+associated requests and seven unchanged rows.
 A matching root covers the combined mapping. It does not establish typed
 coverage for the unchanged rows, full configuration or block execution.
 

@@ -14,6 +14,7 @@ import roundtrip
 
 
 class AccountTests(unittest.TestCase):
+    @patch("roundtrip.CHAPTERS", (1, 2, 3, 16))
     @patch("roundtrip.verify.rebuild")
     def test_account_shape(self, rebuild):
         """Keep opaque ff keys with nonzero padding intact during reconstruction."""
