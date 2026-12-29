@@ -141,6 +141,8 @@ def measure(level, support):
 
 def comparison(passes):
     """Report each engine against its own baseline and its paired measurement."""
+    for data in passes:
+        bench.validate_protocol(data)
     baseline = passes[0]
     keys = ("revision", "pvm_fusion", "arch", "os", "cpu", "support", "run_id", "attempt", "compiler",
             "rust", "cargo", "lock", "polkavm", "fixture", "cases", "windows")
@@ -152,7 +154,7 @@ def comparison(passes):
     for data in passes:
         # Keep all input, memory restoration and timing windows comparable.
         if (data["dirty"] or data["pvm_tail"] is not False or data["arch"] != "x86_64" or data["os"] != "Linux"
-                or data["schema"] != bench.SCHEMA or any(data[k] != baseline[k] for k in keys)
+                or any(data[k] != baseline[k] for k in keys)
                 or any(data["guests"][k] != baseline["guests"][k] for k in ("cases", "assets", "warmup_ticks", "fixtures"))):
             raise ValueError("inconsistent benchmark inputs")
         # Reject partial process and sample sets before taking medians.

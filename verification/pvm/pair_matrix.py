@@ -311,8 +311,7 @@ def validate(arms):
         if data["pvm_fusion"] is not (arm == "pairs"):
             raise ValueError("unexpected fusion setting")
         # Do not combine reports from older execution contracts.
-        if data["schema"] != bench.SCHEMA:
-            raise ValueError("unexpected benchmark schema")
+        bench.validate_protocol(data)
         # Cross-run or cross-toolchain results cannot form a matched ratio.
         if any(data.get(k) != first_pass.get(k) for k in keys):
             raise ValueError("different comparison inputs")
@@ -336,11 +335,6 @@ def validate(arms):
             bench.validate(dict(cases=group["cases"], rounds=rounds[:n], order=order[:n]))
             # With six alternating rounds, read the return pass backwards for the same validator.
             bench.validate(dict(cases=group["cases"], rounds=rounds[n:][::-1], order=order[n:][::-1]))
-            # The measured engine and case insertion order must agree with the recorded schedule.
-            for row, engines in zip(rounds, order, strict=True):
-                # Reject reordered samples even when all expected keys remain present.
-                if list(row) != engines or any(list(samples) != group["cases"] for samples in row.values()):
-                    raise ValueError("misordered sample series")
     clang, = {v["version"] for d in arms.values() for v in d["bridges"].values()}
     return clang.splitlines()[0]
 

@@ -77,12 +77,27 @@ class SamplingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.samples([first] + rows[1:], "rx", "test")
 
+    def test_windows(self):
+        """Matching passes with the same invalid protocol cannot form a comparison."""
+        import isa
+        import levels
+
+        for data in (dict(schema=bench.SCHEMA), dict(schema=bench.SCHEMA, windows={})):
+            with self.assertRaisesRegex(ValueError, "windows"):
+                bench.summary(data)
+            with self.assertRaisesRegex(ValueError, "windows"):
+                levels.comparison(data, data)
+            with self.assertRaisesRegex(ValueError, "windows"):
+                isa.comparison([data] * len(isa.LEVELS))
+
     def test_replay_guards(self):
         """Reject truncated or unbalanced sets even when individual rows are valid."""
         cases = [f"case-{i}" for i in range(11)]
         with patch.object(subprocess, "check_output", side_effect=self.output):
             group = dict(cases=cases, **bench.series("driver", cases))
         bench.validate(group)
+        with self.assertRaises(ValueError):
+            bench.validate({**group, "rounds": [group["rounds"][0]] * bench.ROUNDS})
         for key in ("cases", "rounds", "order"):
             with self.assertRaises(ValueError):
                 bench.validate({**group, key: group[key][1:]})

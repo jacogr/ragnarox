@@ -362,10 +362,12 @@ impl Fixture<'_> {
                 );
             }
         } else {
+            // Use the module API for admission and instance reset.
             // Cold construction already provides the original memory image.
             if admit {
                 *retained = Some(module(c.raw.clone()).instantiate().unwrap());
             } else {
+                // Reuse keeps prepared code but restores the original memory.
                 retained.as_mut().unwrap().reset_memory().unwrap();
             }
             let vm = retained.as_mut().unwrap();
@@ -399,6 +401,7 @@ impl Fixture<'_> {
         assert_eq!(out, self.expected, "{} sample {sample} rx={rx}", c.name);
         // No sample is published until all output has been consumed and checked.
         assert!(events[..out[14] as usize] == self.expected_events[..]);
+        // Check the bridge against the complete expected memory image.
         if rx {
             // SAFETY: retained run is current and the image covers n full pages.
             assert_eq!(
@@ -406,6 +409,7 @@ impl Fixture<'_> {
                 0
             );
         } else {
+            // Read back every mapped page through the retained instance.
             let vm = retained.as_mut().unwrap();
             // Every mapped byte must match the independent preparation instance.
             for (&(addr, _), image) in layout.iter().zip(memory.chunks_exact(4096)) {

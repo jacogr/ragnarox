@@ -125,6 +125,7 @@ pub(super) fn sample(engine: &str, name: &str) {
         assert_eq!(ids, [0; 5]);
         assert_eq!(expected[7], answer);
     } else {
+        // Host-driven guests must resolve all five imports exactly once.
         let mut sorted = ids;
         sorted.sort();
         assert_eq!(sorted, [0, 1, 2, 3, 4]);

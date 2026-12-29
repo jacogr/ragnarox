@@ -75,8 +75,9 @@ def comparison(a, b):
     """Report each case separately using the ordinary timing windows."""
     keys = ("revision", "pvm_fusion", "pvm_tail", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases", "windows")
     # Compare only the same toolchain, inputs and report schema.
-    if (a["optimization"], b["optimization"]) != LEVELS or any(
-            d["schema"] != bench.SCHEMA for d in (a, b)):
+    for data in (a, b):
+        bench.validate_protocol(data)
+    if (a["optimization"], b["optimization"]) != LEVELS:
         raise ValueError("unexpected schema or level")
     # Both passes must use the same lockfile, fixtures and runner.
     if any(a[k] != b[k] for k in keys) or any(

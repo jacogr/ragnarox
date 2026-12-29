@@ -96,20 +96,32 @@ def compiled(compiler, out, revision):
                 warmup_ticks=1320, **measurements)
 
 
+def validate_protocol(data):
+    """Reject legacy or relabelled windows even if all comparison arms agree."""
+    # A shared schema number alone cannot establish the call boundaries.
+    if data.get("schema") != SCHEMA or data.get("windows") != INDICES:
+        raise ValueError("unexpected benchmark schema or windows")
+
+
 def validate(group):
     """Reject partial, mixed or unbalanced series before rendering a comparison."""
     cases = group["cases"]
+    # Every workload contributes exactly one series per round.
     if len(cases) != 11 or len(set(cases)) != 11 or len(group["rounds"]) != ROUNDS:
         raise ValueError("incomplete benchmark group")
+    # Balance which engine launches first.
     if group["order"] != [list(ENGINES), list(reversed(ENGINES))] * (ROUNDS // 2):
         raise ValueError("unexpected engine order")
-    for record in group["rounds"]:
-        if set(record) != set(ENGINES):
+    for record, engines in zip(group["rounds"], group["order"], strict=True):
+        # Cross-check the insertion order captured by the launcher against the schedule.
+        if list(record) != engines:
             raise ValueError("unexpected engines")
         for results in record.values():
-            if set(results) != set(cases):
+            # Both engines must visit the same cases in fixture order.
+            if list(results) != list(cases):
                 raise ValueError("unexpected workloads")
             for observations in results.values():
+                # CPU time can round to zero for a short call. Wall time must be positive.
                 if len(observations) != CALLS or any(
                         s["wall_ns"] <= 0 or s["cpu_ns"] < 0 for s in observations):
                     raise ValueError("invalid observations")
@@ -129,8 +141,7 @@ def target_label(target):
 def summary(data):
     """Use one median per process, retaining all observations in the report."""
     # Replay archived results with the reader from their original revision.
-    if data["schema"] != SCHEMA or data["windows"] != INDICES:
-        raise ValueError("unexpected benchmark schema")
+    validate_protocol(data)
     validate(data)
     validate(data["guests"])
     lines = [f"## PVM interpreters on {data['os']} {data['arch']}", "",

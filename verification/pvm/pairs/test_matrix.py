@@ -69,6 +69,7 @@ class MatrixTests(unittest.TestCase):
         sizes = {k: dict(handlers={}, object_text=1, linked_text=2) for k, _ in matrix.BRIDGES}
         data = dict(pvm_tail=False, revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
                     rust="test", dirty=False, optimization="O3", schema=matrix.bench.SCHEMA,
+                    windows=matrix.bench.INDICES,
                     polkavm=matrix.POLKAVM, rustc_flags={"polkavm": "test"},
                     lock=matrix.linked.digest(matrix.bench.HERE / "reference/Cargo.lock"),
                     fixture=matrix.linked.digest(matrix.bench.FIXTURE), cases=cases, **series(cases),
@@ -104,7 +105,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(report.count("| Fresh admission | 2.000 |"), 22)
         self.assertEqual(report.count("| Reused | 7.500 |"), 22)
         # Change one input at a time to isolate each comparison guard.
-        for key in ("drivers", "pvm_tail", "pvm_fusion", "schema", "cpu", "interpreter_revision",
+        for key in ("drivers", "pvm_tail", "pvm_fusion", "schema", "windows", "cpu", "interpreter_revision",
                     "lock", "fixture", "target", "variant"):
             with self.assertRaises(ValueError):
                 matrix.validate(dict(arms, pairs=dict(pairs, **{key: "changed"})))
