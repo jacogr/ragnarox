@@ -1,0 +1,67 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 authorization.tex and merklization.tex, C(1) and C(2).
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-codecs:sequence> { @sequence.read.fixed, @sequence.write.fixed }
+&import <rx-types:config> { %Config }
+
+%AuthPool = &struct { hashes: %Bytes }
+%AuthQueues = &struct { hashes: %Bytes }
+
+; Each core borrows at most eight consecutive 32-byte authorizer hashes.
+define private i1 @pool.read(&ref %Reader ~r, &ref %AuthPool ~pool) {
+	; Bound the count before converting it to an octet length.
+	&if %count = @tag.read(~r, 8) {
+		; Retain the view only after all declared hashes are available.
+		&if %hashes = @bytes.read.fixed(~r, &(mul i64 %count, 32)) {
+			~pool/hashes = %hashes
+			&ret true
+		}
+	}
+	; The outer sequence discards its trial cursor on either failure.
+	&ret false
+}
+
+; Emit an element count only for complete hashes in the caller's pool.
+define private i1 @pool.write(&ref %Writer ~w, &const %AuthPool ~pool) {
+	~length: i64 = ~pool/hashes/len
+	&try icmp ule i64 ~length, 256
+	&try icmp eq i64 &(urem i64 ~length, 32), 0
+	&try @natural.write(~w, &(udiv i64 ~length, 32))
+	&ret @bytes.write.fixed(~w, ~length, ~pool/hashes)
+}
+
+; The outer sequence has one slot per core and no wire count.
+define ?%Slice(%AuthPool) @state.pools.read(&ref %Reader ~r, %Config %config, %Slice(%AuthPool) %slots) {
+	%cores = zext i32 %config/cores to i64
+	&ret &try @sequence.read.fixed(~r, %cores, %slots, @pool.read)
+}
+
+; Stage all cores before writing so a later invalid pool cannot commit a prefix.
+define i1 @state.pools.write(&ref %Writer ~w, %Config %config, %Slice(&const %AuthPool) %pools, %Slice(i8) %stage) {
+	%cores = zext i32 %config/cores to i64
+	&ret @sequence.write.fixed(~w, %cores, %pools, %stage, @pool.write)
+}
+
+; Each core contributes exactly 80 hashes, with no count at either level.
+define private i64 @queues.size(%Config %config) {
+	&ret mul i64 &(zext i32 %config/cores to i64), 2560
+}
+
+; Preserve core order and queue position in a single borrowed view.
+define ?%AuthQueues @state.queues.read(&ref %Reader ~r, %Config %config) {
+	~queues: %AuthQueues = zeroinitializer
+	~queues/hashes = &try @bytes.read.fixed(~r, @queues.size(%config))
+	&ret ~queues
+}
+
+; Check the complete fixed extent even for caller-constructed queue views.
+define i1 @state.queues.write(&ref %Writer ~w, %Config %config, %AuthQueues %queues) {
+	&ret @bytes.write.fixed(~w, @queues.size(%config), %queues/hashes)
+}

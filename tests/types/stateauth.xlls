@@ -1,0 +1,95 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:stateauth> {
+	%AuthPool, @state.pools.read, @state.pools.write, @state.queues.read, @state.queues.write
+}
+
+&test "pools prefix hash counts and preserve each core in order" {
+	%tiny = @config.tiny()
+	~wire: %Bytes = &s"\00\010123456789abcdefghijklmnopqrstuv"
+	~r: %Reader = @reader.from(~wire)
+	~slots: [2 x %AuthPool]
+	%space = @slice.from(&addr(~slots[0]), 2)
+	&try(none) @state.pools.read(~r, @config.full(), %space)
+	&try icmp eq i64 ~r/pos, 0
+	%pools = &try @state.pools.read(~r, %tiny, %space)
+	&try icmp eq i64 %pools/data[0]/hashes/len, 0
+	&try @str.equal(%pools/data[1]/hashes, &s"0123456789abcdefghijklmnopqrstuv")
+	&try icmp eq i64 ~r/pos, 34
+	~stage: [34 x i8]
+	~out: [34 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~out[0]), 34)))
+	%src = @slice.from<&const %AuthPool>(&addr(~slots[0]), 2)
+	%scratch = @slice.from(&addr(~stage[0]), 34)
+	~slots[1]/hashes/len = 31
+	~out[0] = 77
+	&try !@state.pools.write(~w, %tiny, %src, %scratch)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~out[0], 77
+	~slots[1]/hashes/len = 32
+	&try @state.pools.write(~w, %tiny, %src, %scratch)
+	&try @str.equal(@slice.from<&const i8>(&addr(~out[0]), 34), ~wire)
+}
+
+&test "pool limit is eight hashes and a short last core preserves the reader" {
+	~data: [290 x i8] = zeroinitializer
+	~slots: [2 x %AuthPool]
+	%space = @slice.from(&addr(~slots[0]), 2)
+	%tiny = @config.tiny()
+	~data[1] = 9
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~data[0]), 290)))
+	&try(none) @state.pools.read(~r, %tiny, %space)
+	&try icmp eq i64 ~r/pos, 0
+	~data[1] = 8
+	~r/bytes/len = 257
+	&try(none) @state.pools.read(~r, %tiny, %space)
+	&try icmp eq i64 ~r/pos, 0
+	~r/bytes/len = 258
+	%pools = &try @state.pools.read(~r, %tiny, %space)
+	&try icmp eq i64 %pools/data[1]/hashes/len, 256
+	&try icmp eq i64 ~r/pos, 258
+}
+
+&test "queues concatenate eighty hashes per core without any count" {
+	~data: [5121 x i8] = zeroinitializer
+	~data[0] = 255
+	~data[2560] = 127
+	~data[5119] = 1
+	%tiny = @config.tiny()
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~data[0]), 5119)))
+	&try(none) @state.queues.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 0
+	~r/bytes/len = 5120
+	%queues = &try @state.queues.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 5120
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~data[1]), 5120)))
+	&try !@state.queues.write(~w, @config.full(), %queues)
+	&try icmp eq i64 ~w/pos, 0
+	&try @state.queues.write(~w, %tiny, %queues)
+	&try icmp eq i64 ~w/pos, 5120
+	&try icmp eq i8 ~data[1], 255
+	&try icmp eq i8 ~data[2561], 127
+	&try icmp eq i8 ~data[5120], 1
+}
+
+&test "full pools retain all 341 empty cores without an outer count" {
+	~data: [341 x i8] = zeroinitializer
+	~slots: [341 x %AuthPool]
+	%space = @slice.from(&addr(~slots[0]), 341)
+	%full = @config.full()
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~data[0]), 341)))
+	%pools = &try @state.pools.read(~r, %full, %space)
+	&try icmp eq i64 %pools/len, 341
+	&try icmp eq i64 ~r/pos, 341
+	~stage: [341 x i8]
+	%src = @slice.from<&const %AuthPool>(&addr(~slots[0]), 341)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~data[0]), 341)))
+	&try @state.pools.write(~w, %full, %src, @slice.from(&addr(~stage[0]), 341))
+	&try icmp eq i64 ~w/pos, 341
+}
