@@ -31,3 +31,39 @@ these structural encodings to round-trip and their separate semantic checks
 to reject them. See the [wire contracts](../../types/README.md).
 The adapter sizes its caller storage for the pinned examples and tiny traces.
 It does not check signatures or execute blocks or services.
+
+## Tiny trace families
+
+Run the offline host tests and the full trace sweep separately.
+
+```sh
+python3 -B verification/codec/test_traces.py
+python3 -B verification/codec/traces.py /path/to/jam-test-vectors
+```
+
+Supply both JSON and binary files for each of the eight tiny families.
+The runner reuses the [state verifier](../trie/sweep.py) JSON manifests.
+It separately pins the SHA-256 of checksum lines sorted by path for every binary
+family, including genesis. Each line contains a lowercase SHA-256 digest,
+two spaces, the relative path and a newline.
+
+The runner independently encodes the supplied raw states in JSON key
+order. It compares those bytes with the complete binary prefix and suffix
+before passing the exact middle to the block decoder. Genesis contains
+a signed header followed by one state. Each later step contains a
+pre-state, a block and a post-state.
+
+Expect eight genesis headers and 1,000 blocks. Each family starts a fresh
+chain. The runner checks the signed header extent against JSON field
+lengths and the original seal. It compares the native digest with Python
+BLAKE2b-256 over the original signed bytes, including the seal, following
+[the parent definition](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/header.tex#L15).
+Each successor supplies the expected digest of its predecessor. The last
+header of each family has no successor in the corpus.
+
+The runner counts exact block round trips, parent comparisons, header
+prior roots against supplied pre-state roots and state continuity against
+the preceding post-state root. Each failed link counts as a gap and fails
+the command. A bad pin, invalid frame, digest mismatch or failed round trip
+stops verification immediately. This corpus supplies no full-profile traces.
+Root reconstruction and history checks are separate.
