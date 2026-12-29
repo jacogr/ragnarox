@@ -21,6 +21,7 @@ SCHEMA = 7
 ENGINES = ("rx", "polkavm")
 WINDOWS = (("Process-first", slice(0, 1)), ("Fresh admission", slice(1, 2)), ("Reused", slice(4, 14)))
 CALLS = WINDOWS[-1][1].stop
+INDICES = {name: list(range(window.start, window.stop)) for name, window in WINDOWS}
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
 X86_TARGET = "x86-64-v3"
@@ -44,9 +45,9 @@ def build(compiler, out):
     return out / "target/release/examples/perf"
 
 
-def samples(lines, engine, case, count):
+def samples(lines, engine, case):
     """Check identity, order and both clocks before accepting any measurement."""
-    if len(lines) != count:
+    if len(lines) != CALLS:
         raise ValueError(f"{engine} {case}: incomplete measurements")
     record = []
     for index, line in enumerate(lines):
@@ -58,19 +59,11 @@ def samples(lines, engine, case, count):
     return record
 
 
-def measure(binary, engine, cases):
-    """Only the historical memory diagnostic uses a 13-call synthetic prefix."""
-    lines = output(binary, engine).splitlines()
-    if len(lines) != 13 * len(cases):
-        raise ValueError(f"{engine}: incomplete measurements")
-    return {case: samples(lines[13*i:13*i+13], engine, case, 13) for i, case in enumerate(cases)}
-
-
-def series(binary, cases, cwd=None, reverse=False):
+def series(binary, cases, cwd=None, reverse=False, count=ROUNDS):
     """Launch a new process per engine and case. Reverse each pair every round."""
     binary = Path(binary).resolve()
     rounds, order = [], []
-    for i in range(ROUNDS):
+    for i in range(count):
         engines = list(ENGINES if (i + int(reverse)) % 2 == 0 else ENGINES[::-1])
         order.append(engines)
         record = {engine: {} for engine in engines}
@@ -78,7 +71,7 @@ def series(binary, cases, cwd=None, reverse=False):
             for engine in engines:
                 lines = subprocess.check_output([binary, "sample", engine, case], cwd=cwd,
                                                 text=True, timeout=600).splitlines()
-                record[engine][case] = samples(lines, engine, case, CALLS)
+                record[engine][case] = samples(lines, engine, case)
         rounds.append(record)
     return dict(rounds=rounds, order=order)
 
@@ -108,7 +101,7 @@ def validate(group):
     cases = group["cases"]
     if len(cases) != 11 or len(set(cases)) != 11 or len(group["rounds"]) != ROUNDS:
         raise ValueError("incomplete benchmark group")
-    if group["order"] != [list(ENGINES[::1 if i % 2 == 0 else -1]) for i in range(ROUNDS)]:
+    if group["order"] != [list(ENGINES), list(reversed(ENGINES))] * (ROUNDS // 2):
         raise ValueError("unexpected engine order")
     for record in group["rounds"]:
         if set(record) != set(ENGINES):
@@ -136,7 +129,7 @@ def target_label(target):
 def summary(data):
     """Use one median per process, retaining all observations in the report."""
     # Replay archived results with the reader from their original revision.
-    if data["schema"] != SCHEMA:
+    if data["schema"] != SCHEMA or data["windows"] != INDICES:
         raise ValueError("unexpected benchmark schema")
     validate(data)
     validate(data["guests"])
@@ -256,7 +249,7 @@ def measure_suite(out, compiler, isa, optimization):
                              if line.startswith('source = "git+https://github.com/paritytech/polkavm?')),
                 rust=output("rustc", "--version"), fixture=hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
                 lock=hashlib.sha256((HERE / "reference/Cargo.lock").read_bytes()).hexdigest(),
-                cases=cases, windows={name: list(range(window.start, window.stop)) for name, window in WINDOWS})
+                cases=cases, windows=INDICES)
     data["optimization"] = optimization
     # Historical reports and hosts using their compiler defaults omit this field.
     if isa is not None:
