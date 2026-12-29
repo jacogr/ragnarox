@@ -88,3 +88,22 @@ Writers allow overlap. The tuple writer stages 336 bytes locally before
 copying to caller storage. Truncation or a malformed component leaves
 the cursor and destination unchanged, with the same failure results as
 the primitive operations.
+
+## Ticket wire forms
+
+`<rx-types:tickets>` implements two distinct Appendix C fields.
+
+| Type and operations | Wire order |
+| --- | --- |
+| [Stored ticket](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L282-L285) `%Ticket`, `@ticket.read`, `@ticket.write` | 32-octet hash `id`, then one `entry` byte |
+| [Submission](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L142-L146) `%Submission`, `@submission.read`, `@submission.write` | One `entry` byte, then a 784-octet `%RingProof` in `proof` |
+
+Both accept every unsigned entry byte. Check a new submission with
+`@config.entry.valid` against the post-transition pending count.
+A submission is one element of the tickets extrinsic. Its enclosing
+sequence supplies the length discriminator and enforces the block limit.
+
+The identifier and `proof/bytes` borrow the input. Keep it live and unchanged
+until the last use. Proof bytes are opaque and unverified. Writes allow
+overlap. A short buffer or incorrect view length leaves the cursor and
+output unchanged and returns `none` on read or `false` on write.
