@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Check dispatch selection without running any measurements."""
+"""Check compiler arguments and sampling without running any measurements."""
 
 import os
 import subprocess
@@ -12,29 +12,41 @@ import bench
 import bench_compiler
 
 
-class DispatchTests(unittest.TestCase):
-    def test_selection(self):
-        """Keep the native and benchmark commands in sync with the output paths."""
-        # Exercise the default and both explicit overrides independently of fusion.
-        for value, enabled, folder in ((None, True, "performance"), ("1", True, "performance"),
-                                       ("0", False, "shared")):
-            with self.subTest(value=value), patch.dict(os.environ, XLLC="/bin/echo", PVM_FUSION="0"):
-                os.environ.pop("PVM_TAIL", None)
-                # Absence must exercise the actual defaults of both entry points.
+class CompilerTests(unittest.TestCase):
+    def test_defines(self):
+        """Both launchers pass only the requested fusion define."""
+        for value in (None, "0", "1"):
+            with self.subTest(value=value), patch.dict(os.environ, XLLC="/bin/echo",
+                                                        RX_BENCH_OPT="O3", RX_BENCH_ISA=""):
+                os.environ.pop("PVM_FUSION", None)
+                # Absence exercises the native and benchmark defaults.
                 if value is not None:
-                    os.environ["PVM_TAIL"] = value
-                args = subprocess.check_output(["tools/native-xllc", "check"], text=True).split()
-                self.assertEqual(args.count(bench_compiler.TAIL), int(enabled))
-                self.assertEqual(bench_compiler.tail_enabled(), enabled)
+                    os.environ["PVM_FUSION"] = value
+                expected = [] if value == "0" else [bench_compiler.FUSION]
+                for wrapper in ("tools/native-xllc", "verification/pvm/bench_compiler.py"):
+                    args = subprocess.check_output([wrapper, "test", "-O3"], text=True).split()
+                    self.assertEqual([a for a in args if a.startswith("-D")], expected)
                 with patch("sys.argv", ["bench.py"]), patch.object(bench, "run") as run:
                     bench.main()
-                    run.assert_called_once_with(bench.OUT.with_name(folder), "/bin/echo")
+                    run.assert_called_once_with(bench.OUT, "/bin/echo")
 
-    def test_invalid_dispatch(self):
+    def test_indirect_transfers(self):
+        """Keep linked entry calls distinct from tail jumps and library calls."""
+        import linked
+
+        asm = """    75bc: ff 14 ca     callq *(%rdx,%rcx,8)
+    7100: ff e0        jmpq *%rax
+    7102: e9 00 00 00 00  jmp 0x7107
+    7107: ff 15 00 00 00 00  callq *(%rip)
+    710d: ff 15 04 00 00 00  callq *0x4(%rip)"""
+        self.assertEqual([(m[1], m[3]) for m in linked.INDIRECT.finditer(asm)],
+                         [("75bc", "call"), ("7100", "jmp")])
+
+    def test_invalid_fusion(self):
         """A typo must fail before compiling or launching a benchmark."""
-        with patch.dict(os.environ, XLLC="/bin/echo", PVM_TAIL="yes"):
+        with patch.dict(os.environ, XLLC="/bin/echo", PVM_FUSION="yes"):
             with self.assertRaises(ValueError):
-                bench_compiler.tail_enabled()
+                bench_compiler.fusion_enabled()
             result = subprocess.run(["tools/native-xllc", "check"], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
 

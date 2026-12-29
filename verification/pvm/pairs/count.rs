@@ -9,6 +9,7 @@ struct Census {
     // Indexed by byte PC, including unmarked gaps. Count incoming sequential edges.
     counts: Vec<[u64; 3]>,
     next: Option<u64>,
+    previous_slot: Option<u64>,
     debits: u64,
     retries: u64,
 }
@@ -30,17 +31,18 @@ pub extern "C" fn census_op(pc: u64, next: u64, op: u64, a: u64, b: u64, d: u64,
 
 // A transfer to a debit cannot be an adjacent pair even at a fallthrough.
 #[no_mangle]
-pub extern "C" fn census_hit(pc: u64, debit: u64, retry: u64) {
+pub extern "C" fn census_hit(pc: u64, debit: u64, slot: u64) {
     TRACE.with_borrow_mut(|t| {
-        // Lazy branch binding repeats a slot before executing the predicate.
-        if retry != 0 {
+        // Lazy binding enters the same slot twice. Real back edges always
+        // pass through a distinct debit slot, even in a one-instruction loop.
+        if t.previous_slot.replace(slot) == Some(slot) {
             t.retries += 1;
         } else if debit != 0 {
             // A charge separates blocks regardless of the following byte PC.
             t.debits += 1;
             t.next = None;
         } else {
-            // Only a completed guest operation can supply the next sequential edge.
+            // Record one operation per logical instruction in the checked trace.
             let count = &mut t.counts[pc as usize];
             count[0] += 1;
             count[1] += u64::from(t.next == Some(pc));

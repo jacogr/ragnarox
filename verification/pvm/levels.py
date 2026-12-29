@@ -73,7 +73,7 @@ def measure(level, target):
 
 def comparison(a, b):
     """Report each case separately using the ordinary timing windows."""
-    keys = ("revision", "pvm_fusion", "pvm_tail", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases", "windows")
+    keys = ("revision", "pvm_fusion", "dispatch", "arch", "cpu", "compiler", "cargo", "rust", "lock", "polkavm", "fixture", "cases", "windows")
     # Compare only the same toolchain, inputs and report schema.
     for data in (a, b):
         bench.validate_protocol(data)
@@ -90,8 +90,9 @@ def comparison(a, b):
     # The second pass can reuse the first pass’s locked dependency.
     if "polkavm" not in a["rustc_flags"]:
         raise ValueError("missing fresh PolkaVM release build")
-    dispatch = "tail dispatch" if a["pvm_tail"] else "shared dispatch"
-    lines = [f"## Ragnaröx with {dispatch} on {a['arch']} at `{a['revision']}`", "",
+    if a["dispatch"] != "musttail":
+        raise ValueError("unexpected dispatch")
+    lines = [f"## Ragnaröx with musttail dispatch on {a['arch']} at `{a['revision']}`", "",
              f"{a['compiler']}, {clang.splitlines()[0]}", "",
              f"{a['cargo']}, {a['rust']}, locked release `-C opt-level=3` for PolkaVM and both examples.",
              "", "Elapsed microseconds in run order. Ratios divide O3 by O2.", ""]

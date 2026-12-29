@@ -4,8 +4,6 @@
 XLLC ?= build/xllc
 # Set PVM_FUSION=0 to compile the single-instruction control.
 export PVM_FUSION ?= 1
-# Set PVM_TAIL=0 to dispatch through the shared loop.
-export PVM_TAIL ?= 1
 IMPORTS = -I lib=vendor/xllc-lib/lib -I vendor/xllc-bindings/bindings/libc
 ifneq ($(wildcard codecs),)
 IMPORTS += -I rx-codecs=codecs

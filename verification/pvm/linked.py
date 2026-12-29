@@ -18,6 +18,9 @@ from bench_compiler import FUSION, flags, fusion_enabled
 
 OUT = Path("build/verification/pvm/linked")
 COMPILER = Path("build/xllc")
+# Match register and indexed transfers, excluding direct and RIP-relative calls.
+INDIRECT = re.compile(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)"
+                      r"(call|jmp)q?\s+\*(?:%|\((?!%rip))", re.M)
 # Cover the retained bits loop and the frequent arithmetic and branch handlers.
 PAIRS = {
     "debit": "charge_gas", "ltu": "branch_less_unsigned_imm",
@@ -51,7 +54,7 @@ def companion(source, scratch, clang_flags=(), *, fusion=None):
     # Only the guest bridge imports the libc bindings.
     if source == "guest":
         imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
-    # All companion users require shared dispatch. Match their fusion selection.
+    # Match the fusion selection of the measured object.
     enabled = fusion_enabled() if fusion is None else fusion
     if enabled:
         imports.append(FUSION)
@@ -149,23 +152,25 @@ def inspect(folder, example, out, scratch, clang_flags=(), *, memory=False):
             asm = bench.output(LLVM / "llvm-objdump", "-d", "-C",
                                f"--start-address={start}", f"--stop-address={start + size}", binary)
             print(f"\n{name} at {start:#x}\n{asm}", file=stream)
-            calls = []
-            # Separate register and indexed calls from RIP-relative library calls.
-            for match in re.finditer(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)"
-                                     r"callq?\s+\*(?:%|\()", asm, re.M):
+            calls, jumps = [], []
+            # Keep handler tail jumps distinct from the initial entry call.
+            for match in INDIRECT.finditer(asm):
                 pc = int(match[1], 16)
                 instruction = bytes.fromhex(match[2])
                 offset = pc - base
-                # Check the dispatch call itself even in a relocated function.
+                # Check the transfer itself even in a relocated function.
                 if name not in rust and instruction != code[offset:offset + len(instruction)]:
-                    raise ValueError(f"{binary}: indirect call differs at {pc:#x}")
-                calls.append(hex(pc))
-            entry = dict(address=hex(start), size=size, indirect_calls=calls)
+                    raise ValueError(f"{binary}: indirect transfer differs at {pc:#x}")
+                (calls if match[3] == "call" else jumps).append(hex(pc))
+            entry = dict(address=hex(start), size=size, indirect_calls=calls, indirect_jumps=jumps)
             # Private bridge labels need object offsets to reconstruct their linked addresses.
             if name not in rust:
                 entry.update(object_offset=hex(start - base), bytes_matched=name in names)
             report["paths"][name] = entry
-    # Each engine must have a linked indirect call in its dispatch path.
+    # The debit handler must continue directly to another published handler.
+    if not report["paths"]["thread.debit"]["indirect_jumps"]:
+        raise ValueError(f"{binary}: missing indirect debit tail jump")
+    # Locate the initial entry call separately from the continuing handler chain.
     for candidates in (loops, [dispatch]):
         # A host callback alone cannot establish that the dispatch loop was located.
         if not any(report["paths"][n]["indirect_calls"] for n in candidates if n in paths):
@@ -176,10 +181,10 @@ def inspect(folder, example, out, scratch, clang_flags=(), *, memory=False):
 def main():
     """Publish only reports belonging to this checkout and this workflow attempt."""
     revision = bench.output("git", "rev-parse", "HEAD")
-    folder = bench.SHARED
+    folder = bench.OUT
     results = folder / "results.json"
     data = json.loads(results.read_text())
-    expected = dict(revision=revision, dirty=False, pvm_tail=False, pvm_fusion=fusion_enabled(), schema=bench.SCHEMA, os="Linux", arch="x86_64",
+    expected = dict(revision=revision, dirty=False, dispatch="musttail", pvm_fusion=fusion_enabled(), schema=bench.SCHEMA, os="Linux", arch="x86_64",
                     target=bench.target_info(bench.X86_TARGET), optimization="O3",
                     cpu=bench.cpu_model(), compiler=bench.output(COMPILER, "--version"),
                     run_id=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
