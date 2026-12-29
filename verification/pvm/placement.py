@@ -31,36 +31,19 @@ PACKING_MODES = {"packing": PACKING, "slots": ("default", "direct-next", *SLOTS)
 ENTRY = {"default": 16, "direct-next": 16, "entry32": 32, "entry64": 64}
 CHECKED_MODES = {"checked": {"default": 16, "checked32": 32}, "checked64": {"default": 16, "checked64": 64}}
 ENTRY_MODES = {"entry": ENTRY, **CHECKED_MODES}
+# Replay recognizes the legacy layouts. New runs use ENTRY_MODES only.
 MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES,
          **{mode: tuple(arms) for mode, arms in ENTRY_MODES.items()}}
 FULL = (*PACKING_MODES, *ENTRY_MODES)
 EXCLUDED = {"thread.div.u.word", "thread.div.s.word", "thread.div.u", "thread.div.s",
             "thread.rem.u", "thread.rem.s"}
-# Read-only signatures for the emitted compare, short jump, loads and indirect jump.
-GUARD = bytes.fromhex("48 39 b7 c8 00 00 00 76 0d")
-TAIL = bytes.fromhex("48 8b 87 d0 00 00 00 48 8b 04 f0 ff e0")
-NOP = bytes.fromhex("66 0f 1f 84 00 00 00 00 00")
-WINDOW = {"default": GUARD + TAIL, "nop": NOP + TAIL, "early": TAIL + NOP}
-
-# A short jbe must skip both loads, the jump and all 32 bytes of padding.
-CHECKED = GUARD[:-1] + bytes([len(TAIL) + 32]) + TAIL[:-2]
-# LLVM .nops with a nine-byte limit emits full NOPs followed by a remainder.
-REMAINDER = tuple(bytes.fromhex(x) for x in (
-    "", "90", "6690", "0f1f00", "0f1f4000", "0f1f440000", "660f1f440000", "0f1f8000000000", "0f1f840000000000"))
-
-
-def nops(count):
-    """Check the exact assembler encoding, including partial NOPs."""
-    return NOP * (count // 9) + REMAINDER[count % 9]
-
-
-def padded(before):
-    """Expected bytes for a checked dispatch with padding around the jump alone."""
-    return CHECKED + nops(before) + TAIL[-2:] + nops(32 - before)
+# Historical alignment reports recorded a nine-byte guard and two loads.
+LEGACY_GUARD_BYTES = 9
+LEGACY_LOAD_BYTES = 7 + 4
 
 
 def sites():
-    """Limit both placement controls to the same single-exit ready callers."""
+    """Locate ready callers and retain the single-exit subset for archived reports."""
     source = Path("pvm/interpreter.xlls").read_text()
     functions = re.finditer(r"^define private %Target @(thread\.[\w.]+)\(.*?^}", source, re.M | re.S)
     names = {m[1] for m in functions if "musttail call i32 @thread.ready(" in m[0]}
@@ -70,51 +53,6 @@ def sites():
     return sorted(names - EXCLUDED)
 
 
-def control(assembly, names, early=False, *, padding=None):
-    """Edit compiler-emitted assembly only, leaving labels and both loads intact."""
-    lines = assembly.splitlines(keepends=True)
-    labels = {line.partition(":")[0]: i for i, line in enumerate(lines) if line.startswith(".Lthread.")}
-    # Retain exact instruction boundaries and reject labels or directives inside a window.
-    for name in names:
-        start = labels[".L" + name]
-        end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith(".Lfunc_end"))
-        ops = [(i, " ".join(lines[i].split("#")[0].split())) for i in range(start + 1, end)]
-        ops = [(i, op) for i, op in ops if op]
-        guard, = [j for j, (_, op) in enumerate(ops) if "200(%rdi)" in op]
-        cmp, branch, load, index, jump, target = ops[guard:guard + 6]
-        # The short branch must skip precisely the two loads and the tail jump.
-        if (cmp[1] != "cmpq %rsi, 200(%rdi)" or not re.fullmatch(r"jbe \.LBB\d+_\d+", branch[1])
-                or target[1] != branch[1][4:] + ":" or load[1] != "movq 208(%rdi), %rax"
-                or index[1] != "movq (%rax,%rsi,8), %rax" or jump[1] != "jmpq *%rax"):
-            raise ValueError(f"unexpected guard in {name}")
-        # Split a fixed budget around just the indirect jump, before the guard target.
-        if padding is not None:
-            before = padding[name]
-            prefix = f"\t.nops {before}, 9\n" if before else ""
-            lines[jump[0]] = prefix + lines[jump[0]] + f"\t.nops {32 - before}, 9\n"
-            continue
-        lines[cmp[0]] = lines[branch[0]] = ""
-        lines[jump[0] if early else cmp[0]] += "\t.nops 9\n"
-    return "".join(lines)
-
-
-def verify(reference, actual, offsets, arm, *, padding=None):
-    """Compare every text byte and check both the opcode and position of each tail."""
-    cursor = 0
-    # Walk in address order so gaps, adjacent functions and the suffix are checked too.
-    for at in sorted(offsets):
-        original = WINDOW["default"] if padding is None else padded(0)
-        expected = WINDOW[arm] if padding is None else padded(padding[at])
-        end = at + len(original)
-        if (at < cursor or reference[cursor:at] != actual[cursor:at]
-                or reference[at:end] != original or actual[at:end] != expected):
-            raise ValueError(f"unexpected {arm} text at or before {at:#x}")
-        cursor = end
-    # Reject any extra code after the last handler.
-    if len(actual) != len(reference) or actual[cursor:] != reference[cursor:]:
-        raise ValueError(f"unexpected {arm} text suffix")
-
-
 def layout(driver, source, local):
     """Use the same exported anchors as the linked dispatch diagnostic."""
     table = symbols(driver)
@@ -122,26 +60,6 @@ def layout(driver, source, local):
     headers = bench.output(LLVM / "llvm-objdump", "-h", driver)
     vma, = [int(row.split()[3], 16) for row in headers.splitlines() if row.split()[1:2] == [".text"]]
     return base, vma
-
-
-def emit(original, compiler):
-    """Reproduce the measured compiler invocation with assembly output."""
-    asm = original.with_suffix(".s")
-    args = compiler["xllc"].copy()
-    args[args.index("--emit=obj")] = "--emit=asm"
-    args[args.index("-o") + 1] = str(asm)
-    args.remove("--verbose")
-    subprocess.run(args, check=True)
-    clang = [compiler["clang"][0], "-march=x86-64-v3", "-mtune=generic", "-c"]
-    return asm.read_text(), clang
-
-
-def inspect_link(original, source, clang, out):
-    """Match private function symbols to the measured object and its linked text."""
-    asm = original.with_suffix(".s")
-    named = out / "named.o"
-    subprocess.run([*clang, "-Wa,-L", asm, "-o", named], check=True)
-    return inspect_named(original, source, named, out)
 
 
 def inspect_named(original, source, named, out):
@@ -156,122 +74,6 @@ def inspect_named(original, source, named, out):
     return local, code, base, vma, text
 
 
-def controls(source, example, compiler, env, out, mode="placement"):
-    """Assemble the requested controls and verify their objects and final linked text."""
-    names = sites()
-    original = out / f"default-{source}"
-    assembly, clang = emit(original, compiler)
-    local, code, base, vma, text = inspect_link(original, source, clang, out)
-    offsets, addresses = [], {}
-    # Recover each guard within the bounds of its own function.
-    for name in names:
-        start, size = local[".L" + name]
-        body = code[start:start + size]
-        # These leaf handlers have no relocations. Verify the linked entry itself.
-        entry = base + start - vma
-        if (start < local[f"rx_{source}_prepare"][0] or start + size > local["bits.at"][0]
-                or text[entry:entry + size] != body or body.count(WINDOW["default"]) != 1):
-            raise ValueError(f"unexpected encoding in {name}")
-        at = start + body.index(WINDOW["default"])
-        offsets.append(at)
-        tail = base + at + len(TAIL) - 2
-        addresses[name] = dict(entry=base + start, default=tail + len(GUARD), nop=tail + len(NOP), early=tail)
-    # The alignment experiment retains the guard and derives offsets after linking.
-    if mode == "alignment":
-        return align_controls(source, example, clang, assembly, addresses, env, out)
-    builds = {}
-    # The assembler writes fresh objects. Never edit a driver or object in place.
-    for arm in ("nop", "early"):
-        dest = out / f"{arm}-{source}"
-        path, obj = dest.with_suffix(".s"), dest.with_suffix(".o")
-        path.write_text(control(assembly, names, arm == "early"))
-        subprocess.run([*clang, path, "-o", obj], check=True)
-        verify(code, linked.text_section(obj, out), offsets, arm)
-        maps.link(dest, example, env, out)
-        # Compare linked virtual addresses, independent of the runtime ASLR slide.
-        if layout(dest, source, local) != (base, vma):
-            raise ValueError("changed linked placement")
-        verify(text, linked.text_section(dest, out), [base + x - vma for x in offsets], arm)
-        builds[arm] = dict(assembly=maps.digest(path), object=maps.digest(obj), binary=maps.digest(dest))
-    return builds, addresses
-
-
-def align_controls(source, example, clang, assembly, original, env, out):
-    """Link the padded control first, then use its actual addresses to split the NOPs."""
-    builds, rows = {}, {}
-    # Only the first link can change handler placement relative to the ordinary build.
-    for arm, boundary in ALIGN.items():
-        dest = out / f"{arm}-{source}"
-        path, obj = dest.with_suffix(".s"), dest.with_suffix(".o")
-        splits = {name: (-rows[name]["padded"]) % boundary if rows else 0 for name in original}
-        path.write_text(control(assembly, original, padding=splits))
-        named = out / "named.o"
-        subprocess.run([*clang, "-Wa,-L", path, "-o", named], check=True)
-        subprocess.run([*clang, path, "-o", obj], check=True)
-        local = symbols(named)
-        code = linked.text_section(obj, out)
-        # Bind private handler offsets to the exact code linked into the driver.
-        if code != linked.text_section(named, out):
-            raise ValueError(f"{arm} symbol companion differs")
-        maps.link(dest, example, env, out)
-        base, vma = layout(dest, source, local)
-        text = linked.text_section(dest, out)
-        offsets = {}
-        # Check each entry and the complete checked tail at its final virtual address.
-        for name, before in splits.items():
-            start, size = local[".L" + name]
-            entry = base + start
-            body = code[start:start + size]
-            window = padded(before)
-            if (body.count(window) != 1 or text[entry - vma:entry - vma + size] != body
-                    or start < local[f"rx_{source}_prepare"][0] or start + size > local["bits.at"][0]):
-                raise ValueError(f"{arm} unexpected checked handler {name}")
-            at = start + body.index(window)
-            guard = base + at
-            jump = guard + len(CHECKED) + before
-            offsets[at] = before
-            # Keep the original entry and jump for the normal comparison.
-            if arm == "padded":
-                rows[name] = dict(default_entry=original[name]["entry"], default=original[name]["default"],
-                                  entry=entry, guard=guard, loads=[guard + len(GUARD), guard + len(GUARD) + 7],
-                                  padding={})
-            row = rows[name]
-            # A shifted entry or guard would also move the two fixed loads.
-            if (entry, guard) != (row["entry"], row["guard"]) or jump % boundary:
-                raise ValueError(f"{arm} changed placement for {name}")
-            row[arm] = jump
-            row["padding"][arm] = [before, 32 - before]
-        # Check the whole object and linked text outside the exact padding windows.
-        if arm == "padded":
-            reference = code, text, base, vma
-        if reference[2:] != (base, vma) or len(offsets) != 76:
-            raise ValueError("inconsistent padded layout")
-        verify(reference[0], code, offsets, arm, padding=offsets)
-        linked_offsets = {base + at - vma: n for at, n in offsets.items()}
-        verify(reference[1], text, linked_offsets, arm, padding=linked_offsets)
-        builds[arm] = dict(assembly=maps.digest(path), object=maps.digest(obj), binary=maps.digest(dest))
-    return builds, rows
-
-
-def trailing(assembly, pads):
-    """Place NOPs outside each function, before the next alignment directive."""
-    lines = assembly.splitlines(keepends=True)
-    labels = {line.partition(":")[0]: i for i, line in enumerate(lines) if line.startswith(".Lthread.")}
-    # Include division and remainder. Their direct paths also end in a single jump.
-    for name, count in pads.items():
-        start = labels[".L" + name]
-        end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith(".Lfunc_end"))
-        last = lines[end - 1].split("#")[0].split()
-        # Require the unconditional exit and its own complete function trailer.
-        if (last != ["jmpq", "*%rax"] or lines[end + 1].split()[:2] != [".size", f".L{name},"]
-                or lines[end + 2].strip() != ".cfi_endproc" or count < 0 or count % 16):
-            raise ValueError(f"unexpected packing boundary for {name}")
-        # A handler that already has the checked spacing needs no directive.
-        if count:
-            lines[end + 2] += f"\t.nops {count}, 9\n"
-    return "".join(lines)
-
-
 def extra_padding(arm, row):
     """Count only bytes beyond the existing direct span, which already includes alignment."""
     direct = row["direct-next"]
@@ -281,53 +83,6 @@ def extra_padding(arm, row):
         slot = (direct["size"] + quantum - 1) // quantum * quantum
         return slot - direct["span"]
     return {"direct-next": 0, "plus16": 16, "restored": row["default"]["span"] - direct["span"]}[arm]
-
-
-def packing(source, example, builds, env, out, arms):
-    """Recover spacing from adjacent function symbols and verify every linked leaf."""
-    rows = {name: {} for name in sorted(set(sites()) | EXCLUDED)}
-    extra, bodies = {}, {}
-    # Measure the ordinary builds first. Generate both variants from direct-next.
-    for arm in arms:
-        dest = out / f"{arm}-{source}"
-        pads = dict.fromkeys(rows, 0)
-        # Retain the direct assembly and its assembler flags for both padded arms.
-        if arm in ("default", "direct-next"):
-            assembly, clang = emit(dest, builds[arm][source]["compiler"])
-        # Generate the two controls from that same direct build.
-        else:
-            # Include the following function even when it is outside the 82 sites.
-            pads = {name: extra_padding(arm, row) for name, row in rows.items()}
-            path, obj = dest.with_suffix(".s"), dest.with_suffix(".o")
-            path.write_text(trailing(assembly, pads))
-            subprocess.run([*clang, path, "-o", obj], check=True)
-            maps.link(dest, example, env, out)
-            extra[arm] = dict(assembly=maps.digest(path), object=maps.digest(obj), binary=maps.digest(dest))
-        local, code, base, vma, text = inspect_link(dest, source, clang, out)
-        functions = sorted((at, name) for name, (at, size) in local.items() if size)
-        following = {name: (end - at, nxt) for (at, name), (end, nxt) in zip(functions, functions[1:])}
-        # Verify the full instruction body and all requested padding after linking.
-        for name, row in rows.items():
-            label = ".L" + name
-            start, size = local[label]
-            span, nxt = following[label]
-            body = code[start:start + size]
-            pad = nops(pads[name])
-            at = base + start - vma
-            # Compare the complete handler and requested NOPs in both images.
-            if (start < local[f"rx_{source}_prepare"][0] or start + span > local["bits.at"][0]
-                    or size + len(pad) > span or code[start + size:start + size + len(pad)] != pad
-                    or text[at:at + size + len(pad)] != body + pad):
-                raise ValueError(f"unverified {arm} handler {name}")
-            # Only the checked arm has a different instruction stream.
-            if arm == "direct-next":
-                bodies[name] = body
-            # The final indirect jump must precede all inserted bytes.
-            if arm != "default" and (body != bodies[name] or not body.endswith(TAIL)):
-                raise ValueError(f"changed direct instructions in {name}")
-            row[arm] = dict(entry=base + start, offset=start, span=span, following=nxt, size=size,
-                            padding=len(pad), sha256=hashlib.sha256(body).hexdigest())
-    return extra, rows
 
 
 def validate_packing(rows, arms):
@@ -438,7 +193,7 @@ def entries(source, builds, out, backend):
     return rows
 
 
-def schedule(arms=ARMS):
+def schedule(arms):
     """Alternate pairs or use two Williams squares for the four-arm experiments."""
     # Reverse the two checked processes after every round.
     if len(arms) == 2:
@@ -484,8 +239,8 @@ def validate_addresses(rows, mode):
         # The fixed prefix ends immediately before the unshifted jump.
         if (row["default_entry"] <= 0 or row["default_entry"] % 16 or guard <= entry
                 or row["default"] - row["default_entry"] != row["padded"] - entry
-                or row["loads"] != [guard + len(GUARD), guard + len(GUARD) + 7]
-                or row["padded"] != guard + len(CHECKED) or set(row["padding"]) != set(ALIGN)):
+                or row["loads"] != [guard + LEGACY_GUARD_BYTES, guard + LEGACY_GUARD_BYTES + 7]
+                or row["padded"] != guard + LEGACY_GUARD_BYTES + LEGACY_LOAD_BYTES or set(row["padding"]) != set(ALIGN)):
             raise ValueError("invalid checked dispatch")
         # Only the minimum forward displacement satisfies this experiment.
         for arm, boundary in ALIGN.items():
@@ -636,7 +391,7 @@ def summary(data):
 def main():
     """Build on native Linux, check both links, then sample the common inputs."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=MODES, default="placement")
+    parser.add_argument("--mode", choices=ENTRY_MODES, default="entry")
     mode = parser.parse_args().mode
     arms = MODES[mode]
     out = bench.OUT.with_name(mode)
@@ -663,31 +418,15 @@ def main():
     # Check the ordinary direct build when present.
     if "direct-next" in arms:
         maps.check_builds(builds, variants, False)
-    addresses = {}
-    # Finish all source-only builds before compiling any inspection companions.
-    if mode in ENTRY_MODES:
-        entry_builds(builds, env, out, mode)
-    # Locate handlers separately for the two bridges.
-    for src, ex in maps.DRIVERS:
-        # Entry alignment needs only read-only verification of the ordinary links.
-        if mode in ENTRY_MODES:
-            addresses[src] = entries(src, builds, out, backend)
-            continue
-        # Direct padding requires symbol spans from both ordinary builds.
-        if mode in PACKING_MODES:
-            extra, addresses[src] = packing(src, ex, builds, env, out, arms)
-        # Guard controls use the ordinary checked build alone.
-        else:
-            extra, addresses[src] = controls(src, ex, builds["default"][src]["compiler"], env, out, mode)
-        # Retain hashes for the generated controls alongside the normal builds.
-        for arm, info in extra.items():
-            builds.setdefault(arm, {})[src] = info
+    # Inspect the ordinary links only after all source-only builds finish.
+    entry_builds(builds, env, out, mode)
+    addresses = {src: entries(src, builds, out, backend) for src, _ in maps.DRIVERS}
     folder, paths, fixtures, cases = maps.prepare_inputs(out, cargo, "default")
     data = dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, cpu=bench.cpu_model(),
                 arch=platform.machine(), os=platform.system(), isa=isa,
                 compiler=bench.output(env["XLLC"], "--version"), rust=bench.output("rustc", "--version"),
                 rustflags=env["RUSTFLAGS"], pvm_fusion=False, builds=builds, addresses=addresses,
-                excluded=[] if mode in FULL else sorted(EXCLUDED),
+                excluded=[],
                 fixtures=fixtures, fixture=maps.digest(bench.FIXTURE))
     metadata(data)
     # Time only uninstrumented drivers. Each sample checks its result.
