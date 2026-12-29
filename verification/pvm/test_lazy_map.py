@@ -106,6 +106,13 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             maps.summary(self.data)
 
+    def test_available_experiments(self):
+        """Keep historical comparisons replayable without offering identical builds."""
+        self.assertEqual(maps.ACTIVE, ("map", "branch"))
+        self.assertNotIn("Control uses", maps.summary(self.data))
+        self.data["baseline"] = "directional dispatch with eager branch linking"
+        self.assertIn("Control uses directional dispatch with eager branch linking.", maps.summary(self.data))
+
     def test_bad_order(self):
         """Reject a repeated launch order even if the schedule metadata is correct."""
         group = self.data["guests"]

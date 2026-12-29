@@ -425,25 +425,24 @@ Run **Compare PVM preparation and dispatch** manually on master. The
 workflow `.github/workflows/pvm-lazy-map.yml` runs natively on x86-64
 with `x86-64-v3` for both the bridge and Rust driver. Choose one
 `experiment` input. Each row lists the extra defines on top of the
-normal build with default fusion, tail dispatch and `-O3`.
+normal build with default fusion, directional dispatch, eager branch
+linking and `-O3`.
 
 | Experiment | Control | Candidate |
 | --- | --- | --- |
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
-| `directional` | Default | `-Dpvm_directional` |
-| `directional-branch` | `-Dpvm_directional` | `-Dpvm_directional -Dpvm_lazy_branch` |
 
-For a local comparison run `make setup`, then use a clean checkout.
-For example, `python3 verification/pvm/lazy_map.py --experiment directional`
-uses eager linking on both arms. Replace `directional` with
-`directional-branch` to measure lazy linking with directional dispatch
-on both arms. Reports go to `build/verification/pvm/lazy-<experiment>/`.
+Run `make setup` from a clean checkout, then run
+`python3 verification/pvm/lazy_map.py` for the offset map comparison.
+Add `--experiment branch` to compare eager and lazy branch linking.
+Reports go to `build/verification/pvm/lazy-<experiment>/`.
+The local command runs the driver tests. The workflow adds
+`--check-interpreter` for the full PVM suite before sampling.
 
-The local command runs the driver tests. The workflow also passes
-`--check-interpreter` to run the full PVM suite, including all 16
-predicates, for each selected opt-in build before sampling. The
-`directional-branch` workflow therefore checks both builds.
+Earlier comparisons remain available through `lazy_map.summary(data)`.
+Only options that change the current interpreter appear in the runner.
+Use the measured revision for earlier benchmark schemas.
 
 The control generates checked guest fixtures once. For each of the 22
 workloads, it launches the two variants in adjacent independent processes
