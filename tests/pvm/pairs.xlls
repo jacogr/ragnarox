@@ -1798,6 +1798,69 @@ define private i1 @check.index.priority(%Program %p, &ref %Memory ~mapped) {
 	&try @check.extract(%twice, 1)
 }
 
+&test "multiply then subtract requires a single right-hand use at the same width" {
+	~width: i32 = 1
+	&cfg(define = "pvm_fusion_mul_sub") { ~width = 2 }
+	; The word product overwrites r2 and the difference updates the accumulator r1.
+	%word = &try @program.validate(&s"\00\00\08\C0\21\02\BF\21\01\32\00\49")
+	&try @check.extract(%word, ~width)
+	; Keep both results, then overwrite the product with the final difference.
+	%full = &try @program.validate(&s"\00\00\08\CA\21\02\C9\21\03\32\00\49")
+	&try @check.extract(%full, ~width)
+	%alias = &try @program.validate(&s"\00\00\08\CA\11\02\C9\21\02\32\00\49")
+	&try @check.extract(%alias, ~width)
+	; Subtraction cannot commute, use the product twice or ignore it.
+	%left = &try @program.validate(&s"\00\00\08\C0\21\02\BF\12\01\32\00\49")
+	%twice = &try @program.validate(&s"\00\00\08\CA\21\02\C9\22\01\32\00\49")
+	%independent = &try @program.validate(&s"\00\00\08\CA\21\03\C9\21\01\32\00\49")
+	&try @check.extract(%left, 1)
+	&try @check.extract(%twice, 1)
+	&try @check.extract(%independent, 1)
+	; Neither a width change nor an omitted marker can cross the pair boundary.
+	%mixed = &try @program.validate(&s"\00\00\08\CA\21\02\BF\21\01\32\00\49")
+	%wide = &try @program.validate(&s"\00\00\08\C0\21\02\C9\21\01\32\00\49")
+	%gap = &try @program.validate(&s"\00\00\09\C0\21\02\02\BF\21\01\32\00\99\00")
+	&try @check.extract(%mixed, 1)
+	&try @check.extract(%wide, 1)
+	&try @check.extract(%gap, 1)
+}
+
+&test "word multiply and subtract extend each result and charge once on interior entry" {
+	%p = &try @program.validate(&s"\00\00\08\C0\21\02\BF\21\01\32\00\49")
+	~s: ptr(%Prepared) = @pairs.owner
+	@prepared.init(~s[0], %p)
+	~ram: %Memory = zeroinitializer
+	~seed: %Machine = @machine.init(0, 1000)
+	~seed/regs[0] = 4294901760
+	~seed/regs[1] = 1
+	~seed/regs[2] = u0x1234567880000000
+	; Obtain the independent block price before checking either side of the debit.
+	~oracle: %Machine = ~seed
+	%step = @interpreter.step(%p, ~oracle, ~ram)
+	&try icmp eq i8 %step/reason, &Reason::Continue
+	%cost = sub i64 1000, ~oracle/gas
+	~seed/gas = sub i64 %cost, 1
+	&try @compare.pair(%p, ~seed)
+	~seed/gas = %cost
+	%exit = @prepared.run(~s[0], ~seed, ~ram)
+	&try icmp eq i8 %exit/reason, &Reason::Halt
+	&try icmp eq i64 %exit/gas, 0
+	&try icmp eq i64 ~seed/regs[2], -2147483648
+	&try icmp eq i64 ~seed/regs[1], -2147483647
+	; Unpaid entry owes the full block but skips the multiply with live r2.
+	~seed/pc = 3
+	~seed/regs[1] = 13
+	~seed/regs[2] = 5
+	~seed/gas = sub i64 %cost, 1
+	&try @compare.pair(%p, ~seed)
+	~seed/gas = %cost
+	%suffix = @prepared.run(~s[0], ~seed, ~ram)
+	&try icmp eq i8 %suffix/reason, &Reason::Halt
+	&try icmp eq i64 %suffix/gas, 0
+	&try icmp eq i64 ~seed/regs[1], 8
+	&try icmp eq i64 ~seed/regs[2], 5
+}
+
 &test "literal consumers preserve signed values and operand order" {
 	~width: i32 = 1
 	&cfg(define = "pvm_fusion_literal_alu") { ~width = 2 }

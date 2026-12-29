@@ -1522,6 +1522,24 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 		~at = %j
 		%pc = ~table/entries[%i]/pc
 		%op = ~p/frame/code/data[&(zext i32 %pc to i64)]
+		&cfg(define = "pvm_fusion_mul_sub") {
+			; CORE-V CV32E40P v1.8.3, Table 44, cv.msu: rD = rD - rs1 * rs2.
+			; https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html#bit-x-32-bit-multiply-accumulate-operations
+			; Extend the accumulator idiom to a separate destination and full width.
+			&if or i1 &(icmp eq i8 %op, 192), &(icmp eq i8 %op, 202) {
+				; The subtract opcode is one below multiply at each width.
+				&if icmp eq i8 &(@fusion.after(~p, ~table, %i, %j)), &(sub i8 %op, 1) {
+					%product = ~table/hot[%i]/a0
+					; Require the product on the right of the subtraction.
+					&if icmp ne i32 ~table/hot[%j]/a2, %product { &continue }
+					; The accumulator must survive the product write.
+					&if icmp eq i32 ~table/hot[%j]/a1, %product { &continue }
+					~table/handlers[%i] = select i1 &(icmp eq i8 %op, 192), ptr @thread.msu.word, ptr @thread.msu.full
+					~at = add i64 %i, 2
+					&continue
+				}
+			}
+		}
 		&cfg(define = "pvm_fusion_mul_add") {
 			; TuneFusionMulAdd requires matching widths. Preserve the product
 			; even if a separate destination receives the sum.
@@ -6289,6 +6307,22 @@ define private %Target @thread.logic.rr.or.or.live(&ref %Thread ~t, %Target %pos
 	~t/machine/regs[%dst] = %mid
 	~t/machine/regs[%out] = %res
 	%successor = add i32 %pos, 2
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+}
+
+&cfg(define = "pvm_fusion_mul_sub") {
+; Preserve the sign-extended word product before subtracting and extending again.
+define private %Target @thread.msu.word(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 192, i8 191)
+	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
+	ret i32 %dispatched
+}
+
+; Commit the full product before the difference, including aliased writes.
+define private %Target @thread.msu.full(&ref %Thread ~t, %Target %pos) align 16 {
+	%successor = call i32 @thread.direct(ptr &addr(~t), i32 %pos, i8 202, i8 201)
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
 }
