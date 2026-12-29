@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:package> { %WorkPackage, @package.read, @package.write }
+&import <rx-types:item> { %WorkItem }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "package host, context, token, config and one item at independent offsets" {
+	~src: [269 x i8] = zeroinitializer
+	~src[0] = 1
+	~src[4] = 2
+	~src[36] = 3
+	~src[205] = 1
+	~src[206] = 4
+	~src[207] = 2
+	~src[208] = 5
+	~src[209] = 6
+	~src[210] = 1
+	~src[211] = 7
+	~src[268] = 8
+	%wire = @slice.from<&const i8>(&addr(~src[0]), 269)
+	~r: %Reader = @reader.from(%wire)
+	~slots: [1 x %WorkItem] = zeroinitializer
+	%slots = @slice.from(&addr(~slots[0]), 1)
+	%pkg = &try @package.read(~r, %slots)
+	&try icmp eq i64 ~r/pos, 268
+	&try icmp eq i32 %pkg/host/value, 1
+	&try icmp eq i8 %pkg/code/bytes/data[0], 2
+	&try icmp eq i8 %pkg/context/anchor/bytes/data[0], 3
+	&try @str.equal(%pkg/token, &s"\04")
+	&try @str.equal(%pkg/config, &s"\05\06")
+	&try icmp eq i32 %pkg/items/data[0]/service/value, 7
+	~dst: [269 x i8] = zeroinitializer
+	~dst[268] = 8
+	~scratch: [268 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 269)))
+	&try @package.write(~w, %pkg, &(@slice.from(&addr(~scratch[0]), 268)))
+	&try icmp eq i64 ~w/pos, 268
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 269)))
+}
+
+&test "package count and caller storage bounds protect both cursors" {
+	~src: [1177 x i8] = zeroinitializer
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 1177)))
+	~slots: [17 x %WorkItem] = zeroinitializer
+	%slots = @slice.from(&addr(~slots[0]), 17)
+	&try(none) @package.read(~r, %slots)
+	~src[207] = 17
+	&try(none) @package.read(~r, %slots)
+	~src[207] = 16
+	&try(none) @package.read(~r, &(@slice.from(&addr(~slots[0]), 15)))
+	~r/bytes/len = 1119
+	&try(none) @package.read(~r, %slots)
+	&try icmp eq i64 ~r/pos, 0
+	~r/bytes/len = 1120
+	%pkg = &try @package.read(~r, %slots)
+	&try icmp eq i64 ~r/pos, 1120
+	~dst: [1120 x i8] = zeroinitializer
+	~dst[0] = 42
+	~scratch: [1120 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 1120)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 1120)))
+	&try !@package.write(~w, %pkg, &(@slice.from(&addr(~scratch[0]), 1119)))
+	~w/bytes/len = 1119
+	&try !@package.write(~w, %pkg, %tmp)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+	~w/bytes/len = 1120
+	&try @package.write(~w, %pkg, %tmp)
+	&try icmp eq i64 ~w/pos, 1120
+}
+
+&test "package totals include both items even when fields individually fit" {
+	~src: [322 x i8] = zeroinitializer
+	~src[207] = 2
+	~src[260] = 1
+	~src[318] = 12
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 322)))
+	~slots: [2 x %WorkItem] = zeroinitializer
+	%slots = @slice.from(&addr(~slots[0]), 2)
+	&try(none) @package.read(~r, %slots)
+	&try icmp eq i64 ~r/pos, 0
+	~src[260] = 0
+	%pkg = &try @package.read(~r, %slots)
+	~dst: [358 x i8] = zeroinitializer
+	~dst[0] = 42
+	~scratch: [358 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 358)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 358)))
+	~slots[0]/exports = 1
+	&try !@package.write(~w, %pkg, %tmp)
+	~slots[0]/exports = 0
+	~slots[0]/refine = 23500000000
+	~slots[1]/refine = 1
+	&try !@package.write(~w, %pkg, %tmp)
+	~slots[0]/refine = 23499999999
+	~slots[0]/accumulate = 47000000
+	~slots[1]/accumulate = 1
+	&try !@package.write(~w, %pkg, %tmp)
+	~slots[0]/accumulate = 46999999
+	~slots[0]/extrinsics = &s"0123456789abcdefABCDEFGHIJKLMNOP\FF\FF\FF\FF"
+	&try !@package.write(~w, %pkg, %tmp)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+	~slots[0]/extrinsics = &s""
+	&try @package.write(~w, %pkg, %tmp)
+	&try icmp eq i64 ~w/pos, 322
+}
+
+&test "only distinct tagged package imports consume remaining dependency slots" {
+	; Seven prerequisites and three imports, two sharing a package hash.
+	~src: [591 x i8] = zeroinitializer
+	~src[204] = 7
+	~i: i64 = 0
+	; Sort by the first byte to isolate the combined dependency check.
+	&while icmp ult i64 ~i, 7 {
+		%offset = add i64 205, &(mul i64 ~i, 32)
+		~src[%offset] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	~src[431] = 1
+	~src[487] = 3
+	~src[521] = u0x80
+	~src[554] = 1
+	~src[555] = u0x80
+	~src[556] = 9
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 591)))
+	~slots: [1 x %WorkItem] = zeroinitializer
+	%slots = @slice.from(&addr(~slots[0]), 1)
+	%pkg = &try @package.read(~r, %slots)
+	&try icmp eq i64 ~r/pos, 591
+	&try icmp eq i64 %pkg/items/data[0]/imports/len, 102
+	; Tagging the third reference adds another distinct package.
+	~src[589] = u0x80
+	~r/pos = 0
+	&try(none) @package.read(~r, %slots)
+	&try icmp eq i64 ~r/pos, 0
+}

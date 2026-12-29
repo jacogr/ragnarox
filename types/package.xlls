@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 258–266 and
+; work_packages_and_reports.tex lines 60–136.
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.read.variable, @bytes.write.variable, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:primitive> { %Hash, %ServiceId, @service.read, @service.write, @hash.read, @hash.write }
+&import <rx-types:context> { %Context, @context.read, @context.write }
+&import <rx-types:item> { %WorkItem, @item.read, @item.stage }
+&import <rx-types:manifest> { @import.ref.read, @extrinsic.ref.read }
+
+%WorkPackage = &struct {
+	host: %ServiceId, code: %Hash, context: %Context, token: %Bytes,
+	config: %Bytes, items: %Slice(%WorkItem)
+}
+
+; Count distinct tagged package hashes. Prerequisites consume separate slots.
+%Dependencies = &struct { hashes: [8 x %Hash], used: i64, limit: i64 }
+
+; A repeated package hash costs no additional dependency.
+define private i1 @dependency.add(&ref %Dependencies ~deps, %Hash %hash) {
+	~i: i64 = 0
+	; Compare at most eight borrowed hash views.
+	&while icmp ult i64 ~i, ~deps/used {
+		; Match by content even when references occupy different ranges.
+		&if @str.equal(~deps/hashes[~i]/bytes, %hash/bytes) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	; Reserve only after excluding duplicates, including at capacity.
+	&try icmp ult i64 ~deps/used, ~deps/limit
+	~deps/hashes[~deps/used] = %hash
+	~deps/used = add i64 ~deps/used, 1
+	&ret true
+}
+
+; Called only after checking each field in the reader or staging writer.
+; At most sixteen bounded items and 128 external u32 lengths fit easily in u64.
+define private i1 @package.limits(%WorkPackage %pkg) {
+	~deps: %Dependencies = zeroinitializer
+	~deps/limit = sub i64 8, &(udiv i64 %pkg/context/prerequisites/len, 32)
+	~input: i64 = add i64 %pkg/token/len, %pkg/config/len
+	~refine: i64 = 0
+	~accumulate: i64 = 0
+	~imports: i64 = 0
+	~exports: i64 = 0
+	~extrinsics: i64 = 0
+	~i: i64 = 0
+	; All budgets span the entire package.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~item: %WorkItem = %pkg/items/data[~i]
+		~refine = add i64 ~refine, ~item/refine
+		~accumulate = add i64 ~accumulate, ~item/accumulate
+		~exports = add i64 ~exports, ~item/exports
+		%count = udiv i64 ~item/imports/len, 34
+		~imports = add i64 ~imports, %count
+		~extrinsics = add i64 ~extrinsics, &(udiv i64 ~item/extrinsics/len, 36)
+		; Reject excessive work before scanning a manifest.
+		&try icmp ule i64 ~refine, 23500000000
+		&try icmp ule i64 ~accumulate, 47000000
+		&try icmp ule i64 ~exports, 3072
+		&try icmp ule i64 ~imports, 3072
+		&try icmp ule i64 ~extrinsics, 128
+		; Each import accounts for its segment and maximum proof footprint.
+		~input = add i64 ~input, ~item/payload/len
+		~input = add i64 ~input, &(mul i64 %count, 4488)
+		~refs: %Reader = @reader.from(~item/imports)
+		; Only tagged hashes require a later segment root lookup.
+		&while icmp ult i64 ~refs/pos, ~refs/bytes/len {
+			; The item has already established exact reference widths.
+			&if %ref = @import.ref.read(~refs) {
+				; Untagged roots do not refer to an exporting package by hash.
+				&if %ref/package { &try @dependency.add(~deps, %ref/hash) }
+			; Reject any incomplete reference.
+			} &else { &ret false }
+		}
+		~refs = @reader.from(~item/extrinsics)
+		; Extrinsic input costs the declared payload length, not the reference width.
+		&while icmp ult i64 ~refs/pos, ~refs/bytes/len {
+			; Extend before summing even if one length already exceeds the budget.
+			&if %xt = @extrinsic.ref.read(~refs) {
+				~input = add i64 ~input, &(zext i32 %xt/length to i64)
+			; Reject any incomplete reference.
+			} &else { &ret false }
+		}
+		&try icmp ule i64 ~input, 13791360
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Result items borrow caller slots and all variable fields borrow input.
+define ?%WorkPackage @package.read(&ref %Reader ~r, %Slice(%WorkItem) %slots) {
+	~trial: %Reader = ~r
+	~pkg: %WorkPackage = zeroinitializer
+	~pkg/host = &try @service.read(~trial)
+	~pkg/code = &try @hash.read(~trial)
+	~pkg/context = &try @context.read(~trial)
+	~pkg/token = &try @bytes.read.variable(~trial, 13791360)
+	~pkg/config = &try @bytes.read.variable(~trial, 13791360)
+	%count = &try @tag.read(~trial, 16)
+	; Work packages must contain at least one item.
+	&if icmp eq i64 %count, 0 { &ret(none) }
+	~pkg/items = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	; Fill only slots covered by the checked count.
+	&while icmp ult i64 ~i, %count {
+		~pkg/items/data[~i] = &try @item.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	; Discard the trial cursor on any combined budget failure.
+	&if !@package.limits(~pkg) { &ret(none) }
+	~r = ~trial
+	&ret ~pkg
+}
+
+; Stage in disjoint caller scratch. Commit only after all item and package checks.
+define i1 @package.write(&ref %Writer ~w, %WorkPackage %pkg, %Slice(i8) %scratch) {
+	&try icmp uge i64 %pkg/items/len, 1
+	&try icmp ule i64 %pkg/items/len, 16
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Scratch capacity cannot extend the output.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @service.write(~stage, %pkg/host)
+	&try @hash.write(~stage, %pkg/code)
+	&try @context.write(~stage, %pkg/context)
+	&try @bytes.write.variable(~stage, 13791360, %pkg/token)
+	&try @bytes.write.variable(~stage, 13791360, %pkg/config)
+	&try @tag.write(~stage, 16, %pkg/items/len)
+	~i: i64 = 0
+	; Each item appends directly to the same disposable buffer.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		&try @item.stage(~stage, %pkg/items/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&try @package.limits(%pkg)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
