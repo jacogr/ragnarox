@@ -100,3 +100,27 @@ encode as a single zero count.
 - `@state.output.stage(stage, item)` encodes a single 36-byte leaf
   into separate temporary storage without a count. Discard the stage
   on failure because it can contain a partial tuple.
+
+## Service accounts
+
+Import `<rx-types:stateaccount>` for the value at `C(255, s)`. The fixed
+105-byte tuple holds the following fields in wire order. Numbers are
+unsigned and little-endian.
+
+| Offset | Bytes | Contents |
+| ---: | ---: | --- |
+| 0 | 1 | Required zero |
+| 1 | 32 | Code hash |
+| 33 | 8 | Supervisor identifier and creation slot, four bytes each |
+| 41 | 48 | Balance, supervisor balance, minimum accumulation gas, minimum memo gas, octet count and gratis offset, eight bytes each |
+| 89 | 16 | Item count, creation slot, last accumulation slot and parent service identifier, four bytes each |
+
+`@state.account.read(reader)` returns a `%ServiceAccount` with a borrowed
+code hash. Keep the source live and unchanged while using that view.
+`@state.account.write(writer, account)` stages the tuple locally so the
+source and destination may overlap. On failure both operations preserve
+the cursor and a failed write preserves the destination.
+
+The wire codec retains the supplied counters. Checking usage against
+the [service dictionaries](../vendor/graypaper/text/accounts.tex)
+requires the associated records, which have separate state keys.
