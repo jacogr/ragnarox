@@ -5,6 +5,7 @@
 """Compare typed tiny state entries with pinned, locally supplied trace bytes."""
 
 import argparse
+from collections import Counter
 import ctypes as c
 from pathlib import Path
 import sys
@@ -22,6 +23,8 @@ def native(out):
     lib = verify.build_library(out, HERE / "bridge.xlls", imports)
     lib.rx_component.argtypes = [c.c_uint8, c.c_void_p]
     lib.rx_component.restype = None
+    lib.rx_account.argtypes = [c.c_uint32, c.c_void_p]
+    lib.rx_account.restype = None
     lib.rx_roundtrip.argtypes = [c.c_uint8, c.c_void_p, c.c_uint64, c.c_void_p, c.c_void_p]
     lib.rx_roundtrip.restype = c.c_bool
     lib.rx_history.argtypes = [c.c_void_p, c.c_uint64] * 3
@@ -40,27 +43,51 @@ def reconstruct(lib, prior, post, outputs):
     return result
 
 
-def check(lib, label, entries):
-    """Derive each expected key, decode its value and compare every re-encoded byte."""
+def encode(lib, label, chapter, value):
+    """Require one complete value and return the actual re-encoded bytes."""
+    out = c.create_string_buffer(len(value))
+    stage = c.create_string_buffer(len(value))
+    # The native bridge requires complete consumption of input and output.
+    if not lib.rx_roundtrip(chapter, value, len(value), out, stage):
+        raise ValueError(f"{label} C({chapter}): codec rejected {len(value)} bytes")
+    # Keep a byte-level check in addition to the resulting trie identity.
+    if out.raw != value:
+        raise ValueError(f"{label} C({chapter}): re-encoded bytes differ")
+    return out.raw
+
+
+def check(lib, trie, label, snapshot, totals):
+    """Replace typed entries, preserve opaque records and verify the resulting root."""
+    entries, expected = snapshot
+    result = entries.copy()
     key = c.create_string_buffer(31)
+    typed = 0
     # C(1), C(2), C(3) and C(16) are mandatory even when every authorizer pool is empty.
     for chapter in (1, 2, 3, 16):
         lib.rx_component(chapter, key)
         # Compare with the independent chapter layout before dictionary lookup.
         if key.raw != bytes([chapter]) + bytes(30) or key.raw not in entries:
             raise ValueError(f"{label} C({chapter}): missing or incorrect key")
-        value = entries[key.raw]
-        out = c.create_string_buffer(len(value))
-        stage = c.create_string_buffer(len(value))
-        # The native bridge requires complete consumption of input and output.
-        if not lib.rx_roundtrip(chapter, value, len(value), out, stage):
-            raise ValueError(f"{label} C({chapter}): codec rejected {len(value)} bytes")
-        # A successful parse alone cannot detect field reordering on write.
-        if out.raw != value:
-            raise ValueError(f"{label} C({chapter}): re-encoded bytes differ")
+        result[key.raw] = encode(lib, label, chapter, entries[key.raw])
+        typed += 1
+    accounts = 0
+    # Match the entire sparse account key, since record keys can start with ff.
+    for raw, value in entries.items():
+        # Leave hashed record keys and unimplemented chapters byte-exact.
+        if raw[0] != 255 or any(raw[2:8:2]) or any(raw[8:]):
+            continue
+        service = int.from_bytes(raw[1:8:2], "little")
+        lib.rx_account(service, key)
+        # Compare the native constructor before replacing this exact row.
+        if key.raw != raw:
+            raise ValueError(f"{label} account {service}: key mismatch")
+        result[key.raw] = encode(lib, f"{label} service {service}", 255, value)
+        accounts += 1
+    verify.rebuild(trie, label, (result, expected), verbose=False)
+    totals.update(chapters=typed, accounts=accounts, passthrough=len(entries) - typed - accounts, roots=1)
 
 
-def family_checks(lib, root, checks):
+def family_checks(lib, trie, root, checks, totals):
     """Release each step before loading the next one."""
     snapshots = steps = nonempty = 0
     history = bytes([3]) + bytes(30)
@@ -70,9 +97,9 @@ def family_checks(lib, root, checks):
         before, after = sweep.step_states(root, name, digest, snapshots == 0)
         # Only numbered files carry a pre-state.
         if before is not None:
-            check(lib, name + " pre", before[0])
+            check(lib, trie, name + " pre", before, totals)
             snapshots += 1
-        check(lib, name, after[0])
+        check(lib, trie, name, after, totals)
         # Only a complete pre/post pair defines an accumulation append.
         if before is not None:
             try:
@@ -97,13 +124,17 @@ def main():
     build.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=build) as temp:
         lib = native(Path(temp))
+        trie_dir = Path(temp) / "trie"
+        trie_dir.mkdir()
+        trie = verify.compile_bridge(trie_dir)
+        totals = Counter()
         # Check the whole pinned inventory only on explicit request.
         if args.all:
             total = comparisons = active = 0
             # Reuse the raw runner's pinned manifests and exact-width checks.
             for family, (steps, digest) in sweep.FAMILIES.items():
                 checks = sweep.manifest(args.root, family, steps, digest)
-                count, pairs, nonempty = family_checks(lib, args.root, checks)
+                count, pairs, nonempty = family_checks(lib, trie, args.root, checks, totals)
                 print(f"{family} snapshots={count} appends={pairs} nonempty={nonempty}", flush=True)
                 total += count
                 comparisons += pairs
@@ -112,8 +143,9 @@ def main():
         # The small check requires only the existing pinned fallback genesis.
         else:
             state = verify.load_file(args.root, verify.GENESIS)["state"]
-            check(lib, verify.GENESIS, verify.snapshot(state)[0])
+            check(lib, trie, verify.GENESIS, verify.snapshot(state), totals)
             total = 1
+    print(" ".join(f"{key}={value}" for key, value in totals.items()))
     print(f"{verify.REVISION} C(1), C(2), C(3) and C(16) passed, snapshots={total}")
 
 

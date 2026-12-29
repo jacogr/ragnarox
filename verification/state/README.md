@@ -28,9 +28,17 @@ Both commands derive C(1), C(2), C(3) and C(16) keys, require the entries to be 
 and check that the [state codecs](../../types/STATE.md) consume
 each supplied value and reproduce every byte. The wider check visits all
 eight genesis states and the pre-state and post-state of each of 1,000
-steps. Repeated entries count once per snapshot. This covers these four
-tiny state chapters only. Full configuration, other chapters and block
-execution remain outside the check.
+steps. Repeated entries count once per snapshot.
+
+The runner identifies C(255, s) by the full sparse key layout, extracts
+the service index, reconstructs the key and re-encodes the account.
+It rebuilds the trie with the re-encoded chapters and accounts and
+compares the result with the supplied root. Other entries pass through
+unchanged, including opaque keys starting with ff. The summary counts
+typed chapter rows, account rows, unchanged rows and roots separately.
+For fallback genesis the counts are 4, 1, 16 and 1 respectively.
+A matching root covers the combined mapping. It does not establish typed
+coverage for the unchanged rows, full configuration or block execution.
 
 ## History commitments
 

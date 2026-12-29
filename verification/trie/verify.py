@@ -133,7 +133,7 @@ def compare(label, actual, expected):
         raise ValueError(f"{label}: got {actual.raw.hex()}, expected {expected.hex()}")
 
 
-def rebuild(lib, label, state):
+def rebuild(lib, label, state, *, verbose=True):
     """Check a full rebuild against the supplied state_root."""
     entries, expected = state
     items = array(entries.items())
@@ -143,7 +143,9 @@ def rebuild(lib, label, state):
     if not lib.rx_rebuild(items, len(items), order, root):
         raise ValueError(f"{label}: rebuild failed")
     compare(label, root, expected)
-    print(f"{label}  {len(items)} entries  {expected.hex()}")
+    # The typed runner reports aggregate counts across repeated snapshots.
+    if verbose:
+        print(f"{label}  {len(items)} entries  {expected.hex()}")
 
 
 def replay(lib, label, before, after):
