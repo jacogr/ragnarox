@@ -453,8 +453,9 @@ with the original fused handler. Both builds use the same width-based
 increments and fusion selection. Each comparison uses all
 three timing windows for all 22 workloads, including `doom-init` and
 `doom-tick`. Reports go to `build/verification/pvm/lazy-<experiment>/`.
-The local command runs the driver tests. The workflow adds
-`--check-interpreter` for the full PVM suite before sampling.
+Both drivers run their bridge tests. The workflow also runs the full PVM
+suite for builds with extra defines. The dispatch pointer comparison
+uses the bridge tests alone because the two callback signatures differ.
 
 Use `--experiment dispatch-bases` to compare the previous frame-based
 lookups with passing both array bases through checked tail calls. This

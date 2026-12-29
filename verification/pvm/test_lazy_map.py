@@ -122,8 +122,15 @@ class ComparisonTests(unittest.TestCase):
         self.data.update(experiment="dispatch-bases", baseline=maps.BEFORE_BASES, previous_root=root,
                          interpreters=dict(previous="previous", default=maps.digest(Path("pvm/interpreter.xlls"))))
         for arm, path in (("previous", root), ("default", "pvm")):
-            for info in self.data["builds"][arm].values():
-                info["compiler"]["xllc"] = ["-I", "rx-pvm=" + path]
+            for src, info in self.data["builds"][arm].items():
+                imports = [f"rx-pvm={path}" if a == "rx-pvm=pvm" else a for a in maps.IMPORTS]
+                extra = maps.LIBC if src == "guest" else []
+                info["compiler"]["xllc"] = [
+                    "xllc", "build", f"verification/pvm/{src}.xlls", *imports, *extra, "-O3",
+                    "--emit=obj", "-o", f"/tmp/{arm}-{src}.o", "--clang-arg=-march=x86-64-v3",
+                    "--clang-arg=-mtune=generic", "--verbose",
+                ]
+                info["compiler"]["clang"] = ["clang", "-O3", "-march=x86-64-v3", "-mtune=generic"]
         self.assertEqual(len(self.calls), 352)
         with patch.object(maps, "BEFORE_HASH", "previous"):
             self.assertIn("8 process pairs", maps.summary(self.data))
@@ -131,9 +138,19 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sources"):
                 maps.summary(self.data)
             self.data["interpreters"]["previous"] = maps.BEFORE_HASH
-            self.data["builds"]["previous"]["guest"]["compiler"]["xllc"] = ["-I", "rx-pvm=pvm"]
-            with self.assertRaisesRegex(ValueError, "import"):
-                maps.summary(self.data)
+            for arm, builds in self.data["builds"].items():
+                for src, info in builds.items():
+                    command = info["compiler"]["xllc"]
+                    for change in ("--define=pvm_fusion", "--define=pvm_direct_next"):
+                        with self.subTest(arm=arm, src=src, change=change), self.assertRaises(ValueError):
+                            command.insert(3, change)
+                            maps.summary(self.data)
+                        command.pop(3)
+                    for index in (2, 4, 6, command.index("--emit=obj")):
+                        with self.subTest(arm=arm, src=src, index=index), self.assertRaises(ValueError):
+                            saved, command[index] = command[index], "unexpected"
+                            maps.summary(self.data)
+                        command[index] = saved
 
     def test_gas_windows(self):
         """Keep all 22 cases, both Doom guests and six balanced process pairs."""

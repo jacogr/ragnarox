@@ -16,7 +16,7 @@ from pathlib import Path
 
 import bench
 import guests
-from bench_compiler import FUSION
+from bench_compiler import FUSION, flags
 from doom_init import POLKAVM
 
 # Only offer builds that differ from the current interpreter.
@@ -108,6 +108,28 @@ def check_builds(builds, variants, fused):
             raise ValueError("different compiler or target")
 
 
+def check_dispatch_commands(data, previous):
+    """Only the PVM import and the object destination may vary between arms."""
+    target = flags(bench.X86_TARGET) if data["arch"] == "x86_64" else []
+    builds = data["builds"]
+    tool = builds["default"]["perf"]["compiler"]["xllc"][0]
+    for arm, root in (("previous", previous), ("default", "pvm")):
+        imports = [f"rx-pvm={root}" if arg == "rx-pvm=pvm" else arg for arg in IMPORTS]
+        for src, _ in DRIVERS:
+            compiler = builds[arm][src]["compiler"]
+            argv = compiler["xllc"]
+            extra = LIBC if src == "guest" else []
+            prefix = [tool, "build", str(bench.HERE / f"{src}.xlls"), *imports, *extra,
+                      "-O3", "--emit=obj", "-o"]
+            suffix = [*("--clang-arg=" + arg for arg in target), "--verbose"]
+            if (len(argv) != len(prefix) + 1 + len(suffix) or argv[:len(prefix)] != prefix
+                    or argv[-len(suffix):] != suffix
+                    or Path(argv[len(prefix)]).name != f"{arm}-{src}.o"):
+                raise ValueError("unexpected dispatch command")
+            if [x for x in compiler["clang"] if x.startswith(("-O", "-m"))] != ["-O3", *target]:
+                raise ValueError("unexpected dispatch target")
+
+
 def schedule(pair, experiment):
     """Keep archived six-pair protocols and give dispatch pointers eight pairs."""
     rounds = 8 if experiment == "dispatch-bases" else bench.ROUNDS
@@ -161,10 +183,7 @@ def summary(data):
         previous = Path(data.get("previous_root", ""))
         if previous.name != "previous-pvm" or previous.parent.parent != bench.OUT.with_name("lazy-dispatch-bases"):
             raise ValueError("unexpected control root")
-        for arm, root in (("previous", previous), ("default", "pvm")):
-            for info in data["builds"][arm].values():
-                if [x for x in info["compiler"]["xllc"] if x.startswith("rx-pvm=")] != [f"rx-pvm={root}"]:
-                    raise ValueError("unexpected dispatch import")
+        check_dispatch_commands(data, previous)
     pair = tuple(variants)
     control, candidate = pair
     micro = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
