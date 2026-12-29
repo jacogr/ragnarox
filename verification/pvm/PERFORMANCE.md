@@ -432,11 +432,15 @@ linking and `-O3`.
 | --- | --- | --- |
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
+| `gas` | Default | `-Dpvm_gas_push` |
 
 Run `make setup` from a clean checkout, then run
 `python3 verification/pvm/lazy_map.py` for the offset map comparison.
 Add `--experiment branch` to compare eager and lazy branch linking.
-Reports go to `build/verification/pvm/lazy-<experiment>/`.
+Use `--experiment gas` to inline `@gas.push` at both decode sites with
+the default map, linking and fusion settings. This comparison uses all
+three timing windows for all 22 workloads, including `doom-init` and
+`doom-tick`. Reports go to `build/verification/pvm/lazy-<experiment>/`.
 The local command runs the driver tests. The workflow adds
 `--check-interpreter` for the full PVM suite before sampling.
 

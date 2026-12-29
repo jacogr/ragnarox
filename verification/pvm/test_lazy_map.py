@@ -108,10 +108,37 @@ class ComparisonTests(unittest.TestCase):
 
     def test_available_experiments(self):
         """Keep historical comparisons replayable without offering identical builds."""
-        self.assertEqual(maps.ACTIVE, ("map", "branch"))
+        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas"))
         self.assertNotIn("Control uses", maps.summary(self.data))
         self.data["baseline"] = "directional dispatch with eager branch linking"
         self.assertIn("Control uses directional dispatch with eager branch linking.", maps.summary(self.data))
+
+    def test_gas_windows(self):
+        """Keep all 22 cases, both Doom guests and six balanced process pairs."""
+        self.prepare(("default", "gas"), ((), ("-Dpvm_gas_push",)))
+        self.data["experiment"] = "gas"
+        text = maps.summary(self.data)
+        self.assertIn("default → gas", text)
+        self.assertEqual(len(self.calls), 264)
+        for case in ("doom-init", "doom-tick"):
+            launches = [args[0].name for args in self.calls if args[-1] == case]
+            self.assertEqual(launches, ["default-guest", "gas-guest", "gas-guest", "default-guest"] * 3)
+        for value in (1, 2, 3):
+            self.assertEqual(text.count(f"{value}.000 → {2 * value}.000 (2.000×)"), 22)
+
+    def test_gas_isolation(self):
+        """Reject a missing gas flag or any unrelated flag on either arm."""
+        for arm, source, flags in (
+            ("gas", "guest", []),
+            ("gas", "perf", ["-Dpvm_gas_push", "-Dpvm_lazy_branch"]),
+            ("default", "perf", ["-Dpvm_gas_push"]),
+        ):
+            with self.subTest(arm=arm, source=source):
+                self.prepare(("default", "gas"), ((), ("-Dpvm_gas_push",)))
+                self.data["experiment"] = "gas"
+                self.data["builds"][arm][source]["compiler"]["xllc"] = [*flags, maps.FUSION]
+                with self.assertRaises(ValueError):
+                    maps.summary(self.data)
 
     def test_bad_order(self):
         """Reject a repeated launch order even if the schedule metadata is correct."""
