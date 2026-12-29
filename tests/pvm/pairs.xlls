@@ -43,6 +43,39 @@ define private i1 @compare.readonly(%Program %p, %Machine %seed, &ref %Memory ~r
 	&ret true
 }
 
+&cfg(define = "pvm_direct_next") {
+&cfg(define = "pvm_fusion") {
+; Prepare a scalar reference without disturbing the program under test.
+@pairs.scalar = private global %Prepared zeroinitializer
+
+; A scalar chain can reach the same stop as an indexed or literal pair.
+; Compare the first handler with the same opcode followed by a trap.
+define private i1 @pairs.selection(&ref %Memory ~ram, i32 %slot, i32 %width) {
+	~s: ptr(%Prepared) = @pairs.owner
+	%index = zext i32 %slot to i64
+	%pc = ~s[0]/entries[%index]/pc
+	~wire: [6 x i8] = c"\00\00\02\00\00\03"
+	~wire[3] = ~s[0]/program/frame/code/data[&(zext i32 %pc to i64)]
+	; Zero gas publishes the opcode and trap without executing either.
+	&if %p = @program.validate(&(@slice.from<&const i8>(&addr(~wire[0]), 6))) {
+		~scalar: ptr(%Prepared) = @pairs.scalar
+		@prepared.init(~scalar[0], %p)
+		~cold: %Machine = @machine.init(0, 0)
+		%exit = @prepared.run(~scalar[0], ~cold, ~ram)
+		&try icmp eq i8 %exit/reason, &Reason::OutOfGas
+		%combined = icmp ne ptr ~s[0]/handlers[%index], ~scalar[0]/handlers[1]
+		&ret icmp eq i1 %combined, &(icmp ugt i32 %width, 1)
+	}
+	&ret false
+}
+}
+
+; Return the dispatched index without running the next instruction.
+define private %Target @pairs.stop(&ref %Thread ~t, %Target %slot) {
+	&ret %slot
+}
+}
+
 ; Observe the actual dispatch width for successful instructions.
 ; The prepared handlers run with an already paid block and live operands.
 define private i1 @check.width(%Machine %seed, &ref %Memory ~ram, i32 %slot, i32 %width) {
@@ -55,10 +88,24 @@ define private i1 @check.width(%Machine %seed, &ref %Memory ~ram, i32 %slot, i32
 	~t/ram = &addr(~ram)
 	~t/regions = ~ram/regions
 	%fn = ~s[0]/handlers[&(zext i32 %slot to i64)]
-	%next: %Target = %fn(~t, %slot)
 	~expected: i32 = add i32 %slot, 1
 	; An unfused build always advances by one instruction.
 	&cfg(define = "pvm_fusion") { ~expected = add i32 %slot, %width }
+	&cfg(define = "pvm_direct_next") {
+		&cfg(define = "pvm_fusion") {
+			&try @pairs.selection(~ram, %slot, %width)
+		}
+		; Stop at the expected continuation. Indexed and literal handlers
+		; still need the original callback inside the combined instruction.
+		%at = zext i32 ~expected to i64
+		&try icmp ult i64 %at, ~s[0]/used
+		%saved = ~s[0]/handlers[%at]
+		~s[0]/handlers[%at] = @pairs.stop
+	}
+	%next: %Target = %fn(~t, %slot)
+	&cfg(define = "pvm_direct_next") {
+		~s[0]/handlers[%at] = %saved
+	}
 	&ret icmp eq i32 %next, ~expected
 }
 

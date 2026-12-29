@@ -18,7 +18,7 @@ from bench_compiler import FUSION
 from doom_init import POLKAVM
 
 # Only offer builds that differ from the current interpreter.
-ACTIVE = ("map", "branch", "gas", "post-rw")
+ACTIVE = ("map", "branch", "gas", "direct-next", "post-rw")
 # Keep the original flags for validating reports from earlier revisions.
 # Insertion order sets the control first for fixture generation and ratios.
 DIRECTIONAL = "-Dpvm_directional"
@@ -27,6 +27,9 @@ EXPERIMENTS = {
     "map": ("offset maps", {"default": (), "lazy": ("-Dpvm_lazy_map",)}),
     "branch": ("branch linking", {"default": (), "lazy": (LAZY_BRANCH,)}),
     "gas": ("inlined gas updates", {"default": (), "gas": ("-Dpvm_gas_push",)}),
+    "direct-next": ("direct dispatch to published successors", {
+        "default": (), "direct-next": ("-Dpvm_direct_next",),
+    }),
     "post-rw": ("resident post-increment stores", {"default": (), "post-rw": ("-Dpvm_fusion_post_rw",)}),
     "directional": ("directional dispatch", {"default": (), "directional": (DIRECTIONAL,)}),
     "directional-branch": ("lazy linking with directional dispatch", {
@@ -110,6 +113,9 @@ def summary(data):
         raise ValueError("unknown PVM experiment")
     title, variants = EXPERIMENTS[experiment]
     # Archived reports predate the opt-in default and always used fusion.
+    # Direct dispatch was introduced after the split and always runs unfused.
+    if experiment == "direct-next" and "pvm_fusion" not in data:
+        raise ValueError("missing direct dispatch fusion setting")
     fused = data.get("pvm_fusion", True)
     # Newly recorded comparisons reserve fusion for the resident store experiment.
     if "pvm_fusion" in data and fused is not (experiment == "post-rw"):
