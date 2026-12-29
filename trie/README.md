@@ -70,3 +70,6 @@ capacity return false before modifying storage.
 The trie copies leaf keys and retains node identities. It borrows value
 bytes only during insertion or replacement. Keep inputs outside the pool.
 Retain values separately if later retrieval or persistence is needed.
+
+See [raw state verification](../verification/trie/README.md) to compare
+rebuilds and incremental edits with independently supplied roots.
