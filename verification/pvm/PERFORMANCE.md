@@ -419,14 +419,23 @@ including code, data and probe activity. They do not measure bytes or
 establish how much time was spent handling faults. The probes add overhead,
 so compare first and fresh calls within each engine.
 
-## Offset map comparison
+## Lazy preparation comparisons
 
-Run **Compare PVM offset maps** manually on master for native x86-64.
-For a local comparison, run `make setup` then
-`python3 verification/pvm/lazy_map.py` from a clean checkout.
-Both variants use the current Ragnaröx interpreter with default fusion,
-tail dispatch and `-O3`. Only the candidate adds `-Dpvm_lazy_map`.
-The ordinary benchmark and production defaults stay unchanged.
+Run **Compare PVM lazy preparation** manually on master. Choose `map`
+(the default) or `branch` as the `experiment` input. The workflow
+`.github/workflows/pvm-lazy-map.yml` runs natively on x86-64 with
+`x86-64-v3` for both the bridge and Rust driver. For a local comparison
+run `make setup`, then use one command from a clean checkout.
+
+| Command | Candidate define | Output under `build/verification/pvm/` |
+| --- | --- | --- |
+| `python3 verification/pvm/lazy_map.py` | `-Dpvm_lazy_map` | `lazy-map/` |
+| `python3 verification/pvm/lazy_map.py --experiment branch` | `-Dpvm_lazy_branch` | `lazy-branch/` |
+
+The control uses eager offset maps and eager branch linking. Each
+candidate adds only its selected define. Both arms use default fusion,
+tail dispatch and `-O3`. The branch comparison covers all ten immediate
+and six register predicates in the interpreter tests before sampling.
 
 The driver generates checked guest fixtures once. For each of the 22
 workloads, it launches the two variants in adjacent independent processes

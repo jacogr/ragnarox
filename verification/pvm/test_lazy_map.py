@@ -1,8 +1,9 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Verify the paired map experiment without building a guest."""
+"""Verify the paired map and branch experiments without building a guest."""
 
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -24,7 +25,7 @@ class MapComparisonTests(unittest.TestCase):
 
         builds = {}
         for arm in maps.ARMS:
-            flags = [maps.FLAG] if arm == "lazy" else []
+            flags = ["-Dpvm_lazy_map"] if arm == "lazy" else []
             compiler = dict(xllc=flags + [maps.FUSION], clang=["clang"], version="test")
             builds[arm] = {s: dict(compiler=compiler, object=arm, binary=arm) for s, _ in maps.DRIVERS}
         cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
@@ -32,8 +33,8 @@ class MapComparisonTests(unittest.TestCase):
             self.data = dict(schema=bench.SCHEMA, windows=bench.INDICES, cpu="test", arch="x86_64",
                              revision="test", builds=builds, fixture=maps.digest(bench.FIXTURE),
                              fixtures=dict.fromkeys(guests.CASES, "test"),
-                             micro=maps.series("perf", cases, None),
-                             guests=maps.series("guest", guests.CASES, None))
+                             micro=maps.series("perf", cases, None, Path("lazy-map")),
+                             guests=maps.series("guest", guests.CASES, None, Path("lazy-map")))
         self.calls = [call.args[0] for call in calls.call_args_list]
 
     def test_schedule_and_windows(self):
@@ -50,6 +51,26 @@ class MapComparisonTests(unittest.TestCase):
         self.assertEqual(text.count("2.000 → 4.000 (2.000×)"), 22)
         self.assertEqual(text.count("3.000 → 6.000 (2.000×)"), 22)
 
+    def test_branch_windows(self):
+        """Require the selected experiment on both drivers and replay all three windows."""
+        self.data["experiment"] = "branch"
+        for source, _ in maps.DRIVERS:
+            self.data["builds"]["lazy"][source]["compiler"]["xllc"] = ["-Dpvm_lazy_branch", maps.FUSION]
+        text = maps.summary(self.data)
+        self.assertIn("Ragnaröx branch linking", text)
+        self.assertEqual(text.count("(2.000×)"), 66)
+        self.data["experiment"] = "map"
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
+
+    def test_mixed_experiments(self):
+        """A branch report must reject a guest compiled for offset maps."""
+        self.data["experiment"] = "branch"
+        self.data["builds"]["lazy"]["perf"]["compiler"] = dict(
+            xllc=["-Dpvm_lazy_branch", maps.FUSION], clang=["clang"], version="test")
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
+
     def test_bad_order(self):
         """Reject a repeated launch order even if the schedule metadata is correct."""
         group = self.data["guests"]
@@ -65,6 +86,6 @@ class MapComparisonTests(unittest.TestCase):
 
     def test_missing_define(self):
         """Require the opt-in flag on both candidate bridges."""
-        self.data["builds"]["lazy"]["perf"]["compiler"]["xllc"].remove(maps.FLAG)
+        self.data["builds"]["lazy"]["perf"]["compiler"]["xllc"].remove("-Dpvm_lazy_map")
         with self.assertRaises(ValueError):
             maps.summary(self.data)

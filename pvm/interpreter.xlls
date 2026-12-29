@@ -2874,6 +2874,7 @@ define private %Target @thread.pause(&ref %Thread ~t, i64 %pc) {
 	ret i32 &Dispatch::Exit
 }
 
+&cfg(define != "pvm_lazy_branch") {
 ; Publish both charge indices together. If either block cannot fit, keep
 ; both byte PCs and let the caller resume at the chosen successor.
 define private %Target @thread.bind.branch(&ref %Thread ~t, %Target %pos, %Handler %resolved) {
@@ -2903,6 +2904,33 @@ define private %Target @thread.branch.pc(&ref %Thread ~t, %Target %pos) align 16
 	%op = ~t/program[0]/frame/code/data[%pc]
 	%dest = call i32 @thread.destination(ptr &addr(~t), i32 %pos, i8 %op)
 	&ret @thread.pause(~t, &(zext i32 %dest to i64))
+}
+}
+&cfg(define = "pvm_lazy_branch") {
+; Only the selected byte PC is resolved. A partial callback knows which
+; operand already holds a slot. No tag or workspace expansion is needed.
+define private %Target @thread.link(&ref %Thread ~t, %Target %pos, i1 %take, i1 %partial, %Handler %half, %Handler %resolved) {
+	%at = zext i32 %pos to i64
+	%args = ~t/table/hot[%at]
+	%dest = select i1 %take, i32 %args/a2, i32 %args/a3
+	%pc = zext i32 %dest to i64
+	; Publish only after the complete destination block fits.
+	&if %target = @thread.target(~t/program[0], %pc, ~t/table) {
+		; Compare byte PCs only before either operand becomes a slot.
+		&if and i1 &(xor i1 %partial, true), &(icmp eq i32 %args/a2, %args/a3) {
+			~t/table/hot[%at] = @args.words(%args/a0, %args/a1, %target, %target)
+			~t/table/handlers[%at] = %resolved
+			&ret %target
+		}
+		%taken = select i1 %take, i32 %target, i32 %args/a2
+		%fall = select i1 %take, i32 %args/a3, i32 %target
+		~t/table/hot[%at] = @args.words(%args/a0, %args/a1, %taken, %fall)
+		~t/table/handlers[%at] = select i1 %partial, ptr %resolved, ptr %half
+		&ret %target
+	}
+	; Leave the other operand and callback intact on failure.
+	&ret @thread.pause(~t, %pc)
+}
 }
 
 ; A jump to the next compiled charge can advance without an operand.
@@ -3609,6 +3637,7 @@ define private %Target @thread.region.store.offset64(&ref %Thread ~t, %Target %p
 	ret i32 %dispatched
 }
 
+&cfg(define != "pvm_lazy_branch") {
 ; Select the live destination in byte PCs or resolved charge indices.
 ; Immediate comparisons restore their signed 32-bit operand from word one.
 define private %Target @thread.destination(&ref %Thread ~t, %Target %pos, i8 %predicate) alwaysinline {
@@ -3620,12 +3649,69 @@ define private %Target @thread.destination(&ref %Thread ~t, %Target %pos, i8 %pr
 	%cell = select i1 %take, i32 %a[0]/a2, i32 %a[0]/a3
 	&ret %cell
 }
+}
+&cfg(define = "pvm_lazy_branch") {
+; Immediate comparisons restore their signed 32-bit operand from word one.
+define private i1 @thread.predicate(&ref %Thread ~t, %Target %pos, i8 %predicate) alwaysinline {
+	%a = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	~rhs: i64 = sext i32 %a[0]/a1 to i64
+	; Only a register predicate can index the register file with word one.
+	&if icmp uge i8 %predicate, 170 { ~rhs = ~t/machine/regs[&(zext i32 %a[0]/a1 to i64)] }
+	%take = call i1 @taken(i8 %predicate, i64 ~t/machine/regs[&(zext i32 %a[0]/a0 to i64)], i64 ~rhs)
+	&ret %take
+}
 
-; Resolve both destinations before comparing with eq.
+; Both operands are charge slots once the branch is fully linked.
+define private %Target @thread.destination(&ref %Thread ~t, %Target %pos, i8 %predicate) alwaysinline {
+	%a = &addr(~t/table/hot[&(zext i32 %pos to i64)])
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 %predicate)
+	%cell = select i1 %take, i32 %a[0]/a2, i32 %a[0]/a3
+	&ret %cell
+}
+}
+
+; Bind both edges eagerly or select the first edge with eq.
 define private %Target @thread.unresolved.eq(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.eq)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.eq)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 81)
+		%half = select i1 %take, ptr @lazy.t.eq, ptr @lazy.f.eq
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.eq)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while eq keeps selecting it.
+define private %Target @lazy.t.eq(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 81)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.eq, @thread.eq)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while eq keeps selecting it.
+define private %Target @lazy.f.eq(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 81)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.eq, @thread.eq)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using eq.
@@ -3635,11 +3721,48 @@ define private %Target @thread.eq(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with ne.
+; Bind both edges eagerly or select the first edge with ne.
 define private %Target @thread.unresolved.ne(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.ne)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.ne)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 82)
+		%half = select i1 %take, ptr @lazy.t.ne, ptr @lazy.f.ne
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.ne)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while ne keeps selecting it.
+define private %Target @lazy.t.ne(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 82)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ne, @thread.ne)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while ne keeps selecting it.
+define private %Target @lazy.f.ne(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 82)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ne, @thread.ne)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using ne.
@@ -3649,11 +3772,48 @@ define private %Target @thread.ne(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with ltu.
+; Bind both edges eagerly or select the first edge with ltu.
 define private %Target @thread.unresolved.ltu(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.ltu)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.ltu)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 83)
+		%half = select i1 %take, ptr @lazy.t.ltu, ptr @lazy.f.ltu
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.ltu)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while ltu keeps selecting it.
+define private %Target @lazy.t.ltu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 83)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ltu, @thread.ltu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while ltu keeps selecting it.
+define private %Target @lazy.f.ltu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 83)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ltu, @thread.ltu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using ltu.
@@ -3663,11 +3823,48 @@ define private %Target @thread.ltu(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with leu.
+; Bind both edges eagerly or select the first edge with leu.
 define private %Target @thread.unresolved.leu(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.leu)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.leu)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 84)
+		%half = select i1 %take, ptr @lazy.t.leu, ptr @lazy.f.leu
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.leu)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while leu keeps selecting it.
+define private %Target @lazy.t.leu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 84)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.leu, @thread.leu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while leu keeps selecting it.
+define private %Target @lazy.f.leu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 84)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.leu, @thread.leu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using leu.
@@ -3677,11 +3874,48 @@ define private %Target @thread.leu(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with geu.
+; Bind both edges eagerly or select the first edge with geu.
 define private %Target @thread.unresolved.geu(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.geu)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.geu)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 85)
+		%half = select i1 %take, ptr @lazy.t.geu, ptr @lazy.f.geu
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.geu)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while geu keeps selecting it.
+define private %Target @lazy.t.geu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 85)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.geu, @thread.geu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while geu keeps selecting it.
+define private %Target @lazy.f.geu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 85)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.geu, @thread.geu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using geu.
@@ -3691,11 +3925,48 @@ define private %Target @thread.geu(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with gtu.
+; Bind both edges eagerly or select the first edge with gtu.
 define private %Target @thread.unresolved.gtu(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.gtu)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.gtu)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 86)
+		%half = select i1 %take, ptr @lazy.t.gtu, ptr @lazy.f.gtu
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.gtu)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while gtu keeps selecting it.
+define private %Target @lazy.t.gtu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 86)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.gtu, @thread.gtu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while gtu keeps selecting it.
+define private %Target @lazy.f.gtu(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 86)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.gtu, @thread.gtu)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using gtu.
@@ -3705,11 +3976,48 @@ define private %Target @thread.gtu(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with lts.
+; Bind both edges eagerly or select the first edge with lts.
 define private %Target @thread.unresolved.lts(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.lts)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.lts)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 87)
+		%half = select i1 %take, ptr @lazy.t.lts, ptr @lazy.f.lts
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.lts)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while lts keeps selecting it.
+define private %Target @lazy.t.lts(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 87)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.lts, @thread.lts)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while lts keeps selecting it.
+define private %Target @lazy.f.lts(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 87)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.lts, @thread.lts)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using lts.
@@ -3719,11 +4027,48 @@ define private %Target @thread.lts(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with les.
+; Bind both edges eagerly or select the first edge with les.
 define private %Target @thread.unresolved.les(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.les)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.les)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 88)
+		%half = select i1 %take, ptr @lazy.t.les, ptr @lazy.f.les
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.les)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while les keeps selecting it.
+define private %Target @lazy.t.les(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 88)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.les, @thread.les)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while les keeps selecting it.
+define private %Target @lazy.f.les(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 88)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.les, @thread.les)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using les.
@@ -3733,11 +4078,48 @@ define private %Target @thread.les(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with ges.
+; Bind both edges eagerly or select the first edge with ges.
 define private %Target @thread.unresolved.ges(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.ges)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.ges)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 89)
+		%half = select i1 %take, ptr @lazy.t.ges, ptr @lazy.f.ges
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.ges)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while ges keeps selecting it.
+define private %Target @lazy.t.ges(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 89)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ges, @thread.ges)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while ges keeps selecting it.
+define private %Target @lazy.f.ges(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 89)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ges, @thread.ges)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using ges.
@@ -3747,11 +4129,48 @@ define private %Target @thread.ges(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with gts.
+; Bind both edges eagerly or select the first edge with gts.
 define private %Target @thread.unresolved.gts(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.gts)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.gts)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 90)
+		%half = select i1 %take, ptr @lazy.t.gts, ptr @lazy.f.gts
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.gts)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while gts keeps selecting it.
+define private %Target @lazy.t.gts(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 90)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.gts, @thread.gts)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while gts keeps selecting it.
+define private %Target @lazy.f.gts(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 90)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.gts, @thread.gts)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with X using gts.
@@ -3761,11 +4180,48 @@ define private %Target @thread.gts(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with eq.reg.
+; Bind both edges eagerly or select the first edge with eq.reg.
 define private %Target @thread.unresolved.eq.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.eq.reg)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.eq.reg)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 170)
+		%half = select i1 %take, ptr @lazy.t.eq.reg, ptr @lazy.f.eq.reg
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.eq.reg)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while eq.reg keeps selecting it.
+define private %Target @lazy.t.eq.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 170)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.eq.reg, @thread.eq.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while eq.reg keeps selecting it.
+define private %Target @lazy.f.eq.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 170)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.eq.reg, @thread.eq.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with B using eq.
@@ -3775,11 +4231,48 @@ define private %Target @thread.eq.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with ne.reg.
+; Bind both edges eagerly or select the first edge with ne.reg.
 define private %Target @thread.unresolved.ne.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.ne.reg)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.ne.reg)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 171)
+		%half = select i1 %take, ptr @lazy.t.ne.reg, ptr @lazy.f.ne.reg
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.ne.reg)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while ne.reg keeps selecting it.
+define private %Target @lazy.t.ne.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 171)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ne.reg, @thread.ne.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while ne.reg keeps selecting it.
+define private %Target @lazy.f.ne.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 171)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ne.reg, @thread.ne.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with B using ne.
@@ -3789,11 +4282,48 @@ define private %Target @thread.ne.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with ltu.reg.
+; Bind both edges eagerly or select the first edge with ltu.reg.
 define private %Target @thread.unresolved.ltu.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.ltu.reg)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.ltu.reg)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 172)
+		%half = select i1 %take, ptr @lazy.t.ltu.reg, ptr @lazy.f.ltu.reg
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.ltu.reg)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while ltu.reg keeps selecting it.
+define private %Target @lazy.t.ltu.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 172)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ltu.reg, @thread.ltu.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while ltu.reg keeps selecting it.
+define private %Target @lazy.f.ltu.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 172)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ltu.reg, @thread.ltu.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with B using ltu.
@@ -3803,11 +4333,48 @@ define private %Target @thread.ltu.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with lts.reg.
+; Bind both edges eagerly or select the first edge with lts.reg.
 define private %Target @thread.unresolved.lts.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.lts.reg)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.lts.reg)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 173)
+		%half = select i1 %take, ptr @lazy.t.lts.reg, ptr @lazy.f.lts.reg
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.lts.reg)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while lts.reg keeps selecting it.
+define private %Target @lazy.t.lts.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 173)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.lts.reg, @thread.lts.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while lts.reg keeps selecting it.
+define private %Target @lazy.f.lts.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 173)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.lts.reg, @thread.lts.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with B using lts.
@@ -3817,11 +4384,48 @@ define private %Target @thread.lts.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with geu.reg.
+; Bind both edges eagerly or select the first edge with geu.reg.
 define private %Target @thread.unresolved.geu.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.geu.reg)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.geu.reg)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 174)
+		%half = select i1 %take, ptr @lazy.t.geu.reg, ptr @lazy.f.geu.reg
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.geu.reg)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while geu.reg keeps selecting it.
+define private %Target @lazy.t.geu.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 174)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.geu.reg, @thread.geu.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while geu.reg keeps selecting it.
+define private %Target @lazy.f.geu.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 174)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.geu.reg, @thread.geu.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with B using geu.
@@ -3831,11 +4435,48 @@ define private %Target @thread.geu.reg(&ref %Thread ~t, %Target %pos) align 16 {
 	ret i32 %dispatched
 }
 
-; Resolve both destinations before comparing with ges.reg.
+; Bind both edges eagerly or select the first edge with ges.reg.
 define private %Target @thread.unresolved.ges.reg(&ref %Thread ~t, %Target %pos) align 16 {
-	%successor = @thread.bind.branch(~t, %pos, @thread.ges.reg)
+	&cfg(define != "pvm_lazy_branch") {
+		%successor = @thread.bind.branch(~t, %pos, @thread.ges.reg)
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 175)
+		%half = select i1 %take, ptr @lazy.t.ges.reg, ptr @lazy.f.ges.reg
+		%successor = @thread.link(~t, %pos, %take, false, %half, @thread.ges.reg)
+	}
 	%dispatched = musttail call i32 @thread.next(ptr &addr(~t), i32 %successor)
 	ret i32 %dispatched
+}
+
+&cfg(define = "pvm_lazy_branch") {
+; Reuse the taken slot while ges.reg keeps selecting it.
+define private %Target @lazy.t.ges.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 175)
+	; Resolve the fallthrough PC on its first selection.
+	&if icmp eq i1 %take, false {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ges.reg, @thread.ges.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a2
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
+
+; Reuse the fallthrough slot while ges.reg keeps selecting it.
+define private %Target @lazy.f.ges.reg(&ref %Thread ~t, %Target %pos) align 16 {
+	%take = call i1 @thread.predicate(ptr &addr(~t), i32 %pos, i8 175)
+	; Resolve the taken PC on its first selection.
+	&if icmp eq i1 %take, true {
+		%fresh = @thread.link(~t, %pos, %take, true, @thread.ges.reg, @thread.ges.reg)
+		%tail = musttail call i32 @thread.next(ptr &addr(~t), i32 %fresh)
+		ret i32 %tail
+	}
+	%cached = ~t/table/hot[&(zext i32 %pos to i64)]/a3
+	%warm = musttail call i32 @thread.next(ptr &addr(~t), i32 %cached)
+	ret i32 %warm
+}
 }
 
 ; Compare A with B using ges.

@@ -697,7 +697,7 @@ still use that space for a smaller block.
 
 Unresolved static handlers store byte PCs until first execution.
 A conditional stores the left register, right register or
-signed immediate, taken PC and fallthrough PC. Its first resolution
+signed immediate, taken PC and fallthrough PC. By default, the first resolution
 [prepares both destinations in order](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L3265-L3289).
 Equal PCs share a charge. Once both fit, the handler replaces both PCs
 with charge indices, installs the resolved predicate and returns its
@@ -708,6 +708,20 @@ If either block cannot fit, the predicate still selects a byte PC.
 The handler retains both byte PCs and skips further two-arm resolution
 until rebind resets the arena. Subsequent visits
 fetch only the chosen successor. Any complete block remains available.
+
+With `-Dpvm_lazy_branch`, preparation still validates both destinations.
+On first execution the predicate selects one byte PC to resolve. If the
+PCs are equal, one lookup links both arms. Otherwise a handler specific
+to the predicate and linked arm records which operand is a charge index.
+The other operand remains a byte PC, even if its value equals that index.
+The first change of direction links the remaining arm and installs the
+ordinary resolved handler. No extra storage is required.
+
+A capacity miss leaves the current handler and both operands intact.
+Execution resumes at the selected byte PC through ordinary entry. Each
+successful link dispatches straight to the successor charge. If gas runs
+out there, retry starts at that unpaid successor. The option is independent
+of offset map initialization and fusion.
 
 [Direct jumps and explicit fallthrough](https://github.com/paritytech/polkavm/blob/acff91f0df4494b576471feb0c031066ab7406df/crates/polkavm/src/interpreter.rs#L4779-L4858)
 start with source and destination PCs. If the destination charge is
@@ -979,7 +993,7 @@ tools/native-xllc test tests/pvm/pairs.xlls -O3 \
 Like the [locked PolkaVM interpreter](../verification/pvm/reference/Cargo.lock),
 Ragnaröx prepares blocks lazily and dispatches through separate handler
 and 16-byte operand arrays. A resolved branch selects an index from its
-operands. Both interpreters validate the two destinations during
+operands. By default both interpreters validate the two destinations during
 preparation, resolve both edges and restart the branch. Ragnaröx
 retains separate metadata for arbitrary entry,
 pauses, faults and host continuations.

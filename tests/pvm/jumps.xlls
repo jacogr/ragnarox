@@ -261,7 +261,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	&try icmp eq i32 ~s[0]/cells[1]/a2, 5
 	&try icmp eq i32 ~s[0]/cells[1]/a3, 3
 	~arm: i64 = 0
-	; Repeat both choices after the first resolution installs both links.
+	; Repeat both choices across cold, partially linked and fully linked branches.
 	&while icmp ult i64 ~arm, 4 {
 		~m/regs[1] = and i64 ~arm, 1
 		~gas: i64 = 0
@@ -412,7 +412,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	&try icmp eq i1 ~m/charged, false
 }
 
-&test "unresolved predicate retries its own slot before selecting a charge" {
+&test "a taken branch reaches the successor charge before its first effect" {
 	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
 	~s: ptr(%Prepared) = @jumps.owner
 	@prepared.init(~s[0], %p)
@@ -437,15 +437,40 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	&try icmp eq i32 %retry, &Dispatch::Exit
 	&try icmp eq i8 ~t/reason, &Reason::OutOfGas
 	&try icmp eq i64 ~t/machine/pc, 5
-	; Hide successors to observe both resolved indices in isolation.
+	&cfg(define = "pvm_lazy_branch") {
+		; Only the taken block is prepared. Fallthrough remains a byte PC.
+		&try icmp eq i64 ~t/table/used, 4
+		&try icmp eq i32 ~s[0]/cells[1]/a3, 3
+	}
+	; Hide successors to observe the taken slot in isolation.
 	~t/table/used = 0
 	%resolved = ~s[0]/handlers[1]
 	&try icmp ne ptr %resolved, %pending
 	%taken: %Target = %resolved(~t, 1)
 	&try icmp eq i32 %taken, 2
 	~t/machine/regs[1] = 1
+	&cfg(define = "pvm_lazy_branch") {
+		; Restore the published slots before linking the other destination.
+		~t/table/used = 4
+		~t/machine/charged = true
+	}
 	%fall: %Target = %resolved(~t, 1)
-	&try icmp eq i32 %fall, 4
+	&cfg(define != "pvm_lazy_branch") {
+		&try icmp eq i32 %fall, 4
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		&try icmp eq i32 %fall, &Dispatch::Exit
+		&try icmp eq i8 ~t/reason, &Reason::OutOfGas
+		&try icmp eq i64 ~t/machine/pc, 3
+		&try icmp eq i1 ~t/machine/charged, false
+		&try icmp eq i64 ~t/table/used, 6
+		%both = ~s[0]/handlers[1]
+		&try icmp ne ptr %both, %resolved
+		; Once both slots are linked the fallthrough is a direct handoff.
+		~t/table/used = 0
+		%cached: %Target = %both(~t, 1)
+		&try icmp eq i32 %cached, 4
+	}
 }
 
 &test "explicit fallthrough patches according to compiled adjacency" {
@@ -468,7 +493,7 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	&try icmp eq i32 ~s[0]/cells[3]/a0, 0
 }
 
-&test "prepared branches replace both byte PCs together before reevaluating the predicate" {
+&test "fallthrough first preserves both live choices across a capacity miss" {
 	; Equal registers take PC 5. The other arm leads to PC 3.
 	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
 	~s: ptr(%Prepared) = @jumps.owner
@@ -477,33 +502,121 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	&try @compare.jump(%p, @machine.init(0, 0))
 	&try icmp eq i32 ~s[0]/cells[1]/a2, 5
 	%pending = ~s[0]/handlers[1]
-	; Select the fallthrough first. Taken still gets the first charge index.
+	; Select the fallthrough first. Only eager linking prepares the taken block first.
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m)
 	&try icmp ne ptr ~s[0]/handlers[1], %pending
-	&try icmp eq i32 ~s[0]/cells[1]/a2, 2
-	&try icmp eq i32 ~s[0]/cells[1]/a3, 4
-	&try icmp eq i64 ~s[0]/used, 6
+	&cfg(define != "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[1]/a2, 2
+		&try icmp eq i32 ~s[0]/cells[1]/a3, 4
+		&try icmp eq i64 ~s[0]/used, 6
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[1]/a2, 5
+		&try icmp eq i32 ~s[0]/cells[1]/a3, 2
+		&try icmp eq i64 ~s[0]/used, 4
+	}
 	; The resolved return jump reaches debit zero.
 	&try @compare.jump(%p, ~m)
-	&try icmp eq i32 ~s[0]/cells[5]/a0, 0
+	&cfg(define != "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[5]/a0, 0
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[3]/a0, 0
+	}
 	; Both choices must still use live registers after resolution.
 	&try @compare.jump(%p, ~m)
 	~m/regs[1] = 0
 	&try @compare.jump(%p, ~m)
-	&try icmp eq i32 ~s[0]/cells[1]/a2, 2
+	&cfg(define != "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[1]/a2, 2
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[1]/a2, 4
+		&try icmp eq i32 ~s[0]/cells[1]/a3, 2
+		&try icmp eq i64 ~s[0]/used, 6
+	}
 	; After rebind only the source and one destination fit.
 	@prepared.init(~s[0], %p)
 	~s[0]/used = 131067
 	&try @compare.jump(%p, ~m)
+	&cfg(define = "pvm_lazy_branch") { %first = ~s[0]/handlers[131068] }
 	~m/regs[1] = 1
 	&try @compare.jump(%p, ~m)
 	&try icmp eq i64 ~s[0]/used, 131071
-	&try icmp eq i32 ~s[0]/cells[131068]/a2, 5
+	&cfg(define != "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[131068]/a2, 5
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		; A failed second lookup must preserve the first slot and its handler.
+		&try icmp eq ptr ~s[0]/handlers[131068], %first
+		&try icmp eq i32 ~s[0]/cells[131068]/a2, 131069
+	}
 	&try icmp eq i32 ~s[0]/cells[131068]/a3, 3
 	&try icmp ne ptr ~s[0]/handlers[131068], %pending
 	~m/regs[1] = 0
 	&try @compare.jump(%p, ~m)
+}
+
+&cfg(define = "pvm_lazy_branch") {
+&test "a full arena preserves unresolved PCs and a cached fallthrough" {
+	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
+	~s: ptr(%Prepared) = @jumps.owner
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 1
+	; With room for the source alone, neither operand can become a slot.
+	@prepared.init(~s[0], %p)
+	~s[0]/used = 131069
+	&try @compare.jump(%p, @machine.init(0, 0))
+	%pending = ~s[0]/handlers[131070]
+	&try @compare.jump(%p, ~m)
+	&try icmp eq ptr ~s[0]/handlers[131070], %pending
+	&try icmp eq i32 ~s[0]/cells[131070]/a2, 5
+	&try icmp eq i32 ~s[0]/cells[131070]/a3, 3
+	&try icmp eq i1 ~s[0]/fallback, true
+	; Reserve the last two slots for fallthrough before trying the taken arm.
+	@prepared.init(~s[0], %p)
+	~s[0]/used = 131067
+	&try @compare.jump(%p, ~m)
+	%half = ~s[0]/handlers[131068]
+	&try icmp ne ptr %half, %pending
+	&try icmp eq i1 ~s[0]/fallback, false
+	&try @compare.jump(%p, @machine.init(0, 1000))
+	&try icmp eq ptr ~s[0]/handlers[131068], %half
+	&try icmp eq i32 ~s[0]/cells[131068]/a2, 5
+	&try icmp eq i32 ~s[0]/cells[131068]/a3, 131069
+	&try icmp eq i1 ~s[0]/fallback, true
+}
+}
+
+&test "branch retry charges the selected block even when a slot equals the other PC" {
+	; The first debit after the source is slot 3, also the fallthrough byte PC.
+	%p = &try @program.validate(&s"\00\00\07\AA\10\05\28\FD\28\FB\29")
+	~s: ptr(%Prepared) = @jumps.owner
+	@prepared.init(~s[0], %p)
+	~s[0]/used = 1
+	~ram: %Memory = zeroinitializer
+	~oracle: %Machine = @machine.init(0, 1000)
+	%step = @interpreter.step(%p, ~oracle, ~ram)
+	&try icmp eq i8 %step/reason, &Reason::Continue
+	%cost = sub i64 1000, ~oracle/gas
+	~choice: i64 = 0
+	; Pay exactly the source, then resume at the unpaid successor with fresh gas.
+	&while icmp ult i64 ~choice, 2 {
+		~m: %Machine = @machine.init(0, %cost)
+		~m/regs[1] = ~choice
+		%stop = @prepared.run(~s[0], ~m, ~ram)
+		&try icmp eq i8 %stop/reason, &Reason::OutOfGas
+		&try icmp eq i64 ~m/pc, &(select i1 &(icmp eq i64 ~choice, 0), i64 5, i64 3)
+		&try icmp eq i1 ~m/charged, false
+		~m/gas = 100
+		&try @compare.jump(%p, ~m)
+		~choice = add i64 ~choice, 1
+	}
+	&try icmp eq i32 ~s[0]/cells[2]/a2, 3
+	&try icmp eq i32 ~s[0]/cells[2]/a3, 5
+	; Revisit the first arm after the second lookup disambiguates the operands.
+	&try @compare.jump(%p, @machine.init(0, 100))
 }
 
 &test "a failed branch reservation leaves the unchosen prefix untouched on later visits" {
@@ -516,7 +629,12 @@ define private i1 @compare.jump(%Program %p, %Machine %initial) {
 	~m: %Machine = @machine.init(0, 1000)
 	&try @compare.jump(%p, ~m)
 	&try icmp eq i64 ~s[0]/used, 131067
-	&try icmp eq i32 ~s[0]/cells[131066]/a2, 0
+	&cfg(define != "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[131066]/a2, 0
+	}
+	&cfg(define = "pvm_lazy_branch") {
+		&try icmp eq i32 ~s[0]/cells[131066]/a2, 131065
+	}
 	&try icmp eq i32 ~s[0]/cells[131066]/a3, 3
 	; A repeated fill would overwrite this unpublished marker with PC three.
 	~s[0]/entries[131068]/pc = -1
