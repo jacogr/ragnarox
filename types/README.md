@@ -343,3 +343,23 @@ separate from input. Supply disjoint writable scratch for the entire
 encoding. Failure returns `none` or `false` and preserves cursors and
 output. Slots, scratch and disposable `@assurances.stage` writers can
 hold partial data after failure.
+
+## Guarantees
+
+`<rx-types:guarantee>` encodes a [counted sequence of guarantees](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/reporting_assurance.tex#L264-L285).
+Use `@guarantees.wire.read(reader, config, slots, digests)` with caller
+slices of `%Guarantee` and `%WorkDigest` disjoint from each other and
+the input. Reports borrow consecutive portions of the digest pool.
+Keep both slices and the borrowed input live and unchanged during use.
+Each guarantee contains a report, a slot and two or three credentials.
+Only the first `count` credential slots are used. Core indices and signer
+indices must increase strictly in their respective sequences.
+
+`@guarantees.wire.write(writer, config, items, scratch)` uses disjoint
+caller scratch for the complete encoding. Failure preserves the cursor
+and final output and returns `none` or `false`. Slots, scratch and
+`@guarantees.wire.stage` writers may contain partial data.
+
+These operations use the structural report codec. Protocol consumers must
+also check report limits, core range, validator assignments, rotation,
+signatures and state-dependent requirements separately.
