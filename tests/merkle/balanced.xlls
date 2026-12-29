@@ -1,0 +1,104 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-hash:keccak> { @keccak.256 }
+&import <rx-merkle:node> { %Digest, %HashFn }
+&import <rx-merkle:balanced> { @balanced.root, @balanced.trace, @balanced.verify }
+
+; Variable-length inputs include an empty leaf and an embedded zero.
+define private void @leaves(&ref [5 x %Bytes] ~v) {
+	~v[0] = &s"a"
+	~v[1] = &s"bc"
+	~v[2] = &s""
+	~v[3] = &s"\00d"
+	~v[4] = &s"efg"
+	ret void
+}
+
+; Compare the root with an independent answer and verify every valid path.
+define private i1 @check(i64 %n, %HashFn %hash, %Bytes %expected) {
+	~v: [5 x %Bytes]
+	@leaves(~v)
+	%items = @slice.from<&const %Bytes>(&addr(~v[0]), %n)
+	~buf: [69 x i8]
+	%work = @slice.from(&addr(~buf[0]), 69)
+	~root: %Digest
+	&try @balanced.root(%items, %hash, %work, ~root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32), %expected)
+	~nodes: [3 x %Digest]
+	~path: [3 x %Bytes]
+	%slots = @slice.from(&addr(~path[0]), 3)
+	%digests = @slice.from(&addr(~nodes[0]), 3)
+	&try(none) @balanced.trace(%items, %n, %hash, %work, %slots, %digests)
+	~i: i64 = 0
+	; Exercise both directions at every split, including shorter odd paths.
+	&while icmp ult i64 ~i, %n {
+		; Verify only the populated prefix of the trace.
+		&if %depth = @balanced.trace(%items, ~i, %hash, %work, %slots, %digests) {
+			%proof = @slice.from<&const %Bytes>(&addr(~path[0]), %depth)
+			&try @balanced.verify(~v[~i], ~i, %n, %proof, %hash, %work, ~root)
+			&try !@balanced.verify(&s"bad", ~i, %n, %proof, %hash, %work, ~root)
+		; Every in-range leaf fits the three allocated levels.
+		} &else { &ret false }
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Python hashlib.blake2b(digest_size=32) and OpenSSL dgst -keccak-256.
+&test "well-balanced roots preserve raw siblings and hash a lone item" {
+	&try @check(0, @blake2b.256,
+		&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
+	&try @check(1, @blake2b.256,
+		&s"\89\28\AA\E6\3C\84\D8\7E\A0\98\56\4D\1E\03\AD\81\3F\10\7A\DD\47\4E\56\AE\DD\28\63\49\C0\C0\3E\A4")
+	&try @check(2, @blake2b.256,
+		&s"\31\DC\21\8F\CF\54\22\28\DB\95\F7\75\A4\F3\C5\D8\B1\8B\F6\89\30\B2\E8\85\1D\EE\80\98\C0\48\73\2E")
+	&try @check(3, @blake2b.256,
+		&s"\3B\8C\B8\EE\33\6E\88\28\36\E2\80\0C\BB\E0\30\A3\56\3D\5F\CD\6A\4D\2E\2E\A9\81\B8\28\C4\2D\13\20")
+	&try @check(4, @blake2b.256,
+		&s"\C2\E8\F0\10\82\40\5F\9D\45\5F\3E\58\11\DC\79\CE\D9\2E\1C\C2\8A\CB\54\83\5F\22\7B\48\C0\AA\8B\02")
+	&try @check(5, @blake2b.256,
+		&s"\03\5D\A2\AA\53\9E\5A\89\69\07\FA\25\82\B2\FC\71\32\83\2B\D2\AF\C1\32\59\E8\0E\3F\1D\3D\BC\91\FD")
+	&try @check(5, @keccak.256,
+		&s"\85\59\37\6C\2A\A2\FD\0B\0F\8D\22\7E\0A\61\57\9D\23\87\77\B6\13\89\70\20\FF\E1\35\23\A8\01\65\2B")
+}
+
+&test "top-down trace includes a digest then two raw siblings" {
+	~v: [5 x %Bytes]
+	@leaves(~v)
+	%items = @slice.from<&const %Bytes>(&addr(~v[0]), 5)
+	~buf: [69 x i8]
+	%work = @slice.from(&addr(~buf[0]), 69)
+	%short = @slice.from(&addr(~buf[0]), 68)
+	~root: %Digest = zeroinitializer
+	~root[0] = 77
+	&try !@balanced.root(%items, @blake2b.256, %short, ~root)
+	&try icmp eq i8 ~root[0], 77
+	&try @balanced.root(%items, @blake2b.256, %work, ~root)
+	~nodes: [3 x %Digest]
+	~path: [4 x %Bytes] = zeroinitializer
+	%slots = @slice.from(&addr(~path[0]), 3)
+	%digests = @slice.from(&addr(~nodes[0]), 3)
+	&try(none) @balanced.trace(%items, 1, @blake2b.256, %work, @slice.from(&addr(~path[0]), 2), %digests)
+	&try(none) @balanced.trace(%items, 1, @blake2b.256, %work, %slots, @slice.from(&addr(~nodes[0]), 2))
+	&try(success = 3) @balanced.trace(%items, 1, @blake2b.256, %work, %slots, %digests)
+	; The opposite two-item subtree is Blake2b-256("$node" || 00 || "defg").
+	&try @str.equal(~path[0],
+		&s"\F1\64\0C\0E\C0\F5\D0\4D\A5\D7\A0\D2\76\3F\90\58\A6\F4\DB\63\3C\9C\93\D3\ED\7B\96\40\73\05\49\9A")
+	&try @str.equal(~path[1], &s"")
+	&try @str.equal(~path[2], &s"a")
+	%trace = @slice.from<&const %Bytes>(&addr(~path[0]), 3)
+	%missing = @slice.from<&const %Bytes>(&addr(~path[0]), 2)
+	%extra = @slice.from<&const %Bytes>(&addr(~path[0]), 4)
+	&try @balanced.verify(~v[1], 1, 5, %trace, @blake2b.256, %work, ~root)
+	&try !@balanced.verify(~v[1], 0, 5, %trace, @blake2b.256, %work, ~root)
+	&try !@balanced.verify(~v[1], 5, 5, %trace, @blake2b.256, %work, ~root)
+	&try !@balanced.verify(~v[1], 1, 5, %missing, @blake2b.256, %work, ~root)
+	&try !@balanced.verify(~v[1], 1, 5, %extra, @blake2b.256, %work, ~root)
+	&try !@balanced.verify(~v[1], 1, 5, %trace, @blake2b.256, %short, ~root)
+	~path[0] = &s"short"
+	&try !@balanced.verify(~v[1], 1, 5, %trace, @blake2b.256, %work, ~root)
+}
