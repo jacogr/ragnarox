@@ -1,0 +1,113 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:statecontrol> {
+	%AlwaysAcc, @state.judgements.read, @state.judgements.write, @state.privileges.read, @state.privileges.write,
+	@state.accumulated.read, @state.accumulated.write
+}
+
+&test "judgement counts are separate and only strictly increasing keys are accepted" {
+	~data: [100 x i8] = zeroinitializer
+	~data[0] = 2
+	~data[1] = 127
+	~data[33] = 128
+	~data[67] = 1
+	~data[99] = 5
+	%bytes = @slice.from<&const i8>(&addr(~data[0]), 100)
+	~r: %Reader = @reader.from(%bytes)
+	%sets = &try @state.judgements.read(~r)
+	&try icmp eq i64 %sets/good/len, 64
+	&try icmp eq i64 %sets/wonky/len, 0
+	&try icmp eq i8 %sets/offenders/data[31], 5
+	~out: [100 x i8] = zeroinitializer
+	~stage: [100 x i8]
+	%space = @slice.from(&addr(~stage[0]), 100)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~out[0]), 100)))
+	~data[33] = 127
+	&try !@state.judgements.write(~w, %sets, %space)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~out[0], 0
+	~data[33] = 128
+	&try @state.judgements.write(~w, %sets, %space)
+	&try @str.equal(@slice.from<&const i8>(&addr(~out[0]), 100), %bytes)
+	~r/pos = 0
+	~data[33] = 126
+	&try(none) @state.judgements.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+	~data[33] = 128
+	~r/bytes/len = 99
+	&try(none) @state.judgements.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+}
+
+&test "privileges put per-core assigners first and order gas rows by unsigned service" {
+	~data: [45 x i8] = zeroinitializer
+	~data[0] = 1
+	~data[4] = 2
+	~data[8] = 3
+	~data[12] = 4
+	~data[16] = 5
+	~data[20] = 2
+	~data[21] = 255
+	~data[32] = 128
+	~data[34] = 1
+	~data[37] = 6
+	~slots: [2 x %AlwaysAcc]
+	%items = @slice.from(&addr(~slots[0]), 2)
+	%bytes = @slice.from<&const i8>(&addr(~data[0]), 45)
+	~r: %Reader = @reader.from(%bytes)
+	%tiny = @config.tiny()
+	&try(none) @state.privileges.read(~r, @config.full(), %items)
+	&try icmp eq i64 ~r/pos, 0
+	%p = &try @state.privileges.read(~r, %tiny, %items)
+	&try icmp eq i32 %p/manager/value, 1
+	&try icmp eq i8 %p/assigners/data[4], 3
+	&try icmp eq i32 %p/delegator/value, 4
+	&try icmp eq i32 %p/registrar/value, 5
+	&try icmp eq i64 ~slots[0]/gas, u0x8000000000000000
+	&try icmp eq i32 ~slots[1]/service/value, 256
+	&try icmp eq i64 ~slots[1]/gas, 6
+	~out: [45 x i8] = zeroinitializer
+	~stage: [45 x i8]
+	%space = @slice.from(&addr(~stage[0]), 45)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~out[0]), 45)))
+	~slots[1]/service/value = 255
+	&try !@state.privileges.write(~w, %tiny, %p, %space)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~out[0], 0
+	~slots[1]/service/value = 256
+	&try @state.privileges.write(~w, %tiny, %p, %space)
+	&try @str.equal(@slice.from<&const i8>(&addr(~out[0]), 45), %bytes)
+	~r/pos = 0
+	~data[34] = 0
+	&try(none) @state.privileges.read(~r, %tiny, %items)
+	&try icmp eq i64 ~r/pos, 0
+}
+
+&test "accumulated hashes retain empty slots and no outer count" {
+	~data: [44 x i8] = zeroinitializer
+	~data[11] = 1
+	~data[43] = 77
+	~sets: [12 x %Bytes]
+	%space = @slice.from(&addr(~sets[0]), 12)
+	%bytes = @slice.from<&const i8>(&addr(~data[0]), 44)
+	~r: %Reader = @reader.from(%bytes)
+	%tiny = @config.tiny()
+	&try(none) @state.accumulated.read(~r, @config.full(), %space)
+	&try icmp eq i64 ~r/pos, 0
+	%items = &try @state.accumulated.read(~r, %tiny, %space)
+	&try icmp eq i64 ~r/pos, 44
+	&try icmp eq i64 ~sets[0]/len, 0
+	&try icmp eq i8 ~sets[11]/data[31], 77
+	~out: [44 x i8] = zeroinitializer
+	~stage: [44 x i8]
+	%src = @slice.from<&const %Bytes>(%items/data, %items/len)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~out[0]), 44)))
+	&try @state.accumulated.write(~w, %tiny, %src, @slice.from(&addr(~stage[0]), 44))
+	&try @str.equal(@slice.from<&const i8>(&addr(~out[0]), 44), %bytes)
+}

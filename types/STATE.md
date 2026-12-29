@@ -178,3 +178,32 @@ Failures preserve the cursor and destination but may modify scratch.
 - C(6) uses `@state.entropy.read(reader)` and
   `@state.entropy.write(writer, entropy)`. The borrowed `hashes` view
   contains the accumulator and three historical hashes in order.
+
+## Judgements, time, privileges and accumulated hashes
+
+Use `<rx-types:statecontrol>` for C(5), C(12) and C(15). All three borrow
+the input. Keep any supplied slots and input bytes live and unchanged.
+Use disjoint slots and input. For each write supply disjoint scratch for
+the entire encoding. Input and output bytes may overlap. On failure the
+cursor and destination stay unchanged, but scratch and slots may change.
+
+- C(5) uses `@state.judgements.read(reader)` and
+  `@state.judgements.write(writer, sets, scratch)`. The good, bad and
+  wonky report hash sets precede the set of offender keys. Each has
+  a natural count and strictly increasing 32-byte elements.
+- C(11) uses `@slot.read(reader)` and `@slot.write(writer, slot)` from
+  `<rx-types:primitive>` directly. The slot is four bytes.
+- C(12) uses `@state.privileges.read(reader, config, slots)` and
+  `@state.privileges.write(writer, config, privileges, scratch)`. The
+  manager, one assigner per core, delegator and registrar are four-byte
+  service indices. The counted `%AlwaysAcc` rows pair each service with
+  eight bytes of gas. Service indices must increase in unsigned numeric
+  order. The `assigners` view retains the fixed array in core order.
+- C(15) uses `@state.accumulated.read(reader, config, slots)` and
+  `@state.accumulated.write(writer, config, sets, scratch)`. Supply one
+  `%Bytes` slot per epoch position. Each counted set uses the same
+  element order as C(5). There is no outer count.
+
+`@state.hashes.read(reader)` decodes one counted set. Its counterpart
+`@state.hashes.stage(stage, items)` writes into temporary storage.
+Discard the stage on failure because it can contain a partial field.

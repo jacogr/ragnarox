@@ -20,7 +20,11 @@
 }
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:statekey> { %StateKey, @state.key.component, @state.key.service }
-&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:primitive> { %Hash, %ServiceId, @slot.read, @slot.write }
+&import <rx-types:statecontrol> {
+	%AlwaysAcc, @state.privileges.read, @state.privileges.write, @state.judgements.read,
+	@state.judgements.write, @state.accumulated.read, @state.accumulated.write
+}
 &import <rx-types:staterecord> {
 	%StateEntry, %RequestTimes, @state.preimage, @state.request, @state.times.read
 }
@@ -87,6 +91,13 @@ define i1 @rx_roundtrip(i8 %index, ptr(&const i8) %input, i64 %length, ptr(i8) %
 			&try @state.safrole.write(~w, %tiny, %safrole, @slice.from(%stage, %length))
 		; A malformed mode or validator set invalidates this chapter.
 		} &else { &ret false }
+	; Each judgement set carries an independent item count.
+	} &else &if icmp eq i8 %index, 5 {
+		; Retain the four distinct sets until the staged write completes.
+		&if %judgements = @state.judgements.read(~r) {
+			&try @state.judgements.write(~w, %judgements, @slice.from(%stage, %length))
+		; Reject a missing or unordered set.
+		} &else { &ret false }
 	; Four entropy hashes are stored without a prefix.
 	} &else &if icmp eq i8 %index, 6 {
 		; Use the complete entropy tuple before committing.
@@ -102,6 +113,30 @@ define i1 @rx_roundtrip(i8 %index, ptr(&const i8) %input, i64 %length, ptr(i8) %
 			%view = @slice.from<&const %ValidatorKey>(%list/data, %list/len)
 			&try @state.validators.write(~w, %tiny, %view, @slice.from(%stage, %length))
 		; Fail on any malformed validator field.
+		} &else { &ret false }
+	; C(11) consists of the existing fixed-width time slot alone.
+	} &else &if icmp eq i8 %index, 11 {
+		; Preserve every unsigned slot bit.
+		&if %slot = @slot.read(~r) {
+			&try @slot.write(~w, %slot)
+		; No short slot is valid.
+		} &else { &ret false }
+	; Bound caller storage for the pinned tiny privilege maps.
+	} &else &if icmp eq i8 %index, 12 {
+		~always: [256 x %AlwaysAcc]
+		; Check numeric service order even for supplied maps.
+		&if %privileges = @state.privileges.read(~r, %tiny, @slice.from(&addr(~always[0]), 256)) {
+			&try @state.privileges.write(~w, %tiny, %privileges, @slice.from(%stage, %length))
+		; Excess entries must fail the check.
+		} &else { &ret false }
+	; The tiny profile retains twelve per-slot sets of accumulated hashes.
+	} &else &if icmp eq i8 %index, 15 {
+		~sets: [12 x %Bytes]
+		; Keep slots in their supplied order.
+		&if %accumulated = @state.accumulated.read(~r, %tiny, @slice.from(&addr(~sets[0]), 12)) {
+			%hashes = @slice.from<&const %Bytes>(%accumulated/data, %accumulated/len)
+			&try @state.accumulated.write(~w, %tiny, %hashes, @slice.from(%stage, %length))
+		; An invalid hash set invalidates the entire chapter.
 		} &else { &ret false }
 	; The pinned output logs contain zero through four service results.
 	} &else &if icmp eq i8 %index, 16 {
