@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, C(3). Wire order places the
+; accumulation superpeak before the state root, unlike recent_history.tex.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @bool.read, @tag.read, @tag.write }
+&import <rx-codecs:sequence> { @sequence.read.variable }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-merkle:encoding> { @mmr.encode }
+&import <rx-types:primitive> { %Hash, %TimeSlot, @hash.read, @hash.write, @slot.read, @slot.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:context> { @pairs.ordered }
+
+%RecentBlock = &struct {
+	header: %Hash, superpeak: %Hash, state: %Hash, slot: %TimeSlot, packages: %Bytes
+}
+%RecentHistory = &struct { blocks: %Slice(%RecentBlock), peaks: %Slice(%Peak) }
+
+; The belt preserves absent heights as well as present all-zero digests.
+define private i1 @peak.read(&ref %Reader ~r, &ref %Peak ~peak) {
+	~peak = zeroinitializer
+	; Only canonical option tags select a peak representation.
+	&if %present = @bool.read(~r) {
+		; An empty height has no following digest.
+		&if !%present { &ret true }
+		; Copy the present digest into the caller's MMR storage.
+		&if %hash = @hash.read(~r) {
+			~peak/present = true
+			~i: i64 = 0
+			; The fixed hash reader has already proved all 32 bytes exist.
+			&while icmp ult i64 ~i, 32 {
+				~peak/digest[~i] = %hash/bytes/data[~i]
+				~i = add i64 ~i, 1
+			}
+			&ret true
+		}
+	}
+	; Missing digests and invalid tags both invalidate the enclosing sequence.
+	&ret false
+}
+
+; Commit the reader only after the history and its entire belt validate.
+define ?%RecentHistory @state.history.read(&ref %Reader ~r, %Config %config,
+		%Slice(%RecentBlock) %blocks, %Slice(%Peak) %peaks) {
+	~trial: %Reader = ~r
+	~history: %RecentHistory = zeroinitializer
+	%count = &try @tag.read(~trial, 8)
+	~history/blocks = &try @slice.sub(%blocks, 0, %count)
+	~i: i64 = 0
+	; Each block has exactly one dictionary count followed by hash pairs.
+	&while icmp ult i64 ~i, %count {
+		%blocks/data[~i]/header = &try @hash.read(~trial)
+		%blocks/data[~i]/superpeak = &try @hash.read(~trial)
+		%blocks/data[~i]/state = &try @hash.read(~trial)
+		%blocks/data[~i]/slot = &try @slot.read(~trial)
+		%n = &try @tag.read(~trial, &(zext i32 %config/cores to i64))
+		%pairs = &try @bytes.read.fixed(~trial, &(mul i64 %n, 64))
+		; Reject duplicate package hashes and descending keys.
+		&if !@pairs.ordered(%pairs) { &ret(none) }
+		%blocks/data[~i]/packages = %pairs
+		~i = add i64 ~i, 1
+	}
+	~history/peaks = &try @sequence.read.variable(~trial, %peaks/len, %peaks, @peak.read)
+	~r = ~trial
+	&ret ~history
+}
+
+; Stage both fields so invalid caller-built records cannot modify the output.
+define i1 @state.history.write(&ref %Writer ~w, %Config %config, %RecentHistory %history, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	&try @tag.write(~stage, 8, %history/blocks/len)
+	~i: i64 = 0
+	; Keep block sequence order and check each package dictionary separately.
+	&while icmp ult i64 ~i, %history/blocks/len {
+		&try @hash.write(~stage, %history/blocks/data[~i]/header)
+		&try @hash.write(~stage, %history/blocks/data[~i]/superpeak)
+		&try @hash.write(~stage, %history/blocks/data[~i]/state)
+		&try @slot.write(~stage, %history/blocks/data[~i]/slot)
+		~pairs: %Bytes = %history/blocks/data[~i]/packages
+		&try @tag.write(~stage, &(zext i32 %config/cores to i64), &(udiv i64 ~pairs/len, 64))
+		&try @pairs.ordered(~pairs)
+		&try @bytes.write.fixed(~stage, ~pairs/len, ~pairs)
+		~i = add i64 ~i, 1
+	}
+	%peaks = @slice.from<&const %Peak>(%history/peaks/data, %history/peaks/len)
+	&try @mmr.encode(%peaks, ~stage)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
