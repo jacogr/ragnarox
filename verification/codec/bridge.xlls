@@ -1,0 +1,209 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification-only adapter for pinned codec examples and tiny block traces.
+; Caller buffers have equal length and do not overlap.
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:header> { @header.read, @header.write, @header.unsigned.write }
+&import <rx-types:context> { @context.read, @context.write }
+&import <rx-types:item> { %WorkItem, @item.read, @item.write }
+&import <rx-types:package> { @package.read, @package.write }
+&import <rx-types:digest> { %WorkDigest, @digest.read, @digest.write }
+&import <rx-types:report> { @report.read, @report.write, @report.wire.read, @report.wire.write }
+&import <rx-types:submissions> { %Preimage, @preimages.read, @preimages.write, @submissions.read, @submissions.write }
+&import <rx-types:assurance> { %Assurance, @assurances.read, @assurances.write }
+&import <rx-types:guarantee> { %Guarantee, @guarantees.wire.read, @guarantees.wire.write }
+&import <rx-types:dispute> { %Verdict, @disputes.wire.read, @disputes.wire.write, @disputes.ordered }
+&import <rx-types:block> { %BlockSlots, @block.wire.decode, @block.wire.write, @extrinsic.wire.read, @extrinsic.wire.write }
+&import <rx-hash:blake2b> { @blake2b.256 }
+
+; Hash the supplied signed header prefix including the complete seal. Return
+; the consumed size so the host can check it against an independent digest.
+define i64 @rx_header(ptr(&const i8) %data, i64 %len, ptr([32 x i8]) %out) {
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(%data, %len)))
+	; Only trace families call this operation. All eight use tiny parameters.
+	&if %header = @header.read(~r, &(@config.tiny())) {
+		@blake2b.256(&(@slice.from<&const i8>(%data, ~r/pos)), %out[0])
+		&ret ~r/pos
+	}
+	&ret 0
+}
+
+; Size storage for the pinned tiny traces and the standalone examples.
+; Larger inputs can exhaust the slots. No allocation depends on a decoded length.
+define i1 @rx_roundtrip(i32 %kind, i1 %full, ptr(&const i8) %data, i64 %len, ptr(i8) %out, ptr(i8) %scratch) {
+	~cfg: %Config = @config.tiny()
+	; The host selects the profile from the fixture directory.
+	&if %full { ~cfg = @config.full() }
+	%wire = @slice.from<&const i8>(%data, %len)
+	%tmp = @slice.from(%scratch, %len)
+	~r: %Reader = @reader.from(%wire)
+	~w: %Writer = @writer.from(&(@slice.from(%out, %len)))
+	~images: [256 x %Preimage] = zeroinitializer
+	~guarantees: [2 x %Guarantee] = zeroinitializer
+	~digests: [32 x %WorkDigest] = zeroinitializer
+	~assurances: [6 x %Assurance] = zeroinitializer
+	~verdicts: [16 x %Verdict] = zeroinitializer
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~images[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~guarantees[0]), 2)
+	~slots/digests = @slice.from(&addr(~digests[0]), 32)
+	~slots/assurances = @slice.from(&addr(~assurances[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~verdicts[0]), 16)
+	; Complete block decoding has its own exact-input guard.
+	&if icmp eq i32 %kind, 0 {
+		; Only emit a complete block on successful decoding.
+		&if %block = @block.wire.decode(%wire, ~cfg, ~slots) {
+			&try @block.wire.write(~w, ~cfg, %block, %tmp)
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of header bytes.
+	&if icmp eq i32 %kind, 1 {
+		; Fail if the fixture does not decode as this type.
+		&if %header = @header.read(~r, ~cfg) {
+			; Require the unsigned prefix to end exactly one seal earlier.
+			&try @header.unsigned.write(~w, ~cfg, %header/unsigned, %tmp)
+			&try icmp eq i64 ~w/pos, &(sub i64 %len, 96)
+			&try @str.equal(&(@slice.from<&const i8>(%out, ~w/pos)), &(@slice.from<&const i8>(%data, ~w/pos)))
+			~w/pos = 0
+			&try @header.write(~w, ~cfg, %header, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of context bytes.
+	&if icmp eq i32 %kind, 2 {
+		; Fail if the fixture does not decode as this type.
+		&if %context = @context.read(~r) {
+			&try @context.write(~w, %context)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of item bytes.
+	&if icmp eq i32 %kind, 3 {
+		; Fail if the fixture does not decode as this type.
+		&if %item = @item.read(~r) {
+			&try @item.write(~w, %item, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of package bytes.
+	&if icmp eq i32 %kind, 4 {
+		~items: [16 x %WorkItem] = zeroinitializer
+		; Fail if the fixture does not decode as this type.
+		&if %package = @package.read(~r, &(@slice.from(&addr(~items[0]), 16))) {
+			&try @package.write(~w, %package, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of digest bytes.
+	&if icmp eq i32 %kind, 5 {
+		; Fail if the fixture does not decode as this type.
+		&if %digest = @digest.read(~r) {
+			&try @digest.write(~w, %digest, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of report.wire bytes.
+	&if icmp eq i32 %kind, 6 {
+		; Both standalone reports violate the digest export sum.
+		&if %bad = @report.read(~r, ~cfg, ~slots/digests) { &ret false }
+		&try icmp eq i64 ~r/pos, 0
+		; Fail if the fixture does not decode as this type.
+		&if %wireReport = @report.wire.read(~r, ~cfg, ~slots/digests) {
+			&try @report.wire.write(~w, ~cfg, %wireReport, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of report bytes.
+	&if icmp eq i32 %kind, 7 {
+		; Fail if the fixture does not decode as this type.
+		&if %checkedReport = @report.read(~r, ~cfg, ~slots/digests) {
+			&try @report.write(~w, ~cfg, %checkedReport, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of submissions bytes.
+	&if icmp eq i32 %kind, 8 {
+		; Fail if the fixture does not decode as this type.
+		&if %tickets = @submissions.read(~r, ~cfg) {
+			&try @submissions.write(~w, ~cfg, %tickets, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of preimages bytes.
+	&if icmp eq i32 %kind, 9 {
+		; Fail if the fixture does not decode as this type.
+		&if %decodedImages = @preimages.read(~r, ~slots/preimages) {
+			&try @preimages.write(~w, %decodedImages, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of assurances bytes.
+	&if icmp eq i32 %kind, 10 {
+		; Fail if the fixture does not decode as this type.
+		&if %decodedAssurances = @assurances.read(~r, ~cfg, ~slots/assurances) {
+			&try @assurances.write(~w, ~cfg, %decodedAssurances, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of guarantees.wire bytes.
+	&if icmp eq i32 %kind, 11 {
+		; Fail if the fixture does not decode as this type.
+		&if %decodedGuarantees = @guarantees.wire.read(~r, ~cfg, ~slots/guarantees, ~slots/digests) {
+			&try @guarantees.wire.write(~w, ~cfg, %decodedGuarantees, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of disputes.wire bytes.
+	&if icmp eq i32 %kind, 12 {
+		; Fail if the fixture does not decode as this type.
+		&if %disputes = @disputes.wire.read(~r, ~cfg, ~slots/verdicts) {
+			; The two standalone verdict lists are descending.
+			&try !@disputes.ordered(~cfg, %disputes)
+			&try @disputes.wire.write(~w, ~cfg, %disputes, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; Check exact consumption and emission of extrinsic.wire bytes.
+	&if icmp eq i32 %kind, 13 {
+		; Fail if the fixture does not decode as this type.
+		&if %extrinsic = @extrinsic.wire.read(~r, ~cfg, ~slots) {
+			&try @extrinsic.wire.write(~w, ~cfg, %extrinsic, %tmp)
+			&try icmp eq i64 ~r/pos, %len
+			&ret icmp eq i64 ~w/pos, %len
+		}
+		&ret false
+	}
+	; An unknown fixture kind must never count as a pass.
+	&ret false
+}
