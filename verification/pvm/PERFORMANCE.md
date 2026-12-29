@@ -433,12 +433,16 @@ linking and `-O3`.
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
 | `gas` | Default | `-Dpvm_gas_push` |
+| `post-rw` | Default | `-Dpvm_fusion_post_rw` |
 
 Run `make setup` from a clean checkout, then run
 `python3 verification/pvm/lazy_map.py` for the offset map comparison.
 Add `--experiment branch` to compare eager and lazy branch linking.
 Use `--experiment gas` to inline `@gas.push` at both decode sites with
-the default map, linking and fusion settings. This comparison uses all
+the default map, linking and fusion settings. Use `--experiment post-rw`
+to compare direct post-increment stores into resident writable data
+with the default store handler. Both builds use the same width-based
+increments and fusion selection. Each comparison uses all
 three timing windows for all 22 workloads, including `doom-init` and
 `doom-tick`. Reports go to `build/verification/pvm/lazy-<experiment>/`.
 The local command runs the driver tests. The workflow adds
