@@ -11,9 +11,9 @@
 %BlockGas = &struct { cycles: i64, gas: i64 }
 ; Zeroed slots start Empty. Retired slots stay Finished until overwritten.
 ; Neither state can count down or release resources.
-%Phase = &enum i8 { Empty, Decoding, Waiting, Executing, Finished }
+%Phase = &enum i8 { Empty, Waiting, Executing, Finished }
 %Pipeline = &struct {
-	free: i16, head: i64, count: i64, writer: [13 x i64],
+	free: i16, eligible: i64, head: i64, count: i64, writer: [13 x i64],
 	deps: [32 x i32], phase: [32 x %Phase], left: [32 x i8],
 	units: [32 x i16]
 }
@@ -54,7 +54,8 @@ define private void @decode(&ref %Pipeline ~p, %Cost %cost, i1 %move) {
 	; A forwarded move never occupies a reorder buffer entry.
 	&if %move { &ret }
 	%tail = @slot(%sequence)
-	~p/phase[%tail] = &Phase::Decoding
+	; Issue only sees the prefix saved by the previous tick.
+	~p/phase[%tail] = &Phase::Waiting
 	~p/left[%tail] = %cost/cycles
 	~p/deps[%tail] = ~deps
 	~p/units[%tail] = @pack.units(%cost/units)
@@ -84,7 +85,7 @@ define private i1 @issue(&ref %Pipeline ~p) {
 	; Accumulate busy bits in age order. Reuse of a retired producer's
 	; slot is always younger than its surviving consumers, so a new
 	; occupant cannot block them.
-	&while icmp ult i64 ~j, ~p/count {
+	&while icmp ult i64 ~j, ~p/eligible {
 		%slot = @slot(&(add i64 ~p/head, ~j))
 		; Producers unblock consumers at zero cycles, before retirement.
 		&if icmp ne i8 ~p/left[%slot], 0 {
@@ -93,7 +94,7 @@ define private i1 @issue(&ref %Pipeline ~p) {
 		}
 		%waiting = icmp eq i8 ~p/phase[%slot], &Phase::Waiting
 		%ready = icmp eq i32 &(and i32 ~p/deps[%slot], ~busy), 0
-		; Newly decoded and already running instructions cannot start.
+		; Only waiting entries in the saved prefix can start.
 		&if and i1 %waiting, %ready {
 			; A blocked resource does not prevent younger instructions issuing.
 			; Free counts carry guard bits 0xA888. A deficient field clears
@@ -123,8 +124,7 @@ define private i64 @idle(&ref %Pipeline ~p) {
 	&if icmp eq i8 ~p/phase[&(@slot(~p/head))], &Phase::Finished { &ret 0 }
 	~minimum: i64 = 256
 	~i: i64 = 0
-	; An idle decode leaves no Decoding entries from this cycle. The
-	; preceding tick already moved all earlier ones to Waiting.
+	; No new entries arrived this cycle. Only running entries can advance.
 	&while icmp ult i64 ~i, ~p/count {
 		%slot = @slot(&(add i64 ~p/head, ~i))
 		; Only executing entries can count down without issuing first.
@@ -160,7 +160,7 @@ define private void @advance(&ref %Pipeline ~p) {
 	~released: i16 = 0
 	~i: i64 = 0
 	; Use the old counter for both events. One releases units and zero
-	; finishes. A newly decoded instruction can only become Waiting.
+	; finishes. Waiting instructions keep their original latency.
 	&while icmp ult i64 ~i, 32 {
 		%s = ~p/phase[~i]
 		%n = ~p/left[~i]
@@ -168,8 +168,7 @@ define private void @advance(&ref %Pipeline ~p) {
 		%dec = and i1 %run, &(icmp ne i8 %n, 0)
 		%finish = and i1 %run, &(icmp eq i8 %n, 0)
 		%release = and i1 %run, &(icmp eq i8 %n, 1)
-		%next = select i1 &(icmp eq i8 %s, &Phase::Decoding), i8 &Phase::Waiting, i8 %s
-		~p/phase[~i] = select i1 %finish, i8 &Phase::Finished, i8 %next
+		~p/phase[~i] = select i1 %finish, i8 &Phase::Finished, i8 %s
 		~p/left[~i] = sub i8 %n, &(zext i1 %dec to i8)
 
 		; Only held units can return. No partial sum exceeds a capacity,
@@ -191,6 +190,8 @@ define private void @tick(&ref %Pipeline ~p) {
 		~p/count = sub i64 ~p/count, 1
 	}
 	; Newly finished entries remain visible until the next tick.
+	; Only instructions already present at this tick can issue next cycle.
+	~p/eligible = ~p/count
 	@advance(~p)
 	&ret
 }
