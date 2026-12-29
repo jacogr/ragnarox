@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, Merkle Mountain Ranges and Belts.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-hash:keccak> { @keccak.256 }
+&import <rx-merkle:node> { %Digest, %HashFn, @merkle.hash }
+
+; Peak index i covers 2^i items. Presence is independent of the digest bytes.
+%Peak = &struct { present: i1, digest: %Digest }
+
+; Both supported prefixes fit the five extra bytes of local storage.
+define private i1 @mmr.combine(%HashFn %hash, %Bytes %prefix, &const %Digest ~left,
+		&const %Digest ~right, &ref %Digest ~out) {
+	~buf: [69 x i8]
+	%a = @slice.from<&const i8>(&addr(~left[0]), 32)
+	%b = @slice.from<&const i8>(&addr(~right[0]), 32)
+	&ret @merkle.hash(%hash, %prefix, %a, %b, @slice.from(&addr(~buf[0]), 69), ~out)
+}
+
+; Append to the live prefix of caller-owned peak storage. Delay all changes
+; until the carry has a destination so capacity failure is atomic.
+define i1 @mmr.append(%Slice(%Peak) %slots, &ref i64 ~len, &const %Digest ~leaf, %HashFn %hash) {
+	&try icmp ule i64 ~len, %slots/len
+	~carry: %Digest = ~leaf
+	~i: i64 = 0
+	; An occupied peak is older and always supplies the left input.
+	&while icmp ult i64 ~i, ~len {
+		; The first empty peak can receive the carry directly.
+		&if !%slots/data[~i]/present { &break }
+		~next: %Digest
+		&try @mmr.combine(%hash, &s"", %slots/data[~i]/digest, ~carry, ~next)
+		~carry = ~next
+		~i = add i64 ~i, 1
+	}
+	&try icmp ult i64 ~i, %slots/len
+	~j: i64 = 0
+	; Clear the occupied lower peaks consumed by this carry.
+	&while icmp ult i64 ~j, ~i {
+		%slots/data[~j]/present = false
+		~j = add i64 ~j, 1
+	}
+	%slots/data[~i]/digest = ~carry
+	%slots/data[~i]/present = true
+	; Filling an interior gap leaves the live length unchanged.
+	&if icmp eq i64 ~i, ~len { ~len = add i64 ~len, 1 }
+	&ret true
+}
+
+; Flatten present peaks in ascending order. Superpeaks always use Keccak,
+; including for a range whose append operation used another hash.
+define i1 @mmr.superpeak(%Slice(&const %Peak) %peaks, &ref %Digest ~out) {
+	~value: %Digest = zeroinitializer
+	~seen: i1 = false
+	~i: i64 = 0
+	; Fold only present peaks, preserving an all-zero singleton as a real item.
+	&while icmp ult i64 ~i, %peaks/len {
+		; Empty slots have no digest to read.
+		&if %peaks/data[~i]/present {
+			; The singleton case has no prefix or hash.
+			&if ~seen {
+				~next: %Digest
+				&try @mmr.combine(@keccak.256, &s"$peak", ~value, %peaks/data[~i]/digest, ~next)
+				~value = ~next
+			; Use the lowest present peak as the initial accumulator.
+			} &else {
+				~value = %peaks/data[~i]/digest
+				~seen = true
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~out = ~value
+	&ret true
+}

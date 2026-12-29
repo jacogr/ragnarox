@@ -79,3 +79,31 @@ plus the largest input size, whichever is greater.
 All output slices hold caller-owned digests. Insufficient capacity or
 invalid page indices return none. Discard partial page and trace data
 on failure. A false verification result includes insufficient work space.
+
+## Mountain ranges and belts
+
+Import `<rx-merkle:mmr>`. A `%Peak` carries a presence bit and a digest.
+Supply the live prefix in ascending height order. A present zero hash is
+distinct from an empty slot. The digest of an empty slot is ignored.
+
+- `@mmr.append(slots, len, leaf, hash)` borrows the full capacity and
+  updates the live length by reference. Start with length zero. Each
+  occupied height combines the **older** peak on the left with the new
+  carry on the right, hashing the 64 bytes directly. A gap stops the
+  carry. An invalid length or a full carry with no available slot returns
+  false before changing the range. One extra slot always suffices.
+- `@mmr.superpeak(peaks, out)` takes just the live prefix. No peaks yield
+  zero and one present peak yields its digest. Every later present peak
+  updates the result to Keccak-256 of `"$peak" || result || peak`,
+  regardless of the append hash.
+- `@mmr.encode(peaks, writer)` in `<rx-merkle:encoding>` uses the
+  additional import `-I rx-codecs=codecs`. It writes the natural count
+  of slots and then each optional digest as byte zero for an absent
+  slot or byte one followed by 32 bytes. Keep the writer separate from
+  peak storage. Short output leaves bytes and cursor unchanged.
+
+The [recent-history example](../tests/merkle/mmr.xlls) follows
+[the accumulation output log](../vendor/graypaper/text/recent_history.tex).
+It encodes each service index as four little-endian bytes followed by
+its 32-byte output, preserves sequence order and appends the well-balanced
+root for each block. Both the tree and the append operation use Keccak.
