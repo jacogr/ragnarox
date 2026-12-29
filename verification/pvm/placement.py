@@ -476,6 +476,39 @@ def validate_addresses(rows, mode):
                 raise ValueError(f"invalid {arm} split")
 
 
+def validate_entry_builds(builds):
+    """Check all four commands against the ordinary benchmark wrapper on both bridges."""
+    reference = builds["default"]["perf"]["compiler"]["xllc"]
+    output, = [a for prev, a in zip(reference, reference[1:]) if prev == "-o"]
+    folder = Path(output).parent
+    # Allow replay from another checkout while requiring one common object directory.
+    if not folder.is_absolute() or folder.name != "entry" or Path(reference[0]).name != "xllc":
+        raise ValueError("unexpected entry build paths")
+    # Both controls use the checkout. Each candidate shares one fresh root across bridges.
+    for arm, boundary in ENTRY.items():
+        imports = maps.IMPORTS.copy()
+        flags = [] if arm == "default" else ["-Dpvm_direct_next"]
+        # Accept only the requested source edit in each isolated candidate.
+        if boundary != 16:
+            digest = hashlib.sha256(entry_source(boundary)).hexdigest()
+            root, = [a for a in builds[arm]["perf"]["compiler"]["xllc"] if a.startswith("rx-pvm=")]
+            path = Path(root.removeprefix("rx-pvm="))
+            # The two candidate trees must have distinct arm-specific names.
+            if (not path.parent.name.startswith(arm + "-") or path.name != "pvm"
+                    or any(info.get("interpreter") != digest for info in builds[arm].values())):
+                raise ValueError(f"unexpected {arm} source")
+            imports[imports.index("rx-pvm=pvm")] = root
+        # Require the correct bridge, import roots, flags, object name and backend.
+        for src, info in builds[arm].items():
+            libc = maps.LIBC if src == "guest" else []
+            expected = [reference[0], "build", str(bench.HERE / f"{src}.xlls"), *imports, *libc,
+                        "-O3", *flags, "--emit=obj", "-o", str(folder / f"{arm}-{src}.o"),
+                        "--clang-arg=-march=x86-64-v3", "--clang-arg=-mtune=generic", "--verbose"]
+            # Assembly evidence belongs exclusively to the other placement modes.
+            if "assembly" in info or info["compiler"] != dict(builds["default"][src]["compiler"], xllc=expected):
+                raise ValueError(f"unexpected {arm} {src} compiler inputs")
+
+
 def metadata(data):
     """Bind the schedule to the recorded host, compiler flags, fixtures and controls."""
     # Reports from the original placement workflow had no mode field.
@@ -506,25 +539,9 @@ def metadata(data):
                 or [x for x in args["clang"] if x.startswith(("-O", "-m"))] !=
                 ["-O3", "-march=x86-64-v3", "-mtune=generic"]):
             raise ValueError("unexpected default build")
-    # Entry candidates must use the ordinary direct flags and the exact source edits.
+    # Reconstruct the ordinary object command independently of the direct control.
     if mode == "entry":
-        # Compare each candidate with the unmodified direct build on both bridges.
-        for arm in ("entry32", "entry64"):
-            digest = hashlib.sha256(entry_source(ENTRY[arm])).hexdigest()
-            # Require the same backend command and a distinct isolated source root.
-            for src in drivers:
-                info = builds[arm][src]
-                direct = builds["direct-next"][src]["compiler"]
-                expected = direct["xllc"].copy()
-                root, = [a for a in info["compiler"]["xllc"] if a.startswith("rx-pvm=")]
-                expected[expected.index("rx-pvm=pvm")] = root
-                output = expected.index("-o") + 1
-                expected[output] = str(Path(expected[output]).with_name(f"{arm}-{src}.o"))
-                # Only the PVM import and output path may differ from ordinary direct-next.
-                if (info.get("interpreter") != digest or "assembly" in info or "--emit=obj" not in expected
-                        or not Path(root).parent.name.startswith(arm + "-") or Path(root).name != "pvm"
-                        or info["compiler"] != dict(direct, xllc=expected)):
-                    raise ValueError(f"unexpected {arm} compiler inputs")
+        validate_entry_builds(builds)
     # Check the production direct-next build in every experiment that uses it.
     if mode != "alignment":
         _, variants = maps.EXPERIMENTS["direct-next"]

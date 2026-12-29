@@ -106,8 +106,12 @@ class PlacementTests(unittest.TestCase):
                 for src, info in builds[arm].items():
                     del info["assembly"]
                     opts = [] if arm == "default" else ["-Dpvm_direct_next"]
-                    info["compiler"] = dict(compiler, xllc=["xllc", "build", f"{src}.xlls", "-I", f"rx-pvm={root}",
-                                                          "-O3", *opts, "--emit=obj", "-o", f"build/{arm}-{src}.o"])
+                    imports = [f"rx-pvm={root}" if a == "rx-pvm=pvm" else a for a in p.maps.IMPORTS]
+                    libc = p.maps.LIBC if src == "guest" else []
+                    args = ["build/xllc", "build", f"verification/pvm/{src}.xlls", *imports, *libc,
+                            "-O3", *opts, "--emit=obj", "-o", f"/build/entry/{arm}-{src}.o",
+                            "--clang-arg=-march=x86-64-v3", "--clang-arg=-mtune=generic", "--verbose"]
+                    info["compiler"] = dict(compiler, xllc=args)
                     info["interpreter"] = source
         names = sorted(set(p.sites()) | p.EXCLUDED) if mode in p.FULL else p.sites()
         # Provide a consistent layout for each synthetic handler.
@@ -248,6 +252,28 @@ class PlacementTests(unittest.TestCase):
                          ("rx-pvm=build/entry64-test/pvm", "rx-pvm=pvm")):
             with patch.dict(info["compiler"], xllc=[new if x == old else x for x in args]), self.assertRaises(ValueError):
                 p.metadata(data)
+
+    def test_entry_commands(self):
+        """Require each arm to compile the assigned bridge directly to its own object."""
+        data = self.evidence("entry")
+        # Cover all four commands independently on both bridges.
+        for arm, boundary in p.ENTRY.items():
+            root = "pvm" if boundary == 16 else f"build/{arm}-test/pvm"
+            # Switching the input or output to the other bridge must fail replay.
+            for src, other in (("guest", "perf"), ("perf", "guest")):
+                info = data["builds"][arm][src]
+                args = info["compiler"]["xllc"]
+                with patch.dict(info, assembly="a" * 64), self.assertRaises(ValueError):
+                    p.metadata(data)
+                # Change one argument at a time without touching the backend evidence.
+                for old, new in (("build", "test"), (f"rx-pvm={root}", "rx-pvm=other"), ("--emit=obj", "--emit=asm"),
+                                 (f"verification/pvm/{src}.xlls", f"verification/pvm/{other}.xlls"),
+                                 (f"/build/entry/{arm}-{src}.o", f"/build/entry/{arm}-{other}.o")):
+                    changed = args.copy()
+                    changed[changed.index(old)] = new
+                    with self.subTest(arm=arm, src=src, old=old), patch.dict(info["compiler"], xllc=changed):
+                        with self.assertRaises(ValueError):
+                            p.metadata(data)
 
     def test_report(self):
         """Exercise all 704 launches and six pairwise comparisons in each mode."""
