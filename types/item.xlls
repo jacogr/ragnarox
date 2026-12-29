@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 serialization.tex lines 267–280 and
+; work_packages_and_reports.tex eq:limitworkpackagebandwidth, checkextractsize, wplimits.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.read.variable, @bytes.write.fixed, @bytes.write.variable }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:primitive> { %ServiceId, %Hash, @service.read, @service.write, @hash.read, @hash.write }
+
+; Manifest ranges exclude their element counts. Every complete 34-byte import
+; and 36-byte extrinsic reference has a wire interpretation.
+%WorkItem = &struct {
+	service: %ServiceId, code: %Hash, refine: i64, accumulate: i64,
+	exports: i64, payload: %Bytes, imports: %Bytes, extrinsics: %Bytes
+}
+
+; These nonnegative terms cannot individually exceed the package budgets.
+define private i1 @item.limits(%WorkItem %item) {
+	&try icmp ule i64 %item/refine, 23500000000
+	&try icmp ule i64 %item/accumulate, 47000000
+	&ret icmp ule i64 %item/exports, 3072
+}
+
+; Bound counts before scaling. Total package accounting needs all items.
+define ?%WorkItem @item.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	~item: %WorkItem = zeroinitializer
+	~item/service = &try @service.read(~trial)
+	~item/code = &try @hash.read(~trial)
+	~item/refine = &try @fixed.read(~trial, 8)
+	~item/accumulate = &try @fixed.read(~trial, 8)
+	~item/exports = &try @fixed.read(~trial, 2)
+	; Reject excessive fixed fields before inspecting any variable term.
+	&if !@item.limits(~item) { &ret(none) }
+	~item/payload = &try @bytes.read.variable(~trial, 13791360)
+	%imports = &try @tag.read(~trial, 3072)
+	~item/imports = &try @bytes.read.fixed(~trial, &(mul i64 %imports, 34))
+	%extrinsics = &try @tag.read(~trial, 128)
+	~item/extrinsics = &try @bytes.read.fixed(~trial, &(mul i64 %extrinsics, 36))
+	~r = ~trial
+	&ret ~item
+}
+
+; Append to disposable staging storage only. A failed stage may contain a prefix.
+define i1 @item.stage(&ref %Writer ~stage, %WorkItem %item) {
+	; A partial reference cannot contribute a whole element to its count.
+	&try icmp eq i64 &(urem i64 %item/imports/len, 34), 0
+	&try icmp eq i64 &(urem i64 %item/extrinsics/len, 36), 0
+	&try @item.limits(%item)
+	&try @service.write(~stage, %item/service)
+	&try @hash.write(~stage, %item/code)
+	&try @fixed.write(~stage, 8, %item/refine)
+	&try @fixed.write(~stage, 8, %item/accumulate)
+	&try @fixed.write(~stage, 2, %item/exports)
+	&try @bytes.write.variable(~stage, 13791360, %item/payload)
+	&try @tag.write(~stage, 3072, &(udiv i64 %item/imports/len, 34))
+	&try @bytes.write.fixed(~stage, %item/imports/len, %item/imports)
+	&try @tag.write(~stage, 128, &(udiv i64 %item/extrinsics/len, 36))
+	&ret @bytes.write.fixed(~stage, %item/extrinsics/len, %item/extrinsics)
+}
+
+; Caller scratch must be disjoint from all sources and the final destination.
+define i1 @item.write(&ref %Writer ~w, %WorkItem %item, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Avoid staging a field larger than the destination can hold.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @item.stage(~stage, %item)
+	%bytes = @slice.from<&const i8>(%scratch/data, ~stage/pos)
+	&ret @bytes.write.fixed(~w, ~stage/pos, %bytes)
+}

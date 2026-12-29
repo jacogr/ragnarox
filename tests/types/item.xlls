@@ -1,0 +1,112 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:item> { %WorkItem, @item.read, @item.write }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "work item uses fixed gas, byte payload and element counts" {
+	~wire: %Bytes = &s"<\01\02\03\04abcdefghijklmnopqrstuvwxyz012345\01\02\03\04\05\00\00\00\01\02\03\00\00\00\00\00\00\0C\02xy\01ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\01\80\010123456789abcdefghijklmnopqrstuv\09\00\00\00>"
+	~r: %Reader = @reader.from(~wire)
+	~r/pos = 1
+	%item = &try @item.read(~r)
+	&try icmp eq i64 ~r/pos, 130
+	&try icmp eq i32 %item/service/value, u0x04030201
+	&try @str.equal(%item/code/bytes, &s"abcdefghijklmnopqrstuvwxyz012345")
+	&try icmp eq i64 %item/refine, u0x0504030201
+	&try icmp eq i64 %item/accumulate, u0x030201
+	&try icmp eq i64 %item/exports, 3072
+	&try @str.equal(%item/payload, &s"xy")
+	&try @str.equal(%item/imports, &s"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\01\80")
+	&try @str.equal(%item/extrinsics, &s"0123456789abcdefghijklmnopqrstuv\09\00\00\00")
+	~dst: [131 x i8] = zeroinitializer
+	~dst[0] = 60
+	~dst[130] = 62
+	~scratch: [129 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 129)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 131)))
+	~w/pos = 1
+	&try !@item.write(~w, %item, &(@slice.from(&addr(~scratch[0]), 128)))
+	&try icmp eq i64 ~w/pos, 1
+	&try icmp eq i8 ~dst[1], 0
+	&try @item.write(~w, %item, %tmp)
+	&try icmp eq i64 ~w/pos, 130
+	&try @str.equal(~wire, &(@slice.from<&const i8>(&addr(~dst[0]), 131)))
+	; A missing last byte must roll back even after a complete import.
+	~r/pos = 1
+	~r/bytes/len = 129
+	&try(none) @item.read(~r)
+	&try icmp eq i64 ~r/pos, 1
+}
+
+&test "empty manifests admit exact budgets and reject overflows atomically" {
+	~item: %WorkItem = zeroinitializer
+	~item/code/bytes = &s"0123456789abcdefABCDEFGHIJKLMNOP"
+	~item/refine = 23500000000
+	~item/accumulate = 47000000
+	~item/exports = 3072
+	~dst: [57 x i8] = zeroinitializer
+	~scratch: [57 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 57)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 57)))
+	&try @item.write(~w, ~item, %tmp)
+	&try icmp eq i64 ~w/pos, 57
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~dst[0]), 57)))
+	%decoded = &try @item.read(~r)
+	&try icmp eq i64 %decoded/refine, 23500000000
+	&try icmp eq i64 %decoded/accumulate, 47000000
+	&try icmp eq i64 ~r/pos, 57
+	; An unsigned high bit cannot turn a large gas limit into a negative one.
+	~r/pos = 0
+	~dst[43] = -1
+	&try(none) @item.read(~r)
+	~dst[43] = 0
+	~dst[52] = 1
+	&try(none) @item.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+	~w/pos = 0
+	~item/refine = 23500000001
+	&try !@item.write(~w, ~item, %tmp)
+	~item/refine = 0
+	~item/accumulate = 47000001
+	&try !@item.write(~w, ~item, %tmp)
+	~item/accumulate = 0
+	~item/exports = 3073
+	&try !@item.write(~w, ~item, %tmp)
+	~item/exports = 0
+	~item/imports = &s"partial"
+	&try !@item.write(~w, ~item, %tmp)
+	~item/imports = &s""
+	~item/extrinsics = &s"partial"
+	&try !@item.write(~w, ~item, %tmp)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[52], 1
+}
+
+&test "work item rejects malformed count prefixes and a short destination" {
+	~src: [59 x i8] = zeroinitializer
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 59)))
+	; Noncanonical zero for the payload length.
+	~src[54] = u0x80
+	&try(none) @item.read(~r)
+	~src[54] = 0
+	; A nine-byte count cannot fit and must never wrap a manifest extent.
+	~src[55] = -1
+	&try(none) @item.read(~r)
+	~src[55] = 0
+	~src[56] = u0x80
+	~src[57] = u0x81
+	&try(none) @item.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+	~src[56] = 0
+	%item = &try @item.read(~r)
+	~scratch: [57 x i8] = zeroinitializer
+	~dst: [56 x i8] = zeroinitializer
+	~dst[0] = 42
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 56)))
+	&try !@item.write(~w, %item, &(@slice.from(&addr(~scratch[0]), 57)))
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+}

@@ -125,3 +125,31 @@ supplies the sequence counts and the package enforces aggregate limits.
 Both borrow the hash bytes. Keep input alive and unchanged through the
 last use. Writes allow overlap. Failure preserves the cursor and destination
 and returns `none` on read or `false` on write.
+
+## Work items
+
+`<rx-types:item>` provides `%WorkItem`, `@item.read(reader)` and
+`@item.write(writer, item, scratch)`. Follow the
+[Appendix C order](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L267-L280).
+The service index, refinement and accumulation gas and export count are
+unsigned values. The code hash, payload and both manifest ranges borrow
+the input. Keep it alive and unchanged through the last use.
+
+The `imports` and `extrinsics` fields hold the concatenated references
+without their sequence counts. Use a reader over each view with the
+reference operations above. Writers reject partial elements. All complete
+reference bit patterns have a wire interpretation.
+
+The [package budgets](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/work_packages_and_reports.tex#L92-L135)
+bound individual fields too. One item can use at most 3,072 imports,
+3,072 exports, 128 extrinsics, 13,791,360 payload bytes, 23,500,000,000
+refinement gas and 47,000,000 accumulation gas. Checking combined input
+costs, unique package dependencies and totals across items requires the
+enclosing package.
+
+Supply a writable scratch slice large enough for the encoded item,
+disjoint from all input and destination storage. Reads return `none` and
+writes return `false` on failure, preserving the cursor and destination.
+Scratch contents are unspecified. For a larger composite, `@item.stage`
+appends directly to a disposable scratch writer and may leave a partial
+prefix on failure. Discard that writer on failure.
