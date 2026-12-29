@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # JAM wire fields
 
+See [state serialization](STATE.md) for the 31-byte state key constructors.
+
 Import the types and operations you need from `<rx-types:primitive>`.
 The [Gray Paper v0.8.1 serialization rules](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex)
 specify the encoding in each enclosing object.
@@ -24,7 +26,8 @@ time progression, account existence and core assignments belongs to callers.
 
 The caller supplies live buffers. A hash's `bytes` view borrows the input.
 Keep the source alive and unchanged while using the view. Writes check
-the view length and allow overlap. No hash implementation is required.
+the view length and allow overlap. Primitive hash views need no hash
+implementation. State record keys use Blake2b-256.
 Success consumes one field and leaves trailing bytes available. A failed
 read returns `none` and a failed write returns `false`. Both preserve
 the cursor and all destination bytes.
@@ -32,7 +35,7 @@ the cursor and all destination bytes.
 Run the standalone examples from the repository root after `make setup`.
 
 ```sh
-tools/native-xllc test tests/types -I rx-types=types -I rx-codecs=codecs \
+tools/native-xllc test tests/types -I rx-types=types -I rx-codecs=codecs -I rx-hash=lib/hash \
   -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm \
   -I vendor/xllc-bindings/bindings/libc -O3
 ```
