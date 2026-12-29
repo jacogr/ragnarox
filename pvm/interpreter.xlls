@@ -1501,6 +1501,178 @@ define private i1 @fusion.insert(&const %Program ~p, &ref %Table ~table, i64 %i,
 }
 }
 
+; Only optional rules consume sums or differences with a non-memory
+; operation. The immediate-add load rule also belongs here because only
+; register sums can start the default indexed access.
+define private i1 @fusion.arithmetic(&ref %Table ~table, i64 %i, i64 %j, i8 %op, i8 %sum.next) {
+	&cfg(define = "pvm_fusion_full_shift") {
+		%norm64i.imm = or i1 &(icmp eq i8 %op, 149), &(icmp eq i8 %op, 154)
+		; Table 34 normalization after a 64-bit sum or difference.
+		&if or i1 %norm64i.imm, &(icmp ult i8 &(sub i8 %op, 200), 2) {
+			; Accept only the two matching right shifts.
+			&if icmp ult i8 &(sub i8 %sum.next, 152), 2 {
+				%norm64i.dst = ~table/hot[%i]/a0
+				; The shift must read the sum or difference.
+				&if icmp ne i32 %norm64i.dst, ~table/hot[%j]/a1 { &ret false }
+				; Exclude counts requiring modulo reduction.
+				&if icmp uge i32 ~table/hot[%j]/a2, 64 { &ret false }
+				%norm64i.logical = icmp eq i8 %sum.next, 152
+				; Bind the register sum and shift kind.
+				&if icmp eq i8 %op, 200 {
+					~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.add.64.imm.logical, ptr @thread.add.64.imm.arithmetic
+				}
+				; Bind the register difference and shift kind.
+				&if icmp eq i8 %op, 201 {
+					~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.sub.64.imm.logical, ptr @thread.sub.64.imm.arithmetic
+				}
+				; Bind the immediate sum and shift kind.
+				&if icmp eq i8 %op, 149 {
+					~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.addi.64.imm.logical, ptr @thread.addi.64.imm.arithmetic
+				}
+				; Bind the reversed difference and shift kind.
+				&if icmp eq i8 %op, 154 {
+					~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.rsub.64.imm.logical, ptr @thread.rsub.64.imm.arithmetic
+				}
+				&ret true
+			}
+		}
+	}
+	&cfg(define = "pvm_fusion_add_load") {
+		; Adapt the indexed-load dependency to a full-width immediate add.
+		; Fold only the guest address modulo 2^32. Preserve the signed addend in a2.
+		&if icmp eq i8 %op, 149 {
+			; Check adjacency, indirect addressing and the dependency on the sum.
+			&if @fusion.indexed(~table, %i, %j, %sum.next, false) {
+				%al.alias = icmp eq i32 ~table/hot[%i]/a0, ~table/hot[%j]/a1
+				~table/hot[%i]/a3 = add i32 ~table/hot[%i]/a2, ~table/hot[%j]/a3
+				~table/handlers[%i] = @addload.select(%sum.next, %al.alias, ~table/standard[0])
+				&ret true
+			}
+			&ret false
+		}
+	}
+	&cfg(define = "pvm_fusion_add_word") {
+		; Both immediate and register word sums can feed a low field.
+		&if or i1 &(icmp eq i8 %op, 131), &(icmp eq i8 %op, 190) {
+			%field.op = @fusion.overwrite(~table, %i, %j, %sum.next)
+			%imm.sum = icmp eq i8 %op, 131
+			; Only a dependent extraction can replace the add.
+			&if icmp eq i32 ~table/hot[%i]/a0, ~table/hot[%j]/a1 {
+				; The immediate mask extracts one bit or one byte.
+				&if icmp eq i8 %field.op, 132 {
+					%mask = ~table/hot[%j]/a2
+					; Cache the positive mask alongside the original sum operands.
+					&if or i1 &(icmp eq i32 %mask, 1), &(icmp eq i32 %mask, 255) {
+						~table/hot[%i]/a3 = %mask
+						~table/handlers[%i] = select i1 %imm.sum, ptr @thread.addwi.mask, ptr @thread.addw.mask
+						&ret true
+					}
+				}
+				; Zero extension is the same low-field operation with a wider mask.
+				&if icmp eq i8 %field.op, 109 {
+					~table/hot[%i]/a3 = 65535
+					~table/handlers[%i] = select i1 %imm.sum, ptr @thread.addwi.mask, ptr @thread.addw.mask
+					&ret true
+				}
+				; Signed halfwords extend bit 15 of the sum.
+				&if icmp eq i8 %field.op, 108 {
+					~table/handlers[%i] = select i1 %imm.sum, ptr @thread.addwi.signed, ptr @thread.addw.signed
+					&ret true
+				}
+			}
+		}
+	}
+	&cfg(define = "pvm_fusion_word_shift") {
+		%norm32i.imm = or i1 &(icmp eq i8 %op, 131), &(icmp eq i8 %op, 141)
+		; Table 34 normalization after a 32-bit sum or difference.
+		&if or i1 %norm32i.imm, &(icmp ult i8 &(sub i8 %op, 190), 2) {
+			; Accept only the two matching right shifts.
+			&if icmp ult i8 &(sub i8 %sum.next, 139), 2 {
+				%norm32i.dst = ~table/hot[%i]/a0
+				; The shift must read the sum or difference.
+				&if icmp ne i32 %norm32i.dst, ~table/hot[%j]/a1 { &ret false }
+				; Exclude counts requiring modulo reduction.
+				&if icmp uge i32 ~table/hot[%j]/a2, 32 { &ret false }
+				%norm32i.logical = icmp eq i8 %sum.next, 139
+				; Bind the register sum and shift kind.
+				&if icmp eq i8 %op, 190 {
+					~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.add.32.imm.logical, ptr @thread.add.32.imm.arithmetic
+				}
+				; Bind the register difference and shift kind.
+				&if icmp eq i8 %op, 191 {
+					~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.sub.32.imm.logical, ptr @thread.sub.32.imm.arithmetic
+				}
+				; Bind the immediate sum and shift kind.
+				&if icmp eq i8 %op, 131 {
+					~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.addi.32.imm.logical, ptr @thread.addi.32.imm.arithmetic
+				}
+				; Bind the reversed difference and shift kind.
+				&if icmp eq i8 %op, 141 {
+					~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.rsub.32.imm.logical, ptr @thread.rsub.32.imm.arithmetic
+				}
+				&ret true
+			}
+		}
+	}
+	&cfg(define = "pvm_fusion_reg_shift") {
+		; Table 34 normalization after a 32-bit sum or difference.
+		&if icmp ult i8 &(sub i8 %op, 190), 2 {
+			; Accept only the two matching right shifts.
+			&if icmp ult i8 &(sub i8 %sum.next, 198), 2 {
+				%norm32r.dst = ~table/hot[%i]/a0
+				; The shift must read the sum or difference.
+				&if icmp ne i32 %norm32r.dst, ~table/hot[%j]/a1 { &ret false }
+				; The register-count form writes back to its accumulator.
+				&if icmp ne i32 %norm32r.dst, ~table/hot[%j]/a0 { &ret false }
+				; Preserve an independent count.
+				&if icmp eq i32 %norm32r.dst, ~table/hot[%j]/a2 { &ret false }
+				; Only addition accepts the accumulator on the right.
+				%norm32r.rhs = and i1 &(icmp eq i8 %op, 190), &(icmp eq i32 %norm32r.dst, ~table/hot[%i]/a2)
+				; An untied operation is outside the register-count rule.
+				&if !&(or i1 %norm32r.rhs, &(icmp eq i32 %norm32r.dst, ~table/hot[%i]/a1)) { &ret false }
+				%norm32r.logical = icmp eq i8 %sum.next, 198
+				; Bind the register sum and shift kind.
+				&if icmp eq i8 %op, 190 {
+					~table/handlers[%i] = select i1 %norm32r.logical, ptr @thread.add.32.reg.logical, ptr @thread.add.32.reg.arithmetic
+				}
+				; Bind the register difference and shift kind.
+				&if icmp eq i8 %op, 191 {
+					~table/handlers[%i] = select i1 %norm32r.logical, ptr @thread.sub.32.reg.logical, ptr @thread.sub.32.reg.arithmetic
+				}
+				&ret true
+			}
+		}
+		; Table 34 normalization after a 64-bit sum or difference.
+		&if icmp ult i8 &(sub i8 %op, 200), 2 {
+			; Accept only the two matching right shifts.
+			&if icmp ult i8 &(sub i8 %sum.next, 208), 2 {
+				%norm64r.dst = ~table/hot[%i]/a0
+				; The shift must read the sum or difference.
+				&if icmp ne i32 %norm64r.dst, ~table/hot[%j]/a1 { &ret false }
+				; The register-count form writes back to its accumulator.
+				&if icmp ne i32 %norm64r.dst, ~table/hot[%j]/a0 { &ret false }
+				; Preserve an independent count.
+				&if icmp eq i32 %norm64r.dst, ~table/hot[%j]/a2 { &ret false }
+				; Only addition accepts the accumulator on the right.
+				%norm64r.rhs = and i1 &(icmp eq i8 %op, 200), &(icmp eq i32 %norm64r.dst, ~table/hot[%i]/a2)
+				; An untied operation is outside the register-count rule.
+				&if !&(or i1 %norm64r.rhs, &(icmp eq i32 %norm64r.dst, ~table/hot[%i]/a1)) { &ret false }
+				%norm64r.logical = icmp eq i8 %sum.next, 208
+				; Bind the register sum and shift kind.
+				&if icmp eq i8 %op, 200 {
+					~table/handlers[%i] = select i1 %norm64r.logical, ptr @thread.add.64.reg.logical, ptr @thread.add.64.reg.arithmetic
+				}
+				; Bind the register difference and shift kind.
+				&if icmp eq i8 %op, 201 {
+					~table/handlers[%i] = select i1 %norm64r.logical, ptr @thread.sub.64.reg.logical, ptr @thread.sub.64.reg.arithmetic
+				}
+				&ret true
+			}
+		}
+	}
+	&ret false
+}
+
 ; Replace only the first handler. Keep interior slots for direct entry and retry.
 define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 %first, i64 %end) {
 	~at: i64 = %first
@@ -1526,24 +1698,24 @@ define private void @fusion.prepare(&const %Program ~p, &ref %Table ~table, i64 
 			i8 194, label %divide
 			i8 203, label %divide
 			i8 204, label %divide
-			i8 120, label %memory
-			i8 121, label %memory
-			i8 122, label %memory
-			i8 123, label %memory
-			i8 124, label %memory
-			i8 125, label %memory
-			i8 126, label %memory
-			i8 127, label %memory
-			i8 128, label %memory
-			i8 129, label %memory
-			i8 130, label %memory
+			i8 120, label %stores
+			i8 121, label %stores
+			i8 122, label %stores
+			i8 123, label %stores
+			i8 124, label %loads
+			i8 125, label %loads
+			i8 126, label %loads
+			i8 127, label %loads
+			i8 128, label %loads
+			i8 129, label %loads
+			i8 130, label %loads
 			i8 131, label %arithmetic
 			i8 141, label %arithmetic
 			i8 149, label %arithmetic
 			i8 154, label %arithmetic
-			i8 190, label %arithmetic
+			i8 190, label %sums
 			i8 191, label %arithmetic
-			i8 200, label %arithmetic
+			i8 200, label %sums
 			i8 201, label %arithmetic
 			i8 139, label %shift.right
 			i8 152, label %shift.right
@@ -1643,204 +1815,81 @@ divide:
 		}
 		&continue
 
-memory:
-		%mem.next = @fusion.after(~p, ~table, %i, %j)
+stores:
+		%store.next = @fusion.after(~p, ~table, %i, %j)
 		; CORE-V CV32E40P, Table 23, describes post-increment stores.
 		; https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html
 		; Adapt the load idiom in Singh et al., MICRO 2022, Table I to stores
 		; of 1, 2, 4 or 8 bytes with an independent signed displacement.
 		; https://webs.um.es/aros/papers/pdfs/ssingh-micro22.pdf#page=3
 		%row = sub i8 %op, 120
-		; Only indirect register stores can start this pair.
-		&if icmp ult i8 %row, 4 {
-			; Other successors remain eligible for the optional store pair.
-			&if icmp eq i8 %mem.next, 149 {
-				%post.base = ~table/hot[%i]/a2
-				; The full-width add must update the store base.
-				&if icmp ne i32 %post.base, ~table/hot[%j]/a0 { &continue }
-				; The update reads the same live pointer.
-				&if icmp ne i32 %post.base, ~table/hot[%j]/a1 { &continue }
-				&cfg(define != "pvm_fusion_store_stride") {
-					%post.width = shl i32 1, &(zext i8 %row to i32)
-					; Default stores advance by exactly one field.
-					&if icmp ne i32 %post.width, ~table/hot[%j]/a2 { &continue }
+		; Other successors remain eligible for the optional store pair.
+		&if icmp eq i8 %store.next, 149 {
+			%post.base = ~table/hot[%i]/a2
+			; The full-width add must update the store base.
+			&if icmp ne i32 %post.base, ~table/hot[%j]/a0 { &continue }
+			; The update reads the same live pointer.
+			&if icmp ne i32 %post.base, ~table/hot[%j]/a1 { &continue }
+			&cfg(define != "pvm_fusion_store_stride") {
+				%post.width = shl i32 1, &(zext i8 %row to i32)
+				; Default stores advance by exactly one field.
+				&if icmp ne i32 %post.width, ~table/hot[%j]/a2 { &continue }
+			}
+			; Select the 1-byte store for the current backend.
+			&if icmp eq i8 %row, 0 {
+				~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.post.byte.region, ptr @thread.post.byte.dynamic
+			}
+			; Select the 2-byte store for the current backend.
+			&if icmp eq i8 %row, 1 {
+				~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.post.half.region, ptr @thread.post.half.dynamic
+			}
+			; Select the 4-byte store for the current backend.
+			&if icmp eq i8 %row, 2 {
+				~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.post.word.region, ptr @thread.post.word.dynamic
+			}
+			; Select the 8-byte store for the current backend.
+			&if icmp eq i8 %row, 3 {
+				~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.post.full.region, ptr @thread.post.full.dynamic
+			}
+			~at = add i64 %i, 2
+			&continue
+		}
+		&cfg(define = "pvm_fusion_store_update") {
+			; Leave unmatched operations available to existing memory pairs.
+			&if @fusion.update(~p, ~table, %i, %j, %end, %store.next) {
+				; Bind the byte store for the current backend.
+				&if icmp eq i8 %op, 120 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.byte.region, ptr @thread.store.update.byte.dynamic
 				}
-				; Select the 1-byte store for the current backend.
-				&if icmp eq i8 %row, 0 {
-					~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.post.byte.region, ptr @thread.post.byte.dynamic
+				; Bind the halfword store for the current backend.
+				&if icmp eq i8 %op, 121 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.halfword.region, ptr @thread.store.update.halfword.dynamic
 				}
-				; Select the 2-byte store for the current backend.
-				&if icmp eq i8 %row, 1 {
-					~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.post.half.region, ptr @thread.post.half.dynamic
+				; Bind the word store for the current backend.
+				&if icmp eq i8 %op, 122 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.word.region, ptr @thread.store.update.word.dynamic
 				}
-				; Select the 4-byte store for the current backend.
-				&if icmp eq i8 %row, 2 {
-					~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.post.word.region, ptr @thread.post.word.dynamic
-				}
-				; Select the 8-byte store for the current backend.
-				&if icmp eq i8 %row, 3 {
-					~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.post.full.region, ptr @thread.post.full.dynamic
+				; Bind the full register store for the current backend.
+				&if icmp eq i8 %op, 123 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.full.register.region, ptr @thread.store.update.full.register.dynamic
 				}
 				~at = add i64 %i, 2
 				&continue
-			}
-		}
-		&cfg(define = "pvm_fusion_load_post") {
-			; Post-increment load, Singh et al., MICRO 2022 Table I. Generalize to signed strides.
-			; https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html
-			; https://doi.org/10.1109/MICRO56248.2022.00026
-			%lp.row = sub i8 %op, 124
-			; Consider the seven indirect load forms.
-			&if icmp ult i8 %lp.row, 7 {
-				; Only the full-width immediate add preserves the complete pointer.
-				&if icmp eq i8 %mem.next, 149 {
-					%lp.base = ~table/hot[%i]/a2
-					; The update must write the base.
-					&if icmp ne i32 %lp.base, ~table/hot[%j]/a0 { &continue }
-					; The update must read the same base.
-					&if icmp ne i32 %lp.base, ~table/hot[%j]/a1 { &continue }
-					; The load cannot overwrite the pointer before the add.
-					&if icmp eq i32 %lp.base, ~table/hot[%i]/a1 { &continue }
-					; Bind the unsigned byte load for this backend.
-					&if icmp eq i8 %lp.row, 0 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.byte.region, ptr @thread.loadpost.byte.dynamic
-					}
-					; Bind the signed byte load for this backend.
-					&if icmp eq i8 %lp.row, 1 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.bytes.region, ptr @thread.loadpost.bytes.dynamic
-					}
-					; Bind the unsigned halfword load for this backend.
-					&if icmp eq i8 %lp.row, 2 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.half.region, ptr @thread.loadpost.half.dynamic
-					}
-					; Bind the signed halfword load for this backend.
-					&if icmp eq i8 %lp.row, 3 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.halfs.region, ptr @thread.loadpost.halfs.dynamic
-					}
-					; Bind the unsigned word load for this backend.
-					&if icmp eq i8 %lp.row, 4 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.word.region, ptr @thread.loadpost.word.dynamic
-					}
-					; Bind the signed word load for this backend.
-					&if icmp eq i8 %lp.row, 5 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.words.region, ptr @thread.loadpost.words.dynamic
-					}
-					; Bind the full-width load for this backend.
-					&if icmp eq i8 %lp.row, 6 {
-						~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpost.full.region, ptr @thread.loadpost.full.dynamic
-					}
-					~at = add i64 %i, 2
-					&continue
-				}
-			}
-		}
-		&cfg(define = "pvm_fusion_store_update") {
-			; Consider indirect stores followed by a register increment.
-			&if icmp ult i8 &(sub i8 %op, 120), 4 {
-				; Leave unmatched operations available to existing memory pairs.
-				&if @fusion.update(~p, ~table, %i, %j, %end, %mem.next) {
-					; Bind the byte store for the current backend.
-					&if icmp eq i8 %op, 120 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.byte.region, ptr @thread.store.update.byte.dynamic
-					}
-					; Bind the halfword store for the current backend.
-					&if icmp eq i8 %op, 121 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.halfword.region, ptr @thread.store.update.halfword.dynamic
-					}
-					; Bind the word store for the current backend.
-					&if icmp eq i8 %op, 122 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.word.region, ptr @thread.store.update.word.dynamic
-					}
-					; Bind the full register store for the current backend.
-					&if icmp eq i8 %op, 123 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.store.update.full.register.region, ptr @thread.store.update.full.register.dynamic
-					}
-					~at = add i64 %i, 2
-					&continue
-				}
-			}
-		}
-		&cfg(define = "pvm_fusion_load_update") {
-			; Consider indirect loads followed by a register increment.
-			&if icmp ult i8 &(sub i8 %op, 124), 7 {
-				; Leave unmatched operations available to existing memory pairs.
-				&if @fusion.update(~p, ~table, %i, %j, %end, %mem.next) {
-					%updated = ~table/hot[%i]/a1
-					; Neither the base nor the stride may depend on the loaded result.
-					&if or i1 &(icmp eq i32 %updated, ~table/hot[%j]/a1), &(icmp eq i32 %updated, ~table/hot[%j]/a2) { &continue }
-					; Bind the unsigned byte load for the current backend.
-					&if icmp eq i8 %op, 124 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.unsigned.byte.region, ptr @thread.load.update.unsigned.byte.dynamic
-					}
-					; Bind the signed byte load for the current backend.
-					&if icmp eq i8 %op, 125 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.signed.byte.region, ptr @thread.load.update.signed.byte.dynamic
-					}
-					; Bind the unsigned halfword load for the current backend.
-					&if icmp eq i8 %op, 126 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.unsigned.halfword.region, ptr @thread.load.update.unsigned.halfword.dynamic
-					}
-					; Bind the signed halfword load for the current backend.
-					&if icmp eq i8 %op, 127 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.signed.halfword.region, ptr @thread.load.update.signed.halfword.dynamic
-					}
-					; Bind the unsigned word load for the current backend.
-					&if icmp eq i8 %op, 128 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.unsigned.word.region, ptr @thread.load.update.unsigned.word.dynamic
-					}
-					; Bind the signed word load for the current backend.
-					&if icmp eq i8 %op, 129 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.signed.word.region, ptr @thread.load.update.signed.word.dynamic
-					}
-					; Bind the full register load for the current backend.
-					&if icmp eq i8 %op, 130 {
-						~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.full.register.region, ptr @thread.load.update.full.register.dynamic
-					}
-					~at = add i64 %i, 2
-					&continue
-				}
 			}
 		}
 		; Contiguous fields through one base, adapted to signed offsets in both orders.
 		; Riatti section 3.2.5, Figure 32. Singh et al., MICRO 2022, Table I.
 		; https://hdl.handle.net/2117/425653
 		; https://doi.org/10.1109/MICRO56248.2022.00026
-		&cfg(define = "pvm_fusion_load_word_pair") {
-			; Consider only indirect word loads.
-			&if icmp ult i8 &(sub i8 %op, 128), 2 {
-				; Require another word load of the same width.
-				&if icmp uge i8 &(sub i8 %mem.next, 128), 2 { &continue }
-				%wl.base = ~table/hot[%i]/a2
-				; Both displacements must use the same live base.
-				&if icmp ne i32 %wl.base, ~table/hot[%j]/a2 { &continue }
-				; A first write to the base would redirect the second load.
-				&if icmp eq i32 %wl.base, ~table/hot[%i]/a1 { &continue }
-				%wl.x = sext i32 ~table/hot[%i]/a3 to i64
-				%wl.y = sext i32 ~table/hot[%j]/a3 to i64
-				%wl.gap = sub i64 %wl.y, %wl.x
-				; Compare signed displacements without wrapping the difference.
-				&if and i1 &(icmp ne i64 %wl.gap, 4), &(icmp ne i64 %wl.gap, -4) { &continue }
-				~table/handlers[%i] = @loadwords.select(%op, %mem.next, &(icmp eq i64 %wl.gap, 4), ~table/standard[0])
-				~at = add i64 %i, 2
-				&continue
-			}
-		}
 		&cfg(define = "pvm_fusion_store_word_pair") {
 			; Consider only indirect word stores.
 			&if icmp eq i8 %op, 122 {
 				; Require another word store of the same width.
-				&if icmp ne i8 %mem.next, 122 { &continue }
+				&if icmp ne i8 %store.next, 122 { &continue }
 				%ws.base = ~table/hot[%i]/a2
 				; Both displacements must use the same live base.
 				&if icmp ne i32 %ws.base, ~table/hot[%j]/a2 { &continue }
@@ -1859,40 +1908,11 @@ memory:
 		; Singh et al., MICRO 2022, Table I, https://doi.org/10.1109/MICRO56248.2022.00026
 		; Adjacent 64-bit loads or stores share a base with offsets eight bytes apart.
 		; Extend the +8 idiom to -8 without reversing guest order.
-		; Scaled and indexed matches have already consumed their loads.
-		&cfg(define = "pvm_fusion_load_pair") {
-			; Only indirect 64-bit loads qualify.
-			&if icmp eq i8 %op, 130 {
-				; Both operations must have the same kind and width.
-				&if icmp ne i8 %mem.next, %op { &continue }
-				%load.base = ~table/hot[%i]/a2
-				; The two addresses must share a live base register.
-				&if icmp ne i32 %load.base, ~table/hot[%j]/a2 { &continue }
-				; A first load into the base changes the second address.
-				&if icmp eq i32 %load.base, ~table/hot[%i]/a1 { &continue }
-				%load.x = sext i32 ~table/hot[%i]/a3 to i64
-				%load.y = sext i32 ~table/hot[%j]/a3 to i64
-				%load.gap = sub i64 %load.y, %load.x
-				; Compare signed offsets before reducing addresses to 32 bits.
-				&if and i1 &(icmp ne i64 %load.gap, 8), &(icmp ne i64 %load.gap, -8) { &continue }
-				; Ascending accesses start at the low field.
-				&if icmp eq i64 %load.gap, 8 {
-					~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpair.region.up, ptr @thread.loadpair.dynamic.up
-				} &else {
-					; Descending accesses must commit the high field first.
-					~table/handlers[%i] = select i1 ~table/standard[0],
-						ptr @thread.loadpair.region.down, ptr @thread.loadpair.dynamic.down
-				}
-				~at = add i64 %i, 2
-				&continue
-			}
-		}
 		&cfg(define = "pvm_fusion_store_pair") {
 			; Only indirect 64-bit stores qualify.
 			&if icmp eq i8 %op, 123 {
 				; Both operations must have the same kind and width.
-				&if icmp ne i8 %mem.next, %op { &continue }
+				&if icmp ne i8 %store.next, %op { &continue }
 				%store.base = ~table/hot[%i]/a2
 				; The two addresses must share a live base register.
 				&if icmp ne i32 %store.base, ~table/hot[%j]/a2 { &continue }
@@ -1916,187 +1936,169 @@ memory:
 		}
 		&continue
 
-arithmetic:
-		%sum.next = @fusion.after(~p, ~table, %i, %j)
-		&cfg(define = "pvm_fusion_full_shift") {
-			%norm64i.imm = or i1 &(icmp eq i8 %op, 149), &(icmp eq i8 %op, 154)
-			; Table 34 normalization after a 64-bit sum or difference.
-			&if or i1 %norm64i.imm, &(icmp ult i8 &(sub i8 %op, 200), 2) {
-				; Accept only the two matching right shifts.
-				&if icmp ult i8 &(sub i8 %sum.next, 152), 2 {
-					%norm64i.dst = ~table/hot[%i]/a0
-					; The shift must read the sum or difference.
-					&if icmp ne i32 %norm64i.dst, ~table/hot[%j]/a1 { &continue }
-					; Exclude counts requiring modulo reduction.
-					&if icmp uge i32 ~table/hot[%j]/a2, 64 { &continue }
-					%norm64i.logical = icmp eq i8 %sum.next, 152
-					; Bind the register sum and shift kind.
-					&if icmp eq i8 %op, 200 {
-						~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.add.64.imm.logical, ptr @thread.add.64.imm.arithmetic
-					}
-					; Bind the register difference and shift kind.
-					&if icmp eq i8 %op, 201 {
-						~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.sub.64.imm.logical, ptr @thread.sub.64.imm.arithmetic
-					}
-					; Bind the immediate sum and shift kind.
-					&if icmp eq i8 %op, 149 {
-						~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.addi.64.imm.logical, ptr @thread.addi.64.imm.arithmetic
-					}
-					; Bind the reversed difference and shift kind.
-					&if icmp eq i8 %op, 154 {
-						~table/handlers[%i] = select i1 %norm64i.logical, ptr @thread.rsub.64.imm.logical, ptr @thread.rsub.64.imm.arithmetic
-					}
-					~at = add i64 %i, 2
-					&continue
+loads:
+		%load.next = @fusion.after(~p, ~table, %i, %j)
+		&cfg(define = "pvm_fusion_load_post") {
+			; Post-increment load, Singh et al., MICRO 2022 Table I. Generalize to signed strides.
+			; https://docs.openhwgroup.org/projects/cv32e40p-user-manual/en/latest/instruction_set_extensions.html
+			; https://doi.org/10.1109/MICRO56248.2022.00026
+			%lp.row = sub i8 %op, 124
+			; Only the full-width immediate add preserves the complete pointer.
+			&if icmp eq i8 %load.next, 149 {
+				%lp.base = ~table/hot[%i]/a2
+				; The update must write the base.
+				&if icmp ne i32 %lp.base, ~table/hot[%j]/a0 { &continue }
+				; The update must read the same base.
+				&if icmp ne i32 %lp.base, ~table/hot[%j]/a1 { &continue }
+				; The load cannot overwrite the pointer before the add.
+				&if icmp eq i32 %lp.base, ~table/hot[%i]/a1 { &continue }
+				; Bind the unsigned byte load for this backend.
+				&if icmp eq i8 %lp.row, 0 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.byte.region, ptr @thread.loadpost.byte.dynamic
 				}
-			}
-		}
-		&cfg(define = "pvm_fusion_add_load") {
-			; Adapt the indexed-load dependency to a full-width immediate add.
-			; Fold only the guest address modulo 2^32. Preserve the signed addend in a2.
-			&if icmp eq i8 %op, 149 {
-				; Check adjacency, indirect addressing and the dependency on the sum.
-				&if @fusion.indexed(~table, %i, %j, %sum.next, false) {
-					%al.alias = icmp eq i32 ~table/hot[%i]/a0, ~table/hot[%j]/a1
-					~table/hot[%i]/a3 = add i32 ~table/hot[%i]/a2, ~table/hot[%j]/a3
-					~table/handlers[%i] = @addload.select(%sum.next, %al.alias, ~table/standard[0])
-					~at = add i64 %i, 2
+				; Bind the signed byte load for this backend.
+				&if icmp eq i8 %lp.row, 1 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.bytes.region, ptr @thread.loadpost.bytes.dynamic
 				}
+				; Bind the unsigned halfword load for this backend.
+				&if icmp eq i8 %lp.row, 2 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.half.region, ptr @thread.loadpost.half.dynamic
+				}
+				; Bind the signed halfword load for this backend.
+				&if icmp eq i8 %lp.row, 3 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.halfs.region, ptr @thread.loadpost.halfs.dynamic
+				}
+				; Bind the unsigned word load for this backend.
+				&if icmp eq i8 %lp.row, 4 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.word.region, ptr @thread.loadpost.word.dynamic
+				}
+				; Bind the signed word load for this backend.
+				&if icmp eq i8 %lp.row, 5 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.words.region, ptr @thread.loadpost.words.dynamic
+				}
+				; Bind the full-width load for this backend.
+				&if icmp eq i8 %lp.row, 6 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+					ptr @thread.loadpost.full.region, ptr @thread.loadpost.full.dynamic
+				}
+				~at = add i64 %i, 2
 				&continue
 			}
 		}
-		&cfg(define = "pvm_fusion_add_word") {
-			; Both immediate and register word sums can feed a low field.
-			&if or i1 &(icmp eq i8 %op, 131), &(icmp eq i8 %op, 190) {
-				%field.op = @fusion.overwrite(~table, %i, %j, %sum.next)
-				%imm.sum = icmp eq i8 %op, 131
-				; Only a dependent extraction can replace the add.
-				&if icmp eq i32 ~table/hot[%i]/a0, ~table/hot[%j]/a1 {
-					; The immediate mask extracts one bit or one byte.
-					&if icmp eq i8 %field.op, 132 {
-						%mask = ~table/hot[%j]/a2
-						; Cache the positive mask alongside the original sum operands.
-						&if or i1 &(icmp eq i32 %mask, 1), &(icmp eq i32 %mask, 255) {
-							~table/hot[%i]/a3 = %mask
-							~table/handlers[%i] = select i1 %imm.sum, ptr @thread.addwi.mask, ptr @thread.addw.mask
-							~at = add i64 %i, 2
-							&continue
-						}
-					}
-					; Zero extension is the same low-field operation with a wider mask.
-					&if icmp eq i8 %field.op, 109 {
-						~table/hot[%i]/a3 = 65535
-						~table/handlers[%i] = select i1 %imm.sum, ptr @thread.addwi.mask, ptr @thread.addw.mask
-						~at = add i64 %i, 2
-						&continue
-					}
-					; Signed halfwords extend bit 15 of the sum.
-					&if icmp eq i8 %field.op, 108 {
-						~table/handlers[%i] = select i1 %imm.sum, ptr @thread.addwi.signed, ptr @thread.addw.signed
-						~at = add i64 %i, 2
-						&continue
-					}
+		&cfg(define = "pvm_fusion_load_update") {
+			; Leave unmatched operations available to existing memory pairs.
+			&if @fusion.update(~p, ~table, %i, %j, %end, %load.next) {
+				%updated = ~table/hot[%i]/a1
+				; Neither the base nor the stride may depend on the loaded result.
+				&if or i1 &(icmp eq i32 %updated, ~table/hot[%j]/a1), &(icmp eq i32 %updated, ~table/hot[%j]/a2) { &continue }
+				; Bind the unsigned byte load for the current backend.
+				&if icmp eq i8 %op, 124 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.unsigned.byte.region, ptr @thread.load.update.unsigned.byte.dynamic
 				}
-			}
-		}
-		&cfg(define = "pvm_fusion_word_shift") {
-			%norm32i.imm = or i1 &(icmp eq i8 %op, 131), &(icmp eq i8 %op, 141)
-			; Table 34 normalization after a 32-bit sum or difference.
-			&if or i1 %norm32i.imm, &(icmp ult i8 &(sub i8 %op, 190), 2) {
-				; Accept only the two matching right shifts.
-				&if icmp ult i8 &(sub i8 %sum.next, 139), 2 {
-					%norm32i.dst = ~table/hot[%i]/a0
-					; The shift must read the sum or difference.
-					&if icmp ne i32 %norm32i.dst, ~table/hot[%j]/a1 { &continue }
-					; Exclude counts requiring modulo reduction.
-					&if icmp uge i32 ~table/hot[%j]/a2, 32 { &continue }
-					%norm32i.logical = icmp eq i8 %sum.next, 139
-					; Bind the register sum and shift kind.
-					&if icmp eq i8 %op, 190 {
-						~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.add.32.imm.logical, ptr @thread.add.32.imm.arithmetic
-					}
-					; Bind the register difference and shift kind.
-					&if icmp eq i8 %op, 191 {
-						~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.sub.32.imm.logical, ptr @thread.sub.32.imm.arithmetic
-					}
-					; Bind the immediate sum and shift kind.
-					&if icmp eq i8 %op, 131 {
-						~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.addi.32.imm.logical, ptr @thread.addi.32.imm.arithmetic
-					}
-					; Bind the reversed difference and shift kind.
-					&if icmp eq i8 %op, 141 {
-						~table/handlers[%i] = select i1 %norm32i.logical, ptr @thread.rsub.32.imm.logical, ptr @thread.rsub.32.imm.arithmetic
-					}
-					~at = add i64 %i, 2
-					&continue
+				; Bind the signed byte load for the current backend.
+				&if icmp eq i8 %op, 125 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.signed.byte.region, ptr @thread.load.update.signed.byte.dynamic
 				}
-			}
-		}
-		&cfg(define = "pvm_fusion_reg_shift") {
-			; Table 34 normalization after a 32-bit sum or difference.
-			&if icmp ult i8 &(sub i8 %op, 190), 2 {
-				; Accept only the two matching right shifts.
-				&if icmp ult i8 &(sub i8 %sum.next, 198), 2 {
-					%norm32r.dst = ~table/hot[%i]/a0
-					; The shift must read the sum or difference.
-					&if icmp ne i32 %norm32r.dst, ~table/hot[%j]/a1 { &continue }
-					; The register-count form writes back to its accumulator.
-					&if icmp ne i32 %norm32r.dst, ~table/hot[%j]/a0 { &continue }
-					; Preserve an independent count.
-					&if icmp eq i32 %norm32r.dst, ~table/hot[%j]/a2 { &continue }
-					; Only addition accepts the accumulator on the right.
-					%norm32r.rhs = and i1 &(icmp eq i8 %op, 190), &(icmp eq i32 %norm32r.dst, ~table/hot[%i]/a2)
-					; An untied operation is outside the register-count rule.
-					&if !&(or i1 %norm32r.rhs, &(icmp eq i32 %norm32r.dst, ~table/hot[%i]/a1)) { &continue }
-					%norm32r.logical = icmp eq i8 %sum.next, 198
-					; Bind the register sum and shift kind.
-					&if icmp eq i8 %op, 190 {
-						~table/handlers[%i] = select i1 %norm32r.logical, ptr @thread.add.32.reg.logical, ptr @thread.add.32.reg.arithmetic
-					}
-					; Bind the register difference and shift kind.
-					&if icmp eq i8 %op, 191 {
-						~table/handlers[%i] = select i1 %norm32r.logical, ptr @thread.sub.32.reg.logical, ptr @thread.sub.32.reg.arithmetic
-					}
-					~at = add i64 %i, 2
-					&continue
+				; Bind the unsigned halfword load for the current backend.
+				&if icmp eq i8 %op, 126 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.unsigned.halfword.region, ptr @thread.load.update.unsigned.halfword.dynamic
 				}
-			}
-			; Table 34 normalization after a 64-bit sum or difference.
-			&if icmp ult i8 &(sub i8 %op, 200), 2 {
-				; Accept only the two matching right shifts.
-				&if icmp ult i8 &(sub i8 %sum.next, 208), 2 {
-					%norm64r.dst = ~table/hot[%i]/a0
-					; The shift must read the sum or difference.
-					&if icmp ne i32 %norm64r.dst, ~table/hot[%j]/a1 { &continue }
-					; The register-count form writes back to its accumulator.
-					&if icmp ne i32 %norm64r.dst, ~table/hot[%j]/a0 { &continue }
-					; Preserve an independent count.
-					&if icmp eq i32 %norm64r.dst, ~table/hot[%j]/a2 { &continue }
-					; Only addition accepts the accumulator on the right.
-					%norm64r.rhs = and i1 &(icmp eq i8 %op, 200), &(icmp eq i32 %norm64r.dst, ~table/hot[%i]/a2)
-					; An untied operation is outside the register-count rule.
-					&if !&(or i1 %norm64r.rhs, &(icmp eq i32 %norm64r.dst, ~table/hot[%i]/a1)) { &continue }
-					%norm64r.logical = icmp eq i8 %sum.next, 208
-					; Bind the register sum and shift kind.
-					&if icmp eq i8 %op, 200 {
-						~table/handlers[%i] = select i1 %norm64r.logical, ptr @thread.add.64.reg.logical, ptr @thread.add.64.reg.arithmetic
-					}
-					; Bind the register difference and shift kind.
-					&if icmp eq i8 %op, 201 {
-						~table/handlers[%i] = select i1 %norm64r.logical, ptr @thread.sub.64.reg.logical, ptr @thread.sub.64.reg.arithmetic
-					}
-					~at = add i64 %i, 2
-					&continue
+				; Bind the signed halfword load for the current backend.
+				&if icmp eq i8 %op, 127 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.signed.halfword.region, ptr @thread.load.update.signed.halfword.dynamic
 				}
-			}
-		}
-		; An unclaimed register sum can start an indexed load.
-		&if or i1 &(icmp eq i8 %op, 190), &(icmp eq i8 %op, 200) {
-			; The prebound load retains its original width and memory backend.
-			&if @fusion.indexed(~table, %i, %j, %sum.next, true) {
-				~table/handlers[%i] = select i1 &(icmp eq i8 %op, 190), ptr @thread.indexed.word, ptr @thread.indexed.full
+				; Bind the unsigned word load for the current backend.
+				&if icmp eq i8 %op, 128 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.unsigned.word.region, ptr @thread.load.update.unsigned.word.dynamic
+				}
+				; Bind the signed word load for the current backend.
+				&if icmp eq i8 %op, 129 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.signed.word.region, ptr @thread.load.update.signed.word.dynamic
+				}
+				; Bind the full register load for the current backend.
+				&if icmp eq i8 %op, 130 {
+					~table/handlers[%i] = select i1 ~table/standard[0], ptr @thread.load.update.full.register.region, ptr @thread.load.update.full.register.dynamic
+				}
 				~at = add i64 %i, 2
+				&continue
 			}
+		}
+		&cfg(define = "pvm_fusion_load_word_pair") {
+			; Consider only indirect word loads.
+			&if icmp ult i8 &(sub i8 %op, 128), 2 {
+				; Require another word load of the same width.
+				&if icmp uge i8 &(sub i8 %load.next, 128), 2 { &continue }
+				%wl.base = ~table/hot[%i]/a2
+				; Both displacements must use the same live base.
+				&if icmp ne i32 %wl.base, ~table/hot[%j]/a2 { &continue }
+				; A first write to the base would redirect the second load.
+				&if icmp eq i32 %wl.base, ~table/hot[%i]/a1 { &continue }
+				%wl.x = sext i32 ~table/hot[%i]/a3 to i64
+				%wl.y = sext i32 ~table/hot[%j]/a3 to i64
+				%wl.gap = sub i64 %wl.y, %wl.x
+				; Compare signed displacements without wrapping the difference.
+				&if and i1 &(icmp ne i64 %wl.gap, 4), &(icmp ne i64 %wl.gap, -4) { &continue }
+				~table/handlers[%i] = @loadwords.select(%op, %load.next, &(icmp eq i64 %wl.gap, 4), ~table/standard[0])
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		; Scaled and indexed matches have already consumed their loads.
+		&cfg(define = "pvm_fusion_load_pair") {
+			; Only indirect 64-bit loads qualify.
+			&if icmp eq i8 %op, 130 {
+				; Both operations must have the same kind and width.
+				&if icmp ne i8 %load.next, %op { &continue }
+				%load.base = ~table/hot[%i]/a2
+				; The two addresses must share a live base register.
+				&if icmp ne i32 %load.base, ~table/hot[%j]/a2 { &continue }
+				; A first load into the base changes the second address.
+				&if icmp eq i32 %load.base, ~table/hot[%i]/a1 { &continue }
+				%load.x = sext i32 ~table/hot[%i]/a3 to i64
+				%load.y = sext i32 ~table/hot[%j]/a3 to i64
+				%load.gap = sub i64 %load.y, %load.x
+				; Compare signed offsets before reducing addresses to 32 bits.
+				&if and i1 &(icmp ne i64 %load.gap, 8), &(icmp ne i64 %load.gap, -8) { &continue }
+				; Ascending accesses start at the low field.
+				&if icmp eq i64 %load.gap, 8 {
+					~table/handlers[%i] = select i1 ~table/standard[0],
+						ptr @thread.loadpair.region.up, ptr @thread.loadpair.dynamic.up
+				} &else {
+					; Descending accesses must commit the high field first.
+					~table/handlers[%i] = select i1 ~table/standard[0],
+						ptr @thread.loadpair.region.down, ptr @thread.loadpair.dynamic.down
+				}
+				~at = add i64 %i, 2
+				&continue
+			}
+		}
+		&continue
+
+arithmetic:
+		; Immediate operands and register differences have no default consumer.
+		%arith.next = @fusion.after(~p, ~table, %i, %j)
+		&if @fusion.arithmetic(~table, %i, %j, %op, %arith.next) {
+			~at = add i64 %i, 2
+		}
+		&continue
+
+sums:
+		; Register sums share the consumer with the indexed fallback.
+		%sum.next = @fusion.after(~p, ~table, %i, %j)
+		&if @fusion.arithmetic(~table, %i, %j, %op, %sum.next) {
+			~at = add i64 %i, 2
+			&continue
+		}
+		; Only a memory consumer can reach a match after the arithmetic rules.
+		&if @fusion.indexed(~table, %i, %j, %sum.next, true) {
+			~table/handlers[%i] = select i1 &(icmp eq i8 %op, 190), ptr @thread.indexed.word, ptr @thread.indexed.full
+			~at = add i64 %i, 2
 		}
 		&continue
 
