@@ -47,3 +47,26 @@ tools/native-xllc test tests/trie -O3 \
   -I rx-trie=trie -I rx-hash=lib/hash \
   -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
 ```
+
+## Incremental commitments
+
+`<rx-trie:update>` maintains a root in caller-owned `%Slot` storage.
+Initialize a single live `%Trie` with `@trie.init(pool)`. Keep the pool
+exclusive for its lifetime. Copying the handle does not copy the slots.
+Treat fields of the trie and slots as implementation details.
+
+- `@trie.insert(t, key, value)` requires an absent key.
+- `@trie.replace(t, key, value)` requires a present key and allocates no slots.
+- `@trie.delete(t, key)` requires a present key and recycles discarded slots.
+- `@trie.commitment(t, out)` copies the cached root to separate storage.
+
+The pool holds one slot per nonempty leaf or branch. Inserting into an
+empty child needs one slot. Splitting a leaf adds one leaf, one branch
+at the first differing bit and one branch per preceding shared bit
+below the insertion point. Two keys differing only in the last bit
+therefore need 250 slots in total. Invalid operations and insufficient
+capacity return false before modifying storage.
+
+The trie copies leaf keys and retains node identities. It borrows value
+bytes only during insertion or replacement. Keep inputs outside the pool.
+Retain values separately if later retrieval or persistence is needed.

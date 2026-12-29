@@ -1,0 +1,110 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity, %Key }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-trie:update> { %Slot, %Trie, @trie.init, @trie.insert, @trie.replace, @trie.delete, @trie.commitment }
+
+; Compare the cached commitment with an independent full partition of the map.
+define private i1 @matches(&const %Trie ~t, &const [4 x %Entry] ~entries, i64 %count) {
+	~order: [4 x i64]
+	~expected: %Identity
+	~actual: %Identity
+	&try @trie.root(@slice.from<&const %Entry>(&addr(~entries[0]), %count), @slice.from(&addr(~order[0]), 4), ~expected)
+	@trie.commitment(~t, ~actual)
+	&ret @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 32), @slice.from<&const i8>(&addr(~expected[0]), 32))
+}
+
+&test "insert replace delete and reuse preserve the partition root" {
+	~pool: [252 x %Slot]
+	~t: %Trie = @trie.init(@slice.from(&addr(~pool[0]), 252))
+	~v: [4 x %Entry] = zeroinitializer
+	~v[1]/key[30] = 1
+	~v[1]/value = &s"abc"
+	~v[2]/key[0] = 128
+	~v[2]/value = &s"right"
+	~v[3]/key[0] = 64
+	~v[3]/value = &s"middle"
+	&try @matches(~t, ~v, 0)
+	~i: i64 = 0
+	; Two keys share the first 247 bits and both other keys fill empty children.
+	&while icmp ult i64 ~i, 4 {
+		&try !@trie.delete(~t, ~v[~i]/key)
+		&try !@trie.replace(~t, ~v[~i]/key, &s"missing")
+		&try @trie.insert(~t, ~v[~i]/key, ~v[~i]/value)
+		&try !@trie.insert(~t, ~v[~i]/key, &s"duplicate")
+		~i = add i64 ~i, 1
+		&try @matches(~t, ~v, ~i)
+	}
+	&try icmp eq i64 ~t/room, 0
+	; Cross the embedded-value boundary while the pool is full.
+	~v[1]/value = &s"012345678901234567890123456789012"
+	&try @trie.replace(~t, ~v[1]/key, ~v[1]/value)
+	&try @matches(~t, ~v, 4)
+	; Delete in reverse and check every intermediate commitment.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		&try @trie.delete(~t, ~v[~i]/key)
+		&try @matches(~t, ~v, ~i)
+	}
+	&try icmp eq i64 ~t/room, 252
+	~i = 4
+	; Reuse every released slot in reverse insertion order.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		&try @trie.insert(~t, ~v[~i]/key, ~v[~i]/value)
+	}
+	&try @matches(~t, ~v, 4)
+	; Collapse the deep path with both shallower branches still occupied.
+	&try @trie.delete(~t, ~v[0]/key)
+	~v[0] = ~v[3]
+	&try @matches(~t, ~v, 3)
+}
+
+&test "one missing slot rejects an entire split before allocating" {
+	~pool: [249 x %Slot]
+	~t: %Trie = @trie.init(@slice.from(&addr(~pool[0]), 249))
+	~v: [4 x %Entry] = zeroinitializer
+	~v[1]/key[30] = 1
+	&try @trie.insert(~t, ~v[0]/key, &s"")
+	&try !@trie.insert(~t, ~v[1]/key, &s"")
+	&try icmp eq i64 ~t/room, 248
+	&try @matches(~t, ~v, 1)
+	; Moving the split up one level fits exactly.
+	~v[1]/key[30] = 2
+	&try @trie.insert(~t, ~v[1]/key, &s"")
+	&try icmp eq i64 ~t/room, 0
+	&try @matches(~t, ~v, 2)
+}
+
+&test "insert copies keys and commits borrowed values before the caller reuses storage" {
+	~pool: [3 x %Slot]
+	~key: %Key = zeroinitializer
+	~data: [33 x i8] = zeroinitializer
+	%value = @slice.from<&const i8>(&addr(~data[0]), 33)
+	~t: %Trie = @trie.init(@slice.from(&addr(~pool[0]), 0))
+	&try !@trie.insert(~t, ~key, %value)
+	~t = @trie.init(@slice.from(&addr(~pool[0]), 3))
+	&try @trie.insert(~t, ~key, %value)
+	; Reuse both input buffers for the opposite side of the root.
+	~key[0] = 128
+	~data[0] = 42
+	&try @trie.insert(~t, ~key, %value)
+	~actual: %Identity
+	@trie.commitment(~t, ~actual)
+	; Independent Python hashlib.blake2b answers for the two-leaf branch.
+	&try @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 32),
+		&s"\F8\32\A9\CB\D8\9D\94\6B\3D\FD\CA\C7\92\C4\C2\18\90\C1\78\16\8B\6E\F0\5A\24\4B\CB\B5\7F\72\BC\00")
+	; Replace with an empty embedded value, then release the original leaf.
+	&try @trie.replace(~t, ~key, &s"")
+	@trie.commitment(~t, ~actual)
+	&try @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 32),
+		&s"\F0\B0\D4\7F\37\12\CB\B8\06\7E\93\E1\2E\37\26\9F\CA\C8\22\46\AD\29\E4\D4\DB\D0\4D\A8\9B\C0\87\F2")
+	~key[0] = 0
+	&try @trie.delete(~t, ~key)
+	@trie.commitment(~t, ~actual)
+	&try @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 32),
+		&s"\DC\30\2E\DB\7A\B3\67\10\C7\98\00\AF\85\57\9F\8E\DB\C3\CC\85\DC\5D\25\5B\9C\8F\A1\61\AD\B6\9E\61")
+}

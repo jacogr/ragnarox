@@ -1,0 +1,214 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, state function M. Cache each nonempty
+; subtree identity so an update need only rehash the affected path.
+&import <lib:slice> { %Bytes, %Slice }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+&include "root.xlls"
+
+; Zero denotes an empty subtree. Other links are one-based pool indices.
+; A leaf has no children. Only leaves need a key after insertion.
+%Slot = &struct { child: [2 x i64], digest: %Identity, key: %Key }
+%Trie = &struct { pool: %Slice(%Slot), root: i64, free: i64, room: i64 }
+
+; Thread the free list through unused left links. The caller retains the pool.
+define %Trie @trie.init(%Slice(%Slot) %pool) {
+	~t: %Trie = zeroinitializer
+	~t/pool = %pool
+	~t/room = %pool/len
+	~i: i64 = %pool/len
+	; Start at the end so the first allocation uses the first slot.
+	&while icmp ne i64 ~i, 0 {
+		%pool/data[&(sub i64 ~i, 1)]/child[0] = ~t/free
+		~t/free = ~i
+		~i = sub i64 ~i, 1
+	}
+	&ret ~t
+}
+
+; All allocations are preflighted before the first change.
+define private i64 @trie.take(&ref %Trie ~t) {
+	%id = ~t/free
+	%i = sub i64 %id, 1
+	~t/free = ~t/pool/data[%i]/child[0]
+	~t/room = sub i64 ~t/room, 1
+	~t/pool/data[%i] = zeroinitializer
+	&ret %id
+}
+
+; Return an unreachable slot to the pool.
+define private void @trie.release(&ref %Trie ~t, i64 %id) {
+	~t/pool/data[&(sub i64 %id, 1)]/child[0] = ~t/free
+	~t/free = %id
+	~t/room = add i64 ~t/room, 1
+	ret void
+}
+
+; A branch always has at least one nonempty child.
+define private i1 @trie.single(&const %Slot ~slot) {
+	&ret icmp eq i64 &(or i64 ~slot/child[0], ~slot/child[1]), 0
+}
+
+; Read an identity without exposing a reference into mutable storage.
+define private void @trie.read(&const %Trie ~t, i64 %id, &ref %Identity ~out) {
+	; Empty children contribute zero even at intermediate heights.
+	&if icmp eq i64 %id, 0 {
+		~out = zeroinitializer
+	; A live link already carries the complete subtree identity.
+	} &else {
+		~out = ~t/pool/data[&(sub i64 %id, 1)]/digest
+	}
+	ret void
+}
+
+; Copy the current commitment in constant time.
+define void @trie.commitment(&const %Trie ~t, &ref %Identity ~out) {
+	@trie.read(~t, ~t/root, ~out)
+	ret void
+}
+
+; Rehash an affected branch after the child links and identities are final.
+define private void @trie.refresh(&ref %Trie ~t, i64 %id) {
+	%i = sub i64 %id, 1
+	~left: %Identity
+	~right: %Identity
+	@trie.read(~t, ~t/pool/data[%i]/child[0], ~left)
+	@trie.read(~t, ~t/pool/data[%i]/child[1], ~right)
+	~node: %Node
+	@trie.branch(~left, ~right, ~node)
+	@trie.identity(~node, ~t/pool/data[%i]/digest)
+	ret void
+}
+
+; Build from the first differing bit upward, retaining every unary branch.
+define private i64 @trie.split(&ref %Trie ~t, i64 %old, i64 %new, &const %Key ~key, i64 %depth, i64 %bit) {
+	~top: i64 = @trie.take(~t)
+	%i = sub i64 ~top, 1
+	%side = zext i1 &(@trie.bit(~key, %bit)) to i64
+	~t/pool/data[%i]/child[%side] = %new
+	~t/pool/data[%i]/child[&(xor i64 %side, 1)] = %old
+	@trie.refresh(~t, ~top)
+	~at: i64 = %bit
+	; Rebuild each shared bit above the split.
+	&while icmp ugt i64 ~at, %depth {
+		~at = sub i64 ~at, 1
+		%parent = @trie.take(~t)
+		%dir = zext i1 &(@trie.bit(~key, ~at)) to i64
+		~t/pool/data[&(sub i64 %parent, 1)]/child[%dir] = ~top
+		@trie.refresh(~t, %parent)
+		~top = %parent
+	}
+	&ret ~top
+}
+
+; Find the first distinguishing bit, or 248 if the keys agree.
+define private i64 @trie.difference(&const %Key ~a, &const %Key ~b, i64 %depth) {
+	~i: i64 = %depth
+	; Descent already established equality of the preceding bits.
+	&while icmp ult i64 ~i, 248 {
+		; The first unequal direction determines the new branch point.
+		&if icmp ne i1 &(@trie.bit(~a, ~i)), &(@trie.bit(~b, ~i)) { &ret ~i }
+		~i = add i64 ~i, 1
+	}
+	&ret ~i
+}
+
+; A branch with just one remaining item must collapse to that leaf.
+; A sole branch child still contains multiple items and stays at its depth.
+define private i64 @trie.repair(&ref %Trie ~t, i64 %id) {
+	%i = sub i64 %id, 1
+	%a = ~t/pool/data[%i]/child[0]
+	%b = ~t/pool/data[%i]/child[1]
+	; No branch can lose both children here. Before removal it held at
+	; least two leaves, and an update removes at most one.
+	&if or i1 &(icmp eq i64 %a, 0), &(icmp eq i64 %b, 0) {
+		%only = or i64 %a, %b
+		; Only a singleton can move up without changing its identity.
+		&if @trie.single(~t/pool/data[&(sub i64 %only, 1)]) {
+			@trie.release(~t, %id)
+			&ret %only
+		}
+	}
+	@trie.refresh(~t, %id)
+	&ret %id
+}
+
+%Change = &enum i8 { Insert, Replace, Delete }
+
+; Collect the path once. Validate the requested operation and pool capacity
+; before touching the first slot, then repair ancestors from the bottom up.
+define private i1 @trie.change(&ref %Trie ~t, &const %Key ~key, %Bytes %value, %Change %op) {
+	~path: [248 x i64]
+	~depth: i64 = 0
+	~id: i64 = ~t/root
+	; Every traversed branch consumes one key bit.
+	&while icmp ne i64 ~id, 0 {
+		%slot = sub i64 ~id, 1
+		; At a leaf the remaining key bits must be compared directly.
+		&if @trie.single(~t/pool/data[%slot]) { &break }
+		~path[~depth] = ~id
+		%side = zext i1 &(@trie.bit(~key, ~depth)) to i64
+		~id = ~t/pool/data[%slot]/child[%side]
+		~depth = add i64 ~depth, 1
+	}
+	~bit: i64 = 248
+	; Only a reached leaf can already own this key.
+	&if icmp ne i64 ~id, 0 {
+		~bit = @trie.difference(~key, ~t/pool/data[&(sub i64 ~id, 1)]/key, ~depth)
+	}
+	%found = and i1 &(icmp ne i64 ~id, 0), &(icmp eq i64 ~bit, 248)
+	%insert = icmp eq i8 %op, &Change::Insert
+	&try icmp ne i1 %insert, %found
+	; Remove only an existing leaf.
+	&if icmp eq i8 %op, &Change::Delete {
+		@trie.release(~t, ~id)
+		~id = 0
+	; Insert and replace both need the new leaf identity.
+	} &else {
+		~leaf: i64 = ~id
+		; Insertion needs a new leaf plus any branches separating two keys.
+		&if %insert {
+			%split = add i64 &(sub i64 ~bit, ~depth), 2
+			%need = select i1 &(icmp eq i64 ~id, 0), i64 1, i64 %split
+			&try icmp uge i64 ~t/room, %need
+			~leaf = @trie.take(~t)
+			~t/pool/data[&(sub i64 ~leaf, 1)]/key = ~key
+		}
+		~node: %Node
+		@trie.leaf(~key, %value, ~node)
+		@trie.identity(~node, ~t/pool/data[&(sub i64 ~leaf, 1)]/digest)
+		; Distinct keys sharing a slot require a new branching path.
+		&if icmp ult i64 ~bit, 248 {
+			~id = @trie.split(~t, ~id, ~leaf, ~key, ~depth, ~bit)
+		; An empty destination or replacement needs no separating branch.
+		} &else {
+			~id = ~leaf
+		}
+	}
+	; Every other subtree retains both its storage and cached identity.
+	&while icmp ne i64 ~depth, 0 {
+		~depth = sub i64 ~depth, 1
+		%parent = ~path[~depth]
+		%dir = zext i1 &(@trie.bit(~key, ~depth)) to i64
+		~t/pool/data[&(sub i64 %parent, 1)]/child[%dir] = ~id
+		~id = @trie.repair(~t, %parent)
+	}
+	~t/root = ~id
+	&ret true
+}
+
+; Insert only an absent key.
+define i1 @trie.insert(&ref %Trie ~t, &const %Key ~key, %Bytes %value) {
+	&ret @trie.change(~t, ~key, %value, &Change::Insert)
+}
+
+; Replace only an existing value, without allocating a slot.
+define i1 @trie.replace(&ref %Trie ~t, &const %Key ~key, %Bytes %value) {
+	&ret @trie.change(~t, ~key, %value, &Change::Replace)
+}
+
+; Return removed slots to the same caller-owned pool.
+define i1 @trie.delete(&ref %Trie ~t, &const %Key ~key) {
+	&ret @trie.change(~t, ~key, &s"", &Change::Delete)
+}
