@@ -1,0 +1,46 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local tiny-profile state verification. Borrow one complete value per call.
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.full }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-types:stateauth> {
+	%AuthPool, @state.pools.read, @state.pools.write, @state.queues.read, @state.queues.write
+}
+
+; Locate the raw entry by its native chapter key.
+define void @rx_component(i8 %index, ptr(%StateKey) %out) {
+	@state.key.component(%index, %out[0])
+	ret void
+}
+
+; Require the decoder and encoder to consume exactly the supplied extent.
+define i1 @rx_roundtrip(i8 %index, ptr(&const i8) %input, i64 %length, ptr(i8) %output) {
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(%input, %length)))
+	~w: %Writer = @writer.from(&(@slice.from(%output, %length)))
+	%tiny = @config.tiny()
+	; Two pools each carry at most eight hashes and one count byte.
+	&if icmp eq i8 %index, 1 {
+		~slots: [2 x %AuthPool]
+		~scratch: [514 x i8]
+		; Retain the input and both borrowed slots through encoding.
+		&if %pools = @state.pools.read(~r, %tiny, @slice.from(&addr(~slots[0]), 2)) {
+			%src = @slice.from<&const %AuthPool>(%pools/data, %pools/len)
+			&try @state.pools.write(~w, %tiny, %src, @slice.from(&addr(~scratch[0]), 514))
+		; Reject a truncated or malformed pool before comparing the output.
+		} &else { &ret false }
+	; A queue occupies exactly 80 hashes for each of the two cores.
+	} &else &if icmp eq i8 %index, 2 {
+		; Preserve the full borrowed span for the fixed-width write.
+		&if %queues = @state.queues.read(~r, %tiny) {
+			&try @state.queues.write(~w, %tiny, %queues)
+		; A short value cannot contain both queues.
+		} &else { &ret false }
+	; Unsupported chapters cannot count as checked.
+	} &else { &ret false }
+	&try @reader.empty(~r)
+	&ret @writer.full(~w)
+}

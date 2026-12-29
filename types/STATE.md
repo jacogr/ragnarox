@@ -24,3 +24,31 @@ adds no prefix. The input need only live through the call.
 
 Key construction alone says nothing about presence. A serialized mapping
 omits absent records and retains present records with zero-length values.
+
+## Authorizer pools and queues
+
+Import `<rx-types:stateauth>` and choose the chain's `%Config`.
+[Authorization](../vendor/graypaper/text/authorization.tex) fixes the outer
+core count. Both chapters preserve core order without an outer prefix.
+The [limits](../vendor/graypaper/text/definitions.tex) apply to each core.
+
+- C(1) uses `@state.pools.read(reader, config, slots)`. Supply one
+  `%AuthPool` per core. Each `hashes` view borrows zero through eight
+  consecutive 32-byte hashes. Only the hash count is prefixed.
+  `@state.pools.write(writer, config, pools, stage)` checks the slot
+  count and each complete hash before committing. Reserve up to
+  `257 * cores` disjoint bytes for staging.
+- C(2) uses `@state.queues.read(reader, config)` and
+  `@state.queues.write(writer, config, queues)`. The `%AuthQueues` view
+  borrows exactly `2560 * cores` bytes. Each core contributes 80 hashes
+  without an inner prefix.
+
+Reads borrow the input and any supplied slots. Keep both live and unchanged
+while using the result. Slots must be disjoint from the input. Failed reads
+preserve the cursor and may change scratch. Failed writes preserve the
+cursor and destination. Staging must be separate from input and output.
+Both writes permit overlapping source and destination bytes. The field
+readers leave trailing bytes for the caller to check.
+
+See [state verification](../verification/state/README.md) for the independent
+tiny snapshot comparisons.

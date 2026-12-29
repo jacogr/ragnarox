@@ -98,18 +98,23 @@ def array(pairs):
     return (Entry * len(pairs))(*(Entry((c.c_uint8 * 31).from_buffer_copy(k), v, len(v)) for k, v in pairs))
 
 
-def compile_bridge(out):
-    """Build the same native trie implementation used by the standalone tests."""
+def build_library(out, source, imports):
+    """Build a local verification bridge with the repository toolchain."""
     obj = out / "bridge.o"
     library = out / "bridge.so"
-    subprocess.run([ROOT / "tools/native-xllc", "build", HERE / "bridge.xlls",
+    subprocess.run([ROOT / "tools/native-xllc", "build", source, *imports,
                     "-I", "rx-trie=trie", "-I", "rx-hash=lib/hash", "-I", "lib=vendor/xllc-lib/lib",
                     "-I", "llvm=vendor/xllc-bindings/bindings/llvm", "--clang-arg=-fPIC",
                     "-O3", "--emit=obj", "-o", obj], cwd=ROOT, check=True)
     clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
     mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
     subprocess.run([clang, mode, obj, "-o", library], check=True)
-    lib = c.CDLL(str(library))
+    return c.CDLL(str(library))
+
+
+def compile_bridge(out):
+    """Match the native trie bridge to its caller-owned buffers."""
+    lib = build_library(out, HERE / "bridge.xlls", [])
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_entry_size.restype = lib.rx_slot_size.restype = size
     # Avoid passing arrays with a mismatched native stride.
