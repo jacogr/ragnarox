@@ -45,15 +45,15 @@ registers and skips the producer.
 |---|---|
 | LUIADDI, LUILoad | A materialized constant followed by immediate addition or a load qualifies for the corresponding literal experiment. A single existing literal needs no pair. |
 | AUIPCADDI, AUIPCLoad | No PC-relative upper-immediate producer. A resolved address already encoded as a literal follows the literal rules. |
-| ZExtH, ZExtW | Default extraction covers equal 48-bit or 32-bit shifts on a full register. |
+| ZExtH, ZExtW | The base fusion rule for extraction covers equal 48-bit or 32-bit shifts on a full register. |
 | ShiftedZExtW | Left 32 with right 0–28 is in wide extraction. Right 29–31 is reserved for shifted-word zero extension. |
-| BFExt, ShiftBitExtract | Default same-width extraction covers ordered counts and logical or arithmetic right shifts. Wide extraction covers the remaining legal full-width logical cases, subject to the reservation above. |
-| LDADD, ADDLoad, SHXADDLoad | Default indexed and scaled loads include nonzero displacements. The unsigned-word input variants require a separate zero extension. A sign-extended word sum cannot replace them. |
+| BFExt, ShiftBitExtract | The base fusion rule for same-width extraction covers ordered counts and logical or arithmetic right shifts. Wide extraction covers the remaining legal full-width logical cases, subject to the reservation above. |
+| LDADD, ADDLoad, SHXADDLoad | Fused indexed and scaled loads include nonzero displacements. The unsigned-word input variants require a separate zero extension. A sign-extended word sum cannot replace them. |
 | ADDILoad | Existing `-Dpvm_fusion_add_load` covers full-width immediate addition. |
 | QCELILoadStore | The literal memory experiment covers integer accesses through a materialized base. |
 | FusionLogicRegReg, FusionLogicRegImm, FusionLogicImmReg | Existing `-Dpvm_fusion_logic` covers the three combinations and two immediate operations. |
 | FusionMulAdd | The multiply-add experiment retains a live product and permits a separate destination. |
-| FusionAddMem | Default indexed loads and experimental indexed stores cover integer accesses. There are no floating-point register accesses. |
+| FusionAddMem | Fused indexed loads and experimental indexed stores cover integer accesses. There are no floating-point register accesses. |
 
 ## Extended rules
 
@@ -62,7 +62,7 @@ registers and skips the producer.
 | MOVIMMALU | Register add, subtract, multiply, AND, OR, XOR, AND with complement, OR with complement, XNOR and signed or unsigned extrema. Immediate consumers include add, AND, OR, XOR and left or right shifts. |
 | MOVIMMLoadStore | Check the actual base register. A dependency on store data alone is insufficient. |
 | MOVIMMJump | Both indirect control forms retain their original target checks, halt and panic behavior. |
-| IndexedLoadStore | Default loads and experimental zero-offset stores also handle a shift preceding the sum. |
+| IndexedLoadStore | Fused loads and experimental zero-offset stores also handle a shift preceding the sum. |
 | MovAcc | No direct tied accumulator, field insert or accumulator-immediate operation. A multiply followed by addition remains two independently observable writes. |
 
 The scheduling rules can require a single use or a tied destination.

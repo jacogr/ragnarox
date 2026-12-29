@@ -14,10 +14,10 @@ import lazy_map as maps
 
 class ComparisonTests(unittest.TestCase):
     def setUp(self):
-        """Keep coverage for older reports without an experiment name."""
+        """Exercise the ordinary unfused offset map comparison."""
         self.prepare(("default", "lazy"), ((), ("-Dpvm_lazy_map",)))
 
-    def prepare(self, pair, defines):
+    def prepare(self, pair, defines, *, fused=False):
         """Build two mock series with known ratios and conspicuously slow warmups."""
         def sample(args, **kwargs):
             """Emit the checked bridge row format for one simulated process."""
@@ -31,12 +31,12 @@ class ComparisonTests(unittest.TestCase):
         for arm, flags in zip(pair, defines, strict=True):
             builds[arm] = {}
             for source, _ in maps.DRIVERS:
-                compiler = dict(xllc=[*flags, maps.FUSION], clang=["clang"], version="test")
+                compiler = dict(xllc=[*flags, maps.FUSION] if fused else list(flags), clang=["clang"], version="test")
                 builds[arm][source] = dict(compiler=compiler, object=arm, binary=arm)
         cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
         with patch("subprocess.check_output", side_effect=sample) as calls:
             self.data = dict(schema=bench.SCHEMA, windows=bench.INDICES, cpu="test", arch="x86_64",
-                             revision="test", builds=builds, fixture=maps.digest(bench.FIXTURE),
+                             revision="test", pvm_fusion=fused, builds=builds, fixture=maps.digest(bench.FIXTURE),
                              fixtures=dict.fromkeys(guests.CASES, "test"),
                              micro=maps.series("perf", cases, None, Path("test"), pair),
                              guests=maps.series("guest", guests.CASES, None, Path("test"), pair))
@@ -60,7 +60,7 @@ class ComparisonTests(unittest.TestCase):
         """Require the selected experiment on both drivers and replay all three windows."""
         self.data["experiment"] = "branch"
         for source, _ in maps.DRIVERS:
-            self.data["builds"]["lazy"][source]["compiler"]["xllc"] = ["-Dpvm_lazy_branch", maps.FUSION]
+            self.data["builds"]["lazy"][source]["compiler"]["xllc"] = ["-Dpvm_lazy_branch"]
         text = maps.summary(self.data)
         self.assertIn("Ragnaröx branch linking", text)
         self.assertEqual(text.count("(2.000×)"), 66)
@@ -72,7 +72,7 @@ class ComparisonTests(unittest.TestCase):
         """A branch report must reject a guest compiled for offset maps."""
         self.data["experiment"] = "branch"
         self.data["builds"]["lazy"]["perf"]["compiler"] = dict(
-            xllc=["-Dpvm_lazy_branch", maps.FUSION], clang=["clang"], version="test")
+            xllc=["-Dpvm_lazy_branch"], clang=["clang"], version="test")
         with self.assertRaises(ValueError):
             maps.summary(self.data)
 
@@ -84,7 +84,8 @@ class ComparisonTests(unittest.TestCase):
             ("directional-branch", ("directional", "both"), (direct, (*direct, "-Dpvm_lazy_branch"))),
         ):
             with self.subTest(experiment=experiment):
-                self.prepare(pair, defines)
+                self.prepare(pair, defines, fused=True)
+                del self.data["pvm_fusion"]
                 self.data["experiment"] = experiment
                 text = maps.summary(self.data)
                 self.assertIn(f"{pair[0]} → {pair[1]}", text)
@@ -100,7 +101,8 @@ class ComparisonTests(unittest.TestCase):
     def test_combined_requires_directional(self):
         """A lazy-only guest cannot represent the combined candidate."""
         self.prepare(("directional", "both"),
-                     (("-Dpvm_directional",), ("-Dpvm_directional", "-Dpvm_lazy_branch")))
+                     (("-Dpvm_directional",), ("-Dpvm_directional", "-Dpvm_lazy_branch")), fused=True)
+        del self.data["pvm_fusion"]
         self.data["experiment"] = "directional-branch"
         self.data["builds"]["both"]["guest"]["compiler"]["xllc"].remove("-Dpvm_directional")
         with self.assertRaises(ValueError):
@@ -136,13 +138,13 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(arm=arm, source=source):
                 self.prepare(("default", "gas"), ((), ("-Dpvm_gas_push",)))
                 self.data["experiment"] = "gas"
-                self.data["builds"][arm][source]["compiler"]["xllc"] = [*flags, maps.FUSION]
+                self.data["builds"][arm][source]["compiler"]["xllc"] = list(flags)
                 with self.assertRaises(ValueError):
                     maps.summary(self.data)
 
     def test_post_rw_windows(self):
-        """Compare resident stores against default fusion across all three windows."""
-        self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)))
+        """Compare resident stores with both arms fused across all three windows."""
+        self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)), fused=True)
         self.data["experiment"] = "post-rw"
         text = maps.summary(self.data)
         self.assertIn("default → post-rw", text)
@@ -164,11 +166,32 @@ class ComparisonTests(unittest.TestCase):
             ("default", "perf", ["-Dpvm_fusion_post_rw"]),
         ):
             with self.subTest(arm=arm, source=source):
-                self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)))
+                self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)), fused=True)
                 self.data["experiment"] = "post-rw"
                 self.data["builds"][arm][source]["compiler"]["xllc"] = [*flags, maps.FUSION]
                 with self.assertRaises(ValueError):
                     maps.summary(self.data)
+
+    def test_fusion_selection(self):
+        """Keep current map measurements unfused and historical reports replayable."""
+        self.prepare(("default", "lazy"), ((), ("-Dpvm_lazy_map",)), fused=True)
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
+        self.data["pvm_fusion"] = False
+        with self.assertRaises(ValueError):
+            maps.summary(self.data)
+        del self.data["pvm_fusion"]
+        self.assertIn("default → lazy", maps.summary(self.data))
+
+    def test_post_rw_requires_fusion(self):
+        """Reject a missing parent define on either resident store build."""
+        # Check the control and candidate independently.
+        for arm in ("default", "post-rw"):
+            self.prepare(("default", "post-rw"), ((), ("-Dpvm_fusion_post_rw",)), fused=True)
+            self.data["experiment"] = "post-rw"
+            self.data["builds"][arm]["guest"]["compiler"]["xllc"].remove(maps.FUSION)
+            with self.assertRaises(ValueError):
+                maps.summary(self.data)
 
     def test_bad_order(self):
         """Reject a repeated launch order even if the schedule metadata is correct."""

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 XLLC ?= build/xllc
-# Set PVM_FUSION=0 to compile the single-instruction control.
-export PVM_FUSION ?= 1
+# Set PVM_FUSION=1 to enable prepared instruction fusion.
+export PVM_FUSION ?= 0
 IMPORTS = -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -I vendor/xllc-bindings/bindings/libc
 ifneq ($(wildcard codecs),)
 IMPORTS += -I rx-codecs=codecs

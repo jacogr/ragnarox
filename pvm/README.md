@@ -624,13 +624,12 @@ payload from the compact operand when prepared. Each access still checks
 memory permissions. Indirect accesses read the live base before writing
 the destination, including when both registers are the same.
 
-Project builds enable five prepared instruction patterns with
-`-Dpvm_fusion`. Omitting the define removes the preparation pass and
-all combined handlers. Use `make check PVM_FUSION=0` to exercise this
-single-instruction build. The checked interpreter and single-step API
+Project builds omit the fusion pass and all combined handlers by default.
+Use `make check PVM_FUSION=1` to exercise the five prepared instruction
+patterns enabled by `-Dpvm_fusion`. The checked interpreter and single-step API
 execute the original instructions in both builds.
 
-Preparation scans each complete unpublished block once from the left.
+With fusion enabled, preparation scans each unpublished block from the left.
 At each start it takes the longest match and skips the consumed slots.
 Only the first handler is replaced. Interior entries, gas charges and
 arena sizes stay intact. An omitted marker breaks adjacency. Arithmetic
@@ -852,8 +851,8 @@ possible a single AND, OR, XOR or constant produces the result.
 
 The [decode list](https://docs.xiangshan.cc/projects/design/zh-cn/nanhu/frontend/decode/)
 and [decoder conditions](https://github.com/OpenXiangShan/XiangShan/blob/997cd5b35cfbd26586674aa553d0f04b27914cb2/src/main/scala/xiangshan/backend/decode/FusionDecoder.scala#L87-L459)
-describe 26 pairs. Default extraction already covers the four equal-shift
-extensions. Default address calculation covers the four left shifts by
+describe 26 pairs. The base fusion rules cover the four equal-shift
+extensions. They also cover the four left shifts by
 one through four followed by a register add. The other 18 rows map to
 the independent flags below. Each needs `-Dpvm_fusion` and is off by default.
 
@@ -1002,11 +1001,11 @@ a dependent load, retains its earlier match. A word pair takes priority
 over a pointer update starting at its second slot.
 
 After `make setup`, run the focused tests from the repository root.
-The native wrapper supplies `-Dpvm_fusion`. Add any flags from the table above or omit
+Set `PVM_FUSION=1` to enable the parent flag. Add any flags from the table above or omit
 either memory flag to test a subset. Repeat with `-O0` for the unoptimized build.
 
 ```sh
-tools/native-xllc test tests/pvm/pairs.xlls -O3 \
+PVM_FUSION=1 tools/native-xllc test tests/pvm/pairs.xlls -O3 \
   -Dpvm_fusion_load_pair -Dpvm_fusion_store_pair \
   -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
 ```
