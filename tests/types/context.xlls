@@ -1,0 +1,89 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:context> { %Context, @context.read, @context.write }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "context anchors and ordered prerequisites use Appendix C offsets" {
+	~src: [234 x i8] = zeroinitializer
+	~src[0] = 1
+	~src[32] = 2
+	~src[35] = -1
+	~src[36] = 3
+	~src[68] = 4
+	~src[100] = 5
+	~src[132] = 6
+	~src[136] = 7
+	~src[168] = 2
+	~src[200] = 127
+	~src[232] = u0x80
+	~src[233] = 9
+	%wire = @slice.from<&const i8>(&addr(~src[0]), 234)
+	~r: %Reader = @reader.from(%wire)
+	%ctx = &try @context.read(~r)
+	&try icmp eq i64 ~r/pos, 233
+	&try icmp eq i8 %ctx/anchor/bytes/data[0], 1
+	&try icmp eq i32 %ctx/time/value, u0xFF000002
+	&try icmp eq i8 %ctx/state/bytes/data[0], 3
+	&try icmp eq i8 %ctx/output/bytes/data[0], 4
+	&try icmp eq i8 %ctx/lookup/bytes/data[0], 5
+	&try icmp eq i32 %ctx/lookupTime/value, 6
+	&try icmp eq i8 %ctx/lookupState/bytes/data[0], 7
+	&try icmp eq i64 %ctx/prerequisites/len, 64
+	~dst: [234 x i8] = zeroinitializer
+	~dst[233] = 9
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 234)))
+	&try @context.write(~w, %ctx)
+	&try icmp eq i64 ~w/pos, 233
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 234)))
+}
+
+&test "context rejects duplicate, descending, oversized and truncated prerequisites" {
+	~src: [457 x i8] = zeroinitializer
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 457)))
+	%empty = &try @context.read(~r)
+	&try icmp eq i64 ~r/pos, 169
+	&try icmp eq i64 %empty/prerequisites/len, 0
+	~r/pos = 0
+	~src[168] = 2
+	&try(none) @context.read(~r)
+	~src[169] = 1
+	&try(none) @context.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+	~dst: [425 x i8] = zeroinitializer
+	~dst[0] = 42
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 425)))
+	~bad: %Context = %empty
+	~bad/prerequisites = @slice.from<&const i8>(&addr(~src[169]), 64)
+	&try !@context.write(~w, ~bad)
+	~bad/prerequisites/len = 31
+	&try !@context.write(~w, ~bad)
+	; Supply all nine in ascending order to isolate the count limit.
+	~i: i64 = 0
+	&while icmp ult i64 ~i, 9 {
+		%offset = add i64 169, &(mul i64 ~i, 32)
+		~src[%offset] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	~src[168] = 9
+	&try(none) @context.read(~r)
+	~bad/prerequisites/len = 288
+	&try !@context.write(~w, ~bad)
+	~src[168] = 8
+	~r/bytes/len = 424
+	&try(none) @context.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+	~r/bytes/len = 425
+	%full = &try @context.read(~r)
+	~w/bytes/len = 424
+	&try !@context.write(~w, %full)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+	~w/bytes/len = 425
+	&try @context.write(~w, %full)
+	&try icmp eq i64 ~w/pos, 425
+	&try @str.equal(~r/bytes, &(@slice.from<&const i8>(&addr(~dst[0]), 425)))
+}
