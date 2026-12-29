@@ -103,8 +103,8 @@ def report_bytes(label, data, source, stf):
     # The first guarantee supplies a nonempty lookup and a known end marker.
     if stf:
         guarantee = source["input"]["guarantees"][0]
-        # The next field must start immediately after this report.
         report = guarantee["report"]
+        # The next field must start immediately after this report.
         if data[792:796] != guarantee["slot"].to_bytes(4, "little"):
             raise ValueError(f"{label}: wrong guarantee slot boundary")
         data = data[1:792]
