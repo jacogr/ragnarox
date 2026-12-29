@@ -1,0 +1,117 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, C(10) and C(14).
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @bool.read, @bool.write }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-types:primitive> { %TimeSlot, @slot.read, @slot.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport, @report.wire.read, @report.wire.stage }
+&import <rx-types:guarantee> { %Guarantee, @guarantee.wire.read, @guarantee.wire.stage }
+&import <rx-types:statecontrol> { @state.hashes.read, @state.hashes.stage }
+
+%Assignment = &struct { present: i1, guarantee: %Guarantee, timestamp: %TimeSlot }
+%Ready = &struct { report: %WorkReport, dependencies: %Bytes }
+%ReadySlot = &alias %Slice(%Ready)
+
+; Read one optional guarantee and assignment timestamp per core.
+define ?%Slice(%Assignment) @state.assignments.read(&ref %Reader ~r, %Config %config,
+		%Slice(%Assignment) %slots, %Slice(%WorkDigest) %digests) {
+	%count = zext i32 %config/cores to i64
+	%items = &try @slice.sub(%slots, 0, %count)
+	~trial: %Reader = ~r
+	~used: i64 = 0
+	~i: i64 = 0
+	; Empty cores still consume their presence byte.
+	&while icmp ult i64 ~i, %count {
+		~item: %Assignment = zeroinitializer
+		~item/present = &try @bool.read(~trial)
+		; Only occupied cores consume digest slots and a second timestamp.
+		&if ~item/present {
+			%rest = &try @slice.sub(%digests, ~used, &(sub i64 %digests/len, ~used))
+			~item/guarantee = &try @guarantee.wire.read(~trial, %config, %rest)
+			~used = add i64 ~used, ~item/guarantee/report/digests/len
+			~item/timestamp = &try @slot.read(~trial)
+		}
+		%items/data[~i] = ~item
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret %items
+}
+
+; Commit only after every occupied assignment has fit.
+define i1 @state.assignments.write(&ref %Writer ~w, %Config %config,
+		%Slice(&const %Assignment) %items, %Slice(i8) %scratch) {
+	&try icmp eq i64 %items/len, &(zext i32 %config/cores to i64)
+	~stage: %Writer = @writer.from(%scratch)
+	~i: i64 = 0
+	; Preserve the core index even when neighboring assignments are absent.
+	&while icmp ult i64 ~i, %items/len {
+		&try @bool.write(~stage, %items/data[~i]/present)
+		; The assignment timestamp follows the complete guarantee.
+		&if %items/data[~i]/present {
+			&try @guarantee.wire.stage(~stage, %config, %items/data[~i]/guarantee)
+			&try @slot.write(~stage, %items/data[~i]/timestamp)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; Partition caller storage across one ready sequence per epoch position.
+define ?%Slice(%ReadySlot) @state.ready.read(&ref %Reader ~r, %Config %config, %Slice(%ReadySlot) %slots,
+		%Slice(%Ready) %records, %Slice(%WorkDigest) %digests) {
+	%epoch = zext i32 %config/epoch to i64
+	%items = &try @slice.sub(%slots, 0, %epoch)
+	~trial: %Reader = ~r
+	~used: i64 = 0
+	~rows: i64 = 0
+	~i: i64 = 0
+	; Each slot has a distinct report count, even when empty.
+	&while icmp ult i64 ~i, %epoch {
+		%n = &try @natural.read(~trial)
+		%group = &try @slice.sub(%records, ~rows, %n)
+		~rows = add i64 ~rows, %n
+		~j: i64 = 0
+		; Never reuse digest storage held by an earlier report.
+		&while icmp ult i64 ~j, %n {
+			%rest = &try @slice.sub(%digests, ~used, &(sub i64 %digests/len, ~used))
+			%report = &try @report.wire.read(~trial, %config, %rest)
+			~used = add i64 ~used, %report/digests/len
+			%group/data[~j]/report = %report
+			%group/data[~j]/dependencies = &try @state.hashes.read(~trial)
+			~j = add i64 ~j, 1
+		}
+		%items/data[~i] = %group
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret %items
+}
+
+; Stage each supplied group in order, preserving empty epoch positions.
+define i1 @state.ready.write(&ref %Writer ~w, %Config %config, %Slice(&const %ReadySlot) %items, %Slice(i8) %scratch) {
+	&try icmp eq i64 %items/len, &(zext i32 %config/epoch to i64)
+	~stage: %Writer = @writer.from(%scratch)
+	~i: i64 = 0
+	; The outer sequence has no count on the wire.
+	&while icmp ult i64 ~i, %items/len {
+		~group: %ReadySlot = %items/data[~i]
+		&try @natural.write(~stage, ~group/len)
+		~j: i64 = 0
+		; Each report precedes its own ordered set of remaining dependencies.
+		&while icmp ult i64 ~j, ~group/len {
+			&try @report.wire.stage(~stage, %config, ~group/data[~j]/report)
+			&try @state.hashes.stage(~stage, ~group/data[~j]/dependencies)
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}

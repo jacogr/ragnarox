@@ -24,7 +24,7 @@ On master, after extracting all eight tiny families, run
 python3 -B verification/state/roundtrip.py build/trace-source --all
 ```
 
-Both commands derive the C(1)–C(9), C(11)–C(13), C(15) and C(16) keys,
+Both commands derive all sixteen keys from C(1) through C(16),
 require the entries to be present
 and check that the [state codecs](../../types/STATE.md) consume
 each supplied value and reproduce every byte. The wider check visits all
@@ -44,14 +44,16 @@ The runner rebuilds the trie from the combined mapping and compares the
 result with the supplied root. Storage keys and requests without known
 preimages pass through unchanged because the original logical inputs
 are unavailable. Generated tests cover storage keys separately. Fallback
-genesis has fourteen typed chapter rows, one account, two preimages, two
-associated requests and two unchanged rows.
+genesis has sixteen typed chapter rows, one account, two preimages, two
+associated requests and no unchanged rows.
 A matching root covers the combined mapping. It does not establish typed
 coverage for the unchanged rows, full configuration or block execution.
 
 The tiny verifier reserves 256 privilege rows and 256 service statistics rows.
-Larger maps fail this
-fixture check. The codec accepts caller-provided capacity.
+For C(10) it reserves two assignments and 32 digests. For C(14) it
+reserves twelve positions, 24 ready reports and 384 digests in total.
+Exceeding these fixture capacities fails verification. The codecs take
+caller-provided storage.
 
 ## History commitments
 
