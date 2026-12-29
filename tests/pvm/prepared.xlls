@@ -1086,3 +1086,119 @@ define private void @record(i64 %id, &ref i64 ~gas, &ref [13 x i64] ~regs,
 	&try icmp eq i32 ~words[0][524272], 2147483649
 	&try icmp eq i32 ~words[0][524288], 0
 }
+
+&cfg(define = "pvm_lazy_map") {
+&test "rebinding ignores untouched chunks on direct transfers and arbitrary entry" {
+	; Empty jump table, 2080 bytes of traps spaced sixteen bytes apart.
+	~wire: [2344 x i8] = zeroinitializer
+	~wire[2] = 136
+	~wire[3] = 32
+	~i: i64 = 2084
+	; Each even mask byte marks the start of one legal block.
+	&while icmp ult i64 ~i, 2344 {
+		~wire[~i] = 1
+		~i = add i64 ~i, 2
+	}
+	%blob = @slice.from<&const i8>(&addr(~wire[0]), 2344)
+	%old = &try @program.validate(%blob)
+	~s: ptr(%Prepared) = @prepared.storage
+	@prepared.init(~s[0], %old)
+	~ram: %Memory = zeroinitializer
+	; Leave two real debit offsets that will alias live slots after rebind.
+	~m: %Machine = @machine.init(2048, 1000)
+	%far = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %far/reason, &Reason::Panic
+	~m = @machine.init(1024, 1000)
+	%near = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %near/reason, &Reason::Panic
+	&try icmp eq i32 ~s[0]/offsets[2048], 2147483649
+	&try icmp eq i32 ~s[0]/offsets[1024], 2147483651
+	; PC 16 jumps forward 2032 bytes. The two old traps now load
+	; different constants into r1 before trapping at the next mark.
+	~wire[20] = 40
+	~wire[21] = 240
+	~wire[22] = 7
+	~wire[1028] = 51
+	~wire[1029] = 1
+	~wire[1030] = 9
+	~wire[2052] = 51
+	~wire[2053] = 1
+	~wire[2054] = 7
+	%new = &try @program.validate(%blob)
+	@prepared.init(~s[0], %new)
+	~m = @machine.init(0, 1000)
+	%first = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %first/reason, &Reason::Panic
+	; Publishing chunk zero leaves both distant words physically stale.
+	&try icmp eq i32 ~s[0]/offsets[2048], 2147483649
+	&try icmp eq i32 ~s[0]/offsets[1024], 2147483651
+	~m = @machine.init(16, 1000)
+	%jump = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %jump/reason, &Reason::Panic
+	&try icmp eq i64 ~m/regs[1], 7
+	&try icmp eq i32 ~s[0]/offsets[2048], 2147483653
+	; Arbitrary fetch must also reject the old word now naming the jump.
+	&try icmp eq i32 ~s[0]/offsets[1024], 2147483651
+	~m = @machine.init(1024, 1000)
+	%entry = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %entry/reason, &Reason::Panic
+	&try icmp eq i64 ~m/regs[1], 9
+	&try icmp eq i32 ~s[0]/offsets[1024], 2147483656
+	&try icmp eq i1 ~s[0]/fallback, false
+}
+
+&test "publication spans two chunks and clips the last clear to the borrowed prefix" {
+	; The last block loads r1 at 1008 and traps at 1024.
+	~wire: [1174 x i8] = zeroinitializer
+	~wire[2] = 132
+	~wire[3] = 16
+	~wire[1012] = 51
+	~wire[1013] = 1
+	~wire[1014] = 7
+	~i: i64 = 1044
+	; Mark every sixteenth byte of the 1040-byte code.
+	&while icmp ult i64 ~i, 1174 {
+		~wire[~i] = 1
+		~i = add i64 ~i, 2
+	}
+	%p = &try @program.validate(&(@slice.from<&const i8>(&addr(~wire[0]), 1174)))
+	~s: ptr(%Prepared) = @prepared.storage
+	; An oversized loan starts one word into the buffer. Poison the
+	; boundary, reserved end word and suffix through the full second chunk.
+	~words: [2049 x i32] = zeroinitializer
+	~words[0] = 77
+	~words[1024] = 88
+	~i = 1025
+	&while icmp ult i64 ~i, 2049 {
+		~words[~i] = 99
+		~i = add i64 ~i, 1
+	}
+	%pool = @slice.from(&addr(~words[1]), 2048)
+	&try @prepared.init.with_map(~s[0], %p, %pool)
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(1008, 1000)
+	%start = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %start/reason, &Reason::Panic
+	&try icmp eq i64 ~m/regs[1], 7
+	&try icmp eq i32 ~words[1009], 2147483649
+	&try icmp eq i32 ~words[1024], 0
+	&try icmp eq i32 ~words[1025], 3
+	&try icmp eq i32 ~words[1026], 0
+	&try icmp eq i32 ~words[1041], 0
+	; Entering the second chunk reuses the published suffix and its debit.
+	~m = @machine.init(1024, 1000)
+	%resume = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %resume/reason, &Reason::Panic
+	&try icmp eq i64 %resume/gas, %start/gas
+	&try icmp eq i64 ~m/regs[1], 0
+	&try icmp eq i64 ~s[0]/used, 3
+	&try icmp eq i1 ~s[0]/fallback, false
+	&try icmp eq i32 ~words[0], 77
+	~i = 1042
+	; No word after code_len + 1 belongs to the prepared map.
+	&while icmp ult i64 ~i, 2049 {
+		&try icmp eq i32 ~words[~i], 99
+		~i = add i64 ~i, 1
+	}
+}
+}
