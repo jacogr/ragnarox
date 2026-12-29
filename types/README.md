@@ -36,3 +36,30 @@ tools/native-xllc test tests/types -I rx-types=types -I rx-codecs=codecs \
   -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm \
   -I vendor/xllc-bindings/bindings/libc -O3
 ```
+
+## Chain parameters and state-dependent bounds
+
+Import `%Config`, `@config.full` and `@config.tiny` from `<rx-types:config>`.
+Choose the profile explicitly. The fields below are unsigned 32-bit counts.
+
+| Source | `cores` | `epoch` (slots) | `maxTickets` (submissions per block) |
+| --- | ---: | ---: | ---: |
+| [Full, Gray Paper v0.8.1 definitions](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/definitions.tex#L261-L272) | 341 | 600 | 16 |
+| [Tiny, legacy fixture parameters](https://github.com/w3f/jamtestvectors/blob/1dc503af37ae8ecc7b6e24a393f6102801c0c80c/README.md#tiny) | 2 | 12 | 3 |
+
+Tiny borrows only those three test parameters from the v0.7.1 fixtures.
+Both profiles apply [v0.8.1 Safrole](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L299-L319).
+The [validator count rule](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L94-L102)
+allows multiples of three from 6 through three times the core count.
+Use `@config.validators(config, count)` to check a set size.
+
+Pass the **post-transition pending validator count** to
+`@config.entries(config, pending)`. The exclusive submission index bound is
+`ceil(2 * epoch / pending)`. An invalid count or zero epoch returns `none`.
+Use `@config.entry.valid(config, pending, index)` on an already decoded
+unsigned byte. It returns false for invalid parameters or an out-of-range index.
+With six pending validators the tiny bound is 4, so index 3 is valid.
+The legacy static tickets-per-validator value of 3 does not apply.
+The independent block limit applies during submission slots. After the
+submission window closes the sequence must be empty. Callers check that
+window and the block count separately.
