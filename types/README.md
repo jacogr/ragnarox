@@ -107,3 +107,21 @@ The identifier and `proof/bytes` borrow the input. Keep it live and unchanged
 until the last use. Proof bytes are opaque and unverified. Writes allow
 overlap. A short buffer or incorrect view length leaves the cursor and
 output unchanged and returns `none` on read or `false` on write.
+
+## Work item manifest references
+
+Import `%ImportRef` and `%ExtrinsicRef` from `<rx-types:manifest>`.
+Each operation consumes a single reference. The enclosing work item
+supplies the sequence counts and the package enforces aggregate limits.
+
+- `@import.ref.read` and `@import.ref.write` pair a 32-byte hash with a
+  [two-byte little-endian suffix](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L319-L325).
+  The low 15 bits are `index`. Bit 15 is `package`, true for an exporting
+  package hash and false for a segment root. Writes reject indices above 32767.
+- `@extrinsic.ref.read` and `@extrinsic.ref.write` pair a 32-byte hash
+  with the [four-byte little-endian length](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L267-L280)
+  of the external payload. The payload itself is absent.
+
+Both borrow the hash bytes. Keep input alive and unchanged through the
+last use. Writes allow overlap. Failure preserves the cursor and destination
+and returns `none` on read or `false` on write.
