@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, C(5), C(12) and C(15).
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.remaining }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-types:primitive> { %ServiceId, @service.read, @service.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:context> { @hashes.ordered }
+
+%Judgements = &struct { good: %Bytes, bad: %Bytes, wonky: %Bytes, offenders: %Bytes }
+%AlwaysAcc = &struct { service: %ServiceId, gas: i64 }
+%Privileges = &struct {
+	manager: %ServiceId, assigners: %Bytes, delegator: %ServiceId, registrar: %ServiceId,
+	always: %Slice(%AlwaysAcc)
+}
+
+; Limit the count before converting it into a byte extent.
+define ?%Bytes @state.hashes.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	%limit = udiv i64 &(@reader.remaining(~trial)), 32
+	%n = &try @tag.read(~trial, %limit)
+	%items = &try @bytes.read.fixed(~trial, &(mul i64 %n, 32))
+	; Keys are complete 32-byte fields in strict unsigned byte order.
+	&if !@hashes.ordered(%items) { &ret(none) }
+	~r = ~trial
+	&ret %items
+}
+
+; The three report sets and offender key set each have a separate count.
+define ?%Judgements @state.judgements.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	~sets: %Judgements = zeroinitializer
+	~sets/good = &try @state.hashes.read(~trial)
+	~sets/bad = &try @state.hashes.read(~trial)
+	~sets/wonky = &try @state.hashes.read(~trial)
+	~sets/offenders = &try @state.hashes.read(~trial)
+	~r = ~trial
+	&ret ~sets
+}
+
+; Caller-created views must contain whole, sorted, distinct keys.
+define i1 @state.hashes.stage(&ref %Writer ~stage, %Bytes %items) {
+	&try @hashes.ordered(%items)
+	&try @natural.write(~stage, &(udiv i64 %items/len, 32))
+	&ret @bytes.write.fixed(~stage, %items/len, %items)
+}
+
+; Stage all four sets before touching the destination.
+define i1 @state.judgements.write(&ref %Writer ~w, %Judgements %sets, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	&try @state.hashes.stage(~stage, %sets/good)
+	&try @state.hashes.stage(~stage, %sets/bad)
+	&try @state.hashes.stage(~stage, %sets/wonky)
+	&try @state.hashes.stage(~stage, %sets/offenders)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; The fixed per-core assigner array comes immediately after the manager.
+define ?%Privileges @state.privileges.read(&ref %Reader ~r, %Config %config, %Slice(%AlwaysAcc) %slots) {
+	~trial: %Reader = ~r
+	~p: %Privileges = zeroinitializer
+	~p/manager = &try @service.read(~trial)
+	%width = mul i64 &(zext i32 %config/cores to i64), 4
+	~p/assigners = &try @bytes.read.fixed(~trial, %width)
+	~p/delegator = &try @service.read(~trial)
+	~p/registrar = &try @service.read(~trial)
+	%n = &try @tag.read(~trial, %slots/len)
+	~p/always = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; Each service contributes exactly one eight-byte gas allocation.
+	&while icmp ult i64 ~i, %n {
+		%service = &try @service.read(~trial)
+		; Compare numeric identifiers instead of their little-endian bytes.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			; Reject duplicates and descending keys before publishing the entry.
+			&if icmp ule i32 %service/value, %slots/data[%prev]/service/value { &ret(none) }
+		}
+		%slots/data[~i]/service = %service
+		%slots/data[~i]/gas = &try @fixed.read(~trial, 8)
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret ~p
+}
+
+; The dictionary is counted once and ordered by unsigned service index.
+define i1 @state.privileges.write(&ref %Writer ~w, %Config %config, %Privileges %p, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	&try @service.write(~stage, %p/manager)
+	%width = mul i64 &(zext i32 %config/cores to i64), 4
+	&try @bytes.write.fixed(~stage, %width, %p/assigners)
+	&try @service.write(~stage, %p/delegator)
+	&try @service.write(~stage, %p/registrar)
+	&try @natural.write(~stage, %p/always/len)
+	~i: i64 = 0
+	; Preserve the supplied mapping only when already in canonical order.
+	&while icmp ult i64 ~i, %p/always/len {
+		; The first service establishes the lower bound.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try icmp ult i32 %p/always/data[%prev]/service/value, %p/always/data[~i]/service/value
+		}
+		&try @service.write(~stage, %p/always/data[~i]/service)
+		&try @fixed.write(~stage, 8, %p/always/data[~i]/gas)
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; C(15) includes one counted set per epoch slot, including empty sets.
+define ?%Slice(%Bytes) @state.accumulated.read(&ref %Reader ~r, %Config %config, %Slice(%Bytes) %slots) {
+	%epoch = zext i32 %config/epoch to i64
+	%sets = &try @slice.sub(%slots, 0, %epoch)
+	~trial: %Reader = ~r
+	~i: i64 = 0
+	; No outer prefix precedes the fixed-length sequence.
+	&while icmp ult i64 ~i, %epoch {
+		%sets/data[~i] = &try @state.hashes.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret %sets
+}
+
+; Commit only after every epoch slot has a valid ordered set.
+define i1 @state.accumulated.write(&ref %Writer ~w, %Config %config, %Slice(&const %Bytes) %sets, %Slice(i8) %scratch) {
+	&try icmp eq i64 %sets/len, &(zext i32 %config/epoch to i64)
+	~stage: %Writer = @writer.from(%scratch)
+	~i: i64 = 0
+	; Preserve even the empty sets to keep slot positions stable.
+	&while icmp ult i64 ~i, %sets/len {
+		&try @state.hashes.stage(~stage, %sets/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
