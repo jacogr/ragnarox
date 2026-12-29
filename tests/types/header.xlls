@@ -1,0 +1,121 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-types:header> { %Header, @header.read, @header.write, @header.unsigned.read, @header.unsigned.write }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+
+&test "unsigned header ends after offenders and before the mandatory seal" {
+	~src: [330 x i8] = zeroinitializer
+	~src[0] = 1
+	~src[32] = 2
+	~src[64] = 3
+	~src[96] = 4
+	~src[102] = 5
+	~src[104] = 6
+	~src[200] = 1
+	~src[201] = 7
+	~src[233] = 8
+	~src[329] = 9
+	%wire = @slice.from<&const i8>(&addr(~src[0]), 330)
+	%tiny = @config.tiny()
+	~r: %Reader = @reader.from(%wire)
+	%unsigned = &try @header.unsigned.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 233
+	&try icmp eq i64 %unsigned/author, 5
+	&try icmp eq i8 %unsigned/offenders/data[0], 7
+	~r/pos = 0
+	%header = &try @header.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 329
+	&try icmp eq i8 %header/seal/bytes/data[0], 8
+	~dst: [330 x i8] = zeroinitializer
+	~dst[329] = 9
+	~scratch: [329 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 329)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 330)))
+	&try @header.unsigned.write(~w, %tiny, %unsigned, %tmp)
+	&try icmp eq i64 ~w/pos, 233
+	&try icmp eq i8 ~dst[233], 0
+	~w/pos = 0
+	&try @header.write(~w, %tiny, %header, %tmp)
+	&try icmp eq i64 ~w/pos, 329
+	&try @str.equal(%wire, &(@slice.from<&const i8>(&addr(~dst[0]), 330)))
+}
+
+&test "epoch key pairs count validators and winning tickets have no count" {
+	~src: [746 x i8] = zeroinitializer
+	~src[100] = 1
+	~src[101] = 11
+	~src[133] = 12
+	~src[165] = 6
+	~src[166] = 13
+	~src[549] = 14
+	~src[551] = 3
+	%tiny = @config.tiny()
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 746)))
+	%epoch = &try @header.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 746
+	&try icmp eq i64 %epoch/unsigned/epoch/keys/len, 384
+	&try icmp eq i8 %epoch/unsigned/epoch/keys/data[383], 14
+	&try icmp eq i64 %epoch/unsigned/author, 3
+	~dst: [746 x i8] = zeroinitializer
+	~scratch: [746 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 746)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 746)))
+	&try @header.write(~w, %tiny, %epoch, %tmp)
+	&try @str.equal(~r/bytes, &(@slice.from<&const i8>(&addr(~dst[0]), 746)))
+	~src[165] = 5
+	~r/pos = 0
+	&try(none) @header.read(~r, %tiny)
+	~src[100] = 0
+	~src[101] = 1
+	~src[102] = 42
+	~src[497] = 3
+	~src[498] = 4
+	~r/bytes/len = 693
+	&try(none) @header.read(~r, &(@config.full()))
+	%winners = &try @header.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 693
+	&try icmp eq i64 %winners/unsigned/winners/len, 396
+	&try icmp eq i8 %winners/unsigned/winners/data[0], 42
+	&try icmp eq i8 %winners/unsigned/winners/data[395], 3
+	&try icmp eq i64 %winners/unsigned/author, 4
+	~w/pos = 0
+	&try @header.write(~w, %tiny, %winners, %tmp)
+	&try icmp eq i64 ~w/pos, 693
+	&try @str.equal(~r/bytes, &(@slice.from<&const i8>(&addr(~dst[0]), 693)))
+}
+
+&test "reserved markers and missing seal bytes never commit a header" {
+	~src: [297 x i8] = zeroinitializer
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~src[0]), 297)))
+	%tiny = @config.tiny()
+	~src[100] = 2
+	&try(none) @header.read(~r, %tiny)
+	~src[100] = 0
+	~src[101] = 2
+	&try(none) @header.read(~r, %tiny)
+	~src[101] = 0
+	~r/bytes/len = 296
+	&try(none) @header.read(~r, %tiny)
+	&try icmp eq i64 ~r/pos, 0
+	~r/bytes/len = 297
+	~h: %Header = &try @header.read(~r, %tiny)
+	~dst: [297 x i8] = zeroinitializer
+	~dst[0] = 42
+	~scratch: [297 x i8] = zeroinitializer
+	%tmp = @slice.from(&addr(~scratch[0]), 297)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 296)))
+	&try !@header.write(~w, %tiny, ~h, %tmp)
+	~w/bytes/len = 297
+	~h/seal/bytes/len = 95
+	&try !@header.write(~w, %tiny, ~h, %tmp)
+	~h/seal/bytes/len = 96
+	~h/unsigned/author = 65536
+	&try !@header.write(~w, %tiny, ~h, %tmp)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+}

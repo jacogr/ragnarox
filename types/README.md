@@ -279,3 +279,27 @@ The standalone conformance reports encode 69 segments but their digests
 export zero. Both name core 3, outside tiny's two cores. The wire methods
 preserve those bytes. The checked methods reject these reports. Use
 checked methods for protocol consumption.
+
+## Headers
+
+`<rx-types:header>` follows [the Appendix C header order](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/serialization.tex#L180-L200).
+Use `@header.unsigned.read(reader, config)` or
+`@header.unsigned.write(writer, config, unsigned, scratch)` for the
+signing preimage. `@header.read` and `@header.write` take the corresponding
+arguments for a complete `%Header` with its 96-byte seal. These are field
+operations, so trailing bytes remain available to the block codec.
+
+The epoch marker contains two hashes and a counted sequence of 64-byte
+Bandersnatch and Ed25519 key pairs. Winning tickets use a fixed sequence
+of 33-byte tickets with one per epoch slot. Empty keys or winners denote
+absent markers. Offenders are a counted sequence of 32-byte Ed25519 keys,
+bounded by the combined maximum of 16 culprits and 16 faults.
+All views borrow the input, which must stay alive and unchanged.
+Use disjoint writable scratch large enough for the final encoding.
+Reads and writes preserve cursor and output on failure and return
+`none` or `false`. A failed `@header.stage` can leave a partial prefix
+in a disposable block writer.
+
+Author indices are unsigned two-byte fields. Checking active membership,
+marker timing and contents, signatures and commitments requires separate
+protocol validation.
