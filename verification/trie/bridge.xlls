@@ -1,0 +1,64 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local verification bridge. The host supplies live arrays and independent
+; output, scratch and slot buffers for the duration of a call.
+&import <lib:slice> { @slice.from }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-trie:update> {
+	%Slot, %Trie, @trie.init, @trie.insert, @trie.replace, @trie.delete, @trie.commitment
+}
+
+; Match the host's entry stride before accepting a borrowed input array.
+define i64 @rx_entry_size() {
+	%next = getelementptr %Entry, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; Keep the private storage layout on the trie side of the bridge.
+define i64 @rx_slot_size() {
+	%next = getelementptr %Slot, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; The caller supplies one scratch index per entry.
+define i1 @rx_rebuild(ptr(&const %Entry) %data, i64 %count, ptr(i64) %order, ptr(%Identity) %out) {
+	%entries = @slice.from<&const %Entry>(%data, %count)
+	&ret @trie.root(%entries, @slice.from(%order, %count), %out[0])
+}
+
+; Rebuild the initial snapshot incrementally and replay only its raw map diff.
+; The edits array consists of successive deletion, replacement and insertion runs.
+define i1 @rx_edits(ptr(%Slot) %pool, i64 %capacity, ptr(&const %Entry) %initial, i64 %count,
+		ptr(&const %Entry) %edits, i64 %deletes, i64 %replaces, i64 %inserts,
+		ptr(%Identity) %before, ptr(%Identity) %after) {
+	~t: %Trie = @trie.init(@slice.from(%pool, %capacity))
+	~i: i64 = 0
+	; Capture the commitment before touching any edited key.
+	&while icmp ult i64 ~i, %count {
+		&try @trie.insert(~t, %initial[~i]/key, %initial[~i]/value)
+		~i = add i64 ~i, 1
+	}
+	@trie.commitment(~t, %before[0])
+	~i = 0
+	; Remove absent keys first to recycle slots for later insertions.
+	&while icmp ult i64 ~i, %deletes {
+		&try @trie.delete(~t, %edits[~i]/key)
+		~i = add i64 ~i, 1
+	}
+	%limit = add i64 %deletes, %replaces
+	; A changed value preserves the existing path.
+	&while icmp ult i64 ~i, %limit {
+		&try @trie.replace(~t, %edits[~i]/key, %edits[~i]/value)
+		~i = add i64 ~i, 1
+	}
+	%end = add i64 %limit, %inserts
+	; New keys exercise allocation and branching.
+	&while icmp ult i64 ~i, %end {
+		&try @trie.insert(~t, %edits[~i]/key, %edits[~i]/value)
+		~i = add i64 ~i, 1
+	}
+	@trie.commitment(~t, %after[0])
+	&ret true
+}
