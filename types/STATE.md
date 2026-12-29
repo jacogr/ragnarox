@@ -207,3 +207,22 @@ cursor and destination stay unchanged, but scratch and slots may change.
 `@state.hashes.read(reader)` decodes one counted set. Its counterpart
 `@state.hashes.stage(stage, items)` writes into temporary storage.
 Discard the stage on failure because it can contain a partial field.
+
+## Activity statistics
+
+Use `<rx-types:stateactivity>` for C(13). Pass an `%Activity` with
+four disjoint writable slices to `@state.activity.read(reader, config,
+slots)`. The result borrows the populated prefixes of those slices.
+Keep them live and unchanged while using the result. Input bytes may be
+released after decoding. A failed read leaves the cursor unchanged and
+can alter the slots.
+
+The current and previous validator sequences each carry their own
+natural count, checked against the profile. Exactly one tuple per core
+follows in core order without another count. The counted service table
+uses strictly increasing unsigned four-byte service indices. All counters
+and gas totals use canonical general naturals in the order specified by
+[statistics.tex](../vendor/graypaper/text/statistics.tex).
+
+Give `@state.activity.write(writer, config, value, scratch)` disjoint
+scratch for the entire encoding. On failure only scratch can change.
