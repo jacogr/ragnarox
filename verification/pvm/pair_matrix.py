@@ -103,7 +103,7 @@ def instrument(folder):
     if folder.name == "pairs":
         declarations += "declare void @pair_load()\n"
         # Keep the counter before the musttail call and its adjacent return.
-        load = "\t%result = musttail call i32 %fn(ptr &addr(~t), i32 %load)"
+        load = "\t%result = musttail call i32 %fn(ptr &addr(~t), i32 %load, ptr %hot, ptr %handlers)"
         replace(path, load, "\tcall void @pair_load()\n" + load)
     replace(path, entry, declarations + width_probe(folder.name == "pairs") + entry)
     begin = "\t%header = ~table/used"
@@ -114,7 +114,7 @@ def instrument(folder):
     replace(path, fetch, fetch + "\n\t\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))", 2 if frozen else 1)
     # Checked and direct continuations share the lookup in thread.published.
     if not frozen:
-        tail = "\t%fn = ~t/table/handlers[%at]"
+        tail = "\t%fn = load ptr, ptr %slot.ptr"
         replace(path, tail, tail + "\n\tcall void @pair_dispatch(i64 &(@probe.width(%fn)))")
     here = folder / bench.HERE
     # Replay admission and one retained invocation for each input.

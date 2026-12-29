@@ -475,106 +475,16 @@ hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
 
 Run **Compare PVM dispatch placement** manually on master for native Linux
 x86-64-v3. The `checked` and `checked64` modes also run on native Linux ARM64.
-Each compares two builds. The other five modes compare four. All use `-O3` with fusion off.
-The default `placement` mode compares the following arms.
+Each compares two builds. The default `entry` mode compares four on
+x86-64-v3. All use `-O3` with fusion off.
 
-| Arm | Change from default |
-| --- | --- |
-| `default` | Ordinary checked dispatch |
-| `nop` | Replace the nine-byte length check and branch with one nine-byte NOP. Keep the indirect jump at its original address. |
-| `early` | Move the same NOP just past the indirect tail jump. The jump moves nine bytes earlier. |
-| `direct-next` | Compile normally with `-Dpvm_direct_next` at all 82 sites. |
-
-Only the two placement controls change generated assembly under `build/`.
-They cover 76 single-guard handlers. Both leave word division and full-width
-division and remainder unchanged because those six handlers have multiple
-exits. Word remainder has one guard and is included. Before sampling, the
-driver checks the exact instruction sequences, unchanged handler entries
-and all surrounding object and linked `.text` bytes against the default.
-Addresses are linked virtual addresses before the ASLR slide.
-
-Two four-round Williams squares balance launch positions and ordered
-neighbours. Each of the 22 workloads runs in a fresh process for each
-arm in each round. The six pairwise comparisons share the same 704
-processes. Each window reports the ratio of medians and the number of
-rounds in which the second arm took less time. Reuse takes the median
-of calls 5 through 14 within each process first. Compare `nop` with
-`early` to assess jump placement together with the cost of executing
-the NOP. The normal direct build can also change layout elsewhere.
-
-The artifact contains `results.json` with raw calls, order, linked
-addresses and build identities, and `summary.md` with all three windows.
-No privileged counters or instrumentation run during sampling.
-
-### Checked jump alignment
-
-Select `alignment` in the same workflow or run
-`python3 verification/pvm/placement.py --mode alignment` after setup
-on native Linux x86-64-v3. This mode retains the bounds check and both
-handler loads at all 76 sites. It uses the same eight rounds, 22 workloads,
-three windows and six pairwise comparisons.
-
-| Arm | NOP bytes before the indirect jump | NOP bytes after the jump |
-| --- | ---: | ---: |
-| `default` | 0 | 0 |
-| `padded` | 0 | 32 |
-| `align16` | Minimum to reach a 16-byte boundary | Remainder of 32 |
-| `align32` | Minimum to reach a 32-byte boundary | Remainder of 32 |
-
-The driver links `padded` first and computes each split from the linked
-jump address. Padding follows the second load and precedes the guard
-target. The indirect jump skips the trailing NOPs. The guard skips the
-loads, jump and all 32 bytes. All three padded builds must have identical
-handler entries, guards, load addresses and surrounding object and linked
-text. The driver checks the jump opcode at its final address before timing.
-
-Compare with `padded` for the effect of shifting the jump and executing
-the leading NOPs. Compare with `default` for the overall effect including
-code growth. The `pvm-alignment` artifact records each site's addresses
-and padding split in `results.json` and totals in `summary.md`. Replay
-checks the target, build identities, layout and schedule in all seven modes.
-
-### Direct handler packing
-
-Select `packing` or run `python3 verification/pvm/placement.py --mode packing`
-after setup on Linux x86-64-v3. Compare ordinary checked dispatch (`default`)
-and production `direct-next` with two copies of the direct assembly under
-`build/`. Both copies cover all 82 handlers, including the six division and
-remainder handlers with multiple checked exits.
-
-* `restored` adds the difference between the checked and direct spans from
-  each handler entry to the next function symbol in the object. This restores
-  the checked entry offsets even where the next function is outside the set.
-* `plus16` adds 16 bytes after each handler, for 1,312 bytes per bridge.
-
-Padding follows the final unconditional indirect jump and the function's
-unwind directives, before alignment for the next function. No handler executes
-the added NOPs. Before timing, the driver compares the object and linked bytes
-and requires byte-identical handler instructions across the three direct
-builds. It checks 16-byte entry alignment and cumulative shifts separately
-for each bridge, allowing a constant link address shift per build.
-
-The `pvm-packing` artifact records object offsets, linked virtual addresses
-before ASLR, successor symbols, spans, instruction sizes and hashes, and
-padding counts. Replay validates the layout and the same eight balanced
-rounds over 22 workloads. The report includes all six paired comparisons
-for each of the three timing windows.
-
-### Direct handler slots
-
-Select `slots` or run `python3 verification/pvm/placement.py --mode slots`
-on the same host. The checked and compact direct builds stay unchanged.
-For each of the 82 direct handlers, `slot32` and `slot64` round its
-instruction size up to a multiple of 32 or 64 bytes respectively. A
-70-byte body with an 80-byte span needs 16 extra bytes for a 96-byte
-slot or 48 extra bytes for a 128-byte slot. The existing alignment gap
-counts toward the slot.
-
-Both variants use the packing experiment's unexecuted trailing NOPs and
-retain the original 16-byte entry alignment. The driver adds no alignment directive
-for the entry or jump. The same linked instruction checks,
-eight rounds, 22 workloads and three windows apply. Replay checks each
-span against the original direct body size in the `pvm-slots` artifact.
+The workflow and CLI retired `placement`, `alignment`, `packing` and `slots`.
+Those manual assembly experiments relied on loading the handler array
+from the frame before loading the callback. Dispatch now carries the array
+base through tail calls. To reproduce an archived report, check out its
+recorded revision and pass the decoded `results.json` to `placement.summary`
+with `PYTHONPATH=verification/pvm`. This also preserves the source hashes
+needed for historical compiler alignment reports.
 
 ### Compiler entry alignment
 
@@ -592,8 +502,11 @@ object. Two exported symbols locate the bridge in the final executable.
 The driver checks every handler body against that link and records its
 entry address before ASLR. Replay checks all 82 distinct aligned addresses
 per bridge and build, the candidate source hashes and compiler arguments.
-The `pvm-entry` artifact uses the same eight rounds, 22 workloads and three
-windows as the other modes.
+Two four-round Williams squares balance launch positions and ordered
+neighbours. All six pairwise comparisons share 704 fresh processes across
+22 workloads. The `pvm-entry` artifact contains `results.json` with raw
+calls, order, linked addresses and build identities, and `summary.md` with
+median ratios and paired wins for all three windows.
 
 ### Checked entry alignment
 

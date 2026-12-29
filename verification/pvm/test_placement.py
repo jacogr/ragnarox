@@ -24,69 +24,23 @@ class PlacementTests(unittest.TestCase):
         self.assertIn("thread.rem.s.word", names)
         self.assertIn("thread.rem.u.word", names)
 
-    def test_window(self):
-        """Reject control flow or instruction changes inside the expected sequence."""
-        asm = """.Lthread.sum:
- cmpq %rsi, 200(%rdi)
- jbe .LBB2_1
- movq 208(%rdi), %rax
- movq (%rax,%rsi,8), %rax
- jmpq *%rax # TAILCALL
-.LBB2_1:
- retq
-.Lfunc_end2:
-"""
-        for early in (False, True):
-            changed = p.control(asm, ["thread.sum"], early)
-            self.assertEqual(changed.index(".nops") > changed.index("jmpq"), early)
-            self.assertNotIn("jbe", changed)
-            # A different branch target or an extra label invalidates placement.
-            for bad in (asm.replace("jbe .LBB2_1", "jbe .LBB2_3"), asm.replace("jmpq", ".Lother:\n jmpq")):
-                with self.assertRaises(ValueError):
-                    p.control(bad, ["thread.sum"], early)
-
-        split = p.control(asm, ["thread.sum"], padding={"thread.sum": 5})
-        self.assertIn("jbe .LBB2_1", split)
-        self.assertIn("movq (%rax,%rsi,8), %rax\n\t.nops 5, 9\n jmpq *%rax", split)
-        self.assertIn(".nops 27, 9\n.LBB2_1:", split)
-
-    def test_checked_windows(self):
-        """Keep the short branch over both loads, the jump and exactly 32 NOP bytes."""
-        reference = b"prefix" + p.padded(0) + b"suffix"
-        # Check every possible split including already aligned sites.
-        for before in range(32):
-            actual = b"prefix" + p.padded(before) + b"suffix"
-            self.assertEqual(len(actual), len(reference))
-            self.assertEqual(actual[6:26], p.GUARD[:-1] + b"\x2d" + p.TAIL[:-2])
-            self.assertEqual(actual[26 + before:28 + before], b"\xff\xe0")
-            p.verify(reference, actual, [6], "align32", padding={6: before})
-        # Reject changes to neighbours, guard, loads, both NOP runs and jump.
-        for at in (0, 14, 15, 22, 26, 57, 59, 60):
-            changed = bytearray(actual)
-            changed[at] ^= 1
-            with self.assertRaises(ValueError):
-                p.verify(reference, changed, [6], "align32", padding={6: 31})
-
-    def test_bytes(self):
-        """Require the exact guard width, tail location and unchanged surrounding text."""
-        def code(arm):
-            return b"entry" + p.WINDOW[arm] + b"exit"
-        for arm in ("nop", "early"):
-            p.verify(code("default"), code(arm), [5], arm)
-            # Exercise the prefix, guard, indirect jump and suffix checks independently.
-            for at in (0, 5, 16, 25, 29):
-                changed = bytearray(code(arm))
-                changed[at] ^= 1
-                with self.assertRaises(ValueError):
-                    p.verify(code("default"), changed, [5], arm)
+    def test_retired_modes(self):
+        """Keep assembly experiments available only for replay."""
+        self.assertEqual(set(p.ENTRY_MODES), {"entry", "checked", "checked64"})
+        # Reject historical options before any setup or build can run.
+        for mode in ("placement", "alignment", "packing", "slots"):
+            with patch("sys.argv", ["placement.py", "--mode", mode]), patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as stop:
+                    p.main()
+            self.assertEqual(stop.exception.code, 2)
 
     def test_schedule(self):
         """Each position and ordered neighbour occurs twice across eight rounds."""
-        order = p.schedule()
+        order = p.schedule(p.MODES["entry"])
         for column in zip(*order, strict=True):
-            self.assertEqual(Counter(column), dict.fromkeys(p.ARMS, 2))
+            self.assertEqual(Counter(column), dict.fromkeys(p.MODES["entry"], 2))
         adjacent = Counter(pair for row in order for pair in zip(row, row[1:]))
-        self.assertEqual(adjacent, dict.fromkeys(permutations(p.ARMS, 2), 2))
+        self.assertEqual(adjacent, dict.fromkeys(permutations(p.MODES["entry"], 2), 2))
 
     def evidence(self, mode, arch="x86_64"):
         """Provide distinct builds and one checked address record per handler."""
@@ -173,17 +127,6 @@ class PlacementTests(unittest.TestCase):
         data["builds"]["padded"]["perf"] = data["builds"]["default"]["perf"]
         with self.assertRaises(ValueError):
             p.metadata(data)
-
-    def test_trailing(self):
-        """Keep all padding outside the function and before the next alignment."""
-        asm = (".Lthread.sum:\n\tjmpq\t*%rax # TAILCALL\n.Lfunc_end1:\n"
-               "\t.size\t.Lthread.sum, .Lfunc_end1-.Lthread.sum\n\t.cfi_endproc\n\t.p2align\t4\n")
-        self.assertEqual(p.trailing(asm, {"thread.sum": 0}), asm)
-        self.assertEqual(p.trailing(asm, {"thread.sum": 16}), asm.replace("\t.p2align", "\t.nops 16, 9\n\t.p2align"))
-        # Reject fallthrough and changes to entry alignment.
-        for code, count in ((asm.replace("jmpq", "callq"), 16), (asm, -16), (asm, 8)):
-            with self.assertRaises(ValueError):
-                p.trailing(code, {"thread.sum": count})
 
     def test_packing(self):
         """Replay the complete direct handler set and reject changed evidence."""

@@ -42,8 +42,8 @@ def instrument(tmp):
                    "\t&if icmp eq i8 %op, 2 { &ret @census.marker }")
     # Sample the original handler before it can patch its own slot. Keep
     # every musttail immediately adjacent to its return.
-    for slot in ("&(zext i32 ~index to i64)", "%at"):
-        fetch = f"%fn = ~t/table/handlers[{slot}]"
+    for slot, fetch in (("&(zext i32 ~index to i64)", "%fn = ~t/table/handlers[&(zext i32 ~index to i64)]"),
+                        ("%at", "%fn = load ptr, ptr %slot.ptr")):
         text = replace(text, fetch, fetch + f"""
         %origin = zext i32 ~t/table/entries[{slot}]/pc to i64
         call void @census_hit(i64 %origin, i64 &(zext i1 &(icmp eq ptr %fn, @thread.debit) to i64),
