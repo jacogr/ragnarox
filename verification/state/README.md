@@ -32,11 +32,19 @@ steps. Repeated entries count once per snapshot.
 
 The runner identifies C(255, s) by the full sparse key layout, extracts
 the service index, reconstructs the key and re-encodes the account.
-It rebuilds the trie with the re-encoded chapters and accounts and
-compares the result with the supplied root. Other entries pass through
-unchanged, including opaque keys starting with ff. The summary counts
-typed chapter rows, account rows, unchanged rows and roots separately.
-For fallback genesis the counts are 4, 1, 16 and 1 respectively.
+For possible preimages it extracts the service from the even key bytes
+at offsets 0 through 6 and uses Python hashlib to derive the value hash
+and candidate key. Only an exact 31-byte match identifies a preimage.
+The native constructor must reproduce that key. The associated request
+is located by hash and length, decoded and re-encoded with its native key.
+A missing request fails the check per [accounts.tex](../../vendor/graypaper/text/accounts.tex#L100).
+
+The runner rebuilds the trie from the combined mapping and compares the
+result with the supplied root. Storage keys and requests without known
+preimages pass through unchanged because the original logical inputs
+are unavailable. Generated tests cover storage keys separately. Fallback
+genesis has four typed chapter rows, one account, two preimages, two
+associated requests and twelve unchanged rows.
 A matching root covers the combined mapping. It does not establish typed
 coverage for the unchanged rows, full configuration or block execution.
 

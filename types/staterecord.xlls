@@ -1,0 +1,95 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, the three inner service dictionaries.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:reader> { %Reader }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:primitive> { %Hash, %ServiceId, %TimeSlot, @slot.read, @slot.write }
+&import <rx-types:statekey> { %StateKey, @state.key.record }
+
+%StateEntry = &struct { key: %StateKey, value: %Bytes }
+%RequestTimes = &struct { count: i64, slots: [3 x %TimeSlot] }
+
+; In a unique-key mapping only an omitted row means absent.
+define ?%Bytes @state.lookup(%Slice(&const %StateEntry) %entries, &const %StateKey ~key) {
+	%wanted = @slice.from<&const i8>(&addr(~key[0]), 31)
+	~i: i64 = 0
+	; Keys are opaque and the supplied mapping need not be sorted.
+	&while icmp ult i64 ~i, %entries/len {
+		%candidate = @slice.from<&const i8>(&addr(%entries/data[~i]/key[0]), 31)
+		; Return a present view even for an empty byte sequence.
+		&if @str.equal(%candidate, %wanted) { &ret %entries/data[~i]/value }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Concatenate a four-byte discriminator and the logical key before hashing.
+define private i1 @record.key(%ServiceId %service, i32 %prefix, %Bytes %suffix,
+		%Slice(i8) %work, &ref %StateKey ~out) {
+	~w: %Writer = @writer.from(%work)
+	&try @fixed.write(~w, 4, &(zext i32 %prefix to i64))
+	&try @bytes.write.fixed(~w, %suffix/len, %suffix)
+	@state.key.record(%service, @slice.from<&const i8>(%work/data, ~w/pos), ~out)
+	&ret true
+}
+
+; Storage values are raw bytes, with no length discriminator.
+define i1 @state.storage(%ServiceId %service, %Bytes %key, %Bytes %value,
+		%Slice(i8) %work, &ref %StateEntry ~out) {
+	&try @record.key(%service, -1, %key, %work, ~out/key)
+	~out/value = %value
+	&ret true
+}
+
+; Preserve the supplied dictionary hash and its borrowed preimage separately.
+define i1 @state.preimage(%ServiceId %service, %Hash %hash, %Bytes %value, &ref %StateEntry ~out) {
+	&try icmp eq i64 %hash/bytes/len, 32
+	~work: [36 x i8]
+	&try @record.key(%service, -2, %hash/bytes, @slice.from(&addr(~work[0]), 36), ~out/key)
+	~out/value = %value
+	&ret true
+}
+
+; The variable sequence has at most three four-byte time slots.
+define ?%RequestTimes @state.times.read(&ref %Reader ~r) {
+	~trial: %Reader = ~r
+	~times: %RequestTimes = zeroinitializer
+	~times/count = &try @tag.read(~trial, 3)
+	~i: i64 = 0
+	; Keep the history in supplied sequence order.
+	&while icmp ult i64 ~i, ~times/count {
+		~times/slots[~i] = &try @slot.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	~r = ~trial
+	&ret ~times
+}
+
+; A request uses its length as the key prefix and borrows encoded value storage.
+define i1 @state.request(%ServiceId %service, %Hash %hash, i32 %length, &const %RequestTimes ~times,
+		%Slice(i8) %storage, &ref %StateEntry ~out) {
+	; The two highest length words belong to storage and preimages.
+	&try icmp ult i32 %length, 4294967294
+	&try icmp eq i64 %hash/bytes/len, 32
+	&try icmp ule i64 ~times/count, 3
+	%need = add i64 1, &(mul i64 ~times/count, 4)
+	&try icmp uge i64 %storage/len, %need
+	~work: [36 x i8]
+	&try @record.key(%service, %length, %hash/bytes, @slice.from(&addr(~work[0]), 36), ~out/key)
+	~w: %Writer = @writer.from(%storage)
+	&try @tag.write(~w, 3, ~times/count)
+	~i: i64 = 0
+	; The capacity check covers the count and every complete time slot.
+	&while icmp ult i64 ~i, ~times/count {
+		&try @slot.write(~w, ~times/slots[~i])
+		~i = add i64 ~i, 1
+	}
+	~out/value = @slice.from<&const i8>(%storage/data, ~w/pos)
+	&ret true
+}

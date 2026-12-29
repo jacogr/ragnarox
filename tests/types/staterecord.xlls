@@ -1,0 +1,80 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:primitive> { %ServiceId, %Hash }
+&import <rx-types:statekey> { %StateKey }
+&import <rx-types:staterecord> {
+	%StateEntry, %RequestTimes, @state.lookup, @state.storage, @state.preimage, @state.request, @state.times.read
+}
+
+; Match all 31 bytes independently derived with hashlib.blake2b(digest_size=32).
+define private i1 @equal.key(&const %StateEntry ~entry, %Bytes %expected) {
+	&ret @str.equal(@slice.from<&const i8>(&addr(~entry/key[0]), 31), %expected)
+}
+
+&test "service record keys separate storage preimages and length-indexed requests" {
+	~service: %ServiceId = zeroinitializer
+	~service/value = u0x89ABCDEF
+	~hash: %Hash = zeroinitializer
+	~hash/bytes = &s"\00\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F\10\11\12\13\14\15\16\17\18\19\1A\1B\1C\1D\1E\1F"
+	~rows: [3 x %StateEntry]
+	~buf: [8 x i8]
+	~empty: %Bytes = zeroinitializer
+	&try @state.storage(~service, &s"\00abc", ~empty, @slice.from(&addr(~buf[0]), 8), ~rows[0])
+	&try @equal.key(~rows[0],
+		&s"\EF\EA\CD\BA\AB\63\89\9F\9B\11\C5\FD\03\22\E5\54\03\D1\61\37\F4\3C\EB\B4\E1\5F\30\E3\D1\B8\70")
+	&try @state.preimage(~service, ~hash, &s"abc\00", ~rows[1])
+	&try @equal.key(~rows[1],
+		&s"\EF\AF\CD\06\AB\0B\89\D0\DC\59\FB\B8\C0\F0\E2\67\D8\1A\1E\6B\31\F5\04\F6\EF\8F\79\EB\72\66\52")
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 3
+	~times/slots[0]/value = 1
+	~times/slots[1]/value = u0x87654321
+	~times/slots[2]/value = -1
+	~value: [13 x i8]
+	%space = @slice.from(&addr(~value[0]), 13)
+	&try @state.request(~service, ~hash, 4294967293, ~times, %space, ~rows[2])
+	&try @equal.key(~rows[2],
+		&s"\EF\41\CD\DC\AB\D0\89\6C\5A\D2\B3\2E\60\E8\30\FA\F7\CF\25\DA\30\29\75\BD\8A\E7\3E\28\ED\C9\D1")
+	&try @str.equal(~rows[2]/value, &s"\03\01\00\00\00\21\43\65\87\FF\FF\FF\FF")
+	~r: %Reader = @reader.from(~rows[2]/value)
+	~decoded: %RequestTimes = &try @state.times.read(~r)
+	&try icmp eq i32 ~decoded/slots[1]/value, u0x87654321
+	%entries = @slice.from<&const %StateEntry>(&addr(~rows[0]), 3)
+	%present = &try @state.lookup(%entries, ~rows[0]/key)
+	&try icmp eq i64 %present/len, 0
+	%preimage = &try @state.lookup(%entries, ~rows[1]/key)
+	&try @str.equal(%preimage, &s"abc\00")
+	~absent: %StateKey = zeroinitializer
+	&try(none) @state.lookup(%entries, ~absent)
+}
+
+&test "request lengths exclude both reserved words and preserve an empty history" {
+	~service: %ServiceId = zeroinitializer
+	~hash: %Hash = zeroinitializer
+	~hash/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~row: %StateEntry = zeroinitializer
+	~times: %RequestTimes = zeroinitializer
+	~byte: i8 = 99
+	%space = @slice.from(&addr(~byte), 1)
+	&try !@state.request(~service, ~hash, -2, ~times, %space, ~row)
+	&try !@state.request(~service, ~hash, -1, ~times, %space, ~row)
+	~times/count = 4
+	&try !@state.request(~service, ~hash, 0, ~times, %space, ~row)
+	~times/count = 1
+	&try !@state.request(~service, ~hash, 0, ~times, %space, ~row)
+	&try icmp eq i8 ~byte, 99
+	~times/count = 0
+	&try @state.request(~service, ~hash, 0, ~times, %space, ~row)
+	&try @str.equal(~row/value, &s"\00")
+	~r: %Reader = @reader.from(&s"\01\01\00\00")
+	&try(none) @state.times.read(~r)
+	&try icmp eq i64 ~r/pos, 0
+	~hash/bytes/len = 31
+	&try !@state.preimage(~service, ~hash, &s"", ~row)
+	&try !@state.storage(~service, &s"", &s"", %space, ~row)
+	&try @str.equal(~row/value, &s"\00")
+}

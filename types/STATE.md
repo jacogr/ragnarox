@@ -124,3 +124,29 @@ the cursor and a failed write preserves the destination.
 The wire codec retains the supplied counters. Checking usage against
 the [service dictionaries](../vendor/graypaper/text/accounts.tex)
 requires the associated records, which have separate state keys.
+
+## Inner service records
+
+Import `<rx-types:staterecord>`. A `%StateEntry` owns its key and borrows
+its value. Supply disjoint inputs, output and scratch. Keep each borrowed
+value live and unchanged for the lifetime of the mapping. Constructors
+return false on invalid field widths or insufficient capacity. On failure
+the output entry stays unchanged and scratch may have been used.
+
+- `@state.storage(service, key, value, work, out)` needs four scratch
+  bytes plus the raw key length. The row borrows the raw value.
+- `@state.preimage(service, hash, value, out)` encodes the supplied
+  dictionary key and borrows the preimage. Callers establish the
+  correspondence between that hash and the preimage.
+- `@state.request(service, hash, length, times, storage, out)` accepts
+  lengths below 2³² − 2 per [definitions](../vendor/graypaper/text/definitions.tex).
+  The row borrows the first `1 + 4 * count` bytes of caller storage.
+  A `%RequestTimes` holds zero through three slots. Its encoded value
+  starts with the count, so even an empty history occupies one byte.
+  `@state.times.read(reader)` returns owned slots and preserves the
+  reader on failure.
+
+Collect one row per present key. For a unique-key slice,
+`@state.lookup(entries, key)` returns the borrowed value, including
+a present empty slice. An omitted key returns `none`. Lookup uses
+exact equality and accepts any row order.
