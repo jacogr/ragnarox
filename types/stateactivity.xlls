@@ -1,0 +1,188 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, C(13), and statistics.tex.
+&import <lib:slice> { %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-types:primitive> { %ServiceId, @service.read, @service.write }
+&import <rx-types:config> { %Config, @config.validators }
+
+%ValidatorStats = &struct {
+	blocks: i64, tickets: i64, preimages: i64, preimageBytes: i64, guarantees: i64,
+	assurances: i64
+}
+%CoreStats = &struct {
+	daLoad: i64, popularity: i64, imports: i64, extrinsics: i64, extrinsicBytes: i64,
+	exports: i64, bundleBytes: i64, gas: i64
+}
+%ServiceStats = &struct {
+	service: %ServiceId, provisions: i64, provisionBytes: i64, refinements: i64, refineGas: i64,
+	imports: i64, extrinsics: i64, extrinsicBytes: i64, exports: i64, accumulations: i64,
+	transfers: i64, accGas: i64
+}
+%Activity = &struct {
+	current: %Slice(%ValidatorStats), previous: %Slice(%ValidatorStats),
+	cores: %Slice(%CoreStats), services: %Slice(%ServiceStats)
+}
+
+; Decode validator counters in the tuple order from statistics.tex.
+define private ?%Slice(%ValidatorStats) @validator.stats.read(&ref %Reader ~trial, %Config %config, %Slice(%ValidatorStats) %slots) {
+	%n = &try @natural.read(~trial)
+	; Each epoch supplies an independently bounded validator sequence.
+	&if !@config.validators(%config, %n) { &ret(none) }
+	%rows = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; Publish only the live prefix after every row is complete.
+	&while icmp ult i64 ~i, %n {
+		%rows/data[~i]/blocks = &try @natural.read(~trial)
+		%rows/data[~i]/tickets = &try @natural.read(~trial)
+		%rows/data[~i]/preimages = &try @natural.read(~trial)
+		%rows/data[~i]/preimageBytes = &try @natural.read(~trial)
+		%rows/data[~i]/guarantees = &try @natural.read(~trial)
+		%rows/data[~i]/assurances = &try @natural.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	&ret %rows
+}
+
+; Stage all validator rows without exposing a partial chapter.
+define private i1 @validator.stats.stage(&ref %Writer ~stage, %Slice(%ValidatorStats) %rows) {
+	&try @natural.write(~stage, %rows/len)
+	~i: i64 = 0
+	; Counters and gas totals use the same canonical natural encoding.
+	&while icmp ult i64 ~i, %rows/len {
+		&try @natural.write(~stage, %rows/data[~i]/blocks)
+		&try @natural.write(~stage, %rows/data[~i]/tickets)
+		&try @natural.write(~stage, %rows/data[~i]/preimages)
+		&try @natural.write(~stage, %rows/data[~i]/preimageBytes)
+		&try @natural.write(~stage, %rows/data[~i]/guarantees)
+		&try @natural.write(~stage, %rows/data[~i]/assurances)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Decode core counters in the tuple order from statistics.tex.
+define private ?%Slice(%CoreStats) @core.stats.read(&ref %Reader ~trial, %Config %config, %Slice(%CoreStats) %slots) {
+	%n = zext i32 %config/cores to i64
+	%rows = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; Publish only the live prefix after every row is complete.
+	&while icmp ult i64 ~i, %n {
+		%rows/data[~i]/daLoad = &try @natural.read(~trial)
+		%rows/data[~i]/popularity = &try @natural.read(~trial)
+		%rows/data[~i]/imports = &try @natural.read(~trial)
+		%rows/data[~i]/extrinsics = &try @natural.read(~trial)
+		%rows/data[~i]/extrinsicBytes = &try @natural.read(~trial)
+		%rows/data[~i]/exports = &try @natural.read(~trial)
+		%rows/data[~i]/bundleBytes = &try @natural.read(~trial)
+		%rows/data[~i]/gas = &try @natural.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	&ret %rows
+}
+
+; Stage all core rows without exposing a partial chapter.
+define private i1 @core.stats.stage(&ref %Writer ~stage, %Slice(%CoreStats) %rows) {
+	~i: i64 = 0
+	; Counters and gas totals use the same canonical natural encoding.
+	&while icmp ult i64 ~i, %rows/len {
+		&try @natural.write(~stage, %rows/data[~i]/daLoad)
+		&try @natural.write(~stage, %rows/data[~i]/popularity)
+		&try @natural.write(~stage, %rows/data[~i]/imports)
+		&try @natural.write(~stage, %rows/data[~i]/extrinsics)
+		&try @natural.write(~stage, %rows/data[~i]/extrinsicBytes)
+		&try @natural.write(~stage, %rows/data[~i]/exports)
+		&try @natural.write(~stage, %rows/data[~i]/bundleBytes)
+		&try @natural.write(~stage, %rows/data[~i]/gas)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Decode service counters in the tuple order from statistics.tex.
+define private ?%Slice(%ServiceStats) @service.stats.read(&ref %Reader ~trial, %Slice(%ServiceStats) %slots) {
+	%n = &try @natural.read(~trial)
+	%rows = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; Publish only the live prefix after every row is complete.
+	&while icmp ult i64 ~i, %n {
+		%id = &try @service.read(~trial)
+		; Compare service identifiers numerically before reading their counters.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			; Strict order excludes duplicate service entries.
+			&if icmp ule i32 %id/value, %rows/data[%prev]/service/value { &ret(none) }
+		}
+		%rows/data[~i]/service = %id
+		%rows/data[~i]/provisions = &try @natural.read(~trial)
+		%rows/data[~i]/provisionBytes = &try @natural.read(~trial)
+		%rows/data[~i]/refinements = &try @natural.read(~trial)
+		%rows/data[~i]/refineGas = &try @natural.read(~trial)
+		%rows/data[~i]/imports = &try @natural.read(~trial)
+		%rows/data[~i]/extrinsics = &try @natural.read(~trial)
+		%rows/data[~i]/extrinsicBytes = &try @natural.read(~trial)
+		%rows/data[~i]/exports = &try @natural.read(~trial)
+		%rows/data[~i]/accumulations = &try @natural.read(~trial)
+		%rows/data[~i]/transfers = &try @natural.read(~trial)
+		%rows/data[~i]/accGas = &try @natural.read(~trial)
+		~i = add i64 ~i, 1
+	}
+	&ret %rows
+}
+
+; Stage all service rows without exposing a partial chapter.
+define private i1 @service.stats.stage(&ref %Writer ~stage, %Slice(%ServiceStats) %rows) {
+	&try @natural.write(~stage, %rows/len)
+	~i: i64 = 0
+	; Counters and gas totals use the same canonical natural encoding.
+	&while icmp ult i64 ~i, %rows/len {
+		; Every service after the first must increase the unsigned key.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try icmp ult i32 %rows/data[%prev]/service/value, %rows/data[~i]/service/value
+		}
+		&try @service.write(~stage, %rows/data[~i]/service)
+		&try @natural.write(~stage, %rows/data[~i]/provisions)
+		&try @natural.write(~stage, %rows/data[~i]/provisionBytes)
+		&try @natural.write(~stage, %rows/data[~i]/refinements)
+		&try @natural.write(~stage, %rows/data[~i]/refineGas)
+		&try @natural.write(~stage, %rows/data[~i]/imports)
+		&try @natural.write(~stage, %rows/data[~i]/extrinsics)
+		&try @natural.write(~stage, %rows/data[~i]/extrinsicBytes)
+		&try @natural.write(~stage, %rows/data[~i]/exports)
+		&try @natural.write(~stage, %rows/data[~i]/accumulations)
+		&try @natural.write(~stage, %rows/data[~i]/transfers)
+		&try @natural.write(~stage, %rows/data[~i]/accGas)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; The caller supplies four disjoint capacities. Return their populated prefixes.
+define ?%Activity @state.activity.read(&ref %Reader ~r, %Config %config, %Activity %slots) {
+	~trial: %Reader = ~r
+	~out: %Activity = zeroinitializer
+	~out/current = &try @validator.stats.read(~trial, %config, %slots/current)
+	~out/previous = &try @validator.stats.read(~trial, %config, %slots/previous)
+	~out/cores = &try @core.stats.read(~trial, %config, %slots/cores)
+	~out/services = &try @service.stats.read(~trial, %slots/services)
+	~r = ~trial
+	&ret ~out
+}
+
+; Check profile-dependent counts before staging the complete value.
+define i1 @state.activity.write(&ref %Writer ~w, %Config %config, %Activity %value, %Slice(i8) %scratch) {
+	&try @config.validators(%config, %value/current/len)
+	&try @config.validators(%config, %value/previous/len)
+	&try icmp eq i64 %value/cores/len, &(zext i32 %config/cores to i64)
+	~stage: %Writer = @writer.from(%scratch)
+	&try @validator.stats.stage(~stage, %value/current)
+	&try @validator.stats.stage(~stage, %value/previous)
+	&try @core.stats.stage(~stage, %value/cores)
+	&try @service.stats.stage(~stage, %value/services)
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
