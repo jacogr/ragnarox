@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Manual Linux x86-64-v3 experiment on the placement of prepared dispatch."""
+"""Manual Linux experiment on the placement of prepared dispatch."""
 
 import argparse
 import hashlib
@@ -21,6 +21,7 @@ import guests
 import lazy_map as maps
 import linked
 from doom_init import LLVM, symbols
+from bench_compiler import flags as target_flags
 
 ARMS = ("default", "nop", "early", "direct-next")
 ALIGN = {"padded": 1, "align16": 16, "align32": 32}
@@ -28,8 +29,10 @@ PACKING = ("default", "direct-next", "restored", "plus16")
 SLOTS = {"slot32": 32, "slot64": 64}
 PACKING_MODES = {"packing": PACKING, "slots": ("default", "direct-next", *SLOTS)}
 ENTRY = {"default": 16, "direct-next": 16, "entry32": 32, "entry64": 64}
-MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES, "entry": tuple(ENTRY)}
-FULL = (*PACKING_MODES, "entry")
+ENTRY_MODES = {"entry": ENTRY, "checked": {"default": 16, "checked32": 32}}
+MODES = {"placement": ARMS, "alignment": ("default", *ALIGN), **PACKING_MODES,
+         **{mode: tuple(arms) for mode, arms in ENTRY_MODES.items()}}
+FULL = (*PACKING_MODES, *ENTRY_MODES)
 EXCLUDED = {"thread.div.u.word", "thread.div.s.word", "thread.div.u", "thread.div.s",
             "thread.rem.u", "thread.rem.s"}
 # Read-only signatures for the emitted compare, short jump, loads and indirect jump.
@@ -375,12 +378,23 @@ def entry_source(boundary):
     return pattern.sub(lambda m: f"{m[1]}{boundary}{m[3]}" if m[2] in names else m[0], source).encode()
 
 
-def entry_builds(builds, env, out):
+def target(mode, arch):
+    """Match the native benchmark flags and restrict ARM64 to the checked comparison."""
+    # The existing placement experiments remain x86-64-v3 only.
+    if arch == "x86_64":
+        return bench.X86_TARGET, target_flags(bench.X86_TARGET), f"-C target-cpu={bench.X86_TARGET}"
+    # Native Linux ARM64 uses the compiler defaults for both languages.
+    if mode == "checked" and arch == "aarch64":
+        return "", [], ""
+    raise ValueError("unsupported dispatch target")
+
+
+def entry_builds(builds, env, out, mode):
     """Compile fresh PVM trees through the ordinary object and Cargo path."""
-    flags = maps.EXPERIMENTS["direct-next"][1]["direct-next"]
+    flags = maps.EXPERIMENTS["direct-next"][1]["direct-next"] if mode == "entry" else ()
     # Fresh roots prevent stale modules from affecting import resolution.
-    for arm, boundary in ENTRY.items():
-        # Both 16-byte controls already use the checkout.
+    for arm, boundary in ENTRY_MODES[mode].items():
+        # The 16-byte controls already use the checkout.
         if boundary == 16:
             continue
         root = Path(tempfile.mkdtemp(prefix=arm + "-", dir=out)) / "pvm"
@@ -393,18 +407,18 @@ def entry_builds(builds, env, out):
             info["interpreter"] = maps.digest(root / "interpreter.xlls")
 
 
-def entries(source, builds, out):
+def entries(source, builds, out, backend):
     """Locate private entries using an unlinked, symbol-preserving IR companion."""
     rows = {name: {} for name in sorted(set(sites()) | EXCLUDED)}
     ir, named = out / "inspect.ll", out / "inspect.o"
     # Inspect only after all ordinary object builds and links have completed.
-    for arm in ENTRY:
+    for arm in builds:
         dest = out / f"{arm}-{source}"
         compiler = builds[arm][source]["compiler"]
         args = compiler["xllc"]
         inputs = [a for a in args[2:args.index("--emit=obj")] if a != "-O3"]
         subprocess.run([args[0], "expand", *inputs, "-o", ir], check=True)
-        subprocess.run([compiler["clang"][0], "-O3", "-march=x86-64-v3", "-mtune=generic",
+        subprocess.run([compiler["clang"][0], "-O3", *backend,
                         "-Wa,-L", "-c", ir, "-o", named], check=True)
         local, code, base, vma, text = inspect_named(dest, source, named, out)
         # Inspection must leave both measured files intact before sampling.
@@ -424,19 +438,22 @@ def entries(source, builds, out):
 
 
 def schedule(arms=ARMS):
-    """Two Williams squares balance positions and every ordered pair of neighbours."""
+    """Alternate pairs or use two Williams squares for the four-arm experiments."""
+    # Reverse the two checked processes after every round.
+    if len(arms) == 2:
+        return [list(reversed(arms) if i % 2 else arms) for i in range(8)]
     return [[arms[(i + shift) % 4] for i in (0, 1, 3, 2)] for shift in range(8)]
 
 
 def validate_addresses(rows, mode):
     """Check address relationships on replay, including both sides of each NOP split."""
     # Source alignment applies to every ready caller, including multi-exit handlers.
-    if mode == "entry":
+    if mode in ENTRY_MODES:
         # Require the full Cartesian product of handlers and builds.
-        if set(rows) != set(sites()) | EXCLUDED or any(set(row) != set(ENTRY) for row in rows.values()):
+        if set(rows) != set(sites()) | EXCLUDED or any(set(row) != set(ENTRY_MODES[mode]) for row in rows.values()):
             raise ValueError("unexpected entry sites")
         # Enforce each requested minimum even when the linker gives stronger alignment.
-        for arm, boundary in ENTRY.items():
+        for arm, boundary in ENTRY_MODES[mode].items():
             addresses = {row[arm] for row in rows.values()}
             # Distinct handlers must have distinct, positive, aligned addresses.
             if len(addresses) != 82 or any(at <= 0 or at % boundary for at in addresses):
@@ -476,24 +493,24 @@ def validate_addresses(rows, mode):
                 raise ValueError(f"invalid {arm} split")
 
 
-def validate_entry_builds(builds):
-    """Check all four commands against the ordinary benchmark wrapper on both bridges."""
+def validate_entry_builds(builds, mode, backend):
+    """Check all entry commands against the ordinary benchmark wrapper on both bridges."""
     reference = builds["default"]["perf"]["compiler"]["xllc"]
     output, = [a for prev, a in zip(reference, reference[1:]) if prev == "-o"]
     folder = Path(output).parent
     # Allow replay from another checkout while requiring one common object directory.
-    if not folder.is_absolute() or folder.name != "entry" or Path(reference[0]).name != "xllc":
+    if not folder.is_absolute() or folder.name != mode or Path(reference[0]).name != "xllc":
         raise ValueError("unexpected entry build paths")
-    # Both controls use the checkout. Each candidate shares one fresh root across bridges.
-    for arm, boundary in ENTRY.items():
+    # Each candidate shares one fresh root across bridges.
+    for arm, boundary in ENTRY_MODES[mode].items():
         imports = maps.IMPORTS.copy()
-        flags = [] if arm == "default" else ["-Dpvm_direct_next"]
+        flags = ["-Dpvm_direct_next"] if mode == "entry" and arm != "default" else []
         # Accept only the requested source edit in each isolated candidate.
         if boundary != 16:
             digest = hashlib.sha256(entry_source(boundary)).hexdigest()
             root, = [a for a in builds[arm]["perf"]["compiler"]["xllc"] if a.startswith("rx-pvm=")]
             path = Path(root.removeprefix("rx-pvm="))
-            # The two candidate trees must have distinct arm-specific names.
+            # Require a fresh tree named for the candidate.
             if (not path.parent.name.startswith(arm + "-") or path.name != "pvm"
                     or any(info.get("interpreter") != digest for info in builds[arm].values())):
                 raise ValueError(f"unexpected {arm} source")
@@ -503,7 +520,7 @@ def validate_entry_builds(builds):
             libc = maps.LIBC if src == "guest" else []
             expected = [reference[0], "build", str(bench.HERE / f"{src}.xlls"), *imports, *libc,
                         "-O3", *flags, "--emit=obj", "-o", str(folder / f"{arm}-{src}.o"),
-                        "--clang-arg=-march=x86-64-v3", "--clang-arg=-mtune=generic", "--verbose"]
+                        *("--clang-arg=" + arg for arg in backend), "--verbose"]
             # Assembly evidence belongs exclusively to the other placement modes.
             if "assembly" in info or info["compiler"] != dict(builds["default"][src]["compiler"], xllc=expected):
                 raise ValueError(f"unexpected {arm} {src} compiler inputs")
@@ -515,8 +532,9 @@ def metadata(data):
     mode = data.get("mode", "placement")
     drivers = {src for src, _ in maps.DRIVERS}
     builds = data.get("builds", {})
-    if (mode not in MODES or data.get("os") != "Linux" or data.get("arch") != "x86_64"
-            or data.get("isa") != bench.X86_TARGET or data.get("rustflags") != f"-C target-cpu={bench.X86_TARGET}"
+    isa, backend, rustflags = target(mode, data.get("arch"))
+    if (mode not in MODES or data.get("os") != "Linux"
+            or data.get("isa") != isa or data.get("rustflags") != rustflags
             or data.get("pvm_fusion") is not False
             or data.get("excluded") != ([] if mode in FULL else sorted(EXCLUDED))
             or set(builds) != set(MODES[mode]) or any(set(b) != drivers for b in builds.values())
@@ -524,11 +542,11 @@ def metadata(data):
             or set(data.get("fixtures", {})) != set(guests.CASES)
             or any(not re.fullmatch("[0-9a-f]{64}", h) for h in data["fixtures"].values())):
         raise ValueError("unexpected dispatch metadata")
-    # Require four distinct measured links for each bridge and checked compiler arguments.
+    # Require distinct measured links for each bridge and checked compiler arguments.
     for src in drivers:
         validate_addresses(data["addresses"][src], mode)
         # Only the generated controls have assembly digests.
-        for key in (("object", "binary") if mode == "entry" else ("object", "binary", "assembly")):
+        for key in (("object", "binary") if mode in ENTRY_MODES else ("object", "binary", "assembly")):
             arms = MODES[mode] if key != "assembly" else [a for a in MODES[mode] if a not in ("default", "direct-next")]
             hashes = {builds[a][src].get(key, "") for a in arms}
             if len(hashes) != len(arms) or any(not re.fullmatch("[0-9a-f]{64}", h) for h in hashes):
@@ -537,20 +555,20 @@ def metadata(data):
         # Keep the checked control unfused and at the native benchmark target.
         if (any(opt.startswith("-D") for opt in args["xllc"])
                 or [x for x in args["clang"] if x.startswith(("-O", "-m"))] !=
-                ["-O3", "-march=x86-64-v3", "-mtune=generic"]):
+                ["-O3", *backend]):
             raise ValueError("unexpected default build")
     # Reconstruct the ordinary object command independently of the direct control.
-    if mode == "entry":
-        validate_entry_builds(builds)
+    if mode in ENTRY_MODES:
+        validate_entry_builds(builds, mode, backend)
     # Check the production direct-next build in every experiment that uses it.
-    if mode != "alignment":
+    if "direct-next" in MODES[mode]:
         _, variants = maps.EXPERIMENTS["direct-next"]
         maps.check_builds({a: builds[a] for a in variants}, variants, False)
     return mode
 
 
 def summary(data):
-    """Derive all six contrasts from the same eight rounds and retain paired wins."""
+    """Derive all contrasts from the same eight rounds and retain paired wins."""
     bench.validate_protocol(data)
     mode = metadata(data)
     arms = MODES[mode]
@@ -560,11 +578,14 @@ def summary(data):
         bench.validate_ordered(data[source], schedule(arms))
         if data[source]["cases"] != expected:
             raise ValueError(f"unexpected {source} workloads")
-    lines = [f"## Ragnaröx dispatch {mode}", "", f"{data['revision']} · {data['cpu']} · x86-64-v3", ""]
+    lines = [f"## Ragnaröx dispatch {mode}", "", f"{data['revision']} · {data['cpu']} · {data['isa'] or data['arch']}", ""]
     # Describe the original controls separately from the checked padding experiment.
     if mode == "placement":
         lines.append("76 guarded sites in each placement control. Direct-next covers all 82 sites.")
     # The source experiment leaves instruction selection and layout to the compiler.
+    elif mode == "checked":
+        lines.append("82 verified entries per bridge. Checked dispatch at 16 and 32 bytes, eight alternating pairs.")
+    # The earlier entry mode also includes direct dispatch.
     elif mode == "entry":
         lines.append("82 verified entries per bridge. Checked and direct-next use 16-byte alignment. "
                      "entry32 and entry64 request 32 and 64 bytes on direct-next.")
@@ -618,36 +639,37 @@ def main():
     arms = MODES[mode]
     out = bench.OUT.with_name(mode)
     # Require the same clean host and ISA as the native comparison workflow.
-    if platform.system() != "Linux" or platform.machine() != "x86_64" or bench.output("git", "status", "--porcelain"):
-        raise ValueError("expected a clean native Linux x86-64 checkout")
+    isa, backend, rustflags = target(mode, platform.machine())
+    if platform.system() != "Linux" or bench.output("git", "status", "--porcelain"):
+        raise ValueError("expected a clean native Linux checkout")
     out.mkdir(parents=True, exist_ok=True)
     # A failed run must leave no stale reports.
     for name in ("summary.md", "results.json"):
         (out / name).unlink(missing_ok=True)
     revision = bench.output("git", "rev-parse", "HEAD")
     cargo = out.parent.resolve() / "cargo-home"
-    env = dict(os.environ, XLLC="build/xllc", PVM_FUSION="0", RX_BENCH_ISA=bench.X86_TARGET, RX_BENCH_OPT="O3",
+    env = dict(os.environ, XLLC="build/xllc", PVM_FUSION="0", RX_BENCH_ISA=isa, RX_BENCH_OPT="O3",
                CARGO_HOME=str(cargo), CARGO_TARGET_DIR=str(out.resolve() / "target"),
-               RUSTFLAGS=f"-C target-cpu={bench.X86_TARGET}")
+               RUSTFLAGS=rustflags)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     _, variants = maps.EXPERIMENTS["direct-next"]
-    # All three alignment controls derive from the unfused checked build.
-    if mode == "alignment":
+    # Checked comparisons start with the ordinary unfused build alone.
+    if "direct-next" not in arms:
         variants = {"default": ()}
     builds = {arm: {src: maps.build(arm, src, ex, env, out, flags) for src, ex in maps.DRIVERS}
               for arm, flags in variants.items()}
-    # Every mode except checked jump alignment uses the normal direct-next build.
-    if mode != "alignment":
+    # Check the ordinary direct build when present.
+    if "direct-next" in arms:
         maps.check_builds(builds, variants, False)
     addresses = {}
     # Finish all source-only builds before compiling any inspection companions.
-    if mode == "entry":
-        entry_builds(builds, env, out)
+    if mode in ENTRY_MODES:
+        entry_builds(builds, env, out, mode)
     # Locate handlers separately for the two bridges.
     for src, ex in maps.DRIVERS:
         # Entry alignment needs only read-only verification of the ordinary links.
-        if mode == "entry":
-            addresses[src] = entries(src, builds, out)
+        if mode in ENTRY_MODES:
+            addresses[src] = entries(src, builds, out, backend)
             continue
         # Direct padding requires symbol spans from both ordinary builds.
         if mode in PACKING_MODES:
@@ -660,7 +682,7 @@ def main():
             builds.setdefault(arm, {})[src] = info
     folder, paths, fixtures, cases = maps.prepare_inputs(out, cargo, "default")
     data = dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, cpu=bench.cpu_model(),
-                arch=platform.machine(), os=platform.system(), isa=bench.X86_TARGET,
+                arch=platform.machine(), os=platform.system(), isa=isa,
                 compiler=bench.output(env["XLLC"], "--version"), rust=bench.output("rustc", "--version"),
                 rustflags=env["RUSTFLAGS"], pvm_fusion=False, builds=builds, addresses=addresses,
                 excluded=[] if mode in FULL else sorted(EXCLUDED),

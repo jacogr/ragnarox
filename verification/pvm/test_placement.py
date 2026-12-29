@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Check placement gates and the four-arm report without timing any code."""
+"""Check placement gates and the paired reports without timing any code."""
 
 from collections import Counter
 from itertools import permutations
@@ -88,29 +88,30 @@ class PlacementTests(unittest.TestCase):
         adjacent = Counter(pair for row in order for pair in zip(row, row[1:]))
         self.assertEqual(adjacent, dict.fromkeys(permutations(p.ARMS, 2), 2))
 
-    def evidence(self, mode):
-        """Provide four distinct builds and one checked address record per handler."""
+    def evidence(self, mode, arch="x86_64"):
+        """Provide distinct builds and one checked address record per handler."""
         builds, rows = {}, {}
+        backend = ["-march=x86-64-v3", "-mtune=generic"] if arch == "x86_64" else []
         # Give each arm a distinct identity.
         for i, arm in enumerate(p.MODES[mode], 1):
             flags = ["-Dpvm_direct_next"] if arm == "direct-next" else []
-            compiler = dict(xllc=["-O3", *flags], clang=["-O3", "-march=x86-64-v3", "-mtune=generic"], version="test")
+            compiler = dict(xllc=["-O3", *flags], clang=["-O3", *backend], version="test")
             builds[arm] = {src: dict(object=str(i) * 64, binary=str(i) * 64, assembly=str(i) * 64, compiler=compiler)
                            for src, _ in p.maps.DRIVERS}
             # Model the ordinary object path and isolated candidate roots.
-            if mode == "entry":
-                boundary = p.ENTRY[arm]
+            if mode in p.ENTRY_MODES:
+                boundary = p.ENTRY_MODES[mode][arm]
                 root = "pvm" if boundary == 16 else f"build/{arm}-test/pvm"
                 source = hashlib.sha256(p.entry_source(boundary)).hexdigest()
                 # Both drivers use the same tree and distinct object filenames.
                 for src, info in builds[arm].items():
                     del info["assembly"]
-                    opts = [] if arm == "default" else ["-Dpvm_direct_next"]
+                    opts = ["-Dpvm_direct_next"] if mode == "entry" and arm != "default" else []
                     imports = [f"rx-pvm={root}" if a == "rx-pvm=pvm" else a for a in p.maps.IMPORTS]
                     libc = p.maps.LIBC if src == "guest" else []
                     args = ["build/xllc", "build", f"verification/pvm/{src}.xlls", *imports, *libc,
-                            "-O3", *opts, "--emit=obj", "-o", f"/build/entry/{arm}-{src}.o",
-                            "--clang-arg=-march=x86-64-v3", "--clang-arg=-mtune=generic", "--verbose"]
+                            "-O3", *opts, "--emit=obj", "-o", f"/build/{mode}/{arm}-{src}.o",
+                            *("--clang-arg=" + arg for arg in backend), "--verbose"]
                     info["compiler"] = dict(compiler, xllc=args)
                     info["interpreter"] = source
         names = sorted(set(p.sites()) | p.EXCLUDED) if mode in p.FULL else p.sites()
@@ -119,8 +120,8 @@ class PlacementTests(unittest.TestCase):
             entry = 128 * i
             jump = entry + 59
             # Distribute source-aligned entries across all allowed residues.
-            if mode == "entry":
-                rows[name] = {arm: boundary * i for arm, boundary in p.ENTRY.items()}
+            if mode in p.ENTRY_MODES:
+                rows[name] = {arm: boundary * i for arm, boundary in p.ENTRY_MODES[mode].items()}
                 continue
             # Use entries offset by 16 bytes from a slot boundary.
             if mode in ("packing", "slots"):
@@ -143,7 +144,8 @@ class PlacementTests(unittest.TestCase):
                                   align16=jump + 5, align32=jump + 5,
                                   padding=dict(padded=[0, 32], align16=[5, 27], align32=[5, 27]))
         return dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test",
-                    arch="x86_64", os="Linux", isa=bench.X86_TARGET, rustflags="-C target-cpu=x86-64-v3",
+                    arch=arch, os="Linux", isa=bench.X86_TARGET if backend else "",
+                    rustflags="-C target-cpu=x86-64-v3" if backend else "",
                     pvm_fusion=False, builds=builds, excluded=[] if mode in p.FULL else sorted(p.EXCLUDED),
                     addresses=dict(perf=rows, guest=rows), fixture=p.maps.digest(bench.FIXTURE),
                     fixtures=dict.fromkeys(guests.CASES, "a" * 64))
@@ -275,14 +277,35 @@ class PlacementTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             p.metadata(data)
 
+    def test_checked(self):
+        """Keep both targets checked and unfused across eight alternating pairs."""
+        arms = p.MODES["checked"]
+        self.assertEqual(p.schedule(arms), [["default", "checked32"], ["checked32", "default"]] * 4)
+        self.check_report("checked", arms, "aarch64")
+        # Reject mixed targets, changed alignment and either opt-in define.
+        for arch in ("x86_64", "aarch64"):
+            data = self.evidence("checked", arch)
+            with self.assertRaises(ValueError):
+                p.metadata(dict(data, arch="x86_64" if arch == "aarch64" else "aarch64"))
+            row = data["addresses"]["guest"]["thread.div.s"]
+            with patch.dict(row, checked32=row["checked32"] + 16), self.assertRaises(ValueError):
+                p.metadata(data)
+            # Exercise each ordinary object command independently.
+            for arm in arms:
+                compiler = data["builds"][arm]["perf"]["compiler"]
+                # Any extra define invalidates this source-only comparison.
+                for flag in ("-Dpvm_fusion", "-Dpvm_direct_next"):
+                    with patch.dict(compiler, xllc=[*compiler["xllc"], flag]), self.assertRaises(ValueError):
+                        p.metadata(data)
+
     def test_report(self):
-        """Exercise all 704 launches and six pairwise comparisons in each mode."""
+        """Exercise every launch and comparison in each mode."""
         # All selectors must reconstruct the complete comparison.
         for mode, arms in p.MODES.items():
             with self.subTest(mode=mode):
                 self.check_report(mode, arms)
 
-    def check_report(self, mode, arms):
+    def check_report(self, mode, arms, arch="x86_64"):
         """Simulate all checked launches, including both Doom guests and warmups."""
         def sample(args, **kwargs):
             driver, mode, engine, case = args
@@ -292,18 +315,22 @@ class PlacementTests(unittest.TestCase):
             times = [1000, 2000, 99000, 99000] + [3000] * 10
             return "\n".join(f"rx,{case},{i},0,{t * scale}" for i, t in enumerate(times))
 
-        data = self.evidence(mode)
+        data = self.evidence(mode, arch)
         cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
         with patch("subprocess.check_output", side_effect=sample) as calls:
             for src, inputs in (("perf", cases), ("guest", guests.CASES)):
                 data[src] = p.maps.ordered_series(src, inputs, None, Path("test"), p.schedule(arms))
-        self.assertEqual(calls.call_count, 704)
+        self.assertEqual(calls.call_count, 352 if mode == "checked" else 704)
         text = p.summary(data)
-        self.assertEqual(text.count("Geometric mean"), 6)
-        self.assertEqual(text.count("(0/8)"), 6 * 22 * 3)
-        self.assertEqual(text.count("3.000 → 24.000 · 8.0000×"), 22)
+        contrasts = 1 if mode == "checked" else 6
+        self.assertEqual(text.count("Geometric mean"), contrasts)
+        self.assertEqual(text.count("(0/8)"), contrasts * 22 * 3)
+        self.assertEqual(text.count("3.000 → 6.000 · 2.0000×" if mode == "checked" else "3.000 → 24.000 · 8.0000×"), 22)
         # Check the totals unique to each padding experiment.
-        if mode == "entry":
+        if mode == "checked":
+            self.assertIn("default → checked32", text)
+            self.assertIn("aarch64" if arch == "aarch64" else "x86-64-v3", text)
+        elif mode == "entry":
             self.assertIn("82 verified entries per bridge", text)
             self.assertIn("entry32 → entry64", text)
         elif mode == "slots":
