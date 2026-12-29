@@ -308,6 +308,13 @@ define private ptr(%Page) @memory.miss(&ref %Memory ~ram, i64 %base, i1 %write) 
 
 ; Borrow one page for the permission check and the complete scalar transfer.
 define internal ?ptr(%Page) @memory.page(&ref %Memory ~ram, i64 %base, i1 %write) {
+	; Checked callers, including the pinned dispatch comparison, resolve misses.
+	&if %page = @memory.lookup(~ram, %base, %write, false) { &ret %page }
+	&ret(none)
+}
+
+; Share both hint checks and live permissions with probe-only callers.
+define internal ?ptr(%Page) @memory.lookup(&ref %Memory ~ram, i64 %base, i1 %write, i1 %probe) {
 	~slot: i64
 	; Prefer the latest fill for repeated accesses to one page.
 	&if icmp eq i64 ~ram/hot/base, %base {
@@ -317,6 +324,8 @@ define internal ?ptr(%Page) @memory.page(&ref %Memory ~ram, i64 %base, i1 %write
 		~slot = ~ram/other/slot
 	; Only a miss can materialize a page and replace the hints.
 	} &else {
+		; A probe leaves resolution and hint replacement to the checked handler.
+		&if %probe { &ret(none) }
 		%resolved: ptr(%Page) = call ptr @memory.miss(ptr &addr(~ram), i64 %base, i1 %write)
 		; An absent or denied page leaves the hints unchanged.
 		&if icmp eq ptr %resolved, null { &ret(none) }
@@ -405,7 +414,7 @@ define private void @memory.short(ptr(i8) %dst, ptr(&const i8) %src, i64 %n) {
 %CrossLoad = &struct { step: %Step, value: i64 }
 
 ; Assemble the two spans only after both permissions pass.
-define private %CrossLoad @memory.load.cross(&ref %Memory ~ram, i64 %address, i64 %width) noinline {
+define private %CrossLoad @memory.load.cross(&ref %Memory ~ram, i64 %address, i64 %width) {
 	~result: %CrossLoad = zeroinitializer
 	~result/step = @memory.resolve(~ram, %address, false)
 	; The caller commits a register only on success.
@@ -420,7 +429,7 @@ define private %CrossLoad @memory.load.cross(&ref %Memory ~ram, i64 %address, i6
 }
 
 ; Scatter only the low width bytes after both pages permit the store.
-define private %Step @memory.store.cross(&ref %Memory ~ram, i64 %address, i64 %width, i64 %value) noinline {
+define private %Step @memory.store.cross(&ref %Memory ~ram, i64 %address, i64 %width, i64 %value) {
 	%s = @memory.resolve(~ram, %address, true)
 	; Guest faults and panics leave every byte untouched.
 	&if icmp ne i8 %s/reason, &Reason::Continue { &ret %s }
@@ -533,7 +542,9 @@ define internal %Step @memory.load.valid(&ref %Memory ~ram, i64 %address, i64 %w
 	%offset = and i64 %address, 4095
 	; An exact page-end fit still permits one unaligned little-endian load.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
-		%cross: %CrossLoad = call %CrossLoad @memory.load.cross(ptr &addr(~ram), i64 %address, i64 %width)
+		; Only the tail experiment specializes the crossing by width.
+		&cfg(define = "pvm_dynamic_tail") { %cross: %CrossLoad = call %CrossLoad @memory.load.cross(ptr &addr(~ram), i64 %address, i64 %width) alwaysinline }
+		&cfg(define != "pvm_dynamic_tail") { %cross: %CrossLoad = call %CrossLoad @memory.load.cross(ptr &addr(~ram), i64 %address, i64 %width) noinline }
 		; Failed preflight leaves the caller's value unchanged.
 		&if icmp eq i8 %cross/step/reason, &Reason::Continue { ~out = %cross/value }
 		&ret %cross/step
@@ -583,7 +594,9 @@ define internal %Step @memory.store.valid(&ref %Memory ~ram, i64 %address, i64 %
 	%offset = and i64 %address, 4095
 	; Crossings include the wrap from the final guest page to address zero.
 	&if icmp ugt i64 %width, &(sub i64 4096, %offset) {
-		%cross = call %Step @memory.store.cross(ptr &addr(~ram), i64 %address, i64 %width, i64 %value)
+		; Only the tail experiment specializes the crossing by width.
+		&cfg(define = "pvm_dynamic_tail") { %cross = call %Step @memory.store.cross(ptr &addr(~ram), i64 %address, i64 %width, i64 %value) alwaysinline }
+		&cfg(define != "pvm_dynamic_tail") { %cross = call %Step @memory.store.cross(ptr &addr(~ram), i64 %address, i64 %width, i64 %value) noinline }
 		&ret %cross
 	}
 	%base = and i64 %address, 4294963200

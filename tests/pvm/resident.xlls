@@ -217,3 +217,38 @@
 	&try icmp eq i8 ~pages[1]/bytes[0], 2
 	&try icmp eq i8 ~pages[1]/bytes[1], 99
 }
+
+&test "prepared hit followed by a denied crossing retries only the paid store" {
+	; Load r1 through itself, store its low halfword through r2, then trap.
+	%p = &try @program.validate(&s"\00\00\05\82\11\79\21\00\15")
+	~s: ptr(%Prepared) = @resident.owner
+	@prepared.init(~s[0], %p)
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(&(@slice.from(&addr(~pages[0]), 2)))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	; Warm both hints and revoke the second page before entering the block.
+	%first = &try @memory.store(~ram, 65536, 8, 513)
+	&try icmp eq i8 %first/reason, &Reason::Continue
+	%second = &try @memory.store(~ram, 69632, 1, 99)
+	&try icmp eq i8 %second/reason, &Reason::Continue
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~m: %Machine = @machine.init(0, 1000)
+	~m/regs[1] = 65536
+	~m/regs[2] = 69631
+	%fault = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %fault/reason, &Reason::Fault
+	&try icmp eq i64 %fault/detail, 69632
+	&try icmp eq i64 %fault/pc, 2
+	&try icmp eq i1 %fault/charged, true
+	&try icmp eq i64 ~m/regs[1], 513
+	&try icmp eq i8 ~pages[0]/bytes[4095], 0
+	&try icmp eq i8 ~pages[1]/bytes[0], 99
+	; Replaying the aliased load would now access a protected low page.
+	&try @memory.map(~ram, 69632, &Access::Write)
+	%done = @prepared.run(~s[0], ~m, ~ram)
+	&try icmp eq i8 %done/reason, &Reason::Panic
+	&try icmp eq i64 ~m/gas, %fault/gas
+	&try icmp eq i8 ~pages[0]/bytes[4095], 1
+	&try icmp eq i8 ~pages[1]/bytes[0], 2
+}

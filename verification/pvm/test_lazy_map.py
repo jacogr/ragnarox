@@ -3,13 +3,35 @@
 
 """Verify the paired preparation and dispatch experiments without building a guest."""
 
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import bench
 import guests
 import lazy_map as maps
+
+
+class DispatchCompatibilityTests(unittest.TestCase):
+    def test_staged_bridges(self):
+        """Check the pinned interpreter against current modules after setup."""
+        compiler = shutil.which(os.environ.get("XLLC", "build/xllc"))
+        # Protocol-only runs can precede setup or use a shallow checkout.
+        if not compiler:
+            self.skipTest("requires xllc")
+        if subprocess.run(["git", "cat-file", "-e", maps.BEFORE_BASES], capture_output=True).returncode:
+            self.skipTest("requires dispatch-bases history")
+        Path("build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir="build") as directory:
+            _, imports = maps.dispatch_imports(Path(directory))
+            for src, _ in maps.DRIVERS:
+                extra = maps.LIBC if src == "guest" else []
+                with self.subTest(driver=src):
+                    subprocess.run([compiler, "check", bench.HERE / f"{src}.xlls", *imports, *extra], check=True)
 
 
 class ComparisonTests(unittest.TestCase):
@@ -110,10 +132,48 @@ class ComparisonTests(unittest.TestCase):
 
     def test_available_experiments(self):
         """Keep historical comparisons replayable without offering identical builds."""
-        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "direct-next", "post-rw", "dispatch-bases"))
+        self.assertEqual(maps.ACTIVE, ("map", "branch", "gas", "direct-next", "post-rw", "dispatch-bases", "dynamic-tail"))
         self.assertNotIn("Control uses", maps.summary(self.data))
         self.data["baseline"] = "directional dispatch with eager branch linking"
         self.assertIn("Control uses directional dispatch with eager branch linking.", maps.summary(self.data))
+
+    def dispatch_commands(self, root=None):
+        """Construct native commands for both drivers and both arms."""
+        for arm, flags in maps.EXPERIMENTS[self.data["experiment"]][1].items():
+            path = root if arm == "previous" else "pvm"
+            for src, info in self.data["builds"][arm].items():
+                imports = [f"rx-pvm={path}" if a == "rx-pvm=pvm" else a for a in maps.IMPORTS]
+                extra = maps.LIBC if src == "guest" else []
+                info["compiler"]["xllc"] = [
+                    "xllc", "build", f"verification/pvm/{src}.xlls", *imports, *extra, "-O3", *flags,
+                    "--emit=obj", "-o", f"/tmp/{arm}-{src}.o", "--clang-arg=-march=x86-64-v3",
+                    "--clang-arg=-mtune=generic", "--verbose",
+                ]
+                info["compiler"]["clang"] = ["clang", "-O3", "-march=x86-64-v3", "-mtune=generic"]
+
+    def test_dynamic_tail(self):
+        """Keep all 22 cases, three windows and eight pairs on the checked default."""
+        self.prepare(("default", "dynamic-tail"), ((), ("-Dpvm_dynamic_tail",)), experiment="dynamic-tail")
+        self.data.update(experiment="dynamic-tail", rustflags="-C target-cpu=x86-64-v3")
+        self.dispatch_commands()
+        text = maps.summary(self.data)
+        self.assertIn("8 process pairs", text)
+        self.assertEqual(text.count("(2.000×)"), 66)
+        self.assertEqual(len(self.calls), 352)
+        for group in ("micro", "guests"):
+            for case in self.data[group]["cases"]:
+                launches = [args[0].name.rsplit("-", 1)[0] for args in self.calls if args[-1] == case]
+                self.assertEqual(launches, ["default", "dynamic-tail", "dynamic-tail", "default"] * 4)
+        for arm, builds in self.data["builds"].items():
+            for src, info in builds.items():
+                command = info["compiler"]["xllc"]
+                with self.subTest(arm=arm, src=src), self.assertRaises(ValueError):
+                    command.insert(3, "--define=pvm_direct_next")
+                    maps.summary(self.data)
+                command.pop(3)
+        for key, value in (("arch", "arm64"), ("rustflags", ""), ("pvm_fusion", True)):
+            with self.subTest(key=key), patch.dict(self.data, {key: value}), self.assertRaises(ValueError):
+                maps.summary(self.data)
 
     def test_dispatch_sources(self):
         """Require distinct sources and eight alternating pairs on both bridges."""
@@ -121,19 +181,14 @@ class ComparisonTests(unittest.TestCase):
         root = str(bench.OUT.with_name("lazy-dispatch-bases") / "temp" / "previous-pvm")
         self.data.update(experiment="dispatch-bases", baseline=maps.BEFORE_BASES, previous_root=root,
                          interpreters=dict(previous="previous", default=maps.digest(Path("pvm/interpreter.xlls"))))
-        for arm, path in (("previous", root), ("default", "pvm")):
-            for src, info in self.data["builds"][arm].items():
-                imports = [f"rx-pvm={path}" if a == "rx-pvm=pvm" else a for a in maps.IMPORTS]
-                extra = maps.LIBC if src == "guest" else []
-                info["compiler"]["xllc"] = [
-                    "xllc", "build", f"verification/pvm/{src}.xlls", *imports, *extra, "-O3",
-                    "--emit=obj", "-o", f"/tmp/{arm}-{src}.o", "--clang-arg=-march=x86-64-v3",
-                    "--clang-arg=-mtune=generic", "--verbose",
-                ]
-                info["compiler"]["clang"] = ["clang", "-O3", "-march=x86-64-v3", "-mtune=generic"]
+        self.dispatch_commands(root)
         self.assertEqual(len(self.calls), 352)
         with patch.object(maps, "BEFORE_HASH", "previous"):
             self.assertIn("8 process pairs", maps.summary(self.data))
+            # Replay the measured revision independently of the working tree.
+            with patch.dict(self.data, revision=maps.BASES_REVISION,
+                            interpreters=dict(previous="previous", default=maps.BASES_HASH)):
+                self.assertIn("8 process pairs", maps.summary(self.data))
             self.data["interpreters"]["previous"] = self.data["interpreters"]["default"]
             with self.assertRaisesRegex(ValueError, "sources"):
                 maps.summary(self.data)

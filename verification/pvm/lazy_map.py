@@ -20,14 +20,20 @@ from bench_compiler import FUSION, flags
 from doom_init import POLKAVM
 
 # Only offer builds that differ from the current interpreter.
-ACTIVE = ("map", "branch", "gas", "direct-next", "post-rw", "dispatch-bases")
+ACTIVE = ("map", "branch", "gas", "direct-next", "post-rw", "dispatch-bases", "dynamic-tail")
 BEFORE_BASES = "a2afb12880307a75a6662924d4947e700f3260f0"
 BEFORE_HASH = "abc7b9575fb73818d079a78d672805869d60dca6daec3fef24846f90122b1425"
 # Keep the original flags for validating reports from earlier revisions.
 # Insertion order sets the control first for fixture generation and ratios.
 DIRECTIONAL = "-Dpvm_directional"
 LAZY_BRANCH = "-Dpvm_lazy_branch"
+# Retain the measured pointer comparison when the current interpreter changes.
+BASES_REVISION = "4f82d7ffa962508bb21fe3e1e9cf79f56af13496"
+BASES_HASH = "fc8a32ff5f97b6510db66d9550aa3bb7ce157a4774ffc708d9e8953c5beb1d9d"
 EXPERIMENTS = {
+    "dynamic-tail": ("dynamic memory tail dispatch", {
+        "default": (), "dynamic-tail": ("-Dpvm_dynamic_tail",),
+    }),
     "dispatch-bases": ("dispatch pointers", {"previous": (), "default": ()}),
     "map": ("offset maps", {"default": (), "lazy": ("-Dpvm_lazy_map",)}),
     "branch": ("branch linking", {"default": (), "lazy": (LAZY_BRANCH,)}),
@@ -108,19 +114,20 @@ def check_builds(builds, variants, fused):
             raise ValueError("different compiler or target")
 
 
-def check_dispatch_commands(data, previous):
-    """Only the PVM import and the object destination may vary between arms."""
+def check_dispatch_commands(data, previous=None):
+    """Allow only the selected source or define and the object destination to vary."""
     target = flags(bench.X86_TARGET) if data["arch"] == "x86_64" else []
     builds = data["builds"]
     tool = builds["default"]["perf"]["compiler"]["xllc"][0]
-    for arm, root in (("previous", previous), ("default", "pvm")):
+    for arm, defines in EXPERIMENTS[data["experiment"]][1].items():
+        root = previous if arm == "previous" else "pvm"
         imports = [f"rx-pvm={root}" if arg == "rx-pvm=pvm" else arg for arg in IMPORTS]
         for src, _ in DRIVERS:
             compiler = builds[arm][src]["compiler"]
             argv = compiler["xllc"]
             extra = LIBC if src == "guest" else []
             prefix = [tool, "build", str(bench.HERE / f"{src}.xlls"), *imports, *extra,
-                      "-O3", "--emit=obj", "-o"]
+                      "-O3", *defines, "--emit=obj", "-o"]
             suffix = [*("--clang-arg=" + arg for arg in target), "--verbose"]
             if (len(argv) != len(prefix) + 1 + len(suffix) or argv[:len(prefix)] != prefix
                     or argv[-len(suffix):] != suffix
@@ -131,8 +138,8 @@ def check_dispatch_commands(data, previous):
 
 
 def schedule(pair, experiment):
-    """Keep archived six-pair protocols and give dispatch pointers eight pairs."""
-    rounds = 8 if experiment == "dispatch-bases" else bench.ROUNDS
+    """Keep archived six-pair protocols and give both dispatch comparisons eight pairs."""
+    rounds = 8 if experiment in ("dispatch-bases", "dynamic-tail") else bench.ROUNDS
     return [list(pair), list(reversed(pair))] * (rounds // 2)
 
 
@@ -168,7 +175,7 @@ def summary(data):
     title, variants = EXPERIMENTS[experiment]
     # Archived reports predate the opt-in default and always used fusion.
     # Direct dispatch was introduced after the split and always runs unfused.
-    if experiment in ("direct-next", "dispatch-bases") and "pvm_fusion" not in data:
+    if experiment in ("direct-next", "dispatch-bases", "dynamic-tail") and "pvm_fusion" not in data:
         raise ValueError("missing dispatch fusion setting")
     fused = data.get("pvm_fusion", True)
     # Newly recorded comparisons reserve fusion for the resident store experiment.
@@ -176,7 +183,8 @@ def summary(data):
         raise ValueError("unexpected comparison fusion setting")
     check_builds(data["builds"], variants, fused)
     if experiment == "dispatch-bases":
-        expected = {"previous": BEFORE_HASH, "default": digest(Path("pvm/interpreter.xlls"))}
+        current = BASES_HASH if data["revision"] == BASES_REVISION else digest(Path("pvm/interpreter.xlls"))
+        expected = {"previous": BEFORE_HASH, "default": current}
         if (data.get("baseline") != BEFORE_BASES or data.get("interpreters") != expected
                 or expected["previous"] == expected["default"]):
             raise ValueError("unexpected dispatch sources")
@@ -184,6 +192,10 @@ def summary(data):
         if previous.name != "previous-pvm" or previous.parent.parent != bench.OUT.with_name("lazy-dispatch-bases"):
             raise ValueError("unexpected control root")
         check_dispatch_commands(data, previous)
+    elif experiment == "dynamic-tail":
+        if data["arch"] != "x86_64" or data.get("rustflags") != f"-C target-cpu={bench.X86_TARGET}":
+            raise ValueError("unexpected dynamic tail target")
+        check_dispatch_commands(data)
     pair = tuple(variants)
     control, candidate = pair
     micro = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
@@ -247,6 +259,9 @@ def main():
         raise ValueError("expected a clean checkout")
     revision = bench.output("git", "rev-parse", "HEAD")
     arch = platform.machine()
+    # Run the tail comparison only on its native measurement host.
+    if experiment == "dynamic-tail" and (arch != "x86_64" or platform.system() != "Linux"):
+        raise ValueError("dynamic tail comparison requires native x86-64 Linux")
     isa = bench.X86_TARGET if arch == "x86_64" else ""
     cargo = out.parent.resolve() / "cargo-home"
     # The resident store handler requires the parent flag on both arms.

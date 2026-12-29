@@ -433,6 +433,7 @@ branch candidate changes eager branch linking.
 | Experiment | Control | Candidate |
 | --- | --- | --- |
 | `dispatch-bases` | Interpreter from `a2afb12` | Default |
+| `dynamic-tail` | Default | `-Dpvm_dynamic_tail` |
 | `map` (default input) | Default | `-Dpvm_lazy_map` |
 | `branch` | Default | `-Dpvm_lazy_branch` |
 | `gas` | Default | `-Dpvm_gas_push` |
@@ -465,13 +466,20 @@ same current libraries, fixtures and drivers without extra defines.
 The report records both source hashes and eight alternating pairs per
 case. Replay with `lazy_map.summary(data)` at the measured revision.
 
+Use `--experiment dynamic-tail` on native x86-64 Linux to compare the
+checked default with dynamic scalar page probes, tail retries and inlined
+crossing helpers. Both drivers use the same source tree with fusion and
+direct-next disabled. Only the candidate defines `pvm_dynamic_tail`.
+Retain all eight pairs for each workload, including the first call.
+
 Earlier comparisons remain available through `lazy_map.summary(data)`.
 Only options that change the current interpreter appear in the runner.
 Use the measured revision for earlier benchmark schemas.
 
 The control generates checked guest fixtures once. For each of the 22
 workloads, it launches the two variants in adjacent independent processes
-and alternates their order across six rounds (eight for `dispatch-bases`).
+and alternates their order across six rounds (eight for `dispatch-bases`
+and `dynamic-tail`).
 Each process uses the same
 14 checked calls and three windows as the ordinary benchmark. Each ratio
 divides the candidate median by the control median before rounding. The
