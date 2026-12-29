@@ -474,8 +474,8 @@ hashes. Replay it with `lazy_map.summary(data)` at the recorded revision.
 ## Dispatch placement
 
 Run **Compare PVM dispatch placement** manually on master for native Linux
-x86-64-v3. The `checked` mode also runs on native Linux ARM64. It compares
-two builds. The other five modes compare four. All use `-O3` with fusion off.
+x86-64-v3. The `checked` and `checked64` modes also run on native Linux ARM64.
+Each compares two builds. The other five modes compare four. All use `-O3` with fusion off.
 The default `placement` mode compares the following arms.
 
 | Arm | Change from default |
@@ -532,7 +532,7 @@ Compare with `padded` for the effect of shifting the jump and executing
 the leading NOPs. Compare with `default` for the overall effect including
 code growth. The `pvm-alignment` artifact records each site's addresses
 and padding split in `results.json` and totals in `summary.md`. Replay
-checks the target, build identities, layout and schedule in all six modes.
+checks the target, build identities, layout and schedule in all seven modes.
 
 ### Direct handler packing
 
@@ -597,15 +597,17 @@ windows as the other modes.
 
 ### Checked entry alignment
 
-Select `checked` to compare ordinary checked dispatch at 16 bytes
-(`default`) and 32 bytes (`checked32`). Both builds keep the length check
+Compare ordinary checked dispatch at 16 bytes (`default`) with 32 bytes
+(`checked32`) in mode `checked` or 64 bytes (`checked64`) in mode `checked64`.
+Both builds in each pair keep the length check
 and leave direct-next and fusion disabled. The candidate changes the same
 82 source declarations in an isolated PVM copy. Both use the ordinary
 object and Cargo path and the read-only linked entry checks described above.
 
 Each of the 22 workloads runs eight fresh process pairs. The default runs
 first in odd rounds and second in even rounds, for 352 processes per host.
-Each window reports the checked32/default median ratio and paired wins.
-The workflow saves separate `pvm-checked` artifacts for x86-64-v3 and ARM64.
+Each window reports the candidate/default median ratio and paired wins.
+The workflow saves separate `pvm-checked` or `pvm-checked64` artifacts for x86-64-v3 and ARM64.
 ARM64 uses the native toolchains' default targets. To run on either Linux
-host after setup, use `python3 verification/pvm/placement.py --mode checked`.
+host after setup, use `python3 verification/pvm/placement.py --mode checked`
+or `python3 verification/pvm/placement.py --mode checked64`.
