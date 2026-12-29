@@ -44,6 +44,28 @@ class PlacementTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     p.control(bad, ["thread.sum"], early)
 
+        split = p.control(asm, ["thread.sum"], padding={"thread.sum": 5})
+        self.assertIn("jbe .LBB2_1", split)
+        self.assertIn("movq (%rax,%rsi,8), %rax\n\t.nops 5, 9\n jmpq *%rax", split)
+        self.assertIn(".nops 27, 9\n.LBB2_1:", split)
+
+    def test_checked_windows(self):
+        """Keep the short branch over both loads, the jump and exactly 32 NOP bytes."""
+        reference = b"prefix" + p.padded(0) + b"suffix"
+        # Check every possible split including already aligned sites.
+        for before in range(32):
+            actual = b"prefix" + p.padded(before) + b"suffix"
+            self.assertEqual(len(actual), len(reference))
+            self.assertEqual(actual[6:26], p.GUARD[:-1] + b"\x2d" + p.TAIL[:-2])
+            self.assertEqual(actual[26 + before:28 + before], b"\xff\xe0")
+            p.verify(reference, actual, [6], "align32", padding={6: before})
+        # Reject changes to neighbours, guard, loads, both NOP runs and jump.
+        for at in (0, 14, 15, 22, 26, 57, 59, 60):
+            changed = bytearray(actual)
+            changed[at] ^= 1
+            with self.assertRaises(ValueError):
+                p.verify(reference, changed, [6], "align32", padding={6: 31})
+
     def test_bytes(self):
         """Require the exact guard width, tail location and unchanged surrounding text."""
         def code(arm):
@@ -65,26 +87,83 @@ class PlacementTests(unittest.TestCase):
         adjacent = Counter(pair for row in order for pair in zip(row, row[1:]))
         self.assertEqual(adjacent, dict.fromkeys(permutations(p.ARMS, 2), 2))
 
+    def evidence(self, mode):
+        """Provide four distinct builds and one checked address record per handler."""
+        builds, rows = {}, {}
+        # Give each arm a distinct identity.
+        for i, arm in enumerate(p.MODES[mode], 1):
+            flags = ["-Dpvm_direct_next"] if arm == "direct-next" else []
+            compiler = dict(xllc=["-O3", *flags], clang=["-O3", "-march=x86-64-v3", "-mtune=generic"], version="test")
+            builds[arm] = {src: dict(object=str(i) * 64, binary=str(i) * 64, assembly=str(i) * 64, compiler=compiler)
+                           for src, _ in p.maps.DRIVERS}
+        # Keep the same guard offset for every synthetic function.
+        for i, name in enumerate(p.sites(), 1):
+            entry = 128 * i
+            jump = entry + 59
+            if mode == "placement":
+                rows[name] = dict(entry=entry, default=jump, nop=jump, early=jump - 9)
+            else:
+                rows[name] = dict(entry=entry, default_entry=entry - 32, default=jump - 32,
+                                  guard=entry + 39, loads=[entry + 48, entry + 55], padded=jump,
+                                  align16=jump + 5, align32=jump + 5,
+                                  padding=dict(padded=[0, 32], align16=[5, 27], align32=[5, 27]))
+        return dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test",
+                    arch="x86_64", os="Linux", isa=bench.X86_TARGET, rustflags="-C target-cpu=x86-64-v3",
+                    pvm_fusion=False, builds=builds, excluded=sorted(p.EXCLUDED),
+                    addresses=dict(perf=rows, guest=rows), fixture=p.maps.digest(bench.FIXTURE),
+                    fixtures=dict.fromkeys(guests.CASES, "a" * 64))
+
+    def test_metadata(self):
+        """Keep legacy replay and reject stale identities or inconsistent alignment."""
+        legacy = self.evidence("placement")
+        del legacy["mode"]
+        self.assertEqual(p.metadata(legacy), "placement")
+        data = self.evidence("alignment")
+        # Reports cannot silently change the target or omit a build.
+        for key, bad in (("arch", "arm64"), ("pvm_fusion", True), ("builds", {}), ("addresses", {})):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                p.metadata({**data, key: bad})
+        row = data["addresses"]["guest"]["thread.sum"]
+        # Moving any address by one byte must invalidate the link evidence.
+        for key in ("entry", "guard", "padded", "align16", "align32"):
+            with patch.dict(row, {key: row[key] + 1}), self.assertRaises(ValueError):
+                p.metadata(data)
+        with patch.dict(row["padding"], align16=[5, 28]), self.assertRaises(ValueError):
+            p.metadata(data)
+        data["builds"]["padded"]["perf"] = data["builds"]["default"]["perf"]
+        with self.assertRaises(ValueError):
+            p.metadata(data)
+
     def test_report(self):
+        """Exercise all 704 launches and six pairwise comparisons in each mode."""
+        # Both selectors must reconstruct the complete comparison.
+        for mode, arms in p.MODES.items():
+            with self.subTest(mode=mode):
+                self.check_report(mode, arms)
+
+    def check_report(self, mode, arms):
         """Simulate all checked launches, including both Doom guests and warmups."""
         def sample(args, **kwargs):
             driver, mode, engine, case = args
             self.assertEqual((mode, engine), ("sample", "rx"))
             arm = driver.name.rsplit("-", 1)[0]
-            scale = 2 ** p.ARMS.index(arm)
+            scale = 2 ** arms.index(arm)
             times = [1000, 2000, 99000, 99000] + [3000] * 10
             return "\n".join(f"rx,{case},{i},0,{t * scale}" for i, t in enumerate(times))
 
-        data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test")
+        data = self.evidence(mode)
         cases = [s.split()[0] for s in bench.FIXTURE.read_text().splitlines() if not s.startswith("#")]
         with patch("subprocess.check_output", side_effect=sample) as calls:
             for src, inputs in (("perf", cases), ("guest", guests.CASES)):
-                data[src] = p.maps.ordered_series(src, inputs, None, Path("test"), p.schedule())
+                data[src] = p.maps.ordered_series(src, inputs, None, Path("test"), p.schedule(arms))
         self.assertEqual(calls.call_count, 704)
         text = p.summary(data)
         self.assertEqual(text.count("Geometric mean"), 6)
         self.assertEqual(text.count("(0/8)"), 6 * 22 * 3)
         self.assertEqual(text.count("3.000 → 24.000 · 8.0000×"), 22)
+        if mode == "alignment":
+            self.assertIn("| perf | align16 | 380 | 2052 | 0 |", text)
+            self.assertIn("padded → align32", text)
         data["guest"]["order"][1].reverse()
         with self.assertRaises(ValueError):
             p.summary(data)
