@@ -1,0 +1,138 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 header.tex lines 65–74, serialization.tex lines 180–200.
+&import <lib:reader> { %Reader }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @bool.read, @bool.write, @tag.read, @tag.write }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:primitive> { %Hash, %TimeSlot, @hash.read, @hash.write, @slot.read, @slot.write }
+&import <rx-types:keys> { %BandersnatchSignature, @bander.signature.read, @bander.signature.write }
+
+; Empty keys and winners denote absent markers. Present forms are nonempty.
+%EpochMark = &struct { entropy: %Hash, tickets: %Hash, keys: %Bytes }
+%UnsignedHeader = &struct {
+	parent: %Hash, state: %Hash, extrinsic: %Hash, slot: %TimeSlot,
+	epoch: %EpochMark, winners: %Bytes, author: i64,
+	vrf: %BandersnatchSignature, offenders: %Bytes
+}
+%Header = &struct { unsigned: %UnsignedHeader, seal: %BandersnatchSignature }
+
+; A present epoch mark counts pairs of Bandersnatch and Ed25519 keys.
+define private ?%EpochMark @epoch.mark.read(&ref %Reader ~trial, %Config %config) {
+	~mark: %EpochMark = zeroinitializer
+	%present = &try @bool.read(~trial)
+	; An absent marker consumes only its discriminator.
+	&if %present {
+		~mark/entropy = &try @hash.read(~trial)
+		~mark/tickets = &try @hash.read(~trial)
+		%count = &try @tag.read(~trial, &(mul i64 &(zext i32 %config/cores to i64), 3))
+		; Only validator triples are valid. The u32 core bound keeps scaling safe.
+		&if !@config.validators(%config, %count) { &ret(none) }
+		~mark/keys = &try @bytes.read.fixed(~trial, &(mul i64 %count, 64))
+	}
+	&ret ~mark
+}
+
+; The signature preimage ends immediately after the offenders.
+define ?%UnsignedHeader @header.unsigned.read(&ref %Reader ~r, %Config %config) {
+	~trial: %Reader = ~r
+	~h: %UnsignedHeader = zeroinitializer
+	~h/parent = &try @hash.read(~trial)
+	~h/state = &try @hash.read(~trial)
+	~h/extrinsic = &try @hash.read(~trial)
+	~h/slot = &try @slot.read(~trial)
+	~h/epoch = &try @epoch.mark.read(~trial, %config)
+	%winners = &try @bool.read(~trial)
+	; Winners have a profile-defined length and no separate count.
+	&if %winners {
+		; A zero epoch would be indistinguishable from an absent view.
+		&if icmp eq i32 %config/epoch, 0 { &ret(none) }
+		%length = mul i64 &(zext i32 %config/epoch to i64), 33
+		~h/winners = &try @bytes.read.fixed(~trial, %length)
+	}
+	~h/author = &try @fixed.read(~trial, 2)
+	~h/vrf = &try @bander.signature.read(~trial)
+	; At most sixteen culprits plus sixteen faults (judgments.tex lines 166–172).
+	%count = &try @tag.read(~trial, 32)
+	~h/offenders = &try @bytes.read.fixed(~trial, &(mul i64 %count, 32))
+	~r = ~trial
+	&ret ~h
+}
+
+; The seal is mandatory for a signed header.
+define ?%Header @header.read(&ref %Reader ~r, %Config %config) {
+	~trial: %Reader = ~r
+	~h: %Header = zeroinitializer
+	~h/unsigned = &try @header.unsigned.read(~trial, %config)
+	~h/seal = &try @bander.signature.read(~trial)
+	~r = ~trial
+	&ret ~h
+}
+
+; Append to a disposable writer for both the signing preimage and full header.
+define private i1 @header.unsigned.stage(&ref %Writer ~stage, %Config %config, %UnsignedHeader %h) {
+	&try @hash.write(~stage, %h/parent)
+	&try @hash.write(~stage, %h/state)
+	&try @hash.write(~stage, %h/extrinsic)
+	&try @slot.write(~stage, %h/slot)
+	%epoch = icmp ne i64 %h/epoch/keys/len, 0
+	&try @bool.write(~stage, %epoch)
+	; A present marker must contain whole key pairs.
+	&if %epoch {
+		&try icmp eq i64 &(urem i64 %h/epoch/keys/len, 64), 0
+		%count = udiv i64 %h/epoch/keys/len, 64
+		&try @config.validators(%config, %count)
+		&try @hash.write(~stage, %h/epoch/entropy)
+		&try @hash.write(~stage, %h/epoch/tickets)
+		&try @tag.write(~stage, &(mul i64 &(zext i32 %config/cores to i64), 3), %count)
+		&try @bytes.write.fixed(~stage, %h/epoch/keys/len, %h/epoch/keys)
+	; Never silently discard randomness from an incomplete marker.
+	} &else {
+		&try icmp eq i64 %h/epoch/entropy/bytes/len, 0
+		&try icmp eq i64 %h/epoch/tickets/bytes/len, 0
+	}
+	%winners = icmp ne i64 %h/winners/len, 0
+	&try @bool.write(~stage, %winners)
+	; Fixed-size winners are encoded as a flat run of stored tickets.
+	&if %winners {
+		%length = mul i64 &(zext i32 %config/epoch to i64), 33
+		&try @bytes.write.fixed(~stage, %length, %h/winners)
+	}
+	&try @fixed.write(~stage, 2, %h/author)
+	&try @bander.signature.write(~stage, %h/vrf)
+	&try icmp eq i64 &(urem i64 %h/offenders/len, 32), 0
+	&try @tag.write(~stage, 32, &(udiv i64 %h/offenders/len, 32))
+	&ret @bytes.write.fixed(~stage, %h/offenders/len, %h/offenders)
+}
+
+; Compose directly into block staging storage, discarding partial data on failure.
+define i1 @header.stage(&ref %Writer ~stage, %Config %config, %Header %h) {
+	&try @header.unsigned.stage(~stage, %config, %h/unsigned)
+	&ret @bander.signature.write(~stage, %h/seal)
+}
+
+; Keep caller scratch disjoint from all input views and destination bytes.
+define private i1 @header.commit(&ref %Writer ~w, %Config %config, %UnsignedHeader %h, %Bytes %seal, i1 %signed, %Slice(i8) %scratch) {
+	~stage: %Writer = @writer.from(%scratch)
+	%room = @writer.remaining(~w)
+	; Bound staging by actual output capacity.
+	&if icmp ult i64 %room, %scratch/len { ~stage/bytes/len = %room }
+	&try @header.unsigned.stage(~stage, %config, %h)
+	; Signed headers must include the complete seal.
+	&if %signed { &try @bytes.write.fixed(~stage, 96, %seal) }
+	&ret @bytes.write.fixed(~w, ~stage/pos, &(@slice.from<&const i8>(%scratch/data, ~stage/pos)))
+}
+
+; Emit exactly the signing preimage.
+define i1 @header.unsigned.write(&ref %Writer ~w, %Config %config, %UnsignedHeader %h, %Slice(i8) %scratch) {
+	&ret @header.commit(~w, %config, %h, &s"", false, %scratch)
+}
+
+; Commit the seal together with the complete unsigned prefix.
+define i1 @header.write(&ref %Writer ~w, %Config %config, %Header %h, %Slice(i8) %scratch) {
+	&ret @header.commit(~w, %config, %h/unsigned, %h/seal/bytes, true, %scratch)
+}
