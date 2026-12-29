@@ -767,10 +767,16 @@ An interior PC, invalid ordinal or malformed address panics at the source.
 A full arena leaves a legal destination unpaid so checked execution can
 continue there.
 
-Each continuing handler
-dispatches its successor through an LLVM `musttail` call. Both sides of
-the transfer have the same signature. The stack stays bounded even if the compiler keeps the helper
-out of line. At `-O3` the helper can inline, giving each handler its own
+Each continuing handler dispatches its successor through an LLVM
+`musttail` call. Both sides pass the invocation frame, slot index and
+the base pointers of the operand and handler arrays. These arrays stay
+in the same owner throughout dispatch. A branch can replace its own
+operands and handler and retry the same index, so dispatch reads the
+current slot on each lookup. The published length stays in the frame
+and reflects newly prepared blocks.
+
+The stack stays bounded even if the compiler keeps the helper out of line.
+At `-O3` the helper can inline, giving each handler its own
 indirect branch. An interrupt still returns to the invocation loop.
 An unpublished destination is a byte PC and must go through ordinary
 entry before another handler can run.
