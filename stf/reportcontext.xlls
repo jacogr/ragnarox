@@ -1,0 +1,259 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex, Contextual Validity of Reports.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { %Hash, %TimeSlot, %ServiceId }
+&import <rx-types:header> { %Header, @header.read }
+&import <rx-types:context> { %Context }
+&import <rx-types:statehistory> { %RecentHistory }
+&import <rx-types:stateauth> { %AuthPool }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:statework> { %ReadySlot, %Assignment }
+&import <rx-types:guarantee> { %Guarantee }
+
+%ReportAccount = &struct { id: %ServiceId, account: %ServiceAccount }
+%ReportAncestor = &struct { slot: %TimeSlot, header: %Hash, state: %Hash }
+%ReportContext = &struct {
+	history: %RecentHistory, retained: %Slice(%ReportAncestor), horizon: i32,
+	prior: %Slice(%Assignment), ready: %Slice(%ReadySlot), accumulated: %Slice(%Bytes),
+	pools: %Slice(%AuthPool), accounts: %Slice(%ReportAccount)
+}
+
+; Project a retained chain edge. Borrow the hash and prior state root from
+; the child, which may be the current block. The input is one signed header.
+define ?%ReportAncestor @reports.ancestor(%Config %cfg, %Bytes %wire, %Header %child) {
+	~r: %Reader = @reader.from(%wire)
+	%h = &try @header.read(~r, %cfg)
+	; The digest covers exactly the header, never any following extrinsics.
+	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	; Require forward progress even for retained headers spanning slot gaps.
+	&if icmp uge i32 %h/unsigned/slot/value, %child/unsigned/slot/value { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(%wire, ~digest)
+	; The child must reference the actual hash of the supplied parent.
+	&if !@str.equal(@slice.from<&const i8>(&addr(~digest[0]), 32), %child/unsigned/parent/bytes) { &ret(none) }
+	; Caller-built children may carry malformed state roots.
+	&if icmp ne i64 %child/unsigned/state/bytes/len, 32 { &ret(none) }
+	~link: %ReportAncestor
+	~link/slot = %h/unsigned/slot
+	~link/header = %child/unsigned/parent
+	~link/state = %child/unsigned/state
+	&ret ~link
+}
+
+; Match all four fields in one parent-corrected history record.
+define private i1 @anchored(%RecentHistory %history, %Context %x) {
+	~i: i64 = 0
+	; A matching hash determines the only candidate in a valid history.
+	&while icmp ult i64 ~i, %history/blocks/len {
+		%b = %history/blocks/data[~i]
+		; Compare the anchor slot, post-state and accumulation superpeak together.
+		&if @str.equal(%b/header/bytes, %x/anchor/bytes) {
+			&try icmp eq i32 %b/slot/value, %x/time/value
+			&try @str.equal(%b/state/bytes, %x/state/bytes)
+			&ret @str.equal(%b/superpeak/bytes, %x/output/bytes)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Lookup anchorage needs a retained edge even beyond recent history.
+define private i1 @retained(%ReportContext %state, %TimeSlot %slot, %Context %x) {
+	&try icmp ult i32 %x/lookupTime/value, %slot/value
+	&try icmp ule i32 &(sub i32 %slot/value, %x/lookupTime/value), %state/horizon
+	~i: i64 = 0
+	; Age alone cannot attest the lookup post-state.
+	&while icmp ult i64 ~i, %state/retained/len {
+		%link = %state/retained/data[~i]
+		; The parent hash locates the associated child state commitment.
+		&if @str.equal(%link/header/bytes, %x/lookup/bytes) {
+			&try icmp eq i32 %link/slot/value, %x/lookupTime/value
+			&ret @str.equal(%link/state/bytes, %x/lookupState/bytes)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Packed lists use a stride of 32 for sets or 64 for package-root pairs.
+define private ?%Bytes @find.entry(%Bytes %entries, i64 %stride, %Bytes %key) {
+	~i: i64 = 0
+	; A complete slice is required before comparing the key prefix.
+	&while icmp ult i64 ~i, %entries/len {
+		%entry = &try @slice.sub(%entries, ~i, %stride)
+		%prefix = &try @slice.sub(%entry, 0, 32)
+		; Return the whole record for segment root validation.
+		&if @str.equal(%prefix, %key) { &ret %entry }
+		~i = add i64 ~i, %stride
+	}
+	&ret(none)
+}
+
+; The prior pipeline still reserves packages removed during this block.
+define private i1 @fresh(%ReportContext %state, %Bytes %key) {
+	~i: i64 = 0
+	; Search all recent package maps before their oldest entry expires.
+	&while icmp ult i64 ~i, %state/history/blocks/len {
+		%pairs = %state/history/blocks/data[~i]/packages
+		&try icmp eq i64 &(urem i64 %pairs/len, 64), 0
+		; An old package cannot be resubmitted with a different segment root.
+		&if %recent = @find.entry(%pairs, 64, %key) { &ret false }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Use prior C(10) even for a newly vacant core.
+	&while icmp ult i64 ~i, %state/prior/len {
+		; Ignore absent assignment payloads.
+		&if %state/prior/data[~i]/present {
+			%old = %state/prior/data[~i]/guarantee/report/availability/package/bytes
+			&try icmp eq i64 %old/len, 32
+			; The prior guarantee reserves this package independently of its core.
+			&if @str.equal(%old, %key) { &ret false }
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each epoch position contributes both a ready queue and accumulated set.
+	&while icmp ult i64 ~i, %state/ready/len {
+		%done = %state/accumulated/data[~i]
+		&try icmp eq i64 &(urem i64 %done/len, 32), 0
+		; Accumulated hashes remain reserved until their slot expires.
+		&if %past = @find.entry(%done, 32, %key) { &ret false }
+		%row = %state/ready/data[~i]
+		~j: i64 = 0
+		; Only the queued package itself contributes to the freshness set.
+		&while icmp ult i64 ~j, %row/len {
+			%package = %row/data[~j]/report/availability/package/bytes
+			&try icmp eq i64 %package/len, 32
+			; Pending dependencies do not release this package.
+			&if @str.equal(%package, %key) { &ret false }
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Match the entire batch, including references to later and mutually
+; dependent reports. Accumulated and ready packages cannot satisfy lookups.
+define private ?%Bytes @segment.root(%RecentHistory %history, %Slice(%Guarantee) %items, %Bytes %key) {
+	~i: i64 = 0
+	; Incoming packages are distinct from each other and recent packages.
+	&while icmp ult i64 ~i, %items/len {
+		%spec = %items/data[~i]/report/availability
+		; The segment root is distinct from the erasure root.
+		&if @str.equal(%spec/package/bytes, %key) { &ret %spec/root/bytes }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each recent history entry contains packed package and root pairs.
+	&while icmp ult i64 ~i, %history/blocks/len {
+		; Select the second half of a matching entry.
+		&if %entry = @find.entry(%history/blocks/data[~i]/packages, 64, %key) {
+			&ret &try @slice.sub(%entry, 32, 32)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Prerequisites need membership. Segment lookups also bind the supplied root.
+define private i1 @dependencies(%RecentHistory %history, %Slice(%Guarantee) %items, %Bytes %entries, i64 %stride) {
+	~i: i64 = 0
+	; Check complete records even for caller-built slices.
+	&while icmp ult i64 ~i, %entries/len {
+		%entry = &try(success) @slice.sub(%entries, ~i, %stride)
+		%key = &try(success) @slice.sub(%entry, 0, 32)
+		%root = &try(success) @segment.root(%history, %items, %key)
+		; Only the lookup dictionary includes the expected segment root.
+		&if icmp eq i64 %stride, 64 {
+			%expected = &try(success) @slice.sub(%entry, 32, 32)
+			&try @str.equal(%root, %expected)
+		}
+		~i = add i64 ~i, %stride
+	}
+	&ret true
+}
+
+; Resolve a referenced prior service in the ordered account projection.
+define private ?%ServiceAccount @account.for(%Slice(%ReportAccount) %accounts, %ServiceId %service) {
+	~lo: i64 = 0
+	~hi: i64 = %accounts/len
+	; Narrow the half-open interval without forming a successor service id.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		%id = %accounts/data[%mid]/id/value
+		; Equality selects exactly one prior service.
+		&if icmp eq i32 %id, %service/value { &ret %accounts/data[%mid]/account }
+		; Smaller keys exclude the entire lower half.
+		&if icmp ult i32 %id, %service/value {
+			~lo = add i64 %mid, 1
+		; Larger keys exclude the entire upper half.
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret(none)
+}
+
+; Apply to a checked report batch with corrected history, prior state and
+; separate post-assurance vacancies. Authorization pools remain read-only.
+define i1 @reports.context(%Config %cfg, %TimeSlot %slot, %ReportContext %state,
+		%Slice(%Assignment) %vacancies, %Slice(%Guarantee) %items) {
+	%cores = zext i32 %cfg/cores to i64
+	%epoch = zext i32 %cfg/epoch to i64
+	&try icmp eq i64 %state/prior/len, %cores
+	&try icmp eq i64 %vacancies/len, %cores
+	&try icmp eq i64 %state/pools/len, %cores
+	&try icmp eq i64 %state/ready/len, %epoch
+	&try icmp eq i64 %state/accumulated/len, %epoch
+	&try icmp ule i64 %state/history/blocks/len, 8
+	~i: i64 = 1
+	; Binary search requires strictly increasing service identifiers.
+	&while icmp ult i64 ~i, %state/accounts/len {
+		%prev = sub i64 ~i, 1
+		&try icmp ult i32 %state/accounts/data[%prev]/id/value, %state/accounts/data[~i]/id/value
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Report structure, aggregate limits and core order belong to credentials.
+	&while icmp ult i64 ~i, %items/len {
+		%report = %items/data[~i]/report
+		%core = %report/core/value
+		&try icmp ult i64 %core, %cores
+		&try !%vacancies/data[%core]/present
+		%pool = %state/pools/data[%core]/hashes
+		&try icmp eq i64 &(urem i64 %pool/len, 32), 0
+		&try icmp ule i64 %pool/len, 256
+		%allowed = &try(success) @find.entry(%pool, 32, %report/authorizer/bytes)
+		&try @anchored(%state/history, %report/context)
+		&try @retained(%state, %slot, %report/context)
+		%key = %report/availability/package/bytes
+		&try @fresh(%state, %key)
+		~j: i64 = 0
+		; Different cores cannot publish the same package in this batch.
+		&while icmp ult i64 ~j, ~i {
+			&try !@str.equal(%key, %items/data[~j]/report/availability/package/bytes)
+			~j = add i64 ~j, 1
+		}
+		&try @dependencies(%state/history, %items, %report/context/prerequisites, 32)
+		&try @dependencies(%state/history, %items, %report/lookup, 64)
+		~j = 0
+		; Every digest uses the prior code and individual service minimum.
+		&while icmp ult i64 ~j, %report/digests/len {
+			%d = %report/digests/data[~j]
+			%account = &try(success) @account.for(%state/accounts, %d/service)
+			&try @str.equal(%d/code/bytes, %account/code/bytes)
+			&try icmp uge i64 %d/limit, %account/minAccGas
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
