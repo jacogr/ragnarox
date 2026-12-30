@@ -20,6 +20,9 @@ endif
 ifneq ($(wildcard trie),)
 IMPORTS += -I rx-trie=trie
 endif
+ifneq ($(wildcard stf),)
+IMPORTS += -I rx-stf=stf
+endif
 ifneq ($(wildcard pvm),)
 IMPORTS += -I rx-pvm=pvm
 endif

@@ -1,0 +1,85 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 recent_history.tex, parent correction and finalization.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:config> { %Config }
+&import <rx-types:context> { @pairs.ordered }
+&import <rx-types:statehistory> { %RecentBlock, %RecentHistory }
+&import <rx-merkle:node> { %Digest }
+&import <rx-merkle:mmr> { %Peak, @mmr.append, @mmr.superpeak }
+&import <rx-hash:keccak> { @keccak.256 }
+
+%HistoryStore = &struct {
+	blocks: %Slice(%RecentBlock), peaks: %Slice(%Peak), zero: %Digest, superpeak: %Digest
+}
+
+; Copy the block descriptors for accumulation and share the unchanged belt.
+define ?%RecentHistory @history.correct(%RecentHistory %prior, %Hash %parent, %Slice(%RecentBlock) %slots) {
+	; A malformed hash cannot replace the last placeholder.
+	&if icmp ne i64 %parent/bytes/len, 32 { &ret(none) }
+	; The two profiles share the eight-record history bound.
+	&if icmp ugt i64 %prior/blocks/len, 8 { &ret(none) }
+	~view: %RecentHistory = %prior
+	~view/blocks = &try @slice.sub(%slots, 0, %prior/blocks/len)
+	~i: i64 = 0
+	; Leave all original descriptors intact, including the newest one.
+	&while icmp ult i64 ~i, %prior/blocks/len {
+		%slots/data[~i] = %prior/blocks/data[~i]
+		~i = add i64 ~i, 1
+	}
+	; Genesis has no parent record to correct.
+	&if icmp ne i64 %prior/blocks/len, 0 {
+		%last = sub i64 %prior/blocks/len, 1
+		%slots/data[%last]/state = %parent
+	}
+	&ret ~view
+}
+
+; Append an already computed accumulation root to a copy of the prior belt.
+define ?%RecentHistory @history.finish(%Config %config, %RecentHistory %corrected, %Hash %header,
+		%TimeSlot %slot, %Bytes %packages, &const %Digest ~root, &ref %HistoryStore ~store) {
+	; Require a complete signed header identity.
+	&if icmp ne i64 %header/bytes/len, 32 { &ret(none) }
+	; The dictionary is canonical and has at most one pair per core.
+	&if !@pairs.ordered(%packages) { &ret(none) }
+	%limit = mul i64 &(zext i32 %config/cores to i64), 64
+	; The profile determines the largest encoded dictionary.
+	&if icmp ugt i64 %packages/len, %limit { &ret(none) }
+	; A full history evicts exactly its oldest entry.
+	&if icmp ugt i64 %corrected/blocks/len, 8 { &ret(none) }
+	%skip = zext i1 &(icmp eq i64 %corrected/blocks/len, 8) to i64
+	%keep = sub i64 %corrected/blocks/len, %skip
+	~out: %RecentHistory = zeroinitializer
+	~out/blocks = &try @slice.sub(~store/blocks, 0, &(add i64 %keep, 1))
+	~n: i64 = %corrected/peaks/len
+	; Reserve the existing heights before attempting a carry.
+	&if icmp ugt i64 ~n, ~store/peaks/len { &ret(none) }
+	~i: i64 = 0
+	; Preserve empty heights and the source of the intermediate view.
+	&while icmp ult i64 ~i, ~n {
+		~store/peaks/data[~i] = %corrected/peaks/data[~i]
+		~i = add i64 ~i, 1
+	}
+	; An all-occupied prefix needs one additional peak slot.
+	&if !@mmr.append(~store/peaks, ~n, ~root, @keccak.256) { &ret(none) }
+	~out/peaks = &try @slice.sub(~store/peaks, 0, ~n)
+	%belt = @slice.from<&const %Peak>(~store/peaks/data, ~n)
+	; Commit the updated belt to the new block.
+	&if !@mmr.superpeak(%belt, ~store/superpeak) { &ret(none) }
+	~i = 0
+	; Copy retained entries in chronological order.
+	&while icmp ult i64 ~i, %keep {
+		%source = add i64 ~i, %skip
+		~store/blocks/data[~i] = %corrected/blocks/data[%source]
+		~i = add i64 ~i, 1
+	}
+	~store/zero = zeroinitializer
+	~store/blocks/data[%keep]/header = %header
+	~store/blocks/data[%keep]/state/bytes = @slice.from<&const i8>(&addr(~store/zero[0]), 32)
+	~store/blocks/data[%keep]/superpeak/bytes = @slice.from<&const i8>(&addr(~store/superpeak[0]), 32)
+	~store/blocks/data[%keep]/slot = %slot
+	~store/blocks/data[%keep]/packages = %packages
+	&ret ~out
+}
