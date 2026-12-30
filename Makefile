@@ -45,3 +45,7 @@ endif
 	# Check configuration guards and imports before compiling any native code.
 	XLLC="$(XLLC)" tools/native-xllc check verification/pvm/baseline.xlls
 	XLLC="$(XLLC)" tools/native-xllc check verification/crypto/bridge.xlls
+
+.PHONY: storage-sqlite
+storage-sqlite:
+	python3 -B tools/storage_sqlite.py
