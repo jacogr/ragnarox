@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <lib:slice> { @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId, %TimeSlot }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put, @services.provide }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic }
+&import <rx-pvm:calls> { &HostCode::NONE, &HostCode::HUH, &HostCode::WHO, &HostCode::FULL }
+&import <rx-stf:hostwrite> { %Modified }
+&import <rx-stf:hostrequest> { @host.request }
+
+; Run an exactly funded request call against the fixed guest hash.
+define private i1 @request.case(&ref %Services ~view, &ref %Modified ~set, &const %Memory ~ram,
+		i32 %slot, i64 %call, i64 %cost, i64 %r7, i64 %r8) {
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = -1
+	~r[8] = 65536
+	~r[9] = 1
+	~t: %TimeSlot
+	~t/value = %slot
+	~gas: i64 = %cost
+	%reply = &try(success) @host.request(~view, zeroinitializer, ~set, ~t, 32, %call, ~gas, ~r, ~ram)
+	&try icmp eq i8 %reply, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], %r7
+	&ret icmp eq i64 ~r[8], %r8
+}
+
+&test "query distinguishes missing, pending, provided, closed and reopened requests" {
+	~log: [12 x %ServiceChange]
+	~buf: [1024 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 12), @slice.from(&addr(~buf[0]), 1024))
+	~id: %ServiceId = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~a/balance = 201
+	&try @services.put(~view, ~id, ~a)
+	~set: %Modified = zeroinitializer
+	~ids: [1 x %ServiceId]
+	~set/ids = @slice.from(&addr(~ids[0]), 1)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~digest: [32 x i8]
+	@blake2b.256(&s"a", ~digest)
+	&try @memory.write(~ram, 65536, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	&try @request.case(~view, ~set, ~ram, 1, 24, 643, &(add i64 &HostCode::NONE, 0), 0)
+	&try @request.case(~view, ~set, ~ram, 1, 25, 2193, &(add i64 &HostCode::FULL, 0), 65536)
+	&try icmp eq i64 ~set/count, 0
+	~a/balance = 202
+	&try @services.put(~view, ~id, ~a)
+	&try @request.case(~view, ~set, ~ram, 1, 25, 2193, 0, 65536)
+	&try @request.case(~view, ~set, ~ram, 1, 24, 643, 0, 0)
+	&try @request.case(~view, ~set, ~ram, 1, 25, 2193, &(add i64 &HostCode::HUH, 0), 65536)
+	~slot: %TimeSlot
+	~slot/value = 2
+	%provided = &try @services.provide(~view, ~id, &s"a", ~slot)
+	&try %provided
+	&try @request.case(~view, ~set, ~ram, 2, 24, 643, 8589934593, 0)
+	&try @request.case(~view, ~set, ~ram, 3, 26, 3250, 0, 65536)
+	&try @request.case(~view, ~set, ~ram, 3, 24, 643, 8589934594, 3)
+	&try @request.case(~view, ~set, ~ram, 4, 25, 2193, 0, 65536)
+	&try @request.case(~view, ~set, ~ram, 4, 24, 643, 8589934595, 17179869187)
+	&try @request.case(~view, ~set, ~ram, 35, 26, 3250, &(add i64 &HostCode::HUH, 0), 65536)
+	&try @request.case(~view, ~set, ~ram, 36, 26, 3250, 0, 65536)
+	&try @request.case(~view, ~set, ~ram, 36, 24, 643, 17179869186, 36)
+	&try icmp eq i64 ~set/count, 1
+}
+
+&test "reserved request lengths precede hash faults and missing service checks" {
+	~view: %Services = zeroinitializer
+	~set: %Modified = zeroinitializer
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 4294967296
+	~r[8] = -1
+	~r[9] = 4294967294
+	~gas: i64 = 643
+	%bad = &try @host.request(~view, zeroinitializer, ~set, zeroinitializer, 32, 24, ~gas, ~r, ~ram)
+	&try icmp eq i8 %bad, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~r[8], -1
+	~r[9] = 4294967293
+	~gas = 643
+	%fault = &try @host.request(~view, zeroinitializer, ~set, zeroinitializer, 32, 24, ~gas, ~r, ~ram)
+	&try icmp eq i8 %fault, &Reply::Panic
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~r[8] = 65536
+	~gas = 643
+	%gone = &try @host.request(~view, zeroinitializer, ~set, zeroinitializer, 32, 24, ~gas, ~r, ~ram)
+	&try icmp eq i8 %gone, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	&try icmp eq i64 ~r[8], 65536
+}
+
+&test "stale supervisors can query but cannot mutate and a local refusal publishes no request" {
+	~log: [8 x %ServiceChange]
+	~buf: [768 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 8), @slice.from(&addr(~buf[0]), 768))
+	~id: %ServiceId = zeroinitializer
+	~other: %ServiceId
+	~other/value = 1
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~a/balance = 202
+	~a/supervisor = ~other
+	&try @services.put(~view, ~id, ~a)
+	~a/created/value = 1
+	&try @services.put(~view, ~other, ~a)
+	~set: %Modified = zeroinitializer
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~r[9] = 1
+	~gas: i64 = 2193
+	%denied = &try @host.request(~view, ~other, ~set, zeroinitializer, 32, 25, ~gas, ~r, ~ram)
+	&try icmp eq i8 %denied, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~view/count, 2
+	~r[7] = 0
+	~gas = 643
+	%query = &try @host.request(~view, ~other, ~set, zeroinitializer, 32, 24, ~gas, ~r, ~ram)
+	&try icmp eq i8 %query, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::NONE
+	; Bind the target to the new supervisor and leave the modified set full.
+	~a/supervisorCreated/value = 1
+	&try @services.put(~view, ~id, ~a)
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 2193
+	&try(failure = &HostError::Resources) @host.request(~view, ~other, ~set, zeroinitializer, 32, 25, ~gas, ~r, ~ram)
+	&try icmp eq i64 ~view/count, 3
+	&try icmp eq i64 ~set/count, 0
+	&try @request.case(~view, ~set, ~ram, 1, 24, 643, &(add i64 &HostCode::NONE, 0), 0)
+}

@@ -1,0 +1,86 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, provide. Provisions remain separate
+; from the service journal until the section 12 merge.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-stf:services> { %Services, @services.account, @services.request }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::HUH, &HostCode::OK, &HostCode::WHO, @calls.charge, @calls.memory
+}
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, @host.target }
+
+&import <rx-stf:accstate> { %Provisions }
+
+; A duplicate is the same recipient and the same blob, including empty blobs.
+define private i1 @provision.exists(&const %Provisions ~list, %ServiceId %id, %Bytes %value) {
+	~i: i64 = 0
+	; Search only the selected prefix.
+	&while icmp ult i64 ~i, ~list/count {
+		%entry = ~list/entries/data[~i]
+		; Compare payload bytes only for this recipient.
+		&if icmp eq i32 %entry/service/value, %id/value {
+			; The provision set is keyed by content.
+			&if @str.equal(%entry/data, %value) { &ret true }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Capture into the unused suffix. Advance both cursors only on success.
+define !(%HostError)%Reply @host.provide(&const %Services ~view, %ServiceId %self, &ref %Provisions ~list,
+		&ref i64 ~gas, &ref [13 x i64] ~r, &const %Memory ~ram) {
+	%cost = add i128 3980, &(@calls.memory(2264, ~r[9]))
+	; Even an invalid length contributes to the cost.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	; Reserved lengths precede memory validation.
+	&if icmp uge i64 ~r[9], 4294967294 {
+		~r[7] = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	%left = sub i64 ~list/bytes/len, ~list/used
+	%dst = &try(&HostError::Resources) @slice.sub(~list/bytes, ~list/used, %left)
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], ~r[9], %dst)
+	; A bad guest span precedes the service lookup.
+	&if icmp ne i64 %n, ~r[9] { &ret &Reply::Panic }
+	; The full-width sentinel denotes the invoking service.
+	&if %id = @host.target(%self, ~r[7]) {
+		%account = &try(&HostError::State) @services.account(~view, %id)
+		; Only a present recipient can have a pending request.
+		&if %account/present {
+			%data = @slice.from<&const i8>(%dst/data, %n)
+			~digest: [32 x i8]
+			@blake2b.256(%data, ~digest)
+			~hash: %Hash
+			~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+			%request = &try(&HostError::State) @services.request(~view, %id, ~hash, &(trunc i64 %n to i32))
+			%pending = and i1 %request/present, &(icmp eq i64 %request/value/count, 0)
+			; Reject absent and already fulfilled requests.
+			&if !%pending {
+				~r[7] = add i64 &HostCode::HUH, 0
+				&ret &Reply::Continue
+			}
+			; Duplicates need no additional result slot.
+			&if @provision.exists(~list, %id, %data) {
+				~r[7] = add i64 &HostCode::HUH, 0
+				&ret &Reply::Continue
+			}
+			; A short descriptor array is a local refusal.
+			&if icmp uge i64 ~list/count, ~list/entries/len { &ret(failure) &HostError::Resources }
+			~list/entries/data[~list/count]/service = %id
+			~list/entries/data[~list/count]/data = %data
+			~list/count = add i64 ~list/count, 1
+			~list/used = add i64 ~list/used, %n
+			~r[7] = add i64 &HostCode::OK, 0
+			&ret &Reply::Continue
+		}
+	}
+	~r[7] = add i64 &HostCode::WHO, 0
+	&ret &Reply::Continue
+}
