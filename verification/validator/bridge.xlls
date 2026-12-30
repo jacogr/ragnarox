@@ -28,6 +28,10 @@
 &import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, %GuaranteeCandidate, @guarantee.prepare }
 &import <rx-pvm:memory> { %Page }
 &import <rx-stf:admission> { @admission.check }
+&import <rx-assurance:column> { @column.target, @column.start, @column.audit }
+&import <rx-assurance:retention> { %Obligation, %CustodyClock, @custody.start, @custody.advance, @custody.attach }
+&import <rx-assurance:collect> { %AssuranceHead, @assurance.collect }
+&import <rx-assurance:issue> { %Assurer, %AssuranceSpace, @assurance.request, @assurance.accept }
 &import <rx-stf:assurancecheck> { @assurances.apply }
 &import <rx-stf:assurances> { %AssuranceOutcome }
 &import <rx-stf:disputes> { %Judges, @disputes.apply }
@@ -100,7 +104,8 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 ; Admit a sealed sibling against the same prior assignments. The returned
 ; block borrows only the supplied validator descriptors and target slots.
 define private ?%AuditBlock @fixture.open(&const %GuaranteeHead ~head, %Bytes %envelope, %Bytes %sealer,
-		%Slice(%Assignment) %assigned, %Slice(%Assignment) %released, &ref [341 x %Candidate] ~targets) {
+		%Slice(%Assignment) %assigned, %Slice(%Assignment) %released, &ref [341 x %Candidate] ~targets,
+		%Slice(%Assurance) %local) {
 	%n = ~head/epoch/active/len
 	~zero: [32 x i8] = zeroinitializer
 	%zeroBytes = @slice.from<&const i8>(&addr(~zero[0]), 32)
@@ -121,8 +126,32 @@ define private ?%AuditBlock @fixture.open(&const %GuaranteeHead ~head, %Bytes %e
 	~resolved: %AssuranceOutcome
 	~resolved/assignments = %released
 	~resolved/available = @slice.from(&addr(~available[0]), 1)
+	~incoming = %accepted/block/extrinsic/assurances
+	~sorted: [683 x %Assurance]
+	; Use the local response in the exact envelope committed by the header.
+	&if icmp ne i64 %local/len, 0 {
+		; Require the expected quorum before selecting the first peer.
+		&if icmp eq i64 ~incoming/len, 0 { &ret(none) }
+		%first = ~incoming/data[0]
+		%own = %local/data[0]
+		; The independently generated envelope binds this validator.
+		&if icmp ne i64 %first/validator, %own/validator { &ret(none) }
+		; Both signers must agree on every bitmap byte.
+		&if !@str.equal(%first/available/bytes, %own/available/bytes) { &ret(none) }
+		; The provider returns a deterministic Ed25519 signature.
+		&if !@str.equal(%first/signature/bytes, %own/signature/bytes) { &ret(none) }
+		%last = sub i64 ~incoming/len, 1
+		~incoming/data[0] = ~incoming/data[%last]
+		~incoming/data[%last] = %own
+		~context: %AssuranceHead
+		~context/cfg = ~head/config
+		~context/parent = ~head/hash
+		~context/active = ~head/epoch/active
+		~context/judged = %assigned
+		~incoming = &try @assurance.collect(~context, ~incoming, @slice.from(&addr(~sorted[0]), 683))
+	}
 	%release = &try @assurances.apply(~head/config, ~now, ~head/hash, ~head/epoch/active, %n,
-		%assigned, %accepted/block/extrinsic/assurances, ~resolved)
+		%assigned, ~incoming, ~resolved)
 	; Exactly one assignment must have crossed the availability threshold.
 	&if icmp ne i64 %release/available/len, 1 { &ret(none) }
 	; Release clears the assignment on core one.
@@ -268,6 +297,48 @@ define private i1 @fixture.escalate(&ref %Observations ~view, &ref %Perspective 
 }
 
 %ExternalJudge = &alias ptr(i1 (i64, ptr(&const i8), ptr(&const i8), i64, ptr(i8)))
+
+; Validator zero receives its actual column before the slot-six statement.
+; This fixture has no exports. Nonempty columns are covered by column.xlls.
+define private ?%Assurance @fixture.assure(&const %GuaranteeHead ~head,
+		&const %GuaranteeCandidate ~candidate, %Slice(%Assignment) %assigned,
+		%ExternalJudge %sign, &ref %AssuranceSpace ~verified, &ref [64 x i8] ~signature) {
+	~context: %AssuranceHead
+	~context/cfg = ~head/config
+	~context/parent = ~head/hash
+	~context/active = ~head/epoch/active
+	~context/judged = %assigned
+	%key = ~context/active/data[0]/ed/bytes
+	~scratch: [512 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 512)
+	~t = &try @column.target(~head/config, %assigned/data[1], 1, ~context/active, 0, %key, %buf)
+	~column = &try @column.start(~t, zeroinitializer)
+	~path: %AuditProof
+	%chunk = &try @guarantee.audit(~candidate, 0, ~path)
+	; The fixture retains immutable producer storage until admission.
+	&if !@column.audit(~column, %chunk) { &ret(none) }
+	~obligation: [1 x %Obligation]
+	~store = @custody.start(~column, @slice.from(&addr(~obligation[0]), 1))
+	~clock: %CustodyClock = zeroinitializer
+	; Use the first second of the assurance slot.
+	&if !@custody.advance(~clock, 36) { &ret(none) }
+	; The slot-five parent introduced this assignment.
+	&if !@custody.attach(~store, ~t, ~head/hash/bytes, ~clock) { &ret(none) }
+	~origins: [341 x %Bytes]
+	~origins[1] = ~head/hash/bytes
+	~local: %Assurer
+	~local/validator = 0
+	~local/key = %key
+	~local/origins = @slice.from(&addr(~origins[0]), %assigned/len)
+	~local/stores = @slice.from(&addr(~store), 1)
+	~requestSpace: %AssuranceSpace
+	~requestSpace/scratch = %buf
+	%request = &try @assurance.request(~context, ~local, ~clock, ~requestSpace)
+	; Obtain the signed bitmap from the external public test provider.
+	&if !%sign(0, %key/data, %request/message/data, %request/message/len, &addr(~signature[0])) { &ret(none) }
+	%sig = @slice.from<&const i8>(&addr(~signature[0]), 64)
+	&ret &try @assurance.accept(~context, ~local, ~clock, %request, %sig, ~verified)
+}
 
 ; First pass exports the canonical report. The second pass consumes external
 ; signatures, a sealed assurance block and proven parity columns.
@@ -442,7 +513,17 @@ define i1 @rx_validator(i64 %n, &const %ValidatorFixture ~fixture, ptr %out, %Ex
 	&try %pair/assignments/data[1]/present
 	~targets: [341 x %Candidate]
 	%released = ~head/context/prior
-	~block = &try(success) @fixture.open(~head, ~fixture/envelope, ~fixture/sealer, %pair/assignments, %released, ~targets)
+	~localSpace: %AssuranceSpace
+	~localSpace/scratch = %buf
+	~assuranceSig: [64 x i8]
+	~own: %Assurance
+	~provided: %Slice(%Assurance) = zeroinitializer
+	; Exercise the local signer once for this parent in the positive scenario.
+	&if !%negative {
+		~own = &try(success) @fixture.assure(~head, ~candidate, %pair/assignments, %sign, ~localSpace, ~assuranceSig)
+		~provided = @slice.from(&addr(~own), 1)
+	}
+	~block = &try(success) @fixture.open(~head, ~fixture/envelope, ~fixture/sealer, %pair/assignments, %released, ~targets, ~provided)
 	%auditor = select i1 %tiny, i64 0, i64 6
 	~duties = &try(success) @audit.initial(~block, %auditor, ~fixture/proof)
 	&try icmp eq i64 ~duties/count, 1
@@ -488,7 +569,7 @@ define i1 @rx_validator(i64 %n, &const %ValidatorFixture ~fixture, ptr %out, %Ex
 	~otherTargets: [341 x %Candidate]
 	~otherReleased: [341 x %Assignment]
 	~fork = &try(success) @fixture.open(~head, ~fixture/sibling, ~fixture/sealer, %pair/assignments,
-		@slice.from(&addr(~otherReleased[0]), %cores), ~otherTargets)
+		@slice.from(&addr(~otherReleased[0]), %cores), ~otherTargets, zeroinitializer)
 	~otherClaims: [1 x %Announcement]
 	~otherVotes: [1 x %Vote]
 	~unrelated = @observations.start(~fork, @slice.from(&addr(~otherClaims[0]), 1), @slice.from(&addr(~otherVotes[0]), 1))
