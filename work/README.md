@@ -67,7 +67,6 @@ matching availability specifier to `@work.assemble` in
 serialization step checks the package hash and export count. It relies on
 the distribution step for the erasure and segment commitments.
 
-Provide a separate disposable byte buffer large enough for both the
-authorizer preimage (32 bytes plus the raw configuration) and the encoded
-report. The two uses are sequential, so the larger size suffices.
+Provide a separate disposable byte buffer for the encoded report.
+The authorizer hash streams the code hash and configuration directly.
 The returned bytes borrow this buffer. Discard its contents on failure.

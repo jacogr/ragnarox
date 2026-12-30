@@ -5,15 +5,13 @@
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:writer> { %Writer, @writer.from }
 &import <lib:str> { @str.equal }
-&import <rx-codecs:bytes> { @bytes.write.fixed }
-&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:hashing/blake2b> { %Blake2b256, @blake2b.256, @blake2b.init, @blake2b.update, @blake2b.finish }
 &import <rx-types:availability> { %Availability }
 &import <rx-types:report> { %WorkReport, @report.stage }
 &import <rx-work:compute> { %WorkRequest, %Computation }
 &import <rx-work:digests> { %WorkOutputs }
 
-; Serialize one execution paired with its computed availability. Reuse
-; the disposable destination for the authorizer preimage before staging.
+; Serialize one execution paired with its computed availability.
 define ?%Bytes @work.assemble(&const %WorkRequest ~req, &const %Computation ~run,
 		&ref %WorkOutputs ~out, %Availability %spec, %Slice(i8) %space) {
 	; Reject an unrelated package or incomplete execution.
@@ -27,22 +25,22 @@ define ?%Bytes @work.assemble(&const %WorkRequest ~req, &const %Computation ~run
 	%bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
 	; The availability specifier commits to the canonical package bytes.
 	&if !@str.equal(%spec/package/bytes, %bytes) { &ret(none) }
-	~w: %Writer = @writer.from(%space)
-	; Hash the raw code hash followed by the unframed configuration.
-	&if !@bytes.write.fixed(~w, 32, ~run/package/code/bytes) { &ret(none) }
-	; The configuration can be longer than the report itself.
-	&if !@bytes.write.fixed(~w, ~run/package/config/len, ~run/package/config) { &ret(none) }
-	@blake2b.256(&(@slice.from<&const i8>(%space/data, ~w/pos)), ~hash)
+	; Stream the raw code hash followed by the unframed configuration.
+	&if icmp ne i64 ~run/package/code/bytes/len, 32 { &ret(none) }
+	~state: %Blake2b256
+	@blake2b.init(~state)
+	@blake2b.update(~state, ~run/package/code/bytes)
+	@blake2b.update(~state, ~run/package/config)
 	~report: %WorkReport
 	~report/availability = %spec
 	~report/context = ~run/package/context
 	~report/core = ~req/core
-	~report/authorizer/bytes = %bytes
+	~report/authorizer/bytes = @blake2b.finish(~state)
 	~report/gas = ~run/gas
 	~report/trace = ~run/trace
 	~report/lookup = ~req/lookup
 	~report/digests = @slice.from(&addr(~out/digests[0]), ~out/count)
-	~w/pos = 0
+	~w: %Writer = @writer.from(%space)
 	; Apply the checked report codec, including aggregate limits.
 	&if !@report.stage(~w, ~req/config, ~report) { &ret(none) }
 	&ret @slice.from<&const i8>(%space/data, ~w/pos)
