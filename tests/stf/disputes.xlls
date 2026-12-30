@@ -9,7 +9,7 @@
 &import <rx-types:statework> { %Assignment, @state.assignments.read }
 &import <rx-types:digest> { %WorkDigest }
 &import <rx-types:dispute> { %Verdict, %Disputes }
-&import <rx-stf:disputes> { %Judges, %Decisions, @disputes.classify, @disputes.assignments }
+&import <rx-stf:disputes> { %Findings, @disputes.evidence, @disputes.stage, %Judges, %Decisions, @disputes.classify, @disputes.assignments }
 
 &test "prior epoch selection fixes the quorum and permitted vote splits" {
 	~keys: [9 x %ValidatorKey] = zeroinitializer
@@ -113,4 +113,119 @@
 	%other = &try @disputes.assignments(%tiny, %prior, ~d, %out, %buf)
 	&try %other/data[0]/present
 	&try %prior/data[0]/present
+}
+
+&test "posterior evidence uses prior membership and retains cross-list marker repeats" {
+	~record: [128 x i8] = zeroinitializer
+	~fault: [129 x i8] = zeroinitializer
+	~record[32] = 9
+	~fault[33] = 9
+	~fault[32] = 1
+	~xt: %Disputes = zeroinitializer
+	~xt/culprits = @slice.from<&const i8>(&addr(~record[0]), 128)
+	~xt/faults = @slice.from<&const i8>(&addr(~fault[0]), 129)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~keys[0]/ed/bytes = @slice.from<&const i8>(&addr(~record[32]), 32)
+	~judges: %Judges = zeroinitializer
+	~judges/previous = @slice.from(&addr(~keys[0]), 6)
+	~prior: %Judgements = zeroinitializer
+	%cfg = @config.tiny()
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	~prior/bad = @slice.from<&const i8>(&addr(~record[0]), 32)
+	~found: %Findings = &try @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	&try icmp eq i64 ~found/count, 2
+	&try icmp eq i8 ~found/keys[0]/data[0], 9
+	&try icmp eq i8 ~found/keys[1]/data[0], 9
+	~fault[32] = 0
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	~prior/good = ~prior/bad
+	~prior/bad = zeroinitializer
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	~xt/culprits = zeroinitializer
+	%ok = &try @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	&try icmp eq i64 %ok/count, 1
+	~fault[33] = 8
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	~fault[33] = 9
+	~prior/offenders = ~keys[0]/ed/bytes
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	~prior/offenders = zeroinitializer
+	~prior/wonky = ~prior/good
+	~prior/good = zeroinitializer
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+}
+
+&test "new bad needs no culprit while new good requires a matching fault" {
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~votes: [335 x i8] = zeroinitializer
+	~fault: [129 x i8] = zeroinitializer
+	~fault[33] = 2
+	~i: i64 = 0
+	; Every selected judge has a complete key view.
+	&while icmp ult i64 ~i, 5 {
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~fault[33]), 32)
+		~votes[&(add i64 &(mul i64 ~i, 67), 1)] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	~judges: %Judges = zeroinitializer
+	~judges/current = @slice.from(&addr(~keys[0]), 6)
+	~v: %Verdict = zeroinitializer
+	~v/target/bytes = @slice.from<&const i8>(&addr(~fault[64]), 32)
+	~v/votes = @slice.from<&const i8>(&addr(~votes[0]), 335)
+	~xt: %Disputes = zeroinitializer
+	~xt/verdicts = @slice.from(&addr(~v), 1)
+	~prior: %Judgements = zeroinitializer
+	%cfg = @config.tiny()
+	%bad = &try @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	&try icmp eq i64 %bad/count, 0
+	~i = 0
+	; A unanimous positive verdict now requires a negative fault for this exact hash.
+	&while icmp ult i64 ~i, 335 {
+		~votes[~i] = 1
+		~i = add i64 ~i, 67
+	}
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	~xt/faults = @slice.from<&const i8>(&addr(~fault[0]), 129)
+	%good = &try @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+	&try icmp eq i64 %good/count, 1
+	~fault[0] = 1
+	~prior/good = @slice.from<&const i8>(&addr(~fault[0]), 32)
+	&try(none) @disputes.evidence(%cfg, ~judges, ~prior, ~xt)
+}
+
+&test "staged C(5) unions sort keys while the header keeps repeated offenders" {
+	~old: [64 x i8] = zeroinitializer
+	~old[0] = 3
+	~old[32] = 9
+	~new: [96 x i8] = zeroinitializer
+	~new[0] = 8
+	~new[32] = 1
+	~new[64] = 6
+	~prior: %Judgements = zeroinitializer
+	~prior/good = @slice.from<&const i8>(&addr(~old[0]), 64)
+	~prior/offenders = ~prior/good
+	~found: %Findings = zeroinitializer
+	~found/count = 3
+	~found/keys[0] = @slice.from<&const i8>(&addr(~new[0]), 32)
+	~found/keys[1] = @slice.from<&const i8>(&addr(~new[32]), 32)
+	~found/keys[2] = ~found/keys[0]
+	~found/decisions/count = 1
+	~found/decisions/items[0]/target = @slice.from<&const i8>(&addr(~new[64]), 32)
+	~found/decisions/items[0]/good = true
+	~buf: [320 x i8]
+	&try(none) @disputes.stage(~prior, ~found, @slice.from(&addr(~buf[0]), 319))
+	%result = &try @disputes.stage(~prior, ~found, @slice.from(&addr(~buf[0]), 320))
+	&try icmp eq i64 %result/marker/len, 96
+	&try icmp eq i8 %result/marker/data[0], 8
+	&try icmp eq i8 %result/marker/data[32], 1
+	&try icmp eq i8 %result/marker/data[64], 8
+	&try icmp eq i64 %result/sets/offenders/len, 128
+	&try icmp eq i8 %result/sets/offenders/data[0], 1
+	&try icmp eq i8 %result/sets/offenders/data[32], 3
+	&try icmp eq i8 %result/sets/offenders/data[64], 8
+	&try icmp eq i8 %result/sets/offenders/data[96], 9
+	&try icmp eq i64 %result/sets/good/len, 96
+	&try icmp eq i8 %result/sets/good/data[32], 6
+	&try icmp eq i8 %result/sets/good/data[64], 9
+	&try icmp eq i8 ~old[32], 9
 }

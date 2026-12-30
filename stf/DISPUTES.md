@@ -40,3 +40,31 @@ changes position. The result is the intermediate ρ† used before assurances.
 All fallible report encodings complete before output descriptors change.
 On failure discard scratch. Keep the original backing bytes and digest
 slots live and unchanged while retained descriptors are in use.
+
+## Evidence and header order
+
+`@disputes.evidence(config, judges, prior, disputes)` includes structural
+classification and checks offender relationships. The result borrows the
+target and key bytes. It neither validates signatures nor publishes C(5).
+
+A culprit must reference a bad report. A positive fault vote requires
+a bad report, a negative vote a good report. Both prior and new verdicts
+qualify. Every new good verdict requires a matching fault. Bad verdicts
+do not require a minimum culprit count.
+
+The first `count` elements of `%Findings.keys` follow the header marker
+order. Use the named Ed25519 key fields as specified by
+[header.tex](../vendor/graypaper/text/header.tex) and the wire schema.
+The positional shorthand in the marker equation does not place the key
+first in the encoded tuples. Culprits precede faults. Each list must
+have strictly increasing keys. A key can occur once in each list and
+then appears twice in the marker. Only membership in the prior offender
+set disqualifies a key. The C(5) offender union retains it once.
+
+`@disputes.stage(prior, findings, storage)` uses the findings returned by
+`@disputes.evidence` for the same prior state. It stages the marker followed
+by the four sorted C(5) sets. Supply disjoint storage for all prior bytes,
+32 bytes per new verdict, 32 per distinct new offender and 32 per marker
+entry. These are raw elements without count prefixes. The result borrows
+only this storage. Keep it live and unchanged. Discard its contents on
+failure or failed signature verification. The prior state stays untouched.

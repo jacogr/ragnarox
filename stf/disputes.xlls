@@ -4,10 +4,13 @@
 ; Gray Paper v0.8.1 judgments.tex. Structural helpers only, not admission.
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
-&import <lib:writer> { %Writer, @writer.from }
+&import <llvm:memory> { @llvm.memmove.p0.p0.i64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:context> { @hash.less, @hashes.ordered }
+&import <lib:writer> { %Writer, @writer.from, @writer.remaining }
 &import <rx-hash:blake2b> { @blake2b.256 }
 &import <rx-types:config> { %Config, @config.validators }
-&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
 &import <rx-types:keys> { %ValidatorKey }
 &import <rx-types:statecontrol> { %Judgements }
 &import <rx-types:statework> { %Assignment }
@@ -161,4 +164,190 @@ define ?%Slice(%Assignment) @disputes.assignments(%Config %cfg, %Slice(%Assignme
 		~i = add i64 ~i, 1
 	}
 	&ret %out
+}
+
+; Keys remain in marker order, including a key appearing once in each list.
+%Findings = &struct { decisions: %Decisions, count: i64, keys: [32 x %Bytes] }
+
+; Prior active and previous validators may both be identified by their Ed25519 keys.
+define private i1 @has.key(%Slice(%ValidatorKey) %set, %Bytes %key) {
+	~i: i64 = 0
+	; Search the named key field regardless of other validator metadata.
+	&while icmp ult i64 ~i, %set/len {
+		; Compare the full public key rather than a validator index.
+		&if @str.equal(%set/data[~i]/ed/bytes, %key) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Match the required posterior class using prior sets plus the current additions.
+define private i1 @matches(%Judgements %prior, &const %Decisions ~items, %Bytes %target, i1 %bad) {
+	; A previously bad report can still attract new evidence.
+	&if %bad {
+		; Exact bad-set membership suffices.
+		&if @contains(%prior/bad, %target) { &ret true }
+	; A negative vote can dissent only from a good report.
+	} &else {
+		; Previously good reports remain eligible for new faults.
+		&if @contains(%prior/good, %target) { &ret true }
+	}
+	~i: i64 = 0
+	; A current wonky verdict satisfies neither class.
+	&while icmp ult i64 ~i, ~items/count {
+		; Strict report ordering ensures there is at most one matching verdict.
+		&if @str.equal(~items/items[~i]/target, %target) {
+			&ret select i1 %bad, i1 ~items/items[~i]/bad, i1 ~items/items[~i]/good
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Consume one structurally checked list, preserving its original key order.
+define private i1 @offenses(%Judges %judges, %Judgements %prior, %Bytes %records,
+		i1 %faults, &ref %Findings ~out) {
+	%width = select i1 %faults, i64 129, i64 128
+	~offset: i64 = 0
+	; Only the fault layout inserts a vote between the target and key.
+	&while icmp ult i64 ~offset, %records/len {
+		%target = @slice.from<&const i8>(&addr(%records/data[~offset]), 32)
+		~position: i64 = add i64 ~offset, 32
+		~bad: i1 = true
+		; Positive fault votes must dissent from bad verdicts, negative from good.
+		&if %faults {
+			~bad = icmp eq i8 %records/data[~position], 1
+			~position = add i64 ~position, 1
+		}
+		&try @matches(%prior, ~out/decisions, %target, ~bad)
+		%key = @slice.from<&const i8>(&addr(%records/data[~position]), 32)
+		&try !@contains(%prior/offenders, %key)
+		; Check the union of both prior sets, excluding only prior offenders.
+		&if !@has.key(%judges/current, %key) { &try @has.key(%judges/previous, %key) }
+		~out/keys[~out/count] = %key
+		~out/count = add i64 ~out/count, 1
+		~offset = add i64 ~offset, %width
+	}
+	&ret true
+}
+
+; Every new good report needs at least one fault for that target.
+define private i1 @has.fault(%Bytes %faults, %Bytes %target) {
+	~offset: i64 = 0
+	; The ordered codec has already checked every complete fault record.
+	&while icmp ult i64 ~offset, %faults/len {
+		%hash = @slice.from<&const i8>(&addr(%faults/data[~offset]), 32)
+		; Do not let a fault for a different good report fulfill this requirement.
+		&if @str.equal(%hash, %target) { &ret true }
+		~offset = add i64 ~offset, 129
+	}
+	&ret false
+}
+
+; Check evidence relationships without admitting signatures or mutating state.
+define ?%Findings @disputes.evidence(%Config %cfg, %Judges %judges, %Judgements %prior, %Disputes %xt) {
+	~out: %Findings = zeroinitializer
+	~out/decisions = &try @disputes.classify(%cfg, %judges, %prior, %xt)
+	; The marker starts with all culprit keys.
+	&if !@offenses(%judges, %prior, %xt/culprits, false, ~out) { &ret(none) }
+	; Then append faults, preserving any cross-list repeat.
+	&if !@offenses(%judges, %prior, %xt/faults, true, ~out) { &ret(none) }
+	~i: i64 = 0
+	; No minimum culprit count applies to new bad verdicts.
+	&while icmp ult i64 ~i, ~out/decisions/count {
+		; Only unanimous positive judgments require additional evidence.
+		&if ~out/decisions/items[~i]/good {
+			; The fault must reference this particular report.
+			&if !@has.fault(%xt/faults, ~out/decisions/items[~i]/target) { &ret(none) }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+%JudgementState = &struct { sets: %Judgements, marker: %Bytes }
+
+; Insert a single key in the last staged set, deduplicating across lists.
+define private i1 @insert.key(&ref %Writer ~w, i64 %start, %Bytes %key) {
+	&try icmp eq i64 %key/len, 32
+	~next: %Hash = zeroinitializer
+	~next/bytes = %key
+	~pos: i64 = ~w/pos
+	; Search backwards so already sorted additions usually append directly.
+	&while icmp ugt i64 ~pos, %start {
+		%prev = sub i64 ~pos, 32
+		~other: %Hash = zeroinitializer
+		~other/bytes = @slice.from<&const i8>(&addr(~w/bytes/data[%prev]), 32)
+		; Repeated offender keys occupy only one C(5) position.
+		&if @str.equal(%key, ~other/bytes) { &ret true }
+		; Insert immediately after the greatest smaller key.
+		&if @hash.less(~other, ~next) { &break }
+		~pos = %prev
+	}
+	&try icmp uge i64 &(@writer.remaining(~w)), 32
+	; Move the overlapping suffix before filling the new gap.
+	&if icmp ult i64 ~pos, ~w/pos {
+		%size = sub i64 ~w/pos, ~pos
+		%to = add i64 ~pos, 32
+		call void @llvm.memmove.p0.p0.i64(ptr &addr(~w/bytes/data[%to]), ptr &addr(~w/bytes/data[~pos]), i64 %size, i1 false)
+	}
+	call void @llvm.memmove.p0.p0.i64(ptr &addr(~w/bytes/data[~pos]), ptr %key/data, i64 32, i1 false)
+	~w/pos = add i64 ~w/pos, 32
+	&ret true
+}
+
+; Build one complete ordered set from its prior rows and the selected additions.
+define private ?%Bytes @updated.set(&ref %Writer ~w, %Bytes %prior, &const %Findings ~found, i8 %kind) {
+	%start = ~w/pos
+	; Preserve canonical prior order and require complete keys.
+	&if !@hashes.ordered(%prior) { &ret(none) }
+	; A short stage cannot publish a partial set.
+	&if !@bytes.write.fixed(~w, %prior/len, %prior) { &ret(none) }
+	~i: i64 = 0
+	; The fourth set holds the union of both evidence lists.
+	&if icmp eq i8 %kind, 3 {
+		; Each insertion suppresses any cross-list repetition.
+		&while icmp ult i64 ~i, ~found/count {
+			; The caller supplies space for the distinct keys.
+			&if !@insert.key(~w, %start, ~found/keys[~i]) { &ret(none) }
+			~i = add i64 ~i, 1
+		}
+	; The first three sets receive only decisions of their respective class.
+	} &else {
+		; Good, bad and wonky correspond to positions zero through two.
+		&while icmp ult i64 ~i, ~found/decisions/count {
+			%other = select i1 ~found/decisions/items[~i]/bad, i8 1, i8 2
+			%class = select i1 ~found/decisions/items[~i]/good, i8 0, i8 %other
+			; Add a report to exactly one set.
+			&if icmp eq i8 %kind, %class {
+				; The report hash must fit in full.
+				&if !@insert.key(~w, %start, ~found/decisions/items[~i]/target) { &ret(none) }
+			}
+			~i = add i64 ~i, 1
+		}
+	}
+	&ret @slice.from<&const i8>(&addr(~w/bytes/data[%start]), &(sub i64 ~w/pos, %start))
+}
+
+; Stage C(5) and the offender marker from already classified evidence.
+define ?%JudgementState @disputes.stage(%Judgements %prior, &const %Findings ~found, %Slice(i8) %storage) {
+	; Fixed arrays contain at most sixteen verdicts and two lists of sixteen keys.
+	&if icmp ugt i64 ~found/decisions/count, 16 { &ret(none) }
+	; Bound the marker independently of verdict count.
+	&if icmp ugt i64 ~found/count, 32 { &ret(none) }
+	~out: %JudgementState = zeroinitializer
+	~w: %Writer = @writer.from(%storage)
+	~i: i64 = 0
+	; The header marker retains repeated keys in evidence order.
+	&while icmp ult i64 ~i, ~found/count {
+		; Never write a partial key.
+		&if !@bytes.write.fixed(~w, 32, ~found/keys[~i]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~out/marker = @slice.from<&const i8>(%storage/data, ~w/pos)
+	~out/sets/good = &try @updated.set(~w, %prior/good, ~found, 0)
+	~out/sets/bad = &try @updated.set(~w, %prior/bad, ~found, 1)
+	~out/sets/wonky = &try @updated.set(~w, %prior/wonky, ~found, 2)
+	~out/sets/offenders = &try @updated.set(~w, %prior/offenders, ~found, 3)
+	&ret ~out
 }
