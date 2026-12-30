@@ -1,7 +1,7 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; Gray Paper v0.8.1 judgments.tex. Structural helpers only, not admission.
+; Gray Paper v0.8.1 judgments.tex. Dispute admission and intermediate helpers.
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <llvm:memory> { @llvm.memmove.p0.p0.i64 }
@@ -9,6 +9,7 @@
 &import <rx-types:context> { @hash.less, @hashes.ordered }
 &import <lib:writer> { %Writer, @writer.from, @writer.remaining }
 &import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-crypto:ed25519> { @ed25519.verify }
 &import <rx-types:config> { %Config, @config.validators }
 &import <rx-types:primitive> { %Hash, %TimeSlot }
 &import <rx-types:keys> { %ValidatorKey }
@@ -108,6 +109,22 @@ define ?%Decisions @disputes.classify(%Config %cfg, %Judges %judges, %Judgements
 	&ret ~out
 }
 
+; Match a report hash against verified decisions, including the wonky class.
+define i1 @disputes.cancels(&const %Decisions ~items, %Bytes %hash) {
+	&try icmp ule i64 ~items/count, 16
+	&try icmp eq i64 %hash/len, 32
+	~j: i64 = 0
+	; Report targets are unique across the three verdict classes.
+	&while icmp ult i64 ~j, ~items/count {
+		; Both bad and wonky verdicts cancel the matching assignment.
+		&if @str.equal(%hash, ~items/items[~j]/target) {
+			&ret xor i1 ~items/items[~j]/good, true
+		}
+		~j = add i64 ~j, 1
+	}
+	&ret false
+}
+
 ; Compute the post-judgment core positions using only this block's decisions.
 define ?%Slice(%Assignment) @disputes.assignments(%Config %cfg, %Slice(%Assignment) %prior,
 		&const %Decisions ~decisions, %Slice(%Assignment) %slots, %Slice(i8) %scratch) {
@@ -142,16 +159,7 @@ define ?%Slice(%Assignment) @disputes.assignments(%Config %cfg, %Slice(%Assignme
 			~digest: [32 x i8]
 			@blake2b.256(@slice.from<&const i8>(%scratch/data, ~w/pos), ~digest)
 			%hash = @slice.from<&const i8>(&addr(~digest[0]), 32)
-			~j: i64 = 0
-			; Positive judgments leave matching assignments in place.
-			&while icmp ult i64 ~j, ~decisions/count {
-				; Both bad and wonky verdicts cancel the matching assignment.
-				&if @str.equal(%hash, ~decisions/items[~j]/target) {
-					~clear[~i] = xor i1 ~decisions/items[~j]/good, true
-					&break
-				}
-				~j = add i64 ~j, 1
-			}
+			~clear[~i] = @disputes.cancels(~decisions, %hash)
 		}
 		~i = add i64 ~i, 1
 	}
@@ -349,5 +357,87 @@ define ?%JudgementState @disputes.stage(%Judgements %prior, &const %Findings ~fo
 	~out/sets/bad = &try @updated.set(~w, %prior/bad, ~found, 1)
 	~out/sets/wonky = &try @updated.set(~w, %prior/wonky, ~found, 2)
 	~out/sets/offenders = &try @updated.set(~w, %prior/offenders, ~found, 3)
+	&ret ~out
+}
+
+; The ASCII marker in the specification is notation, not a byte in the domain.
+define private %Bytes @vote.domain(i8 %flag) {
+	; Structural validation restricts the flag to zero or one.
+	&if icmp eq i8 %flag, 1 { &ret &s"jam_valid" }
+	&ret &s"jam_invalid"
+}
+
+; Prefix the exact report hash with its JAM domain before verification.
+define private i1 @signed.report(%Bytes %key, %Bytes %domain, %Bytes %target, %Bytes %signature) {
+	~message: [45 x i8]
+	~w: %Writer = @writer.from(@slice.from(&addr(~message[0]), 45))
+	&try @bytes.write.fixed(~w, %domain/len, %domain)
+	&try @bytes.write.fixed(~w, 32, %target)
+	&ret @ed25519.verify(%key, @slice.from<&const i8>(&addr(~message[0]), ~w/pos), %signature)
+}
+
+; The caller has validated the complete record widths, flags and keys.
+define private i1 @signed.offenses(%Bytes %records, i1 %faults) {
+	~offset: i64 = 0
+	; Culprits sign a guarantee. Faults sign their original vote.
+	&while icmp ult i64 ~offset, %records/len {
+		%target = @slice.from<&const i8>(&addr(%records/data[~offset]), 32)
+		~offset = add i64 ~offset, 32
+		~domain: %Bytes = &s"jam_guarantee"
+		; Only a fault carries a vote byte.
+		&if %faults {
+			~domain = @vote.domain(%records/data[~offset])
+			~offset = add i64 ~offset, 1
+		}
+		%key = @slice.from<&const i8>(&addr(%records/data[~offset]), 32)
+		~offset = add i64 ~offset, 32
+		%sig = @slice.from<&const i8>(&addr(%records/data[~offset]), 64)
+		&try @signed.report(%key, ~domain, %target, %sig)
+		~offset = add i64 ~offset, 64
+	}
+	&ret true
+}
+
+; Admit only after verifying every verdict vote, culprit and fault.
+define ?%Findings @disputes.verify(%Config %cfg, %Judges %judges, %Judgements %prior, %Disputes %xt) {
+	%found = &try @disputes.evidence(%cfg, %judges, %prior, %xt)
+	~i: i64 = 0
+	; Classification already checked each index against this verdict's epoch.
+	&while icmp ult i64 ~i, %xt/verdicts/len {
+		%keys = &try @judges.for(%cfg, %judges, %xt/verdicts/data[~i]/epoch)
+		%votes = %xt/verdicts/data[~i]/votes
+		%target = %xt/verdicts/data[~i]/target/bytes
+		~offset: i64 = 0
+		; Signed data includes the verdict target and the individual vote direction.
+		&while icmp ult i64 ~offset, %votes/len {
+			%index = @judge.index(%votes, ~offset)
+			%domain = @vote.domain(%votes/data[~offset])
+			%sig = @slice.from<&const i8>(&addr(%votes/data[&(add i64 ~offset, 3)]), 64)
+			; Never publish a partial quorum.
+			&if !@signed.report(%keys/data[%index]/ed/bytes, %domain, %target, %sig) { &ret(none) }
+			~offset = add i64 ~offset, 67
+		}
+		~i = add i64 ~i, 1
+	}
+	; Culprits and faults attest to different statements.
+	&if !@signed.offenses(%xt/culprits, false) { &ret(none) }
+	; Require every fault, even when a prior fault already established dissent.
+	&if !@signed.offenses(%xt/faults, true) { &ret(none) }
+	&ret %found
+}
+
+%DisputeResult = &struct { sets: %Judgements, assignments: %Slice(%Assignment) }
+
+; Verify, stage C(5), compare the complete header marker and finally commit ρ†.
+define ?%DisputeResult @disputes.apply(%Config %cfg, %Judges %judges, %Judgements %prior, %Disputes %xt,
+		%Bytes %marker, %Slice(%Assignment) %assignments, %Slice(%Assignment) %slots,
+		%Slice(i8) %storage, %Slice(i8) %scratch) {
+	~found: %Findings = &try @disputes.verify(%cfg, %judges, %prior, %xt)
+	%stage = &try @disputes.stage(%prior, ~found, %storage)
+	; Header order and multiplicity must agree before assignments can change.
+	&if !@str.equal(%stage/marker, %marker) { &ret(none) }
+	~out: %DisputeResult
+	~out/sets = %stage/sets
+	~out/assignments = &try @disputes.assignments(%cfg, %assignments, ~found/decisions, %slots, %scratch)
 	&ret ~out
 }
