@@ -26,9 +26,12 @@ recorded in Git. It resolves the xllc nightly once per invocation and verifies t
 archive checksum before installing a new version under `build/`. To reuse a local
 compiler without contacting the nightly service, run `make check XLLC=/path/to/xllc`.
 
-Use xllc with configuration guards, command-line defines and support for
-`align 16` on typed callbacks and local frames. We tested nightly
-`0.0.261228.2054-5408478`. Setup checks the PVM imports and guards.
+Use xllc with target feature guards such as
+`&cfg(feature = "__ARM_FEATURE_SHA512")`, command-line defines and
+`align 16` on typed callbacks and local frames. Nightly
+`0.0.261230.1721-807e077` passed both test levels. Setup checks the PVM
+and Ed25519 bridges so older compilers that reject the SHA-512 feature
+guard fail before the full test run.
 Make, `tools/native-xllc` and direct xllc invocations default to one
 instruction per prepared handler. To enable fusion, use
 `make check PVM_FUSION=1`, set `PVM_FUSION=1` for the native wrapper,

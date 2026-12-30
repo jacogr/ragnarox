@@ -44,3 +44,4 @@ endif
 	$(XLLC) --version
 	# Check configuration guards and imports before compiling any native code.
 	XLLC="$(XLLC)" tools/native-xllc check verification/pvm/baseline.xlls
+	XLLC="$(XLLC)" tools/native-xllc check verification/crypto/bridge.xlls
