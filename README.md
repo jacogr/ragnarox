@@ -12,9 +12,11 @@ Ragnaröx is a joint effort between the maintainer and AI coding agents. The mai
 ## Status
 
 Ragnaröx can encode and decode JAM blocks and state, compute Merkle roots and
-run PVM programs in an interpreter. The [state transition function](stf/README.md)
-currently covers Authorization and Recent History. Full block execution and
-validator operation are still ahead.
+run PVM programs in an interpreter. The [state transition function](stf/TRANSITION.md)
+derives a new state from a prior state and a signed block. The
+[offline replay](verification/stf/README.md#complete-signed-block-replay)
+starts from supplied genesis states and checks pinned historical Tiny
+traces. Ragnaröx does not yet validate blocks on a live network.
 
 See the [development guide](docs/development.md) for setup, testing, module imports and Gray Paper updates.
 

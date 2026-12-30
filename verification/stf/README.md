@@ -296,3 +296,50 @@ The synthetic block places the five signed votes from CC0 tiny
 context. The test checks the exact bad set, swapped validator sets,
 a modified last signature and one byte less than the required output.
 It counts as synthetic coverage separately from signed trace replay.
+
+## Complete signed block replay
+
+On master, after setup and the [pinned trace download](../trie/README.md),
+run both native configurations from the repository root. Link the same
+offline [Bandersnatch verifier](../crypto/README.md) used for Safrole.
+
+```sh
+python3 verification/stf/blockreplay.py build/conformance --level 0
+python3 verification/stf/blockreplay.py build/conformance --level 3
+```
+
+[The offline driver](blockreplay.py) checks the JSON and binary manifests
+at jam-test-vectors `3044cc34256adc5fad4699935d04c24a41e7e5cd`. It
+restarts at each of the eight Tiny genesis states. For each of the 1,000
+numbered blocks it skips the byte size of its own computed prior map,
+decodes the signed block extent and uses the signed slot as the inclusive
+ceiling. No later snapshot or expected length is an engine input. The
+driver hashes the files at preflight and parses each numbered JSON only
+after applying that block. It stops
+at the first differing key or root and verifies both raw state envelopes.
+Before the first fallback block it also rejects damaged links, commitment,
+seal, truncated and extended input and a stale ceiling. Each rejection
+must preserve the complete engine state for the next attempt.
+
+For independent verification, call `native(out, root, level)` with a
+fresh existing build directory, the pinned SRS root and `"-O0"` or
+`"-O3"`. The engine only reads the SRS from that root.
+
+* `engine.start(genesis_header, genesis_state)` resets the archive and
+  returns the recomputed root. Use signed header bytes and a dictionary
+  mapping exact 31-byte keys to immutable byte values.
+* `engine.step(block, ceiling)` takes signed block bytes and a slot
+  ceiling. It returns a fresh map and its computed root. The engine
+  retains its own map and up to 24 exact signed headers newest first.
+  It raises `ValueError` on rejection without advancing the chain.
+
+The [native adapter](blockreplay.xlls) uses the [production transition](../../stf/TRANSITION.md).
+All invocations run synchronously. Each retains independent effects and
+journal storage. Only the transient page pool is reused after each call.
+The initial image needs at most 77,824 pages from the three 24-bit areas,
+65,535 extra pages and one argument page. Each additional page costs at
+least 121 gas. The pool covers that bound plus the initial gas budget
+divided by 121, capped at the entire 32-bit page domain. The driver
+can retry with larger local storage for effects and serialization.
+Exhausting verifier workspace is a local failure and never changes
+guest gas or commits an incomplete map.

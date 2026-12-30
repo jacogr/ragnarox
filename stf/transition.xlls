@@ -1,0 +1,93 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 header.tex and state transition ordering.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-types:primitive> { %TimeSlot, %Hash }
+&import <rx-types:config> { %Config }
+&import <rx-types:block> { %Block, %BlockSlots }
+&import <rx-stf:admission> { @admission.check }
+&import <rx-stf:hostread> { %HostError, &HostError::State }
+&import <rx-stf:ancestry> { @transition.links }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-stf:prior> { %Prior }
+&import <rx-stf:disputes> { %Judges, @disputes.apply }
+&import <rx-stf:safrole> { %SafroleWork, %SafroleState, @safrole.apply }
+&import <rx-stf:history> { @history.correct }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+&import <rx-stf:assurancecheck> { @assurances.apply }
+&import <rx-stf:reportrotation> { %ReportEpoch }
+&import <rx-stf:reportcontext> { %ReportContext, %ReportAncestor }
+&import <rx-stf:reports> { %ReportResult, @reports.apply }
+&import <rx-stf:services> { %ServiceChange, %Services, @services.init }
+&import <rx-stf:finalize> { %FinalInput, %FinalSpace, %FinalChapters, @finalize.run }
+
+%TransitionSpace = &struct {
+	block: %BlockSlots,
+	corrected: %Slice(%RecentBlock), links: %Slice(%ReportAncestor), judged: %Slice(%Assignment),
+	sets: %Slice(i8), scratch: %Slice(i8), roles: %SafroleWork, assurances: %AssuranceOutcome,
+	reports: %ReportResult, changes: %Slice(%ServiceChange), arena: %Slice(i8), final: %FinalSpace
+}
+%Transition = &struct {
+	roles: %SafroleState, sets: %Judgements, assignments: %Slice(%Assignment), final: %FinalChapters
+}
+
+; Derive all chapters from the prior state and admitted block. Nothing
+; in the workspace is published until the final transition succeeds.
+define !(%HostError)%Transition @transition.apply(%Config %cfg, %Prior %prior, %Bytes %wire, %Hash %parent, %Hash %root,
+		%TimeSlot %ceiling, %Slice(&const %Bytes) %archive, &ref %TransitionSpace ~s) {
+	%admitted = &try(&HostError::State) @admission.check(%cfg, %wire, %parent, %root, %prior/slot, %ceiling, ~s/block, ~s/scratch)
+	%block = %admitted/block
+	%h = %block/header/unsigned
+	~ctx: %ReportContext = %prior/context
+	~ctx/history = &try(&HostError::State) @history.correct(%prior/context/history, %h/state, ~s/corrected)
+	~ctx/retained = &try(&HostError::State) @transition.links(%cfg, %block/header, %prior/slot, %archive, ~s/links)
+	%tiny = icmp eq i32 %cfg/cores, 2
+	~ctx/horizon = select i1 %tiny, i32 24, i32 14400
+	~judges: %Judges
+	~judges/slot = %prior/slot
+	~judges/current = %prior/active
+	~judges/previous = %prior/previous
+	%judged = &try(&HostError::State) @disputes.apply(%cfg, ~judges, %prior/sets, %block/extrinsic/disputes,
+		%h/offenders, ~ctx/prior, ~s/judged, ~s/sets, ~s/scratch)
+	~before: %SafroleState
+	~before/slot = %prior/slot
+	~before/previous = %prior/previous
+	~before/active = %prior/active
+	~before/entropy = %prior/entropy
+	~before/contest = %prior/contest
+	%roles = &try(&HostError::State) @safrole.apply(%cfg, ~before, %prior/staging, %judged/sets/offenders,
+		%block, %ceiling, ~s/roles)
+	%resolved = &try(&HostError::State) @assurances.apply(%cfg, %h/slot, %h/parent, %prior/active,
+		%roles/state/active/len, %judged/assignments, %block/extrinsic/assurances, ~s/assurances)
+	~epoch: %ReportEpoch
+	~epoch/period = select i1 %tiny, i32 4, i32 10
+	~epoch/slot = %h/slot
+	~epoch/active = %roles/state/active
+	~epoch/previous = %roles/state/previous
+	~epoch/entropy = %roles/state/entropy
+	%reports = &try(&HostError::State) @reports.apply(%cfg, ~epoch, %judged/sets/offenders, ~ctx, %resolved/assignments,
+		%block/extrinsic/guarantees, ~s/scratch, ~s/reports)
+	~input: %FinalInput
+	~input/before = %prior/slot
+	~input/queue/ready = ~ctx/ready
+	~input/queue/history = ~ctx/accumulated
+	~input/control = %prior/control
+	~input/pools = ~ctx/pools
+	~input/epochs/current = %prior/activity/current
+	~input/epochs/previous = %prior/activity/previous
+	~input/corrected = ~ctx/history
+	~input/entropy/bytes = &try(&HostError::State) @slice.sub(~epoch/entropy/hashes, 0, 32)
+	~input/active = ~epoch/active
+	~input/reporters = %reports/reporters
+	~input/available = %resolved/available
+	%base = @services.init(%prior/extra, ~s/changes, ~s/arena)
+	~out: %Transition
+	~out/roles = %roles/state
+	~out/sets = %judged/sets
+	~out/assignments = %reports/assignments
+	~out/final = &try @finalize.run(%cfg, %block, %base, ~input, ~s/final)
+	&ret ~out
+}
