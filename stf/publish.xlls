@@ -1,0 +1,86 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, posterior map assembly.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { @slot.write }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:stateauth> { %AuthPool, @state.pools.write, @state.queues.write }
+&import <rx-types:statehistory> { @state.history.write }
+&import <rx-types:statesafrole> { @state.validators.write, @state.entropy.write, @state.safrole.write }
+&import <rx-types:statecontrol> { @state.judgements.write, @state.privileges.write, @state.accumulated.write }
+&import <rx-types:stateactivity> { @state.activity.write }
+&import <rx-types:statework> { %Assignment, %ReadySlot, @state.assignments.write, @state.ready.write }
+&import <rx-types:stateoutput> { %AccOutput, @state.outputs.write }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statemap> { @state.map }
+&import <rx-stf:transition> { %Transition }
+
+; Take the just-written chapter while keeping the next write disjoint.
+define private %Bytes @chapter.next(&const %Writer ~w, &ref i64 ~pos) {
+	%len = sub i64 ~w/pos, ~pos
+	%bytes = @slice.from<&const i8>(&addr(~w/bytes/data[~pos]), %len)
+	~pos = ~w/pos
+	&ret %bytes
+}
+
+; Staging is already a complete encoded C(7), including its natural count.
+define private i1 @chapters.write(%Config %cfg, &const %Transition ~state, %Slice(i8) %buffer,
+		%Slice(i8) %scratch, &ref [16 x %Bytes] ~c) {
+	~w: %Writer = @writer.from(%buffer)
+	~start: i64 = 0
+	%f = ~state/final
+	%control = %f/acc/result/control
+	%pools = @slice.from<&const %AuthPool>(%f/pools/data, %f/pools/len)
+	&try @state.pools.write(~w, %cfg, %pools, %scratch)
+	~c[0] = @chapter.next(~w, ~start)
+	&try @state.queues.write(~w, %cfg, %control/queues)
+	~c[1] = @chapter.next(~w, ~start)
+	&try @state.history.write(~w, %cfg, %f/history, %scratch)
+	~c[2] = @chapter.next(~w, ~start)
+	&try @state.safrole.write(~w, %cfg, ~state/roles/contest, %scratch)
+	~c[3] = @chapter.next(~w, ~start)
+	&try @state.judgements.write(~w, ~state/sets, %scratch)
+	~c[4] = @chapter.next(~w, ~start)
+	&try @state.entropy.write(~w, ~state/roles/entropy)
+	~c[5] = @chapter.next(~w, ~start)
+	~c[6] = %control/staging
+	%active = @slice.from<&const %ValidatorKey>(~state/roles/active/data, ~state/roles/active/len)
+	&try @state.validators.write(~w, %cfg, %active, %scratch)
+	~c[7] = @chapter.next(~w, ~start)
+	%previous = @slice.from<&const %ValidatorKey>(~state/roles/previous/data, ~state/roles/previous/len)
+	&try @state.validators.write(~w, %cfg, %previous, %scratch)
+	~c[8] = @chapter.next(~w, ~start)
+	%rows = @slice.from<&const %Assignment>(~state/assignments/data, ~state/assignments/len)
+	&try @state.assignments.write(~w, %cfg, %rows, %scratch)
+	~c[9] = @chapter.next(~w, ~start)
+	&try @slot.write(~w, ~state/roles/slot)
+	~c[10] = @chapter.next(~w, ~start)
+	&try @state.privileges.write(~w, %cfg, %control/privileges, %scratch)
+	~c[11] = @chapter.next(~w, ~start)
+	&try @state.activity.write(~w, %cfg, %f/activity, %scratch)
+	~c[12] = @chapter.next(~w, ~start)
+	%ready = @slice.from<&const %ReadySlot>(%f/acc/queue/ready/data, %f/acc/queue/ready/len)
+	&try @state.ready.write(~w, %cfg, %ready, %scratch)
+	~c[13] = @chapter.next(~w, ~start)
+	%sets = @slice.from<&const %Bytes>(%f/acc/queue/history/data, %f/acc/queue/history/len)
+	&try @state.accumulated.write(~w, %cfg, %sets, %scratch)
+	~c[14] = @chapter.next(~w, ~start)
+	%outputs = @slice.from<&const %AccOutput>(%f/acc/result/outputs/data, %f/acc/result/outputs/len)
+	&try @state.outputs.write(~w, %outputs, %scratch)
+	~c[15] = @chapter.next(~w, ~start)
+	&ret true
+}
+
+; Write the chapter prefix and sorted service records after all chapters succeed.
+define ?%Slice(%StateEntry) @transition.map(%Config %cfg, &const %Transition ~state,
+		%Slice(i8) %buffer, %Slice(i8) %scratch, %Slice(%StateEntry) %slots) {
+	~chapters: [16 x %Bytes]
+	; Discard staged values on any encoding or storage error.
+	&if !@chapters.write(%cfg, ~state, %buffer, %scratch, ~chapters) { &ret(none) }
+	%records = ~state/final/acc/records
+	%extras = @slice.from<&const %StateEntry>(%records/data, %records/len)
+	&ret &try @state.map(@slice.from<&const %Bytes>(&addr(~chapters[0]), 16), %extras, %slots)
+}

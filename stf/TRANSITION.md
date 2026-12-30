@@ -62,3 +62,49 @@ tools/native-xllc test tests/stf/ancestry.xlls -O0
 tools/native-xllc test tests/stf/prior.xlls -O3
 tools/native-xllc test tests/stf/ancestry.xlls -O3
 ```
+
+## Deriving a block
+
+Use the same profile at every stage and link the native
+[Safrole verifier](SAFROLE.md). [The transition](transition.xlls) exposes
+`@transition.apply(cfg, prior, wire, parent, root, ceiling, archive, space)`.
+Pass the prior reader result, original signed block, accepted parent
+header hash, computed prior root, inclusive slot ceiling and authenticated
+header archive. Retain at least the immediate parent and every ancestor
+needed for a lookup. The horizon is 24 slots on Tiny and 14,400 on Full.
+
+1. Check parent, prior root, time and the extrinsic commitment. Correct
+   the prior recent history with the parent state root and bind the archive.
+2. Apply Disputes using the prior validator sets. Supply the resulting
+   offenders to Safrole and Reports. Verify markers, seal and VRF proofs.
+3. Authenticate Assurances against prior active keys and resolve the
+   judged assignments. Admit Reports with the new epoch and the resulting
+   vacancies. Context checks use the original assignments.
+4. Execute [Accumulation](ACCUMULATION.md) with the newly available
+   reports and current entropy. Derive the remaining account records,
+   queues, output log, authorization pools, history and statistics.
+
+Provide separate writable `%TransitionSpace` slices for the block fields,
+corrected history, ancestor links, judged assignments, encoded dispute
+sets, assurances, reports, service journal and finalization. Size shared
+temporary bytes for the largest of the admission preimages, dispute
+report serialization and Reports credentials. Include the embedded
+Safrole workspace. Keep this object at a stable address, with the original
+inputs and all referenced storage live through serialization. Failure may
+consume scratch. A local host error aborts the transition.
+
+## Publishing a complete map
+
+After success call [`@transition.map(cfg, result, buffer, scratch, slots)`](publish.xlls).
+Provide one buffer for the encoded chapters, separate staging bytes
+for the largest chapter, and one destination slot per live service
+record plus sixteen. C(7) already includes its validator count and
+borrows the selected staging bytes. Other encoded chapters borrow the
+buffer. Service records borrow the retained execution results and prior
+state. The returned array contains the sixteen positional entries then
+the ordered service records. A short buffer, malformed chapter or invalid
+service index returns `none`. Discard scratch on any failure.
+
+Rebuild the trie from the complete array. Publish state and advance
+the header archive together only after the root succeeds. Copy borrowed
+bytes before releasing or reusing their backing.
