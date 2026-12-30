@@ -1,0 +1,100 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, computereport and countupexports.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:manifest> { @extrinsic.ref.read }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-stf:refine> { %Refinement }
+
+; Keep this storage stationary. Digests borrow the package and their payload
+; hashes here. The two caller buffers must be disjoint from guest scratch.
+%WorkOutputs = &struct {
+	hashes: [16 x [32 x i8]], digests: [16 x %WorkDigest], count: i64,
+	variable: %Slice(i8), bytes: i64, segments: %Slice(%Segment), exported: i64
+}
+
+; Start a new report with the successful authorization trace.
+define i1 @outputs.begin(&ref %WorkOutputs ~out, %Bytes %trace) {
+	&try icmp ule i64 %trace/len, 49152
+	&try icmp ule i64 %trace/len, ~out/variable/len
+	; Empty traces need no storage.
+	&if icmp ne i64 %trace/len, 0 {
+		call void @llvm.memcpy.p0.p0.i64(ptr ~out/variable/data, ptr %trace/data, i64 %trace/len, i1 false)
+	}
+	~out/bytes = %trace/len
+	~out/count = 0
+	~out/exported = 0
+	&ret true
+}
+
+; Guest errors win over size, and size wins over an incorrect export count.
+define private i8 @outputs.tag(%Refinement %run, i64 %remaining, i64 %declared) {
+	; Preserve guest errors even at the report limit.
+	&if icmp ne i8 %run/result/tag, 0 { &ret %run/result/tag }
+	; Charge only the accepted output bytes from earlier items.
+	&if icmp ugt i64 %run/result/output/len, %remaining { &ret 4 }
+	; Both excess and missing exports invalidate the result.
+	&if icmp ne i64 %run/exports/len, %declared { &ret 3 }
+	&ret 0
+}
+
+; Append one decoded item and its Refine outcome. Local capacity failures
+; leave the accepted prefix intact and never become guest errors.
+define i1 @outputs.append(&ref %WorkOutputs ~out, %WorkItem %item, %Refinement %run) {
+	&try icmp ult i64 ~out/count, 16
+	&try icmp ule i64 ~out/exported, 3072
+	&try icmp ule i64 %item/exports, &(sub i64 3072, ~out/exported)
+	%end = add i64 ~out/exported, %item/exports
+	&try icmp ule i64 %end, ~out/segments/len
+	&try icmp ule i64 ~out/bytes, 49152
+	~d: %WorkDigest = zeroinitializer
+	~d/service = %item/service
+	~d/code = %item/code
+	~d/limit = %item/accumulate
+	~d/used = %run/used
+	~d/imports = udiv i64 %item/imports/len, 34
+	~d/extrinsics = udiv i64 %item/extrinsics/len, 36
+	~d/exports = %item/exports
+	~r: %Reader = @reader.from(%item/extrinsics)
+	; The size statistic counts external bytes only.
+	&while icmp ult i64 ~r/pos, %item/extrinsics/len {
+		%ref = &try(success) @extrinsic.ref.read(~r)
+		~d/size = add i64 ~d/size, &(zext i32 %ref/length to i64)
+	}
+	~d/result/tag = @outputs.tag(%run, &(sub i64 49152, ~out/bytes), %item/exports)
+	%ok = icmp eq i8 ~d/result/tag, 0
+	%blob = %run/result/output
+	; Copy accepted bytes before the next Refine invocation reuses scratch.
+	&if and i1 %ok, &(icmp ne i64 %blob/len, 0) {
+		%next = add i64 ~out/bytes, %blob/len
+		&try icmp ule i64 %next, ~out/variable/len
+		%dst = &addr(~out/variable/data[~out/bytes])
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %blob/data, i64 %blob/len, i1 false)
+		~d/result/output = @slice.from<&const i8>(%dst, %blob/len)
+		~out/bytes = %next
+	}
+	; Every item owns its declared span even on failure.
+	&if icmp ne i64 %item/exports, 0 {
+		%start = &addr(~out/segments/data[~out/exported]/bytes[0])
+		%size = mul i64 %item/exports, 4104
+		; Retain the successful export sequence in order.
+		&if %ok {
+			call void @llvm.memcpy.p0.p0.i64(ptr %start, ptr %run/exports/data, i64 %size, i1 false)
+		; Clear all declared slots, including any stale data from prior reports.
+		} &else {
+			call void @llvm.memset.p0.i64(ptr %start, i8 0, i64 %size, i1 false)
+		}
+	}
+	@blake2b.256(%item/payload, ~out/hashes[~out/count])
+	~d/payload/bytes = @slice.from<&const i8>(&addr(~out/hashes[~out/count][0]), 32)
+	~out/digests[~out/count] = ~d
+	~out/count = add i64 ~out/count, 1
+	~out/exported = %end
+	&ret true
+}

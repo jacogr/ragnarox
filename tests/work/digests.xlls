@@ -1,0 +1,112 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:item> { %WorkItem }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-stf:refine> { %Refinement }
+&import <rx-work:digests> { %WorkOutputs, @outputs.begin, @outputs.append }
+
+&test "failed exports occupy their entire declared span without consuming output bytes" {
+	~out: %WorkOutputs = zeroinitializer
+	~data: [49153 x i8] = zeroinitializer
+	~saved: [49152 x i8]
+	~slots: [6 x %Segment]
+	~out/variable = @slice.from(&addr(~saved[0]), 49152)
+	~out/segments = @slice.from(&addr(~slots[0]), 6)
+	~item: %WorkItem = zeroinitializer
+	~item/exports = 2
+	~run: %Refinement = zeroinitializer
+	~run/used = 93
+	~i: i64 = 0
+	; Poison every destination byte before resolving the failures.
+	&while icmp ult i64 ~i, 24624 {
+		~slots[&(udiv i64 ~i, 4104)]/bytes[&(urem i64 ~i, 4104)] = 77
+		~i = add i64 ~i, 1
+	}
+	&try !@outputs.begin(~out, &(@slice.from<&const i8>(&addr(~data[0]), 49153)))
+	~data[0] = 9
+	&try @outputs.begin(~out, &(@slice.from<&const i8>(&addr(~data[0]), 49151)))
+	~data[0] = 8
+	; An oversized blob wins over a missing export.
+	~run/result/output = @slice.from<&const i8>(&addr(~data[0]), 2)
+	&try @outputs.append(~out, ~item, ~run)
+	&try icmp eq i8 ~out/digests[0]/result/tag, 4
+	; A fitting blob with missing exports still leaves the last byte free.
+	~run/result/output/len = 1
+	&try @outputs.append(~out, ~item, ~run)
+	&try icmp eq i8 ~out/digests[1]/result/tag, 3
+	~item/exports = 0
+	&try @outputs.append(~out, ~item, ~run)
+	&try icmp eq i8 ~out/digests[2]/result/tag, 0
+	&try icmp eq i64 ~out/bytes, 49152
+	&try icmp eq i8 ~saved[0], 9
+	&try icmp eq i8 ~saved[49151], 8
+	; A guest panic at the limit retains its gas and error.
+	~run/result/tag = 2
+	~run/result/output/len = 0
+	~item/exports = 2
+	&try @outputs.append(~out, ~item, ~run)
+	&try icmp eq i8 ~out/digests[3]/result/tag, 2
+	&try icmp eq i64 ~out/digests[3]/used, 93
+	&try icmp eq i64 ~out/exported, 6
+	~i = 0
+	; All three failed spans are full zero segments.
+	&while icmp ult i64 ~i, 24624 {
+		&try icmp eq i8 ~slots[&(udiv i64 ~i, 4104)]/bytes[&(urem i64 ~i, 4104)], 0
+		~i = add i64 ~i, 1
+	}
+	; A fresh full-size trace still permits a zero-byte success.
+	&try @outputs.begin(~out, &(@slice.from<&const i8>(&addr(~data[0]), 49152)))
+	~item/exports = 0
+	~run/result/tag = 0
+	&try @outputs.append(~out, ~item, ~run)
+	&try icmp eq i64 ~out/count, 1
+	&try icmp eq i64 ~out/exported, 0
+	&try icmp eq i8 ~out/digests[0]/result/tag, 0
+}
+
+&test "digest counters and accepted bytes survive guest reuse and local capacity errors" {
+	~out: %WorkOutputs = zeroinitializer
+	~saved: [3 x i8]
+	~slots: [2 x %Segment]
+	~guest: [2 x %Segment] = zeroinitializer
+	~guest[1]/bytes[4103] = 81
+	~data: [3 x i8] = c"abc"
+	~manifest: [72 x i8] = zeroinitializer
+	~manifest[32] = 9
+	~manifest[69] = 1
+	~item: %WorkItem = zeroinitializer
+	~item/accumulate = 23
+	~item/payload = @slice.from<&const i8>(&addr(~data[0]), 3)
+	~item/imports = @slice.from<&const i8>(&addr(~manifest[0]), 34)
+	~item/extrinsics = @slice.from<&const i8>(&addr(~manifest[0]), 72)
+	~item/exports = 2
+	~run: %Refinement = zeroinitializer
+	~run/exports = @slice.from<&const %Segment>(&addr(~guest[0]), 2)
+	~run/result/output = ~item/payload
+	~out/variable = @slice.from(&addr(~saved[0]), 2)
+	~out/segments = @slice.from(&addr(~slots[0]), 1)
+	~empty: %Bytes = zeroinitializer
+	&try @outputs.begin(~out, ~empty)
+	&try !@outputs.append(~out, ~item, ~run)
+	~out/segments/len = 2
+	&try !@outputs.append(~out, ~item, ~run)
+	&try icmp eq i64 ~out/count, 0
+	&try icmp eq i64 ~out/exported, 0
+	~out/variable/len = 3
+	&try @outputs.append(~out, ~item, ~run)
+	~guest[1]/bytes[4103] = 0
+	~data[0] = 0
+	&try icmp eq i8 ~slots[1]/bytes[4103], 81
+	%d = ~out/digests[0]
+	&try icmp eq i8 %d/result/output/data[0], 97
+	&try icmp eq i64 %d/limit, 23
+	&try icmp eq i64 %d/imports, 1
+	&try icmp eq i64 %d/extrinsics, 2
+	&try icmp eq i64 %d/size, 265
+	&try icmp eq i64 %d/exports, 2
+	&try icmp eq i64 %d/payload/bytes/len, 32
+	&try icmp eq i8 %d/payload/bytes/data[0], 189
+	&try icmp eq i8 %d/payload/bytes/data[31], 25
+}
