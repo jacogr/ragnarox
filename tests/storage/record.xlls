@@ -1,0 +1,101 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock, %MapSpace, @record.root, @record.encode, @record.decode }
+
+; Structural storage fixture. Signed replay covers transition admission.
+define private i1 @record.case(%Config %cfg, %Config %other) {
+	~wire: [305 x i8] = zeroinitializer
+	~wire[96] = 4
+	~b: %StoredBlock = zeroinitializer
+	~b/wire = @slice.from<&const i8>(&addr(~wire[0]), 305)
+	~b/target/header = @slice.from<&const i8>(&addr(~wire[0]), 297)
+	~b/parent = @slice.from<&const i8>(&addr(~wire[0]), 32)
+	~b/slot/value = 4
+	~b/sealer = &s"0123456789abcdefghijklmnopqrstuv0"
+	~b/accumulated = &s"0123456789abcdefghijklmnopqrstuv"
+	~hash: [32 x i8]
+	@blake2b.256(~b/target/header, ~hash)
+	~b/target/hash = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~rows: [3 x %StateEntry] = zeroinitializer
+	~rows[0]/key[0] = 255
+	~rows[0]/value = &s"abcdefghijklmnopqrstuvwxyz0123456789"
+	~rows[1]/key[30] = 1
+	~rows[2]/value = &s"abc"
+	~b/state = @slice.from<&const %StateEntry>(&addr(~rows[0]), 3)
+	~entries: [3 x %Entry]
+	~order: [3 x i64]
+	~space: %MapSpace
+	~space/entries = @slice.from(&addr(~entries[0]), 3)
+	~space/order = @slice.from(&addr(~order[0]), 3)
+	~root: [32 x i8]
+	&try @record.root(~b/state, ~space, ~root)
+	~b/target/root = @slice.from<&const i8>(&addr(~root[0]), 32)
+	~a: [640 x i8]
+	~c: [640 x i8]
+	%dst = @slice.from(&addr(~a[0]), 640)
+	%second = @slice.from(&addr(~c[0]), 640)
+	%record = &try(success) @record.encode(%cfg, ~b, ~space, %dst)
+	~result: [3 x %StateEntry]
+	%slots = @slice.from(&addr(~result[0]), 3)
+	~decoded = &try(success) @record.decode(%cfg, %record, %slots, ~space)
+	&try @str.equal(~decoded/target/hash, ~b/target/hash)
+	&try @str.equal(~decoded/target/root, ~b/target/root)
+	&try @str.equal(~decoded/wire, ~b/wire)
+	&try @str.equal(~decoded/accumulated, ~b/accumulated)
+	&try icmp eq i64 ~decoded/state/len, 3
+	&try @str.equal(~decoded/state/data[0]/value, &s"abc")
+	&try icmp eq i8 ~decoded/state/data[1]/key[30], 1
+	&try icmp eq i64 ~decoded/state/data[1]/value/len, 0
+	&try @str.equal(~decoded/state/data[2]/value, ~rows[0]/value)
+	%again = &try(success) @record.encode(%cfg, ~decoded, ~space, %second)
+	&try @str.equal(%again, %record)
+	&try(none) @record.decode(%other, %record, %slots, ~space)
+	&try(none) @record.decode(%cfg, %record, zeroinitializer, ~space)
+	%short = sub i64 %record/len, 1
+	&try(none) @record.encode(%cfg, ~b, ~space, @slice.from(&addr(~c[0]), %short))
+	&try(none) @record.decode(%cfg, &(@slice.from<&const i8>(&addr(~a[0]), %short)), %slots, ~space)
+	~a[%short] = xor i8 ~a[%short], 1
+	&try(none) @record.decode(%cfg, %record, %slots, ~space)
+	; A matching checksum cannot justify an unrelated posterior root.
+	~a[44] = xor i8 ~a[44], 1
+	%payload = sub i64 %record/len, 32
+	~sum: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(&addr(~a[0]), %payload), ~sum)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~a[%payload]), ptr &addr(~sum[0]), i64 32, i1 false)
+	&try(none) @record.decode(%cfg, %record, %slots, ~space)
+	; Check the header identity independently of slot and parent metadata.
+	~hash[31] = xor i8 ~hash[31], 1
+	&try(none) @record.encode(%cfg, ~b, ~space, %dst)
+	~hash[31] = xor i8 ~hash[31], 1
+	~root[0] = xor i8 ~root[0], 1
+	&try(none) @record.encode(%cfg, ~b, ~space, %dst)
+	~root[0] = xor i8 ~root[0], 1
+	~wire[96] = 5
+	&try(none) @record.encode(%cfg, ~b, ~space, %dst)
+	~wire[96] = 4
+	~rows[1]/key[30] = 0
+	&try(none) @record.encode(%cfg, ~b, ~space, %dst)
+	; A trusted genesis has an exact header and no transition metadata.
+	~b/wire = ~b/target/header
+	~b/sealer = zeroinitializer
+	~b/accumulated = zeroinitializer
+	~b/state = zeroinitializer
+	&try @record.root(~b/state, ~space, ~root)
+	%genesis = &try(success) @record.encode(%cfg, ~b, ~space, %dst)
+	%loaded = &try(success) @record.decode(%cfg, %genesis, zeroinitializer, ~space)
+	&try icmp eq i64 %loaded/state/len, 0
+	&ret true
+}
+
+&test "stored transitions bind signed identities and complete posterior maps" {
+	&try @record.case(@config.tiny(), @config.full())
+	&try @record.case(@config.full(), @config.tiny())
+}
