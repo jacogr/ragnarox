@@ -21,6 +21,7 @@ class CompilerTests(unittest.TestCase):
                     "target-feature=+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh"]
         # Cargo gives its encoded channel precedence over the space-separated channel.
         for key, sep in (("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")):
+            # Inspect both language settings while the scoped environment is active.
             def check(out, compiler, isa, optimization):
                 self.assertEqual(isa, "armv8.2-a+sha3")
                 self.assertEqual(os.environ["RX_BENCH_ISA"], isa)

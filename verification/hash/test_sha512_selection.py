@@ -61,6 +61,16 @@ class SelectionTests(unittest.TestCase):
         self.source.write_text('target triple = "aarch64-unknown-linux-gnu"\n')
         self.assertNotIn("--clang-arg=-mtune=generic", self.arguments(ARCH="aarch64"))
 
+    def test_triple_prose(self):
+        """Keep ordinary builds enabled when prose includes the word triple."""
+        flag = "--clang-arg=-march=armv8.2-a+sha3"
+        self.source.write_text('; three inputs form a triple\n&test "a target triple is prose" {}\n')
+        self.assertIn(flag, self.arguments(ARCH="aarch64"))
+        self.assertIn(flag, self.arguments(ARCH="aarch64", command="test", root=self.folder))
+        self.source.write_text('target ; split across lines\n triple = "x86_64-unknown-linux-gnu"\n')
+        self.assertNotIn(flag, self.arguments(ARCH="aarch64"))
+        self.assertNotIn(flag, self.arguments(ARCH="aarch64", command="test", root=self.folder))
+
     def test_cross(self):
         """Pass explicit targets through without native x86 flags."""
         flag = "--clang-arg=-march=x86-64-v3"
