@@ -3,7 +3,12 @@ Copyright (c) 2026 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# Ed25519 verification arithmetic
+# Verification libraries
+
+[Bandersnatch](bandersnatch/README.md) uses an explicitly linked Rust
+library. The Ed25519 implementation below needs only xllc.
+
+## Ed25519 verification arithmetic
 
 These internal helpers operate on public verification inputs only. They
 branch on public values. Do not use them for secret-key operations.

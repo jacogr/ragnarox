@@ -98,7 +98,7 @@ def array(pairs):
     return (Entry * len(pairs))(*(Entry((c.c_uint8 * 31).from_buffer_copy(k), v, len(v)) for k, v in pairs))
 
 
-def build_library(out, source, imports, *, level="-O3"):
+def build_library(out, source, imports, *, level="-O3", libraries=()):
     """Build a local verification bridge with the repository toolchain."""
     # Only the two repository test configurations are supported here.
     if level not in ("-O0", "-O3"):
@@ -111,7 +111,7 @@ def build_library(out, source, imports, *, level="-O3"):
                     level, "--emit=obj", "-o", obj], cwd=ROOT, check=True)
     clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
     mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    subprocess.run([clang, mode, obj, "-o", library], check=True)
+    subprocess.run([clang, mode, obj, *libraries, "-o", library], check=True)
     return c.CDLL(str(library))
 
 
