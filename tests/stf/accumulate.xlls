@@ -16,7 +16,7 @@
 &import <rx-stf:accumulate> { @accumulate.run }
 
 ; Install a service with its code preimage and execute one standard guest.
-define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expectedGas, i64 %changes, i1 %local) {
+define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expectedGas, i64 %changes, i1 %local, i64 %memos) {
 	~req: %AccRequest = zeroinitializer
 	~req/config = @config.tiny()
 	~req/entropy/bytes = &s"0123456789abcdefghijklmnopqrstuv"
@@ -32,8 +32,8 @@ define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expec
 	~tag: [5 x i8]
 	&try @state.request(~req/id, ~hash, &(trunc i64 %code/len to i32), ~times, @slice.from(&addr(~tag[0]), 5), ~prior[1])
 	~log: [3 x %ServiceChange]
-	~buf: [211 x i8]
-	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 3), @slice.from(&addr(~buf[0]), 211))
+	~buf: [315 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 3), @slice.from(&addr(~buf[0]), 315))
 	~a: %ServiceAccount = zeroinitializer
 	~a/code = ~hash
 	~a/balance = 146
@@ -43,6 +43,10 @@ define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expec
 	~scratch/pages = @slice.from(&addr(~pages[0]), 2)
 	~bytes: [123 x i8]
 	~scratch/bytes = @slice.from(&addr(~bytes[0]), 123)
+	~transfers: [2 x %Transfer]
+	~memoBytes: [256 x i8]
+	~scratch/transfers = @slice.from(&addr(~transfers[0]), 2)
+	~scratch/memos = @slice.from(&addr(~memoBytes[0]), 256)
 	~ids: [1 x %ServiceId]
 	~scratch/modified = @slice.from(&addr(~ids[0]), 1)
 	~key: [1 x i8]
@@ -65,6 +69,21 @@ define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expec
 	%out = &try(success) @accumulate.run(~req, ~view, ~scratch)
 	&try @str.equal(%out/yield, %expected)
 	&try icmp eq i64 %out/modified/len, %changes
+	&try icmp eq i64 %out/transfers/len, %memos
+	; Each retained memo must have its corresponding debit.
+	&if icmp ne i64 %memos, 0 {
+		%after = &try(success) @services.account(~view, ~req/id)
+		%balance = select i1 &(icmp eq i64 %memos, 1), i64 145, i64 143
+		&try icmp eq i64 %after/value/balance, %balance
+		&try icmp eq i64 %out/transfers/data[0]/amount, 1
+		&try icmp eq i8 %out/transfers/data[0]/memo/data[0], 97
+		; A normal return retains the second transfer too.
+		&if icmp eq i64 %memos, 2 {
+			&try icmp eq i64 %out/transfers/data[1]/amount, 2
+			&try icmp eq i8 %out/transfers/data[1]/memo/data[0], 98
+		}
+		&ret true
+	}
 	%storage = &try(success) @services.storage(~view, ~req/id, &s"a", ~scratch/storage/work)
 	&try icmp eq i1 %storage/present, &(icmp ne i64 %changes, 0)
 	; A retained write owns its stored value.
@@ -79,31 +98,31 @@ define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expec
 &test "explicit 32-byte output overrides yield" {
 	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\33\07\20\00\01\33\08\20\32\00\3F\14\12"
-	&try @exercise(~code, 1000, &s"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", -1, 0, false)
+	&try @exercise(~code, 1000, &s"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", -1, 0, false, 0)
 }
 
 &test "a 33-byte output retains the regular yield" {
 	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\33\07\00\00\01\33\08\21\32\00\3F\14\12"
-	&try @exercise(~code, 1000, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, 0, false)
+	&try @exercise(~code, 1000, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, 0, false, 0)
 }
 
 &test "panic rolls back to checkpoint after a second yield" {
 	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\0A\13\33\07\20\00\01\0A\1B\00\3F\54\28"
-	&try @exercise(~code, 1000, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, 0, false)
+	&try @exercise(~code, 1000, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, 0, false, 0)
 }
 
 &test "an uncheckpointed yield is lost on trap" {
 	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\12\00\00\00\00\00\0D\00\00\00\00\00\33\07\00\00\01\0A\1B\00\3F\14"
-	&try @exercise(~code, 1000, &s"", -1, 0, false)
+	&try @exercise(~code, 1000, &s"", -1, 0, false, 0)
 }
 
 &test "gas exhaustion selects the initial checkpoint" {
 	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\13\00\00\00\00\00\0E\00\00\00\00\00\33\07\00\00\01\0A\1B\32\00\3F\14"
-	&try @exercise(~code, 150, &s"", 150, 0, false)
+	&try @exercise(~code, 150, &s"", 150, 0, false, 0)
 }
 
 &test "missing code retains both transfer credits and missing accounts remain absent" {
@@ -140,24 +159,33 @@ define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expec
 &test "trap discards a storage write" {
 	; Write one byte at key a before the final host calls and trap.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\22\00\00\00\00\00\1B\00\00\00\00\00\33\07\FF\33\08\00\00\01\33\09\01\33\0A\01\00\01\33\0B\01\0A\05\00\3F\21\21\05"
-	&try @exercise(~code, 10000, &s"", -1, 0, false)
+	&try @exercise(~code, 10000, &s"", -1, 0, false, 0)
 }
 
 &test "checkpoint retains a storage write before trap" {
 	; Write one byte at key a before the final host calls and trap.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\24\00\00\00\00\00\1D\00\00\00\00\00\33\07\FF\33\08\00\00\01\33\09\01\33\0A\01\00\01\33\0B\01\0A\05\0A\13\00\3F\21\21\15"
-	&try @exercise(~code, 10000, &s"", -1, 1, false)
+	&try @exercise(~code, 10000, &s"", -1, 1, false, 0)
 }
 
 &test "local refusal discards even checkpointed storage" {
 	; Write one byte at key a before the final host calls and trap.
 	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\2D\00\00\00\00\00\25\00\00\00\00\00\33\07\FF\33\08\00\00\01\33\09\01\33\0A\01\00\01\33\0B\01\0A\05\0A\13\33\07\FF\33\09\02\0A\04\00\3F\21\21\95\14"
-	&try @exercise(~code, 10000, &s"", -1, 0, true)
+	&try @exercise(~code, 10000, &s"", -1, 0, true, 0)
 }
 
 &test "unpaid entry block preserves gas while an exactly funded return consumes it" {
 	; Five traps then jump_ind r0 at byte five.
 	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\0B\00\00\00\00\00\07\00\00\00\00\00\32\00\3F"
-	&try @exercise(~code, 21, &s"", 0, 0, false)
-	&try @exercise(~code, 22, &s"", 22, 0, false)
+	&try @exercise(~code, 21, &s"", 0, 0, false, 0)
+	&try @exercise(~code, 22, &s"", 22, 0, false, 0)
+}
+
+&test "checkpoint preserves only the first deferred debit and memo on trap" {
+	; Send one unit with memo a, checkpoint, then two units with memo b.
+	~trap: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\34\00\00\00\00\00\2B\00\00\00\00\00\33\07\FF\33\08\FF\33\09\00\33\0A\01\33\0B\00\33\0C\00\00\01\0A\16\0A\13\33\07\FF\33\0A\02\33\0C\20\00\01\0A\16\00\3F\49\12\2A\09\05"
+	&try @exercise(~trap, 10000, &s"", -1, 1, false, 1)
+	; Replacing the trap with a normal halt retains both.
+	~halt: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\35\00\00\00\00\00\2C\00\00\00\00\00\33\07\FF\33\08\FF\33\09\00\33\0A\01\33\0B\00\33\0C\00\00\01\0A\16\0A\13\33\07\FF\33\0A\02\33\0C\20\00\01\0A\16\32\00\3F\49\12\2A\09\05"
+	&try @exercise(~halt, 10000, &s"", -1, 1, false, 2)
 }

@@ -1,0 +1,194 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, transfer.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, @services.account, @services.put }
+&import <rx-stf:servicepolicy> { @services.supervisor }
+&import <rx-stf:footprint> { @account.funded }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::OK, &HostCode::WHO, &HostCode::HUH, &HostCode::LOW, &HostCode::CASH, @calls.charge
+}
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, &HostError::Unrepresentable, @host.target }
+&import <rx-stf:hostwrite> { %Modified, @modified.add }
+
+%Deferred = &struct { entries: %Slice(%Transfer), memos: %Slice(i8), count: i64 }
+
+; Copy each successful memo out of guest RAM and keep prior entries stable.
+define private i1 @defer.append(&ref %Deferred ~list, %Transfer %t) {
+	&try icmp ult i64 ~list/count, ~list/entries/len
+	&try icmp ult i64 ~list/count, &(udiv i64 ~list/memos/len, 128)
+	%dst = &try(success) @slice.sub(~list/memos, &(mul i64 ~list/count, 128), 128)
+	~w: %Writer = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 128, %t/memo)
+	~t: %Transfer = %t
+	~t/memo = @slice.from<&const i8>(%dst/data, 128)
+	~list/entries/data[~list/count] = ~t
+	~list/count = add i64 ~list/count, 1
+	&ret true
+}
+
+; Authorize both sides. A deferred transfer has no destination authority
+; requirement. Immediate transfers within one account must change buckets.
+define private ?i1 @transfer.allowed(&const %Services ~view, %ServiceId %self, %Transfer %t, i64 %mode) {
+	; The mode is a full guest word.
+	&if icmp ugt i64 %mode, 3 { &ret false }
+	%from = &try @services.supervisor(~view, %t/source)
+	%regular = icmp eq i64 &(and i64 %mode, 1), 0
+	%own = and i1 %regular, &(icmp eq i32 %t/source/value, %self/value)
+	; Debit of the supervisor balance always requires supervisor authority.
+	&if !%own {
+		; Effective authority follows the current incarnation.
+		&if icmp ne i32 %from/value, %self/value { &ret false }
+	}
+	; Deferred funds are credited later by the destination invocation.
+	&if icmp ne i64 %t/memo/len, 0 { &ret true }
+	; Same-account modes 0 and 3 would debit and credit the same field.
+	&if icmp eq i32 %t/source/value, %t/dest/value {
+		; Mode 0 leaves the regular balance unchanged.
+		&if icmp eq i64 %mode, 0 { &ret false }
+		; Mode 3 leaves the supervisor balance unchanged.
+		&if icmp eq i64 %mode, 3 { &ret false }
+	}
+	%to = &try @services.supervisor(~view, %t/dest)
+	&ret or i1 &(icmp eq i32 %t/dest/value, %self/value), &(icmp eq i32 %to/value, %self/value)
+}
+
+; Calculate a debit on a private copy before any journal mutation.
+define private ?%ServiceAccount @transfer.debit(%ServiceAccount %a, i64 %mode, i64 %amount) {
+	~out: %ServiceAccount = %a
+	; Odd modes select the supervisor balance.
+	&if icmp ne i64 &(and i64 %mode, 1), 0 {
+		; Underflow maps to CASH.
+		&if icmp ult i64 %a/supervisorBalance, %amount { &ret(none) }
+		~out/supervisorBalance = sub i64 %a/supervisorBalance, %amount
+	; Ordinary debits must fit the main balance alone.
+	} &else {
+		; A second balance cannot cover a negative debit.
+		&if icmp ult i64 %a/balance, %amount { &ret(none) }
+		~out/balance = sub i64 %a/balance, %amount
+	}
+	&ret ~out
+}
+
+; Route a credit to the selected destination balance, rejecting overflow.
+define private ?%ServiceAccount @transfer.credit(%ServiceAccount %a, %Transfer %t) {
+	~out: %ServiceAccount = %a
+	%old = select i1 %t/supervisor, i64 %a/supervisorBalance, i64 %a/balance
+	%new = add i64 %old, %t/amount
+	; State cannot represent a carry into bit 64.
+	&if icmp ult i64 %new, %old { &ret(none) }
+	; Only modes 2 and 3 target the supervisor balance.
+	&if %t/supervisor {
+		~out/supervisorBalance = %new
+	; Otherwise credit the main balance.
+	} &else {
+		~out/balance = %new
+	}
+	&ret ~out
+}
+
+; Validate both accounts and stage the selected balance changes.
+define private !(%HostError)%Reply @transfer.apply(&ref %Services ~view, %ServiceId %self, &ref %Modified ~set,
+		&ref %Deferred ~list, %Transfer %t, i64 %mode, &ref i64 ~gas, &ref i64 ~r7) {
+	%src = &try(&HostError::State) @services.account(~view, %t/source)
+	%dst = &try(&HostError::State) @services.account(~view, %t/dest)
+	; Presence precedes mode, authority and funds checks.
+	&if !&(and i1 %src/present, %dst/present) {
+		~r7 = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	%allowed = &try(&HostError::State) @transfer.allowed(~view, %self, %t, %mode)
+	; An invalid mode and a denied operation share the same result.
+	&if !%allowed {
+		~r7 = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	%later = icmp ne i64 %t/memo/len, 0
+	; Only a memo-bearing transfer needs destination gas.
+	&if and i1 %later, &(icmp ult i64 %t/gas, %dst/value/minMemoGas) {
+		~r7 = add i64 &HostCode::LOW, 0
+		&ret &Reply::Continue
+	}
+	; A negative selected balance fails even if the combined balance fits.
+	&if %debited = @transfer.debit(%src/value, %mode, %t/amount) {
+		~source: %ServiceAccount = %debited
+		%same = icmp eq i32 %t/source/value, %t/dest/value
+		; Apply both sides of an internal move before the threshold check.
+		&if and i1 %same, &(xor i1 %later, true) {
+			~source = &try(&HostError::Unrepresentable) @transfer.credit(%debited, %t)
+		}
+		; A successful deferred transfer alone pays the extra gas.
+		&if @account.funded(~source) {
+			; The destination pays no invocation cost for immediate credit.
+			&if %later {
+				; Splitting the charge prevents overflow at the largest gas limit.
+				&if !@calls.charge(~gas, &(zext i64 %t/gas to i128)) { &ret &Reply::OutOfGas }
+			}
+			~trial: %Services = ~view
+			~ids: %Modified = ~set
+			; The source is always modified.
+			&if !@services.put(~trial, %t/source, ~source) { &ret(failure) &HostError::Resources }
+			; Publish neither side until all scratch fits.
+			&if !@modified.add(~ids, %t/source) { &ret(failure) &HostError::Resources }
+			; Deferred transfers append a stable memo and leave the destination untouched.
+			&if %later {
+				; No other fallible operation follows this append.
+				&if !@defer.append(~list, %t) { &ret(failure) &HostError::Resources }
+			; An internal move already has its credit.
+			} &else {
+				; A separate destination needs its own journal entry.
+				&if !%same {
+					%credited = &try(&HostError::Unrepresentable) @transfer.credit(%dst/value, %t)
+					; Append the credited account.
+					&if !@services.put(~trial, %t/dest, %credited) { &ret(failure) &HostError::Resources }
+					; Both identifiers participate in the round merge.
+					&if !@modified.add(~ids, %t/dest) { &ret(failure) &HostError::Resources }
+				}
+			}
+			~view = ~trial
+			~set = ~ids
+			~r7 = add i64 &HostCode::OK, 0
+			&ret &Reply::Continue
+		}
+	}
+	~r7 = add i64 &HostCode::CASH, 0
+	&ret &Reply::Continue
+}
+
+; Charge the unconditional base before examining the optional memo.
+define !(%HostError)%Reply @host.transfer(&ref %Services ~view, %ServiceId %self, &ref %Modified ~set,
+		&ref %Deferred ~list, &ref i64 ~gas, &ref [13 x i64] ~r, &const %Memory ~ram) {
+	; Every possible outcome costs at least the base.
+	&if !@calls.charge(~gas, 575) { &ret &Reply::OutOfGas }
+	~t: %Transfer = zeroinitializer
+	~memo: [128 x i8]
+	; Address zero selects immediate credit without reading RAM.
+	&if icmp ne i64 ~r[12], 0 {
+		%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[12], 128, &(@slice.from(&addr(~memo[0]), 128)))
+		; An unreadable memo precedes all account checks.
+		&if icmp ne i64 %n, 128 { &ret &Reply::Panic }
+		~t/memo = @slice.from<&const i8>(&addr(~memo[0]), 128)
+	}
+	; Both selectors accept the self sentinel.
+	&if %from = @host.target(%self, ~r[7]) {
+		; A wide destination fails the same way as a missing source.
+		&if %to = @host.target(%self, ~r[8]) {
+			~t/source = %from
+			~t/dest = %to
+			~t/supervisor = icmp uge i64 ~r[9], 2
+			~t/amount = ~r[10]
+			~t/gas = ~r[11]
+			&ret &try @transfer.apply(~view, %self, ~set, ~list, ~t, ~r[9], ~gas, ~r[7])
+		}
+	}
+	~r[7] = add i64 &HostCode::WHO, 0
+	&ret &Reply::Continue
+}

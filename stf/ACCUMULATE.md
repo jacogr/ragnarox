@@ -61,8 +61,7 @@ the difference between the initial and final balances for either choice.
 
 A local error publishes no journal prefix, including any checkpoints.
 Discard scratch on failure. The known calls still tracked by #384 raise
-`&HostError::Unsupported` until implemented. Deferred transfers and
-provisions are empty until the corresponding host calls land.
+`&HostError::Unsupported` until implemented. Provisions are empty until provide lands.
 
 See the [initialization](../tests/stf/accinit.xlls) and
 [guest execution](../tests/stf/accumulate.xlls) cases.
@@ -93,3 +92,19 @@ Otherwise the current public candidate is used and the next search
 starts 42 positions ahead. Per ΩN, the funding identifier enters
 the modified set and the new account appears in the journal.
 See the [creation tests](../tests/stf/hostnew.xlls).
+
+## Transfers
+
+Transfer (22) charges 575. The source and destination selectors in
+r7 and r8 accept the self sentinel. Mode r9 selects the source balance
+with bit zero and the destination balance with bit one. The amount
+is in r10. Address zero in r12 selects immediate credit. An internal
+move must change balances and the post-move deposit check includes
+both changes.
+
+A nonzero r12 supplies a 128-byte memo. On success the guest also
+pays r11 gas and only the source is debited. Supply one scratch
+transfer slot and 128 memo bytes per deferred transfer. Result
+transfers borrow both arrays until scratch reuse. Their order and
+live prefix follow the selected checkpoint. See the
+[transfer tests](../tests/stf/hosttransfer.xlls).
