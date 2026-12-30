@@ -1,0 +1,106 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 safrole.tex ticket contest. Structural checks on derived identifiers.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.entries }
+&import <rx-types:context> { @hash.less }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-stf:safrolekeys> { %Phases }
+&import <rx-stf:safroleschedule> { @safrole.close }
+
+; Apply the contest window and block limit before any proof verification.
+define i1 @safrole.window(%Config %cfg, %Phases %phases, i64 %count) {
+	&try icmp ule i64 %count, &(zext i32 %cfg/maxTickets to i64)
+	; Unsupported profiles have no implicit opening period.
+	&if %end = @safrole.close(%cfg) {
+		&try icmp ult i32 %phases/current, %cfg/epoch
+		; From the first tail slot onward only an empty batch is valid.
+		&if icmp uge i32 %phases/current, %end { &ret icmp eq i64 %count, 0 }
+		&ret true
+	}
+	&ret false
+}
+
+; Compare the full raw identifiers, ignoring the attempts in the sort key.
+define private i1 @ordered(%Slice(%Ticket) %items) {
+	~i: i64 = 0
+	; Establish complete fields even for singletons.
+	&while icmp ult i64 ~i, %items/len {
+		&try icmp eq i64 %items/data[~i]/id/bytes/len, 32
+		; A strict adjacent comparison also excludes repeated identifiers.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try @hash.less(%items/data[%prev]/id, %items/data[~i]/id)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Return the number of prior tickets preceding the last submitted one.
+define private ?i64 @rank(%Slice(%Ticket) %prior, %Slice(%Ticket) %batch, i64 %entries) {
+	~i: i64 = 0
+	~j: i64 = 0
+	; Retain the prior cursor across strictly ascending new identifiers.
+	&while icmp ult i64 ~j, %batch/len {
+		; The bound uses the posterior pending count, even after resizing.
+		&if icmp uge i64 &(zext i8 %batch/data[~j]/entry to i64), %entries { &ret(none) }
+		; Advance to the first prior identifier at least as large as this one.
+		&while icmp ult i64 ~i, %prior/len {
+			; The original accumulator must be disjoint even when the epoch changes.
+			&if @str.equal(%prior/data[~i]/id/bytes, %batch/data[~j]/id/bytes) { &ret(none) }
+			; Later prior items cannot equal the current submission.
+			&if @hash.less(%batch/data[~j]/id, %prior/data[~i]/id) { &break }
+			~i = add i64 ~i, 1
+		}
+		~j = add i64 ~j, 1
+	}
+	&ret ~i
+}
+
+; Only call with verified ticket identifiers. No retained view points into local storage.
+define ?%Slice(%Ticket) @safrole.accumulate(%Config %cfg, %Phases %phases, i64 %pending,
+		%Slice(%Ticket) %prior, %Slice(%Ticket) %batch, %Slice(%Ticket) %slots) {
+	%entries = &try @config.entries(%cfg, %pending)
+	%limit = zext i32 %cfg/epoch to i64
+	; Both lengths are bounded before any arithmetic or indexing.
+	&if icmp ugt i64 %prior/len, %limit { &ret(none) }
+	; The submission limit and window apply even to correctly proven tickets.
+	&if !@safrole.window(%cfg, %phases, %batch/len) { &ret(none) }
+	; A malformed prior cannot supply the merge ordering.
+	&if !@ordered(%prior) { &ret(none) }
+	; Never sort an invalid batch on behalf of the block author.
+	&if !@ordered(%batch) { &ret(none) }
+	%rank = &try @rank(%prior, %batch, %entries)
+	%old = select i1 %phases/changed, i64 0, i64 %prior/len
+	%ahead = select i1 %phases/changed, i64 0, i64 %rank
+	; All new tickets survive exactly when the last one fits.
+	&if icmp ugt i64 &(add i64 %ahead, %batch/len), %limit { &ret(none) }
+	%total = add i64 %old, %batch/len
+	%count = select i1 &(icmp ult i64 %total, %limit), i64 %total, i64 %limit
+	%out = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	~j: i64 = 0
+	~k: i64 = 0
+	; No fallible operation remains once the first descriptor is copied.
+	&while icmp ult i64 ~k, %count {
+		~take: i1 = icmp eq i64 ~i, %old
+		; Compare heads only while both streams are populated.
+		&if and i1 &(icmp ult i64 ~i, %old), &(icmp ult i64 ~j, %batch/len) {
+			~take = @hash.less(%batch/data[~j]/id, %prior/data[~i]/id)
+		}
+		; Copy the whole new ticket including its attempt byte.
+		&if ~take {
+			%out/data[~k] = %batch/data[~j]
+			~j = add i64 ~j, 1
+		; Preserve the prior ticket and its backing bytes.
+		} &else {
+			%out/data[~k] = %prior/data[~i]
+			~i = add i64 ~i, 1
+		}
+		~k = add i64 ~k, 1
+	}
+	&ret %out
+}
