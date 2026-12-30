@@ -30,6 +30,7 @@ def evidence():
         ed25519(2, b"jam_valid" + one)[1][-64:],
         ed25519(5, b"jam_valid" + zero)[1][-64:],
         ed25519(4, later + bytes([1, 0]) + one + identity)[1][-64:],
+        ed25519(4, later + identity)[1][-64:],
     ]
 
 

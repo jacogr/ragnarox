@@ -146,6 +146,9 @@ There is no negative judgment on admission failure.
   proof and distinct indices of all current prior no-shows for that
   report. Use `@observations.propose` and `@announce.message` for the
   external signer. Multiple additions to a tranche are allowed.
+  Supply zero reasons to sign an empty set. A verified empty statement
+  establishes only that validator's statement. It cannot revoke prior
+  commitments or establish readiness of the whole tranche.
 - For local and remote signed statements use `@observations.later`.
   Authenticate the referenced announcements first, starting at tranche
   zero, and any negative judgment used as evidence. Bound each observation
