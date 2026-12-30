@@ -74,3 +74,18 @@ Run the separate generated checks with
 `python3 -B -m unittest discover -s verification/state` after setup.
 They exercise empty logs, reversed output order, missing peaks, altered
 superpeaks and trailing data.
+
+## Native mapping and trie integration
+
+The runner passes the sixteen encoded values in chapter order and sorts
+the remaining rows by the full key. The bridge calls `@state.map`, copies
+each key to a trie entry, borrows its original bytes and calls `@trie.root`.
+The host retains these bytes until the call returns. The bridge reserves
+1,024 state rows, trie entries and scratch indices each. Larger snapshots
+fail verification. The library takes caller-sized slices.
+
+The generated account test uses all sixteen tiny chapters, one account,
+an empty opaque value and a second opaque row. Its fixed root was computed
+independently with Python hashlib using 32-byte BLAKE2b digests and the
+Gray Paper leaf and branch encodings. Run it without external data with
+`python3 -B -m unittest discover -s verification/state -p test_account.py`.

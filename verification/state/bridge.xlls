@@ -36,6 +36,9 @@
 &import <rx-types:staterecord> {
 	%StateEntry, %RequestTimes, @state.preimage, @state.request, @state.times.read
 }
+&import <rx-types:statemap> { @state.map }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry, @trie.root }
 &import <rx-types:stateaccount> { @state.account.read, @state.account.write }
 &import <rx-types:stateauth> {
 	%AuthPool, @state.pools.read, @state.pools.write, @state.queues.read, @state.queues.write
@@ -331,6 +334,43 @@ define i1 @rx_request(i32 %id, ptr(&const i8) %digest, i32 %length,
 		&try @str.equal(%data, ~row/value)
 		%out[0] = ~row/key
 		&ret true
+	}
+	&ret false
+}
+
+; Check the host's input stride for state entries independently of trie layout.
+define i64 @rx_state_size() {
+	%next = getelementptr %StateEntry, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; The host puts the sixteen chapter values first and sorts remaining rows.
+define i1 @rx_map(ptr(&const %StateEntry) %data, i64 %count, ptr(%Identity) %out) {
+	&try icmp uge i64 %count, 16
+	&try icmp ule i64 %count, 1024
+	~chapters: [16 x %Bytes]
+	~storage: [1024 x %StateEntry]
+	~entries: [1024 x %Entry]
+	~order: [1024 x i64]
+	~i: i64 = 0
+	; Chapter keys are reconstructed from position by the mapping API.
+	&while icmp ult i64 ~i, 16 {
+		~chapters[~i] = %data[~i]/value
+		~i = add i64 ~i, 1
+	}
+	%values = @slice.from<&const %Bytes>(&addr(~chapters[0]), 16)
+	%extra = @slice.from<&const %StateEntry>(&addr(%data[16]), &(sub i64 %count, 16))
+	; Convert by field so the two components need no common record layout.
+	&if %rows = @state.map(%values, %extra, @slice.from(&addr(~storage[0]), 1024)) {
+		~i = 0
+		; Copy each fixed key and borrow the original bytes until hashing finishes.
+		&while icmp ult i64 ~i, %rows/len {
+			~entries[~i]/key = %rows/data[~i]/key
+			~entries[~i]/value = %rows/data[~i]/value
+			~i = add i64 ~i, 1
+		}
+		%input = @slice.from<&const %Entry>(&addr(~entries[0]), %rows/len)
+		&ret @trie.root(%input, @slice.from(&addr(~order[0]), %rows/len), %out[0])
 	}
 	&ret false
 }
