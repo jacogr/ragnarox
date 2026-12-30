@@ -11,10 +11,17 @@ use std::{
     time::Instant,
 };
 
+// Only the manual experiment loads separate hash libraries.
+#[cfg(feature = "trial")]
+#[path = "../trial/driver.rs"]
+mod trial;
+
 type Output = [u8; 64];
 
 extern "C" {
+    #[cfg(not(feature = "trial"))]
     fn rx_sha512(data: *const u8, len: u64, out: *mut u8);
+    #[cfg(not(feature = "trial"))]
     fn rx_sha512_parts(
         a: *const u8,
         al: u64,
@@ -83,6 +90,7 @@ impl Drop for OpenSsl {
 }
 
 // Borrow the contiguous input and an independent 64-byte destination.
+#[cfg(not(feature = "trial"))]
 fn single([input]: [&[u8]; 1]) -> Output {
     let mut out = [0; 64];
     // The bridge reads only this slice and fills the entire output.
@@ -91,6 +99,7 @@ fn single([input]: [&[u8]; 1]) -> Output {
 }
 
 // Keep the two 32-byte prefixes separate from the final message.
+#[cfg(not(feature = "trial"))]
 fn split([a, b, c]: [&[u8]; 3]) -> Output {
     let mut out = [0; 64];
     // Each pointer has its own live byte length and the output is disjoint.
@@ -133,6 +142,7 @@ fn measure<const N: usize>(
 }
 
 // Use a separate monomorphization for each input shape.
+#[cfg(not(feature = "trial"))]
 fn run<const N: usize>(
     parts: [&[u8]; N],
     calls: usize,
@@ -175,6 +185,10 @@ fn spans(bytes: &[u8]) -> [&[u8]; 3] {
 
 // Check every length, shape and alignment before the first timer starts.
 fn main() {
+    let args = std::env::args().skip(1);
+    // Consume the mode and schedule before the ordinary case inventory.
+    #[cfg(feature = "trial")]
+    let (panel, args) = trial::Panel::load(args);
     let mut ssl = OpenSsl::new();
     // OpenSSL owns the static version and compile flag strings.
     unsafe {
@@ -184,7 +198,7 @@ fn main() {
     let mut stream = io::stdin().lock();
     let mut cases = Vec::new();
     // Each case supplies an independent expected digest followed by its bytes.
-    for arg in std::env::args().skip(1) {
+    for arg in args {
         let (size, count) = arg.split_once(':').unwrap();
         let size: usize = size.parse().unwrap();
         let calls: usize = count.parse().unwrap();
@@ -200,12 +214,18 @@ fn main() {
             storage[start..].copy_from_slice(&bytes);
             let input = &storage[start..];
             assert_eq!(input.as_ptr() as usize % 64, offset);
+            #[cfg(feature = "trial")]
+            panel.check([input], expected);
+            #[cfg(not(feature = "trial"))]
             assert_eq!(single([input]), expected);
             assert_eq!(rust([input]), expected);
             assert_eq!(ssl.hash([input]), expected);
             // Only sufficiently long inputs contain both prefixes.
             if size >= 64 {
                 let parts = spans(input);
+                #[cfg(feature = "trial")]
+                panel.check(parts, expected);
+                #[cfg(not(feature = "trial"))]
                 assert_eq!(split(parts), expected);
                 assert_eq!(rust(parts), expected);
                 assert_eq!(ssl.hash(parts), expected);
@@ -214,12 +234,30 @@ fn main() {
         }
     }
     assert!(!cases.is_empty() && stream.bytes().next().is_none());
+    // Checks stop here. The second release launch reverses the complete case list.
+    #[cfg(feature = "trial")]
+    {
+        // O0 and preflight checks never enter a timed pass.
+        if panel.orders.is_empty() {
+            return;
+        }
+        // Change workload order independently of digest contents.
+        if panel.reverse {
+            cases.reverse();
+        }
+    }
     // Each shape compares the same contiguous bytes with identical alignment.
     for (storage, start, calls) in cases {
         let input = &storage[start..];
+        #[cfg(feature = "trial")]
+        panel.run([input], calls, &mut ssl);
+        #[cfg(not(feature = "trial"))]
         run([input], calls, single, &mut ssl);
         // Keep the message tail borrowed even when empty.
         if input.len() >= 64 {
+            #[cfg(feature = "trial")]
+            panel.run(spans(input), calls, &mut ssl);
+            #[cfg(not(feature = "trial"))]
             run(spans(input), calls, split, &mut ssl);
         }
     }
