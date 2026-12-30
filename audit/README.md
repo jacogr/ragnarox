@@ -141,7 +141,7 @@ There is no negative judgment on admission failure.
   announcements without a positive judgment. A present false means
   the proof verified but the draw missed. The exact test is
   `validatorCount * LE16(output) < 131072 * missing`.
-- Supply one `%Reason` per selected core. For a mandatory duty use
+- Supply one `%AuditReason` per selected core. For a mandatory duty use
   empty witnesses and an empty proof. For a random duty provide the
   proof and distinct indices of all current prior no-shows for that
   report. Use `@observations.propose` and `@announce.message` for the
