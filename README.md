@@ -41,6 +41,8 @@ Prepared handlers always use LLVM `musttail` dispatch.
 `-O3`. Linux CI runs the same command. The toolchain test exercises both library
 imports.
 
+The [state transitions](stf/README.md) use `-I rx-stf=stf` and typed caller-owned state.
+
 ## PVM verification
 
 Ragnaröx and PolkaVM are independent PVM implementations. We use the Gray
