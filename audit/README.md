@@ -110,3 +110,59 @@ larger indices without wrapping or invalidating earlier commitments.
 Run `tools/native-xllc test tests/audit/announce.xlls -O0` and repeat at
 `-O3`. The linked check above also uses Node.js for independent signatures
 over the expected initial set and intentionally incorrect sets.
+
+## Tracking signed evidence and later duties
+
+Use `@observations.start(block, claims, votes)` in
+[view.xlls](view.xlls) once per accepted block. The
+caller owns disjoint mutable arrays. Reserve one announcement slot per
+observed (tranche, validator) pair and one vote per (core, validator,
+sign). Do not modify the view or its backing data outside these calls.
+Keep all accepted vote signatures live and immutable. Retain the original
+signed announcements and their proofs separately for forwarding. A merged
+set is a local index and cannot be forwarded as a signed statement.
+An admission failure, including lack of storage, leaves counts and
+membership unchanged. Retry after supplying any missing witness data.
+There is no negative judgment on admission failure.
+
+- `@observations.initial` authenticates and records a proven announcement
+  for tranche zero. `@observations.vote` verifies a signed judgment under
+  the prior key and report identity. Duplicate statements consume no extra
+  slots. Opposite votes from one validator remain distinct evidence.
+- At each later eight-second boundary and whenever evidence changes, call
+  `@observations.triggers(view, validator, core, tranche)` for every live
+  core. A known negative makes the duty mandatory under the prose before
+  eq:announcement, even though eq:latertranches only shows the random
+  route. No additional VRF is required in that case. Existing commitments
+  must be completed regardless of subsequent changes.
+- For the random route, use `@audit.later` with 74 bytes of context
+  storage. It returns the external prover request. Pass its response
+  to `@audit.draw.later` with the current number of distinct prior
+  announcements without a positive judgment. A present false means
+  the proof verified but the draw missed. The exact test is
+  `validatorCount * LE16(output) < 131072 * missing`.
+- Supply one `%Reason` per selected core. For a mandatory duty use
+  empty witnesses and an empty proof. For a random duty provide the
+  proof and distinct indices of all current prior no-shows for that
+  report. Use `@observations.propose` and `@announce.message` for the
+  external signer. Multiple additions to a tranche are allowed.
+  Supply zero reasons to sign an empty set. A verified empty statement
+  establishes only that validator's statement. It cannot revoke prior
+  commitments or establish readiness of the whole tranche.
+- For local and remote signed statements use `@observations.later`.
+  Authenticate the referenced announcements first, starting at tranche
+  zero, and any negative judgment used as evidence. Bound each observation
+  to the corresponding block view. An Ed25519 judgment by itself signs
+  only the report hash under its validity domain.
+
+The Gray Paper leaves observation timing open. Our policy cannot prove
+that a sender had not yet seen a particular vote. For a received statement
+we require the referenced distinct signed witnesses to exist for that
+report and the preceding tranche. We still admit the statement when our
+view already contains later positives. For a new local proposal we require
+the current exact missing set. Keep earlier published duties when a
+no-show is resolved. When new no-shows appear, reuse the report-specific
+proof to reevaluate the threshold and announce any new duties.
+
+Run `python3 -B verification/audit/evidence.py` for signed mixed evidence,
+duplicate and late messages, conflicts and individual mutations.

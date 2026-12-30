@@ -1,0 +1,51 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex eq:judgments and judgments.tex.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:announce> { %Statement }
+
+%Vote = &struct { core: i64, validator: i64, valid: i1, signature: %Bytes }
+
+; Each vote binds the report hash alone, without a block or tranche.
+define private %Bytes @domain(i1 %valid) {
+	; The two outcomes have different signing contexts.
+	&if %valid { &ret &s"jam_valid" }
+	&ret &s"jam_invalid"
+}
+
+; Low-level reconstruction for a known vote. Local signing must use
+; the checked evaluation result before requesting a signature.
+define ?%Statement @vote.statement(&const %AuditBlock ~block, i64 %core, i64 %validator,
+		i1 %valid, &ref [43 x i8] ~data) {
+	; Only reports made available here have a voting context.
+	&if icmp uge i64 %core, ~block/reports/len { &ret(none) }
+	; Holes have no digest to sign.
+	&if !~block/reports/data[%core]/present { &ret(none) }
+	; Use the prior set even if the posterior set is larger.
+	&if icmp uge i64 %validator, ~block/validators/len { &ret(none) }
+	~out: %Statement
+	~out/key = ~block/validators/data[%validator]/ed/bytes
+	; Reject an incomplete registration before signing.
+	&if icmp ne i64 ~out/key/len, 32 { &ret(none) }
+	%domain = @domain(%valid)
+	~w: %Writer = @writer.from(@slice.from(&addr(~data[0]), 43))
+	; Include the validity discriminator only through its ASCII domain.
+	&if !@bytes.write.fixed(~w, %domain/len, %domain) { &ret(none) }
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+	; The hash identifies the entire report.
+	&if !@bytes.write.fixed(~w, 32, %hash) { &ret(none) }
+	~out/message = @slice.from<&const i8>(&addr(~data[0]), ~w/pos)
+	&ret ~out
+}
+
+; All received signatures, including local signer responses, use the same check.
+define i1 @vote.verify(&const %AuditBlock ~block, %Vote %vote) {
+	~data: [43 x i8]
+	%request = &try(success) @vote.statement(~block, %vote/core, %vote/validator, %vote/valid, ~data)
+	&ret @ed25519.verify(%request/key, %request/message, %vote/signature)
+}
