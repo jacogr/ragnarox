@@ -1,0 +1,165 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; TweetNaCl.js 1.0.3 extended Edwards arithmetic for public verification.
+; See README.md and UNLICENSE for source and representation details.
+&import <lib:slice> { %Bytes }
+&import <rx-crypto:ed25519field> { %Field, @fe.decode, @fe.add, @fe.sub, @fe.mul, @fe.equal, @fe.odd }
+
+%Point = &struct { x: %Field, y: %Field, z: %Field, t: %Field }
+
+; Raise a field element to 2^252 - 3 for square root recovery.
+define private %Field @pow2523(&const %Field ~input) {
+	~v: %Field = ~input
+	~bit: i64 = 251
+	; Start with the implicit leading one.
+	&while icmp ne i64 ~bit, 0 {
+		~bit = sub i64 ~bit, 1
+		~v = @fe.mul(~v, ~v)
+		; Only bit one is zero.
+		&if icmp ne i64 ~bit, 1 { ~v = @fe.mul(~v, ~input) }
+	}
+	&ret ~v
+}
+
+; Recover the negative point from its original ZIP-215 encoding.
+define ?%Point @point.negative(%Bytes %in) {
+	~d: %Field = [
+		i64 u0x78a3, i64 u0x1359, i64 u0x4dca, i64 u0x75eb,
+		i64 u0xd8ab, i64 u0x4141, i64 u0x0a4d, i64 u0x0070,
+		i64 u0xe898, i64 u0x7779, i64 u0x4079, i64 u0x8cc7,
+		i64 u0xfe73, i64 u0x2b6f, i64 u0x6cee, i64 u0x5203
+	]
+	~sqrt: %Field = [
+		i64 u0xa0b0, i64 u0x4a0e, i64 u0x1b27, i64 u0xc4ee,
+		i64 u0xe478, i64 u0xad2f, i64 u0x1806, i64 u0x2f43,
+		i64 u0xd7a7, i64 u0x3dfb, i64 u0x0099, i64 u0x2b4d,
+		i64 u0xdf0b, i64 u0x4fc1, i64 u0x2480, i64 u0x2b83
+	]
+	~r: %Point = zeroinitializer
+	~r/z[0] = 1
+	~r/y = &try @fe.decode(%in)
+	~yy: %Field = @fe.mul(~r/y, ~r/y)
+	~num: %Field = @fe.sub(~yy, ~r/z)
+	~den: %Field = @fe.mul(~yy, ~d)
+	~den = @fe.add(~r/z, ~den)
+	~den2: %Field = @fe.mul(~den, ~den)
+	~den4: %Field = @fe.mul(~den2, ~den2)
+	~den6: %Field = @fe.mul(~den4, ~den2)
+	~t: %Field = @fe.mul(~den6, ~num)
+	~t = @fe.mul(~t, ~den)
+	~t = @pow2523(~t)
+	~t = @fe.mul(~t, ~num)
+	~t = @fe.mul(~t, ~den)
+	~t = @fe.mul(~t, ~den)
+	~r/x = @fe.mul(~t, ~den)
+	~check: %Field = @fe.mul(~r/x, ~r/x)
+	~check = @fe.mul(~check, ~den)
+	; If the square has the opposite sign, try the other factor.
+	&if !@fe.equal(~check, ~num) {
+		~r/x = @fe.mul(~r/x, ~sqrt)
+		~check = @fe.mul(~r/x, ~r/x)
+		~check = @fe.mul(~check, ~den)
+		; A point exists only if x² times the denominator equals the numerator.
+		&if !@fe.equal(~check, ~num) { &ret(none) }
+	}
+	%sign = trunc i8 &(lshr i8 %in/data[31], 7) to i1
+	; Choose the opposite parity. Either sign can encode zero.
+	&if icmp eq i1 &(@fe.odd(~r/x)), %sign {
+		~zero: %Field = zeroinitializer
+		~r/x = @fe.sub(~zero, ~r/x)
+	}
+	~r/t = @fe.mul(~r/x, ~r/y)
+	&ret ~r
+}
+
+; Add extended points including the equal-point case.
+define %Point @point.add(&const %Point ~p, &const %Point ~q) {
+	~twod: %Field = [
+		i64 u0xf159, i64 u0x26b2, i64 u0x9b94, i64 u0xebd6,
+		i64 u0xb156, i64 u0x8283, i64 u0x149a, i64 u0x00e0,
+		i64 u0xd130, i64 u0xeef3, i64 u0x80f2, i64 u0x198e,
+		i64 u0xfce7, i64 u0x56df, i64 u0xd9dc, i64 u0x2406
+	]
+	~a: %Field = @fe.sub(~p/y, ~p/x)
+	~t: %Field = @fe.sub(~q/y, ~q/x)
+	~a = @fe.mul(~a, ~t)
+	~b: %Field = @fe.add(~p/x, ~p/y)
+	~t = @fe.add(~q/x, ~q/y)
+	~b = @fe.mul(~b, ~t)
+	~c: %Field = @fe.mul(~p/t, ~q/t)
+	~c = @fe.mul(~c, ~twod)
+	~d: %Field = @fe.mul(~p/z, ~q/z)
+	~d = @fe.add(~d, ~d)
+	~e: %Field = @fe.sub(~b, ~a)
+	~f: %Field = @fe.sub(~d, ~c)
+	~g: %Field = @fe.add(~d, ~c)
+	~h: %Field = @fe.add(~b, ~a)
+	~out: %Point
+	~out/x = @fe.mul(~e, ~f)
+	~out/y = @fe.mul(~h, ~g)
+	~out/z = @fe.mul(~g, ~f)
+	~out/t = @fe.mul(~e, ~h)
+	&ret ~out
+}
+
+; The standard base point has Z = 1 and T = XY.
+define %Point @point.base() {
+	~x: %Field = [
+		i64 u0xd51a, i64 u0x8f25, i64 u0x2d60, i64 u0xc956,
+		i64 u0xa7b2, i64 u0x9525, i64 u0xc760, i64 u0x692c,
+		i64 u0xdc5c, i64 u0xfdd6, i64 u0xe231, i64 u0xc0a4,
+		i64 u0x53fe, i64 u0xcd6e, i64 u0x36d3, i64 u0x2169
+	]
+	~y: %Field = [
+		i64 u0x6658, i64 u0x6666, i64 u0x6666, i64 u0x6666,
+		i64 u0x6666, i64 u0x6666, i64 u0x6666, i64 u0x6666,
+		i64 u0x6666, i64 u0x6666, i64 u0x6666, i64 u0x6666,
+		i64 u0x6666, i64 u0x6666, i64 u0x6666, i64 u0x6666
+	]
+	~r: %Point = zeroinitializer
+	~r/x = ~x
+	~r/y = ~y
+	~r/z[0] = 1
+	~r/t = @fe.mul(~x, ~y)
+	&ret ~r
+}
+
+; Multiply by a public little-endian scalar with the TweetNaCl ladder.
+define %Point @point.scale(&const %Point ~input, &const [32 x i8] ~scalar) {
+	~p: %Point = zeroinitializer
+	~p/y[0] = 1
+	~p/z[0] = 1
+	~q: %Point = ~input
+	~i: i64 = 256
+	; Maintain adjacent multiples k and k+1 for each prefix k.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		%byte = lshr i64 ~i, 3
+		%shift = trunc i64 &(and i64 ~i, 7) to i8
+		%bit = trunc i8 &(lshr i8 ~scalar[%byte], %shift) to i1
+		; Public one bits select the upper double and the common sum.
+		&if %bit {
+			~p = @point.add(~q, ~p)
+			~q = @point.add(~q, ~q)
+		; Zero bits select the lower double.
+		} &else {
+			~q = @point.add(~p, ~q)
+			~p = @point.add(~p, ~p)
+		}
+	}
+	&ret ~p
+}
+
+; Check the projective identity after multiplying the difference by eight.
+define i1 @point.clears(&const %Point ~difference) {
+	~p: %Point = @point.add(~difference, ~difference)
+	~p = @point.add(~p, ~p)
+	~p = @point.add(~p, ~p)
+	~zero: %Field = zeroinitializer
+	; The identity has affine coordinates (0,1).
+	&if !@fe.equal(~p/x, ~zero) { &ret false }
+	; A zero denominator cannot represent an affine point.
+	&if @fe.equal(~p/z, ~zero) { &ret false }
+	&ret @fe.equal(~p/y, ~p/z)
+}
