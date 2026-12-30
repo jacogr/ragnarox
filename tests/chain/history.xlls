@@ -1,0 +1,109 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:str> { @str.equal }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.find, @chain.accept, @chain.ancestor, @chain.target }
+
+; Model a successful transition with a minimal header and distinct roots.
+; Proofs and state derivation belong to the separate signed integration.
+define private %AcceptedBlock @child(&const %Chain ~chain, i64 %parent, i8 %slot,
+		&ref [297 x i8] ~data, %Bytes %root, %Bytes %sealer) {
+	~data = zeroinitializer
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~data[0]), ptr &addr(~chain/entries/data[%parent]/hash[0]), i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~data[32]), ptr ~chain/entries/data[%parent]/root/data, i64 32, i1 false)
+	~data[96] = %slot
+	~out: %AcceptedBlock = zeroinitializer
+	~out/header = @slice.from<&const i8>(&addr(~data[0]), 297)
+	~out/root = %root
+	~out/sealer = %sealer
+	&ret ~out
+}
+
+&test "fork history checks ancestry, ticket counts and exact duplicate identity" {
+	~genesis: [297 x i8] = zeroinitializer
+	%header = @slice.from<&const i8>(&addr(~genesis[0]), 297)
+	~root: %Bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~next: %Bytes = &s"abcdefghijklmnopqrstuvwxyz012345"
+	~ticket: %Bytes = &s"0123456789abcdefghijklmnopqrstuv0"
+	~entries: [4 x %ChainEntry]
+	%space = @slice.from(&addr(~entries[0]), 4)
+	&try(none) @chain.start(@config.tiny(), %header, ~root, @slice.from(&addr(~entries[0]), 0))
+	&try(none) @chain.start(@config.tiny(), %header, ~ticket, %space)
+	&try(none) @chain.start(@config.tiny(), ~root, ~root, %space)
+	~chain: %Chain = &try @chain.start(@config.tiny(), %header, ~root, %space)
+	&try icmp eq i64 ~chain/finalized, 0
+	&try icmp eq i64 ~entries[0]/tickets, 0
+	~a: [297 x i8]
+	~b: [297 x i8]
+	~c: [297 x i8]
+	~d: [297 x i8]
+	~one: %AcceptedBlock = @child(~chain, 0, 3, ~a, ~next, ~ticket)
+	; A missing parent, bad commitment or truncated seal cannot reserve a slot.
+	~a[0] = xor i8 ~a[0], 1
+	&try(none) @chain.accept(~chain, ~one)
+	~a[0] = xor i8 ~a[0], 1
+	~a[32] = 0
+	&try(none) @chain.accept(~chain, ~one)
+	~a[32] = 48
+	~one/header/len = 296
+	&try(none) @chain.accept(~chain, ~one)
+	~one/header/len = 297
+	~one/sealer/len = 31
+	&try(none) @chain.accept(~chain, ~one)
+	~one/sealer = ~ticket
+	~one/accumulated = ~ticket
+	&try(none) @chain.accept(~chain, ~one)
+	~one/accumulated = ~root
+	&try icmp eq i64 ~chain/count, 1
+	%first = &try @chain.accept(~chain, ~one)
+	&try icmp eq i64 %first, 1
+	&try icmp eq i64 ~entries[1]/tickets, 1
+	%target = &try @chain.target(~chain, %first)
+	&try @str.equal(%target/root, ~next)
+	&try @str.equal(%target/header, ~one/header)
+	&try !@str.equal(%target/root, ~root)
+	&try(none) @chain.target(~chain, 2)
+	~two: %AcceptedBlock = @child(~chain, 1, 3, ~b, ~root, ~next)
+	&try(none) @chain.accept(~chain, ~two)
+	~b[96] = 9
+	%second = &try @chain.accept(~chain, ~two)
+	&try icmp eq i64 ~entries[%second]/tickets, 1
+	&try @chain.ancestor(~chain, 1, %second)
+	&try @chain.ancestor(~chain, %second, %second)
+	&try !@chain.ancestor(~chain, %second, 1)
+	&try !@chain.ancestor(~chain, 0, 3)
+	; Changing derived metadata never replaces a previously accepted view.
+	~copy = ~one
+	~copy/root = ~root
+	&try(none) @chain.accept(~chain, ~copy)
+	~copy = ~one
+	~copy/sealer = ~root
+	&try(none) @chain.accept(~chain, ~copy)
+	~copy = ~one
+	~copy/accumulated = ~next
+	&try(none) @chain.accept(~chain, ~copy)
+	%retry = &try @chain.accept(~chain, ~one)
+	&try icmp eq i64 %retry, %first
+	&try !~entries[1]/equivocation
+	; Distinct accepted headers conflict even with different authors and parents.
+	~three = @child(~chain, 0, 9, ~c, ~next, ~ticket)
+	~c[102] = 1
+	%other = &try @chain.accept(~chain, ~three)
+	&try !@chain.ancestor(~chain, %first, %other)
+	&try ~entries[%other]/equivocation
+	&try ~entries[%second]/equivocation
+	&try !~entries[1]/equivocation
+	%full = &try @chain.accept(~chain, ~two)
+	&try icmp eq i64 %full, %second
+	%found = &try @chain.find(~chain, @slice.from<&const i8>(&addr(~entries[%other]/hash[0]), 32))
+	&try icmp eq i64 %found, %other
+	; Exhaustion is atomic even when the rejected insert would show a conflict.
+	~extra = @child(~chain, 0, 3, ~d, ~next, ~ticket)
+	~d[296] = 1
+	&try(none) @chain.accept(~chain, ~extra)
+	&try !~entries[1]/equivocation
+	&try icmp eq i64 ~chain/count, 4
+}
