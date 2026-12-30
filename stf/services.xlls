@@ -1,0 +1,243 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accounts.tex and merklization.tex. Read a unique
+; prior dictionary with an append-only journal owned by the caller.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %ServiceId, %Hash }
+&import <rx-types:statekey> { %StateKey, @state.key.service }
+&import <rx-types:stateaccount> { %ServiceAccount, @state.account.read, @state.account.write }
+&import <rx-types:staterecord> {
+	%StateEntry, %RequestTimes, @state.lookup, @state.storage, @state.preimage, @state.request, @state.times.read
+}
+&import <rx-stf:footprint> { %Footprint, @footprint.storage, @account.replace, @account.funded }
+
+%AccountRead = &struct { present: i1, value: %ServiceAccount }
+%DataRead = &struct { present: i1, value: %Bytes }
+%RequestRead = &struct { present: i1, value: %RequestTimes }
+
+%ServiceChange = &struct { entry: %StateEntry, present: i1, end: i64, serial: i64 }
+%Services = &struct {
+	prior: %Slice(&const %StateEntry), changes: %Slice(%ServiceChange), arena: %Slice(i8),
+	count: i64, used: i64, serial: i64
+}
+%ServiceMark = &struct { owner: ptr(%ServiceChange), count: i64, serial: i64 }
+
+; The three buffers must be disjoint and live for the entire invocation.
+define %Services @services.init(%Slice(&const %StateEntry) %prior, %Slice(%ServiceChange) %changes, %Slice(i8) %arena) {
+	~view: %Services = zeroinitializer
+	~view/prior = %prior
+	~view/changes = %changes
+	~view/arena = %arena
+	&ret ~view
+}
+
+; Identify the prefix by its last live row, even after an earlier rollback.
+define %ServiceMark @services.mark(&const %Services ~view) {
+	~mark: %ServiceMark = zeroinitializer
+	~mark/owner = ~view/changes/data
+	~mark/count = ~view/count
+	; The empty prefix has no row and uses serial zero.
+	&if icmp ne i64 ~view/count, 0 {
+		%last = sub i64 ~view/count, 1
+		~mark/serial = ~view/changes/data[%last]/serial
+	}
+	&ret ~mark
+}
+
+; Discard a suffix without copying live values or reviving abandoned marks.
+define i1 @services.restore(&ref %Services ~view, %ServiceMark %mark) {
+	&try icmp eq ptr %mark/owner, ~view/changes/data
+	&try icmp ule i64 %mark/count, ~view/count
+	~used: i64 = 0
+	; Recover the byte boundary from the retained row, never from the caller.
+	&if icmp ne i64 %mark/count, 0 {
+		%last = sub i64 %mark/count, 1
+		&try icmp eq i64 %mark/serial, ~view/changes/data[%last]/serial
+		~used = ~view/changes/data[%last]/end
+	}
+	~view/count = %mark/count
+	~view/used = ~used
+	&ret true
+}
+
+; Copy the encoded value before publishing a row. A deletion owns no bytes.
+define private i1 @append(&ref %Services ~view, &const %StateKey ~key, %DataRead %change) {
+	&try icmp ult i64 ~view/count, ~view/changes/len
+	&try icmp ne i64 ~view/serial, -1
+	~row: %ServiceChange = zeroinitializer
+	~row/entry/key = ~key
+	~row/present = %change/present
+	~row/end = ~view/used
+	~row/serial = add i64 ~view/serial, 1
+	; Empty values and tombstones differ only by their presence flag.
+	&if and i1 %change/present, &(icmp ne i64 %change/value/len, 0) {
+		%dst = &try(success) @slice.sub(~view/arena, ~view/used, %change/value/len)
+		~w: %Writer = @writer.from(%dst)
+		&try @bytes.write.fixed(~w, %dst/len, %change/value)
+		~row/entry/value = @slice.from<&const i8>(%dst/data, %dst/len)
+		~row/end = add i64 ~view/used, %dst/len
+	}
+	~view/changes/data[~view/count] = ~row
+	~view/count = add i64 ~view/count, 1
+	~view/used = ~row/end
+	~view/serial = ~row/serial
+	&ret true
+}
+
+; Search newest first so a deletion masks both earlier writes and prior state.
+define private %DataRead @lookup(&const %Services ~view, &const %StateKey ~key) {
+	~result: %DataRead = zeroinitializer
+	%wanted = @slice.from<&const i8>(&addr(~key[0]), 31)
+	~i: i64 = ~view/count
+	; Only the live prefix participates in reads.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		%keyBytes = @slice.from<&const i8>(&addr(~view/changes/data[~i]/entry/key[0]), 31)
+		; Compare the full serialized key before accepting a hit.
+		&if @str.equal(%wanted, %keyBytes) {
+			~result/present = ~view/changes/data[~i]/present
+			~result/value = ~view/changes/data[~i]/entry/value
+			&ret ~result
+		}
+	}
+	; A missing prior key leaves the result absent.
+	&if %bytes = @state.lookup(~view/prior, ~key) {
+		~result/present = true
+		~result/value = %bytes
+	}
+	&ret ~result
+}
+
+; Malformed present accounts fail separately from absent accounts.
+define ?%AccountRead @services.account(&const %Services ~view, %ServiceId %id) {
+	~key: %StateKey
+	@state.key.service(255, %id, ~key)
+	%row = @lookup(~view, ~key)
+	~result: %AccountRead = zeroinitializer
+	; Decode the entire record so extra bytes cannot be ignored.
+	&if %row/present {
+		~r: %Reader = @reader.from(%row/value)
+		~result/value = &try @state.account.read(~r)
+		; The account must consume the entire state value.
+		&if !@reader.empty(~r) { &ret(none) }
+		~result/present = true
+	}
+	&ret ~result
+}
+
+; Copy metadata, including the borrowed code hash, into owned journal bytes.
+define i1 @services.put(&ref %Services ~view, %ServiceId %id, %ServiceAccount %account) {
+	~key: %StateKey
+	@state.key.service(255, %id, ~key)
+	~encoded: [105 x i8]
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~encoded[0]), 105)))
+	&try @state.account.write(~w, %account)
+	~change: %DataRead
+	~change/present = true
+	~change/value = @slice.from<&const i8>(&addr(~encoded[0]), ~w/pos)
+	&ret @append(~view, ~key, ~change)
+}
+
+; The caller establishes the account is empty and deletion is authorized.
+define i1 @services.delete(&ref %Services ~view, %ServiceId %id) {
+	~key: %StateKey
+	@state.key.service(255, %id, ~key)
+	~absent: %DataRead = zeroinitializer
+	&ret @append(~view, ~key, ~absent)
+}
+
+; Storage keys need four bytes of prefix space in addition to the logical key.
+define ?%DataRead @services.storage(&const %Services ~view, %ServiceId %id, %Bytes %key, %Slice(i8) %scratch) {
+	~entry: %StateEntry = zeroinitializer
+	; Bound the key before constructing the hashed record.
+	&if icmp ugt i64 %key/len, 4294967295 { &ret(none) }
+	; A short work buffer is a local failure, not an absent entry.
+	&if !@state.storage(%id, %key, ~entry/value, %scratch, ~entry) { &ret(none) }
+	%row = @lookup(~view, ~entry/key)
+	%cost = &try @footprint.storage(%key/len, %row/value/len)
+	&ret %row
+}
+
+; An empty history means a live solicitation and must survive the read.
+define ?%RequestRead @services.request(&const %Services ~view, %ServiceId %id, %Hash %hash, i32 %length) {
+	~result: %RequestRead = zeroinitializer
+	~tag: [1 x i8]
+	~entry: %StateEntry
+	; Reuse the codec for the exact length prefix and digest checks.
+	&if !@state.request(%id, %hash, %length, ~result/value, @slice.from(&addr(~tag[0]), 1), ~entry) { &ret(none) }
+	%row = @lookup(~view, ~entry/key)
+	; A missing key has no history to decode.
+	&if %row/present {
+		~r: %Reader = @reader.from(%row/value)
+		~result/value = &try @state.times.read(~r)
+		; Require a single complete sequence.
+		&if !@reader.empty(~r) { &ret(none) }
+		~result/present = true
+	}
+	&ret ~result
+}
+
+; Enforce eq:preimageconstraints before exposing even an empty preimage.
+define ?%DataRead @services.preimage(&const %Services ~view, %ServiceId %id, %Hash %hash) {
+	~entry: %StateEntry = zeroinitializer
+	; Reject a malformed hash even for an empty dictionary.
+	&if !@state.preimage(%id, %hash, ~entry/value, ~entry) { &ret(none) }
+	%row = @lookup(~view, ~entry/key)
+	; A solicitation without a corresponding blob is permitted.
+	&if !%row/present { &ret %row }
+	; Check the full length before narrowing it to the request prefix.
+	&if icmp uge i64 %row/value/len, 4294967294 { &ret(none) }
+	%request = &try @services.request(~view, %id, %hash, &(trunc i64 %row/value/len to i32))
+	; Every present blob requires a request of exactly its own length.
+	&if !%request/present { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(%row/value, ~digest)
+	; The supplied dictionary key must identify this exact payload.
+	&if !@str.equal(%hash/bytes, @slice.from<&const i8>(&addr(~digest[0]), 32)) { &ret(none) }
+	&ret %row
+}
+
+; Change a logical storage entry and its account together. The host chooses
+; authorization and maps zero-length writes to deletions as required.
+define ?i1 @services.write(&ref %Services ~view, %ServiceId %id, %Bytes %key, %DataRead %change, %Slice(i8) %scratch) {
+	%account = &try @services.account(~view, %id)
+	; The host must have selected a live service.
+	&if !%account/present { &ret(none) }
+	; Validate lengths before using the key to address scratch.
+	%charge = &try @footprint.storage(%key/len, %change/value/len)
+	~entry: %StateEntry
+	; Build the key once for both the old charge and the new record.
+	&if !@state.storage(%id, %key, %change/value, %scratch, ~entry) { &ret(none) }
+	%prior = @lookup(~view, ~entry/key)
+	~old: %Footprint = zeroinitializer
+	~next: %Footprint = zeroinitializer
+	; Presence determines the fixed cost, including for empty values.
+	&if %prior/present {
+		~old = &try @footprint.storage(%key/len, %prior/value/len)
+		; An inconsistent prior counter is a local state error.
+		&if icmp ult i32 %account/value/items, ~old/items { &ret(none) }
+		; Check octets separately before mapping growth overflow to FULL.
+		&if icmp ult i64 %account/value/octets, ~old/octets { &ret(none) }
+	}
+	; A tombstone removes the entire old contribution.
+	&if %change/present { ~next = %charge }
+	; Counter overflow and insufficient funds are protocol refusals.
+	&if %projected = @account.replace(%account/value, ~old, ~next) {
+		; Compare both balances before staging either record.
+		&if !@account.funded(%projected) { &ret false }
+		~trial: %Services = ~view
+		; Both writes touch only the unused suffix until the view is published.
+		&if !@append(~trial, ~entry/key, %change) { &ret(none) }
+		; Drop the tentative payload on a local metadata failure.
+		&if !@services.put(~trial, %id, %projected) { &ret(none) }
+		~view = ~trial
+		&ret true
+	}
+	&ret false
+}

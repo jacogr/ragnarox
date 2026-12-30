@@ -1,0 +1,161 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:statekey> { @state.key.service }
+&import <rx-types:staterecord> { %StateEntry, %RequestTimes, @state.storage, @state.request, @state.preimage }
+&import <rx-stf:services> {
+	%Services, %ServiceChange, %DataRead, @services.init, @services.mark, @services.restore,
+	@services.account, @services.put, @services.delete, @services.storage, @services.write,
+	@services.preimage, @services.request
+}
+
+&test "checkpoint restore rejects a discarded branch and protects earlier account bytes" {
+	~view: %Services = zeroinitializer
+	~log: [2 x %ServiceChange]
+	~buf: [210 x i8]
+	~view = @services.init(~view/prior, @slice.from(&addr(~log[0]), 2), @slice.from(&addr(~buf[0]), 210))
+	~id: %ServiceId = zeroinitializer
+	~code: [32 x i8] = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = @slice.from<&const i8>(&addr(~code[0]), 32)
+	%empty = @services.mark(~view)
+	&try @services.put(~view, ~id, ~a)
+	~code[0] = 9
+	%first = @services.mark(~view)
+	&try @services.delete(~view, ~id)
+	%gone = &try @services.account(~view, ~id)
+	&try icmp eq i1 %gone/present, false
+	%stale = @services.mark(~view)
+	&try @services.restore(~view, %first)
+	%original = &try @services.account(~view, ~id)
+	&try %original/present
+	&try icmp eq i8 %original/value/code/bytes/data[0], 0
+	&try @services.put(~view, ~id, ~a)
+	&try !@services.restore(~view, %stale)
+	&try !@services.delete(~view, ~id)
+	%live = &try @services.account(~view, ~id)
+	&try icmp eq i8 %live/value/code/bytes/data[0], 9
+	&try @services.restore(~view, %empty)
+	&try !@services.restore(~view, %first)
+	&try icmp eq i64 ~view/used, 0
+}
+
+&test "storage handles presence, exact funding, overwrite and deletion atomically" {
+	~log: [7 x %ServiceChange]
+	~buf: [425 x i8]
+	~scratch: [5 x i8]
+	%space = @slice.from(&addr(~scratch[0]), 5)
+	~id: %ServiceId = zeroinitializer
+	~prior: %StateEntry
+	&try @state.storage(~id, &s"k", &s"", %space, ~prior)
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior), 1),
+		@slice.from(&addr(~log[0]), 7), @slice.from(&addr(~buf[0]), 425))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"01234567890123456789012345678901"
+	~a/items = 1
+	~a/octets = 35
+	~a/balance = 145
+	~a/supervisorBalance = 3
+	&try @services.put(~view, ~id, ~a)
+	%original = &try @services.storage(~view, ~id, &s"k", %space)
+	&try %original/present
+	&try icmp eq i64 %original/value/len, 0
+	~change: %DataRead = zeroinitializer
+	~change/present = true
+	~change/value = &s"full"
+	%denied = &try @services.write(~view, ~id, &s"k", ~change, %space)
+	&try icmp eq i1 %denied, false
+	&try icmp eq i64 ~view/count, 1
+	~data: [3 x i8] = zeroinitializer
+	~data[0] = 8
+	~change/value = @slice.from<&const i8>(&addr(~data[0]), 3)
+	%ok = &try @services.write(~view, ~id, &s"k", ~change, %space)
+	&try %ok
+	~data[0] = 2
+	%copy = &try @services.storage(~view, ~id, &s"k", %space)
+	&try icmp eq i8 %copy/value/data[0], 8
+	%larger = &try @services.account(~view, ~id)
+	&try icmp eq i64 %larger/value/octets, 38
+	&try icmp eq i32 %larger/value/items, 1
+	~change = zeroinitializer
+	%deleted = &try @services.write(~view, ~id, &s"k", ~change, %space)
+	&try %deleted
+	%missing = &try @services.storage(~view, ~id, &s"k", %space)
+	&try icmp eq i1 %missing/present, false
+	%smaller = &try @services.account(~view, ~id)
+	&try icmp eq i64 %smaller/value/octets, 0
+	&try icmp eq i32 %smaller/value/items, 0
+	~change/present = true
+	%added = &try @services.write(~view, ~id, &s"k", ~change, %space)
+	&try %added
+	%empty = &try @services.storage(~view, ~id, &s"k", %space)
+	&try %empty/present
+	&try icmp eq i64 %empty/value/len, 0
+}
+
+&test "short journal byte capacity rolls back the staged payload" {
+	~view: %Services = zeroinitializer
+	~log: [3 x %ServiceChange]
+	~buf: [210 x i8]
+	~view = @services.init(~view/prior, @slice.from(&addr(~log[0]), 3), @slice.from(&addr(~buf[0]), 210))
+	~scratch: [4 x i8]
+	%space = @slice.from(&addr(~scratch[0]), 4)
+	~id: %ServiceId = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"01234567890123456789012345678901"
+	~a/balance = 145
+	~change: %DataRead = zeroinitializer
+	~change/present = true
+	~change/value = &s"v"
+	&try(none) @services.write(~view, ~id, &s"", ~change, %space)
+	&try @services.put(~view, ~id, ~a)
+	&try(none) @services.write(~view, ~id, &s"", ~change, %space)
+	&try icmp eq i64 ~view/count, 1
+	&try icmp eq i64 ~view/used, 105
+	%missing = &try @services.storage(~view, ~id, &s"", %space)
+	&try icmp eq i1 %missing/present, false
+	&try(none) @services.storage(~view, ~id, &s"x", %space)
+	%unchanged = &try @services.account(~view, ~id)
+	&try icmp eq i32 %unchanged/value/items, 0
+}
+
+&test "malformed account, request and preimage records fail apart from absence" {
+	~view: %Services = zeroinitializer
+	~prior: [3 x %StateEntry] = zeroinitializer
+	~id: %ServiceId = zeroinitializer
+	@state.key.service(255, ~id, ~prior[0]/key)
+	~digest: [32 x i8]
+	@blake2b.256(&s"", ~digest)
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	&try @state.preimage(~id, ~hash, &s"", ~prior[1])
+	~view/prior = @slice.from<&const %StateEntry>(&addr(~prior[0]), 2)
+	&try(none) @services.account(~view, ~id)
+	&try(none) @services.preimage(~view, ~id, ~hash)
+	%missing = &try @services.request(~view, ~id, ~hash, 0)
+	&try icmp eq i1 %missing/present, false
+	~times: %RequestTimes = zeroinitializer
+	~tag: [2 x i8] = zeroinitializer
+	&try @state.request(~id, ~hash, 0, ~times, @slice.from(&addr(~tag[0]), 2), ~prior[2])
+	~view/prior/len = 3
+	%request = &try @services.request(~view, ~id, ~hash, 0)
+	&try %request/present
+	&try icmp eq i64 %request/value/count, 0
+	%blob = &try @services.preimage(~view, ~id, ~hash)
+	&try %blob/present
+	&try icmp eq i64 %blob/value/len, 0
+	~prior[2]/value/len = 2
+	&try(none) @services.request(~view, ~id, ~hash, 0)
+	&try(none) @services.request(~view, ~id, ~hash, -2)
+	~hash/bytes/len = 31
+	&try(none) @services.preimage(~view, ~id, ~hash)
+	~hash/bytes/len = 32
+	~digest[0] = 0
+	&try @state.preimage(~id, ~hash, &s"", ~prior[1])
+	&try @state.request(~id, ~hash, 0, ~times, @slice.from(&addr(~tag[0]), 2), ~prior[2])
+	&try(none) @services.preimage(~view, ~id, ~hash)
+}
