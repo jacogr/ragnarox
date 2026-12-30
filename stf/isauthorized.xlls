@@ -1,0 +1,99 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, isauthinvocation and isauthorizedmutator.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-types:primitive> { %CoreIndex }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkResult }
+&import <rx-stf:services> { %Services, @services.account }
+&import <rx-stf:servicepolicy> { @services.historical }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+&import <rx-pvm:memory> { %Page, %Memory }
+&import <rx-pvm:host> { %Reply, &Reply::Panic }
+&import <rx-pvm:calls> { &Environment::IsAuthorized, &Call::Fetch, @calls.common }
+&import <rx-pvm:heap> { %Heap, @heap.init, @heap.grow }
+&import <rx-pvm:fetch> { %Fetch, @fetch.call }
+&import <rx-pvm:fetchpackage> { %PackageScratch, @fetch.package }
+&import <rx-pvm:standard> { @standard.decode }
+&import <rx-pvm:invoke> { @invoke, &Outcome::Output, &Outcome::OutOfGas }
+
+%Authorization = &struct { result: %WorkResult, used: i64 }
+%AuthScratch = &struct { package: %PackageScratch, pages: %Slice(%Page), output: %Slice(i8) }
+%AuthState = &struct { fetch: %Fetch, heap: %Heap, refused: i1 }
+
+; Is-Authorized exposes only common calls, heap growth and package fetch.
+define private void @auth.host(i64 %n, &ref i64 ~gas, &ref [13 x i64] ~r,
+		&ref %Memory ~ram, &ref %AuthState ~s, &ref %Reply ~reply) {
+	; The common branch includes the full-width unknown-call rule.
+	&if %done = @calls.common(&Environment::IsAuthorized, %n, ~gas, ~r) {
+		~reply = %done
+		&ret
+	}
+	; The package views borrow the original wire and package scratch.
+	&if icmp eq i64 %n, &Call::Fetch {
+		~reply = @fetch.call(~s/fetch, ~gas, ~r, ~ram)
+		&ret
+	}
+	; The only remaining call is grow_heap.
+	&if %grown = @heap.grow(~s/heap, ~gas, ~r, ~ram) {
+		~reply = %grown
+		&ret
+	}
+	~s/refused = true
+	~reply = &Reply::Panic
+	&ret
+}
+
+; Resolve code at the lookup anchor and return the Appendix C work-result tag.
+define !(%HostError)%Authorization @isauthorized.run(%Config %cfg, %Bytes %wire, %CoreIndex %core,
+		&const %Services ~view, &ref %AuthScratch ~scratch) {
+	; The invocation domain excludes an invalid core or package.
+	&if icmp uge i64 %core/value, &(zext i32 %cfg/cores to i64) { &ret(failure) &HostError::State }
+	%input = &try(&HostError::State) @fetch.package(%cfg, %wire, ~scratch/package)
+	%pkg = %input/package
+	~out: %Authorization = zeroinitializer
+	~out/result/tag = 5
+	%account = &try(&HostError::State) @services.account(~view, %pkg/host)
+	; A missing host cannot supply code.
+	&if !%account/present { &ret ~out }
+	%code = &try(&HostError::State) @services.historical(~view, %pkg/host, %pkg/code, %pkg/context/lookupTime)
+	; Only a historically available blob can be invoked.
+	&if !%code/present { &ret ~out }
+	; Code exceeding the authorization cap costs no execution gas.
+	&if icmp ugt i64 %code/value/len, 196608 {
+		~out/result/tag = 6
+		&ret ~out
+	}
+	~buf: [2 x i8]
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 2)))
+	; The argument is a fixed two-byte core index.
+	&if !@fixed.write(~w, 2, %core/value) { &ret(failure) &HostError::State }
+	%args = @slice.from<&const i8>(&addr(~buf[0]), 2)
+	~out/result/tag = 2
+	; A malformed container is a zero-gas panic.
+	&if %image = @standard.decode(%code/value, %args) {
+		~s: %AuthState = zeroinitializer
+		~s/heap = @heap.init(%image)
+		~s/fetch = %input/fetch
+		; Standard invocation validates the raw program and copies the result.
+		&if %run = @invoke(%code/value, 0, %cfg/reportAuthGas, %args, @auth.host, ~s, ~scratch/pages, ~scratch/output) {
+			; Never present a caller capacity error as an authorization outcome.
+			&if ~s/refused { &ret(failure) &HostError::Resources }
+			~out/used = %run/consumed
+			; An accessible return may be empty.
+			&if icmp eq i8 %run/outcome, &Outcome::Output {
+				~out/result/tag = 0
+				~out/result/output = %run/bytes
+			}
+			; Gas exhaustion has a separate work error.
+			&if icmp eq i8 %run/outcome, &Outcome::OutOfGas { ~out/result/tag = 1 }
+		; The callback never increases gas, leaving only capacity refusals.
+		} &else %limit {
+			&ret(failure) &HostError::Resources
+		}
+	}
+	&ret ~out
+}
