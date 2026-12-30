@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # BLAKE2b-256 benchmark
 
+See the [SHA-512 benchmark](sha512/README.md) for contiguous and three-span hashing.
+
 Run `make bench-blake2b` from the repository root with the usual native
 toolchain, Python 3.11+, stable Rust, pkg-config and libsodium development
 files. Run the offline analysis tests with

@@ -63,22 +63,22 @@ def host():
     return data
 
 
-def build(work):
+def build(work, *, source=HERE, library="libsodium", runner="bench-blake2b"):
     """Isolate Cargo output so a previous native object cannot survive a rebuild."""
     cpu, rust = targets(platform.machine())
     flags = ["-O3", "--emit=obj", "--clang-arg=-fPIC"]
     obj = work / "bridge.o"
-    subprocess.run([ROOT / "tools/native-xllc", "build", HERE / "bridge.xlls", *flags, "-o", obj],
+    subprocess.run([ROOT / "tools/native-xllc", "build", source / "bridge.xlls", *flags, "-o", obj],
                    cwd=ROOT, check=True)
-    libs = shlex.split(capture("pkg-config", "--libs", "libsodium"))
+    libs = shlex.split(capture("pkg-config", "--libs", library))
     env = dict(os.environ, RUSTFLAGS=" ".join(rust), CARGO_TARGET_DIR=str(work / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    manifest = ["--locked", "--manifest-path", HERE / "Cargo.toml"]
+    manifest = ["--locked", "--manifest-path", source / "Cargo.toml"]
     subprocess.run(["cargo", "fetch", *manifest], env=env, check=True)
     link = [part for arg in (obj, *libs) for part in ("-C", f"link-arg={arg}")]
     subprocess.run(["cargo", "rustc", *manifest, "--offline", "--release", "--", *link], env=env, check=True)
-    binary = work / "target/release/bench-blake2b"
-    lock = HERE / "Cargo.lock"
+    binary = work / "target/release" / runner
+    lock = source / "Cargo.lock"
     packages = tomllib.loads(lock.read_text())["package"]
     return binary, {"commit": capture("git", "rev-parse", "HEAD"),
                     "xllc": capture(Path(os.environ.get("XLLC", ROOT / "build/xllc")).resolve(), "--version"),
@@ -104,7 +104,7 @@ def inventory():
     return b"".join(hashlib.blake2b(message[:n], digest_size=32).digest() + message[:n] for n in SIZES)
 
 
-def samples(lines, arms=ARMS):
+def samples(lines, arms=ARMS, *, sizes=None, passes=calls):
     """Validate every order, count and time before calculating paired ratios."""
     # Each order indexes three distinct implementations.
     if len(arms) != 3 or len(set(arms)) != 3:
@@ -112,8 +112,8 @@ def samples(lines, arms=ARMS):
     reader = csv.reader(lines)
     results = []
     # Keep alignment cases distinct even when the message is empty.
-    for size in SIZES:
-        count = calls(size)
+    for size in SIZES if sizes is None else sizes:
+        count = passes(size)
         # Each pair uses identical bytes at both offsets.
         for offset in (0, 1):
             rows = []
