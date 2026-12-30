@@ -240,3 +240,38 @@ On failure discard the workspace. The service prefix is unchanged.
 
 Run `tools/native-xllc test tests/stf/effects.xlls -O0` and repeat at
 `-O3` for [effect selection cases](../tests/stf/effects.xlls).
+
+## Executing the schedule
+
+[The parallel transition](parallel.xlls) supplies the scheduler callback
+for `eq:accpar`. Call `@parallel.run(view, input, gas, eligible, space)`
+with the current configuration, slot, entropy and control state, the
+initial block budget and reports in accumulation order. Each invocation
+runs [Accumulate](ACCUMULATE.md) against the same snapshot for its round.
+Account conflicts are resolved after all invocations finish. The next
+round sees the merged service journal and updated control state.
+
+Provide disjoint storage for all parts of `%ParallelSpace`.
+
+* Reserve one frame per invocation across the entire schedule, including
+  repeated services. Each frame owns its scratch, journal and arena.
+  Include up to two private 2,564-byte Assign versions per core in
+  each invocation’s control storage, in addition to Bless and Designate.
+  The transient page pool can be reused after each synchronous call.
+  Keep each frame live for any retained outputs, control fields and transfers.
+* Reserve snapshot entries for all live records at the start of the
+  largest round. Results, service effects, gas rows and outgoing transfers
+  are reused each round. The output log holds distinct pairs across all
+  rounds. The scheduler requires its own separate space as described above.
+* Supply 2,564 control bytes per core per productive round for the
+  assigner and the 80 authorization hashes. The returned state can still
+  borrow from earlier rounds and from the initial state.
+
+Only success advances the caller's journal. The result carries final
+control, execution counts, processed transfers, service statistics and
+the ordered accumulation outputs. Discard all scratch on failure.
+A guest trap selects the checkpoint according to Appendix B. A host
+error aborts the schedule and propagates through the callback.
+
+Run `tools/native-xllc test tests/stf/parallel.xlls -O0` and repeat at
+`-O3` for the [checkpoint and retry test](../tests/stf/parallel.xlls).

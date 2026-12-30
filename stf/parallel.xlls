@@ -1,0 +1,98 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, accpar over one shared snapshot.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:config> { %Config }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:stateoutput> { %AccOutput }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.snapshot }
+&import <rx-stf:hostread> { %HostError, &HostError::Resources }
+&import <rx-stf:accstate> { %AccRequest, %AccControl, %AccResult, %AccScratch }
+&import <rx-stf:accumulate> { @accumulate.run }
+&import <rx-stf:round> { %ServiceJob }
+&import <rx-stf:schedule> { %ScheduleSpace, %AccSchedule, %RoundReply, @schedule.run }
+&import <rx-stf:conflicts> { %ServiceEffect, @parallel.accounts }
+&import <rx-stf:control> { %RoundEffects, @parallel.control }
+&import <rx-stf:effects> { %EffectSpace, @parallel.effects }
+
+%InvocationSpace = &struct { scratch: %AccScratch, changes: %Slice(%ServiceChange), arena: %Slice(i8) }
+%ParallelSpace = &struct {
+	frames: %Slice(%InvocationSpace), base: %Slice(%StateEntry), rows: %RoundEffects,
+	control: %Slice(i8), effects: %EffectSpace, schedule: %ScheduleSpace
+}
+%ParallelInput = &struct { config: %Config, slot: %TimeSlot, entropy: %Hash, control: %AccControl }
+%ParallelResult = &struct { control: %AccControl, execution: %AccSchedule, outputs: %Slice(%AccOutput) }
+%ParallelContext = &struct { input: %ParallelInput, work: %ParallelSpace, frame: i64, pos: i64, error: %HostError }
+
+; Every job gets disjoint writable storage. All reads start from the
+; same round prefix, independently of the physical execution order.
+define private !(%HostError)%RoundReply @execute(&ref %ParallelContext ~ctx, &ref %Services ~view,
+		%Slice(&const %ServiceJob) %jobs) {
+	%base = &try(&HostError::Resources) @services.snapshot(~view, ~ctx/work/base)
+	~rows: %RoundEffects
+	~rows/effects = &try(&HostError::Resources) @slice.sub(~ctx/work/rows/effects, 0, %jobs/len)
+	~rows/results = &try(&HostError::Resources) @slice.sub(~ctx/work/rows/results, 0, %jobs/len)
+	%frames = &try(&HostError::Resources) @slice.sub(~ctx/work/frames, ~ctx/frame, %jobs/len)
+	~request: %AccRequest
+	~request/config = ~ctx/input/config
+	~request/slot = ~ctx/input/slot
+	~request/entropy = ~ctx/input/entropy
+	~request/control = ~ctx/input/control
+	~i: i64 = 0
+	; Capture every raw result before deciding any conflicts.
+	&while icmp ult i64 ~i, %jobs/len {
+		~request/id = %jobs/data[~i]/id
+		~request/gas = %jobs/data[~i]/gas
+		~request/inputs = %jobs/data[~i]/inputs
+		~branch: %Services = @services.init(%base, %frames/data[~i]/changes, %frames/data[~i]/arena)
+		%raw = &try @accumulate.run(~request, ~branch, %frames/data[~i]/scratch)
+		~rows/results/data[~i] = %raw
+		~rows/effects/data[~i]/id = ~request/id
+		~rows/effects/data[~i]/view = ~branch
+		~rows/effects/data[~i]/modified = %raw/modified
+		~rows/effects/data[~i]/suppressed = false
+		~i = add i64 ~i, 1
+	}
+	~ctx/frame = add i64 ~ctx/frame, %jobs/len
+	; Account selection also records which results have been suppressed.
+	&if !@parallel.accounts(~view, ~rows/effects) { &ret(failure) &HostError::Resources }
+	%cores = zext i32 ~request/config/cores to i64
+	%ids = &try(&HostError::Resources) @slice.sub(~ctx/work/control, ~ctx/pos, &(mul i64 %cores, 4))
+	~ctx/pos = add i64 ~ctx/pos, %ids/len
+	%queues = &try(&HostError::Resources) @slice.sub(~ctx/work/control, ~ctx/pos, &(mul i64 %cores, 2560))
+	~ctx/pos = add i64 ~ctx/pos, %queues/len
+	~ctx/input/control = &try(&HostError::Resources) @parallel.control(~request/config, ~request/control, ~rows, %ids, %queues)
+	&ret &try(&HostError::Resources) @parallel.effects(~view, ~request/slot, ~rows, ~ctx/work/effects)
+}
+
+; Preserve the typed invocation error across the scheduler callback.
+define private void @dispatch(&ref %ParallelContext ~ctx, &ref %Services ~view,
+		%Slice(&const %ServiceJob) %jobs, &ref %RoundReply ~reply) {
+	; The scheduler initializes the reply to failure.
+	&if %result = @execute(~ctx, ~view, %jobs) {
+		~reply = %result
+	; Keep invocation errors distinct from guest termination.
+	} &else %error {
+		~ctx/error = %error
+	}
+	&ret
+}
+
+; Commit the entire schedule only after all invocations and merges succeed.
+define !(%HostError)%ParallelResult @parallel.run(&ref %Services ~view, %ParallelInput %input,
+		i64 %gas, %Slice(%WorkReport) %eligible, %ParallelSpace %space) {
+	~ctx: %ParallelContext = zeroinitializer
+	~ctx/input = %input
+	~ctx/work = %space
+	~ctx/work/effects/count = 0
+	~ctx/error = &HostError::Resources
+	~result: %ParallelResult
+	~result/execution = &try(~ctx/error) @schedule.run(~view, %gas, %eligible, %input/control/privileges/always,
+		%space/schedule, @dispatch, ~ctx)
+	~result/control = ~ctx/input/control
+	~result/outputs = @slice.from(%space/effects/log/data, ~ctx/work/effects/count)
+	&ret ~result
+}
