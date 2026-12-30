@@ -1,0 +1,96 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 guaranteeing.tex, work report production at a known head.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { %Blake2b256, @blake2b.256, @blake2b.finish }
+&import <rx-types:package> { %WorkPackage }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:report> { @report.read }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:reportcontext> { %ReportAncestor, @reports.context }
+&import <rx-stf:reportcredentials> { @reports.payload }
+&import <rx-erasure:field> { %ErasureField }
+&import <rx-pvm:fetchpackage> { @fetch.package }
+&import <rx-work:proofs> { %SegmentEvidence }
+&import <rx-work:assemble> { @work.authorizer }
+&import <rx-work:offline> { %OfflineContext, %OfflineSpace, %Produced, @offline.produce }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty, %Guarantors, @guarantee.assigned }
+&import <rx-guarantee:lookup> { @guarantee.lookup }
+
+%HistoricalView = &struct { anchor: %ReportAncestor, services: %Services }
+%Proposal = &struct { wire: %Bytes, extrinsics: %Slice(&const %Bytes), evidence: %Slice(&const %SegmentEvidence) }
+%CandidateSpace = &struct { offline: %OfflineSpace, bundle: %Slice(i8), lookup: [512 x i8], message: [45 x i8] }
+%GuaranteeCandidate = &struct { duty: %GuaranteeDuty, team: %Guarantors, made: %Produced, message: %Bytes }
+
+; Test the same head context as Reports with all fields available before
+; execution. No projection is serialized or offered to a signer.
+define private i1 @preflight(&const %GuaranteeHead ~head, %GuaranteeDuty %duty, %WorkPackage %pkg,
+		%Bytes %wire, %Bytes %lookup, %ReportAncestor %anchor) {
+	&try icmp eq i32 %anchor/slot/value, %pkg/context/lookupTime/value
+	&try @str.equal(%anchor/header/bytes, %pkg/context/lookup/bytes)
+	&try @str.equal(%anchor/state/bytes, %pkg/context/lookupState/bytes)
+	%tiny = icmp eq i32 ~head/config/cores, 2
+	&try icmp eq i32 ~head/context/horizon, &(select i1 %tiny, i32 24, i32 14400)
+	~digest: [32 x i8]
+	@blake2b.256(%wire, ~digest)
+	~state: %Blake2b256
+	&try @work.authorizer(%pkg, ~state)
+	~g: %Guarantee = zeroinitializer
+	~g/report/availability/package/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~g/report/authorizer/bytes = @blake2b.finish(~state)
+	~g/report/core = %duty/core
+	~g/report/context = %pkg/context
+	~g/report/lookup = %lookup
+	~items: [16 x %WorkDigest] = zeroinitializer
+	~i: i64 = 0
+	; Reports requires the head's service code and minimum accumulation gas.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		%item = %pkg/items/data[~i]
+		~items[~i]/service = %item/service
+		~items[~i]/code = %item/code
+		~items[~i]/limit = %item/accumulate
+		~i = add i64 ~i, 1
+	}
+	~g/report/digests = @slice.from(&addr(~items[0]), ~i)
+	&ret @reports.context(~head/config, ~head/epoch/slot, ~head/context, ~head/context/prior, &(@slice.from(&addr(~g), 1)))
+}
+
+; Recheck the finished canonical report before exposing its signing bytes.
+define i1 @guarantee.includable(&const %GuaranteeHead ~head, %GuaranteeDuty %duty, %Bytes %wire) {
+	~slots: [16 x %WorkDigest]
+	~r: %Reader = @reader.from(%wire)
+	~g: %Guarantee = zeroinitializer
+	~g/report = &try(success) @report.read(~r, ~head/config, &(@slice.from(&addr(~slots[0]), 16)))
+	&try icmp eq i64 ~r/pos, %wire/len
+	&try icmp eq i64 ~g/report/core/value, %duty/core/value
+	&try icmp eq i64 ~g/report/availability/shards, ~head/epoch/active/len
+	&ret @reports.context(~head/config, ~head/epoch/slot, ~head/context, ~head/context/prior, &(@slice.from(&addr(~g), 1)))
+}
+
+; The caller supplies immutable, authenticated head and historical snapshots.
+define ?%GuaranteeCandidate @guarantee.prepare(&const %GuaranteeHead ~head, %GuaranteeDuty %duty,
+		&const %HistoricalView ~history, &const %ErasureField ~field, %Proposal %input, &ref %CandidateSpace ~s) {
+	~out: %GuaranteeCandidate
+	~out/duty = %duty
+	~out/team = &try @guarantee.assigned(~head, %duty)
+	%decoded = &try @fetch.package(~head/config, %input/wire, ~s/offline/work/auth/package)
+	~ctx: %OfflineContext
+	~ctx/config = ~head/config
+	~ctx/core = %duty/core
+	~ctx/validators = ~out/team/shards
+	~ctx/lookup = &try @guarantee.lookup(%decoded/package, ~head/context/history, ~s/lookup)
+	; Reject known inclusion failures before invoking Is-Authorized or Refine.
+	&if !@preflight(~head, %duty, %decoded/package, %input/wire, ~ctx/lookup, ~history/anchor) { &ret(none) }
+	~out/made = &try @offline.produce(~ctx, ~field, ~history/services, %input/wire,
+		%input/extrinsics, %input/evidence, ~s/bundle, ~s/offline)
+	; Only a complete validated report can be signed.
+	&if !@guarantee.includable(~head, %duty, ~out/made/wire) { &ret(none) }
+	; Use the exact same domain and digest as credential verification.
+	&if !@reports.payload(~out/made/wire, ~s/message) { &ret(none) }
+	~out/message = @slice.from<&const i8>(&addr(~s/message[0]), 45)
+	&ret ~out
+}

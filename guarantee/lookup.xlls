@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 guaranteeing.tex, segment-root selection at the head.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %Hash }
+&import <rx-types:context> { @hash.less }
+&import <rx-types:manifest> { @import.ref.read }
+&import <rx-types:package> { %WorkPackage }
+&import <rx-types:statehistory> { %RecentHistory }
+&import <rx-stf:reportcontext> { @reports.recent }
+
+; Insert each distinct package key once in canonical order.
+define private i1 @insert(&ref [8 x %Hash] ~keys, &ref i64 ~count, %Hash %key) {
+	~at: i64 = 0
+	; Search before reserving space so repeats work even at capacity.
+	&while icmp ult i64 ~at, ~count {
+		; Repeated imports share one root.
+		&if @str.equal(~keys[~at]/bytes, %key/bytes) { &ret true }
+		; Keep larger keys after this one.
+		&if @hash.less(%key, ~keys[~at]) { &break }
+		~at = add i64 ~at, 1
+	}
+	&try icmp ult i64 ~count, 8
+	~i: i64 = ~count
+	; Shift descriptors only after validating the insertion.
+	&while icmp ugt i64 ~i, ~at {
+		~keys[~i] = ~keys[&(sub i64 ~i, 1)]
+		~i = sub i64 ~i, 1
+	}
+	~keys[~at] = %key
+	~count = add i64 ~count, 1
+	&ret true
+}
+
+; For a decoded package use only previously guaranteed roots in corrected
+; history. A missing dependency may need a batch this producer cannot form.
+define ?%Bytes @guarantee.lookup(%WorkPackage %pkg, %RecentHistory %history, &ref [512 x i8] ~data) {
+	~keys: [8 x %Hash]
+	~count: i64 = 0
+	~i: i64 = 0
+	; Collect tagged hashes across item boundaries.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~r: %Reader = @reader.from(%pkg/items/data[~i]/imports)
+		; Direct roots bypass the lookup.
+		&while icmp ult i64 ~r/pos, ~r/bytes/len {
+			%ref = &try @import.ref.read(~r)
+			; The decoded manifest has at most eight distinct tagged keys.
+			&if %ref/package {
+				; Guard the fixed array even for caller-built views.
+				&if !@insert(~keys, ~count, %ref/hash) { &ret(none) }
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~data[0]), 512)))
+	~i = 0
+	; Resolve each sorted key through the same history rule as Reports.
+	&while icmp ult i64 ~i, ~count {
+		%key = ~keys[~i]/bytes
+		%root = &try @reports.recent(%history, %key)
+		; Each dictionary entry is exactly two hashes.
+		&if !@bytes.write.fixed(~w, 32, %key) { &ret(none) }
+		; Use the segment commitment from the matching package.
+		&if !@bytes.write.fixed(~w, 32, %root) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const i8>(&addr(~data[0]), ~w/pos)
+}
