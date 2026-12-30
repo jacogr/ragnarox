@@ -1,0 +1,106 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-stf:safrolekeys> { %Phases, %Rotation, @safrole.phases, @safrole.filter, @safrole.rotate }
+
+&test "strict slot progression allows the ceiling and distinguishes skipped epochs" {
+	~p: %TimeSlot = zeroinitializer
+	~s: %TimeSlot = zeroinitializer
+	~limit: %TimeSlot = zeroinitializer
+	~limit/value = 24
+	~p/value = 10
+	%cfg = @config.tiny()
+	~s/value = 9
+	&try(none) @safrole.phases(%cfg, ~p, ~s, ~limit)
+	&try(none) @safrole.phases(%cfg, ~p, ~p, ~limit)
+	~s/value = 11
+	%same = &try @safrole.phases(%cfg, ~p, ~s, ~limit)
+	&try !%same/changed
+	~s/value = 12
+	%next = &try @safrole.phases(%cfg, ~p, ~s, ~limit)
+	&try %next/adjacent
+	&try %next/changed
+	&try icmp eq i32 %next/prior, 10
+	&try icmp eq i32 %next/current, 0
+	%skip = &try @safrole.phases(%cfg, ~p, ~limit, ~limit)
+	&try !%skip/adjacent
+	&try %skip/changed
+	~s/value = 25
+	&try(none) @safrole.phases(%cfg, ~p, ~s, ~limit)
+	~limit/value = -1
+	~p/value = -2
+	%end = &try @safrole.phases(%cfg, ~p, ~limit, ~limit)
+	&try !%end/changed
+}
+
+&test "one rotation resizes independently and only nulls incoming posterior offenders" {
+	~keys: [9 x %ValidatorKey] = zeroinitializer
+	~dest: [9 x %ValidatorKey] = zeroinitializer
+	~data: [9 x [144 x i8]] = zeroinitializer
+	~i: i64 = 0
+	; Repeat the first validator key at positions three and six.
+	&while icmp ult i64 ~i, 9 {
+		~data[~i][0] = trunc i64 &(add i64 10, &(urem i64 ~i, 3)) to i8
+		%p = &addr(~data[~i][0])
+		~keys[~i]/bander/bytes = @slice.from<&const i8>(%p, 32)
+		~keys[~i]/ed/bytes = ~keys[~i]/bander/bytes
+		~keys[~i]/bls/bytes = @slice.from<&const i8>(%p, 144)
+		~keys[~i]/metadata = @slice.from<&const i8>(%p, 128)
+		~i = add i64 ~i, 1
+	}
+	~off: [96 x i8] = zeroinitializer
+	~off[0] = 10
+	~off[32] = 12
+	~off[64] = 15
+	%offenders = @slice.from<&const i8>(&addr(~off[0]), 96)
+	%cfg = @config.full()
+	%nine = @slice.from(&addr(~keys[0]), 9)
+	%six = @slice.from(&addr(~keys[0]), 6)
+	%slots = @slice.from(&addr(~dest[0]), 9)
+	~prior: %Rotation = zeroinitializer
+	~prior/previous = %six
+	~prior/active = %nine
+	~prior/pending = %six
+	~phases: %Phases = zeroinitializer
+	%unchanged = &try @safrole.rotate(%cfg, ~phases, ~prior, %nine, %offenders, %slots)
+	&try icmp eq i64 %unchanged/active/len, 9
+	&try icmp eq i64 %unchanged/pending/len, 6
+	~phases/changed = true
+	%short = @slice.from(&addr(~dest[0]), 8)
+	&try(none) @safrole.rotate(%cfg, ~phases, ~prior, %nine, %offenders, %short)
+	~off[64] = 12
+	&try(none) @safrole.filter(%cfg, %nine, %offenders, %slots)
+	~off[64] = 15
+	~keys[8]/metadata/len = 127
+	&try(none) @safrole.filter(%cfg, %nine, %offenders, %slots)
+	&try icmp eq i64 ~dest[0]/ed/bytes/len, 0
+	~keys[8]/metadata/len = 128
+	%rotated = &try @safrole.rotate(%cfg, ~phases, ~prior, %nine, %offenders, %slots)
+	&try icmp eq i64 %rotated/previous/len, 9
+	&try icmp eq i64 %rotated/active/len, 6
+	&try icmp eq i64 %rotated/pending/len, 9
+	&try icmp eq i8 %rotated/active/data[0]/ed/bytes/data[0], 10
+	~zero: [144 x i8] = zeroinitializer
+	~null: [32 x i8] = zeroinitializer
+	~null[0] = 2
+	~i = 0
+	; Verify the entire null tuple and unaffected validator positions.
+	&while icmp ult i64 ~i, 9 {
+		; Only Ed25519 key eleven is absent from the offender set.
+		&if icmp eq i64 &(urem i64 ~i, 3), 1 {
+			&try @str.equal(~dest[~i]/ed/bytes, ~keys[~i]/ed/bytes)
+		; Every occurrence of keys ten and twelve must be nulled.
+		} &else {
+			&try @str.equal(~dest[~i]/ed/bytes, @slice.from<&const i8>(&addr(~null[0]), 32))
+			&try @str.equal(~dest[~i]/bander/bytes, @slice.from<&const i8>(&addr(~zero[0]), 32))
+			&try @str.equal(~dest[~i]/bls/bytes, @slice.from<&const i8>(&addr(~zero[0]), 144))
+			&try @str.equal(~dest[~i]/metadata, @slice.from<&const i8>(&addr(~zero[0]), 128))
+		}
+		~i = add i64 ~i, 1
+	}
+}
