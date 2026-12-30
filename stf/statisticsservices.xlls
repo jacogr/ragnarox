@@ -1,0 +1,97 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 statistics.tex, service activity for a single block.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:stateactivity> { %ServiceStats }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-stf:statistics> { @statistics.add }
+
+%AccumulationStats = &struct { service: %ServiceId, accumulations: i64, transfers: i64, gas: i64 }
+
+; Keep a single ordered row per active service in disposable storage.
+define private ?i64 @service.row(%Slice(%ServiceStats) %work, &ref i64 ~count, %ServiceId %id) {
+	~lo: i64 = 0
+	~hi: i64 = ~count
+	; Find the first key not less than the requested unsigned identifier.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		; Exclude keys known to precede the requested service.
+		&if icmp ult i32 %work/data[%mid]/service/value, %id/value {
+			~lo = add i64 %mid, 1
+		; Keep a possible match in the lower-bound search.
+		} &else {
+			~hi = %mid
+		}
+	}
+	; An existing service consumes no extra capacity.
+	&if icmp ult i64 ~lo, ~count {
+		; Merge all contributions for the same key.
+		&if icmp eq i32 %work/data[~lo]/service/value, %id/value { &ret ~lo }
+	}
+	; Reserve the last slot before shifting any rows.
+	&if icmp uge i64 ~count, %work/len { &ret(none) }
+	~i: i64 = ~count
+	; Move the suffix backwards to avoid overwriting unread rows.
+	&while icmp ugt i64 ~i, ~lo {
+		%prev = sub i64 ~i, 1
+		%work/data[~i] = %work/data[%prev]
+		~i = %prev
+	}
+	~fresh: %ServiceStats = zeroinitializer
+	~fresh/service = %id
+	%work/data[~lo] = ~fresh
+	~count = add i64 ~count, 1
+	&ret ~lo
+}
+
+; Build the union of services with provisions, refinements or accumulation.
+; Failure invalidates disposable work and publishes no result slice.
+define ?%Slice(%ServiceStats) @statistics.services(%Extrinsic %xt, %Slice(%AccumulationStats) %acc, %Slice(%ServiceStats) %work) {
+	~count: i64 = 0
+	~i: i64 = 0
+	; Each incoming digest contributes independently of its result tag.
+	&while icmp ult i64 ~i, %xt/guarantees/len {
+		~j: i64 = 0
+		; A report can contain several digests for one service.
+		&while icmp ult i64 ~j, %xt/guarantees/data[~i]/report/digests/len {
+			%d = &addr(%xt/guarantees/data[~i]/report/digests/data[~j])
+			%k = &try @service.row(%work, ~count, %d[0]/service)
+			~row: %ServiceStats = %work/data[%k]
+			~row/refinements = &try @statistics.add(~row/refinements, 1)
+			~row/refineGas = &try @statistics.add(~row/refineGas, %d[0]/used)
+			~row/imports = &try @statistics.add(~row/imports, %d[0]/imports)
+			~row/exports = &try @statistics.add(~row/exports, %d[0]/exports)
+			~row/extrinsics = &try @statistics.add(~row/extrinsics, %d[0]/extrinsics)
+			~row/extrinsicBytes = &try @statistics.add(~row/extrinsicBytes, %d[0]/size)
+			%work/data[%k] = ~row
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Count each admitted submission once, independent of later integration.
+	&while icmp ult i64 ~i, %xt/preimages/len {
+		%index = &try @service.row(%work, ~count, %xt/preimages/data[~i]/service)
+		%work/data[%index]/provisions = &try @statistics.add(%work/data[%index]/provisions, 1)
+		%work/data[%index]/provisionBytes = &try @statistics.add(%work/data[%index]/provisionBytes, %xt/preimages/data[~i]/data/len)
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; The supplied dictionary includes active services with all-zero totals.
+	&while icmp ult i64 ~i, %acc/len {
+		; Only subsequent entries have a key to compare against.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			; Prevent duplicate and descending accumulation keys.
+			&if icmp uge i32 %acc/data[%prev]/service/value, %acc/data[~i]/service/value { &ret(none) }
+		}
+		%at = &try @service.row(%work, ~count, %acc/data[~i]/service)
+		%work/data[%at]/accumulations = %acc/data[~i]/accumulations
+		%work/data[%at]/transfers = %acc/data[~i]/transfers
+		%work/data[%at]/accGas = %acc/data[~i]/gas
+		~i = add i64 ~i, 1
+	}
+	&ret &try @slice.sub(%work, 0, ~count)
+}

@@ -37,3 +37,5 @@ either output. Use the profile constants from `<rx-types:config>`.
 See [Recent history](HISTORY.md) for the C(3) transition.
 
 See [Statistics](STATISTICS.md) for C(13) activity accounting.
+
+See [Preimages](PREIMAGES.md) for admission and integration.
