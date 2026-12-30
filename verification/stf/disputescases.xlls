@@ -1,0 +1,161 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated fixture bridge. The caller authenticates and re-encodes each pair.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty, @reader.take, @reader.byte, @reader.le32 }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { @slot.read }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:statecontrol> { @state.judgements.read, @state.judgements.write }
+&import <rx-types:statework> { %Assignment, @state.assignments.read, @state.assignments.write }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:dispute> { %Verdict, @disputes.wire.read }
+&import <rx-stf:disputes> { %Judges, %Decisions, %Findings, @disputes.verify, @disputes.stage,
+	@disputes.cancels, @disputes.assignments }
+
+; Frame one pre-authenticated dummy assignment without re-encoding its report.
+define private ?%Bytes @placeholder(&ref %Reader ~r, i64 %core) {
+	%present = &try @reader.byte(~r)
+	; The two populated fixtures start with every core occupied.
+	&if icmp ne i8 %present, 1 { &ret(none) }
+	%start = ~r/pos
+	; Package specification (104) and fixed context with no prerequisites (169).
+	%head = &try @reader.take(~r, 273)
+	; Only zero-shard placeholders may use this special path.
+	&if icmp ne i8 %head/data[68], 0 { &ret(none) }
+	; Require the high byte of the little-endian count too.
+	&if icmp ne i8 %head/data[69], 0 { &ret(none) }
+	%index = &try @natural.read(~r)
+	; Each report's core must match the assignment position.
+	&if icmp ne i64 %index, %core { &ret(none) }
+	; The Python frame check fixes all remaining authorizer and digest bytes.
+	%tail = &try @reader.take(~r, 125)
+	%report = &try @slice.sub(~r/bytes, %start, &(sub i64 ~r/pos, %start))
+	%time = &try @reader.le32(~r)
+	; Dummy guarantees have slot zero.
+	&if icmp ne i32 %time, 0 { &ret(none) }
+	%n = &try @reader.byte(~r)
+	; Dummy guarantees have no credentials.
+	&if icmp ne i8 %n, 0 { &ret(none) }
+	%registered = &try @reader.le32(~r)
+	; Each registration timestamp is 42.
+	&if icmp ne i32 %registered, 42 { &ret(none) }
+	&ret %report
+}
+
+; Isolate the two profiles' dummy assignments after strict C(10) rejection.
+define private i1 @project(%Bytes %rho, i64 %cores, &const %Decisions ~items, &ref %Writer ~w) {
+	~r: %Reader = @reader.from(%rho)
+	~i: i64 = 0
+	; Retain the position and exact original bytes of every surviving assignment.
+	&while icmp ult i64 ~i, %cores {
+		%start = ~r/pos
+		; Hash only an exact fixture report span.
+		&if %report = @placeholder(~r, ~i) {
+			~digest: [32 x i8]
+			@blake2b.256(%report, ~digest)
+			%hash = @slice.from<&const i8>(&addr(~digest[0]), 32)
+			; The same production decision governs real and placeholder reports.
+			&if @disputes.cancels(~items, %hash) {
+				&try @natural.write(~w, 0)
+			; Preserve the full guarantee and timestamp for each survivor.
+			} &else {
+				%n = sub i64 ~r/pos, %start
+				&try @bytes.write.fixed(~w, %n, @slice.from<&const i8>(&addr(%rho/data[%start]), %n))
+			}
+		; An unexpected placeholder layout is a harness failure.
+		} &else { &ret false }
+		~i = add i64 ~i, 1
+	}
+	&ret @reader.empty(~r)
+}
+
+; Strictly decode and apply normal C(10), or prove the placeholder exception.
+define private i1 @assign(%Config %cfg, %Bytes %rho, &const %Decisions ~items,
+		&ref %Writer ~w, %Slice(i8) %tmp) {
+	~old: [341 x %Assignment]
+	~slots: [341 x %Assignment]
+	~digests: [16 x %WorkDigest]
+	~r: %Reader = @reader.from(%rho)
+	%cores = zext i32 %cfg/cores to i64
+	; No other fixture supplies a populated option.
+	&if %before = @state.assignments.read(~r, %cfg, @slice.from(&addr(~old[0]), 341), @slice.from(&addr(~digests[0]), 16)) {
+		&try @reader.empty(~r)
+		&try icmp eq i64 %rho/len, %cores
+		; Exercise the actual production transition even for all-empty assignments.
+		&if %after = @disputes.assignments(%cfg, %before, ~items, @slice.from(&addr(~slots[0]), 341), %tmp) {
+			%view = @slice.from<&const %Assignment>(%after/data, %after/len)
+			&ret @state.assignments.write(~w, %cfg, %view, %tmp)
+		}
+		&ret false
+	}
+	&ret @project(%rho, %cores, ~items, ~w)
+}
+
+; Distinguish invalid fixture state from rejected signed inputs.
+define private ?i64 @compute(%Config %cfg, ptr(&const %Bytes) %src, %Slice(i8) %stage,
+		%Slice(i8) %storage, %Slice(i8) %tmp) {
+	~r: %Reader = @reader.from(%src[1])
+	%sets = &try @state.judgements.read(~r)
+	; All prior sets must be decoded in full.
+	&if !@reader.empty(~r) { &ret(none) }
+	~current: [1023 x %ValidatorKey]
+	~previous: [1023 x %ValidatorKey]
+	~judges: %Judges = zeroinitializer
+	~r = @reader.from(%src[3])
+	~judges/slot = &try @slot.read(~r)
+	~judges/current = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~current[0]), 1023))
+	~judges/previous = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 1023))
+	; Neither posterior validators nor posterior judgments enter the bridge.
+	&if !@reader.empty(~r) { &ret(none) }
+	~verdicts: [16 x %Verdict]
+	~r = @reader.from(%src[0])
+	; A malformed vote count may fail during decoding.
+	&if %xt = @disputes.wire.read(~r, %cfg, @slice.from(&addr(~verdicts[0]), 16)) {
+		; Reject a truncated comparison of otherwise valid extrinsic bytes.
+		&if !@reader.empty(~r) { &ret(none) }
+		; Use real signature verification before calculating any posterior output.
+		&if %verified = @disputes.verify(%cfg, ~judges, %sets, %xt) {
+			~found: %Findings = %verified
+			%state = &try @disputes.stage(%sets, ~found, %storage)
+			~w: %Writer = @writer.from(%stage)
+			; The fixture output starts with a counted marker.
+			&if !@natural.write(~w, ~found/count) { &ret(none) }
+			; Preserve repeated entries across the two evidence lists.
+			&if !@bytes.write.fixed(~w, %state/marker/len, %state/marker) { &ret(none) }
+			; Serialize all four C(5) sets before the assignment sequence.
+			&if !@state.judgements.write(~w, %state/sets, %tmp) { &ret(none) }
+			; An unsupported assignment representation is a harness failure.
+			&if !@assign(%cfg, %src[2], ~found/decisions, ~w, %tmp) { &ret(none) }
+			&ret ~w/pos
+		}
+		&ret -1
+	}
+	&ret -2
+}
+
+; Commit only a successful complete result to the host's destination.
+define i64 @rx_disputes(i1 %full, ptr(&const %Bytes) %src, ptr(i8) %dst, ptr(i8) %work, i64 %cap) {
+	~cfg: %Config = @config.tiny()
+	; Full and tiny have distinct assignment widths and epoch lengths.
+	&if %full { ~cfg = @config.full() }
+	%stage = @slice.from(%work, %cap)
+	%storage = @slice.from(&addr(%work[%cap]), %cap)
+	%tmp = @slice.from(&addr(%work[&(mul i64 %cap, 2)]), %cap)
+	; Never write the destination on a decoding or verification failure.
+	&if %size = @compute(~cfg, %src, %stage, %storage, %tmp) {
+		; Preserve distinct negative status codes for the host.
+		&if icmp slt i64 %size, 0 { &ret %size }
+		~w: %Writer = @writer.from(@slice.from(%dst, %cap))
+		; A short transfer is a harness error.
+		&if !@bytes.write.fixed(~w, %size, @slice.from<&const i8>(%work, %size)) { &ret -3 }
+		&ret %size
+	}
+	&ret -3
+}
