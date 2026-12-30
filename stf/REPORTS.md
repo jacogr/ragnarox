@@ -25,3 +25,21 @@ storage leave the destination untouched.
 
 The rotation alone does not admit a guarantee. Credential checks must apply
 the posterior offender filter without changing validator positions.
+
+## Credentials
+
+`@reports.credentials` takes the posterior epoch view, packed sorted C(5)
+offender keys and the guarantees in extrinsic order. It checks active core
+order and shard count, chooses the rotation for each guarantee and uses
+[the Safrole filter](SAFROLE.md) before verifying two or three distinct
+assigned credentials in ascending validator order. The Ed25519 message is
+the 13 ASCII bytes of `jam_guarantee` followed by the Blake2b-256 digest of
+the canonical work-report. The checked report encoder enforces structural,
+size, export and aggregate gas limits.
+
+Supply disjoint disposable byte scratch for the largest encoded report and
+a separate output array for the distinct reporter keys. Three entries per
+active core suffice. A short buffer or invalid input returns absence and
+leaves the output untouched. Scratch may change. The sorted result borrows
+validator key bytes and remains usable while those bytes remain live and
+unchanged. Contextual checks and assignment publication are separate.
