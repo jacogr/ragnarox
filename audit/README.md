@@ -203,3 +203,29 @@ the explicit inclusive rule for accumulation only.
 Run `tools/native-xllc test tests/audit/status.xlls -O0`, repeat at
 `-O3` and rerun `python3 -B verification/audit/evidence.py` to check
 late changes to a previously ready tranche and the accumulation boundary.
+
+## Finding a verdict quorum
+
+[quorum.xlls](quorum.xlls) handles one live report at a time. Supply the
+prior validator epoch from the report's availability history. The
+header slot alone cannot identify the voting epoch across a transition.
+The given epoch must match the current or previous set in the prospective
+block's `%Judges` by Ed25519 key at every index. Supply the accepted
+prior C(5) and an immutable authenticated observations view.
+
+`@quorum.select` scans every vote before choosing a quorum. It retains
+both signatures of a conflicting voter for evidence and excludes that
+index from verdict selection. Repeated same-sign records in a fabricated
+index are invalid. Real duplicates are removed on admission.
+
+For V = 3c validators a verdict contains 2c + 1 votes. Select the lowest
+indices that collectively satisfy an admissible composition. Try all
+positive, then all negative, then c positive and c + 1 negative. Emit
+in ascending validator index order. The selected verdict borrows its
+target and caller-owned `%QuorumSpace`. An absent result indicates invalid
+inputs. For recorded or pending targets ignore the verdict storage.
+This selection is provisional until the [Disputes](../stf/DISPUTES.md)
+evidence and signature checks pass.
+
+Run `tools/native-xllc test tests/audit/quorum.xlls -O0` and repeat at
+`-O3` to check exact quotas, excess votes, conflicts and epoch bounds.

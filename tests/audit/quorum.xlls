@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-stf:disputes> { %Judges }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:view> { @observations.start }
+&import <rx-audit:quorum> { %QuorumSpace, @quorum.select }
+
+&test "quorum selection considers excess votes in the historical electorate" {
+	%cfg = @config.tiny()
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~data: [6 x [32 x i8]] = zeroinitializer
+	~q: [2 x %Candidate] = zeroinitializer
+	~q[1]/present = true
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~keys[0]), 6)
+	~block/reports = @slice.from(&addr(~q[0]), 2)
+	~judges: %Judges = zeroinitializer
+	~judges/slot/value = 12
+	~judges/previous = ~block/validators
+	~prior: %Judgements = zeroinitializer
+	~votes: [7 x %Vote] = zeroinitializer
+	~sig: [64 x i8] = zeroinitializer
+	~space: %QuorumSpace
+	~view = @observations.start(~block, zeroinitializer, &(@slice.from(&addr(~votes[0]), 7)))
+	~i: i64 = 0
+	; Model the verified vote index in reverse arrival order. The linked
+	; handoff tests cover actual signatures and Disputes admission.
+	&while icmp ult i64 ~i, 6 {
+		~data[~i][0] = trunc i64 ~i to i8
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~data[~i][0]), 32)
+		~votes[~i]/validator = sub i64 5, ~i
+		~votes[~i]/core = 1
+		~votes[~i]/valid = icmp ult i64 ~i, 5
+		~votes[~i]/signature = @slice.from<&const i8>(&addr(~sig[0]), 64)
+		~i = add i64 ~i, 1
+	}
+	~view/voted = 6
+	%good = &try @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	&try %good/good
+	&try icmp eq i64 ~space/verdict[0]/epoch, 0
+	&try icmp eq i64 ~space/verdict[0]/votes/len, 335
+	&try icmp eq i8 ~space/verdict[0]/votes/data[1], 1
+	&try icmp eq i8 ~space/verdict[0]/votes/data[269], 5
+	; Excluding an equivocator at zero still leaves a full positive quorum.
+	~votes[6] = ~votes[5]
+	~votes[6]/valid = true
+	~view/voted = 7
+	%conflict = &try @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	&try %conflict/good
+	~votes[6]/valid = false
+	&try(none) @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	~view/voted = 6
+	; Two negatives and four positives cannot form any exact Tiny verdict.
+	~votes[4]/valid = false
+	%pending = &try @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	&try %pending/pending
+	~votes[3]/valid = false
+	%mixed = &try @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	&try !%mixed/pending
+	&try !%mixed/bad
+	&try !%mixed/good
+	&try icmp eq i8 ~space/verdict[0]/votes/data[269], 4
+	~votes[2]/valid = false
+	~votes[1]/valid = false
+	%bad = &try @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	&try %bad/bad
+	~prior/good = %bad/target
+	%known = &try @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	&try %known/recorded
+	&try %known/good
+	~prior/bad = %bad/target
+	&try(none) @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+	~prior = zeroinitializer
+	&try(none) @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 1, ~space)
+	~judges/slot/value = 24
+	&try(none) @quorum.select(%cfg, ~judges, ~prior, ~view, 1, 0, ~space)
+}
