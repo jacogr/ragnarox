@@ -67,3 +67,32 @@ Provide disjoint storage for `%HistoryWork` and its slices.
 
 Discard work and destination contents on failure. The transition does
 not change input descriptors or their bytes.
+
+## Offline transition checks
+
+Follow the [codec fixture instructions](../verification/codec/README.md)
+for jam-conformance/jam-test-vectors at
+`3044cc34256adc5fad4699935d04c24a41e7e5cd` (CC0-1.0, JAM v0.8.1).
+Run the generated adapter tests without external data. Run the isolated
+sweep separately on master with a local checkout of the pinned fixtures.
+
+```sh
+python3 -B verification/stf/test_history.py
+python3 -B verification/stf/history.py /path/to/jam-test-vectors
+```
+
+The runner authenticates the original binary and JSON files using the
+codec manifests. The four isolated cases per profile start with zero,
+one, seven and eight records. They supply a header hash, parent state
+root, accumulation root, slot and ordered dictionary. The native adapter
+uses those input bytes and the prior history to compute C(3). The
+supplied posterior bytes enter only the host comparison.
+
+For joint tiny replay, `history.transition(lib, prior, block, outputs)`
+takes C(3), the complete signed block and supplied C(16). It returns the
+computed C(3), eviction flag, nonempty output flag and number of package
+pairs. The fixture adapter reserves eight prior peak heights, nine result
+heights, four outputs, two guarantees, 32 work digests, 256 preimages,
+six assurances and sixteen verdicts. Excess input fails the check. These
+are adapter capacities. No full-profile traces are available. The checks
+do not validate signatures or execute accumulation.
