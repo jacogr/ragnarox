@@ -18,7 +18,11 @@ Import [the pure accounting functions](footprint.xlls) from
 | `@footprint.storage(keyLength, valueLength)` | 1 | 34 + keyLength + valueLength |
 | `@footprint.request(length)` | 2 | 81 + length |
 
-Supply unsigned 64-bit lengths. Each storage length must fit 32 bits.
+Supply unsigned 64-bit lengths. For logical storage operations use
+the explicit 32-bit `bloblength` domain in [definitions.tex](../vendor/graypaper/text/definitions.tex)
+for each key and value. The general blob notation in
+[notation.tex](../vendor/graypaper/text/notation.tex) describes byte
+sequences. The raw state codecs continue to preserve those bytes.
 Request lengths must be below 2³² − 2 because the top two prefixes
 identify preimages and storage. Invalid lengths return `none`.
 An absent entry has a zero-initialized `%Footprint`. A present empty
