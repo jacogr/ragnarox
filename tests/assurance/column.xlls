@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-work:distribution> { %DistributionSpace, %ShardPair, %AuditProof, %SegmentProof,
+	@distribution.build, @distribution.audit, @distribution.segment }
+
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.read }
+&import <rx-assurance:column> { %CustodyRow, @column.target, @column.same, @column.start,
+	@column.audit, @column.row, @column.complete }
+
+; Build one column from the last real validator of each population.
+define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %count) {
+	~input: [265 x i8] = zeroinitializer
+	~input[207] = 1
+	~input[260] = trunc i64 %count to i8
+	%wire = @slice.from<&const i8>(&addr(~input[0]), 265)
+	~segments: [2 x %Segment]
+	call void @llvm.memset.p0.i64(ptr &addr(~segments[0]), i8 0, i64 8208, i1 false)
+	~segments[0]/bytes[0] = 1
+	~segments[1]/bytes[0] = 2
+	%exports = @slice.from<&const %Segment>(&addr(~segments[0]), %count)
+	~padded: [684 x i8]
+	~audit: [2046 x i8]
+	~rows: [36828 x i8]
+	~views: [3 x %Bytes]
+	~pairs: [1023 x %ShardPair]
+	~leaves: [1023 x %Bytes]
+	~space: %DistributionSpace
+	~space/padded = @slice.from(&addr(~padded[0]), 684)
+	~space/audit = @slice.from(&addr(~audit[0]), 2046)
+	~space/segments = @slice.from(&addr(~rows[0]), 36828)
+	~space/views = @slice.from(&addr(~views[0]), 3)
+	~space/pairs = @slice.from(&addr(~pairs[0]), %v)
+	~space/leaves = @slice.from(&addr(~leaves[0]), %v)
+	~dist = &try(success) @distribution.build(%cfg, ~field, %v, %wire, %wire, %exports, ~space)
+	~raw: [393 x i8] = zeroinitializer
+	~raw[68] = 6
+	~raw[273] = 1
+	~raw[309] = 1
+	~reader: %Reader = @reader.from(@slice.from<&const i8>(&addr(~raw[0]), 393))
+	~digests: [1 x %WorkDigest]
+	~a: %Assignment = zeroinitializer
+	~a/present = true
+	~a/guarantee/report = &try(success) @report.read(~reader, %cfg, &(@slice.from(&addr(~digests[0]), 1)))
+	~a/guarantee/report/availability = ~dist/spec
+	~digests[0]/exports = %count
+	~scratch: [393 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 393)
+	~keys: [1023 x %ValidatorKey]
+	~ids: [1023 x [32 x i8]]
+	call void @llvm.memset.p0.i64(ptr &addr(~ids[0]), i8 0, i64 32736, i1 false)
+	~i: i64 = 0
+	; Use distinct structural identities for the admitted key ordering.
+	&while icmp ult i64 ~i, %v {
+		~ids[~i][0] = trunc i64 ~i to i8
+		~ids[~i][1] = trunc i64 &(lshr i64 ~i, 8) to i8
+		~keys[~i] = zeroinitializer
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~ids[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	%set = @slice.from(&addr(~keys[0]), %v)
+	%owner = sub i64 %v, 1
+	%key = ~keys[%owner]/ed/bytes
+	&try(none) @column.target(%cfg, ~a, 1, %set, 0, %key, %buf)
+	&try(none) @column.target(%cfg, ~a, 0, %set, %owner, %key, %buf)
+	&try(none) @column.target(%cfg, ~a, 1, %set, %owner, %key, zeroinitializer)
+	~t = &try(success) @column.target(%cfg, ~a, 1, %set, %owner, %key, %buf)
+	; A stable owner index alone cannot authenticate a changed population.
+	~changed: [1023 x %ValidatorKey]
+	~i = 0
+	; Copy the accepted structural identities into a separate historical view.
+	&while icmp ult i64 ~i, %v {
+		~changed[~i] = ~keys[~i]
+		~i = add i64 ~i, 1
+	}
+	~changed[0] = ~keys[1]
+	~changed[1] = ~keys[0]
+	%rotated = @slice.from(&addr(~changed[0]), %v)
+	~reordered = &try(success) @column.target(%cfg, ~a, 1, %rotated, %owner, %key, %buf)
+	&try !@column.same(~t, ~reordered)
+	~a/timestamp/value = 1
+	~later = &try(success) @column.target(%cfg, ~a, 1, %set, %owner, %key, %buf)
+	&try !@column.same(~t, ~later)
+	~a/timestamp/value = 0
+	~a/guarantee/report/gas = 1
+	~other = &try(success) @column.target(%cfg, ~a, 1, %set, %owner, %key, %buf)
+	&try !@column.same(~t, ~other)
+	~slots: [3 x %CustodyRow]
+	~col = &try(success) @column.start(~t, &(@slice.from(&addr(~slots[0]), 3)))
+	&try !@column.complete(~col)
+	~proof: %AuditProof
+	~wrong: %AuditProof
+	%audit = &try(success) @distribution.audit(~dist, %owner, ~proof)
+	%wrong = &try(success) @distribution.audit(~dist, 0, ~wrong)
+	&try !@column.audit(~col, %wrong)
+	&try @column.audit(~col, %audit)
+	&try @column.audit(~col, %audit)
+	~paths: [3 x %SegmentProof]
+	; The two-export case also requires its page after the export rows.
+	&if icmp ne i64 %count, 0 {
+		&try(none) @column.start(~t, &(@slice.from(&addr(~slots[0]), 2)))
+		%last = &try(success) @distribution.segment(~dist, %owner, 1, ~space/views, ~paths[1])
+		&try !@column.row(~col, 0, %last)
+		&try @column.row(~col, 1, %last)
+		&try @column.row(~col, 1, %last)
+		%first = &try(success) @distribution.segment(~dist, %owner, 0, ~space/views, ~paths[0])
+		&try @column.row(~col, 0, %first)
+		&try !@column.complete(~col)
+		%page = &try(success) @distribution.segment(~dist, %owner, 2, ~space/views, ~paths[2])
+		&try @column.row(~col, 2, %page)
+		&try @column.complete(~col)
+		%at = sub i64 ~dist/layout/segmentBytes, 1
+		~rows[%at] = xor i8 ~rows[%at], 1
+		&try !@column.complete(~col)
+		&try !@column.row(~col, 2, %page)
+		~rows[%at] = xor i8 ~rows[%at], 1
+	}
+	&try @column.complete(~col)
+	%pos = sub i64 ~dist/layout/auditBytes, 1
+	~audit[%pos] = xor i8 ~audit[%pos], 1
+	&try !@column.complete(~col)
+	&ret true
+}
+
+&test "availability requires an authenticated audit chunk and every export and proof page" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	&try @column.case(@config.tiny(), ~field, 6, 0)
+	&try @column.case(@config.tiny(), ~field, 6, 2)
+	&try @column.case(@config.full(), ~field, 1023, 0)
+	&try @column.case(@config.full(), ~field, 1023, 2)
+}

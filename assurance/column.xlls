@@ -1,0 +1,132 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 assurance.tex. One validator's column for one report.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:availability> { %Availability }
+&import <rx-types:report> { @report.stage }
+&import <rx-work:layout> { @distribution.layout }
+&import <rx-work:distribution> { %AuditShard, %SegmentShard }
+&import <rx-work:recovery> { @recovery.audit.proof, @recovery.row.proof }
+
+%CustodyTarget = &struct {
+	cfg: %Config, core: i64, slot: i32, digest: [32 x i8], spec: %Availability,
+	validators: %Slice(%ValidatorKey), validator: i64, rows: i64
+}
+%CustodyRow = &struct { present: i1, shard: %SegmentShard }
+%Column = &struct { target: %CustodyTarget, audit: %AuditShard, received: i1, rows: %Slice(%CustodyRow) }
+
+; Use the accepted assignment and the active keys at distribution.
+; The local key must occupy the requested column in that exact ordering.
+define ?%CustodyTarget @column.target(%Config %cfg, %Assignment %assignment, i64 %core,
+		%Slice(%ValidatorKey) %validators, i64 %validator, %Bytes %key, %Slice(i8) %scratch) {
+	; Empty cores have no data to request.
+	&if !%assignment/present { &ret(none) }
+	%report = %assignment/guarantee/report
+	; Refuse a report supplied under another core.
+	&if icmp ne i64 %report/core/value, %core { &ret(none) }
+	; Require the original population even if the head has resized.
+	&if icmp ne i64 %report/availability/shards, %validators/len { &ret(none) }
+	; Bounds precede the registered key lookup.
+	&if icmp uge i64 %validator, %validators/len { &ret(none) }
+	; Compare complete Ed25519 keys.
+	&if icmp ne i64 %key/len, 32 { &ret(none) }
+	; An unrelated validator cannot claim this column.
+	&if !@str.equal(%key, %validators/data[%validator]/ed/bytes) { &ret(none) }
+	%spec = %report/availability
+	%s = &try @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
+	~w: %Writer = @writer.from(%scratch)
+	; Digest the entire report so identical availability roots cannot substitute.
+	&if !@report.stage(~w, %cfg, %report) { &ret(none) }
+	~target: %CustodyTarget
+	~target/cfg = %cfg
+	~target/core = %core
+	~target/slot = %assignment/timestamp/value
+	~target/spec = %spec
+	~target/validator = %validator
+	~target/validators = %validators
+	~target/rows = %s/rows
+	@blake2b.256(@slice.from<&const i8>(%scratch/data, ~w/pos), ~target/digest)
+	&ret ~target
+}
+
+; Match two constructed targets, including the complete signing electorate.
+define i1 @column.same(&const %CustodyTarget ~a, &const %CustodyTarget ~b) {
+	&try icmp eq i32 ~a/cfg/cores, ~b/cfg/cores
+	&try icmp eq i32 ~a/cfg/epoch, ~b/cfg/epoch
+	&try icmp eq i32 ~a/slot, ~b/slot
+	&try icmp eq i64 ~a/core, ~b/core
+	&try icmp eq i64 ~a/validator, ~b/validator
+	&try icmp eq i64 ~a/validators/len, ~b/validators/len
+	%left = @slice.from<&const i8>(&addr(~a/digest[0]), 32)
+	%right = @slice.from<&const i8>(&addr(~b/digest[0]), 32)
+	&try @str.equal(%left, %right)
+	~i: i64 = 0
+	; A change elsewhere in the validator order matters even for a stable index.
+	&while icmp ult i64 ~i, ~a/validators/len {
+		&try @str.equal(~a/validators/data[~i]/ed/bytes, ~b/validators/data[~i]/ed/bytes)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Reserve one caller slot per export and proof page before accepting data.
+define ?%Column @column.start(%CustodyTarget %target, %Slice(%CustodyRow) %slots) {
+	~out: %Column = zeroinitializer
+	~out/target = %target
+	~out/rows = &try @slice.sub(%slots, 0, %target/rows)
+	~i: i64 = 0
+	; Do not inherit a prior assignment's presence flags on storage reuse.
+	&while icmp ult i64 ~i, ~out/rows/len {
+		~out/rows/data[~i] = zeroinitializer
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Duplicate deliveries are checked but never replace the first retained view.
+define i1 @column.audit(&ref %Column ~column, %AuditShard %shard) {
+	%t = ~column/target
+	&try @recovery.audit.proof(%t/cfg, %t/spec, %t/validator, %shard)
+	; The caller can release a duplicate immediately.
+	&if !~column/received {
+		~column/audit = %shard
+		~column/received = true
+	}
+	&ret true
+}
+
+; Row numbers include the proof pages following all original exports.
+define i1 @column.row(&ref %Column ~column, i64 %row, %SegmentShard %shard) {
+	%t = ~column/target
+	&try icmp ult i64 %row, ~column/rows/len
+	&try @recovery.row.proof(%t/cfg, %t/spec, %t/validator, %row, %shard)
+	; Out-of-order receipt and retry cannot fill a different slot.
+	&if !~column/rows/data[%row]/present {
+		~column/rows/data[%row]/shard = %shard
+		~column/rows/data[%row]/present = true
+	}
+	&ret true
+}
+
+; Reauthenticate retained views before accepting complete custody.
+define i1 @column.complete(&const %Column ~column) {
+	%t = ~column/target
+	&try ~column/received
+	&try icmp eq i64 ~column/rows/len, %t/rows
+	&try @recovery.audit.proof(%t/cfg, %t/spec, %t/validator, ~column/audit)
+	~i: i64 = 0
+	; Missing even the final page prevents a possession claim.
+	&while icmp ult i64 ~i, ~column/rows/len {
+		&try ~column/rows/data[~i]/present
+		&try @recovery.row.proof(%t/cfg, %t/spec, %t/validator, ~i, ~column/rows/data[~i]/shard)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
