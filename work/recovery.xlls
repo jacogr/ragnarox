@@ -18,6 +18,7 @@
 &import <rx-work:layout> { %ShardLayout, @distribution.layout }
 &import <rx-work:distribution> { %AuditShard, %SegmentShard }
 
+%RecoveredBundle = &struct { valid: i1, wire: %Bytes }
 %RecoverySpace = &struct { chunks: %Slice(%IndexedChunk), padded: %Slice(i8) }
 
 ; A one-leaf sibling must have the exact protocol width. Larger siblings
@@ -81,16 +82,21 @@ define private i1 @recovery.package(%Availability %spec, %Bytes %bytes) {
 
 ; Authenticate a threshold subset before interpolation. The received
 ; specifier supplies the original validator count and unpadded length.
-define ?%Bytes @recovery.bundle(%Config %cfg, &const %ErasureField ~field, %Availability %spec,
+; Absence means insufficient evidence. Only a complete authenticated
+; threshold can establish a malformed commitment or noncanonical padding.
+define ?%RecoveredBundle @recovery.authenticated(%Config %cfg, &const %ErasureField ~field, %Availability %spec,
 		%Slice(&const %AuditShard) %shards, %RecoverySpace %space) {
 	%s = &try @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
-	; Without exports the constant-depth tree has a unique zero root.
+	; Malformed commitment widths are outside this helper's domain.
 	&if icmp ne i64 %spec/root/bytes/len, 32 { &ret(none) }
+	; Require a complete package hash before comparing evidence.
+	&if icmp ne i64 %spec/package/bytes/len, 32 { &ret(none) }
 	~zero: %MerkleDigest = zeroinitializer
-	; Nonempty export roots are checked against the rerun in a full audit.
+	~consistent: i1 = true
+	; An empty segment tree has a unique root. Defer the decision until
+	; every column authenticates and the distinct threshold reconstructs.
 	&if icmp eq i64 %spec/segments, 0 {
-		; Require the empty-tree commitment before trusting the supplied layout.
-		&if !@str.equal(%spec/root/bytes, &(@slice.from<&const i8>(&addr(~zero[0]), 32))) { &ret(none) }
+		~consistent = @str.equal(%spec/root/bytes, &(@slice.from<&const i8>(&addr(~zero[0]), 32)))
 	}
 	; The caller selects exactly one threshold set.
 	&if icmp ne i64 %shards/len, %s/originals { &ret(none) }
@@ -107,7 +113,7 @@ define ?%Bytes @recovery.bundle(%Config %cfg, &const %ErasureField ~field, %Avai
 		; An empty column also has a zero balanced-tree root.
 		&if icmp eq i64 %s/rows, 0 {
 			; The column cannot contain any additional hidden rows.
-			&if !@str.equal(%shard/segments, &(@slice.from<&const i8>(&addr(~zero[0]), 32))) { &ret(none) }
+			&if !@str.equal(%shard/segments, &(@slice.from<&const i8>(&addr(~zero[0]), 32))) { ~consistent = false }
 		}
 		; The sibling path binds this validator's index and both commitments.
 		&if !@recovery.outer(%spec, %shard/chunk/index, %audit, %shard/segments, %shard/path) { &ret(none) }
@@ -116,17 +122,31 @@ define ?%Bytes @recovery.bundle(%Config %cfg, &const %ErasureField ~field, %Avai
 	}
 	%set = @slice.from<&const %IndexedChunk>(%chunks/data, %chunks/len)
 	%raw = &try @erasure.recover(~field, %spec/shards, %set, %space/padded)
+	~out: %RecoveredBundle = zeroinitializer
+	; A malformed committed empty tree is now conclusive.
+	&if !~consistent { &ret ~out }
 	~i = %spec/length
 	; The zero suffix is part of the authenticated encoding.
 	&while icmp ult i64 ~i, %raw/len {
 		; Silently discarding nonzero padding would accept a different blob.
-		&if icmp ne i8 %raw/data[~i], 0 { &ret(none) }
+		&if icmp ne i8 %raw/data[~i], 0 { &ret ~out }
 		~i = add i64 ~i, 1
 	}
 	%bundle = &try @slice.sub(%raw, 0, %spec/length)
 	; Bind the recovered package to the report even for a valid shard set.
-	&if !@recovery.package(%spec, %bundle) { &ret(none) }
-	&ret %bundle
+	&if !@recovery.package(%spec, %bundle) { &ret ~out }
+	~out/valid = true
+	~out/wire = %bundle
+	&ret ~out
+}
+
+; Callers needing only the unpadded bytes can discard the failure reason.
+define ?%Bytes @recovery.bundle(%Config %cfg, &const %ErasureField ~field, %Availability %spec,
+		%Slice(&const %AuditShard) %shards, %RecoverySpace %space) {
+	%result = &try @recovery.authenticated(%cfg, ~field, %spec, %shards, %space)
+	; Never publish a partial or malformed bundle.
+	&if !%result/valid { &ret(none) }
+	&ret %result/wire
 }
 
 ; Authenticate an export or a proof page under the same historical specifier.

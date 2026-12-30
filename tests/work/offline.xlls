@@ -1,7 +1,7 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <llvm:memory> { @llvm.memset.p0.i64, @llvm.memcpy.p0.p0.i64 }
 &import <lib:writer> { %Writer, @writer.from }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
 &import <lib:slice> { %Slice, %Bytes, @slice.from }
@@ -20,7 +20,8 @@
 &import <rx-work:proofs> { %SegmentEvidence }
 &import <rx-work:distribution> { %Distribution, %ShardPair, %AuditProof, %AuditShard, @distribution.audit }
 &import <rx-work:recovery> { %RecoverySpace }
-&import <rx-work:offline> { %OfflineSpace, %OfflineContext, @offline.produce, @offline.replay }
+&import <rx-work:bundle> { @bundle.read }
+&import <rx-work:offline> { %OfflineSpace, %OfflineContext, @offline.produce, @offline.replay, @offline.execute }
 
 %Buffers = &struct {
 	items: [2 x %WorkItem], keys: [1 x %SegmentKey], entries: [1 x %VerifiedSegment],
@@ -101,7 +102,7 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 	~hash: %Hash
 	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
 	~id: %ServiceId = zeroinitializer
-	~prior: [4 x %StateEntry]
+	~prior: [6 x %StateEntry]
 	&try @state.preimage(~id, ~hash, ~code, ~prior[0])
 	~times: %RequestTimes = zeroinitializer
 	~times/count = 1
@@ -117,9 +118,18 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 	~later: [5 x i8]
 	&try @state.preimage(~id, ~other, ~exporter, ~prior[2])
 	&try @state.request(~id, ~other, &(trunc i64 ~exporter/len to i32), ~times, @slice.from(&addr(~later[0]), 5), ~prior[3])
+	; A separate historical authorizer traps immediately on entry.
+	~trap: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\05\00\00\00\00\00\01\00\01"
+	~trapHash: [32 x i8]
+	@blake2b.256(~trap, ~trapHash)
+	~bad: %Hash
+	~bad/bytes = @slice.from<&const i8>(&addr(~trapHash[0]), 32)
+	~when: [5 x i8]
+	&try @state.preimage(~id, ~bad, ~trap, ~prior[4])
+	&try @state.request(~id, ~bad, &(trunc i64 ~trap/len to i32), ~times, @slice.from(&addr(~when[0]), 5), ~prior[5])
 	~log: [1 x %ServiceChange]
 	~buf: [105 x i8]
-	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 4), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 6), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
 	~a: %ServiceAccount = zeroinitializer
 	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
 	&try @services.put(~view, ~id, ~a)
@@ -172,6 +182,23 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 	; Repeat with an out-of-gas first item and a successful second item.
 	&while icmp ult i64 ~round, 2 {
 		%made = &try @offline.produce(~ctx, ~field, ~view, %package, %xt, %proofs, %dst, ~producer)
+		; Exercise the typed result before the replay wrapper collapses failures.
+		&if icmp eq i64 ~round, 0 {
+			%bytes = @slice.from<&const i8>(&addr(~bundle[0]), %made/distribution/spec/length)
+			%decoded = &try @bundle.read(%bytes, ~ctx/lookup, ~client/bundle)
+			~client/work/auth/output/len = 0
+			&try(none) @offline.execute(~ctx, ~field, ~view, %bytes, %decoded, ~client)
+			~client/work/auth/output/len = 36
+			%ok = &try @offline.execute(~ctx, ~field, ~view, %bytes, %decoded, ~client)
+			&try %ok/authorized
+			; Change only the authorizer and verify the resulting bundle again.
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~bundle[4]), ptr &addr(~trapHash[0]), i64 32, i1 false)
+			%verified = &try @bundle.read(%bytes, ~ctx/lookup, ~client/bundle)
+			%denied = &try @offline.execute(~ctx, ~field, ~view, %bytes, %verified, ~client)
+			&try !%denied/authorized
+			&try icmp eq i64 %denied/produced/wire/len, 0
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~bundle[4]), ptr &addr(~digest[0]), i64 32, i1 false)
+		}
 		~distribution: %Distribution = %made/distribution
 		~w: %Writer = @writer.from(&(@slice.from(&addr(~transport[0]), 196608)))
 		%received = &try @capture(~w, %made/wire)

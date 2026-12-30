@@ -128,3 +128,24 @@ and expiry separately.
 
 Run `tools/native-xllc test tests/work/retrieve.xlls -O0` and repeat
 at `-O3` for the [historical subsets](../tests/work/retrieve.xlls).
+
+## Interpreting recovery evidence
+
+For an accepted report, `@recovery.authenticated` returns absence when
+authentication or threshold reconstruction is incomplete. Examples include
+short storage, missing or repeated indices and invalid sibling paths.
+Retry with adequate storage and independently obtained shards.
+
+Only after authenticating the complete subset and reconstructing its bytes
+can this helper return a present result with `valid = false`. That result
+identifies inconsistent empty commitments, nonzero padding, a malformed
+package prefix, a package hash mismatch or an incorrect export count.
+A valid result exposes the unpadded candidate. It still needs bundle
+verification and execution.
+
+`@offline.execute` requires the exact bytes and decoded result from a
+successful `@bundle.read` and an authenticated, complete historical view.
+An absent result is inconclusive. A present result with `authorized = false`
+means that Is-Authorized rejected the package or returned an oversized
+trace. Refine guest errors remain work results. The ordinary producer
+and replay APIs keep their existing failure behavior.

@@ -58,15 +58,17 @@ define private i1 @work.bind(%WorkPackage %pkg, &const %WorkRequest ~req, &ref %
 	&ret icmp eq i64 ~b, ~req/extrinsics/len
 }
 
-; Authorize once, then refine in manifest order. Discard all outputs on
-; failure. Successful results borrow package bytes, auth scratch and out.
-define !(%HostError)%Computation @work.compute(&const %WorkRequest ~req, &const %Services ~view,
+%WorkAttempt = &struct { authorized: i1, computation: %Computation }
+
+; Distinguish an explicit guest authorization failure from a host refusal.
+define !(%HostError)%WorkAttempt @work.attempt(&const %WorkRequest ~req, &const %Services ~view,
 		&ref %WorkScratch ~s, &ref %WorkOutputs ~out) {
+	~attempt: %WorkAttempt = zeroinitializer
 	%auth = &try @isauthorized.run(~req/config, ~req/wire, ~req/core, ~view, ~s/auth)
 	; A failed authorization has no report.
-	&if icmp ne i8 %auth/result/tag, 0 { &ret(failure) &HostError::State }
+	&if icmp ne i8 %auth/result/tag, 0 { &ret ~attempt }
 	; Oversized authorization also prevents report construction.
-	&if icmp ugt i64 %auth/result/output/len, 49152 { &ret(failure) &HostError::State }
+	&if icmp ugt i64 %auth/result/output/len, 49152 { &ret ~attempt }
 	; Preserve the trace independently of subsequent invocations.
 	&if !@outputs.begin(~out, %auth/result/output) { &ret(failure) &HostError::Resources }
 	%input = &try(&HostError::State) @fetch.package(~req/config, ~req/wire, ~s/auth/package)
@@ -96,5 +98,17 @@ define !(%HostError)%Computation @work.compute(&const %WorkRequest ~req, &const 
 		; Distinguish caller capacity from a guest's bad export count.
 		&if !@outputs.append(~out, %pkg/items/data[~call/index], %run) { &ret(failure) &HostError::Resources }
 	}
-	&ret ~result
+	~attempt/authorized = true
+	~attempt/computation = ~result
+	&ret ~attempt
+}
+
+; Authorize once, then refine in manifest order. Discard all outputs on
+; failure. Successful results borrow package bytes, auth scratch and out.
+define !(%HostError)%Computation @work.compute(&const %WorkRequest ~req, &const %Services ~view,
+		&ref %WorkScratch ~s, &ref %WorkOutputs ~out) {
+	%attempt = &try @work.attempt(~req, ~view, ~s, ~out)
+	; The ordinary computation API returns only authorized reports.
+	&if !%attempt/authorized { &ret(failure) &HostError::State }
+	&ret %attempt/computation
 }

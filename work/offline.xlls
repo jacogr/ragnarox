@@ -13,10 +13,10 @@
 &import <rx-stf:refinedata> { %Segment }
 &import <rx-erasure:field> { %ErasureField }
 &import <rx-work:proofs> { %SegmentEvidence }
-&import <rx-work:bundle> { %BundleSpace, @bundle.encode, @bundle.read }
+&import <rx-work:bundle> { %Bundle, %BundleSpace, @bundle.encode, @bundle.read }
 &import <rx-work:distribution> { %Distribution, %DistributionSpace, %AuditShard, @distribution.build }
 &import <rx-work:recovery> { %RecoverySpace, @recovery.bundle }
-&import <rx-work:compute> { %WorkRequest, %WorkScratch, %Computation, @work.compute }
+&import <rx-work:compute> { %WorkRequest, %WorkScratch, %Computation, @work.attempt }
 &import <rx-work:digests> { %WorkOutputs }
 &import <rx-work:assemble> { @work.assemble }
 
@@ -27,10 +27,13 @@
 }
 %Produced = &struct { wire: %Bytes, distribution: %Distribution }
 
-; Both entry points start execution from a complete, verified bundle.
-define private ?%Produced @offline.run(%OfflineContext %ctx, &const %ErasureField ~field,
-		&const %Services ~view, %Bytes %wire, &ref %OfflineSpace ~s) {
-	%bundle = &try @bundle.read(%wire, %ctx/lookup, ~s/bundle)
+%OfflineAttempt = &struct { authorized: i1, produced: %Produced }
+
+; Execute a verified bundle. Absence means execution was inconclusive.
+; A present refusal means Is-Authorized ran without permitting a report.
+define ?%OfflineAttempt @offline.execute(%OfflineContext %ctx, &const %ErasureField ~field,
+		&const %Services ~view, %Bytes %wire, %Bundle %bundle, &ref %OfflineSpace ~s) {
+	~out: %OfflineAttempt = zeroinitializer
 	~req: %WorkRequest
 	~req/config = %ctx/config
 	~req/core = %ctx/core
@@ -39,18 +42,32 @@ define private ?%Produced @offline.run(%OfflineContext %ctx, &const %ErasureFiel
 	~req/imports = %bundle/imports
 	~req/extrinsics = %bundle/extrinsics
 	; Refuse incomplete execution before constructing commitments.
-	&if %run = @work.compute(~req, ~view, ~s/work, ~s/outputs) {
-		~execution: %Computation = %run
+	&if %run = @work.attempt(~req, ~view, ~s/work, ~s/outputs) {
+		; An authorization failure is distinct from an unavailable host.
+		&if !%run/authorized { &ret ~out }
+		~execution: %Computation = %run/computation
 		%exports = @slice.from<&const %Segment>(~s/outputs/segments/data, ~s/outputs/exported)
 		~made: %Produced
 		~made/distribution = &try @distribution.build(%ctx/config, ~field, %ctx/validators,
 			%bundle/wire, %wire, %exports, ~s/distribution)
 		~made/wire = &try @work.assemble(~req, ~execution, ~s/outputs, ~made/distribution/spec, ~s/report)
-		&ret ~made
+		~out/authorized = true
+		~out/produced = ~made
+		&ret ~out
 	; Host errors never become item results.
 	} &else %error {
 		&ret(none)
 	}
+}
+
+; Both entry points start execution from a complete, verified bundle.
+define private ?%Produced @offline.run(%OfflineContext %ctx, &const %ErasureField ~field,
+		&const %Services ~view, %Bytes %wire, &ref %OfflineSpace ~s) {
+	%bundle = &try @bundle.read(%wire, %ctx/lookup, ~s/bundle)
+	%trial = &try @offline.execute(%ctx, ~field, ~view, %wire, %bundle, ~s)
+	; Only a complete report may be published.
+	&if !%trial/authorized { &ret(none) }
+	&ret %trial/produced
 }
 
 ; Produce canonical report bytes and the distribution used to serve audits.
