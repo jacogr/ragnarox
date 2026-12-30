@@ -57,14 +57,14 @@ def build():
     insert(driver, "let wall = start.elapsed().as_nanos();", before="admission_mark(5, 0);\n        ")
     insert(driver, "(elapsed, wall, restored)\n", before="admission::report(sample, rx && admit);\n        ")
 
-    isa = bench.X86_TARGET if platform.machine() == "x86_64" else ""
+    isa = bench.native_isa(platform.machine(), platform.system()) or ""
     env = dict(os.environ, RX_BENCH_ISA=isa, RX_BENCH_OPT="O3",
                CARGO_HOME=str(bench.OUT.parent.resolve() / "cargo-home"),
                CARGO_TARGET_DIR=str(OUT.resolve() / "target"), PVM_BRIDGE=str(OUT.resolve() / "guest.o"))
-    # Use the same explicit x86 target as the ordinary release measurements.
+    # Use the same explicit target as the ordinary release measurements.
     if isa:
         env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-        env["RUSTFLAGS"] = f"-C target-cpu={isa}"
+        env["RUSTFLAGS"] = " ".join(bench.rust_flags(bench.target_info(isa)))
     subprocess.run([here / "bench_compiler.py", "build", bridge, "-I", f"rx-pvm={OUT}/pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
                     "-I", "llvm=vendor/xllc-bindings/bindings/llvm",

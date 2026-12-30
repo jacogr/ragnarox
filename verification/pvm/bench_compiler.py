@@ -10,6 +10,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_target import ARM_TARGET
+
 LEVELS = ("x86-64", "x86-64-v2", "x86-64-v3")
 FUSION = "-Dpvm_fusion"
 
@@ -24,9 +27,9 @@ def fusion_enabled():
 
 
 def flags(level):
-    """Keep scheduling generic across the three instruction sets."""
-    # Limit native and comparison builds to the same three known targets.
-    if level not in LEVELS:
+    """Keep generic scheduling across all explicit targets."""
+    # Keep the manual x86 ISA sweep independent of the Linux ARM64 floor.
+    if level not in (*LEVELS, ARM_TARGET):
         raise ValueError(level)
     return [f"-march={level}", "-mtune=generic"]
 

@@ -139,9 +139,10 @@ def target(mode, arch):
     # The existing placement experiments remain x86-64-v3 only.
     if arch == "x86_64":
         return bench.X86_TARGET, target_flags(bench.X86_TARGET), f"-C target-cpu={bench.X86_TARGET}"
-    # Native Linux ARM64 uses the compiler defaults for both languages.
+    # Match both native Linux ARM64 compilers in the checked modes.
     if mode in CHECKED_MODES and arch == "aarch64":
-        return "", [], ""
+        isa = bench.ARM_TARGET
+        return isa, target_flags(isa), " ".join(bench.rust_flags(bench.target_info(isa)))
     raise ValueError("unsupported dispatch target")
 
 

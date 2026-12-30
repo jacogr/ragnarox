@@ -39,13 +39,13 @@ def release(log, folder, target):
             if f"link-arg={obj}" not in args:
                 raise ValueError(f"wrong bridge for {crate}")
         flags[crate] = "-C " + level
-        # A fresh x86-64 crate must use the same ISA as the linked bridge.
+        # Verify the CPU and any explicit extensions on every fresh crate.
         if target:
-            cpu = "target-cpu=" + target["rust_cpu"]
-            # Reject missing evidence in either example or the reference library.
-            if cpu not in args:
-                raise ValueError(f"missing {cpu} for {crate}")
-            flags[crate] += " -C " + cpu
+            options = bench.rust_flags(target)
+            # Cargo separates -C from its argument in the effective command.
+            if [x for x in args if x.startswith(("target-cpu=", "target-feature="))] != options[1::2]:
+                raise ValueError(f"unexpected CPU flags for {crate}")
+            flags[crate] += " " + " ".join(options)
     # Each pass requires fresh evidence for both examples.
     if not {"perf", "guests"} <= flags.keys():
         raise ValueError("missing release example builds")

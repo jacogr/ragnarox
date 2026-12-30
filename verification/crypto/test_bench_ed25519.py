@@ -15,9 +15,13 @@ class BenchmarkTests(unittest.TestCase):
         """Check native target parity and rejection of unsupported architectures."""
         self.assertEqual(bench.target_flags("x86_64"),
                          (["-march=x86-64-v3", "-mtune=generic"], ["-C", "target-cpu=x86-64-v3"]))
-        # Cover both Darwin and Linux ARM64 machine names.
+        # Check both host spellings independently of the test runner.
         for arch in ("arm64", "aarch64"):
-            self.assertEqual(bench.target_flags(arch), ([], []))
+            self.assertEqual(bench.target_flags(arch, "Darwin"), ([], []))
+            self.assertEqual(bench.target_flags(arch, "Linux"),
+                             (["-march=armv8.2-a+sha3", "-mtune=generic"],
+                              ["-C", "target-cpu=generic", "-C",
+                               "target-feature=+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh"]))
         with self.assertRaises(ValueError):
             bench.target_flags("unknown")
 

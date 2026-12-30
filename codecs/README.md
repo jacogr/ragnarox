@@ -20,7 +20,7 @@ tools/native-xllc test tests/codecs/composite.xlls
 
 With an existing compiler, use `make setup XLLC=/path/to/xllc` and prefix each standalone command with `XLLC=/path/to/xllc`.
 The launcher supplies `-march=x86-64-v3 -mtune=generic` on x86-64, which
-requires v3 support. ARM64 keeps its default CPU settings. For the full repository suite, run `make check`.
+requires v3 support. Linux ARM64 requires [Armv8.2-A with SHA3 and SHA-512](../docs/development.md). For the full repository suite, run `make check`.
 
 A separate consumer can point the same named import roots at absolute directories. This example imports only the symbols it uses.
 

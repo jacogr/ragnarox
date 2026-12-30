@@ -13,8 +13,12 @@ import platform
 import shlex
 from statistics import median
 import subprocess
+import sys
 import tempfile
 import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_target import build_bridge, targets
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -28,17 +32,6 @@ ORDERS = BLOCK + BLOCK[::-1]
 def capture(*args):
     """Read successful tool output in the repository root."""
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
-
-
-def targets(machine):
-    """Use the project's normal native target settings for both compilers."""
-    # The native wrapper already adds these Clang arguments on x86-64.
-    if machine == "x86_64":
-        return ["-march=x86-64-v3", "-mtune=generic"], ["-C", "target-cpu=x86-64-v3"]
-    # Leave ARM64 on compiler defaults.
-    if machine in ("arm64", "aarch64"):
-        return [], []
-    raise ValueError(f"unsupported architecture {machine}")
 
 
 def host():
@@ -68,8 +61,7 @@ def build(work, *, source=HERE, library="libsodium", runner="bench-blake2b"):
     cpu, rust = targets(platform.machine())
     flags = ["-O3", "--emit=obj", "--clang-arg=-fPIC"]
     obj = work / "bridge.o"
-    subprocess.run([ROOT / "tools/native-xllc", "build", source / "bridge.xlls", *flags, "-o", obj],
-                   cwd=ROOT, check=True)
+    flags = build_bridge(ROOT, source / "bridge.xlls", flags, obj, cpu)
     libs = shlex.split(capture("pkg-config", "--libs", library))
     env = dict(os.environ, RUSTFLAGS=" ".join(rust), CARGO_TARGET_DIR=str(work / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
@@ -85,7 +77,7 @@ def build(work, *, source=HERE, library="libsodium", runner="bench-blake2b"):
                     "xllc": capture(Path(os.environ.get("XLLC", ROOT / "build/xllc")).resolve(), "--version"),
                     "clang": capture(os.environ.get("CLANG") or Path(os.environ.get("LLVM_BIN", "")) / "clang",
                                      "--version").splitlines()[0],
-                    "native_flags": flags + [f"--clang-arg={arg}" for arg in cpu],
+                    "native_flags": flags,
                     "rustc": capture("rustc", "-Vv"), "rust_flags": rust, "cargo": capture("cargo", "-V"),
                     "cargo_flags": ["--locked", "--offline", "--release"], "link": libs,
                     "crates": {p["name"]: p["version"] for p in packages},

@@ -10,8 +10,11 @@ import os
 import platform
 import statistics
 import subprocess
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_target import ARM_TARGET, X86_TARGET, native_isa, rust_flags, target_info
 from bench_compiler import FUSION, fusion_enabled
 
 HERE = Path("verification/pvm")
@@ -23,7 +26,6 @@ CALLS = WINDOWS[-1][1].stop
 INDICES = {name: list(range(window.start, window.stop)) for name, window in WINDOWS}
 FIXTURE = HERE / "reference/examples/micro.txt"
 ROUNDS = 6
-X86_TARGET = "x86-64-v3"
 
 
 # Bound each child process and propagate failures before reading its samples.
@@ -132,15 +134,10 @@ def validate_ordered(group, order):
                     raise ValueError("invalid observations")
 
 
-def target_info(isa):
-    """Record both requested compiler targets without capturing caller environment flags."""
-    return dict(march=isa, mtune="generic", rust_cpu=isa)
-
-
 def target_label(target):
     """Use one target description in ordinary and optimization comparisons."""
     return (f"Ragnaröx `-march={target['march']} -mtune={target['mtune']}`, "
-            f"PolkaVM `-C target-cpu={target['rust_cpu']}`.")
+            f"PolkaVM `{' '.join(rust_flags(target))}`.")
 
 
 def summary(data):
@@ -213,15 +210,15 @@ def main():
 def run(out, compiler, *, isa=None, optimization="O3"):
     """Scope the selected targets to one pass, including the guest driver."""
     # The manual ISA workflow supplies one explicit target per pass.
-    if isa is None and platform.machine() == "x86_64":
-        isa = X86_TARGET
+    if isa is None:
+        isa = native_isa(platform.machine(), platform.system())
     env = dict(XLLC=os.fspath(compiler), RX_BENCH_OPT=optimization, RX_BENCH_ISA=isa or "")
     # Preserve caller flags on the channel Cargo reads.
     if isa:
         key = "CARGO_ENCODED_RUSTFLAGS" if "CARGO_ENCODED_RUSTFLAGS" in os.environ else "RUSTFLAGS"
         sep = "\x1f" if key == "CARGO_ENCODED_RUSTFLAGS" else " "
         prior = os.environ.get(key, "")
-        env[key] = (prior + sep if prior else "") + "-C" + sep + "target-cpu=" + isa
+        env[key] = (prior + sep if prior else "") + sep.join(rust_flags(target_info(isa)))
     previous = {key: os.environ.get(key) for key in env}
     try:
         os.environ.update(env)

@@ -13,6 +13,25 @@ import bench_compiler
 
 
 class CompilerTests(unittest.TestCase):
+    def test_linux_arm(self):
+        """Propagate the ISA to both native drivers and the locked Rust build."""
+        self.assertEqual(bench_compiler.flags(bench.ARM_TARGET), ["-march=armv8.2-a+sha3", "-mtune=generic"])
+        self.assertNotIn(bench.ARM_TARGET, bench_compiler.LEVELS)
+        expected = ["-C", "target-cpu=generic", "-C",
+                    "target-feature=+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh"]
+        # Cargo gives its encoded channel precedence over the space-separated channel.
+        for key, sep in (("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")):
+            def check(out, compiler, isa, optimization):
+                self.assertEqual(isa, "armv8.2-a+sha3")
+                self.assertEqual(os.environ["RX_BENCH_ISA"], isa)
+                self.assertEqual(os.environ[key].split(sep), ["-g", *expected])
+                self.assertEqual(bench.rust_flags(bench.target_info(isa)), expected)
+
+            with patch.dict(os.environ, {key: "-g"}, clear=True), patch.object(bench, "measure_suite", check), \
+                    patch("platform.machine", return_value="aarch64"), patch("platform.system", return_value="Linux"):
+                bench.run(bench.OUT, "build/xllc")
+                self.assertEqual(os.environ[key], "-g")
+
     def test_defines(self):
         """Both launchers pass only the requested fusion define."""
         for value in (None, "0", "1"):

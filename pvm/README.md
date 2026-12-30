@@ -130,7 +130,7 @@ follows the paper and leaves target checks to execution.
 Run `make check` for the full ordinary suite at both optimization levels.
 After `make setup`, these commands run just the PVM tests from the repository root.
 The launcher forwards `-march=x86-64-v3 -mtune=generic` on x86-64.
-The CPU and operating system must support v3. ARM64 keeps its default CPU settings.
+The CPU and operating system must support v3. Linux ARM64 requires [Armv8.2-A with SHA3 and SHA-512](../docs/development.md).
 
 ```sh
 tools/native-xllc test tests/pvm -O0
