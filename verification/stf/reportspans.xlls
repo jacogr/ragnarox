@@ -1,0 +1,46 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify the precise preimage used by @reports.credentials against the
+; original signed tiny block. A package hash may occur in earlier lookups.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:header> { @header.read }
+&import <rx-types:submissions> { %Preimage, @submissions.read, @preimages.read }
+&import <rx-types:guarantee> { %Guarantee, @guarantee.wire.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.stage }
+
+; Replay the prefix with a separate cursor. The caller has already checked
+; the entire block wire framing including the assurance and dispute suffix.
+define i1 @trace.report.spans(%Bytes %input, %Slice(%Guarantee) %items, %Slice(i8) %scratch) {
+	%cfg = @config.tiny()
+	~r: %Reader = @reader.from(%input)
+	%header = &try(success) @header.read(~r, %cfg)
+	%tickets = &try(success) @submissions.read(~r, %cfg)
+	~images: [256 x %Preimage]
+	%blobs = &try(success) @preimages.read(~r, @slice.from(&addr(~images[0]), 256))
+	%n = &try(success) @tag.read(~r, 2)
+	&try icmp eq i64 %n, %items/len
+	~digests: [16 x %WorkDigest]
+	~i: i64 = 0
+	; Each start follows the entire preceding guarantee, including credentials.
+	&while icmp ult i64 ~i, %n {
+		%start = add i64 ~r/pos, 0
+		%g = &try(success) @guarantee.wire.read(~r, %cfg, @slice.from(&addr(~digests[0]), 16))
+		; Exclude the four-byte slot, one-byte count and 66 bytes per signer.
+		%suffix = add i64 5, &(mul i64 %g/count, 66)
+		%size = sub i64 ~r/pos, %start
+		&try icmp uge i64 %size, %suffix
+		%wire = &try(success) @slice.sub(%input, %start, &(sub i64 %size, %suffix))
+		~w: %Writer = @writer.from(%scratch)
+		&try @report.stage(~w, %cfg, %items/data[~i]/report)
+		&try @str.equal(%wire, @slice.from<&const i8>(%scratch/data, ~w/pos))
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}

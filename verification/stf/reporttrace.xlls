@@ -1,0 +1,251 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Combined signed tiny replay. All computation uses prior chapters and
+; authenticated blocks. The host compares targets separately.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.read.fixed }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-types:primitive> { @slot.read }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:statesafrole> { @state.validators.read, @state.entropy.read, @state.safrole.read }
+&import <rx-types:statecontrol> { @state.judgements.read }
+&import <rx-types:statework> { %Assignment, @state.assignments.read, @state.assignments.write }
+&import <rx-types:stateactivity> { %Activity, %ValidatorStats, %CoreStats, %ServiceStats, @state.activity.read, @state.activity.write }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:block> { %Block, %BlockSlots, @block.wire.decode }
+&import <rx-stf:statistics> { %EpochStats, %ValidatorInput, @statistics.validators }
+&import <rx-stf:statisticsservices> { %AccumulationStats, @statistics.services }
+&import <rx-stf:statisticscores> { @statistics.cores }
+&import <rx-stf:reportrotation> { %ReportEpoch }
+&import <rx-stf:reports> { %ReportResult }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+&import <rx-stf:assurancecheck> { @assurances.apply }
+&import "statisticsinputs.xlls" { @trace.reporters }
+&import "disputetrace.xlls" { @trace.disputes }
+&import "assurancetrace.xlls" { @trace.identities }
+&import "safroletrace.xlls" { @trace.safrole }
+&import "reportinputs.xlls" { @trace.admit }
+&import "reportspans.xlls" { @trace.report.spans }
+
+; Compare membership in both directions. The independent index projection
+; retains duplicates while the admitted result is a sorted set.
+define private i1 @subset(%Slice(%Ed25519Key) %left, %Slice(%Ed25519Key) %right) {
+	~i: i64 = 0
+	; Every key on the left needs a matching public key.
+	&while icmp ult i64 ~i, %left/len {
+		~j: i64 = 0
+		; Compare the full key, even across a validator rotation.
+		&while icmp ult i64 ~j, %right/len {
+			; The first exact match proves membership.
+			&if @str.equal(%left/data[~i]/bytes, %right/data[~j]/bytes) { &break }
+			~j = add i64 ~j, 1
+		}
+		&try icmp ult i64 ~j, %right/len
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Five u32 length-prefixed fields hold C(4), C(6), C(8), C(9), C(11).
+define private ?%Bytes @chapter(&ref %Reader ~r) {
+	%size = &try @fixed.read(~r, 4)
+	&ret &try @bytes.read.fixed(~r, %size)
+}
+
+; Inputs 0..8 contain the block, C(13), C(10), C(11), C(8), C(4), C(6),
+; C(5) and C(9). Inputs 9 and 10 hold C(7) and the historical slot ceiling.
+; Remaining spans are the six prior context fields consumed by @trace.admit.
+define private ?i64 @combined(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8) %tmp,
+		%Slice(i8) %c5, %Slice(i8) %c10, %Slice(i8) %safrole, ptr(i64) %counts) {
+	%cfg = @config.tiny()
+	~images: [256 x %Preimage]
+	~guarantees: [2 x %Guarantee]
+	~digests: [32 x %WorkDigest]
+	~votes: [6 x %Assurance]
+	~verdicts: [16 x %Verdict]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~images[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~guarantees[0]), 2)
+	~slots/digests = @slice.from(&addr(~digests[0]), 32)
+	~slots/assurances = @slice.from(&addr(~votes[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~verdicts[0]), 16)
+	%block = &try @block.wire.decode(%src[0], %cfg, ~slots)
+	; Check every canonical signature preimage against its original byte span.
+	&if !@trace.report.spans(%src[0], %block/extrinsic/guarantees, %tmp) { &ret(none) }
+	~current: [6 x %ValidatorStats]
+	~last: [6 x %ValidatorStats]
+	~cores: [2 x %CoreStats]
+	~services: [512 x %ServiceStats]
+	~capacity: %Activity = zeroinitializer
+	~capacity/current = @slice.from(&addr(~current[0]), 6)
+	~capacity/previous = @slice.from(&addr(~last[0]), 6)
+	~capacity/cores = @slice.from(&addr(~cores[0]), 2)
+	~capacity/services = @slice.from(&addr(~services[0]), 512)
+	~r: %Reader = @reader.from(%src[1])
+	%prior = &try @state.activity.read(~r, %cfg, ~capacity)
+	; No trailing data in prior C(13).
+	&if icmp ne i64 ~r/pos, %src[1]/len { &ret(none) }
+	~assignments: [2 x %Assignment]
+	~assigned: [32 x %WorkDigest]
+	~r = @reader.from(%src[2])
+	%old = &try @state.assignments.read(~r, %cfg, @slice.from(&addr(~assignments[0]), 2), @slice.from(&addr(~assigned[0]), 32))
+	; Require exactly two prior assignment options.
+	&if icmp ne i64 ~r/pos, %src[2]/len { &ret(none) }
+	~input: %ValidatorInput = zeroinitializer
+	~r = @reader.from(%src[3])
+	~input/priorSlot = &try @slot.read(~r)
+	; Prior C(11) must contain only the slot.
+	&if icmp ne i64 ~r/pos, %src[3]/len { &ret(none) }
+	~priorKeys: [6 x %ValidatorKey]
+	~r = @reader.from(%src[4])
+	%keys = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~priorKeys[0]), 6))
+	; Check prior C(8) independently of both posterior sequences.
+	&if icmp ne i64 ~r/pos, %src[4]/len { &ret(none) }
+	; Prior counters must cover every voter.
+	&if icmp ne i64 %keys/len, %prior/current/len { &ret(none) }
+	~corrected: [2 x %Assignment]
+	%judged = @slice.from(&addr(~corrected[0]), 2)
+	%size = &try @trace.disputes(%block, %old, %judged, %tmp, %src[7], %src[4], %src[8], %src[3], %c5)
+	~r = @reader.from(@slice.from<&const i8>(%c5/data, %size))
+	%judgements = &try @state.judgements.read(~r)
+	; Only computed offender keys may influence reporter eligibility.
+	&if icmp ne i64 ~r/pos, %size { &ret(none) }
+	~r = @reader.from(%src[10])
+	%ceiling = &try @slot.read(~r)
+	; The archive supplies a ceiling, never a live clock observation.
+	&if !@reader.empty(~r) { &ret(none) }
+	%n = &try @trace.safrole(%block, %judgements/offenders, %src[5], %src[6], %src[9],
+		%src[4], %src[8], %src[3], %ceiling, %tmp, %safrole)
+	%counts[14] = %n
+	%counts[15] = udiv i64 %block/extrinsic/tickets/entries/len, 785
+	~r = @reader.from(@slice.from<&const i8>(%safrole/data, %n))
+	%c4 = &try @chapter(~r)
+	%c6 = &try @chapter(~r)
+	%c8 = &try @chapter(~r)
+	%c9 = &try @chapter(~r)
+	%c11 = &try @chapter(~r)
+	; Require the exact five computed fields.
+	&if !@reader.empty(~r) { &ret(none) }
+	~pending: [6 x %ValidatorKey]
+	~tickets: [12 x %Ticket]
+	~r = @reader.from(%c4)
+	%contest = &try @state.safrole.read(~r, %cfg, @slice.from(&addr(~pending[0]), 6), @slice.from(&addr(~tickets[0]), 12))
+	; Derive the seal domain from computed C(4), including at epoch transitions.
+	&if !@reader.empty(~r) { &ret(none) }
+	%counts[17] = zext i1 %contest/fallback to i64
+	~epoch: %ReportEpoch = zeroinitializer
+	~epoch/period = 4
+	~r = @reader.from(%c6)
+	~epoch/entropy = &try @state.entropy.read(~r)
+	; C(6) must be four hashes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~active: [6 x %ValidatorKey]
+	~previous: [6 x %ValidatorKey]
+	~r = @reader.from(%c8)
+	~epoch/active = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~active[0]), 6))
+	; C(8) must be the full posterior active sequence.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%c9)
+	~epoch/previous = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 6))
+	; C(9) is independent even if the keys did not change.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%c11)
+	~epoch/slot = &try @slot.read(~r)
+	; All downstream decisions must agree on the header slot.
+	&if !@reader.empty(~r) { &ret(none) }
+	; Require Safrole to have advanced to the actual block.
+	&if icmp ne i32 ~epoch/slot/value, %block/header/unsigned/slot/value { &ret(none) }
+	~input/active = ~epoch/active
+	~cleared: [2 x %Assignment]
+	~reports: [2 x %WorkReport]
+	~outputs: %AssuranceOutcome = zeroinitializer
+	~outputs/assignments = @slice.from(&addr(~cleared[0]), 2)
+	~outputs/available = @slice.from(&addr(~reports[0]), 2)
+	%resolved = &try @assurances.apply(%cfg, %block/header/unsigned/slot, %block/header/unsigned/parent,
+		%keys, ~input/active/len, %judged, %block/extrinsic/assurances, ~outputs)
+	%counts[5] = %block/extrinsic/assurances/len
+	%counts[6] = %block/extrinsic/disputes/verdicts/len
+	%counts[7] = 0
+	~i: i64 = 0
+	; Each verdict contains packed 67-byte signed judgments.
+	&while icmp ult i64 ~i, %block/extrinsic/disputes/verdicts/len {
+		%count = udiv i64 %block/extrinsic/disputes/verdicts/data[~i]/votes/len, 67
+		%counts[7] = add i64 %counts[7], %count
+		~i = add i64 ~i, 1
+	}
+	%counts[8] = udiv i64 %block/extrinsic/disputes/culprits/len, 128
+	%counts[9] = udiv i64 %block/extrinsic/disputes/faults/len, 129
+	%counts[10] = %block/extrinsic/guarantees/len
+	%counts[11] = &try @trace.identities(%judged, %resolved, %out, %tmp)
+	%counts[12] = %size
+	~published: [2 x %Assignment]
+	~signers: [6 x %Ed25519Key]
+	~dest: %ReportResult
+	~dest/assignments = @slice.from(&addr(~published[0]), 2)
+	~dest/reporters = @slice.from(&addr(~signers[0]), 6)
+	%admitted = &try @trace.admit(%block, ~epoch, %judgements/offenders, %old, %resolved/assignments,
+		&addr(%src[11]), %tmp, ~dest)
+	~writer: %Writer = @writer.from(%c10)
+	%rowsOut = @slice.from<&const %Assignment>(%admitted/assignments/data, %admitted/assignments/len)
+	; Serialize only admitted assignments, preserving both slots.
+	&if !@state.assignments.write(~writer, %cfg, %rowsOut, %tmp) { &ret(none) }
+	%counts[13] = ~writer/pos
+	~independent: [6 x %Ed25519Key]
+	%indices = &try @trace.reporters(%block, ~epoch/active, ~epoch/previous, %judgements/offenders,
+		@slice.from(&addr(~independent[0]), 6), %counts[0])
+	; Every independently resolved occurrence must earn a reporter entry.
+	&if !@subset(%indices, %admitted/reporters) { &ret(none) }
+	; Conversely reject any extra reporter.
+	&if !@subset(%admitted/reporters, %indices) { &ret(none) }
+	%counts[16] = %indices/len
+	~input/slot = ~epoch/slot
+	~input/author = %block/header/unsigned/author
+	~input/reporters = %admitted/reporters
+	~before: %EpochStats = zeroinitializer
+	~before/current = %prior/current
+	~before/previous = %prior/previous
+	~next: [6 x %ValidatorStats]
+	~archived: [6 x %ValidatorStats]
+	~space: %EpochStats = zeroinitializer
+	~space/current = @slice.from(&addr(~next[0]), 6)
+	~space/previous = @slice.from(&addr(~archived[0]), 6)
+	%epochs = &try @statistics.validators(%cfg, ~before, ~input, %block/extrinsic, ~space)
+	%available = %resolved/available
+	~result: %Activity = zeroinitializer
+	~result/current = %epochs/current
+	~result/previous = %epochs/previous
+	~rows: [2 x %CoreStats]
+	~result/cores = &try @statistics.cores(%cfg, %block/extrinsic, %available, @slice.from(&addr(~rows[0]), 2))
+	; Empty accumulation input excludes unsupported counters from the projection.
+	~empty: %Slice(%AccumulationStats) = zeroinitializer
+	~work: [288 x %ServiceStats]
+	~result/services = &try @statistics.services(%block/extrinsic, ~empty, @slice.from(&addr(~work[0]), 288))
+	%counts[1] = ~input/reporters/len
+	%counts[2] = %available/len
+	%counts[3] = %block/extrinsic/preimages/len
+	%counts[4] = zext i1 &(icmp ne i32 &(udiv i32 ~input/slot/value, 12), &(udiv i32 ~input/priorSlot/value, 12)) to i64
+	~w: %Writer = @writer.from(%out)
+	; Reuse staging only after report comparison and assignment publication.
+	&if !@state.activity.write(~w, %cfg, ~result, %tmp) { &ret(none) }
+	&ret ~w/pos
+}
+
+; Seventeen spans, eighteen diagnostic counters, five disjoint output/work buffers.
+define i64 @rx_trace_reports(ptr(&const %Bytes) %src, ptr(i8) %out, ptr(i8) %tmp,
+		ptr(i8) %c5, ptr(i8) %c10, ptr(i8) %safrole, i64 %cap, ptr(i64) %counts) {
+	; Publish a usable size only after all chapters and counters succeeded.
+	&if %size = @combined(%src, @slice.from(%out, %cap), @slice.from(%tmp, %cap),
+			@slice.from(%c5, %cap), @slice.from(%c10, %cap), @slice.from(%safrole, %cap), %counts) { &ret %size }
+	&ret 0
+}

@@ -50,3 +50,72 @@ the [profile gas ceilings](../../types/README.md#chain-parameters-and-state-depe
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Tiny | 17 | 43 | 10 | 25 | 74 | 71 |
 | Full | 19 | 45 | 11 | 27 | 80 | 77 |
+
+## Signed tiny replay
+
+```sh
+tools/native-xllc test verification/stf/reportspans_test.xlls -O0
+tools/native-xllc test verification/stf/reportspans_test.xlls -O3
+python3 -B verification/stf/test_reporttrace.py
+python3 -B verification/stf/reporttrace.py /path/to/jam-test-vectors --level 0
+python3 -B verification/stf/reporttrace.py /path/to/jam-test-vectors --level 3
+```
+
+[The linked replay](reporttrace.py) needs the locked Cargo dependencies
+in the local cache and the pinned Safrole reference string under
+`stf/safrole`. [The linking helper](../crypto/bander.py) verifies the
+reference string and initializes the consumer with a tiny ring capacity
+of six. The selected optimization level applies to the combined transition
+and the separate Statistics regression oracle. The Rust library uses its
+locked release build.
+
+Both manifests bind every original JSON and binary pair. Each family
+starts from its own supplied genesis header and state. Genesis supplies
+a lookup anchor without another transition or seal verification. Every
+numbered step checks the parent hash, prior root and continuity from the
+previous step. The archive retains up to 24 exact signed headers. The
+[native adapter](reportinputs.xlls) walks their hashes and child state
+commitments back from the current header. The runner independently checks
+every JSON lookup triple against the original chain. The supplied JSON
+slot is the historical ceiling and must agree with the signed wire slot.
+This does not independently establish a wall-clock observation.
+
+[The transition](reporttrace.xlls) computes post-judgment offenders and
+assignments, then Safrole, Assurances, Reports and observable Statistics.
+It consumes prior pipeline chapters and accounts, corrects the newest
+history record, and serializes only admitted assignments. It checks reporter
+membership in both directions against an independent index projection.
+A [separate cursor](reportspans.xlls) walks the original block and
+compares each complete report byte range with the canonical encoding used
+for credential verification. This handles a package hash that already
+appears in a preceding report dependency. The [Statistics oracle](statisticstrace.py)
+then uses computed validator sets to cross-check the assignment bytes,
+available-core mask, judgments
+and counters. Counts describe the combined pass only. The oracle repeats
+some operations.
+
+The verifier compares C(4), C(5), C(6), C(8), C(9), C(10) and C(11) exactly
+before substituting them in a separate mixed-state root calculation. It
+also compares both validator rows, all core counters and the observable
+service activity of C(13). Accumulation input dictionaries are absent.
+Only the mixed-root calculation carries supplied accumulation suffixes,
+unsupported service membership and other uncomputed chapters. This
+replay checks the selected transitions without claiming full block
+admission or execution of work packages.
+
+Expected totals for each level on the eight families at the pinned revision
+are 1,000 numbered steps and 1,000 mixed roots with zero skips.
+
+| Check | Expected coverage |
+| --- | --- |
+| Seal and entropy proofs | 923 fallback seals, 77 ticket seals and 1,000 entropy proofs |
+| Submitted tickets and markers | 132 ring proofs, 80 epoch marks and 7 winning marks |
+| Judgments and availability | No dispute signatures, 4,128 assurance signatures and 634 newly available reports |
+| Guarantees | 659 admitted, 170 in the previous rotation including 43 in the previous epoch |
+| Credentials | 1,977 signatures including 129 archived occurrences, 1,820 reporter keys summed after per-block deduplication |
+| Lookup links | 659 checked, including 222 immediate parents and 12 genesis references |
+| Service activity | 906 computed keys, 614 supplied memberships and 4,560 supplied accumulation fields across 1,000 missing accumulation inputs |
+
+The signed corpus does not exercise nonempty dispute votes or posterior
+offender sets. Use the isolated dispute and Safrole cases and the focused
+[Reports tests](../../tests/stf/reportcredentials.xlls) for those paths.
