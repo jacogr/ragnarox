@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 Use `<rx-audit:candidates>` for [audit selection](../vendor/graypaper/text/auditing.tex).
 Give each accepted block independent storage, including competing blocks at the same slot.
+See [report evaluation](EVALUATION.md) for historical state, retry and judgment inputs.
 
 Call `@audit.candidates(cfg, validators, prior, available, slots, scratch)` with
 the **prior** active validator count, all configured prior C(10) assignments

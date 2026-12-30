@@ -1,0 +1,176 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex, fetching and evaluation before judgments.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:context> { %Context }
+&import <rx-types:package> { %WorkPackage, @package.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport, @report.read }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:reportcontext> { %ReportAncestor }
+&import <rx-pvm:parameters> { @parameters.stage }
+&import <rx-pvm:fetchpackage> { @fetch.package }
+&import <rx-erasure:field> { %ErasureField }
+&import <rx-work:bundle> { %BundleSpace, @bundle.read }
+&import <rx-work:distribution> { %AuditShard }
+&import <rx-work:recovery> { %RecoverySpace, @recovery.authenticated }
+&import <rx-work:offline> { %OfflineContext, %OfflineSpace, @offline.execute }
+&import <rx-audit:block> { %AuditBlock }
+
+%AuditHistory = &struct { complete: i1, anchor: %ReportAncestor, services: %Services }
+%AuditEvidence = &struct { report: %Bytes, direct: %Bytes, shards: %Slice(&const %AuditShard) }
+%EvaluationSpace = &struct { recovery: %RecoverySpace, offline: %OfflineSpace }
+%AuditDecision = &enum i8 { Pending, Valid, Invalid }
+%Evaluation = &struct { decision: %AuditDecision, block: [32 x i8], report: [32 x i8], core: i64 }
+
+; A decision can only be used on its original fork and report.
+define ?i1 @evaluation.verdict(&const %Evaluation ~result, &const %AuditBlock ~block, i64 %core) {
+	; All checks precede any access by externally supplied index.
+	&if icmp ne i64 ~result/core, %core { &ret(none) }
+	; Holes never have a report identity.
+	&if icmp uge i64 %core, ~block/reports/len { &ret(none) }
+	; An idle core cannot receive a judgment.
+	&if !~block/reports/data[%core]/present { &ret(none) }
+	%fork = @slice.from<&const i8>(&addr(~result/block[0]), 32)
+	; The same report can occur on competing forks.
+	&if !@str.equal(%fork, @slice.from<&const i8>(&addr(~block/hash[0]), 32)) { &ret(none) }
+	%target = @slice.from<&const i8>(&addr(~result/report[0]), 32)
+	; Bind to the accepted canonical report digest.
+	&if !@str.equal(%target, @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)) { &ret(none) }
+	; Only explicit outcomes may reach a signer.
+	&if icmp eq i8 ~result/decision, &AuditDecision::Valid { &ret true }
+	; Pending and unknown states yield no vote.
+	&if icmp eq i8 ~result/decision, &AuditDecision::Invalid { &ret false }
+	&ret(none)
+}
+
+; The caller attests completeness separately from branch and state identity.
+define private i1 @matches(%ReportAncestor %anchor, %Context %context) {
+	&try icmp eq i32 %anchor/slot/value, %context/lookupTime/value
+	&try @str.equal(%anchor/header/bytes, %context/lookup/bytes)
+	&ret @str.equal(%anchor/state/bytes, %context/lookupState/bytes)
+}
+
+; Determine the exact descriptors needed for the decoded package before
+; interpreting a failure from the bundle decoder as malformed bytes.
+define private i1 @fits(%WorkPackage %pkg, %BundleSpace %space) {
+	&try icmp uge i64 %space/items/len, %pkg/items/len
+	~imports: i64 = 0
+	~extrinsics: i64 = 0
+	~i: i64 = 0
+	; Both manifests have fixed-width records.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		%item = %pkg/items/data[~i]
+		~imports = add i64 ~imports, &(udiv i64 %item/imports/len, 34)
+		~extrinsics = add i64 ~extrinsics, &(udiv i64 %item/extrinsics/len, 36)
+		~i = add i64 ~i, 1
+	}
+	&try icmp uge i64 %space/keys/len, ~imports
+	&try icmp uge i64 %space/evidence/len, ~imports
+	&try icmp uge i64 %space/verified/len, ~imports
+	&ret icmp uge i64 %space/extrinsics/len, ~extrinsics
+}
+
+; Compare a candidate bundle. False can only become a negative judgment
+; when the caller has recovered the bytes from authenticated shards.
+define private ?i1 @compare.bundle(%Config %cfg, %WorkReport %report, %Bytes %received, %Bytes %bytes,
+		&const %ErasureField ~field, &const %AuditHistory ~history, &ref %OfflineSpace ~s) {
+	; The report commits to the unpadded length.
+	&if icmp ne i64 %bytes/len, %report/availability/length { &ret false }
+	~r: %Reader = @reader.from(%bytes)
+	; Decode the prefix in fixed private storage before sizing caller scratch.
+	&if %pkg = @package.read(~r, @slice.from(&addr(~s/work/auth/package/items[0]), 16)) {
+		%wire = @slice.from<&const i8>(%bytes/data, ~r/pos)
+		~digest: [32 x i8]
+		@blake2b.256(%wire, ~digest)
+		; Compare the canonical package commitment before entering guests.
+		&if !@str.equal(%report/availability/package/bytes, @slice.from<&const i8>(&addr(~digest[0]), 32)) { &ret false }
+		; The verified report and package must identify the same historical state.
+		&if !@matches(~history/anchor, %pkg/context) { &ret false }
+		; Incomplete descriptor buffers never establish a malformed bundle.
+		&if !@fits(%pkg, ~s/bundle) { &ret(none) }
+		; Apply the selected profile's package gas limits in fixed storage.
+		&if %input = @fetch.package(%cfg, %wire, ~s/work/auth/package) {
+			; Execute only a bundle with complete extrinsics and proven imports.
+			&if %bundle = @bundle.read(%bytes, %report/lookup, ~s/bundle) {
+				~ctx: %OfflineContext
+				~ctx/config = %cfg
+				~ctx/core = %report/core
+				~ctx/validators = %report/availability/shards
+				~ctx/lookup = %report/lookup
+				%trial = &try @offline.execute(~ctx, ~field, ~history/services, %bytes, %bundle, ~s)
+				; The guest rejected this package in a complete historical view.
+				&if !%trial/authorized { &ret false }
+				&ret @str.equal(%trial/produced/wire, %received)
+			}
+		}
+	}
+	&ret false
+}
+
+; Direct input can confirm a report but cannot condemn one. On any failure
+; try an independently authenticated threshold before deciding.
+define private ?i1 @evaluate.report(%Config %cfg, %WorkReport %report, %AuditEvidence %input,
+		&const %ErasureField ~field, &const %AuditHistory ~history, &ref %EvaluationSpace ~s) {
+	; A missing snapshot, even one labeled with the right root, is not evidence.
+	&if !~history/complete { &ret(none) }
+	; A different historical fork is equally inconclusive.
+	&if !@matches(~history/anchor, %report/context) { &ret(none) }
+	; Empty direct input is an explicit request to recover.
+	&if icmp ne i64 %input/direct/len, 0 {
+		; Only a complete match can short-circuit recovery.
+		&if %ok = @compare.bundle(%cfg, %report, %input/report, %input/direct, ~field, ~history, ~s/offline) {
+			; A mismatch may be a third party's substitution.
+			&if %ok { &ret true }
+		}
+	}
+	%raw = &try @recovery.authenticated(%cfg, ~field, %report/availability, %input/shards, ~s/recovery)
+	; Proofs and interpolation succeeded but the authenticated encoding failed.
+	&if !%raw/valid { &ret false }
+	&ret &try @compare.bundle(%cfg, %report, %input/report, %raw/wire, ~field, ~history, ~s/offline)
+}
+
+; The block comes from accepted audit selection. Determine the target from
+; its own core-indexed candidates before trusting any received report bytes.
+define %Evaluation @audit.evaluate(%Config %cfg, &const %AuditBlock ~block, i64 %core, %AuditEvidence %input,
+		&const %ErasureField ~field, &const %AuditHistory ~history, &ref %EvaluationSpace ~s) {
+	~out: %Evaluation = zeroinitializer
+	~parameters: [256 x i8]
+	~writer: %Writer = @writer.from(@slice.from(&addr(~parameters[0]), 256))
+	; Unsupported local constants can also make package staging fail.
+	&if !@parameters.stage(~writer, %cfg) { &ret ~out }
+	; The trusted view fixes the profile and report holes.
+	&if !@config.validators(%cfg, ~block/validators/len) { &ret ~out }
+	; Preserve every hole in the accepted core vector.
+	&if icmp ne i64 ~block/reports/len, &(udiv i64 ~block/validators/len, 3) { &ret ~out }
+	; Do not use an inactive core.
+	&if icmp uge i64 %core, ~block/reports/len { &ret ~out }
+	; Ignore unsolicited reports.
+	&if !~block/reports/data[%core]/present { &ret ~out }
+	@blake2b.256(%input/report, ~out/report)
+	%expected = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+	; Untrusted transport bytes cannot replace the accepted candidate.
+	&if !@str.equal(%expected, @slice.from<&const i8>(&addr(~out/report[0]), 32)) { &ret ~out }
+	~r: %Reader = @reader.from(%input/report)
+	~slots: [16 x %WorkDigest]
+	; Require a complete checked report in the supplied profile.
+	&if %report = @report.read(~r, %cfg, @slice.from(&addr(~slots[0]), 16)) {
+		; Refuse a report prefix or different assignment.
+		&if icmp ne i64 ~r/pos, %input/report/len { &ret ~out }
+		; The core is part of the signed canonical report.
+		&if icmp ne i64 %report/core/value, %core { &ret ~out }
+		; Never infer a decision from unavailable evidence.
+		&if %valid = @evaluate.report(%cfg, %report, %input, ~field, ~history, ~s) {
+			~out/block = ~block/hash
+			~out/core = %core
+			~out/decision = select i1 %valid, i8 &AuditDecision::Valid, i8 &AuditDecision::Invalid
+		}
+	}
+	&ret ~out
+}

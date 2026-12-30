@@ -18,10 +18,17 @@
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
 &import <rx-erasure:shards> { %IndexedChunk, @erasure.originals }
 &import <rx-work:proofs> { %SegmentEvidence }
-&import <rx-work:distribution> { %Distribution, %ShardPair, %AuditProof, %AuditShard, @distribution.audit }
+&import <rx-work:distribution> { %Distribution, %ShardPair, %AuditProof, %AuditShard, @distribution.audit, @distribution.build }
 &import <rx-work:recovery> { %RecoverySpace }
 &import <rx-work:bundle> { @bundle.read }
 &import <rx-work:offline> { %OfflineSpace, %OfflineContext, @offline.produce, @offline.replay, @offline.execute }
+
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:evaluation> {
+	%AuditHistory, %EvaluationSpace, %Evaluation, %AuditEvidence, @audit.evaluate, @evaluation.verdict
+}
 
 %Buffers = &struct {
 	items: [2 x %WorkItem], keys: [1 x %SegmentKey], entries: [1 x %VerifiedSegment],
@@ -178,9 +185,25 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 	~nodes: [3420 x %Bytes]
 	~transport: [196608 x i8]
 	~shards: [342 x %AuditShard]
+	~snapshot: %AuditHistory = zeroinitializer
+	~snapshot/anchor/slot/value = 1
+	~snapshot/anchor/header/bytes = @slice.from<&const i8>(&addr(~wire[136]), 32)
+	~snapshot/anchor/state/bytes = @slice.from<&const i8>(&addr(~wire[172]), 32)
+	~snapshot/services = ~view
+	~snapshot/complete = true
+	~check: %EvaluationSpace
+	~check/recovery = ~recovery
+	~check/offline = ~client
+	~validators: [1023 x %ValidatorKey]
+	~reports: [341 x %Candidate]
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~validators[0]), ~ctx/validators)
+	~block/reports = @slice.from(&addr(~reports[0]), &(udiv i64 ~ctx/validators, 3))
+	~reports[0]/present = false
+	~reports[1]/present = true
 	~round: i64 = 0
 	; Repeat with an out-of-gas first item and a successful second item.
-	&while icmp ult i64 ~round, 2 {
+	&while icmp ult i64 ~round, 3 {
 		%made = &try @offline.produce(~ctx, ~field, ~view, %package, %xt, %proofs, %dst, ~producer)
 		; Exercise the typed result before the replay wrapper collapses failures.
 		&if icmp eq i64 ~round, 0 {
@@ -200,6 +223,15 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~bundle[4]), ptr &addr(~digest[0]), i64 32, i1 false)
 		}
 		~distribution: %Distribution = %made/distribution
+		; On the last round, commit a malformed extrinsic with authentic shards.
+		&if icmp eq i64 ~round, 2 {
+			~bundle[392] = 0
+			%bad = @slice.from<&const i8>(&addr(~bundle[0]), 4500)
+			%exports = @slice.from<&const %Segment>(&addr(~aBuffers/exports[0]), 1)
+			~distribution = &try @distribution.build(~ctx/config, ~field, ~ctx/validators,
+				%package, %bad, %exports, ~producer/distribution)
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~aBuffers/report[36]), ptr ~distribution/spec/erasure/bytes/data, i64 32, i1 false)
+		}
 		~w: %Writer = @writer.from(&(@slice.from(&addr(~transport[0]), 196608)))
 		%received = &try @capture(~w, %made/wire)
 		~i = 0
@@ -227,6 +259,63 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 		~path = zeroinitializer
 		call void @llvm.memset.p0.i64(ptr &addr(~bundle[0]), i8 0, i64 4788, i1 false)
 		%columns = @slice.from<&const %AuditShard>(&addr(~shards[0]), %d)
+		~input: %AuditEvidence = zeroinitializer
+		~input/report = %received
+		~input/shards = %columns
+		@blake2b.256(%received, ~reports[1]/hash)
+		~result: %Evaluation = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%valid = &try @evaluation.verdict(~result, ~block, 1)
+		; Only a committed malformed bundle supports a negative judgment.
+		&if icmp eq i64 ~round, 2 {
+			&try !%valid
+			@space(~producer, ~aBuffers)
+			&break
+		}
+		&try %valid
+		~block/hash[31] = 1
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~block/hash[31] = 0
+		&try(none) @evaluation.verdict(~result, ~block, 0)
+		; A complete direct bundle works without any shards.
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~bundle[0]), ptr &addr(~padded[0]), i64 4500, i1 false)
+		~input/direct = @slice.from<&const i8>(&addr(~bundle[0]), 4500)
+		~input/shards/len = 0
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%fast = &try @evaluation.verdict(~result, ~block, 1)
+		&try %fast
+		; Untrusted bad extrinsic data is pending until recovery succeeds.
+		~bundle[392] = 0
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~input/shards = %columns
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%fallback = &try @evaluation.verdict(~result, ~block, 1)
+		&try %fallback
+		~input/direct/len = 0
+		; Retry state and scratch failures on precisely the same evidence.
+		~unknown = ~ctx/config
+		~unknown/maxTickets = 0
+		~result = @audit.evaluate(~unknown, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~snapshot/anchor/slot/value = 2
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~snapshot/anchor/slot/value = 1
+		~snapshot/complete = false
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~snapshot/complete = true
+		~check/offline/bundle/evidence/len = 0
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~check/offline/bundle/evidence/len = 1
+		~check/offline/work/auth/output/len = 0
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		~check/offline/work/auth/output/len = 36
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%retry = &try @evaluation.verdict(~result, ~block, 1)
+		&try %retry
 		&try @offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
 		&try icmp eq i8 ~client/outputs/digests[0]/result/tag, &(trunc i64 ~round to i8)
 		&try icmp eq i8 ~client/outputs/digests[1]/result/tag, 0
@@ -234,6 +323,12 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 		; The recovered package still requires the correct historical service state.
 		~empty: %Services = zeroinitializer
 		&try !@offline.replay(~ctx, ~field, ~empty, %received, %columns, ~recovery, ~client)
+		; A complete snapshot without the authorizer proves refusal.
+		~snapshot/services = ~empty
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%refused = &try @evaluation.verdict(~result, ~block, 1)
+		&try !%refused
+		~snapshot/services = ~view
 		; Reject a different assignment and any trailing report byte.
 		~ctx/core/value = 0
 		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
@@ -244,15 +339,31 @@ define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
 		~last: i64 = sub i64 %received/len, 2
 		~transport[~last] = xor i8 ~transport[~last], 1
 		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		; An untrusted report substitution is pending. The same mismatch in the
+		; accepted report is conclusive after authenticated re-execution.
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
+		@blake2b.256(%received, ~reports[1]/hash)
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%mismatch = &try @evaluation.verdict(~result, ~block, 1)
+		&try !%mismatch
 		~transport[~last] = xor i8 ~transport[~last], 1
+		@blake2b.256(%received, ~reports[1]/hash)
 		; Corrupt the first byte of the first chunk without changing its index.
 		~transport[%received/len] = xor i8 ~transport[%received/len], 1
 		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
 		~transport[%received/len] = xor i8 ~transport[%received/len], 1
 		&try @offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
 		; Both proofs are authentic, but two copies supply only one distinct point.
+		%first = ~shards[0]
 		~shards[0] = ~shards[1]
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		&try(none) @evaluation.verdict(~result, ~block, 1)
 		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		~shards[0] = %first
+		~result = @audit.evaluate(~ctx/config, ~block, 1, ~input, ~field, ~snapshot, ~check)
+		%restored = &try @evaluation.verdict(~result, ~block, 1)
+		&try %restored
 		@space(~producer, ~aBuffers)
 		~wire[244] = 21
 		~round = add i64 ~round, 1
