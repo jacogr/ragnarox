@@ -1,0 +1,115 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-stf:admission> { @admission.check }
+
+&test "envelope binds parent and prior root, with strict lower and inclusive upper slots" {
+	~buf: [305 x i8] = zeroinitializer
+	~buf[0] = 1
+	~buf[32] = 2
+	~buf[96] = 42
+	~buf[296] = 7
+	; Independent BLAKE2b-256 of four hashes of 00 followed by the hash of 000000.
+	~root: %Bytes = &s"\18\9D\15\AF\83\2D\FE\4F\67\74\40\08\B6\2C\33\4B\56\9F\CB\B4\C2\61\E0\F0\65\65\56\97\30\6C\A2\52"
+	~i: i64 = 0
+	; Copy the independent commitment into the header.
+	&while icmp ult i64 ~i, 32 {
+		~buf[&(add i64 64, ~i)] = ~root/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~parent: %Hash
+	~parent/bytes = @slice.from<&const i8>(&addr(~buf[0]), 32)
+	~prior: %Hash
+	~prior/bytes = @slice.from<&const i8>(&addr(~buf[32]), 32)
+	~previous: %TimeSlot
+	~previous/value = 41
+	~now: %TimeSlot
+	~now/value = 42
+	%cfg = @config.tiny()
+	%wire = @slice.from<&const i8>(&addr(~buf[0]), 304)
+	~work: [1 x i8]
+	%space = @slice.from(&addr(~work[0]), 1)
+	%ok = &try @admission.check(%cfg, %wire, ~parent, ~prior, ~previous, ~now, zeroinitializer, %space)
+	&try icmp eq i64 %ok/signedHeader/len, 297
+	&try icmp eq i64 %ok/unsignedHeader/len, 201
+	&try icmp eq ptr %ok/unsignedHeader/data, %wire/data
+	&try icmp eq i8 %ok/signedHeader/data[296], 7
+	&try(none) @admission.check(%cfg, %wire, ~prior, ~prior, ~previous, ~now, zeroinitializer, %space)
+	&try(none) @admission.check(%cfg, %wire, ~parent, ~parent, ~previous, ~now, zeroinitializer, %space)
+	&try(none) @admission.check(%cfg, %wire, ~parent, ~prior, ~now, ~now, zeroinitializer, %space)
+	&try(none) @admission.check(%cfg, %wire, ~parent, ~prior, ~previous, ~previous, zeroinitializer, %space)
+	%extra = @slice.from<&const i8>(&addr(~buf[0]), 305)
+	&try(none) @admission.check(%cfg, %extra, ~parent, ~prior, ~previous, ~now, zeroinitializer, %space)
+	~buf[64] = xor i8 ~buf[64], 1
+	&try(none) @admission.check(%cfg, %wire, ~parent, ~prior, ~previous, ~now, zeroinitializer, %space)
+}
+
+&test "commitment covers raw tickets, projected preimages and guarantees, assurances and disputes" {
+	~buf: [1692 x i8] = zeroinitializer
+	~buf[96] = 1
+	; One ticket at 297 and one preimage at 1083.
+	~buf[297] = 1
+	~buf[1083] = 1
+	~buf[1084] = 2
+	~buf[1088] = 1
+	~buf[1089] = 5
+	; One structurally valid report, its slot, and two credentials.
+	~buf[1090] = 1
+	~buf[1159] = 6
+	~buf[1400] = 1
+	~buf[1401] = 7
+	~buf[1484] = 42
+	~buf[1488] = 2
+	~buf[1555] = 1
+	; One assurance followed by three empty dispute sequences.
+	~buf[1621] = 1
+	~buf[1622] = 2
+	~root: %Bytes = &s"\33\1E\71\18\C7\8D\1F\4E\23\FC\C7\03\4F\07\FD\82\FE\AC\52\AC\D8\57\96\57\76\63\B1\67\8D\A4\88\F4"
+	~i: i64 = 0
+	; This expected value was computed from the five fields independently.
+	&while icmp ult i64 ~i, 32 {
+		~buf[&(add i64 64, ~i)] = ~root/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~p: [1 x %Preimage]
+	~g: [1 x %Guarantee]
+	~d: [1 x %WorkDigest]
+	~a: [1 x %Assurance]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~p[0]), 1)
+	~slots/guarantees = @slice.from(&addr(~g[0]), 1)
+	~slots/digests = @slice.from(&addr(~d[0]), 1)
+	~slots/assurances = @slice.from(&addr(~a[0]), 1)
+	~zero: %Hash
+	~zero/bytes = @slice.from<&const i8>(&addr(~buf[0]), 32)
+	~ceiling: %TimeSlot
+	~ceiling/value = 1
+	%wire = @slice.from<&const i8>(&addr(~buf[0]), 1692)
+	~work: [170 x i8]
+	%space = @slice.from(&addr(~work[0]), 170)
+	%short = @slice.from(&addr(~work[0]), 169)
+	%cfg = @config.tiny()
+	&try(none) @admission.check(%cfg, %wire, ~zero, ~zero, zeroinitializer, ~ceiling, ~slots, %short)
+	~positions: [8 x i64] = [i64 302, i64 1084, i64 1089, i64 1091, i64 1484, i64 1620, i64 1688, i64 1691]
+	~i = 0
+	; Tamper one original field at a time and retry on the same buffers.
+	&while icmp ult i64 ~i, 8 {
+		%at = add i64 ~positions[~i], 0
+		~buf[%at] = xor i8 ~buf[%at], 1
+		&try(none) @admission.check(%cfg, %wire, ~zero, ~zero, zeroinitializer, ~ceiling, ~slots, %space)
+		~buf[%at] = xor i8 ~buf[%at], 1
+		~i = add i64 ~i, 1
+	}
+	%ok = &try @admission.check(%cfg, %wire, ~zero, ~zero, zeroinitializer, ~ceiling, ~slots, %space)
+	&try icmp eq i64 %ok/block/extrinsic/guarantees/len, 1
+	&try icmp eq i32 %ok/block/extrinsic/guarantees/data[0]/slot/value, 42
+	&try icmp eq i8 %ok/block/extrinsic/preimages/data[0]/data/data[0], 5
+}

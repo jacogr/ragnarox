@@ -1,0 +1,123 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 header.tex, envelope and five-part extrinsic commitment.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %TimeSlot, @service.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:block> { %Block, %BlockSlots }
+&import <rx-types:header> { @header.read }
+&import <rx-types:submissions> { %Preimage, @submissions.read, @preimages.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.wire.read }
+&import <rx-types:guarantee> { %Guarantee, @guarantees.wire.read }
+&import <rx-types:assurance> { @assurances.read }
+&import <rx-types:dispute> { @disputes.wire.read }
+
+%Admitted = &struct { block: %Block, signedHeader: %Bytes, unsignedHeader: %Bytes }
+
+; Append one component digest to a fixed-size commitment preimage.
+define private i1 @commit.hash(&ref %Writer ~w, %Bytes %bytes) {
+	~hash: [32 x i8]
+	@blake2b.256(%bytes, ~hash)
+	&ret @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+}
+
+; Preimages commit the service and a hash of the raw payload, without its length.
+define private i1 @commit.preimages(&ref %Writer ~w, %Slice(%Preimage) %items, %Slice(i8) %scratch) {
+	~p: %Writer = @writer.from(%scratch)
+	&try @natural.write(~p, %items/len)
+	~i: i64 = 0
+	; Preserve the decoded order and outer count.
+	&while icmp ult i64 ~i, %items/len {
+		&try @service.write(~p, %items/data[~i]/service)
+		&try @commit.hash(~p, %items/data[~i]/data)
+		~i = add i64 ~i, 1
+	}
+	&ret @commit.hash(~w, &(@slice.from<&const i8>(%scratch/data, ~p/pos)))
+}
+
+; Walk the already validated guarantee span to recover the exact original
+; report bytes. The fixed suffix includes the slot and counted credentials.
+define private i1 @commit.guarantees(&ref %Writer ~w, %Config %cfg, %Bytes %wire,
+		%Slice(%Guarantee) %items, %Slice(i8) %scratch) {
+	~r: %Reader = @reader.from(%wire)
+	%count = &try(success) @natural.read(~r)
+	&try icmp eq i64 %count, %items/len
+	~g: %Writer = @writer.from(%scratch)
+	&try @natural.write(~g, %count)
+	~digests: [16 x %WorkDigest]
+	~i: i64 = 0
+	; Reuse private digest slots without overwriting the caller's decoded block.
+	&while icmp ult i64 ~i, %count {
+		%start = add i64 ~r/pos, 0
+		%report = &try(success) @report.wire.read(~r, %cfg, &(@slice.from(&addr(~digests[0]), 16)))
+		%bytes = &try(success) @slice.sub(%wire, %start, &(sub i64 ~r/pos, %start))
+		&try @commit.hash(~g, %bytes)
+		; Two or three credentials use a single count octet plus 66 bytes each.
+		%size = add i64 5, &(mul i64 %items/data[~i]/count, 66)
+		%tail = &try(success) @bytes.read.fixed(~r, %size)
+		&try @bytes.write.fixed(~g, %size, %tail)
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~r/pos, %wire/len
+	&ret @commit.hash(~w, &(@slice.from<&const i8>(%scratch/data, ~g/pos)))
+}
+
+; Decode and verify the same bytes. Discard all slot and scratch contents
+; on failure. The caller still verifies proofs, ancestry and chapter rules.
+define ?%Admitted @admission.check(%Config %cfg, %Bytes %wire, %Hash %parent, %Hash %prior,
+		%TimeSlot %previous, %TimeSlot %ceiling, %BlockSlots %slots, %Slice(i8) %scratch) {
+	~r: %Reader = @reader.from(%wire)
+	~out: %Admitted = zeroinitializer
+	~out/block/header = &try @header.read(~r, %cfg)
+	%h = ~out/block/header/unsigned
+	; Bind the envelope to the caller's previously accepted header and state.
+	&if !@str.equal(%h/parent/bytes, %parent/bytes) { &ret(none) }
+	; State is the computed prior root, independent of the parent header hash.
+	&if !@str.equal(%h/state/bytes, %prior/bytes) { &ret(none) }
+	; The parent is excluded and the supplied current slot is included.
+	&if icmp ule i32 %h/slot/value, %previous/value { &ret(none) }
+	; Reject future slots without computing wall-clock products.
+	&if icmp ugt i32 %h/slot/value, %ceiling/value { &ret(none) }
+	~out/signedHeader = &try @slice.sub(%wire, 0, ~r/pos)
+	~out/unsignedHeader = &try @slice.sub(%wire, 0, &(sub i64 ~r/pos, 96))
+	~buf: [160 x i8]
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 160)))
+	%a = add i64 ~r/pos, 0
+	~out/block/extrinsic/tickets = &try @submissions.read(~r, %cfg)
+	%tickets = &try @slice.sub(%wire, %a, &(sub i64 ~r/pos, %a))
+	; Tickets commit their original encoding.
+	&if !@commit.hash(~w, %tickets) { &ret(none) }
+	~out/block/extrinsic/preimages = &try @preimages.read(~r, %slots/preimages)
+	; Replace each preimage payload by its digest.
+	&if !@commit.preimages(~w, ~out/block/extrinsic/preimages, %scratch) { &ret(none) }
+	%b = add i64 ~r/pos, 0
+	~out/block/extrinsic/guarantees = &try @guarantees.wire.read(~r, %cfg, %slots/guarantees, %slots/digests)
+	%guarantees = &try @slice.sub(%wire, %b, &(sub i64 ~r/pos, %b))
+	; Only the report is replaced in each guarantee.
+	&if !@commit.guarantees(~w, %cfg, %guarantees, ~out/block/extrinsic/guarantees, %scratch) { &ret(none) }
+	%c = add i64 ~r/pos, 0
+	~out/block/extrinsic/assurances = &try @assurances.read(~r, %cfg, %slots/assurances)
+	%assurances = &try @slice.sub(%wire, %c, &(sub i64 ~r/pos, %c))
+	; Assurances commit their original counted sequence.
+	&if !@commit.hash(~w, %assurances) { &ret(none) }
+	%d = add i64 ~r/pos, 0
+	~out/block/extrinsic/disputes = &try @disputes.wire.read(~r, %cfg, %slots/verdicts)
+	; Never accept an otherwise valid block prefix.
+	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	%disputes = &try @slice.sub(%wire, %d, &(sub i64 ~r/pos, %d))
+	; All three dispute sequences form a single component.
+	&if !@commit.hash(~w, %disputes) { &ret(none) }
+	~root: [32 x i8]
+	@blake2b.256(&(@slice.from<&const i8>(&addr(~buf[0]), 160)), ~root)
+	; Publish the decoded views only after the entire commitment matches.
+	&if !@str.equal(%h/extrinsic/bytes, &(@slice.from<&const i8>(&addr(~root[0]), 32))) { &ret(none) }
+	&ret ~out
+}
