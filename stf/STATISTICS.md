@@ -32,3 +32,25 @@ Invalid dimensions, nonadvancing slots, malformed key widths, invalid
 indices, ticket shape, short output or unsigned 64-bit overflow return
 `none` without changing either output. This function does not validate
 signatures or resolve validator assignments.
+
+## Service rows
+
+Use `@statistics.services(extrinsic, accumulation, work)` from
+`<rx-stf:statisticsservices>` with admitted block fields and the supplied
+accumulation dictionary in strictly increasing unsigned service-ID order.
+Each `%AccumulationStats` carries a service ID, accumulation and transfer
+counts and gas. Include keys with zero totals. Pass an empty dictionary
+only when no accumulation statistics are present or when explicitly
+computing a projection without those fields.
+
+The result contains one row per distinct service across incoming digests,
+submitted preimages and accumulation keys. Each digest contributes its
+actual gas and counters even on refinement failure. Count every submitted
+preimage and its payload length once, independently of later integration.
+All counters are unsigned 64-bit values.
+
+Supply one disjoint disposable `%ServiceStats` slot per distinct service.
+Success returns the live prefix sorted by unsigned service ID. On short
+storage, unordered or duplicate accumulation keys or overflow, the function
+returns `none`. Discard work on failure. Commit only the successful slice
+to state. Neither inputs nor any previously committed rows may alias work.
