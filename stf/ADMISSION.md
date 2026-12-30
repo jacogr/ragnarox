@@ -35,3 +35,13 @@ envelope, malformed input, commitment mismatch or insufficient workspace.
 Discard all partial slots on failure. No caller state is committed.
 
 See the [independent commitments and tampering cases](../tests/stf/admission.xlls).
+
+## Before sealing
+
+Call `@admission.commit(config, body, slots, scratch, digest)` with the
+exact five encoded components, starting at the ticket count and ending
+after disputes. The function consumes the whole body and writes the
+32-byte header commitment. The returned extrinsic borrows the body and
+slots. Keep all four buffers disjoint and discard outputs on failure.
+Signed admission uses this same operation on the suffix after the header.
+Semantic checks and signed import are still required.

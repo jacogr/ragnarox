@@ -11,7 +11,7 @@
 &import <lib:hashing/blake2b> { @blake2b.256 }
 &import <rx-types:primitive> { %Hash, %TimeSlot, @service.write }
 &import <rx-types:config> { %Config }
-&import <rx-types:block> { %Block, %BlockSlots }
+&import <rx-types:block> { %Block, %BlockSlots, %Extrinsic }
 &import <rx-types:header> { @header.read }
 &import <rx-types:submissions> { %Preimage, @submissions.read, @preimages.read }
 &import <rx-types:digest> { %WorkDigest }
@@ -70,6 +70,42 @@ define private i1 @commit.guarantees(&ref %Writer ~w, %Config %cfg, %Bytes %wire
 	&ret @commit.hash(~w, &(@slice.from<&const i8>(%scratch/data, ~g/pos)))
 }
 
+; Decode exactly one extrinsic and compute its header commitment. Views borrow
+; the input and slots. Supply disjoint scratch and digest storage.
+define ?%Extrinsic @admission.commit(%Config %cfg, %Bytes %wire, %BlockSlots %slots,
+		%Slice(i8) %scratch, &ref [32 x i8] ~root) {
+	~r: %Reader = @reader.from(%wire)
+	~xt: %Extrinsic = zeroinitializer
+	~buf: [160 x i8]
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 160)))
+	~xt/tickets = &try @submissions.read(~r, %cfg)
+	%tickets = &try @slice.sub(%wire, 0, ~r/pos)
+	; Tickets commit their original encoding.
+	&if !@commit.hash(~w, %tickets) { &ret(none) }
+	~xt/preimages = &try @preimages.read(~r, %slots/preimages)
+	; Replace each preimage payload by its digest.
+	&if !@commit.preimages(~w, ~xt/preimages, %scratch) { &ret(none) }
+	%b = add i64 ~r/pos, 0
+	~xt/guarantees = &try @guarantees.wire.read(~r, %cfg, %slots/guarantees, %slots/digests)
+	%guarantees = &try @slice.sub(%wire, %b, &(sub i64 ~r/pos, %b))
+	; Only the report is replaced in each guarantee.
+	&if !@commit.guarantees(~w, %cfg, %guarantees, ~xt/guarantees, %scratch) { &ret(none) }
+	%c = add i64 ~r/pos, 0
+	~xt/assurances = &try @assurances.read(~r, %cfg, %slots/assurances)
+	%assurances = &try @slice.sub(%wire, %c, &(sub i64 ~r/pos, %c))
+	; Assurances commit their original counted sequence.
+	&if !@commit.hash(~w, %assurances) { &ret(none) }
+	%d = add i64 ~r/pos, 0
+	~xt/disputes = &try @disputes.wire.read(~r, %cfg, %slots/verdicts)
+	; Never accept an otherwise valid extrinsic prefix.
+	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	%disputes = &try @slice.sub(%wire, %d, &(sub i64 ~r/pos, %d))
+	; All three dispute sequences form a single component.
+	&if !@commit.hash(~w, %disputes) { &ret(none) }
+	@blake2b.256(&(@slice.from<&const i8>(&addr(~buf[0]), 160)), ~root)
+	&ret ~xt
+}
+
 ; Decode and verify the same bytes. Discard all slot and scratch contents
 ; on failure. The caller still verifies proofs, ancestry and chapter rules.
 define ?%Admitted @admission.check(%Config %cfg, %Bytes %wire, %Hash %parent, %Hash %prior,
@@ -88,35 +124,9 @@ define ?%Admitted @admission.check(%Config %cfg, %Bytes %wire, %Hash %parent, %H
 	&if icmp ugt i32 %h/slot/value, %ceiling/value { &ret(none) }
 	~out/signedHeader = &try @slice.sub(%wire, 0, ~r/pos)
 	~out/unsignedHeader = &try @slice.sub(%wire, 0, &(sub i64 ~r/pos, 96))
-	~buf: [160 x i8]
-	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 160)))
-	%a = add i64 ~r/pos, 0
-	~out/block/extrinsic/tickets = &try @submissions.read(~r, %cfg)
-	%tickets = &try @slice.sub(%wire, %a, &(sub i64 ~r/pos, %a))
-	; Tickets commit their original encoding.
-	&if !@commit.hash(~w, %tickets) { &ret(none) }
-	~out/block/extrinsic/preimages = &try @preimages.read(~r, %slots/preimages)
-	; Replace each preimage payload by its digest.
-	&if !@commit.preimages(~w, ~out/block/extrinsic/preimages, %scratch) { &ret(none) }
-	%b = add i64 ~r/pos, 0
-	~out/block/extrinsic/guarantees = &try @guarantees.wire.read(~r, %cfg, %slots/guarantees, %slots/digests)
-	%guarantees = &try @slice.sub(%wire, %b, &(sub i64 ~r/pos, %b))
-	; Only the report is replaced in each guarantee.
-	&if !@commit.guarantees(~w, %cfg, %guarantees, ~out/block/extrinsic/guarantees, %scratch) { &ret(none) }
-	%c = add i64 ~r/pos, 0
-	~out/block/extrinsic/assurances = &try @assurances.read(~r, %cfg, %slots/assurances)
-	%assurances = &try @slice.sub(%wire, %c, &(sub i64 ~r/pos, %c))
-	; Assurances commit their original counted sequence.
-	&if !@commit.hash(~w, %assurances) { &ret(none) }
-	%d = add i64 ~r/pos, 0
-	~out/block/extrinsic/disputes = &try @disputes.wire.read(~r, %cfg, %slots/verdicts)
-	; Never accept an otherwise valid block prefix.
-	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
-	%disputes = &try @slice.sub(%wire, %d, &(sub i64 ~r/pos, %d))
-	; All three dispute sequences form a single component.
-	&if !@commit.hash(~w, %disputes) { &ret(none) }
+	%wireXt = &try @slice.sub(%wire, ~r/pos, &(sub i64 %wire/len, ~r/pos))
 	~root: [32 x i8]
-	@blake2b.256(&(@slice.from<&const i8>(&addr(~buf[0]), 160)), ~root)
+	~out/block/extrinsic = &try @admission.commit(%cfg, %wireXt, %slots, %scratch, ~root)
 	; Publish the decoded views only after the entire commitment matches.
 	&if !@str.equal(%h/extrinsic/bytes, &(@slice.from<&const i8>(&addr(~root[0]), 32))) { &ret(none) }
 	&ret ~out
