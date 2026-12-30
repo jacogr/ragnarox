@@ -149,3 +149,18 @@ An absent result is inconclusive. A present result with `authorized = false`
 means that Is-Authorized rejected the package or returned an oversized
 trace. Refine guest errors remain work results. The ordinary producer
 and replay APIs keep their existing failure behavior.
+
+## Verifying one validator's delivery
+
+Use `@recovery.audit.proof(cfg, spec, validator, shard)` and
+`@recovery.row.proof(cfg, spec, validator, row, shard)` from
+[recovery.xlls](recovery.xlls). Supply the accepted report's availability
+specifier, the expected historical validator index and the exact row
+index. Both checks use the same path and width checks as reconstruction.
+Audit proof admission also checks the two zero roots for empty exports.
+The row check includes page rows after the original exports.
+
+These checks establish inclusion under the erasure root. One column
+cannot establish that the package reconstructs or the work is correct.
+A failed check prevents a possession claim. Only authenticated threshold
+recovery can establish a malformed recovered bundle.

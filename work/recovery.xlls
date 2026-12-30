@@ -61,6 +61,58 @@ define private i1 @recovery.outer(%Availability %spec, i64 %index, %Bytes %audit
 	&ret @balanced.verify(%leaf, %index, %spec/shards, %path, @blake2b.256, &(@slice.from(&addr(~buf[0]), 132)), ~root)
 }
 
+; Authenticate one audit chunk independently of bundle reconstruction.
+; An inconsistent empty commitment remains observable by the evaluator.
+define private i1 @recovery.audit.path(%Availability %spec, %ShardLayout %s, %AuditShard %shard) {
+	; Compare against the protocol length before hashing.
+	&if icmp ne i64 %shard/chunk/data/len, %s/auditWidth { &ret false }
+	~hash: %MerkleDigest
+	@blake2b.256(%shard/chunk/data, ~hash)
+	%audit = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	&ret @recovery.outer(%spec, %shard/chunk/index, %audit, %shard/segments, %shard/path)
+}
+
+; A custodian needs both an authentic chunk and canonical empty roots.
+define i1 @recovery.audit.proof(%Config %cfg, %Availability %spec, i64 %validator, %AuditShard %shard) {
+	%s = &try(success) @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
+	&try icmp eq i64 %validator, %shard/chunk/index
+	&try icmp eq i64 %spec/root/bytes/len, 32
+	&try icmp eq i64 %spec/package/bytes/len, 32
+	; No exports means no segment tree and no rows in this column.
+	&if icmp eq i64 %s/rows, 0 {
+		~zero: %MerkleDigest = zeroinitializer
+		%empty = @slice.from<&const i8>(&addr(~zero[0]), 32)
+		&try @str.equal(%spec/root/bytes, %empty)
+		&try @str.equal(%shard/segments, %empty)
+	}
+	&ret @recovery.audit.path(%spec, %s, %shard)
+}
+
+; Check the outer validator commitment and the inner segment or page.
+define private i1 @recovery.row.path(%Availability %spec, %ShardLayout %s, i64 %row, %SegmentShard %shard) {
+	~buf: [2740 x i8]
+	%work = @slice.from(&addr(~buf[0]), 2740)
+	; Every row uses the segment width for this validator count.
+	&if icmp ne i64 %shard/chunk/data/len, %s/segmentWidth { &ret false }
+	; Reject unauthenticated column roots before traversing their inner paths.
+	&if !@recovery.outer(%spec, %shard/chunk/index, %shard/audit, %shard/root, %shard/outer) { &ret false }
+	; Require raw sibling leaves to have the width of one chunk.
+	&if !@recovery.path(%s/rows, %row, %s/segmentWidth, %shard/inner) { &ret false }
+	~root: %MerkleDigest
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~root[0]), ptr %shard/root/data, i64 32, i1 false)
+	; A correct validator proof alone does not identify a segment.
+	&if !@balanced.verify(%shard/chunk/data, %row, %s/rows, %shard/inner, @blake2b.256, %work, ~root) { &ret false }
+	&ret true
+}
+
+; Bind a single row to its expected validator without needing a threshold.
+define i1 @recovery.row.proof(%Config %cfg, %Availability %spec, i64 %validator, i64 %row, %SegmentShard %shard) {
+	%s = &try(success) @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
+	&try icmp eq i64 %validator, %shard/chunk/index
+	&try icmp ult i64 %row, %s/rows
+	&ret @recovery.row.path(%spec, %s, %row, %shard)
+}
+
 ; Verify the package prefix and declared export count before handing
 ; the remaining bundle to the manifest and import verifier.
 define private i1 @recovery.package(%Availability %spec, %Bytes %bytes) {
@@ -105,18 +157,13 @@ define ?%RecoveredBundle @recovery.authenticated(%Config %cfg, &const %ErasureFi
 	; Never supply unauthenticated chunks to the reconstruction step.
 	&while icmp ult i64 ~i, %shards/len {
 		%shard = %shards/data[~i]
-		; Compare against the protocol length before hashing.
-		&if icmp ne i64 %shard/chunk/data/len, %s/auditWidth { &ret(none) }
-		~hash: %MerkleDigest
-		@blake2b.256(%shard/chunk/data, ~hash)
-		%audit = @slice.from<&const i8>(&addr(~hash[0]), 32)
+		; An authenticated empty column can still commit to an invalid root.
+		&if !@recovery.audit.path(%spec, %s, %shard) { &ret(none) }
 		; An empty column also has a zero balanced-tree root.
 		&if icmp eq i64 %s/rows, 0 {
 			; The column cannot contain any additional hidden rows.
 			&if !@str.equal(%shard/segments, &(@slice.from<&const i8>(&addr(~zero[0]), 32))) { ~consistent = false }
 		}
-		; The sibling path binds this validator's index and both commitments.
-		&if !@recovery.outer(%spec, %shard/chunk/index, %audit, %shard/segments, %shard/path) { &ret(none) }
 		%chunks/data[~i] = %shard/chunk
 		~i = add i64 ~i, 1
 	}
@@ -158,22 +205,12 @@ define ?%Bytes @recovery.row(%Config %cfg, &const %ErasureField ~field, %Availab
 	; Require a threshold set for the exporting validators.
 	&if icmp ne i64 %shards/len, %s/originals { &ret(none) }
 	%chunks = &try @slice.sub(%space/chunks, 0, %s/originals)
-	~buf: [2740 x i8]
-	%work = @slice.from(&addr(~buf[0]), 2740)
 	~i: i64 = 0
 	; Bind each column to its validator, then each chunk to its row.
 	&while icmp ult i64 ~i, %shards/len {
 		%shard = %shards/data[~i]
-		; Every row uses the segment width for this validator count.
-		&if icmp ne i64 %shard/chunk/data/len, %s/segmentWidth { &ret(none) }
-		; Reject unauthenticated column roots before traversing their inner paths.
-		&if !@recovery.outer(%spec, %shard/chunk/index, %shard/audit, %shard/root, %shard/outer) { &ret(none) }
-		; Require raw sibling leaves to have the width of one chunk.
-		&if !@recovery.path(%s/rows, %row, %s/segmentWidth, %shard/inner) { &ret(none) }
-		~root: %MerkleDigest
-		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~root[0]), ptr %shard/root/data, i64 32, i1 false)
-		; A correct validator proof alone does not identify a segment.
-		&if !@balanced.verify(%shard/chunk/data, %row, %s/rows, %shard/inner, @blake2b.256, %work, ~root) { &ret(none) }
+		; Both the validator and the row proof must verify before interpolation.
+		&if !@recovery.row.path(%spec, %s, %row, %shard) { &ret(none) }
 		%chunks/data[~i] = %shard/chunk
 		~i = add i64 ~i, 1
 	}
