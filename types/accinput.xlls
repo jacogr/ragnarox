@@ -1,0 +1,87 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix C, serialization.tex 287-307.
+; Stage into disposable scratch. Partial bytes and indices are invalid on failure.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable }
+&import <rx-codecs:discriminator> { @bool.write }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-types:primitive> { %ServiceId, %Hash, @service.write, @hash.write }
+&import <rx-types:digest> { %WorkResult, @result.write }
+
+%Operand = &struct {
+	package: %Hash, segments: %Hash, authorizer: %Hash, payload: %Hash,
+	limit: i64, trace: %Bytes, result: %WorkResult
+}
+%Transfer = &struct {
+	source: %ServiceId, dest: %ServiceId, supervisor: i1, amount: i64, memo: %Bytes, gas: i64
+}
+%AccInputs = &struct {
+	transfers: %Slice(&const %Transfer), operands: %Slice(&const %Operand)
+}
+
+; Transfers carry a fixed-size memo without a length prefix.
+define i1 @transfer.stage(&ref %Writer ~w, %Transfer %t) {
+	&try @writer.byte(~w, 1)
+	&try @service.write(~w, %t/source)
+	&try @service.write(~w, %t/dest)
+	&try @bool.write(~w, %t/supervisor)
+	&try @fixed.write(~w, 8, %t/amount)
+	&try @bytes.write.fixed(~w, 128, %t/memo)
+	&ret @fixed.write(~w, 8, %t/gas)
+}
+
+; The operand uses a general natural for the gas limit, unlike a work digest.
+define i1 @operand.stage(&ref %Writer ~w, %Operand %o) {
+	&try @writer.byte(~w, 0)
+	&try @hash.write(~w, %o/package)
+	&try @hash.write(~w, %o/segments)
+	&try @hash.write(~w, %o/authorizer)
+	&try @hash.write(~w, %o/payload)
+	&try @natural.write(~w, %o/limit)
+	&try @result.write(~w, %o/result)
+	&ret @bytes.write.variable(~w, 49152, %o/trace)
+}
+
+; Preserve the filtered order of each group from section 12. Optionally
+; record views into the same allocation for fetch selector 15.
+define private i1 @accinput.encode(&ref %Writer ~w, %AccInputs %inputs, %Slice(%Bytes) %slots, i1 %index) {
+	%first = %inputs/transfers/len
+	%count = add i64 %first, %inputs/operands/len
+	&try icmp uge i64 %count, %first
+	; Indexed callers need one slot per tagged entry.
+	&if %index { &try icmp uge i64 %slots/len, %count }
+	&try @natural.write(~w, %count)
+	~i: i64 = 0
+	; The outer sequence count belongs only to selector 14.
+	&while icmp ult i64 ~i, %count {
+		%start = add i64 ~w/pos, 0
+		; Transfers precede all work operands.
+		&if icmp ult i64 ~i, %first {
+			&try @transfer.stage(~w, %inputs/transfers/data[~i])
+		; Operand indices restart at zero.
+		} &else {
+			%j = sub i64 ~i, %first
+			&try @operand.stage(~w, %inputs/operands/data[%j])
+		}
+		; Every successful entry includes at least a tag byte.
+		&if %index {
+			%slots/data[~i] = @slice.from<&const i8>(&addr(~w/bytes/data[%start]), &(sub i64 ~w/pos, %start))
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Emit just the counted sequence.
+define i1 @accinput.stage(&ref %Writer ~w, %AccInputs %inputs) {
+	&ret @accinput.encode(~w, %inputs, zeroinitializer, false)
+}
+
+; Emit the sequence and fill its disjoint, caller-owned index.
+define i1 @accinput.index(&ref %Writer ~w, %AccInputs %inputs, %Slice(%Bytes) %slots) {
+	&ret @accinput.encode(~w, %inputs, %slots, true)
+}
