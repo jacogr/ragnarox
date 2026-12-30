@@ -56,11 +56,14 @@ def report(item):
     data.extend(octets(ctx["anchor"], 32) + fixed(ctx["anchor_slot"]) + octets(ctx["state_root"], 32)
                 + octets(ctx["beefy_root"], 32) + octets(ctx["lookup_anchor"], 32)
                 + fixed(ctx["lookup_anchor_slot"]) + octets(ctx["lookup_anchor_state_root"], 32))
-    # Require the known dependency shapes instead of silently omitting records.
-    if ctx["prerequisites"] or item["segment_root_lookup"]:
-        raise ValueError("unexpected dependency")
-    data.extend(b"\0" + natural(item["core_index"]) + octets(item["authorizer_hash"], 32)
-                + natural(item["auth_gas_used"]) + blob(item["auth_output"]) + b"\0")
+    # Include prerequisites before the core and root pairs after the trace.
+    data.extend(natural(len(ctx["prerequisites"])) + b"".join(octets(h, 32) for h in ctx["prerequisites"]))
+    data.extend(natural(item["core_index"]) + octets(item["authorizer_hash"], 32)
+                + natural(item["auth_gas_used"]) + blob(item["auth_output"]))
+    data.extend(natural(len(item["segment_root_lookup"])))
+    # Preserve the original order, including invalid dictionaries.
+    for pair in item["segment_root_lookup"]:
+        data.extend(octets(pair["work_package_hash"], 32) + octets(pair["segment_tree_root"], 32))
     data.extend(natural(len(item["results"])))
     # These reports contain successful refinement results only.
     for digest in item["results"]:

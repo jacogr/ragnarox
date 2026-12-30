@@ -9,6 +9,8 @@ Supply a local [JAM v0.8.1 vector checkout](https://github.com/jam-conformance/j
 (CC0-1.0). Run the offline suite on master after setup. These checks use
 temporary native libraries under `build/` and never fetch vectors.
 
+See [Reports](REPORTS.md) for conditional isolated admission across both profiles.
+
 ## Authorization
 
 ```sh
