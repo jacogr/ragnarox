@@ -9,6 +9,13 @@ An independent [Join-Accumulate Machine (JAM)](https://graypaper.com/) client in
 
 Ragnaröx is a joint effort between the maintainer and AI coding agents. The maintainer sets direction, steers each increment and owns decisions. Agents help research, implement, test and document the work.
 
+## Status
+
+Ragnaröx can encode and decode JAM blocks and state, compute Merkle roots and
+run PVM programs in an interpreter. The [state transition function](stf/README.md)
+currently covers Authorization and Recent History. Full block execution and
+validator operation are still ahead.
+
 See the [development guide](docs/development.md) for setup, testing, module imports and Gray Paper updates.
 
 ## Q&A
@@ -31,7 +38,5 @@ That makes **Set B, “Native code”**, the natural technical fit in our view, 
 
 Ragnaröx is available under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-Third-party dependencies and fixtures retain their own terms. The submodules in
-`vendor/` include the [Gray Paper](vendor/graypaper) specification and two libraries,
-[xllc-lib](vendor/xllc-lib) and [xllc-bindings](vendor/xllc-bindings). Both libraries
-offer a choice of MIT or Apache-2.0.
+Third-party dependencies, specifications and test fixtures, including those
+under [`vendor/`](vendor/), retain their respective licenses and terms.
