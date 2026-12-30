@@ -166,3 +166,22 @@ accumulation fields. All mixed roots matched with zero skips.
 
 The pinned signed blocks contain no verdicts. Only the synthetic tests
 exercise judgment invalidation.
+## Signed dispute projection
+
+[disputetrace.xlls](disputetrace.xlls) takes the decoded tiny block,
+prior C(10), prior C(5), C(8), C(9) and C(11). It derives ρ† and
+serialized C(5) through production admission including the header
+marker check. The caller supplies disjoint assignment slots, scratch
+and output bytes. It compares the computed C(5) with the target outside
+the bridge. Pass ρ† to assurances before considering new guarantees.
+
+```sh
+tools/native-xllc test verification/stf/disputetrace_test.xlls -O0
+tools/native-xllc test verification/stf/disputetrace_test.xlls -O3
+```
+
+The synthetic block places the five signed votes from CC0 tiny
+`progress_with_bad_verdict_without_culprits-1` in a previous-epoch
+context. The test checks the exact bad set, swapped validator sets,
+a modified last signature and one byte less than the required output.
+It counts as synthetic coverage separately from signed trace replay.

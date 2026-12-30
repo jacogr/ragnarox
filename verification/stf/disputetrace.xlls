@@ -1,0 +1,58 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify one tiny trace dispute step from prior chapters and the signed block.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-types:primitive> { @slot.read }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:statecontrol> { @state.judgements.read, @state.judgements.write }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:block> { %Block }
+&import <rx-stf:disputes> { %Judges, @disputes.apply }
+
+; Return serialized C(5) length and fill the two ρ† slots on success.
+define ?i64 @trace.disputes(%Block %block, %Slice(%Assignment) %prior, %Slice(%Assignment) %slots,
+		%Slice(i8) %scratch, %Bytes %c5, %Bytes %c8, %Bytes %c9, %Bytes %c11, %Slice(i8) %encoded) {
+	%cfg = @config.tiny()
+	~r: %Reader = @reader.from(%c5)
+	%sets = &try @state.judgements.read(~r)
+	; C(5) supplies the four prior sets, each with a count prefix.
+	&if icmp ne i64 ~r/pos, %c5/len { &ret(none) }
+	~judges: %Judges = zeroinitializer
+	~current: [6 x %ValidatorKey]
+	~previous: [6 x %ValidatorKey]
+	~r = @reader.from(%c8)
+	~judges/current = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~current[0]), 6))
+	; C(8) must be a complete active validator sequence.
+	&if icmp ne i64 ~r/pos, %c8/len { &ret(none) }
+	~r = @reader.from(%c9)
+	~judges/previous = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 6))
+	; C(9) is decoded independently even if no verdict selects it.
+	&if icmp ne i64 ~r/pos, %c9/len { &ret(none) }
+	~r = @reader.from(%c11)
+	~judges/slot = &try @slot.read(~r)
+	; The prior C(11) alone selects the current epoch.
+	&if icmp ne i64 ~r/pos, %c11/len { &ret(none) }
+	; Add up to 16 reports, 32 offenders and 32 marker entries.
+	&if icmp ugt i64 %c5/len, %scratch/len { &ret(none) }
+	; Bound the extra room before adding it.
+	&if icmp ult i64 &(sub i64 %scratch/len, %c5/len), 2560 { &ret(none) }
+	%size = add i64 %c5/len, 2560
+	%storage = &try @slice.sub(%scratch, 0, %size)
+	%tmp = &try @slice.sub(%scratch, %size, &(sub i64 %scratch/len, %size))
+	; Keep both previous outputs intact if C(5) serialization cannot fit.
+	&if icmp ult i64 %slots/len, 2 { &ret(none) }
+	~candidate: [2 x %Assignment]
+	%result = &try @disputes.apply(%cfg, ~judges, %sets, %block/extrinsic/disputes,
+		%block/header/unsigned/offenders, %prior, @slice.from(&addr(~candidate[0]), 2), %storage, %tmp)
+	~w: %Writer = @writer.from(%encoded)
+	; Only computed state is serialized. The host compares the posterior bytes.
+	&if !@state.judgements.write(~w, %result/sets, %tmp) { &ret(none) }
+	%slots/data[0] = ~candidate[0]
+	%slots/data[1] = ~candidate[1]
+	&ret ~w/pos
+}

@@ -5,11 +5,33 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Disputes
 
-The structural helpers in `<rx-stf:disputes>` follow the
+The dispute functions in `<rx-stf:disputes>` follow the
 [Gray Paper judgments equations](../vendor/graypaper/text/judgments.tex).
-They do not verify signatures or authorize a block. Use them only for
-intermediate calculations. Never publish their results as admitted state
-without the remaining evidence and signature checks.
+
+## Admission
+
+Call `@disputes.apply(config, judges, prior, disputes, marker, assignments,
+slots, storage, scratch)` for the dispute step of a block. Pass the
+prior slot, active and previous validators, C(5), the decoded disputes,
+the header's offender bytes without their count prefix and prior C(10).
+The inputs must be valid borrowed views with stable backing storage.
+Supply separate assignment slots, staging storage and report scratch
+as described below. Keep all three disjoint from one another and the
+inputs. Use only a successful result. Its C(5) views borrow storage,
+and its ρ† descriptors borrow slots and the retained prior reports.
+Failure leaves the prior state and destination slots unchanged. Discard
+staging storage and scratch on failure.
+
+`@disputes.verify` performs structural and evidence checks, then checks
+each signature through [Ed25519](../lib/crypto/README.md). Verdict
+votes use the indexed Ed25519 key from the verdict epoch. Culprits
+and faults use their named public keys. Signatures cover the ASCII
+domain followed by the exact 32-byte target. The domains are
+`jam_guarantee` for culprits and `jam_valid` or `jam_invalid` for votes
+and faults. The dollar sign is Gray Paper notation for ASCII.
+The isolated STF supplies no header, so its runner derives the marker
+from verified findings and compares it with the fixture output.
+Block admission also checks the header marker before copying any slot.
 
 ## Classification
 
