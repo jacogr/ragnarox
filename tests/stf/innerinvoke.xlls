@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:calls> { &HostCode::WHO, &InnerCode::HOST, &InnerCode::FAULT, &InnerCode::PANIC, &InnerCode::OOG }
+&import <rx-stf:innermodules> { %Module, %Instance, %Inner }
+&import <rx-stf:innerinvoke> { @host.invoke }
+
+&test "invoke requires writable registers and reserves even a missing machine's gas" {
+	~s: %Inner = zeroinitializer
+	~q: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~q[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 69631
+	~gas: i64 = 968
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Panic
+	&try icmp eq i64 ~gas, 0
+	~r[8] = 65536
+	~q[0]/bytes[0] = 100
+	~gas = 1067
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	~gas = 1068
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i8 ~q[0]/bytes[0], 100
+}
+
+&test "host suspension advances past operands and refunds only unspent gas" {
+	~s: %Inner = zeroinitializer
+	~modules: [1 x %Module] = zeroinitializer
+	~m: [1 x %Instance] = zeroinitializer
+	~s/modules = @slice.from(&addr(~modules[0]), 1)
+	~s/machines = @slice.from(&addr(~m[0]), 1)
+	~m[0]/present = true
+	~modules[0]/program = &try @program.validate(&s"\00\00\04\0A\07\00\99\05")
+	~q: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~q[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~q[0]/bytes[0] = 99
+	~gas: i64 = 1067
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &InnerCode::OOG
+	&try icmp eq i64 ~gas, 99
+	~r[7] = 0
+	~q[0]/bytes[0] = 105
+	~gas = 1073
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &InnerCode::HOST
+	&try icmp eq i64 ~r[8], 7
+	&try icmp eq i64 ~m[0]/pc, 2
+	&try ~m[0]/charged
+	&try icmp eq i8 ~q[0]/bytes[0], 5
+	&try icmp eq i64 ~gas, 5
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 973
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &InnerCode::PANIC
+	&try icmp eq i64 ~gas, 5
+}
+
+&test "a repaired fault resumes at the same PC and returns the loaded word without recharging" {
+	~s: %Inner = zeroinitializer
+	~modules: [1 x %Module] = zeroinitializer
+	~m: [1 x %Instance] = zeroinitializer
+	~s/modules = @slice.from(&addr(~modules[0]), 1)
+	~s/machines = @slice.from(&addr(~m[0]), 1)
+	~m[0]/present = true
+	; Load i32 from r12 - 1 into r1, then trap.
+	~modules[0]/program = &try @program.validate(&s"\00\00\04\81\F1\FF\00\09")
+	~p: [2 x %Page]
+	~m[0]/ram = @memory.init(@slice.from(&addr(~p[0]), 2))
+	&try @memory.map(~m[0]/ram, 65536, &Access::Write)
+	~p[0]/bytes[4095] = 3
+	~q: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~q[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~q[0]/bytes[0] = 25
+	; r12 = 69632.
+	~q[0]/bytes[105] = 16
+	~q[0]/bytes[106] = 1
+	~gas: i64 = 993
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &InnerCode::FAULT
+	&try icmp eq i64 ~r[8], 69632
+	&try icmp eq i64 ~m[0]/pc, 0
+	&try ~m[0]/charged
+	&try @memory.map(~m[0]/ram, 69632, &Access::Write)
+	~p[1]/bytes[2] = 128
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 968
+	&try icmp eq i8 &(@host.invoke(~s, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &InnerCode::PANIC
+	&try icmp eq i8 ~q[0]/bytes[16], 3
+	&try icmp eq i8 ~q[0]/bytes[19], 128
+	&try icmp eq i8 ~q[0]/bytes[23], 255
+}

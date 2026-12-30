@@ -1,0 +1,208 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, inner memory access.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+&include <rx-pvm:memory>
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::WHO, &HostCode::HUH, &HostCode::OOB, &HostCode::OK, @calls.charge, @calls.memory
+}
+&import <rx-stf:innermodules> { %Inner, @inner.live }
+
+; Only sparse standard invocation RAM participates in these transfers.
+define i1 @inner.permits(&ref %Memory ~ram, i64 %start, i64 %size, i1 %write) {
+	; Empty spans may start anywhere.
+	&if icmp eq i64 %size, 0 { &ret true }
+	&try icmp uge i64 %start, 65536
+	&try icmp ult i64 %start, 4294967296
+	&try icmp ule i64 %size, &(sub i64 4294967296, %start)
+	%end = add i64 %start, %size
+	~base: i64 = and i64 %start, 4294963200
+	; Preflight every page before testing local transfer capacity.
+	&while icmp ult i64 ~base, %end {
+		%page = &try(success) @memory.page(~ram, ~base, %write)
+		~base = add i64 ~base, 4096
+	}
+	&ret true
+}
+
+; Peek and poke exchange disjoint guest spans through a fixed page buffer.
+; Both permissions have been checked before any byte is changed.
+define private i1 @copy.pages(&const %Memory ~src, i64 %from, &ref %Memory ~dst, i64 %to, i64 %size) {
+	~buf: [4096 x i8]
+	%space = @slice.from(&addr(~buf[0]), 4096)
+	~i: i64 = 0
+	; Address arithmetic is bounded by the validated intervals.
+	&while icmp ult i64 ~i, %size {
+		%left = sub i64 %size, ~i
+		%n = select i1 &(icmp ult i64 %left, 4096), i64 %left, i64 4096
+		%got = &try(success) @memory.capture(~src, &(add i64 %from, ~i), %n, %space)
+		&try icmp eq i64 %got, %n
+		&try @memory.write(~dst, &(add i64 %to, ~i), &(@slice.from<&const i8>(&addr(~buf[0]), %n)))
+		~i = add i64 ~i, %n
+	}
+	&ret true
+}
+
+; Outer access precedes machine presence. Only the inner failure returns OOB.
+define %Reply @host.exchange(&ref %Inner ~s, i1 %peek, &ref i64 ~gas,
+		&ref [13 x i64] ~r, &ref %Memory ~ram) {
+	%base = select i1 %peek, i128 377, i128 297
+	%rate = select i1 %peek, i64 336, i64 224
+	%cost = add i128 %base, &(@calls.memory(%rate, ~r[10]))
+	; Price the full guest length before inspecting either mapping.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	; Peek writes outer memory and poke reads it.
+	&if !@inner.permits(~ram, ~r[8], ~r[10], %peek) { &ret &Reply::Panic }
+	%id = add i64 ~r[7], 0
+	; Missing machines precede inner range errors.
+	&if !@inner.live(~s, %id) {
+		~r[7] = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	; Inner permissions are opposite the outer permissions.
+	&if !@inner.permits(~s/machines/data[%id]/ram, ~r[9], ~r[10], &(xor i1 %peek, true)) {
+		~r[7] = add i64 &HostCode::OOB, 0
+		&ret &Reply::Continue
+	}
+	; Transfer from inner to outer memory.
+	&if %peek {
+		; Both spans were validated against unchanged page maps.
+		&if !@copy.pages(~s/machines/data[%id]/ram, ~r[9], ~ram, ~r[8], ~r[10]) { unreachable }
+	; Poke transfers in the other direction.
+	} &else {
+		; The fixed buffer is large enough for each fragment.
+		&if !@copy.pages(~ram, ~r[8], ~s/machines/data[%id]/ram, ~r[9], ~r[10]) { unreachable }
+	}
+	~r[7] = add i64 &HostCode::OK, 0
+	&ret &Reply::Continue
+}
+
+; Select the mode-dependent page price before any range checking.
+define private i128 @pages.cost(i64 %mode, i64 %count) {
+	%wide = zext i64 %count to i128
+	; Free.
+	&if icmp eq i64 %mode, 0 { &ret add i128 212, &(mul i128 118, %wide) }
+	; Allocate and zero.
+	&if icmp ule i64 %mode, 2 { &ret add i128 275, &(mul i128 121, %wide) }
+	; Preserve existing contents.
+	&if icmp ule i64 %mode, 4 { &ret add i128 130, &(mul i128 29, %wide) }
+	&ret 80
+}
+
+; Rebuild the sparse index only under capacity pressure. Each destination
+; lies at or before its original slot, so a one-page temporary suffices.
+define private void @pages.repack(&ref %Memory ~ram) {
+	~packed: %Memory = @memory.init(~ram/pages)
+	~buf: [4096 x i8]
+	~i: i64 = 0
+	; No interpreter or memory borrow survives a host call.
+	&while icmp ult i64 ~i, ~ram/used {
+		%access = ~ram/pages/data[~i]/access
+		; Retain the original permission and bytes of each accessible page.
+		&if icmp ne i8 %access, &Access::Absent {
+			%base = add i64 ~ram/pages/data[~i]/base, 0
+			%to = add i64 ~packed/used, 0
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~buf[0]), ptr &addr(~ram/pages/data[~i]/bytes[0]), i64 4096, i1 false)
+			; The new prefix cannot outgrow the old one.
+			&if @memory.map(~packed, %base, %access) {
+				call void @llvm.memcpy.p0.p0.i64(ptr &addr(~packed/pages/data[%to]/bytes[0]), ptr &addr(~buf[0]), i64 4096, i1 false)
+			; Every original base came from a successful sparse mapping.
+			} &else %error { unreachable }
+		}
+		~i = add i64 ~i, 1
+	}
+	~ram = ~packed
+	&ret
+}
+
+; Check peak live pages before changing the sparse map. Absent slots
+; outside the requested range can be recycled for different addresses.
+define private i1 @pages.prepare(&ref %Memory ~ram, i64 %start, i64 %count) {
+	%room = sub i64 ~ram/pages/len, ~ram/used
+	; No scan is needed when every requested page could fit as new.
+	&if icmp ule i64 %count, %room { &ret true }
+	%end = add i64 %start, %count
+	~need: i64 = %count
+	~free: i64 = %room
+	~i: i64 = 0
+	; Each sparse key occupies exactly one initialized slot.
+	&while icmp ult i64 ~i, ~ram/used {
+		%page = lshr i64 ~ram/pages/data[~i]/base, 12
+		; An existing slot at this address can be remapped in place.
+		&if and i1 &(icmp uge i64 %page, %start), &(icmp ult i64 %page, %end) {
+			~need = sub i64 ~need, 1
+		; Only absent pages outside the range provide additional room.
+		} &else &if icmp eq i8 ~ram/pages/data[~i]/access, &Access::Absent {
+			~free = add i64 ~free, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp ule i64 ~need, ~free
+	; Rebuild with fresh lookup hints before mapping any new address.
+	&if icmp ugt i64 ~need, %room { @pages.repack(~ram) }
+	&ret true
+}
+
+; Change access only after checking the whole interval and local backing.
+define private !(%HostError)i1 @pages.change(&ref %Memory ~ram, i64 %start, i64 %count, i64 %mode) {
+	; The final page boundary is excluded by Omega_Z.
+	&if or i1 &(icmp ugt i64 %mode, 4), &(icmp ult i64 %start, 16) { &ret false }
+	; Check addition without wrapping either register.
+	&if icmp uge i128 &(add i128 &(zext i64 %start to i128), &(zext i64 %count to i128)), 1048576 { &ret false }
+	; Permission changes may only cover already accessible pages.
+	&if icmp ugt i64 %mode, 2 {
+		; Both read-only and writable pages can be remapped.
+		&if !@inner.permits(~ram, &(shl i64 %start, 12), &(shl i64 %count, 12), false) { &ret false }
+	; Only allocation can require new slots.
+	} &else &if icmp ne i64 %mode, 0 {
+		; Return a local refusal without changing the first page.
+		&if !@pages.prepare(~ram, %start, %count) { &ret(failure) &HostError::Resources }
+	}
+	~access: %Access = &Access::Absent
+	; Odd modes set read access.
+	&if icmp ne i64 &(and i64 %mode, 1), 0 {
+		~access = &Access::Read
+	; Nonzero even modes set write access.
+	} &else &if icmp ne i64 %mode, 0 {
+		~access = &Access::Write
+	}
+	~i: i64 = 0
+	; Freeing a sparse page retains an inaccessible slot. Zero it before hiding it.
+	&while icmp ult i64 ~i, %count {
+		%base = shl i64 &(add i64 %start, ~i), 12
+		; Reset existing bytes before free or allocation. Fresh pages start zeroed.
+		&if icmp ult i64 %mode, 3 {
+			; Never materialize an absent page just to free it.
+			&if %page = @memory.page(~ram, %base, false) {
+				%page[0]/bytes = zeroinitializer
+			}
+		}
+		; The checked range and sparse capacity guarantee successful mapping.
+		&if @memory.map(~ram, %base, ~access) {
+			~i = add i64 ~i, 1
+		; No other memory backend is used for inner machines.
+		} &else %error {
+			unreachable
+		}
+	}
+	&ret true
+}
+
+; Charge even when the machine is missing or the page mode is invalid.
+define !(%HostError)%Reply @host.pages(&ref %Inner ~s, &ref i64 ~gas, &ref [13 x i64] ~r) {
+	; A gas shortfall preserves both page maps and registers.
+	&if !@calls.charge(~gas, @pages.cost(~r[10], ~r[9])) { &ret &Reply::OutOfGas }
+	%id = add i64 ~r[7], 0
+	; Presence takes precedence over invalid mode and bounds.
+	&if !@inner.live(~s, %id) {
+		~r[7] = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	%ok = &try @pages.change(~s/machines/data[%id]/ram, ~r[8], ~r[9], ~r[10])
+	~r[7] = select i1 %ok, i64 &HostCode::OK, i64 &HostCode::HUH
+	&ret &Reply::Continue
+}
