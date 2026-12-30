@@ -1,0 +1,71 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Work-package availability
+
+[Distribution](distribution.xlls) implements the availability specifier
+and `eq:zeropadding` in [Gray Paper v0.8.1](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/work_packages_and_reports.tex).
+Use `-I rx-work=work` with [erasure coding](../erasure/README.md).
+
+## Producing a distribution
+
+Call `@distribution.build(cfg, field, validators, wire, bundle, exports, space)`.
+Use an initialized erasure field, the exact encoded package, its unpadded
+[verified bundle](PROOFS.md) and the ordered result of refinement. Include
+the declared zero segments for failed items. The function checks the
+package prefix and declared export count. It relies on bundle verification
+for the external payloads, segment proofs and historical dictionary.
+
+The returned `%Distribution` exposes the availability `spec`, computed
+layout, encoded audit bytes, segment rows and validator leaves. Keep the
+space object and backing buffers live and immutable while using the result.
+The output hashes are embedded in the space. Discard all scratch on
+failure. Provide separate writable storage disjoint from all inputs.
+
+Call [`@distribution.layout(cfg, v, length, count)`](layout.xlls)
+with the unpadded bundle length and original export count. Allocate
+the following slices in `%DistributionSpace`.
+
+| Slice | Elements | Meaning |
+| --- | ---: | --- |
+| `padded` | `layout.padded` | Bundle bytes rounded up to a multiple of twice the original count |
+| `audit` | `layout.auditBytes` | Audit chunks in validator order |
+| `segments` | `layout.segmentBytes` | Export rows followed by proof-page rows, each in validator order |
+| `views` | `layout.rows` | Temporary byte views for all exports plus one page per 64 exports, rounded up |
+| `pairs` | `v` | Raw 64-byte validator leaves |
+| `leaves` | `v` | Views of the raw leaves |
+
+The segment root uses the constant-depth tree over exports alone.
+The erasure root uses a well-balanced tree. Each validator contributes
+the BLAKE2b-256 hash of its audit chunk concatenated with the balanced
+root of its column of raw segment and page chunks. Empty exports give
+a zero segment root and one zero column root per validator. Only the
+audit input is padded. The package hash and unpadded bundle length
+retain the original boundaries.
+
+## Evidence
+
+Run the [distribution tests](../tests/work/distribution.xlls) at both levels.
+
+```sh
+tools/native-xllc test tests/work/distribution.xlls -O0
+tools/native-xllc test tests/work/distribution.xlls -O3
+```
+
+The independent vectors use the [low-rate reference](../erasure/README.md#independent-vectors)
+for each padded bundle and each 4,104-byte row. Python `hashlib.blake2b`
+with a 32-byte output computes both trees. The work-package has a single
+item and no side data. Its zero payloads have lengths 4, 5 and 6 on Tiny
+and 0 on Full. Corresponding export counts are 0, 2, 1 and 2. Each
+export consists of its one-based index byte and 4,103 zeros. The one
+page, when present, contains a zero upper path count followed by the
+leaf count, the prefixed leaf hashes and zero padding. Internal nodes
+of the well-balanced trees split after the ceiling of half the leaves
+and hash the ASCII prefix `node` followed by their two children.
+
+One additional Tiny vector starts with a 301-byte package containing
+a single manifest entry for the three ASCII bytes `xyz`. The package
+hash covers 301 bytes, the reported bundle length is 304, and the
+audit encoder consumes 306 bytes after padding.

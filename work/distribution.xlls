@@ -1,0 +1,161 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, availability specifier.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-erasure:field> { %ErasureField }
+&import <rx-erasure:shards> { @erasure.encode }
+&import <rx-merkle:node> { %MerkleDigest }
+&import <rx-merkle:constant> { @constant.root }
+&import <rx-merkle:balanced> { @balanced.root }
+&import <rx-types:config> { %Config }
+&import <rx-types:availability> { %Availability }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:package> { @package.read }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-work:pages> { @pages.encode }
+&import <rx-work:layout> { %ShardLayout, @distribution.layout }
+
+%ShardPair = &alias [64 x i8]
+%DistributionSpace = &struct {
+	padded: %Slice(i8), audit: %Slice(i8), segments: %Slice(i8),
+	views: %Slice(%Bytes), pairs: %Slice(%ShardPair), leaves: %Slice(%Bytes),
+	package: %MerkleDigest, root: %MerkleDigest, erasure: %MerkleDigest
+}
+%Distribution = &struct {
+	spec: %Availability, layout: %ShardLayout, audit: %Bytes, segments: %Bytes, leaves: %Slice(&const %Bytes)
+}
+
+; Require the exact decoded prefix and the declared number of exports.
+; The producer supplies the verified bundle from @bundle.encode or @bundle.read.
+define private i1 @distribution.prefix(%Bytes %wire, %Bytes %bundle, i64 %count) {
+	~items: [16 x %WorkItem]
+	~r: %Reader = @reader.from(%bundle)
+	%pkg = &try(success) @package.read(~r, &(@slice.from(&addr(~items[0]), 16)))
+	&try @str.equal(@slice.from<&const i8>(%bundle/data, ~r/pos), %wire)
+	~total: i64 = 0
+	~i: i64 = 0
+	; Failed work items still occupy their declared number of zero segments.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~total = add i64 ~total, %pkg/items/data[~i]/exports
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~total, %count
+}
+
+; Materialize the transposed column of raw chunks for one validator.
+define private ?%Slice(&const %Bytes) @distribution.column(%ShardLayout %s, %Bytes %rows,
+		i64 %index, %Slice(%Bytes) %views) {
+	; The fixed-stride matrix is addressed only for real validators.
+	&if icmp uge i64 %index, %s/validators { &ret(none) }
+	; Require a descriptor for every export and proof row.
+	&if icmp ugt i64 %s/rows, %views/len { &ret(none) }
+	~i: i64 = 0
+	; Preserve export order followed by proof-page order.
+	&while icmp ult i64 ~i, %s/rows {
+		%cell = add i64 &(mul i64 ~i, %s/validators), %index
+		%start = mul i64 %cell, %s/segmentWidth
+		%views/data[~i] = &try @slice.sub(%rows, %start, %s/segmentWidth)
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const %Bytes>(%views/data, %s/rows)
+}
+
+; Encode each export and each additional page as a separate blob.
+define private i1 @distribution.rows(&const %ErasureField ~field, %ShardLayout %s,
+		%Slice(&const %Bytes) %exports, %Slice(i8) %rows) {
+	%stride = mul i64 %s/validators, %s/segmentWidth
+	~page: [4104 x i8]
+	~i: i64 = 0
+	; The page scratch can be reused as soon as its row has been encoded.
+	&while icmp ult i64 ~i, %s/rows {
+		~src: %Bytes
+		; Raw exported segments precede all auxiliary rows.
+		&if icmp ult i64 ~i, %exports/len {
+			~src = %exports/data[~i]
+		; Each page commits only to the original export sequence.
+		} &else {
+			&try @pages.encode(%exports, &(sub i64 ~i, %exports/len), ~page)
+			~src = @slice.from<&const i8>(&addr(~page[0]), 4104)
+		}
+		%dst = &try(success) @slice.sub(%rows, &(mul i64 ~i, %stride), %stride)
+		%encoded = &try(success) @erasure.encode(~field, %s/validators, ~src, %dst)
+		&try icmp eq i64 %encoded/len, %stride
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Commit to each audit hash concatenated with that validator's column root.
+define private i1 @distribution.commit(&ref %DistributionSpace ~space, &ref %Distribution ~result, %Slice(i8) %work) {
+	%s = ~result/layout
+	~i: i64 = 0
+	; Keep both halves of every raw 64-byte leaf in validator order.
+	&while icmp ult i64 ~i, %s/validators {
+		%chunk = &try(success) @slice.sub(~result/audit, &(mul i64 ~i, %s/auditWidth), %s/auditWidth)
+		~audit: %MerkleDigest
+		~segments: %MerkleDigest
+		@blake2b.256(%chunk, ~audit)
+		%column = &try(success) @distribution.column(%s, ~result/segments, ~i, ~space/views)
+		&try @balanced.root(%column, @blake2b.256, %work, ~segments)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~space/pairs/data[~i][0]), ptr &addr(~audit[0]), i64 32, i1 false)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~space/pairs/data[~i][32]), ptr &addr(~segments[0]), i64 32, i1 false)
+		~space/leaves/data[~i] = @slice.from<&const i8>(&addr(~space/pairs/data[~i][0]), 64)
+		~i = add i64 ~i, 1
+	}
+	~result/leaves = @slice.from<&const %Bytes>(~space/leaves/data, %s/validators)
+	&ret @balanced.root(~result/leaves, @blake2b.256, %work, ~space/erasure)
+}
+
+; Build the availability fields and retain the bytes needed for distribution.
+define ?%Distribution @distribution.build(%Config %cfg, &const %ErasureField ~field, i64 %v,
+		%Bytes %wire, %Bytes %bundle, %Slice(&const %Segment) %exports, &ref %DistributionSpace ~space) {
+	%s = &try @distribution.layout(%cfg, %v, %bundle/len, %exports/len)
+	; Reject a different package or export set size before padding.
+	&if !@distribution.prefix(%wire, %bundle, %exports/len) { &ret(none) }
+	; Each validator needs a raw pair and its corresponding tree view.
+	&if icmp ult i64 ~space/pairs/len, %v { &ret(none) }
+	; The leaf views survive scratch reuse during proof generation.
+	&if icmp ult i64 ~space/leaves/len, %v { &ret(none) }
+	; Temporary views serve the export tree and then the longer column trees.
+	&if icmp ult i64 ~space/views/len, %s/rows { &ret(none) }
+	%padded = &try @slice.sub(~space/padded, 0, %s/padded)
+	%rows = &try @slice.sub(~space/segments, 0, %s/segmentBytes)
+	call void @llvm.memcpy.p0.p0.i64(ptr %padded/data, ptr %bundle/data, i64 %bundle/len, i1 false)
+	; An exact stripe boundary requires no extra padding stripe.
+	&if icmp ne i64 %s/padded, %bundle/len {
+		%tail = sub i64 %s/padded, %bundle/len
+		call void @llvm.memset.p0.i64(ptr &addr(%padded/data[%bundle/len]), i8 0, i64 %tail, i1 false)
+	}
+	~result: %Distribution
+	~result/layout = %s
+	~result/audit = &try @erasure.encode(~field, %v, &(@slice.from<&const i8>(%padded/data, %padded/len)), ~space/audit)
+	~i: i64 = 0
+	; The fixed-depth segments root excludes the proof pages.
+	&while icmp ult i64 ~i, %exports/len {
+		~space/views/data[~i] = @slice.from<&const i8>(&addr(%exports/data[~i]/bytes[0]), 4104)
+		~i = add i64 ~i, 1
+	}
+	%items = @slice.from<&const %Bytes>(~space/views/data, %exports/len)
+	~buf: [4108 x i8]
+	%work = @slice.from(&addr(~buf[0]), 4108)
+	; Use the same raw export views for the commitment and pages.
+	&if !@constant.root(%items, @blake2b.256, %work, ~space/root) { &ret(none) }
+	; A failure during any row invalidates the entire distribution.
+	&if !@distribution.rows(~field, %s, %items, %rows) { &ret(none) }
+	~result/segments = @slice.from<&const i8>(%rows/data, %rows/len)
+	; Only a complete set of validator commitments can produce the erasure root.
+	&if !@distribution.commit(~space, ~result, %work) { &ret(none) }
+	@blake2b.256(%wire, ~space/package)
+	~result/spec/package/bytes = @slice.from<&const i8>(&addr(~space/package[0]), 32)
+	~result/spec/length = %bundle/len
+	~result/spec/erasure/bytes = @slice.from<&const i8>(&addr(~space/erasure[0]), 32)
+	~result/spec/shards = %v
+	~result/spec/root/bytes = @slice.from<&const i8>(&addr(~space/root[0]), 32)
+	~result/spec/segments = %exports/len
+	&ret ~result
+}

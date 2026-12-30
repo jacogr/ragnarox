@@ -70,3 +70,5 @@ the distribution step for the erasure and segment commitments.
 Provide a separate disposable byte buffer for the encoded report.
 The authorizer hash streams the code hash and configuration directly.
 The returned bytes borrow this buffer. Discard its contents on failure.
+
+See [work-package availability](AVAILABILITY.md) for distribution and commitments.
