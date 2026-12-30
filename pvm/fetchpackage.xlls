@@ -1,0 +1,76 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B fetch selectors 0 and 7-13.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { @service.write, @hash.write }
+&import <rx-types:context> { @context.write }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:package> { %WorkPackage, @package.read }
+&import <rx-pvm:calls> { &Environment::IsAuthorized }
+&import <rx-pvm:parameters> { @parameters.stage }
+&import <rx-pvm:fetch> { %Fetch }
+
+; Room for parameters, one context with eight dependencies, the count
+; and sixteen summaries. Keep the decoded work items available to the caller.
+%PackageScratch = &struct {
+	bytes: [1540 x i8], items: [16 x %WorkItem], summaries: [16 x %Bytes], payloads: [16 x %Bytes]
+}
+%PackageFetch = &struct { package: %WorkPackage, fetch: %Fetch }
+
+; S(w) has no payload bytes or manifest entries. The package decoder
+; already checked that both manifests consist of whole records.
+define private i1 @summary.stage(&ref %Writer ~w, %WorkItem %item) {
+	&try @service.write(~w, %item/service)
+	&try @hash.write(~w, %item/code)
+	&try @fixed.write(~w, 8, %item/refine)
+	&try @fixed.write(~w, 8, %item/accumulate)
+	&try @fixed.write(~w, 2, %item/exports)
+	&try @fixed.write(~w, 2, &(udiv i64 %item/imports/len, 34))
+	&try @fixed.write(~w, 2, &(udiv i64 %item/extrinsics/len, 36))
+	&ret @fixed.write(~w, 4, %item/payload/len)
+}
+
+; Decode exactly one canonical package. Views borrow both wire and scratch.
+define ?%PackageFetch @fetch.package(%Config %config, %Bytes %wire, &ref %PackageScratch ~scratch) {
+	~r: %Reader = @reader.from(%wire)
+	%pkg = &try @package.read(~r, &(@slice.from(&addr(~scratch/items[0]), 16)))
+	; A suffix would change selector 7 without changing the decoded fields.
+	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	~out: %PackageFetch = zeroinitializer
+	~out/package = %pkg
+	~out/fetch/env = &Environment::IsAuthorized
+	~out/fetch/package = %wire
+	~out/fetch/config = %pkg/config
+	~out/fetch/token = %pkg/token
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~scratch/bytes[0]), 1540)))
+	; Use the same parameter profile as Accumulate.
+	&if !@parameters.stage(~w, %config) { &ret(none) }
+	~out/fetch/parameters = @slice.from<&const i8>(&addr(~scratch/bytes[0]), ~w/pos)
+	%context = add i64 ~w/pos, 0
+	; Publish only the canonical context bytes.
+	&if !@context.write(~w, %pkg/context) { &ret(none) }
+	~out/fetch/context = @slice.from<&const i8>(&addr(~scratch/bytes[%context]), &(sub i64 ~w/pos, %context))
+	%start = add i64 ~w/pos, 0
+	; Selector 11 carries the item count.
+	&if !@natural.write(~w, %pkg/items/len) { &ret(none) }
+	~i: i64 = 0
+	; Preserve package order and share summary bytes with selector 12.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		%at = add i64 ~w/pos, 0
+		; Each summary consumes exactly 62 bytes.
+		&if !@summary.stage(~w, %pkg/items/data[~i]) { &ret(none) }
+		~scratch/summaries[~i] = @slice.from<&const i8>(&addr(~scratch/bytes[%at]), 62)
+		~scratch/payloads[~i] = %pkg/items/data[~i]/payload
+		~i = add i64 ~i, 1
+	}
+	~out/fetch/summaries = @slice.from<&const i8>(&addr(~scratch/bytes[%start]), &(sub i64 ~w/pos, %start))
+	~out/fetch/items = @slice.from<&const %Bytes>(&addr(~scratch/summaries[0]), ~i)
+	~out/fetch/payloads = @slice.from<&const %Bytes>(&addr(~scratch/payloads[0]), ~i)
+	&ret ~out
+}

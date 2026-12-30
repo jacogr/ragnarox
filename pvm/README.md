@@ -1162,6 +1162,36 @@ its full length, even when zero. Only the copied span at r7 must be
 writable. A failed copy preserves r7 and guest bytes. See the
 [fetch tests](../tests/pvm/fetch.xlls).
 
+### Preparing fetch inputs
+
+`<rx-pvm:parameters>` stages the 29 fixed-width fields in Appendix B
+ΩY selector 0. Only the complete Full and Tiny profiles from
+`<rx-types:config>` are supported. Tiny uses the pinned
+[jam-test-vectors profile](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc3/README.md)
+and the gas allowances from that module.
+
+For Accumulate use `@fetch.accumulate(config, entropy, inputs, bytes, slots)`
+from `<rx-pvm:fetchacc>`. Reserve 122 bytes plus the counted input
+encoding and one disjoint `%Bytes` slot per entry. Pass the posterior
+entropy hash. The returned views borrow entropy and both buffers.
+`<rx-types:accinput>` takes the filtered transfers and operands in §12
+order. It stages the transfers first, then the operands. Appendix C
+encodes a transfer with a fixed 128-byte memo and an operand with a
+general natural gas limit. `@accinput.stage` writes selector 14.
+`@accinput.index` also records each tagged entry for selector 15.
+
+For Is-Authorized use `@fetch.package(config, wire, scratch)` from
+`<rx-pvm:fetchpackage>` with one complete canonical package and a
+disjoint `%PackageScratch`. The decoded package and fetch views borrow
+both. The 62-byte summaries in selector 12 share the counted sequence
+in selector 11. For Refine, set the returned fetch environment to
+Refine and supply the item index, trace and both data matrices.
+
+A missing result means invalid inputs or inadequate workspace. Discard
+partial scratch on failure. See the [input](../tests/types/accinput.xlls),
+[Accumulate](../tests/pvm/fetchacc.xlls) and
+[package](../tests/pvm/fetchpackage.xlls) cases.
+
 ## Standard initialization
 
 `@standard.decode(container, args)` in `<rx-pvm:standard>` checks the
