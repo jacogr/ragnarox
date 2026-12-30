@@ -74,6 +74,7 @@ the codecs. The [hash functions](../lib/hash/README.md) use `-I rx-hash=lib/hash
 independently of these modules. The [Ed25519 arithmetic](../lib/crypto/README.md)
 uses `-I rx-crypto=lib/crypto`. [Merkle trees](../merkle/README.md) use
 `-I rx-merkle=merkle` and take a hash function as an argument.
+[Erasure coding](../erasure/README.md) uses `-I rx-erasure=erasure`.
 The [state trie](../trie/README.md) uses `-I rx-trie=trie` and Blake2b-256
 from `rx-hash`. These modules use xllc-lib through
 `-I lib=vendor/xllc-lib/lib` and LLVM intrinsics through

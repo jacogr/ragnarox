@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-erasure:shards> { @erasure.originals, @erasure.encode }
+
+&test "original counts follow the largest permitted segment divisor" {
+	&try(none) @erasure.originals(0)
+	&try(none) @erasure.originals(3)
+	&try(none) @erasure.originals(7)
+	&try(none) @erasure.originals(1026)
+	&try icmp eq i64 &(&try @erasure.originals(6)), 3
+	&try icmp eq i64 &(&try @erasure.originals(12)), 4
+	&try icmp eq i64 &(&try @erasure.originals(1020)), 228
+	&try icmp eq i64 &(&try @erasure.originals(1023)), 342
+}
+
+&test "empty columns and malformed capacities never touch the output" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	~buf: [13 x i8] = zeroinitializer
+	~dst = @slice.from(&addr(~buf[0]), 11)
+	%empty = &try @erasure.encode(~field, 6, zeroinitializer, zeroinitializer)
+	&try icmp eq i64 %empty/len, 0
+	&try(none) @erasure.encode(~field, 6, &s"abc", ~dst)
+	&try(none) @erasure.encode(~field, 6, &s"abcdef", ~dst)
+	&try(none) @erasure.encode(~field, 8, zeroinitializer, ~dst)
+	&try icmp eq i8 ~buf[0], 0
+	~dst/len = 13
+	%tiny = &try @erasure.encode(~field, 6, &s"\13\38\5D\82\A7\CC", ~dst)
+	&try @str.equal(%tiny, &s"\13\38\5D\82\A7\CC\68\A3\14\B7\D0\1D")
+	&try icmp eq i8 ~buf[12], 0
+}
+
+&test "independent low-rate vectors use contiguous original chunks and little-endian pairs" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	~src: [4104 x i8]
+	~buf: [18360 x i8]
+	~i: i64 = 0
+	; Vary both octets and break the 256-byte pattern across chunks.
+	&while icmp ult i64 ~i, 4104 {
+		%linear = add i64 &(mul i64 ~i, 37), 19
+		~src[~i] = trunc i64 &(add i64 %linear, &(udiv i64 ~i, 11)) to i8
+		~i = add i64 ~i, 1
+	}
+	%data = @slice.from<&const i8>(&addr(~src[0]), 4104)
+	%out = @slice.from(&addr(~buf[0]), 18360)
+	; Check the original prefix and parity samples for 6 validators.
+	%v6 = &try @erasure.encode(~field, 6, %data, %out)
+	&try icmp eq i64 %v6/len, 8208
+	%p6 = &try @slice.sub(%v6, 0, 4104)
+	&try @str.equal(%p6, %data)
+	%a6x4104 = &try @slice.sub(%v6, 4104, 24)
+	&try @str.equal(%a6x4104, &s"\69\C3\BA\E0\4D\D1\FA\91\3E\89\74\8D\F2\16\11\35\1F\42\B0\1F\92\F3\90\26")
+	%a6x5472 = &try @slice.sub(%v6, 5472, 24)
+	&try @str.equal(%a6x5472, &s"\25\DD\8B\A8\15\50\AA\F6\5A\6C\50\79\68\2F\EF\1F\49\2A\E7\A3\12\E4\AE\E0")
+	%a6x8184 = &try @slice.sub(%v6, 8184, 24)
+	&try @str.equal(%a6x8184, &s"\01\A1\EF\89\B4\77\1E\D8\F3\60\93\F4\F7\66\CA\31\E1\34\FC\A0\34\5F\40\9D")
+	; Check the original prefix and parity samples for 1023 validators.
+	%v1023 = &try @erasure.encode(~field, 1023, %data, %out)
+	&try icmp eq i64 %v1023/len, 12276
+	%p1023 = &try @slice.sub(%v1023, 0, 4104)
+	&try @str.equal(%p1023, %data)
+	%a1023x4104 = &try @slice.sub(%v1023, 4104, 12)
+	&try @str.equal(%a1023x4104, &s"\F6\4C\44\0B\B4\F0\AB\9F\AB\ED\21\6B")
+	%a1023x4116 = &try @slice.sub(%v1023, 4116, 12)
+	&try @str.equal(%a1023x4116, &s"\B4\CB\67\6C\2B\C6\4B\D1\60\94\5A\19")
+	%a1023x12264 = &try @slice.sub(%v1023, 12264, 12)
+	&try @str.equal(%a1023x12264, &s"\F2\30\47\63\B9\C6\D9\FE\63\70\42\FD")
+	; Check the original prefix and parity samples for 1020 validators.
+	%v1020 = &try @erasure.encode(~field, 1020, %data, %out)
+	&try icmp eq i64 %v1020/len, 18360
+	%p1020 = &try @slice.sub(%v1020, 0, 4104)
+	&try @str.equal(%p1020, %data)
+	%a1020x4104 = &try @slice.sub(%v1020, 4104, 18)
+	&try @str.equal(%a1020x4104, &s"\97\07\67\24\7E\3D\52\67\1E\DF\77\53\2A\52\25\59\75\36")
+	%a1020x4122 = &try @slice.sub(%v1020, 4122, 18)
+	&try @str.equal(%a1020x4122, &s"\41\32\28\C6\87\E7\B3\F7\18\87\0F\61\D1\C9\9F\4B\AF\5E")
+	%a1020x18342 = &try @slice.sub(%v1020, 18342, 18)
+	&try @str.equal(%a1020x18342, &s"\34\02\C2\DD\64\52\E9\66\A7\C0\1D\92\7D\8E\5A\EB\E3\BD")
+}
