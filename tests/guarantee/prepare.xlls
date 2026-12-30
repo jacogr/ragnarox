@@ -1,0 +1,175 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:stateauth> { %AuthPool }
+&import <rx-types:statework> { %Assignment, %ReadySlot }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-stf:services> { %ServiceChange, @services.init, @services.put }
+&import <rx-stf:reportcontext> { %ReportAncestor, %ReportAccount }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-pvm:memory> { %Page }
+&import <rx-work:distribution> { %ShardPair }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty }
+&import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, @guarantee.prepare }
+
+&test "head preflight and historical authorization precede release of the signing payload" {
+	; Both invocations return their exact input arguments.
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	~hash: [32 x i8]
+	@blake2b.256(~code, ~hash)
+	~key: %Hash
+	~key/bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~auth: [32 x i8]
+	@blake2b.256(~key/bytes, ~auth)
+	~wire: [265 x i8] = zeroinitializer
+	~wire[68] = 1
+	~wire[168] = 1
+	~wire[207] = 1
+	~wire[244] = 22
+	~wire[252] = 7
+	~i: i64 = 0
+	; Embed the authorizer and service code hashes.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 4)] = ~hash[~i]
+		~wire[&(add i64 ~i, 212)] = ~hash[~i]
+		~i = add i64 ~i, 1
+	}
+	~input: %Proposal = zeroinitializer
+	~input/wire = @slice.from<&const i8>(&addr(~wire[0]), 265)
+	~head: %GuaranteeHead = zeroinitializer
+	~head/hash/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~head/config = @config.tiny()
+	~entropy: [128 x i8] = zeroinitializer
+	~head/epoch/entropy/hashes = @slice.from<&const i8>(&addr(~entropy[0]), 128)
+	~head/epoch/slot/value = 5
+	~head/epoch/period = 4
+	~keys: [6 x %ValidatorKey]
+	~data: [6 x [144 x i8]] = zeroinitializer
+	~i = 0
+	; The current rotation assigns indices 1, 2 and 5 to core one.
+	&while icmp ult i64 ~i, 6 {
+		~data[~i][1] = trunc i64 ~i to i8
+		%p = &addr(~data[~i][0])
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(%p, 32)
+		~keys[~i]/bander/bytes = ~keys[~i]/ed/bytes
+		~keys[~i]/bls/bytes = @slice.from<&const i8>(%p, 144)
+		~keys[~i]/metadata = @slice.from<&const i8>(%p, 128)
+		~i = add i64 ~i, 1
+	}
+	~head/epoch/active = @slice.from(&addr(~keys[0]), 6)
+	~d: %GuaranteeDuty = zeroinitializer
+	~d/head = ~head/hash
+	~d/slot = ~head/epoch/slot
+	~d/signed = ~d/slot
+	~d/core/value = 1
+	~d/validator = 1
+	~prior: [2 x %Assignment] = zeroinitializer
+	~pools: [2 x %AuthPool] = zeroinitializer
+	~ready: [12 x %ReadySlot] = zeroinitializer
+	~done: [12 x %Bytes] = zeroinitializer
+	~recent: [1 x %RecentBlock] = zeroinitializer
+	~link: [1 x %ReportAncestor] = zeroinitializer
+	~accounts: [1 x %ReportAccount] = zeroinitializer
+	~head/context/prior = @slice.from(&addr(~prior[0]), 2)
+	~head/context/pools = @slice.from(&addr(~pools[0]), 2)
+	~head/context/ready = @slice.from(&addr(~ready[0]), 12)
+	~head/context/accumulated = @slice.from(&addr(~done[0]), 12)
+	~head/context/history/blocks = @slice.from(&addr(~recent[0]), 1)
+	~head/context/retained = @slice.from(&addr(~link[0]), 1)
+	~head/context/horizon = 24
+	~head/context/accounts = @slice.from(&addr(~accounts[0]), 1)
+	%zero = @slice.from<&const i8>(&addr(~entropy[0]), 32)
+	~recent[0]/header/bytes = %zero
+	~recent[0]/slot/value = 1
+	~recent[0]/state/bytes = %zero
+	~recent[0]/superpeak/bytes = %zero
+	~link[0]/slot/value = 1
+	~link[0]/header/bytes = %zero
+	~link[0]/state/bytes = %zero
+	~accounts[0]/account/code = ~key
+	~accounts[0]/account/minAccGas = 7
+	~history: %HistoricalView = zeroinitializer
+	~history/anchor = ~link[0]
+	~field: %ErasureField
+	@erasure.init(~field)
+	~s: %CandidateSpace = zeroinitializer
+	~bundle: [265 x i8]
+	~bundle[0] = 91
+	~s/bundle = @slice.from(&addr(~bundle[0]), 265)
+	~items: [1 x %WorkItem]
+	~s/offline/bundle/items = @slice.from(&addr(~items[0]), 1)
+	; An empty pool prevents even staging the bundle.
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i8 ~bundle[0], 91
+	~pools[1]/hashes = @slice.from<&const i8>(&addr(~auth[0]), 32)
+	~history/anchor/state = ~key
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	~history/anchor = ~link[0]
+	~accounts[0]/account/minAccGas = 8
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	~accounts[0]/account/minAccGas = 7
+	~accounts[0]/account/code/bytes = %zero
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i8 ~bundle[0], 91
+	~accounts[0]/account/code = ~key
+	; The head account alone cannot authorize an unavailable historical program.
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i8 ~bundle[0], 0
+	~id: %ServiceId = zeroinitializer
+	~entries: [2 x %StateEntry]
+	&try @state.preimage(~id, ~key, ~code, ~entries[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0]/value = 1
+	~record: [5 x i8]
+	&try @state.request(~id, ~key, &(trunc i64 ~code/len to i32), ~times, @slice.from(&addr(~record[0]), 5), ~entries[1])
+	~log: [1 x %ServiceChange]
+	~arena: [105 x i8]
+	~history/services = @services.init(@slice.from<&const %StateEntry>(&addr(~entries[0]), 2), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~arena[0]), 105))
+	&try @services.put(~history/services, ~id, ~accounts[0]/account)
+	~pages: [2 x %Page]
+	~output: [36 x i8]
+	~args: [36 x i8]
+	~variable: [38 x i8]
+	~s/offline/work/auth/pages = @slice.from(&addr(~pages[0]), 2)
+	~s/offline/work/auth/output = @slice.from(&addr(~output[0]), 36)
+	~s/offline/work/refine/pages = ~s/offline/work/auth/pages
+	~s/offline/work/refine/output = ~s/offline/work/auth/output
+	~s/offline/work/refine/args = @slice.from(&addr(~args[0]), 36)
+	~s/offline/outputs/variable = @slice.from(&addr(~variable[0]), 38)
+	~padded: [270 x i8]
+	~audit: [540 x i8]
+	~pairs: [6 x %ShardPair]
+	~leaves: [6 x %Bytes]
+	~s/offline/distribution/padded = @slice.from(&addr(~padded[0]), 270)
+	~s/offline/distribution/audit = @slice.from(&addr(~audit[0]), 540)
+	~s/offline/distribution/pairs = @slice.from(&addr(~pairs[0]), 6)
+	~s/offline/distribution/leaves = @slice.from(&addr(~leaves[0]), 6)
+	~report: [512 x i8]
+	~s/offline/report = @slice.from(&addr(~report[0]), 1)
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	~s/offline/report/len = 512
+	%candidate = &try @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i64 %candidate/message/len, 45
+	&try @str.equal(&(&try @slice.sub(%candidate/message, 0, 13)), &s"jam_guarantee")
+	; Independent hashlib.blake2b-256 digest of the 431 encoded report bytes.
+	&try icmp eq i64 %candidate/made/wire/len, 431
+	%digest = &try @slice.sub(%candidate/message, 13, 32)
+	&try @str.equal(%digest, &s"\73\56\55\A2\5F\A5\AB\A4\D1\96\29\A1\6A\62\2A\5C\AE\CC\68\9E\34\DA\4E\F5\52\62\00\4D\C8\E9\B8\A5")
+	&try icmp eq i64 %candidate/made/distribution/spec/shards, 6
+	; A changed pool or occupied core invalidates the previously usable proposal.
+	~pools[1]/hashes = %zero
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	~pools[1]/hashes = @slice.from<&const i8>(&addr(~auth[0]), 32)
+	~prior[1]/present = true
+	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+}
