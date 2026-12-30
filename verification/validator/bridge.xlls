@@ -1,0 +1,532 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <llvm:memory> { @llvm.memset.p0.i64, @llvm.memcpy.p0.p0.i64 }
+&import <rx-audit:announce> { %Announcement }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:dispute> { %GuaranteeHistory, %DisputeSpace, @audit.dispute }
+&import <rx-audit:evaluation> { %Evaluation, %AuditHistory, %AuditEvidence, %EvaluationSpace, @audit.evaluate, @evaluation.verdict }
+&import <rx-audit:initial> { %AuditInput, %AuditSpace, @audit.open, @audit.initial }
+&import <rx-audit:judgment> { @judgment.request, @judgment.accept }
+&import <rx-audit:observations> { %AuditReason, @observations.initial, @observations.triggers, @observations.propose, @observations.later }
+&import <rx-audit:quorum> { %QuorumSpace, @quorum.select }
+&import <rx-audit:status> { %ReadyTranche, %Perspective, @audit.status }
+&import <rx-audit:view> { %Observations, @observations.start, @observations.vote }
+&import <rx-audit:vote> { %Vote, @vote.statement }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-erasure:shards> { %IndexedChunk, @erasure.originals }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty }
+&import <rx-guarantee:attest> { %SignatureBytes, %Attestation, %SignedGuarantee, @guarantee.sign, @guarantee.collect }
+&import <rx-guarantee:handoff> { @guarantee.audit }
+&import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, %GuaranteeCandidate, @guarantee.prepare }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:admission> { @admission.check }
+&import <rx-stf:assurancecheck> { @assurances.apply }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+&import <rx-stf:disputes> { %Judges, @disputes.apply }
+&import <rx-stf:reportcontext> { %ReportAncestor, %ReportAccount }
+&import <rx-stf:reports> { %ReportResult, @reports.apply }
+&import <rx-stf:services> { %ServiceChange, @services.init, @services.put }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:guarantee> { @guarantee.wire.read }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:primitive> { %Hash, %ServiceId, %TimeSlot }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:stateauth> { %AuthPool }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-types:statework> { %Assignment, %ReadySlot }
+&import <rx-work:distribution> { %ShardPair, %AuditProof, %AuditShard }
+&import <rx-work:offline> { %OfflineSpace }
+
+; Copy the independent provider's signature for the exact signing payload.
+define private i1 @fixture.sign(ptr %ctx, i64 %index, %Bytes %message, &ref %SignatureBytes ~signature) {
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~signature[0]), ptr %ctx, i64 64, i1 false)
+	&ret true
+}
+
+%Buffers = &struct {
+	items: [1 x %WorkItem], pages: [2 x %Page], output: [36 x i8], args: [36 x i8],
+	variable: [38 x i8], padded: [684 x i8], audit: [2046 x i8], pairs: [1023 x %ShardPair],
+	leaves: [1023 x %Bytes], report: [512 x i8]
+}
+
+; Bind a distinct set of pages, descriptors and output buffers for each role.
+define private void @space(&ref %OfflineSpace ~s, &ref %Buffers ~b) {
+	~s/bundle/items = @slice.from(&addr(~b/items[0]), 1)
+	~s/work/auth/pages = @slice.from(&addr(~b/pages[0]), 2)
+	~s/work/auth/output = @slice.from(&addr(~b/output[0]), 36)
+	~s/work/refine/pages = ~s/work/auth/pages
+	~s/work/refine/output = ~s/work/auth/output
+	~s/work/refine/args = @slice.from(&addr(~b/args[0]), 36)
+	~s/outputs/variable = @slice.from(&addr(~b/variable[0]), 38)
+	~s/distribution/padded = @slice.from(&addr(~b/padded[0]), 684)
+	~s/distribution/audit = @slice.from(&addr(~b/audit[0]), 2046)
+	~s/distribution/pairs = @slice.from(&addr(~b/pairs[0]), 1023)
+	~s/distribution/leaves = @slice.from(&addr(~b/leaves[0]), 1023)
+	~s/report = @slice.from(&addr(~b/report[0]), 512)
+	&ret
+}
+
+; Capture a transport field without retaining any borrowed producer bytes.
+define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
+	%start = ~w/pos
+	; Bound the entire field before deriving its destination.
+	&if !@bytes.write.fixed(~w, %src/len, %src) { &ret(none) }
+	&ret @slice.from<&const i8>(&addr(~w/bytes/data[%start]), %src/len)
+}
+
+; Fixed ABI of consecutive byte views in integration.py.
+%ValidatorFixture = &struct {
+	ed: %Bytes, bander: %Bytes, parent: %Bytes, message: %Bytes, signatures: %Bytes,
+	envelope: %Bytes, sealer: %Bytes, proof: %Bytes, announcement: %Bytes,
+	laterProof: %Bytes, laterSignature: %Bytes, header: %Bytes, incorrect: %Bytes, sibling: %Bytes,
+	statement: %Bytes, judgments: %Bytes, offenders: %Bytes
+}
+
+; Admit a sealed sibling against the same prior assignments. The returned
+; block borrows only the supplied validator descriptors and target slots.
+define private ?%AuditBlock @fixture.open(&const %GuaranteeHead ~head, %Bytes %envelope, %Bytes %sealer,
+		%Slice(%Assignment) %assigned, %Slice(%Assignment) %released, &ref [341 x %Candidate] ~targets) {
+	%n = ~head/epoch/active/len
+	~zero: [32 x i8] = zeroinitializer
+	%zeroBytes = @slice.from<&const i8>(&addr(~zero[0]), 32)
+	~scratch: [512 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 512)
+	; Slot six commits exactly the strict supermajority of assurances for core one.
+	~previous: %TimeSlot
+	~previous/value = 5
+	~now: %TimeSlot
+	~now/value = 6
+	~state: %Hash
+	~state/bytes = %zeroBytes
+	~assurances: [683 x %Assurance]
+	~storage: %BlockSlots = zeroinitializer
+	~storage/assurances = @slice.from(&addr(~assurances[0]), 683)
+	%accepted = &try @admission.check(~head/config, %envelope, ~head/hash, ~state, ~previous, ~now, ~storage, %buf)
+	~available: [1 x %WorkReport]
+	~resolved: %AssuranceOutcome
+	~resolved/assignments = %released
+	~resolved/available = @slice.from(&addr(~available[0]), 1)
+	%release = &try @assurances.apply(~head/config, ~now, ~head/hash, ~head/epoch/active, %n,
+		%assigned, %accepted/block/extrinsic/assurances, ~resolved)
+	; Exactly one assignment must have crossed the availability threshold.
+	&if icmp ne i64 %release/available/len, 1 { &ret(none) }
+	; Release clears the assignment on core one.
+	&if %release/assignments/data[1]/present { &ret(none) }
+	~opening: %AuditInput
+	~opening/header = %accepted/block/header
+	~opening/posterior = ~head/epoch/active
+	~opening/prior = ~head/epoch/active
+	~opening/sealer = %sealer
+	~opening/seed = %zeroBytes
+	~opening/assignments = %assigned
+	~opening/available = %release/available
+	~openingSpace: %AuditSpace
+	~openingSpace/scratch = %buf
+	~openingSpace/slots = @slice.from(&addr(~targets[0]), &(udiv i64 %n, 3))
+	&ret &try @audit.open(~head/config, ~opening, ~openingSpace)
+}
+
+; Transfer a threshold and discard the producer buffers before a fresh
+; evaluator receives the historical view and the copied transport fields.
+define private i1 @fixture.recover(&const %GuaranteeCandidate ~candidate, %Bytes %received,
+		&ref %Buffers ~producer, &ref %CandidateSpace ~s, &ref [265 x i8] ~bundle,
+		&const %HistoricalView ~history, &const %Observations ~view, i64 %judge,
+		&const %GuaranteeHead ~head, &ref %Evaluation ~decision) {
+	%n = ~head/epoch/active/len
+	~field: %ErasureField
+	@erasure.init(~field)
+	; Transfer parity shards and their Merkle paths into auditor-owned storage.
+	%count = &try(success) @erasure.originals(%n)
+	~path: %AuditProof
+	~nodes: [3420 x %Bytes]
+	~transport: [196608 x i8]
+	~shards: [342 x %AuditShard]
+	~w: %Writer = @writer.from(@slice.from(&addr(~transport[0]), 196608))
+	~evidence: %AuditEvidence = zeroinitializer
+	~evidence/report = &try(success) @capture(~w, %received)
+	~i: i64 = 0
+	; Send only parity columns and their commitment paths.
+	&while icmp ult i64 ~i, %count {
+		%column = &try(success) @guarantee.audit(~candidate, &(add i64 ~i, %count), ~path)
+		~shards[~i]/chunk/index = %column/chunk/index
+		~shards[~i]/chunk/data = &try(success) @capture(~w, %column/chunk/data)
+		~shards[~i]/segments = &try(success) @capture(~w, %column/segments)
+		%base = mul i64 ~i, 10
+		~j: i64 = 0
+		; Copy raw siblings as well as internal digests before reusing path.
+		&while icmp ult i64 ~j, %column/path/len {
+			~nodes[&(add i64 %base, ~j)] = &try(success) @capture(~w, %column/path/data[~j])
+			~j = add i64 ~j, 1
+		}
+		~shards[~i]/path = @slice.from<&const %Bytes>(&addr(~nodes[%base]), ~j)
+		~i = add i64 ~i, 1
+	}
+	; No producer memory supplies replay output or proof siblings.
+	%end = getelementptr %Buffers, ptr null, i64 1
+	%size = ptrtoint ptr %end to i64
+	call void @llvm.memset.p0.i64(ptr &addr(~producer), i8 0, i64 %size, i1 false)
+	call void @llvm.memset.p0.i64(ptr &addr(~bundle[0]), i8 0, i64 265, i1 false)
+	~path = zeroinitializer
+	~s = zeroinitializer
+	~snapshot: %AuditHistory
+	~snapshot/anchor = ~history/anchor
+	~snapshot/services = ~history/services
+	~snapshot/complete = true
+	~client: %Buffers
+	~check: %EvaluationSpace = zeroinitializer
+	@space(~check/offline, ~client)
+	~chunks: [342 x %IndexedChunk]
+	~padded: [684 x i8]
+	~check/recovery/chunks = @slice.from(&addr(~chunks[0]), %count)
+	~check/recovery/padded = @slice.from(&addr(~padded[0]), 684)
+	; A local shortfall must leave a retryable duty.
+	~evidence/shards = @slice.from<&const %AuditShard>(&addr(~shards[0]), &(sub i64 %count, 1))
+	~decision = @audit.evaluate(~head/config, ~view/block, 1, ~evidence, ~field, ~snapshot, ~check)
+	&try(none) @evaluation.verdict(~decision, ~view/block, 1)
+	~pendingPayload: [43 x i8]
+	&try(none) @judgment.request(~view, ~decision, 1, %judge, ~pendingPayload)
+	~evidence/shards/len = %count
+	~decision = @audit.evaluate(~head/config, ~view/block, 1, ~evidence, ~field, ~snapshot, ~check)
+	&ret true
+}
+
+; Follow a locally verified negative through the peer vote threshold.
+define private i1 @fixture.escalate(&ref %Observations ~view, &ref %Perspective ~perspective,
+		&const %GuaranteeHead ~head, &const %ValidatorFixture ~fixture, %Vote %vote,
+		&const %SignedGuarantee ~signed, %Slice(%Assignment) %released, %Slice(%Assignment) %vacancies) {
+	%cores = udiv i64 ~head/epoch/active/len, 3
+	; Negative judgments escalate even when only one auditor has spoken.
+	%escalated = &try(success) @observations.triggers(~view, 1, 1, 1)
+	&try %escalated/negative
+	~judges: %Judges = zeroinitializer
+	~judges/slot/value = 7
+	~judges/current = ~head/epoch/active
+	~priorJudgments: %Judgements = zeroinitializer
+	~quorum: %QuorumSpace
+	%pending = &try(success) @quorum.select(~head/config, ~judges, ~priorJudgments, ~view, 1, 0, ~quorum)
+	&try %pending/pending
+	%threshold = add i64 &(mul i64 %cores, 2), 1
+	~i: i64 = %threshold
+	; Accept signed peers in reverse order, including a duplicate local vote.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		~peerVote: %Vote = %vote
+		~peerVote/validator = ~i
+		; Retain the guarded signature for the local duplicate.
+		&if icmp ne i64 ~i, %vote/validator {
+			~peerVote/signature = &try(success) @slice.sub(~fixture/judgments, &(mul i64 ~i, 64), 64)
+		}
+		&try @observations.vote(~view, ~peerVote)
+	}
+	&try icmp eq i64 ~view/voted, %threshold
+	%selected = &try(success) @quorum.select(~head/config, ~judges, ~priorJudgments, ~view, 1, 0, ~quorum)
+	&try %selected/bad
+	; Disregard depends on actual accumulation in this particular chain.
+	%waiting = &try(success) @audit.status(~view, ~perspective)
+	&try !%waiting/disregard
+	~perspective/accumulated/has[1] = true
+	%discard = &try(success) @audit.status(~view, ~perspective)
+	&try %discard/disregard
+	; Submit a complete bad verdict and the two matching guarantee credentials.
+	~scratch: [512 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 512)
+	~source: %GuaranteeHistory
+	~source/source = ~signed/item
+	~source/signers = ~head/epoch/active
+	~handoff: %DisputeSpace
+	~handoff/report = %buf
+	%proposal = &try(success) @audit.dispute(~head/config, ~judges, ~priorJudgments, ~view, 1, 0, ~source, ~handoff)
+	&try %proposal/ready
+	&try !%proposal/recorded
+	&try icmp eq i64 %proposal/extrinsic/verdicts/len, 1
+	&try @str.equal(%proposal/marker, ~fixture/offenders)
+	~recorded: [512 x i8]
+	%next = &try(success) @disputes.apply(~head/config, ~judges, ~priorJudgments, %proposal/extrinsic,
+		%proposal/marker, %released, %vacancies, @slice.from(&addr(~recorded[0]), 512), %buf)
+	&try @str.equal(%next/sets/bad, %selected/target)
+	&try @str.equal(%next/sets/offenders, ~fixture/offenders)
+	; Reconsidering the same evidence cannot duplicate a recorded verdict.
+	%again = &try(success) @audit.dispute(~head/config, ~judges, %next/sets, ~view, 1, 0, ~source, ~handoff)
+	&try %again/recorded
+	&try !%again/ready
+	&ret true
+}
+
+%ExternalJudge = &alias ptr(i1 (i64, ptr(&const i8), ptr(&const i8), i64, ptr(i8)))
+
+; First pass exports the canonical report. The second pass consumes external
+; signatures, a sealed assurance block and proven parity columns.
+define i1 @rx_validator(i64 %n, &const %ValidatorFixture ~fixture, ptr %out, %ExternalJudge %sign) {
+	%tiny = icmp eq i64 %n, 6
+	&try or i1 %tiny, &(icmp eq i64 %n, 1023)
+	%cores = udiv i64 %n, 3
+	; Both invocations return their exact input arguments.
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	~hash: [32 x i8]
+	@blake2b.256(~code, ~hash)
+	~key: %Hash
+	~key/bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~auth: [32 x i8]
+	@blake2b.256(~key/bytes, ~auth)
+	~wire: [265 x i8] = zeroinitializer
+	~wire[68] = 1
+	~wire[168] = 1
+	~wire[207] = 1
+	~wire[244] = 22
+	~wire[252] = 7
+	~i: i64 = 0
+	; Embed the authorizer and service code hashes.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 4)] = ~hash[~i]
+		~wire[&(add i64 ~i, 212)] = ~hash[~i]
+		~i = add i64 ~i, 1
+	}
+	~input: %Proposal = zeroinitializer
+	~input/wire = @slice.from<&const i8>(&addr(~wire[0]), 265)
+	~head: %GuaranteeHead = zeroinitializer
+	~head/hash/bytes = ~fixture/parent
+	~head/config = @config.full()
+	~entropy: [128 x i8] = zeroinitializer
+	~head/epoch/entropy/hashes = @slice.from<&const i8>(&addr(~entropy[0]), 128)
+	~head/epoch/slot/value = 5
+	~head/epoch/period = 10
+	; Tiny has shorter rotations.
+	&if %tiny {
+		~head/config = @config.tiny()
+		~head/epoch/period = 4
+	}
+	%epoch = zext i32 ~head/config/epoch to i64
+	~keys: [1023 x %ValidatorKey]
+	~blank: [144 x i8] = zeroinitializer
+	~i = 0
+	; Independent Ed25519 and Bandersnatch keys share the validator index.
+	&while icmp ult i64 ~i, %n {
+		%at = mul i64 ~i, 32
+		~keys[~i]/ed/bytes = &try(success) @slice.sub(~fixture/ed, %at, 32)
+		~keys[~i]/bander/bytes = &try(success) @slice.sub(~fixture/bander, %at, 32)
+		~keys[~i]/bls/bytes = @slice.from<&const i8>(&addr(~blank[0]), 144)
+		~keys[~i]/metadata = @slice.from<&const i8>(&addr(~blank[0]), 128)
+		~i = add i64 ~i, 1
+	}
+	~head/epoch/active = @slice.from(&addr(~keys[0]), %n)
+	~d: %GuaranteeDuty = zeroinitializer
+	~d/head = ~head/hash
+	~d/slot = ~head/epoch/slot
+	~d/signed = ~d/slot
+	~d/core/value = 1
+	~d/validator = select i1 %tiny, i64 1, i64 528
+	~prior: [341 x %Assignment]
+	~pools: [341 x %AuthPool]
+	~ready: [600 x %ReadySlot]
+	~done: [600 x %Bytes]
+	~i = 0
+	; Empty queues and assignments.
+	&while icmp ult i64 ~i, %epoch {
+		~ready[~i] = zeroinitializer
+		~done[~i] = zeroinitializer
+		; Only core positions need vacancy and pool storage.
+		&if icmp ult i64 ~i, %cores {
+			~prior[~i]/present = false
+			~pools[~i] = zeroinitializer
+		}
+		~i = add i64 ~i, 1
+	}
+	~recent: [1 x %RecentBlock] = zeroinitializer
+	~link: [1 x %ReportAncestor] = zeroinitializer
+	~accounts: [1 x %ReportAccount] = zeroinitializer
+	~head/context/prior = @slice.from(&addr(~prior[0]), %cores)
+	~head/context/pools = @slice.from(&addr(~pools[0]), %cores)
+	~head/context/ready = @slice.from(&addr(~ready[0]), %epoch)
+	~head/context/accumulated = @slice.from(&addr(~done[0]), %epoch)
+	~head/context/history/blocks = @slice.from(&addr(~recent[0]), 1)
+	~head/context/retained = @slice.from(&addr(~link[0]), 1)
+	~head/context/horizon = select i1 %tiny, i32 24, i32 14400
+	~head/context/accounts = @slice.from(&addr(~accounts[0]), 1)
+	%zero = @slice.from<&const i8>(&addr(~entropy[0]), 32)
+	~recent[0]/header/bytes = %zero
+	~recent[0]/slot/value = 1
+	~recent[0]/state/bytes = %zero
+	~recent[0]/superpeak/bytes = %zero
+	~link[0]/slot/value = 1
+	~link[0]/header/bytes = %zero
+	~link[0]/state/bytes = %zero
+	~accounts[0]/account/code = ~key
+	~accounts[0]/account/minAccGas = 7
+	~history: %HistoricalView = zeroinitializer
+	~history/anchor = ~link[0]
+	~field: %ErasureField
+	@erasure.init(~field)
+	~s: %CandidateSpace = zeroinitializer
+	~bundle: [265 x i8]
+	~s/bundle = @slice.from(&addr(~bundle[0]), 265)
+	~pools[1]/hashes = @slice.from<&const i8>(&addr(~auth[0]), 32)
+	~id: %ServiceId = zeroinitializer
+	~entries: [2 x %StateEntry]
+	&try @state.preimage(~id, ~key, ~code, ~entries[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0]/value = 1
+	~record: [5 x i8]
+	&try @state.request(~id, ~key, &(trunc i64 ~code/len to i32), ~times, @slice.from(&addr(~record[0]), 5), ~entries[1])
+	~log: [1 x %ServiceChange]
+	~arena: [105 x i8]
+	~history/services = @services.init(@slice.from<&const %StateEntry>(&addr(~entries[0]), 2), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~arena[0]), 105))
+	&try @services.put(~history/services, ~id, ~accounts[0]/account)
+	~producer: %Buffers
+	@space(~s/offline, ~producer)
+	~candidate: %GuaranteeCandidate = &try(success) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i64 ~candidate/made/wire/len, 431
+	; Request independent signatures only after computing the entire report.
+	&if icmp eq i64 ~fixture/message/len, 0 {
+		call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr ~candidate/made/wire/data, i64 431, i1 false)
+		&ret true
+	}
+	~dst: [700 x i8]
+	%space = @slice.from(&addr(~dst[0]), 700)
+	~digests: [1 x %WorkDigest]
+	%slots = @slice.from(&addr(~digests[0]), 1)
+	~signed: %SignedGuarantee = zeroinitializer
+	; A separate pair of external signatures can attest a wrong output.
+	; Never ask the local guarantee signer to sign the substituted report.
+	%negative = icmp ne i64 ~fixture/incorrect/len, 0
+	~received: %Bytes = ~candidate/made/wire
+	; Decode the independent negative fixture and apply normal Reports checks.
+	&if %negative {
+		~reader: %Reader = @reader.from(~fixture/incorrect)
+		~signed/wire = ~fixture/incorrect
+		~signed/item = &try(success) @guarantee.wire.read(~reader, ~head/config, %slots)
+		&try icmp eq i64 ~reader/pos, ~fixture/incorrect/len
+		~received = &try(success) @slice.sub(~fixture/incorrect, 0, 431)
+	; Only the positive scenario obtains a local attestation.
+	} &else {
+		~votes: [2 x %Attestation]
+		~signature: %SignatureBytes
+		&try @str.equal(~candidate/message, ~fixture/message)
+		%local = &try(success) @slice.sub(~fixture/signatures, &(mul i64 ~d/validator, 64), 64)
+		%ctx = bitcast ptr %local/data to ptr
+		~votes[1] = &try(success) @guarantee.sign(~head, ~candidate, @fixture.sign, %ctx, ~signature)
+		~votes[0] = ~votes[1]
+		%peer = select i1 %tiny, i64 5, i64 741
+		~votes[0]/credential/validator = %peer
+		~votes[0]/credential/signature/bytes = &try(success) @slice.sub(~fixture/signatures, &(mul i64 %peer, 64), 64)
+		%two = @slice.from<&const %Attestation>(&addr(~votes[0]), 2)
+		~signed = &try(success) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	}
+	&try icmp eq i64 ~signed/item/count, 2
+	&try icmp eq i64 ~signed/item/credentials[0]/validator, ~d/validator
+	~assigned: [341 x %Assignment]
+	~signers: [3 x %Ed25519Key]
+	~result: %ReportResult
+	~result/assignments = @slice.from(&addr(~assigned[0]), %cores)
+	~result/reporters = @slice.from(&addr(~signers[0]), 3)
+	~scratch: [512 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 512)
+	%itemsIn = @slice.from(&addr(~signed/item), 1)
+	%pair = &try(success) @reports.apply(~head/config, ~head/epoch, ~head/offenders, ~head/context, ~head/context/prior, %itemsIn, %buf, ~result)
+	&try icmp eq i64 %pair/reporters/len, 2
+	&try %pair/assignments/data[1]/present
+	~targets: [341 x %Candidate]
+	%released = ~head/context/prior
+	~block = &try(success) @fixture.open(~head, ~fixture/envelope, ~fixture/sealer, %pair/assignments, %released, ~targets)
+	%auditor = select i1 %tiny, i64 0, i64 6
+	~duties = &try(success) @audit.initial(~block, %auditor, ~fixture/proof)
+	&try icmp eq i64 ~duties/count, 1
+	&try icmp eq i16 ~duties/cores[0], 1
+	~claims: [2 x %Announcement]
+	~judgments: [1023 x %Vote]
+	~view = @observations.start(~block, @slice.from(&addr(~claims[0]), 2), @slice.from(&addr(~judgments[0]), %n))
+	&try @observations.initial(~view, 36, %auditor, ~fixture/proof, ~fixture/announcement)
+	~readyAt: [1 x %ReadyTranche] = zeroinitializer
+	~judge: i64 = %auditor
+	~readyAt[0]/local = ~claims[0]/cores
+	; A missing initial vote permits a fresh draw only at the next tranche.
+	&if !%negative {
+		%later = select i1 %tiny, i64 2, i64 85
+		%trigger = &try(success) @observations.triggers(~view, %later, 1, 1)
+		&try icmp eq i64 %trigger/missing, 1
+		~witness: [1 x i16]
+		~witness[0] = trunc i64 %auditor to i16
+		~reason: [1 x %AuditReason]
+		~reason[0]/core = 1
+		~reason[0]/witnesses = @slice.from<&const i16>(&addr(~witness[0]), 1)
+		~reason[0]/proof = ~fixture/laterProof
+		%reasons = @slice.from(&addr(~reason[0]), 1)
+		&try(none) @observations.propose(~view, 43, %later, 1, %reasons)
+		%claim = &try(success) @observations.propose(~view, 44, %later, 1, %reasons)
+		&try @observations.later(~view, 44, %later, 1, %reasons, ~fixture/laterSignature)
+		~readyAt[0]/tranche = 1
+		~readyAt[0]/local = %claim/cores
+		~judge = %later
+	}
+	~perspective: %Perspective = zeroinitializer
+	~perspective/header = ~fixture/header
+	~perspective/validator = ~judge
+	~perspective/now = 44
+	~perspective/ready = @slice.from(&addr(~readyAt[0]), 1)
+	%before = &try(success) @audit.status(~view, ~perspective)
+	&try !%before/audited
+	~decision: %Evaluation
+	&try @fixture.recover(~candidate, ~received, ~producer, ~s, ~bundle, ~history, ~view, ~judge, ~head, ~decision)
+	%verdict = &try(success) @evaluation.verdict(~decision, ~block, 1)
+	&try icmp ne i1 %verdict, %negative
+	; Replaying the same evaluation against a rival fork cannot authorize a vote.
+	~otherTargets: [341 x %Candidate]
+	~otherReleased: [341 x %Assignment]
+	~fork = &try(success) @fixture.open(~head, ~fixture/sibling, ~fixture/sealer, %pair/assignments,
+		@slice.from(&addr(~otherReleased[0]), %cores), ~otherTargets)
+	~otherClaims: [1 x %Announcement]
+	~otherVotes: [1 x %Vote]
+	~unrelated = @observations.start(~fork, @slice.from(&addr(~otherClaims[0]), 1), @slice.from(&addr(~otherVotes[0]), 1))
+	&try !@observations.initial(~unrelated, 36, %auditor, ~fixture/proof, ~fixture/announcement)
+	&try icmp eq i64 ~unrelated/announced, 0
+	&try(none) @audit.status(~unrelated, ~perspective)
+	&try(none) @evaluation.verdict(~decision, ~fork, 1)
+	; A foreign evaluation cannot authorize even the exact signature.
+	~payload: [43 x i8]
+	&try(none) @judgment.request(~unrelated, ~decision, 1, ~judge, ~payload)
+	%statement = &try(success) @judgment.request(~view, ~decision, 1, ~judge, ~payload)
+	&try @str.equal(%statement/message, ~fixture/statement)
+	&try @str.equal(%statement/key, ~keys[~judge]/ed/bytes)
+	; The guarantee signature has a different signing domain.
+	&try(none) @judgment.accept(~view, ~decision, 1, ~judge, ~signed/item/credentials[0]/signature/bytes)
+	&try icmp eq i64 ~view/voted, 0
+	~localSignature: [64 x i8]
+	&try %sign(~judge, %statement/key/data, %statement/message/data, %statement/message/len, &addr(~localSignature[0]))
+	%sig = @slice.from<&const i8>(&addr(~localSignature[0]), 64)
+	%vote = &try(success) @judgment.accept(~view, ~decision, 1, ~judge, %sig)
+	&try icmp eq i1 %vote/valid, %verdict
+	&try icmp eq i64 ~view/voted, 1
+	&try icmp eq i64 ~unrelated/voted, 0
+	; Simulate a conflicting caller on the separately sealed sibling. The
+	; protocol message binds the report and omits the header and tranche.
+	~opposite: [43 x i8]
+	%other = &try(success) @vote.statement(~fork, 1, ~judge, &(xor i1 %verdict, true), ~opposite)
+	&try @str.equal(%statement/key, %other/key)
+	~rejected: [64 x i8]
+	&try !%sign(~judge, %other/key/data, %other/message/data, %other/message/len, &addr(~rejected[0]))
+	%after = &try(success) @audit.status(~view, ~perspective)
+	; A positive replacement judgment covers the ready second tranche.
+	&if %verdict {
+		&try %after/audited
+		&try %after/witnessed
+		&try !%after/disregard
+		&ret true
+	}
+	&try !%after/audited
+	&ret @fixture.escalate(~view, ~perspective, ~head, ~fixture, %vote, ~signed, %released, %pair/assignments)
+}
