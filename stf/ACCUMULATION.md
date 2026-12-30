@@ -277,3 +277,59 @@ error aborts the schedule and propagates through the callback.
 
 Run `tools/native-xllc test tests/stf/parallel.xlls -O0` and repeat at
 `-O3` for the [checkpoint and retry test](../tests/stf/parallel.xlls).
+
+## Accumulation and preimage integration
+
+[The transition](accumulation.xlls) implements
+`eq:finalstateaccumulation`, `eq:accountspostaccdef`, the last-accumulation
+update and preimage integration. Pass a fresh service journal over the
+complete prior service map to `@accumulation.run(base, input, space)`. Include
+the prior slot and queue state, the current invocation parameters, the
+newly available reports and the lookup extrinsic. The prior state must
+already be well formed and the current slot must advance.
+
+Only the executed prefix contributes to the new history set. A nonzero
+statistics triple updates the last-accumulation slot if that account
+still exists, including services with digest work and zero gas usage.
+Submissions must match pending requests in the original map. They are
+installed only if still pending after the service updates.
+
+Supply separate queue planning and result buffers and the execution
+workspace described above. Size its snapshot for the prior dictionary
+and peak live key count during replay, including the final journal
+and the map after installing submissions. Reserve journal changes and bytes for
+last-accumulation updates as well as merged effects. The final record
+array must fit the post-execution map plus all retained submissions.
+Provide five time bytes for a nonempty extrinsic. Retain all input,
+journal and scratch backing while using the result.
+
+The returned records preserve untouched entries. Keep the sixteen
+positional chapters separate. The enclosing transition combines the
+updated chapters with the service records before computing the root. Failure publishes no state.
+Discard all scratch and journal storage on failure.
+
+## Downstream chapters
+
+[Finalization](finalize.xlls) connects Accumulation, Authorization,
+Recent History and Statistics. Use `@finalize.run(cfg, block, base, input,
+space)` after validating the block and deriving Safrole, Disputes,
+Assurances and Reports. Provide the original prior slot, queues, control,
+pools and validator statistics, corrected parent history, current entropy,
+current active validators, admitted reporter keys and newly available
+reports. Use the same signed block throughout.
+
+The transition consumes the new authorizer queues and the original
+guarantees. Recent History commits the selected output set, the signed
+header and the package map. Core activity receives all newly available
+reports, while service activity receives the executed digest, gas and
+transfer totals. Supplied preimages contribute to both validator and
+service activity.
+
+Provide the Accumulation workspace plus one pool and 256 pool bytes
+per core, [Recent History storage](HISTORY.md) and [Statistics storage](STATISTICS.md).
+Keep the workspace object itself live because it owns the signed header
+hash and MMR digests. Publish only a complete successful result. On any
+failure discard all temporary storage and preserve the original state.
+
+Run `tools/native-xllc test tests/stf/finalize.xlls -O0` and repeat at
+`-O3` for [Full and Tiny serialization and rollback](../tests/stf/finalize.xlls).

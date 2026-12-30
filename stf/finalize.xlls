@@ -1,0 +1,78 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, authorization.tex, recent_history.tex
+; and statistics.tex. Derive the remaining chapters from one signed block.
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-types:primitive> { %TimeSlot, %Hash }
+&import <rx-types:config> { %Config }
+&import <rx-types:block> { %Block }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:stateactivity> { %Activity }
+&import <rx-types:stateauth> { %AuthPool }
+&import <rx-types:statehistory> { %RecentHistory }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:hostread> { %HostError, &HostError::Resources }
+&import <rx-stf:queue> { %QueueState }
+&import <rx-stf:accstate> { %AccControl }
+&import <rx-stf:accumulation> { %Accumulation, %AccumulationInput, %AccumulationSpace, @accumulation.run }
+&import <rx-stf:history> { %HistoryStore, %HistoryWork, @history.apply }
+&import <rx-stf:authorization> { @authorization.apply }
+&import <rx-stf:statistics> { %EpochStats, %ValidatorInput, @statistics.validators }
+&import <rx-stf:statisticscores> { @statistics.cores }
+&import <rx-stf:statisticsservices> { @statistics.services }
+
+%FinalInput = &struct {
+	before: %TimeSlot, queue: %QueueState, control: %AccControl, pools: %Slice(%AuthPool),
+	epochs: %EpochStats, corrected: %RecentHistory, entropy: %Hash, active: %Slice(%ValidatorKey),
+	reporters: %Slice(%Ed25519Key), available: %Slice(%WorkReport)
+}
+%FinalSpace = &struct {
+	acc: %AccumulationSpace, pools: %Slice(%AuthPool), bytes: %Slice(i8),
+	history: %HistoryStore, work: %HistoryWork, activity: %Activity
+}
+%FinalChapters = &struct {
+	acc: %Accumulation, pools: %Slice(%AuthPool), history: %RecentHistory, activity: %Activity
+}
+
+; All prior and intermediate fields refer to the same admitted block.
+; Header identity and MMR digests borrow storage in the caller's workspace.
+define !(%HostError)%FinalChapters @finalize.run(%Config %cfg, %Block %block, %Services %base,
+		%FinalInput %input, &ref %FinalSpace ~space) {
+	%header = %block/header/unsigned
+	%xt = %block/extrinsic
+	~request: %AccumulationInput
+	~request/before = %input/before
+	~request/prior = %input/queue
+	~request/invocation/config = %cfg
+	~request/invocation/slot = %header/slot
+	~request/invocation/control = %input/control
+	~request/invocation/entropy = %input/entropy
+	~request/available = %input/available
+	~request/preimages = %xt/preimages
+	~out: %FinalChapters
+	~out/acc = &try @accumulation.run(%base, ~request, ~space/acc)
+	%old = @slice.from<&const %AuthPool>(%input/pools/data, %input/pools/len)
+	%guarantees = @slice.from<&const %Guarantee>(%xt/guarantees/data, %xt/guarantees/len)
+	~out/pools = &try(&HostError::Resources) @authorization.apply(%cfg, %header/slot, %old,
+		~out/acc/result/control/queues, %guarantees, ~space/pools, ~space/bytes)
+	~out/history = &try(&HostError::Resources) @history.apply(%cfg, %input/corrected, %block/header,
+		%xt/guarantees, ~out/acc/result/outputs, ~space/work, ~space/history)
+	~validators: %ValidatorInput
+	~validators/priorSlot = %input/before
+	~validators/slot = %header/slot
+	~validators/author = %header/author
+	~validators/active = %input/active
+	~validators/reporters = %input/reporters
+	~slots: %EpochStats
+	~slots/current = ~space/activity/current
+	~slots/previous = ~space/activity/previous
+	%epochs = &try(&HostError::Resources) @statistics.validators(%cfg, %input/epochs, ~validators, %xt, ~slots)
+	~out/activity/current = %epochs/current
+	~out/activity/previous = %epochs/previous
+	~out/activity/cores = &try(&HostError::Resources) @statistics.cores(%cfg, %xt, %input/available, ~space/activity/cores)
+	~out/activity/services = &try(&HostError::Resources) @statistics.services(%xt, ~out/acc/result/execution/totals, ~space/activity/services)
+	&ret ~out
+}
