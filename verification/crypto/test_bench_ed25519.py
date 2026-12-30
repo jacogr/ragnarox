@@ -52,3 +52,15 @@ class BenchmarkTests(unittest.TestCase):
         for old, new in ((",5,", ",4,"), (",360,", ",359,"), ("120", "012"), ("720000", "0")):
             with self.assertRaises(ValueError):
                 bench.samples([lines[0].replace(old, new), *lines[1:]])
+
+    @patch.object(bench.platform, "system", return_value="Linux")
+    @patch.object(bench.Path, "read_text", return_value="CPU part : 0xd40\nCPU part : 0xd40\n"
+                  "CPU part : 0xd49\nCPU implementer : 0x41\nSerial : private")
+    def test_cpu_identity(self, read, system):
+        """Keep distinct ARM parts even if the host lacks a model description."""
+        with patch.object(bench, "capture", side_effect=FileNotFoundError):
+            fields = bench.cpu_identity()
+        self.assertEqual(fields, {"CPU part": ["0xd40", "0xd49"], "CPU implementer": ["0x41"]})
+        with patch.object(bench, "capture", return_value="Model name: Example"):
+            self.assertEqual(bench.cpu_label(bench.cpu_identity()),
+                             "CPU part=0xd40/0xd49, CPU implementer=0x41, model name=Example")

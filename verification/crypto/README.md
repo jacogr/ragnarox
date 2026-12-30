@@ -133,3 +133,31 @@ python3 -B verification/crypto/vector_trial.py
 See the [original run](https://github.com/jacogr/ragnarox/actions/runs/52737098457)
 and that revision's README for the schedule, control measurements and
 limits of the diagnostic phase. Timing depends on CPU and runner load.
+
+## Native Linux ARM64 diagnosis
+
+The manual Trial Ed25519 Linux ARM64 workflow runs on master. It extracts
+the scalar sources and four-way driver from the pinned 2769881 revision
+above into a temporary build directory. To reproduce it on Linux ARM64
+with that commit available in local Git history, run from the current tree
+
+```sh
+export LLVM_BIN=/usr/lib/llvm-21/bin RUSTUP_TOOLCHAIN=stable
+PYTHONPATH=verification/crypto python3 -B -m unittest test_bench_ed25519 test_arm_trial
+make check
+python3 -B verification/crypto/arm_trial.py
+```
+
+Both libraries use the same compiler, native ARM defaults and bridge.
+Both must match the independent answers at O0 and O3 before timing.
+Each of four launches shares one CPU and one copy each of stock OpenSSL
+and Zebra with normal backend selection. Each workload covers all 24
+orders. V/S below one means the current loop took less time than the
+historical scalar loop on this host.
+
+The artifact under `build/verification/crypto/arm-trial` includes linked
+disassembly, compiler and CPU identity, raw samples and separate full
+Assurances stage measurements for each implementation. Stack operand
+counts include local storage and register saves. They cannot establish
+a cause for a timing difference. Both this trial and the regular Linux
+benchmark record available CPU model and part information.

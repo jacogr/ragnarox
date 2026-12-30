@@ -31,6 +31,45 @@ def capture(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
+def cpu_identity():
+    """Identify Linux CPUs by model and ARM part without collecting serial numbers."""
+    fields = {}
+    # Use processor records even when lscpu reports only a generic architecture.
+    if platform.system() == "Linux":
+        allowed = {"model name", "CPU implementer", "CPU architecture", "CPU variant",
+                   "CPU part", "CPU revision", "vendor_id", "cpu family", "model", "stepping"}
+        try:
+            records = Path("/proc/cpuinfo").read_text()
+        except OSError:
+            records = ""
+        # Preserve each distinct value on hosts with heterogeneous CPUs.
+        for line in records.splitlines():
+            key, _, value = line.partition(":")
+            key, value = key.strip(), value.strip()
+            # Ignore unrelated fields and repeated entries.
+            if key in allowed and value and value not in fields.setdefault(key, []):
+                fields[key].append(value)
+        # Some ARM hosts name the core only in the util-linux model description.
+        if "model name" not in fields:
+            try:
+                description = capture("lscpu")
+            except (OSError, subprocess.CalledProcessError):
+                description = ""
+            # Only the model label supplements the kernel fields.
+            for line in description.splitlines():
+                key, _, value = line.partition(":")
+                # Ignore blank model names.
+                if key.strip() == "Model name" and value.strip():
+                    fields["model name"] = [value.strip()]
+                    break
+    return fields or {"architecture": [platform.machine()]}
+
+
+def cpu_label(fields):
+    """Render the CPU identity consistently in both reports."""
+    return ", ".join(f"{key}={'/'.join(values)}" for key, values in fields.items())
+
+
 def target_flags(machine):
     """Match tools/native-xllc on x86-64. ARM64 uses compiler defaults."""
     # Use the same ISA floor for the native wrapper, C shim and Rust dependencies.
@@ -70,6 +109,7 @@ def build(folder):
         "commit": capture("git", "rev-parse", "HEAD"),
         "architecture": platform.machine(),
         "platform": platform.platform(),
+        "cpu": cpu_identity(),
         "xllc": capture(xllc, "--version"),
         # The native wrapper appends these arguments for x86_64:build.
         "native_flags": native_flags + ["--clang-arg=" + flag for flag in cpu],
@@ -132,7 +172,7 @@ def summary(report):
         ratios = " | ".join(f"{group['median_ragnarox_over'][a]:.3f}×" for a in ARMS[1:])
         lines.append(f"| {name} | {group['inputs']} | {group['samples'][0]['calls']} | {times} | {ratios} |")
     lines += ["", "All three arms accepted every row before timing. ZIP 215 conformance is separate.",
-              "", "~~~text", env["commit"], env["xllc"] + " " + " ".join(env["native_flags"]),
+              "", "~~~text", env["commit"], cpu_label(env["cpu"]), env["xllc"] + " " + " ".join(env["native_flags"]),
               "System " + env["openssl"], env["openssl_flags"],
               "C wrapper: " + env["clang"] + " " + " ".join(env["shim_flags"]),
               env["rustc"].splitlines()[0] + " " + (" ".join(env["rust_flags"]) or "(default CPU)"),
