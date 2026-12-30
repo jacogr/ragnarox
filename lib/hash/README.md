@@ -96,8 +96,10 @@ which credits Mbed TLS. See [the upstream MIT license](LICENSE-RustCrypto).
 Selection happens at compile time. Native ARM binaries built with these
 extensions require a compatible CPU wherever they run. For distribution
 to generic ARM64 hosts use `SHA512_PORTABLE=1` with Make or the wrapper.
-An explicit cross target, a CPU override, an unavailable feature probe
+An explicit target, a CPU override, an unavailable feature probe
 or an unconfigured xllc invocation uses the portable compressor.
+The wrapper also skips host flags when the root source or any test
+source in a test directory contains the word `triple`, even in a comment.
 The [benchmark notes](../../verification/hash/sha512/README.md) include
 the measured tradeoffs and historical trial instructions.
 

@@ -19,6 +19,8 @@ class SelectionTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory(dir=bench.ROOT / "build")
         self.addCleanup(work.cleanup)
         self.folder = Path(work.name)
+        self.source = self.folder / "example.xlls"
+        self.source.touch()
         scripts = {
             "uname": 'case "$1" in -m) echo "$ARCH";; -s) echo "$OS";; esac',
             "sysctl": 'case "$2" in *.FEAT_SHA3) echo "$SHA3";; *.FEAT_SHA512) echo "$SHA512";; esac',
@@ -31,12 +33,12 @@ class SelectionTests(unittest.TestCase):
             path.write_text("#!/bin/sh\n" + body + "\n")
             path.chmod(0o755)
 
-    def arguments(self, *args, **env):
+    def arguments(self, *args, command="build", root=None, **env):
         """Make simulated probes independent of the actual test machine."""
         settings = dict(PATH=f"{self.folder}:{os.environ['PATH']}", XLLC=str(self.folder / "compiler"),
                         ARCH="aarch64", OS="Linux", CAPS=str((1 << 17) | (1 << 21)), SHA3="1", SHA512="1")
         settings.update(env)
-        return subprocess.check_output([bench.ROOT / "tools/native-xllc", "build", "example.xlls", *args],
+        return subprocess.check_output([bench.ROOT / "tools/native-xllc", command, root or self.source, *args],
                                        cwd=bench.ROOT, env=settings, text=True).splitlines()
 
     def test_capabilities(self):
@@ -58,3 +60,14 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("--clang-arg=-march=x86-64-v3", self.arguments(ARCH="x86_64"))
         self.assertNotIn("--clang-arg=-march=x86-64-v3",
                          self.arguments("--target=aarch64-unknown-linux-gnu", ARCH="x86_64"))
+
+    def test_source_target(self):
+        """A root triple suppresses host ISA flags even for same-CPU cross builds."""
+        host = dict(OS="Darwin", ARCH="arm64")
+        self.assertIn("-Dsha512_arm", self.arguments(command="test", root=self.folder, **host))
+        for cpu in ("x86_64", "aarch64"):
+            self.source.write_text(f'  target triple = "{cpu}-unknown-linux-gnu"\n')
+            self.assertNotIn("-Dsha512_arm", self.arguments(**host))
+            self.assertNotIn("-Dsha512_arm", self.arguments(command="test", root=self.folder, **host))
+            self.assertNotIn("--clang-arg=-march=x86-64-v3", self.arguments(ARCH="x86_64"))
+        self.assertNotIn("-Dsha512_arm", self.arguments(root=self.folder / "missing.xlls", **host))
