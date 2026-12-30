@@ -1,0 +1,52 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification bridge for actual tiny blocks. Output borrows from the input
+; state, original block bytes and host-owned five-byte slot buffer.
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:block> { %BlockSlots, @block.wire.decode }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-stf:preimages> { @preimages.apply }
+
+; Check the host record stride before reading or writing any descriptors.
+define i64 @rx_record_size() {
+	%next = getelementptr %StateEntry, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; Return a negative status on malformed blocks or inadmissible submissions.
+define i64 @rx_preimages(ptr(&const %StateEntry) %rows, i64 %count, ptr(&const i8) %data,
+		i64 %length, ptr(%StateEntry) %out, i64 %capacity, ptr(i8) %time) {
+	~images: [256 x %Preimage] = zeroinitializer
+	~guarantees: [2 x %Guarantee] = zeroinitializer
+	~digests: [32 x %WorkDigest] = zeroinitializer
+	~assurances: [6 x %Assurance] = zeroinitializer
+	~verdicts: [16 x %Verdict] = zeroinitializer
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~images[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~guarantees[0]), 2)
+	~slots/digests = @slice.from(&addr(~digests[0]), 32)
+	~slots/assurances = @slice.from(&addr(~assurances[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~verdicts[0]), 16)
+	%wire = @slice.from<&const i8>(%data, %length)
+	; Decode the entire signed block independently of the expected post-state.
+	&if %block = @block.wire.decode(%wire, @config.tiny(), ~slots) {
+		%prior = @slice.from<&const %StateEntry>(%rows, %count)
+		%storage = @slice.from(%out, %capacity)
+		%stamp = @slice.from(%time, 5)
+		; Transfers are unobserved. Predict only under unchanged relevant rows.
+		&if %post = @preimages.apply(%prior, %prior, %block/extrinsic/preimages, %block/header/unsigned/slot, %storage, %stamp) {
+			%added = sub i64 %post/len, %count
+			; The identical prior and transferred projections must admit every item.
+			&if icmp eq i64 %added, %block/extrinsic/preimages/len { &ret %added }
+		}
+		&ret -2
+	}
+	&ret -1
+}
