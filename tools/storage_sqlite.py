@@ -5,10 +5,15 @@
 
 from hashlib import sha3_256
 from pathlib import Path
+import platform
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "verification"))
+from native_target import targets
+
 MODULE = "vendor/sqlite"
 SOURCE = ROOT / MODULE
 OUT = ROOT / "build/storage"
@@ -62,7 +67,9 @@ def build():
         # Require byte-for-byte agreement with the published amalgamation.
         if sha3_256((work / "sqlite3.c").read_bytes()).hexdigest() != AMALGAMATION:
             raise RuntimeError("unexpected SQLite amalgamation")
-        subprocess.run(["cc", "-O2", "-fPIC", "-DSQLITE_OMIT_LOAD_EXTENSION",
+        cpu, _ = targets(platform.machine())
+        print("SQLite host object flags", "-O3", *cpu, flush=True)
+        subprocess.run(["cc", "-O3", *cpu, "-fPIC", "-DSQLITE_OMIT_LOAD_EXTENSION",
                         "-c", "sqlite3.c", "-o", "sqlite3.o"], cwd=work, check=True)
         (work / "sqlite3.o").replace(OUT / "sqlite3.o")
         print(f"SQLite 3.55.0 {PIN}: {OUT / 'sqlite3.o'}")

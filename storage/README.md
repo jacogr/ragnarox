@@ -75,5 +75,9 @@ products stay under `build/storage/`. The upstream configure script
 runs out of tree with `--disable-tcl --disable-shared`. It can build the
 included Jim Tcl interpreter for source generation. The helper builds
 `sqlite3.c` and `sqlite3.h`, verifies the release and compiles with
-`-O2 -fPIC -DSQLITE_OMIT_LOAD_EXTENSION`. Dynamic extension loading is
+`-O3 -fPIC -DSQLITE_OMIT_LOAD_EXTENSION` and the
+[shared native flags](../verification/native_target.py). The object
+targets x86-64-v3 on x86-64 and Armv8.2-A with SHA3 on Linux ARM64,
+both with generic tuning. Darwin ARM64 uses compiler defaults. Host
+generators use the upstream build defaults. Dynamic extension loading is
 disabled. Keep the upstream defaults for threading and durability.
