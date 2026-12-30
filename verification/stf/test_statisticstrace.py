@@ -44,6 +44,18 @@ class Comparison(unittest.TestCase):
                 with self.subTest(index=index), self.assertRaises(ValueError):
                     stats.transition(lib, *args)
 
+    def test_validator_counts(self):
+        """Require six validators in each tiny epoch even if both inputs agree."""
+        valid = b"\x06" + bytes(36)
+        # Supply complete records to isolate the count check from truncation.
+        for n in (0, 3, 5, 7):
+            malformed = bytes([n]) + bytes(6 * n)
+            # Exercise each independently framed sequence.
+            for epochs in (valid + malformed, malformed + valid):
+                raw = epochs + bytes(17)
+                with self.subTest(epochs=epochs), self.assertRaises(ValueError):
+                    stats.compare(raw, raw)
+
     def test_partial(self):
         """Keep accumulation-only keys and suffixes separate from computed fields."""
         observed = stats.traces.natural(2**64 - 1) + bytes(7)

@@ -68,12 +68,12 @@ def split(raw):
         pos = end
         return value
 
-    # Tiny validator sequences have independent sizes across an epoch change.
+    # Both tiny epoch sequences require six validators, including after rotation.
     for _ in range(2):
         count = read()
         # Avoid a count outside the profile before walking the records.
-        if count > 6:
-            raise ValueError("oversized tiny validator sequence")
+        if count != 6:
+            raise ValueError("invalid tiny validator count")
         # Every validator has six natural counters.
         for _ in range(count * 6):
             read()
