@@ -1,0 +1,77 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-stf:services> {
+	%Services, %ServiceChange, %DataRead, @services.init, @services.snapshot, @services.merge,
+	@services.put, @services.delete, @services.storage, @services.account, @services.write,
+	@services.mark, @services.restore
+}
+
+&test "parallel invocations share only retained parent bytes and merge selected accounts" {
+	~parent: %Services = zeroinitializer
+	~changes: [4 x %ServiceChange]
+	~buf: [420 x i8]
+	~parent/changes = @slice.from(&addr(~changes[0]), 4)
+	~parent/arena = @slice.from(&addr(~buf[0]), 420)
+	~a: %ServiceAccount = zeroinitializer
+	~a/balance = 300
+	~a/code/bytes = &s"01234567890123456789012345678901"
+	~left: %ServiceId = zeroinitializer
+	~right: %ServiceId = zeroinitializer
+	~right/value = 1
+	&try @services.put(~parent, ~right, ~a)
+	&try @services.put(~parent, ~left, ~a)
+	~rows: [3 x %StateEntry]
+	%base = &try @services.snapshot(~parent, @slice.from(&addr(~rows[0]), 3))
+	&try icmp eq i64 %base/len, 2
+	&try icmp eq i8 ~rows[0]/key[1], 0
+	&try icmp eq i8 ~rows[1]/key[1], 1
+	~log: [3 x %ServiceChange]
+	~bytes: [108 x i8]
+	~child: %Services = @services.init(%base, @slice.from(&addr(~log[0]), 3), @slice.from(&addr(~bytes[0]), 108))
+	%checkpoint = @services.mark(~child)
+	~scratch: [5 x i8]
+	%work = @slice.from(&addr(~scratch[0]), 5)
+	~change: %DataRead
+	~change/present = true
+	~change/value = &s"abc"
+	%wrote = &try @services.write(~child, ~left, &s"k", ~change, %work)
+	&try %wrote
+	&try @services.delete(~child, ~right)
+	%prior = &try @services.account(~parent, ~left)
+	&try icmp eq i32 %prior/value/items, 0
+	~parent/arena/len = 317
+	&try !@services.merge(~parent, ~child, ~left)
+	&try icmp eq i64 ~parent/count, 2
+	~parent/arena/len = 420
+	&try @services.merge(~parent, ~child, ~left)
+	&try @services.restore(~child, %checkpoint)
+	~bytes[0] = 0
+	%payload = &try @services.storage(~parent, ~left, &s"k", %work)
+	&try %payload/present
+	&try icmp eq i8 %payload/value/data[0], 97
+	%unchanged = &try @services.account(~parent, ~right)
+	&try %unchanged/present
+	%original = &try @services.account(~child, ~left)
+	&try icmp eq i32 %original/value/items, 0
+	~output: [3 x %StateEntry]
+	&try(none) @services.snapshot(~parent, @slice.from(&addr(~output[0]), 2))
+	%all = &try @services.snapshot(~parent, @slice.from(&addr(~output[0]), 3))
+	&try icmp eq i64 %all/len, 3
+	&try @services.delete(~child, ~right)
+	%filtered = &try @services.snapshot(~child, @slice.from(&addr(~output[0]), 3))
+	&try icmp eq i64 %filtered/len, 1
+	&try icmp eq i8 ~output[0]/key[1], 0
+}
+
+&test "a repeated prior key cannot be silently overwritten during snapshot" {
+	~prior: [2 x %StateEntry] = zeroinitializer
+	~out: [2 x %StateEntry]
+	~view: %Services = zeroinitializer
+	~view/prior = @slice.from<&const %StateEntry>(&addr(~prior[0]), 2)
+	&try(none) @services.snapshot(~view, @slice.from(&addr(~out[0]), 2))
+}
