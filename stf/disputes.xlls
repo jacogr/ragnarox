@@ -1,0 +1,164 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 judgments.tex. Structural helpers only, not admission.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:dispute> { %Disputes, @disputes.ordered }
+&import <rx-types:report> { @report.wire.stage }
+
+%Judges = &struct {
+	slot: %TimeSlot, current: %Slice(%ValidatorKey), previous: %Slice(%ValidatorKey)
+}
+%Decision = &struct { target: %Bytes, good: i1, bad: i1 }
+%Decisions = &struct { count: i64, items: [16 x %Decision] }
+
+; Find an exact key in a valid C(5) set of complete 32-byte elements.
+define private i1 @contains(%Bytes %set, %Bytes %target) {
+	~i: i64 = 0
+	; Bound each view even for caller-supplied state.
+	&while icmp uge i64 &(sub i64 %set/len, ~i), 32 {
+		%key = @slice.from<&const i8>(&addr(%set/data[~i]), 32)
+		; An exact match establishes membership.
+		&if @str.equal(%key, %target) { &ret true }
+		~i = add i64 ~i, 32
+	}
+	&ret false
+}
+
+; Select from the prior state slot, including at the first slot of a new epoch.
+define private ?%Slice(%ValidatorKey) @judges.for(%Config %cfg, %Judges %judges, i64 %epoch) {
+	; Never divide by an unconfigured epoch length.
+	&if icmp eq i32 %cfg/epoch, 0 { &ret(none) }
+	%now = zext i32 &(udiv i32 %judges/slot/value, %cfg/epoch) to i64
+	; The current epoch uses the active set.
+	&if icmp eq i64 %epoch, %now { &ret %judges/current }
+	; Epoch zero has no predecessor.
+	&if icmp eq i64 %now, 0 { &ret(none) }
+	; No older or future epoch may supply votes.
+	&if icmp ne i64 %epoch, &(sub i64 %now, 1) { &ret(none) }
+	&ret %judges/previous
+}
+
+; Read the little-endian judge index from one complete ordered vote.
+define private i64 @judge.index(%Bytes %votes, i64 %offset) {
+	%lo = zext i8 %votes/data[&(add i64 %offset, 1)] to i64
+	%hi = zext i8 %votes/data[&(add i64 %offset, 2)] to i64
+	&ret or i64 %lo, &(shl i64 %hi, 8)
+}
+
+; Classify fresh quorum statements without authorizing any state change.
+define ?%Decisions @disputes.classify(%Config %cfg, %Judges %judges, %Judgements %prior, %Disputes %xt) {
+	; The codec checks widths, flags, limits and all four order constraints.
+	&if !@disputes.ordered(%cfg, %xt) { &ret(none) }
+	~out: %Decisions = zeroinitializer
+	~out/count = %xt/verdicts/len
+	~i: i64 = 0
+	; Each verdict chooses its own validator set and exact quorum.
+	&while icmp ult i64 ~i, ~out/count {
+		%target = %xt/verdicts/data[~i]/target/bytes
+		; No prior verdict can be superseded, regardless of class.
+		&if @contains(%prior/good, %target) { &ret(none) }
+		; Bad reports remain final.
+		&if @contains(%prior/bad, %target) { &ret(none) }
+		; Wonky reports also preclude a second verdict.
+		&if @contains(%prior/wonky, %target) { &ret(none) }
+		%keys = &try @judges.for(%cfg, %judges, %xt/verdicts/data[~i]/epoch)
+		; The selected set must have a profile-valid size.
+		&if !@config.validators(%cfg, %keys/len) { &ret(none) }
+		%third = udiv i64 %keys/len, 3
+		%quorum = add i64 &(mul i64 %third, 2), 1
+		%votes = %xt/verdicts/data[~i]/votes
+		; A structurally possible quorum may not match this epoch.
+		&if icmp ne i64 %votes/len, &(mul i64 %quorum, 67) { &ret(none) }
+		~yes: i64 = 0
+		~offset: i64 = 0
+		; Ordered indices still need an upper bound and a complete key.
+		&while icmp ult i64 ~offset, %votes/len {
+			%index = @judge.index(%votes, ~offset)
+			; Never index a validator beyond the selected epoch.
+			&if icmp uge i64 %index, %keys/len { &ret(none) }
+			; The selected judge must have an Ed25519 public key.
+			&if icmp ne i64 %keys/data[%index]/ed/bytes/len, 32 { &ret(none) }
+			~yes = add i64 ~yes, &(zext i8 %votes/data[~offset] to i64)
+			~offset = add i64 ~offset, 67
+		}
+		%good = icmp eq i64 ~yes, %quorum
+		%bad = icmp eq i64 ~yes, 0
+		; Only exactly one third positive can be wonky.
+		&if !&(or i1 %good, %bad) {
+			; Reject every remaining mixed split.
+			&if icmp ne i64 ~yes, %third { &ret(none) }
+		}
+		~out/items[~i]/target = %target
+		~out/items[~i]/good = %good
+		~out/items[~i]/bad = %bad
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Compute the post-judgment core positions using only this block's decisions.
+define ?%Slice(%Assignment) @disputes.assignments(%Config %cfg, %Slice(%Assignment) %prior,
+		&const %Decisions ~decisions, %Slice(%Assignment) %slots, %Slice(i8) %scratch) {
+	; One descriptor per core, including every absent assignment.
+	&if icmp ne i64 %prior/len, &(zext i32 %cfg/cores to i64) { &ret(none) }
+	; The full profile bounds the local eviction flags.
+	&if icmp ugt i64 %prior/len, 341 { &ret(none) }
+	; Caller-created decision arrays have fixed storage.
+	&if icmp ugt i64 ~decisions/count, 16 { &ret(none) }
+	%out = &try @slice.sub(%slots, 0, %prior/len)
+	~clear: [341 x i1] = zeroinitializer
+	~i: i64 = 0
+	~negative: i1 = false
+	; No report encoding is needed without a nonpositive judgment.
+	&while icmp ult i64 ~i, ~decisions/count {
+		; Only classifications with complete hashes can be consumed.
+		&if icmp ne i64 ~decisions/items[~i]/target/len, 32 { &ret(none) }
+		; Good and bad are mutually exclusive.
+		&if and i1 ~decisions/items[~i]/good, ~decisions/items[~i]/bad { &ret(none) }
+		; Wonky has both flags clear.
+		&if !~decisions/items[~i]/good { ~negative = true }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Finish every fallible encoding before touching the destination.
+	&while icmp ult i64 ~i, %prior/len {
+		; Only occupied positions have a work-report to hash.
+		&if and i1 ~negative, %prior/data[~i]/present {
+			~w: %Writer = @writer.from(%scratch)
+			; Hash only the wire report, excluding guarantee and assignment fields.
+			&if !@report.wire.stage(~w, %cfg, %prior/data[~i]/guarantee/report) { &ret(none) }
+			~digest: [32 x i8]
+			@blake2b.256(@slice.from<&const i8>(%scratch/data, ~w/pos), ~digest)
+			%hash = @slice.from<&const i8>(&addr(~digest[0]), 32)
+			~j: i64 = 0
+			; Positive judgments leave matching assignments in place.
+			&while icmp ult i64 ~j, ~decisions/count {
+				; Both bad and wonky verdicts cancel the matching assignment.
+				&if @str.equal(%hash, ~decisions/items[~j]/target) {
+					~clear[~i] = xor i1 ~decisions/items[~j]/good, true
+					&break
+				}
+				~j = add i64 ~j, 1
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Copy retained descriptors and erase the entirety of each cleared slot.
+	&while icmp ult i64 ~i, %prior/len {
+		%out/data[~i] = %prior/data[~i]
+		; Do not retain borrowed report views on an absent core.
+		&if ~clear[~i] { %out/data[~i] = zeroinitializer }
+		~i = add i64 ~i, 1
+	}
+	&ret %out
+}

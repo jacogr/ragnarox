@@ -1,0 +1,116 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-types:statework> { %Assignment, @state.assignments.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:dispute> { %Verdict, %Disputes }
+&import <rx-stf:disputes> { %Judges, %Decisions, @disputes.classify, @disputes.assignments }
+
+&test "prior epoch selection fixes the quorum and permitted vote splits" {
+	~keys: [9 x %ValidatorKey] = zeroinitializer
+	~hash: [32 x i8] = zeroinitializer
+	%bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~votes: [469 x i8] = zeroinitializer
+	~i: i64 = 0
+	; Seven consecutive indices are a quorum for nine validators.
+	&while icmp ult i64 ~i, 7 {
+		~keys[~i]/ed/bytes = %bytes
+		%offset = add i64 &(mul i64 ~i, 67), 1
+		~votes[%offset] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	~judges: %Judges = zeroinitializer
+	~judges/current = @slice.from(&addr(~keys[0]), 9)
+	~judges/previous = @slice.from(&addr(~keys[0]), 6)
+	~judges/slot/value = 1200
+	~prior: %Judgements = zeroinitializer
+	~v: %Verdict = zeroinitializer
+	~v/target/bytes = %bytes
+	~v/epoch = 2
+	~v/votes = @slice.from<&const i8>(&addr(~votes[0]), 469)
+	~xt: %Disputes = zeroinitializer
+	~xt/verdicts = @slice.from(&addr(~v), 1)
+	%cfg = @config.full()
+	~bad: %Decisions = &try @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	&try ~bad/items[0]/bad
+	~v/epoch = 1
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	~v/votes/len = 335
+	~votes[0] = 1
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	~votes[67] = 1
+	~wonky: %Decisions = &try @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	&try !~wonky/items[0]/bad
+	&try !~wonky/items[0]/good
+	~votes[134] = 1
+	~votes[201] = 1
+	~votes[268] = 1
+	~good: %Decisions = &try @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	&try ~good/items[0]/good
+	~votes[269] = 6
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	~votes[269] = 3
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	~votes[269] = 4
+	~prior/wonky = %bytes
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	~prior = zeroinitializer
+	~v/epoch = 0
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+	~judges/slot/value = 0
+	~v/epoch = 4294967295
+	&try(none) @disputes.classify(%cfg, ~judges, ~prior, ~xt)
+}
+
+&test "only new nonpositive report hashes clear an occupied core" {
+	; One present guarantee with a 393-byte report followed by one absent core.
+	~data: [536 x i8] = zeroinitializer
+	~data[0] = 1
+	~data[69] = 6
+	~data[310] = 1
+	~data[311] = 7
+	~data[394] = 42
+	~data[398] = 2
+	~data[465] = 1
+	~data[531] = 43
+	~slots: [2 x %Assignment]
+	~digest: %WorkDigest
+	%space = @slice.from(&addr(~slots[0]), 2)
+	%pool = @slice.from(&addr(~digest), 1)
+	%tiny = @config.tiny()
+	%wire = @slice.from<&const i8>(&addr(~data[0]), 536)
+	~r: %Reader = @reader.from(%wire)
+	%prior = &try @state.assignments.read(~r, %tiny, %space, %pool)
+	~next: [2 x %Assignment] = zeroinitializer
+	~next[1]/present = true
+	%out = @slice.from(&addr(~next[0]), 2)
+	~work: [393 x i8]
+	%buf = @slice.from(&addr(~work[0]), 393)
+	~d: %Decisions = zeroinitializer
+	~d/count = 1
+	; Independent hashlib BLAKE2b-256 over exactly the report bytes at [1,394).
+	~d/items[0]/target = &s"\64\C5\D7\88\00\79\D4\39\3D\7C\DE\FC\B9\E6\F9\59\7D\DC\66\7C\3A\34\45\A2\A4\42\E7\2F\67\79\64\D0"
+	&try(none) @disputes.assignments(%tiny, %prior, ~d, %out, @slice.from(&addr(~work[0]), 392))
+	&try ~next[1]/present
+	%wonky = &try @disputes.assignments(%tiny, %prior, ~d, %out, %buf)
+	&try !%wonky/data[0]/present
+	&try !%wonky/data[1]/present
+	~d/items[0]/bad = true
+	%bad = &try @disputes.assignments(%tiny, %prior, ~d, %out, %buf)
+	&try !%bad/data[0]/present
+	~d/items[0]/bad = false
+	~d/items[0]/good = true
+	%good = &try @disputes.assignments(%tiny, %prior, ~d, %out, %buf)
+	&try %good/data[0]/present
+	&try icmp eq i32 ~next[0]/timestamp/value, 43
+	~d/items[0]/good = false
+	~d/items[0]/target = @slice.from<&const i8>(&addr(~data[1]), 32)
+	%other = &try @disputes.assignments(%tiny, %prior, ~d, %out, %buf)
+	&try %other/data[0]/present
+	&try %prior/data[0]/present
+}
