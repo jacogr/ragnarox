@@ -13,13 +13,45 @@
 &import <rx-types:stateauth> { %AuthPool }
 &import <rx-types:statework> { %Assignment, %ReadySlot }
 &import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-stf:refinedata> { %Segment }
 &import <rx-stf:services> { %ServiceChange, @services.init, @services.put }
 &import <rx-stf:reportcontext> { %ReportAncestor, %ReportAccount }
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
 &import <rx-pvm:memory> { %Page }
-&import <rx-work:distribution> { %ShardPair }
+&import <rx-work:distribution> { %ShardPair, %AuditProof, %SegmentProof }
+&import <rx-guarantee:handoff> { @guarantee.peer, @guarantee.audit, @guarantee.chunk }
 &import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty }
-&import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, @guarantee.prepare }
+&import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, %GuaranteeCandidate, @guarantee.prepare }
+
+&import <rx-guarantee:attest> { %SignatureBytes, %Attestation, %SignedGuarantee, @guarantee.sign, @guarantee.collect }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-stf:reports> { %ReportResult, @reports.apply }
+
+; Return an independently generated test signature for the known payload.
+define private i1 @fixture.sign(ptr %ctx, i64 %index, %Bytes %message, &ref %SignatureBytes ~signature) {
+	&try icmp eq i64 %index, 1
+	&try @str.equal(%message, &s"\6A\61\6D\5F\67\75\61\72\61\6E\74\65\65\73\56\55\A2\5F\A5\AB\A4\D1\96\29\A1\6A\62\2A\5C\AE\CC\68\9E\34\DA\4E\F5\52\62\00\4D\C8\E9\B8\A5")
+	~sig: %Bytes = &s"\AA\55\58\95\AD\CD\DB\BA\6C\BE\42\D4\AE\B3\6D\62\A5\D3\19\76\E9\EA\9F\4A\84\D4\11\82\60\9A\39\4F\5B\98\C0\8B\AD\32\4F\3C\0A\98\57\B8\60\31\C9\F7\E3\53\61\C4\9E\19\01\42\92\56\0D\58\81\A5\17\0D"
+	~j: i64 = 0
+	; Copy the synthetic Ed25519 signature into caller storage.
+	&while icmp ult i64 ~j, 64 {
+		~signature[~j] = ~sig/data[~j]
+		~j = add i64 ~j, 1
+	}
+	&ret true
+}
+
+; Simulate a signer returning a malformed signature.
+define private i1 @fixture.wrong(ptr %ctx, i64 %index, %Bytes %message, &ref %SignatureBytes ~signature) {
+	~signature = zeroinitializer
+	&ret true
+}
+
+; An unavailable signer never yields an accepted signature.
+define private i1 @fixture.offline(ptr %ctx, i64 %index, %Bytes %message, &ref %SignatureBytes ~signature) {
+	&ret false
+}
 
 &test "head preflight and historical authorization precede release of the signing payload" {
 	; Both invocations return their exact input arguments.
@@ -65,6 +97,9 @@
 		~keys[~i]/metadata = @slice.from<&const i8>(%p, 128)
 		~i = add i64 ~i, 1
 	}
+	~keys[1]/ed/bytes = &s"\81\39\77\0E\A8\7D\17\5F\56\A3\54\66\C3\4C\7E\CC\CB\8D\8A\91\B4\EE\37\A2\5D\F6\0F\5B\8F\C9\B3\94"
+	~keys[2]/ed/bytes = &s"\ED\49\28\C6\28\D1\C2\C6\EA\E9\03\38\90\59\95\61\29\59\27\3A\5C\63\F9\36\36\C1\46\14\AC\87\37\D1"
+	~keys[5]/ed/bytes = &s"\8A\87\5F\FF\1E\B3\84\51\57\7A\CD\5A\FE\E4\05\45\65\68\DD\7C\89\E0\90\86\3A\05\57\BC\7A\F4\9F\17"
 	~head/epoch/active = @slice.from(&addr(~keys[0]), 6)
 	~d: %GuaranteeDuty = zeroinitializer
 	~d/head = ~head/hash
@@ -158,18 +193,107 @@
 	~s/offline/report = @slice.from(&addr(~report[0]), 1)
 	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
 	~s/offline/report/len = 512
-	%candidate = &try @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
-	&try icmp eq i64 %candidate/message/len, 45
-	&try @str.equal(&(&try @slice.sub(%candidate/message, 0, 13)), &s"jam_guarantee")
+	~candidate: %GuaranteeCandidate = &try @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i64 ~candidate/message/len, 45
+	&try @str.equal(&(&try @slice.sub(~candidate/message, 0, 13)), &s"jam_guarantee")
 	; Independent hashlib.blake2b-256 digest of the 431 encoded report bytes.
-	&try icmp eq i64 %candidate/made/wire/len, 431
-	%digest = &try @slice.sub(%candidate/message, 13, 32)
+	&try icmp eq i64 ~candidate/made/wire/len, 431
+	%digest = &try @slice.sub(~candidate/message, 13, 32)
 	&try @str.equal(%digest, &s"\73\56\55\A2\5F\A5\AB\A4\D1\96\29\A1\6A\62\2A\5C\AE\CC\68\9E\34\DA\4E\F5\52\62\00\4D\C8\E9\B8\A5")
-	&try icmp eq i64 %candidate/made/distribution/spec/shards, 6
+	&try icmp eq i64 ~candidate/made/distribution/spec/shards, 6
+	; The original package is routable to both peers, even before signing.
+	%package = &try @guarantee.peer(~candidate, 2)
+	&try @str.equal(%package, ~input/wire)
+	&try @str.equal(~candidate/bundle, ~input/wire)
+	&try icmp eq i64 ~candidate/exports/len, 0
+	&try(none) @guarantee.peer(~candidate, 1)
+	&try(none) @guarantee.peer(~candidate, 3)
+	~proof: %AuditProof
+	%shard = &try @guarantee.audit(~candidate, 3, ~proof)
+	&try icmp eq i64 %shard/chunk/index, 3
+	&try(none) @guarantee.audit(~candidate, 6, ~proof)
+	~row: %SegmentProof
+	&try(none) @guarantee.chunk(~candidate, 3, 0, ~s/offline/distribution/views, ~row)
+	~votes: [3 x %Attestation]
+	~signature: %SignatureBytes
+	; Reject both an incorrect signature and a signer refusal.
+	&try(none) @guarantee.sign(~head, ~candidate, @fixture.wrong, null, ~signature)
+	&try(none) @guarantee.sign(~head, ~candidate, @fixture.offline, null, ~signature)
+	~votes[1] = &try @guarantee.sign(~head, ~candidate, @fixture.sign, null, ~signature)
+	~votes[0] = ~votes[1]
+	~votes[0]/credential/validator = 5
+	~votes[0]/credential/signature/bytes = &s"\EA\D7\6A\99\63\DF\7A\49\D3\2E\FB\A4\D3\BE\08\D3\31\A0\1C\57\13\8D\B8\A7\D7\EB\10\5E\9D\E1\B3\A5\DF\69\18\B8\D1\C6\BB\3A\74\7A\63\F9\FC\DE\91\37\67\FD\F5\5E\49\8C\C9\F2\82\B4\84\B0\1C\3B\9F\0B"
+	~votes[2] = ~votes[1]
+	~votes[2]/credential/validator = 2
+	~votes[2]/credential/signature/bytes = &s"\68\60\7A\4C\65\2E\87\37\85\1D\F4\F1\B4\D3\86\A3\9F\67\A8\45\9F\9F\A7\CD\EA\00\8C\71\5B\AF\20\5C\69\55\DB\87\43\75\68\84\2B\5B\99\89\90\E6\5A\98\5F\25\F7\0A\BA\03\A0\32\3F\84\82\7F\76\02\19\06"
+	~dst: [700 x i8]
+	%space = @slice.from(&addr(~dst[0]), 700)
+	~digests: [1 x %WorkDigest]
+	%slots = @slice.from(&addr(~digests[0]), 1)
+	%two = @slice.from<&const %Attestation>(&addr(~votes[0]), 2)
+	%three = @slice.from<&const %Attestation>(&addr(~votes[0]), 3)
+	; Short destination and insufficient credentials never publish a guarantee.
+	&try(none) @guarantee.collect(~head, ~candidate, %two, &(@slice.from(&addr(~dst[0]), 567)), %slots)
+	&try(none) @guarantee.collect(~head, ~candidate, &(@slice.from<&const %Attestation>(&addr(~votes[0]), 1)), %space, %slots)
+	~signed: %SignedGuarantee = &try @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	&try icmp eq i64 ~signed/item/count, 2
+	&try icmp eq i64 ~signed/item/credentials[0]/validator, ~d/validator
+	~assigned: [2 x %Assignment]
+	~signers: [3 x %Ed25519Key]
+	~result: %ReportResult
+	~result/assignments = @slice.from(&addr(~assigned[0]), 2)
+	~result/reporters = @slice.from(&addr(~signers[0]), 3)
+	~scratch: [512 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 512)
+	%itemsIn = @slice.from(&addr(~signed/item), 1)
+	%pair = &try @reports.apply(~head/config, ~head/epoch, ~head/offenders, ~head/context, ~head/context/prior, %itemsIn, %buf, ~result)
+	&try icmp eq i64 %pair/reporters/len, 2
+	~signed = &try @guarantee.collect(~head, ~candidate, %three, %space, %slots)
+	%all = &try @reports.apply(~head/config, ~head/epoch, ~head/offenders, ~head/context, ~head/context/prior, %itemsIn, %buf, ~result)
+	&try icmp eq i64 %all/reporters/len, 3
+	&try %all/assignments/data[1]/present
+	; Reject a stale session, mixed message and credential substitution.
+	~head/hash/bytes = %zero
+	&try(none) @guarantee.sign(~head, ~candidate, @fixture.sign, null, ~signature)
+	&try(none) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	~head/hash = ~d/head
+	~votes[0]/head/bytes = %zero
+	&try(none) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	~votes[0]/head = ~d/head
+	~votes[0]/slot/value = 4
+	&try(none) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	~votes[0]/slot/value = 5
+	~votes[0]/message = %zero
+	&try(none) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	~votes[0]/message = ~candidate/message
+	~votes[0]/credential/signature = ~votes[1]/credential/signature
+	&try(none) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	~votes[0] = ~votes[1]
+	&try(none) @guarantee.collect(~head, ~candidate, %two, %space, %slots)
+	; A failed item's zero export and its proof page both travel to validator three.
+	~wire[260] = 1
+	~exports: [1 x %Segment]
+	~rows: [16416 x i8]
+	~views: [2 x %Bytes]
+	~s/offline/outputs/segments = @slice.from(&addr(~exports[0]), 1)
+	~s/offline/distribution/segments = @slice.from(&addr(~rows[0]), 16416)
+	~s/offline/distribution/views = @slice.from(&addr(~views[0]), 2)
+	~candidate = &try @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	&try icmp eq i64 ~candidate/exports/len, 1
+	&try icmp eq i8 ~candidate/exports/data[0]/bytes[0], 0
+	%dataShard = &try @guarantee.chunk(~candidate, 3, 0, ~s/offline/distribution/views, ~row)
+	&try icmp eq i64 %dataShard/chunk/index, 3
+	&try icmp eq i64 %dataShard/chunk/data/len, 1368
+	%page = &try @guarantee.chunk(~candidate, 3, 1, ~s/offline/distribution/views, ~row)
+	&try icmp eq i64 %page/chunk/index, 3
+	&try(none) @guarantee.chunk(~candidate, 3, 2, ~s/offline/distribution/views, ~row)
 	; A changed pool or occupied core invalidates the previously usable proposal.
 	~pools[1]/hashes = %zero
 	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
 	~pools[1]/hashes = @slice.from<&const i8>(&addr(~auth[0]), 32)
 	~prior[1]/present = true
 	&try(none) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+	~prior[1]/present = false
+	~head/epoch/slot/value = 6
+	&try(none) @guarantee.sign(~head, ~candidate, @fixture.sign, null, ~signature)
 }
