@@ -59,3 +59,22 @@ Provide disjoint staging space for 64 bytes per pending validator plus
 and this storage. Keep those live and unchanged. Discard staging bytes on
 failure. `@safrole.markers` compares the derived fields with the unsigned
 header including absent markers. Neither helper authenticates the seal.
+
+## Ticket admission
+
+Use `@safrole.window` before verifying the batch. The tail permits only
+an empty batch. Pass verified ticket identifiers to `@safrole.accumulate`
+with the posterior pending count and separate storage for up to one epoch
+of ticket descriptors. Keep the identifier bytes live through serialization.
+
+Gray Paper v0.8.1 bounds the attempt by
+`attempt < ceil(2 × epoch / posterior pending count)`.
+The tiny README's static value of three would exclude a valid attempt
+of three at six validators. With six validators in full the last valid
+attempt is 199. A resize changes the bound immediately.
+
+Both sequences must be strictly ordered by identifier. Every submission
+must be disjoint from the prior accumulator, even when the epoch changes.
+The new competition starts empty on a reset. Otherwise the best epoch's
+worth of identifiers survive the sorted merge. Reject the entire batch
+if any new ticket would be dropped.

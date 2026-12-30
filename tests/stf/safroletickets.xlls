@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-stf:safrolekeys> { %Phases }
+&import <rx-stf:safroletickets> { @safrole.window, @safrole.accumulate }
+
+&test "posterior rank controls usefulness but disjointness includes discarded history" {
+	%cfg = @config.tiny()
+	~prior: [12 x %Ticket] = zeroinitializer
+	~tickets: [2 x %Ticket] = zeroinitializer
+	~old: [12 x [32 x i8]] = zeroinitializer
+	~new: [2 x [32 x i8]] = zeroinitializer
+	~slots: [12 x %Ticket] = zeroinitializer
+	~phases: %Phases = zeroinitializer
+	~i: i64 = 0
+	; Twelve even scores leave odd positions for new submissions.
+	&while icmp ult i64 ~i, 12 {
+		~old[~i][0] = trunc i64 &(mul i64 ~i, 2) to i8
+		~prior[~i]/id/bytes = @slice.from<&const i8>(&addr(~old[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	~tickets[0]/id/bytes = @slice.from<&const i8>(&addr(~new[0][0]), 32)
+	~tickets[0]/entry = 3
+	~tickets[1]/id/bytes = @slice.from<&const i8>(&addr(~new[1][0]), 32)
+	~new[0][0] = 1
+	~new[1][0] = 21
+	%src = @slice.from(&addr(~prior[0]), 12)
+	%batch = @slice.from(&addr(~tickets[0]), 2)
+	%dst = @slice.from(&addr(~slots[0]), 12)
+	~slots[0]/entry = 45
+	; The second new score would be thirteenth even though it beats the prior worst.
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	~new[1][0] = 1
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	~new[1][0] = 0
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	~new[1][0] = 19
+	~tickets[0]/entry = 4
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	~tickets[0]/entry = 3
+	%short = @slice.from(&addr(~slots[0]), 11)
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %short)
+	&try icmp eq i8 ~slots[0]/entry, 45
+	%all = &try @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	&try icmp eq i64 %all/len, 12
+	&try icmp eq i8 %all/data[1]/entry, 3
+	&try icmp eq i8 %all/data[11]/id/bytes/data[0], 19
+	~phases/changed = true
+	~new[1][0] = 22
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	~new[1][0] = 23
+	%reset = &try @safrole.accumulate(%cfg, ~phases, 6, %src, %batch, %dst)
+	&try icmp eq i64 %reset/len, 2
+	&try icmp eq i8 %reset/data[1]/id/bytes/data[0], 23
+}
+
+&test "entry bounds follow pending size independently of profile contest capacity" {
+	~phases: %Phases = zeroinitializer
+	~phases/current = 499
+	%cfg = @config.full()
+	&try @safrole.window(%cfg, ~phases, 16)
+	&try !@safrole.window(%cfg, ~phases, 17)
+	~ticket: %Ticket = zeroinitializer
+	~score: [32 x i8] = zeroinitializer
+	~ticket/id/bytes = @slice.from<&const i8>(&addr(~score[0]), 32)
+	~ticket/entry = 199
+	~slot: %Ticket = zeroinitializer
+	%empty = @slice.from(&addr(~ticket), 0)
+	%batch = @slice.from(&addr(~ticket), 1)
+	%dst = @slice.from(&addr(~slot), 1)
+	%ok = &try @safrole.accumulate(%cfg, ~phases, 6, %empty, %batch, %dst)
+	&try icmp eq i8 %ok/data[0]/entry, 199
+	&try(none) @safrole.accumulate(%cfg, ~phases, 1023, %empty, %batch, %dst)
+	~ticket/entry = 200
+	&try(none) @safrole.accumulate(%cfg, ~phases, 6, %empty, %batch, %dst)
+	~phases/current = 500
+	&try @safrole.window(%cfg, ~phases, 0)
+	&try !@safrole.window(%cfg, ~phases, 1)
+	~phases/current = 10
+	&try !@safrole.window(@config.tiny(), ~phases, 1)
+}
