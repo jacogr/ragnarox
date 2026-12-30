@@ -110,3 +110,46 @@ counts in every round. Tables show median microseconds per verification
 and median within-round Ragnaröx / reference time ratios. Below one
 means lower Ragnaröx latency. Shared runner load can move both times
 and ratios. These reports do not impose a speed threshold.
+
+## Manual x86-64 vector trial
+
+[Trial Ed25519 vector](../../.github/workflows/trial-ed25519.yml) runs only
+by manual dispatch on master. It accepts no inputs. One native Linux
+x86-64 job tests two configurations at the same SHA. Both use the normal
+x86-64-v3 settings. Only the candidate adds `-Ded25519_vector` through
+[vector-xllc](vector-xllc). Normal builds and the published three-way
+benchmark retain the scalar path.
+
+To reproduce on native Linux x86-64 with LLVM 21, the normal build
+dependencies, pkg-config, OpenSSL 3 and stable Rust, run from the root.
+
+```sh
+export LLVM_BIN=/usr/lib/llvm-21/bin RUSTUP_TOOLCHAIN=stable
+PYTHONPATH=verification/crypto python3 -B -m unittest test_bench_ed25519 test_vector_trial
+make check
+make check XLLC="$PWD/verification/crypto/vector-xllc"
+python3 -B verification/crypto/vector_trial.py
+```
+
+The trial reuses one authenticated input set and builds the existing
+runner in separate fresh directories. It checks matching build metadata,
+identical OpenSSL shim bytes, distinct native objects and vector code
+generation. Both configurations must pass the locked O0 and O3
+conformance suite before timing starts. Each runner also validates all
+three implementations on every valid row before its own measurements.
+
+Pin both runners to the first allowed logical CPU. With S for scalar
+and V for vector, the order S V V S V S S V gives four adjacent pairs
+and balances which build runs first. Every execution retains the normal
+warmup and 12 rounds. The stock OpenSSL and optimized locked Zebra
+implementations are identical across configurations.
+
+The artifact under `build/verification/crypto/trial/` includes disassembly,
+a Markdown summary and JSON with CPU metadata, flags, conformance output
+and all raw measurements. For each workload, report the median of four
+run medians in µs per call. Within each pair, match the same rounds and
+orders and take the median vector-run time divided by scalar-run time
+for each implementation. The summary gives all four Ragnaröx pair ratios
+and their median. The same calculation for each reference measures
+host drift. Compare the absolute times and control drift before drawing
+conclusions. This trial never changes the default automatically.
