@@ -48,7 +48,23 @@ Choose the profile explicitly. The fields below are unsigned 32-bit counts.
 | [Full, Gray Paper v0.8.1 definitions](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/definitions.tex#L261-L272) | 341 | 600 | 16 |
 | [Tiny, v0.8.1 fixture parameters](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/README.md#tiny) | 2 | 12 | 3 |
 
-Tiny borrows only those three test parameters from the v0.8.1 fixtures.
+The remaining three fields are unsigned 64-bit gas ceilings per incoming
+work report. Use the constructors above when building a profile. Code
+that constructs a raw `%Config` must initialize these appended fields.
+
+| Profile | `reportAuthGas` | `reportRefineGas` | `reportAccGas` |
+| --- | ---: | ---: | ---: |
+| [Full, Gray Paper v0.8.1 definitions](../vendor/graypaper/text/definitions.tex) | 235,000,000 | 23,500,000,000 | 47,000,000 |
+| [Tiny, pinned Reports fixtures](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd/stf/reports/tiny) | 50,000,000 | 1,000,000,000 | 10,000,000 |
+
+The tiny README specifies the refinement ceiling. The tiny authorization
+and accumulation ceilings are inferred from accepted and rejected fixture
+pairs. `big_bundle_high_auth_gas` accepts 50,000,000 and `too_high_auth_gas`
+rejects 50,000,001. `high_work_report_gas` accepts a report with 10,000,000
+and `too_high_work_report_gas` rejects one with 10,000,029. The tiny
+20,000,000 block budget covers two cores. These fixture parameters are
+separate from the full Gray Paper constants.
+
 Both profiles apply [v0.8.1 Safrole](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L299-L319).
 The [validator count rule](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L94-L102)
 allows multiples of three from 6 through three times the core count.
@@ -271,7 +287,8 @@ For structural interoperability, use `@report.wire.read` and
 `@report.wire.write` with the same arguments. These share the codec
 and enforce canonical encodings, field widths and ceilings, storage,
 ordered keys, the combined dependency bound and valid profile shard
-counts. They skip the core range and aggregate digest checks.
+counts. They retain the full individual field ceilings and skip the
+profile-specific report gas, core range and aggregate digest checks.
 `@report.wire.stage` is the corresponding disposable writer operation.
 The standalone conformance reports encode 69 segments but their digests
 export zero. Both name core 3, outside tiny's two cores. The wire methods

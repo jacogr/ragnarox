@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <rx-types:report> { %WorkReport, @report.read, @report.write, @report.wire.read, @report.wire.write }
-&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:config> { %Config, @config.full, @config.tiny }
 &import <rx-types:digest> { %WorkDigest }
 &import <lib:reader> { %Reader, @reader.from }
 &import <lib:writer> { %Writer, @writer.from }
@@ -112,7 +112,7 @@
 	~scratch: [512 x i8] = zeroinitializer
 	%tmp = @slice.from(&addr(~scratch[0]), 512)
 	~w: %Writer = @writer.from(&(@slice.from(&addr(~dst[0]), 512)))
-	~digests[0]/limit = 47000000
+	~digests[0]/limit = 10000000
 	~digests[1]/limit = 1
 	&try !@report.write(~w, %tiny, %report, %tmp)
 	~digests[1]/limit = 0
@@ -211,4 +211,71 @@
 	~r/pos = 0
 	&try(none) @report.wire.read(~r, %tiny, %slots)
 	&try icmp eq i64 ~r/pos, 0
+}
+
+; Keep both digest terms within wire bounds so each failing sum exercises
+; the report limit. Use independent expected values for each profile.
+define private i1 @gas.boundaries(%Config %cfg, i64 %auth, i64 %refine, i64 %acc) {
+	~src: [476 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[309] = 2
+	~r: %Reader = @reader.from(@slice.from<&const i8>(&addr(~src[0]), 476))
+	~digests: [2 x %WorkDigest] = zeroinitializer
+	%slots = @slice.from(&addr(~digests[0]), 2)
+	~report: %WorkReport = &try(success) @report.read(~r, %cfg, %slots)
+	~dst: [512 x i8] = zeroinitializer
+	~dst[0] = 42
+	~scratch: [512 x i8]
+	%tmp = @slice.from(&addr(~scratch[0]), 512)
+	~w: %Writer = @writer.from(@slice.from(&addr(~dst[0]), 512))
+	~report/gas = add i64 %auth, 1
+	&try !@report.write(~w, %cfg, ~report, %tmp)
+	~report/gas = %auth
+	~digests[0]/used = sub i64 %refine, 1
+	~digests[1]/used = 2
+	&try !@report.write(~w, %cfg, ~report, %tmp)
+	~digests[1]/used = 1
+	~digests[0]/limit = sub i64 %acc, 1
+	~digests[1]/limit = 2
+	&try !@report.write(~w, %cfg, ~report, %tmp)
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~dst[0], 42
+	~digests[1]/limit = 1
+	&try @report.write(~w, %cfg, ~report, %tmp)
+	~r = @reader.from(@slice.from<&const i8>(&addr(~dst[0]), ~w/pos))
+	%checked = &try(success) @report.read(~r, %cfg, %slots)
+	&try icmp eq i64 ~r/pos, ~w/pos
+	&try icmp eq i64 %checked/gas, %auth
+	&try icmp eq i64 &(add i64 ~digests[0]/used, ~digests[1]/used), %refine
+	&ret icmp eq i64 &(add i64 ~digests[0]/limit, ~digests[1]/limit), %acc
+}
+
+&test "checked report gas ceilings are inclusive for tiny and full" {
+	&try @gas.boundaries(@config.tiny(), 50000000, 1000000000, 10000000)
+	&try @gas.boundaries(@config.full(), 235000000, 23500000000, 47000000)
+}
+
+&test "wire report gas survives tiny admission rejection and full decoding" {
+	~src: [393 x i8] = zeroinitializer
+	~src[68] = 6
+	~src[309] = 1
+	~r: %Reader = @reader.from(@slice.from<&const i8>(&addr(~src[0]), 393))
+	~digest: [1 x %WorkDigest]
+	%slots = @slice.from(&addr(~digest[0]), 1)
+	%tiny = @config.tiny()
+	~report: %WorkReport = &try @report.read(~r, %tiny, %slots)
+	~report/gas = 50000001
+	~dst: [512 x i8]
+	~scratch: [512 x i8]
+	~w: %Writer = @writer.from(@slice.from(&addr(~dst[0]), 512))
+	&try @report.wire.write(~w, %tiny, ~report, @slice.from(&addr(~scratch[0]), 512))
+	~r = @reader.from(@slice.from<&const i8>(&addr(~dst[0]), ~w/pos))
+	&try(none) @report.read(~r, %tiny, %slots)
+	&try icmp eq i64 ~r/pos, 0
+	%wire = &try @report.wire.read(~r, %tiny, %slots)
+	&try icmp eq i64 %wire/gas, 50000001
+	~r/pos = 0
+	%full = &try @report.read(~r, @config.full(), %slots)
+	&try icmp eq i64 %full/gas, 50000001
+	&try icmp eq i64 ~r/pos, ~w/pos
 }
