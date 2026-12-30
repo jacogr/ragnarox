@@ -81,6 +81,7 @@ def build(work, *, source=HERE, library="libsodium", runner="bench-blake2b"):
     lock = source / "Cargo.lock"
     packages = tomllib.loads(lock.read_text())["package"]
     return binary, {"commit": capture("git", "rev-parse", "HEAD"),
+                    "xllc_lib": capture("git", "-C", "vendor/xllc-lib", "rev-parse", "HEAD"),
                     "xllc": capture(Path(os.environ.get("XLLC", ROOT / "build/xllc")).resolve(), "--version"),
                     "clang": capture(os.environ.get("CLANG") or Path(os.environ.get("LLVM_BIN", "")) / "clang",
                                      "--version").splitlines()[0],

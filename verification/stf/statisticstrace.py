@@ -23,8 +23,7 @@ class Span(c.Structure):
 
 def native(out, *, level="-O3"):
     """Bind the tiny statistics bridge with nine independent input spans."""
-    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
-               "-I", "rx-crypto=lib/crypto"]
+    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs"]
     lib = verify.build_library(out, HERE / "statisticstrace.xlls", imports, level=level)
     lib.rx_trace_stats.argtypes = [c.POINTER(Span)] + [c.c_void_p] * 4 + [c.c_uint64, c.POINTER(c.c_uint64)]
     lib.rx_trace_stats.restype = c.c_uint64

@@ -79,8 +79,7 @@ def native(out, level):
     """Build the same bridge with both optimization settings."""
     folder = out / level
     folder.mkdir()
-    fn = verify.build_library(folder, HERE / "bridge.xlls", ["-I", "rx-crypto=lib/crypto"],
-                              level=level).rx_ed25519
+    fn = verify.build_library(folder, HERE / "bridge.xlls", [], level=level).rx_ed25519
     fn.argtypes = [c.c_void_p, c.c_uint64] * 3
     fn.restype = c.c_bool
     return fn

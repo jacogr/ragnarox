@@ -53,8 +53,11 @@ object and records SHA512H, SHA512H2, SHA512SU0 and SHA512SU1 counts.
 Use LLVM objdump in `LLVM_BIN` or the system `objdump` when unset. For
 the wrapper selection checks also run
 `PYTHONPATH=verification/hash python3 -B -m unittest test_sha512_selection`.
-The [native build rules](../../../lib/hash/README.md#sha-512) describe
-the feature requirements and portable build option.
+The [upstream implementation](../../../vendor/xllc-lib/lib/hashing/sha512.xlls)
+uses the Clang target feature macro described in the
+[development guide](../../../docs/development.md). Keep the
+[RustCrypto notices](../../../vendor/xllc-lib/lib/hashing/LICENSE-RustCrypto)
+with distributions containing the ARM implementation.
 
 The [Linux trial](https://github.com/jacogr/ragnarox/actions/runs/52754582478)
 compared the previous loop, the portable rolling schedule and, where

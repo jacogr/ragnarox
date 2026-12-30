@@ -133,8 +133,7 @@ def spans(raw, source, full):
 
 def native(out, *, level="-O3"):
     """Compile the real admission path, exposing descriptor sizes for the caller."""
-    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
-               "-I", "rx-crypto=lib/crypto"]
+    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs"]
     lib = verify.build_library(out, HERE / "assurancecases.xlls", imports, level=level)
     lib.rx_assignment_size.restype = lib.rx_report_size.restype = c.c_uint64
     lib.rx_assurances.argtypes = [c.c_bool, c.POINTER(Span)] + [c.c_void_p] * 4 + [c.c_uint64]

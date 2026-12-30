@@ -106,7 +106,7 @@ def build_library(out, source, imports, *, level="-O3", libraries=()):
     obj = out / "bridge.o"
     library = out / "bridge.so"
     subprocess.run([ROOT / "tools/native-xllc", "build", source, *imports,
-                    "-I", "rx-trie=trie", "-I", "rx-hash=lib/hash", "-I", "lib=vendor/xllc-lib/lib",
+                    "-I", "rx-trie=trie", "-I", "lib=vendor/xllc-lib/lib",
                     "-I", "llvm=vendor/xllc-bindings/bindings/llvm", "--clang-arg=-fPIC",
                     level, "--emit=obj", "-o", obj], cwd=ROOT, check=True)
     clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")

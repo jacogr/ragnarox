@@ -14,12 +14,11 @@ Set `LLVM_BIN` to the directory containing Clang if needed.
 
 Native x86-64 builds require a CPU and operating system supporting
 **x86-64-v3**. The project selects `-march=x86-64-v3 -mtune=generic`
-through xllc. Native ARM64 builds keep ordinary CPU settings except for
-[SHA-512 compression](../lib/hash/README.md), which uses hardware instructions
-when the host reports both SHA3 and SHA512. Set `SHA512_PORTABLE=1` for
-distribution to generic ARM64 hosts. These are repository defaults and do not change the installed compiler.
-For standalone tests
-and builds use [tools/native-xllc](../tools/native-xllc) from the root, with
+through xllc. ARM64 uses the compiler target defaults. The pinned
+xllc-lib selects ARM SHA-512 only when Clang defines
+`__ARM_FEATURE_SHA512` for the target. An ARM64 Linux build can therefore
+use portable compression even on a host with SHA-512 instructions.
+For standalone tests and builds use [tools/native-xllc](../tools/native-xllc) from the root, with
 `XLLC=/path/to/xllc` if needed.
 
 `make setup` initializes the Gray Paper, xllc-lib and xllc-bindings at the commits
@@ -70,17 +69,28 @@ If you pass any `-I`, provide the complete list for that invocation.
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The [wire types](../types/README.md)
 use `-I rx-types=types` and the PVM uses `-I rx-pvm=pvm`. Both depend on
-the codecs. The [hash functions](../lib/hash/README.md) use `-I rx-hash=lib/hash`
-independently of these modules. The [Ed25519 arithmetic](../lib/crypto/README.md)
-uses `-I rx-crypto=lib/crypto`. [Merkle trees](../merkle/README.md) use
+the codecs. Import BLAKE2b-256, Keccak-256 and SHA-512 directly from
+`<lib:hashing/blake2b>`, `<lib:hashing/keccak>` and `<lib:hashing/sha512>`.
+Use `<lib:crypto/ed25519>` for signature verification. Only the project
+[Bandersnatch bridge](../lib/crypto/bandersnatch/README.md) needs
+`-I rx-crypto=lib/crypto`. [Merkle trees](../merkle/README.md) use
 `-I rx-merkle=merkle` and take a hash function as an argument.
 [Erasure coding](../erasure/README.md) uses `-I rx-erasure=erasure`.
 The [state trie](../trie/README.md) uses `-I rx-trie=trie` and Blake2b-256
-from `rx-hash`. These modules use xllc-lib through
+from xllc-lib. These modules use xllc-lib through
 `-I lib=vendor/xllc-lib/lib` and LLVM intrinsics through
 `-I llvm=vendor/xllc-bindings/bindings/llvm`. For libc imports such as `<string.h>`, use
 `-I vendor/xllc-bindings/bindings/libc`. See the [codec guide](../codecs/README.md) and
 [PVM framing guide](../pvm/README.md) for standalone examples.
+
+## Hash and signature checks
+
+The [digest tests](../tests/hash) cover unkeyed BLAKE2b with a 32-byte
+output parameter, legacy Keccak-256 with the `0x01` suffix, and SHA-512.
+The Keccak cases include the final rate byte where padding combines into
+`0x81`. The two streaming APIs borrow the digest from the state until
+it is reinitialized. The [Ed25519 checks](../verification/crypto/README.md)
+exercise JAM acceptance rules independently of signature timings.
 
 ## Specification updates
 
