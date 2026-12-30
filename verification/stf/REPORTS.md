@@ -43,4 +43,10 @@ or assurance transition is claimed here.
 
 The report limits flagged as GP change 563 by the fixture README appear
 in the pinned v0.8.1 [report constraints](../../vendor/graypaper/text/reporting_assurance.tex).
-The production report encoder enforces them for credential admission.
+The checked report encoder enforces them for credential admission using
+the [profile gas ceilings](../../types/README.md#chain-parameters-and-state-dependent-bounds).
+
+| Profile | Accepted | Rejected | Wire rejections included | Reports | Verified credentials | Distinct keys summed per batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tiny | 17 | 43 | 10 | 25 | 74 | 71 |
+| Full | 19 | 45 | 11 | 27 | 80 | 77 |
