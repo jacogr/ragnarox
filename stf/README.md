@@ -13,7 +13,8 @@ tools/native-xllc test tests/stf -O0
 
 Repeat with `-O3`. The repository checks run both levels.
 
-See [Reports](REPORTS.md) for guarantor assignments.
+See [Service accounts](ACCOUNTS.md) for footprint and funding and
+[Reports](REPORTS.md) for guarantor assignments.
 
 ## Authorization
 
