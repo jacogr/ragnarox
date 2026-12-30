@@ -43,9 +43,7 @@ Run the [node](../tests/trie/node.xlls) and [root](../tests/trie/root.xlls)
 consumers from the repository root after setup.
 
 ```sh
-tools/native-xllc test tests/trie -O3 \
-  -I rx-trie=trie -I rx-hash=lib/hash \
-  -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
+tools/native-xllc test tests/trie -O3
 ```
 
 ## Incremental commitments

@@ -42,12 +42,12 @@ final byte marks PC 0. No mapped pages are needed for this program.
 ```
 
 ```sh
-tools/native-xllc test build/halt.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O3
+tools/native-xllc test build/halt.xlls -O3
 ```
 
 The example imports individual symbols. The compiler resolves
-`<rx-pvm:program>` to `pvm/program.xlls`. Keep the same three import roots
-for other examples. An `&try` in a test requires the operation to succeed.
+`<rx-pvm:program>` to `pvm/program.xlls`.
+An `&try` in a test requires the operation to succeed.
 Production callers should handle absent values, local failures and guest
 exits separately.
 
@@ -133,8 +133,8 @@ The launcher forwards `-march=x86-64-v3 -mtune=generic` on x86-64.
 The CPU and operating system must support v3. ARM64 keeps its default CPU settings.
 
 ```sh
-tools/native-xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O0
-tools/native-xllc test tests/pvm -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O3
+tools/native-xllc test tests/pvm -O0
+tools/native-xllc test tests/pvm -O3
 ```
 
 ## Operand decoding
@@ -1032,9 +1032,7 @@ Set `PVM_FUSION=1` to enable the parent flag. Add any flags from the table above
 either memory flag to test a subset. Repeat with `-O0` for the unoptimized build.
 
 ```sh
-PVM_FUSION=1 tools/native-xllc test tests/pvm/pairs.xlls -O3 \
-  -Dpvm_fusion_load_pair -Dpvm_fusion_store_pair \
-  -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
+PVM_FUSION=1 tools/native-xllc test tests/pvm/pairs.xlls -O3 -Dpvm_fusion_load_pair -Dpvm_fusion_store_pair
 ```
 
 ### Interpreter comparison
@@ -1196,7 +1194,7 @@ After `make setup`, use the following commands from the root with Python 3.
 
 ```sh
 mkdir -p build/verification/pvm
-tools/native-xllc build verification/pvm/baseline.xlls -I rx-pvm=pvm -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O3 -o build/verification/pvm/baseline
+tools/native-xllc build verification/pvm/baseline.xlls -O3 -o build/verification/pvm/baseline
 python3 - <<'PY'
 import statistics, subprocess, time
 exe = 'build/verification/pvm/baseline'

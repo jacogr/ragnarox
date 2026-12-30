@@ -58,9 +58,8 @@ or runtime.
 
 ## Standalone tests
 
-After `make setup`, run from the repository root with only these imports.
+After `make setup`, run the hash tests from the repository root.
 
 ```sh
-tools/native-xllc test tests/hash -O3 \
-  -I rx-hash=lib/hash -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
+tools/native-xllc test tests/hash -O3
 ```

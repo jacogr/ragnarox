@@ -9,13 +9,13 @@ These modules implement the wire rules in [Gray Paper v0.8.1, Appendix C, Common
 
 ## Run the examples
 
-From the repository root, `make setup` initializes the pinned submodules and installs the xllc nightly under `build/`. Run just the codec suite or the composite example with the two import roots below.
+From the repository root, `make setup` initializes the pinned submodules and installs the xllc nightly under `build/`. Run just the codec suite or the composite example through the wrapper.
 
 ```sh
 make setup
-tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O0
-tools/native-xllc test tests/codecs -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -O3
-tools/native-xllc test tests/codecs/composite.xlls -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
+tools/native-xllc test tests/codecs -O0
+tools/native-xllc test tests/codecs -O3
+tools/native-xllc test tests/codecs/composite.xlls
 ```
 
 With an existing compiler, use `make setup XLLC=/path/to/xllc` and prefix each standalone command with `XLLC=/path/to/xllc`.
