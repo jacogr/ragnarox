@@ -29,4 +29,9 @@ That makes **Set B, “Native code”**, the natural technical fit in our view, 
 
 ## License
 
-Choose either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Ragnaröx is available under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Third-party dependencies and fixtures retain their own terms. The submodules in
+`vendor/` include the [Gray Paper](vendor/graypaper) specification and two libraries,
+[xllc-lib](vendor/xllc-lib) and [xllc-bindings](vendor/xllc-bindings). Both libraries
+offer a choice of MIT or Apache-2.0.
