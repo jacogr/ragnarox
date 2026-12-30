@@ -1,0 +1,132 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated fixture projection. This module does not admit blocks.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.read.fixed }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-types:primitive> { @slot.read }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:stateactivity> { %Activity, %ValidatorStats, %CoreStats, @state.activity.read, @state.activity.write }
+&import <rx-types:submissions> { %Preimage, @submissions.read, @preimages.read }
+&import <rx-types:assurance> { %Assurance, @assurances.read }
+&import <rx-types:guarantee> { @guarantee.wire.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-stf:statistics> { %EpochStats, %ValidatorInput, @statistics.validators }
+
+; Confirm that the production decoder rejects the dummy report, then
+; require the entire known placeholder before reading signer indices.
+define private ?i64 @project(&ref %Reader ~r, %Config %cfg, %Slice(%ValidatorKey) %active,
+		%Slice(%Ed25519Key) %keys, i64 %used) {
+	~trial: %Reader = ~r
+	~digests: [16 x %WorkDigest]
+	; Accepting the zero-shard report as a real guarantee is a regression.
+	&if %bad = @guarantee.wire.read(~trial, %cfg, @slice.from(&addr(~digests[0]), 16)) { &ret(none) }
+	~dummy: [397 x i8] = zeroinitializer
+	~dummy[309] = 1
+	%raw = &try @bytes.read.fixed(~r, 397)
+	; The fixed prefix includes a zero guarantee slot.
+	&if !@str.equal(%raw, &(@slice.from<&const i8>(&addr(~dummy[0]), 397))) { &ret(none) }
+	%n = &try @tag.read(~r, 3)
+	; Even the isolated cases require a pair of signer indices.
+	&if icmp ult i64 %n, 2 { &ret(none) }
+	%dst = &try @slice.sub(%keys, %used, %n)
+	~i: i64 = 0
+	; Only the supplied posterior validator set exists in this schema.
+	&while icmp ult i64 ~i, %n {
+		%index = &try @fixed.read(~r, 2)
+		; Reject out-of-range signers before copying the borrowed public key.
+		&if icmp uge i64 %index, %active/len { &ret(none) }
+		%dst/data[~i] = %active/data[%index]/ed
+		%signature = &try @bytes.read.fixed(~r, 64)
+		~i = add i64 ~i, 1
+	}
+	&ret add i64 %used, %n
+}
+
+; All loaned inputs and backing arrays live through final serialization.
+define private ?i64 @isolated(%Config %cfg, %Bytes %raw, %Bytes %prior, %Bytes %context,
+		%Slice(i8) %out, %Slice(i8) %scratch) {
+	~a: %Reader = @reader.from(%prior)
+	~b: %Reader = @reader.from(%context)
+	~r: %Reader = @reader.from(%raw)
+	~current: [1023 x %ValidatorStats]
+	~last: [1023 x %ValidatorStats]
+	~cores: [341 x %CoreStats]
+	~capacity: %Activity = zeroinitializer
+	~capacity/current = @slice.from(&addr(~current[0]), 1023)
+	~capacity/previous = @slice.from(&addr(~last[0]), 1023)
+	~capacity/cores = @slice.from(&addr(~cores[0]), 341)
+	%activity = &try @state.activity.read(~a, %cfg, ~capacity)
+	; Host pads the omitted chapter fields with idle core rows and no services.
+	&if icmp ne i64 ~a/pos, %prior/len { &ret(none) }
+	~active: [1023 x %ValidatorKey]
+	~input: %ValidatorInput = zeroinitializer
+	~input/priorSlot = &try @slot.read(~b)
+	~input/active = &try @state.validators.read(~b, %cfg, @slice.from(&addr(~active[0]), 1023))
+	; Reject extra bytes in the pre-state validator context.
+	&if icmp ne i64 ~b/pos, %context/len { &ret(none) }
+	~input/slot = &try @slot.read(~r)
+	~input/author = &try @fixed.read(~r, 2)
+	~images: [3 x %Preimage]
+	~votes: [2 x %Assurance]
+	~signers: [6 x %Ed25519Key]
+	~xt: %Extrinsic = zeroinitializer
+	~xt/tickets = &try @submissions.read(~r, %cfg)
+	~xt/preimages = &try @preimages.read(~r, @slice.from(&addr(~images[0]), 3))
+	%n = &try @tag.read(~r, 2)
+	%keys = @slice.from(&addr(~signers[0]), 6)
+	~used: i64 = 0
+	~i: i64 = 0
+	; Project credentials only for the authenticated isolated examples.
+	&while icmp ult i64 ~i, %n {
+		~used = &try @project(~r, %cfg, ~input/active, %keys, ~used)
+		~i = add i64 ~i, 1
+	}
+	~input/reporters = &try @slice.sub(%keys, 0, ~used)
+	~xt/assurances = &try @assurances.read(~r, %cfg, @slice.from(&addr(~votes[0]), 2))
+	%disputes = &try @fixed.read(~r, 3)
+	; Only three empty dispute sequences are covered here.
+	&if icmp ne i64 %disputes, 0 { &ret(none) }
+	; The input cannot absorb any bytes of the prior state.
+	&if icmp ne i64 ~r/pos, %raw/len { &ret(none) }
+	~old: %EpochStats = zeroinitializer
+	~old/current = %activity/current
+	~old/previous = %activity/previous
+	~next: [1023 x %ValidatorStats]
+	~previous: [1023 x %ValidatorStats]
+	~slots: %EpochStats = zeroinitializer
+	~slots/current = @slice.from(&addr(~next[0]), 1023)
+	~slots/previous = @slice.from(&addr(~previous[0]), 1023)
+	%updated = &try @statistics.validators(%cfg, ~old, ~input, ~xt, ~slots)
+	~result: %Activity = %activity
+	~result/current = %updated/current
+	~result/previous = %updated/previous
+	~w: %Writer = @writer.from(%out)
+	; Return only successfully encoded counters with the unchanged idle suffix.
+	&if !@state.activity.write(~w, %cfg, ~result, %scratch) { &ret(none) }
+	&ret ~w/pos
+}
+
+; Use disjoint, equally sized output and scratch buffers supplied by Python.
+define i64 @rx_statistics(i1 %full, ptr(&const i8) %data, i64 %length, ptr(&const i8) %prior, i64 %n,
+		ptr(&const i8) %context, i64 %size, ptr(i8) %out, ptr(i8) %scratch, i64 %cap) {
+	~cfg: %Config = @config.tiny()
+	; The profile is identified by the pinned directory.
+	&if %full { ~cfg = @config.full() }
+	%raw = @slice.from<&const i8>(%data, %length)
+	%before = @slice.from<&const i8>(%prior, %n)
+	%keys = @slice.from<&const i8>(%context, %size)
+	; Zero signals failure and is never a complete chapter.
+	&if %written = @isolated(~cfg, %raw, %before, %keys, @slice.from(%out, %cap), @slice.from(%scratch, %cap)) {
+		&ret %written
+	}
+	&ret 0
+}
