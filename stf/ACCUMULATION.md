@@ -259,8 +259,10 @@ Provide disjoint storage for all parts of `%ParallelSpace`.
   each invocation’s control storage, in addition to Bless and Designate.
   The transient page pool can be reused after each synchronous call.
   Keep each frame live for any retained outputs, control fields and transfers.
-* Reserve snapshot entries for all live records at the start of the
-  largest round. Results, service effects, gas rows and outgoing transfers
+* Reserve [snapshot storage](ACCOUNTS.md#parallel-invocation-state) for
+  the prior dictionary and peak live key count while replaying retained
+  journal changes, including temporary peaks between round boundaries.
+  Results, service effects, gas rows and outgoing transfers
   are reused each round. The output log holds distinct pairs across all
   rounds. The scheduler requires its own separate space as described above.
 * Supply 2,564 control bytes per core per productive round for the
