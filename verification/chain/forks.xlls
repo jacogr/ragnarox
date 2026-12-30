@@ -1,0 +1,95 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify fork eligibility using exact signed transition outputs from signed.py.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:header> { @header.read }
+&import <rx-types:statework> { %Assignment }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:initial> { %AuditInput, %AuditSpace, @audit.open }
+&import <rx-chain:history> { %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept, @chain.target }
+&import <rx-chain:selection> { %ChainAudit, %ChainRank, %SelectionSpace, @chain.select, @chain.latest, @chain.advance }
+
+; Ingest the genesis pair and four accepted child header, root and sealer triples.
+define i1 @rx_forks(i64 %n, i1 %ticket, ptr(&const %Bytes) %fields) {
+	~cfg = @config.full()
+	; The fixture uses every configured validator position.
+	&if icmp eq i64 %n, 6 { ~cfg = @config.tiny() }
+	%cores = zext i32 ~cfg/cores to i64
+	&try icmp eq i64 %n, &(mul i64 %cores, 3)
+	~entries: [5 x %ChainEntry]
+	~chain = &try(success) @chain.start(~cfg, %fields[0], %fields[1], @slice.from(&addr(~entries[0]), 5))
+	~keys: [1023 x %ValidatorKey] = zeroinitializer
+	~assigned: [341 x %Assignment] = zeroinitializer
+	~input: %AuditInput = zeroinitializer
+	~i: i64 = 0
+	; No epoch or guarantees in this fixture. Only the Bandersnatch field
+	; is consulted when opening the four empty availability sets.
+	&while icmp ult i64 ~i, %n {
+		~keys[~i]/bander/bytes = &try(success) @slice.sub(%fields[2], &(mul i64 ~i, 32), 32)
+		~i = add i64 ~i, 1
+	}
+	~input/prior = @slice.from(&addr(~keys[0]), %n)
+	~input/posterior = ~input/prior
+	~input/assignments = @slice.from(&addr(~assigned[0]), %cores)
+	~input/seed = %fields[3]
+	~targets: [4 x [341 x %Candidate]]
+	~logs: [4 x %ChainAudit] = zeroinitializer
+	~ranks: [5 x %ChainRank]
+	~ties: [5 x i64]
+	~space: %SelectionSpace = zeroinitializer
+	~space/ranks = @slice.from(&addr(~ranks[0]), 5)
+	~space/ties = @slice.from(&addr(~ties[0]), 5)
+	~scratch: %AuditSpace
+	~scratch/scratch = zeroinitializer
+	~i = 0
+	; Import A at slot 1, its child B at 3 and a sibling C of A at 2.
+	; D extends C at slot 3, making both B and D ineligible.
+	&while icmp ult i64 ~i, 4 {
+		%at = add i64 4, &(mul i64 ~i, 3)
+		~item: %AcceptedBlock = zeroinitializer
+		~item/header = %fields[%at]
+		~item/root = %fields[&(add i64 %at, 1)]
+		~item/sealer = %fields[&(add i64 %at, 2)]
+		~reader: %Reader = @reader.from(~item/header)
+		~input/header = &try(success) @header.read(~reader, ~cfg)
+		~input/sealer = ~item/sealer
+		~scratch/slots = @slice.from(&addr(~targets[~i][0]), %cores)
+		~logs[~i]/view/block = &try(success) @audit.open(~cfg, ~input, ~scratch)
+		%index = &try(success) @chain.accept(~chain, ~item)
+		&try icmp eq i64 %index, &(add i64 ~i, 1)
+		~logs[~i]/local/header = @slice.from<&const i8>(&addr(~entries[%index]/hash[0]), 32)
+		~logs[~i]/local/now = 18
+		~i = add i64 ~i, 1
+		; Compare both protocols before and after the late equivocation.
+		&if icmp uge i64 ~i, 3 {
+			%logs = @slice.from(&addr(~logs[0]), ~i)
+			%result = &try(success) @chain.select(~chain, %logs, true, ~space)
+			%best = &try(success) @chain.latest(~chain, %result)
+			%before = icmp eq i64 ~i, 3
+			%expected = select i1 %before, i64 2, i64 3
+			&try icmp eq i64 %best, %expected
+			%score = select i1 %before, i64 2, i64 1
+			&try icmp eq i64 %result/score, &(select i1 %ticket, i64 %score, i64 0)
+			%total = select i1 %before, i64 4, i64 3
+			%winners = select i1 %before, i64 1, i64 2
+			&try icmp eq i64 %result/best/len, &(select i1 %ticket, i64 %winners, i64 %total)
+			%target = &try(success) @chain.target(~chain, %best)
+			%start = select i1 %before, i64 7, i64 10
+			&try @str.equal(%target/header, %fields[%start])
+			&try @str.equal(%target/root, %fields[&(add i64 %start, 1)])
+			%parentRoot = &try(success) @slice.sub(%target/header, 32, 32)
+			&try !@str.equal(%target/root, %parentRoot)
+		}
+	}
+	; Finalizing A rules out C but cannot restore its equivocating child B.
+	%anchor = &try(success) @chain.target(~chain, 1)
+	&try @chain.advance(~chain, 1, %anchor)
+	%final = &try(success) @chain.select(~chain, @slice.from(&addr(~logs[0]), 4), true, ~space)
+	&try icmp eq i64 %final/best/len, 1
+	&ret icmp eq i64 %final/best/data[0], 1
+}

@@ -1,13 +1,13 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; Checked tiny replay workspace. No posterior data enters this module.
+; Checked signed replay workspace. No posterior data enters this module.
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
 &import <lib:reader> { %Reader, @reader.from, @reader.empty }
 &import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
 &import <lib:str> { @str.equal }
 &import <rx-types:primitive> { %ServiceId, %TimeSlot, %Hash }
-&import <rx-types:config> { @config.tiny }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
 &import <rx-types:header> { @header.read }
 &import <rx-types:block> { %BlockSlots, @extrinsic.wire.read }
 &import <rx-stf:hostread> { &HostError::Resources }
@@ -41,6 +41,15 @@
 &import <rx-stf:round> { %ServiceJob }
 &import <rx-stf:statisticsservices> { %AccumulationStats }
 
+; Historical replay defaults to Tiny. A separate Full image also needs the
+; corresponding Bandersnatch setup capacity.
+define private %Config @replay.config() {
+	~cfg = @config.tiny()
+	; The linked chain fixture exercises the Full transition dimensions.
+	&cfg(define = "replay_full") { ~cfg = @config.full() }
+	&ret ~cfg
+}
+
 ; Reject allocation failures before constructing a nonempty slice.
 define<T> private ?%Slice(T) @reserve(&ref %Arena ~arena, i64 %count) {
 	%ptr = @arena.alloc<T>(~arena, %count)
@@ -53,7 +62,7 @@ define<T> private ?%Slice(T) @reserve(&ref %Arena ~arena, i64 %count) {
 define i64 @rx_signed(ptr(&const %Bytes) %wire, i1 %exact) {
 	~r: %Reader = @reader.from(%wire[0])
 	; A malformed header has no usable prefix.
-	&if %header = @header.read(~r, @config.tiny()) {
+	&if %header = @header.read(~r, @replay.config()) {
 		; Retained genesis must not carry even one trailing byte.
 		%empty = @reader.empty(~r)
 		; The block form permits the following extrinsic.
@@ -96,39 +105,43 @@ define private ?%InvocationSpace @frame.space(&ref %Arena ~a, i64 %n, i64 %bulk,
 	&ret ~f
 }
 
-; Tiny profile dimensions are fixed. Service and output capacities are
+; Profile dimensions follow the selected image. Service and output capacities are
 ; supplied independently from the caller's prior map and current wire.
 define private ?i64 @derive(&ref %Arena ~a, ptr(&const %Bytes) %src, %Slice(&const %StateEntry) %extra,
 		i64 %headers, %TimeSlot %ceiling, i64 %n, i64 %frames, i64 %bulk, i64 %size, ptr(%StateEntry) %dst, ptr(i64) %phase) {
-	%cfg = @config.tiny()
+	%cfg = @replay.config()
+	%cores = zext i32 %cfg/cores to i64
+	%v = mul i64 %cores, 3
+	%epoch = zext i32 %cfg/epoch to i64
+	%items = mul i64 %cores, 16
 	%phase[0] = 1
 	~slots: %BlockSlots
 	~slots/preimages = &try @reserve<%Preimage>(~a, 256)
-	~slots/guarantees = &try @reserve<%Guarantee>(~a, 2)
-	~slots/digests = &try @reserve<%WorkDigest>(~a, 32)
-	~slots/assurances = &try @reserve<%Assurance>(~a, 6)
+	~slots/guarantees = &try @reserve<%Guarantee>(~a, %cores)
+	~slots/digests = &try @reserve<%WorkDigest>(~a, %items)
+	~slots/assurances = &try @reserve<%Assurance>(~a, %v)
 	~slots/verdicts = &try @reserve<%Verdict>(~a, 16)
 	%phase[0] = 2
 	~p: %PriorSpace
-	~p/pools = &try @reserve<%AuthPool>(~a, 2)
+	~p/pools = &try @reserve<%AuthPool>(~a, %cores)
 	~p/blocks = &try @reserve<%RecentBlock>(~a, 8)
 	~p/peaks = &try @reserve<%Peak>(~a, 64)
-	~p/pending = &try @reserve<%ValidatorKey>(~a, 6)
-	~p/tickets = &try @reserve<%Ticket>(~a, 12)
-	~p/staging = &try @reserve<%ValidatorKey>(~a, 6)
-	~p/active = &try @reserve<%ValidatorKey>(~a, 6)
-	~p/previous = &try @reserve<%ValidatorKey>(~a, 6)
-	~p/assignments = &try @reserve<%Assignment>(~a, 2)
-	~p/assigned = &try @reserve<%WorkDigest>(~a, 32)
+	~p/pending = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/tickets = &try @reserve<%Ticket>(~a, %epoch)
+	~p/staging = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/active = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/previous = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/assignments = &try @reserve<%Assignment>(~a, %cores)
+	~p/assigned = &try @reserve<%WorkDigest>(~a, %items)
 	~p/free = &try @reserve<%AlwaysAcc>(~a, %n)
-	~p/activity/current = &try @reserve<%ValidatorStats>(~a, 6)
-	~p/activity/previous = &try @reserve<%ValidatorStats>(~a, 6)
-	~p/activity/cores = &try @reserve<%CoreStats>(~a, 2)
+	~p/activity/current = &try @reserve<%ValidatorStats>(~a, %v)
+	~p/activity/previous = &try @reserve<%ValidatorStats>(~a, %v)
+	~p/activity/cores = &try @reserve<%CoreStats>(~a, %cores)
 	~p/activity/services = &try @reserve<%ServiceStats>(~a, %n)
-	~p/ready = &try @reserve<%ReadySlot>(~a, 12)
+	~p/ready = &try @reserve<%ReadySlot>(~a, %epoch)
 	~p/entries = &try @reserve<%Ready>(~a, 24)
 	~p/queued = &try @reserve<%WorkDigest>(~a, 384)
-	~p/history = &try @reserve<%Bytes>(~a, 12)
+	~p/history = &try @reserve<%Bytes>(~a, %epoch)
 	~p/outputs = &try @reserve<%AccOutput>(~a, %n)
 	~p/accounts = &try @reserve<%ReportAccount>(~a, %n)
 	%prior = &try @prior.read(%cfg, @slice.from<&const %Bytes>(%src, 16), %extra, ~p)
@@ -144,35 +157,35 @@ define private ?i64 @derive(&ref %Arena ~a, ptr(&const %Bytes) %src, %Slice(&con
 	~s/block = ~slots
 	~s/final/acc/execution/effects/count = 0
 	~s/corrected = &try @reserve<%RecentBlock>(~a, 8)
-	~s/links = &try @reserve<%ReportAncestor>(~a, 24)
-	~s/judged = &try @reserve<%Assignment>(~a, 2)
+	~s/links = &try @reserve<%ReportAncestor>(~a, %headers)
+	~s/judged = &try @reserve<%Assignment>(~a, %cores)
 	~s/sets = &try @reserve<i8>(~a, %size)
 	~s/scratch = &try @reserve<i8>(~a, %size)
-	~s/assurances/assignments = &try @reserve<%Assignment>(~a, 2)
-	~s/assurances/available = &try @reserve<%WorkReport>(~a, 2)
-	~s/reports/assignments = &try @reserve<%Assignment>(~a, 2)
-	~s/reports/reporters = &try @reserve<%Ed25519Key>(~a, 6)
+	~s/assurances/assignments = &try @reserve<%Assignment>(~a, %cores)
+	~s/assurances/available = &try @reserve<%WorkReport>(~a, %cores)
+	~s/reports/assignments = &try @reserve<%Assignment>(~a, %cores)
+	~s/reports/reporters = &try @reserve<%Ed25519Key>(~a, %v)
 	~s/changes = &try @reserve<%ServiceChange>(~a, %n)
 	~s/arena = &try @reserve<i8>(~a, %size)
-	~s/final/pools = &try @reserve<%AuthPool>(~a, 2)
-	~s/final/bytes = &try @reserve<i8>(~a, 512)
+	~s/final/pools = &try @reserve<%AuthPool>(~a, %cores)
+	~s/final/bytes = &try @reserve<i8>(~a, &(mul i64 %cores, 256))
 	~s/final/history/blocks = &try @reserve<%RecentBlock>(~a, 8)
 	~s/final/history/peaks = &try @reserve<%Peak>(~a, 64)
 	~s/final/work/buffer = &try @reserve<i8>(~a, %size)
 	~s/final/work/leaves = &try @reserve<%Bytes>(~a, %n)
-	~s/final/work/order = &try @reserve<i64>(~a, 2)
-	~s/final/work/pairs = &try @reserve<i8>(~a, 128)
-	~s/final/activity/current = &try @reserve<%ValidatorStats>(~a, 6)
-	~s/final/activity/previous = &try @reserve<%ValidatorStats>(~a, 6)
-	~s/final/activity/cores = &try @reserve<%CoreStats>(~a, 2)
+	~s/final/work/order = &try @reserve<i64>(~a, %cores)
+	~s/final/work/pairs = &try @reserve<i8>(~a, &(mul i64 %cores, 64))
+	~s/final/activity/current = &try @reserve<%ValidatorStats>(~a, %v)
+	~s/final/activity/previous = &try @reserve<%ValidatorStats>(~a, %v)
+	~s/final/activity/cores = &try @reserve<%CoreStats>(~a, %cores)
 	~s/final/activity/services = &try @reserve<%ServiceStats>(~a, %n)
 	~s/final/acc/plan/reports = &try @reserve<%WorkReport>(~a, 26)
 	~s/final/acc/plan/queued = &try @reserve<%Ready>(~a, 2)
 	~s/final/acc/plan/dependencies = &try @reserve<i8>(~a, 512)
 	~s/final/acc/plan/missing = &try @reserve<i64>(~a, 26)
-	~s/final/acc/queue/ready = &try @reserve<%ReadySlot>(~a, 12)
+	~s/final/acc/queue/ready = &try @reserve<%ReadySlot>(~a, %epoch)
 	~s/final/acc/queue/entries = &try @reserve<%Ready>(~a, 26)
-	~s/final/acc/queue/history = &try @reserve<%Bytes>(~a, 12)
+	~s/final/acc/queue/history = &try @reserve<%Bytes>(~a, %epoch)
 	~s/final/acc/queue/bytes = &try @reserve<i8>(~a, 8192)
 	~s/final/acc/records = &try @reserve<%StateEntry>(~a, %n)
 	~s/final/acc/time = &try @reserve<i8>(~a, 5)
@@ -242,6 +255,7 @@ define i64 @rx_step(ptr(%Arena) %a, ptr(&const %Bytes) %src, ptr(&const %StateEn
 ; following raw-state oracle or consult its size to find this boundary.
 define i64 @rx_extent(ptr(&const %Bytes) %wire) {
 	~r: %Reader = @reader.from(%wire[0])
+	; Only the historical Tiny trace reader uses this prefix helper.
 	%cfg = @config.tiny()
 	~p: [256 x %Preimage]
 	~g: [2 x %Guarantee]
