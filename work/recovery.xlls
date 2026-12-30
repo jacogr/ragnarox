@@ -16,7 +16,7 @@
 &import <rx-types:item> { %WorkItem }
 &import <rx-types:package> { @package.read }
 &import <rx-work:layout> { %ShardLayout, @distribution.layout }
-&import <rx-work:distribution> { %AuditShard }
+&import <rx-work:distribution> { %AuditShard, %SegmentShard }
 
 %RecoverySpace = &struct { chunks: %Slice(%IndexedChunk), padded: %Slice(i8) }
 
@@ -127,4 +127,36 @@ define ?%Bytes @recovery.bundle(%Config %cfg, &const %ErasureField ~field, %Avai
 	; Bind the recovered package to the report even for a valid shard set.
 	&if !@recovery.package(%spec, %bundle) { &ret(none) }
 	&ret %bundle
+}
+
+; Authenticate an export or a proof page under the same historical specifier.
+define ?%Bytes @recovery.row(%Config %cfg, &const %ErasureField ~field, %Availability %spec, i64 %row,
+		%Slice(&const %SegmentShard) %shards, %RecoverySpace %space) {
+	%s = &try @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
+	; Pages follow the exports and are included in the column length.
+	&if icmp uge i64 %row, %s/rows { &ret(none) }
+	; Require a threshold set for the exporting validators.
+	&if icmp ne i64 %shards/len, %s/originals { &ret(none) }
+	%chunks = &try @slice.sub(%space/chunks, 0, %s/originals)
+	~buf: [2740 x i8]
+	%work = @slice.from(&addr(~buf[0]), 2740)
+	~i: i64 = 0
+	; Bind each column to its validator, then each chunk to its row.
+	&while icmp ult i64 ~i, %shards/len {
+		%shard = %shards/data[~i]
+		; Every row uses the segment width for this validator count.
+		&if icmp ne i64 %shard/chunk/data/len, %s/segmentWidth { &ret(none) }
+		; Reject unauthenticated column roots before traversing their inner paths.
+		&if !@recovery.outer(%spec, %shard/chunk/index, %shard/audit, %shard/root, %shard/outer) { &ret(none) }
+		; Require raw sibling leaves to have the width of one chunk.
+		&if !@recovery.path(%s/rows, %row, %s/segmentWidth, %shard/inner) { &ret(none) }
+		~root: %MerkleDigest
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~root[0]), ptr %shard/root/data, i64 32, i1 false)
+		; A correct validator proof alone does not identify a segment.
+		&if !@balanced.verify(%shard/chunk/data, %row, %s/rows, %shard/inner, @blake2b.256, %work, ~root) { &ret(none) }
+		%chunks/data[~i] = %shard/chunk
+		~i = add i64 ~i, 1
+	}
+	%set = @slice.from<&const %IndexedChunk>(%chunks/data, %chunks/len)
+	&ret &try @erasure.recover(~field, %spec/shards, %set, %space/padded)
 }

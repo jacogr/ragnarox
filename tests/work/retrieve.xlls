@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.full }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-erasure:shards> { %IndexedChunk }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment }
+&import <rx-work:proofs> { %SegmentEvidence, @proofs.verify }
+&import <rx-work:distribution> { %DistributionSpace, %ShardPair, %SegmentProof, %SegmentShard,
+	@distribution.build, @distribution.segment }
+&import <rx-work:retrieve> { %ImportSpace, @recovery.import }
+
+; Reconstruct export one and proof page zero with separate threshold sets.
+define private i1 @retrieve.case(&const %ErasureField ~field, i64 %v) {
+	%cfg = @config.full()
+	~input: [265 x i8] = zeroinitializer
+	~input[207] = 1
+	~input[260] = 2
+	%wire = @slice.from<&const i8>(&addr(~input[0]), 265)
+	~segments: [2 x %Segment]
+	call void @llvm.memset.p0.i64(ptr &addr(~segments[0]), i8 0, i64 8208, i1 false)
+	~segments[0]/bytes[0] = 1
+	~segments[1]/bytes[0] = 2
+	%exports = @slice.from<&const %Segment>(&addr(~segments[0]), 2)
+	~padded: [684 x i8]
+	~audit: [2046 x i8]
+	~rows: [36828 x i8]
+	~views: [3 x %Bytes]
+	~pairs: [1023 x %ShardPair]
+	~leaves: [1023 x %Bytes]
+	~space: %DistributionSpace
+	~space/padded = @slice.from(&addr(~padded[0]), 684)
+	~space/audit = @slice.from(&addr(~audit[0]), 2046)
+	~space/segments = @slice.from(&addr(~rows[0]), 36828)
+	~space/views = @slice.from(&addr(~views[0]), 3)
+	~space/pairs = @slice.from(&addr(~pairs[0]), %v)
+	~space/leaves = @slice.from(&addr(~leaves[0]), %v)
+	~dist = &try(success) @distribution.build(%cfg, ~field, %v, %wire, %wire, %exports, ~space)
+	~left: [342 x %SegmentProof]
+	~right: [342 x %SegmentProof]
+	~data: [342 x %SegmentShard]
+	~page: [342 x %SegmentShard]
+	%d = ~dist/layout/originals
+	~i: i64 = 0
+	; Descending parity for the segment and ascending parity for the page.
+	&while icmp ult i64 ~i, %d {
+		%last = sub i64 &(sub i64 %v, 1), ~i
+		~data[~i] = &try(success) @distribution.segment(~dist, %last, 1, ~space/views, ~left[~i])
+		~page[~i] = &try(success) @distribution.segment(~dist, &(add i64 %d, ~i), 2, ~space/views, ~right[~i])
+		~i = add i64 ~i, 1
+	}
+	~key: %SegmentKey
+	~key/root = ~dist/spec/root
+	~key/index = 1
+	~work: %ImportSpace
+	~chunks: [342 x %IndexedChunk]
+	~work/chunks = @slice.from(&addr(~chunks[0]), %d)
+	%payloads = @slice.from<&const %SegmentShard>(&addr(~data[0]), %d)
+	%pages = @slice.from<&const %SegmentShard>(&addr(~page[0]), %d)
+	~proof: %SegmentEvidence = &try(success) @recovery.import(%cfg, ~field, ~dist/spec, ~key, %payloads, %pages, ~work)
+	&try @str.equal(~proof/data, &(@slice.from<&const i8>(&addr(~segments[1]/bytes[0]), 4104)))
+	~verified: %VerifiedSegment
+	%keys = @slice.from<&const %SegmentKey>(&addr(~key), 1)
+	%paths = @slice.from<&const %SegmentEvidence>(&addr(~proof), 1)
+	%ok = &try(success) @proofs.verify(%keys, %paths, &(@slice.from(&addr(~verified), 1)))
+	&try icmp eq i64 %ok/len, 1
+	; An authenticated column cannot substitute a page for an export.
+	&try(none) @recovery.import(%cfg, ~field, ~dist/spec, ~key, %pages, %payloads, ~work)
+	; Reject altered challenge data even under a correct outer proof.
+	%at = mul i64 &(sub i64 &(mul i64 %v, 2), 1), ~dist/layout/segmentWidth
+	~rows[%at] = xor i8 ~rows[%at], 1
+	&try(none) @recovery.import(%cfg, ~field, ~dist/spec, ~key, %payloads, %pages, ~work)
+	~rows[%at] = xor i8 ~rows[%at], 1
+	; A reinterpreted validator set changes both threshold and geometry.
+	~wrong = ~dist/spec
+	~wrong/shards = 12
+	&try(none) @recovery.import(%cfg, ~field, ~wrong, ~key, %payloads, %pages, ~work)
+	~data[0]/inner/len = 0
+	&try(none) @recovery.import(%cfg, ~field, ~dist/spec, ~key, %payloads, %pages, ~work)
+	&ret true
+}
+
+&test "import recovery uses the historical validator set and authenticates both paths" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	&try @retrieve.case(~field, 9)
+	&try @retrieve.case(~field, 1023)
+}

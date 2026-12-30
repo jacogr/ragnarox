@@ -98,3 +98,33 @@ whole distribution was encoded consistently.
 
 Run `tools/native-xllc test tests/work/recovery.xlls -O0` and repeat
 at `-O3` for the [parity and mutation cases](../tests/work/recovery.xlls).
+
+## Historical import recovery
+
+Use the exporting report's authenticated availability specifier and
+validator count even if the current validator set differs. For a live
+distribution call `@distribution.segment(dist, validator, row, views, proof)`.
+Use `layout.rows` temporary byte views and one `%SegmentProof` per
+live result. The descriptor array is reusable immediately. Keep the
+distribution and proof alive. A `%SegmentShard` contains the indexed
+chunk, audit digest, column root and both balanced-tree paths. Raw
+inner siblings occupy `layout.segmentWidth` bytes.
+
+`@recovery.row(cfg, field, spec, row, shards, space)` authenticates a
+threshold subset under both trees and recovers one 4,104-byte row.
+Use the same recovery workspace as for audit with 4,104 destination
+bytes. Row indices below the export count name exports. The rest name
+proof pages in order.
+
+[Import retrieval](retrieve.xlls) combines two such recoveries. Call
+`@recovery.import(cfg, field, spec, key, data, page, space)` with
+independently chosen threshold sets for export i and row
+`spec.segments + floor(i/64)`. Supply `layout.originals` chunk slots
+in `%ImportSpace`. The output borrows the segment bytes and path in the
+space itself. Retain a separate space per live result. The page and
+segment must match the resolved key and the historical segments root
+before the evidence is usable in a bundle. Establish source eligibility
+and expiry separately.
+
+Run `tools/native-xllc test tests/work/retrieve.xlls -O0` and repeat
+at `-O3` for the [historical subsets](../tests/work/retrieve.xlls).
