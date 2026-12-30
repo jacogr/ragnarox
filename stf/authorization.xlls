@@ -1,0 +1,115 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 authorization.tex. Accumulation supplies the new queue.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:stateauth> { %AuthPool, %AuthQueues }
+
+; Return the byte offset to omit. A non-full pool with no match omits nothing.
+define private i64 @omit(%Bytes %prior, %Bytes %used) {
+	; Empty used bytes indicate that the core had no guarantee.
+	&if icmp ne i64 %used/len, 0 {
+		~offset: i64 = 0
+		; Compare whole hashes from oldest to newest, stopping at the first match.
+		&while icmp ult i64 ~offset, %prior/len {
+			%hash = @slice.from<&const i8>(&addr(%prior/data[~offset]), 32)
+			; Later duplicates must survive.
+			&if @str.equal(%hash, %used) { &ret ~offset }
+			~offset = add i64 ~offset, 32
+		}
+	}
+	; Without a removal the append displaces the oldest entry of a full pool.
+	&if icmp eq i64 %prior/len, 256 { &ret 0 }
+	&ret %prior/len
+}
+
+; All extents are checked by the caller. Each core owns 256 disjoint bytes.
+define private %AuthPool @advance(%Bytes %prior, %Bytes %used, %Bytes %queue, i64 %entry, ptr(i8) %dst) {
+	%skip = @omit(%prior, %used)
+	~written: i64 = 0
+	~i: i64 = 0
+	; Retain the original order of every byte outside the omitted hash.
+	&while icmp ult i64 ~i, %prior/len {
+		; Jump over exactly one complete entry.
+		&if icmp eq i64 ~i, %skip {
+			~i = add i64 ~i, 32
+		; Copy the surviving bytes to the next output position.
+		} &else {
+			%dst[~written] = %prior/data[~i]
+			~written = add i64 ~written, 1
+			~i = add i64 ~i, 1
+		}
+	}
+	~j: i64 = 0
+	; Append the complete queue entry even if its hash is already present.
+	&while icmp ult i64 ~j, 32 {
+		%dst[~written] = %queue/data[&(add i64 %entry, ~j)]
+		~written = add i64 ~written, 1
+		~j = add i64 ~j, 1
+	}
+	~pool: %AuthPool = zeroinitializer
+	~pool/hashes = @slice.from<&const i8>(%dst, ~written)
+	&ret ~pool
+}
+
+; Validate every shape before touching caller output. Guarantee admission and
+; authorizer membership belong to upstream reporting checks.
+define ?%Slice(%AuthPool) @authorization.apply(%Config %cfg, %TimeSlot %slot,
+		%Slice(&const %AuthPool) %prior, %AuthQueues %queues, %Slice(&const %Guarantee) %guarantees,
+		%Slice(%AuthPool) %slots, %Slice(i8) %storage) {
+	%cores = zext i32 %cfg/cores to i64
+	%out = &try @slice.sub(%slots, 0, %cores)
+	; The two fixed dimensions must agree with the selected profile.
+	&if icmp ne i64 %prior/len, %cores { &ret(none) }
+	; Require all eighty hashes per core, including unselected positions.
+	&if icmp ne i64 %queues/hashes/len, &(mul i64 %cores, 2560) { &ret(none) }
+	; Reserve eight hash slots per result, independent of actual occupancy.
+	&if icmp ult i64 %storage/len, &(mul i64 %cores, 256) { &ret(none) }
+	~i: i64 = 0
+	; Preflight all pools, including those without a guarantee.
+	&while icmp ult i64 ~i, %cores {
+		%n = add i64 %prior/data[~i]/hashes/len, 0
+		; The pool cannot exceed eight entries.
+		&if icmp ugt i64 %n, 256 { &ret(none) }
+		; A partial hash cannot participate in equality or removal.
+		&if icmp ne i64 &(urem i64 %n, 32), 0 { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~g: i64 = 0
+	~minimum: i64 = 0
+	; Enforce the strictly increasing core order needed by the linear pass.
+	&while icmp ult i64 ~g, %guarantees/len {
+		%core = add i64 %guarantees/data[~g]/report/core/value, 0
+		; Reject duplicate or descending cores.
+		&if icmp ult i64 %core, ~minimum { &ret(none) }
+		; No guarantee may address a nonexistent pool.
+		&if icmp uge i64 %core, %cores { &ret(none) }
+		; The empty sentinel is reserved for cores without guarantees.
+		&if icmp ne i64 %guarantees/data[~g]/report/authorizer/bytes/len, 32 { &ret(none) }
+		~minimum = add i64 %core, 1
+		~g = add i64 ~g, 1
+	}
+	%position = mul i64 &(urem i64 &(zext i32 %slot/value to i64), 80), 32
+	~g = 0
+	~i = 0
+	; Consume guarantees once while advancing every core, including idle ones.
+	&while icmp ult i64 ~i, %cores {
+		~used: %Bytes = zeroinitializer
+		; Stop looking up reports when the ordered list is exhausted.
+		&if icmp ult i64 ~g, %guarantees/len {
+			; Keep a later core's guarantee pending.
+			&if icmp eq i64 %guarantees/data[~g]/report/core/value, ~i {
+				~used = %guarantees/data[~g]/report/authorizer/bytes
+				~g = add i64 ~g, 1
+			}
+		}
+		%entry = add i64 &(mul i64 ~i, 2560), %position
+		%out/data[~i] = @advance(%prior/data[~i]/hashes, ~used, %queues/hashes, %entry, &addr(%storage/data[&(mul i64 ~i, 256)]))
+		~i = add i64 ~i, 1
+	}
+	&ret %out
+}

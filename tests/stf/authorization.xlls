@@ -1,0 +1,102 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:stateauth> { %AuthPool, %AuthQueues }
+&import <rx-stf:authorization> { @authorization.apply }
+
+&test "idle cores append from the changed queue and retain only the newest eight" {
+	~old: [2 x %AuthPool] = zeroinitializer
+	~pool: [256 x i8] = zeroinitializer
+	~pool[0] = 8
+	~pool[32] = 9
+	~old[1]/hashes = @slice.from<&const i8>(&addr(~pool[0]), 256)
+	~queue: [5120 x i8] = zeroinitializer
+	~q: %AuthQueues = zeroinitializer
+	~q/hashes = @slice.from<&const i8>(&addr(~queue[0]), 5120)
+	~slot: %TimeSlot = zeroinitializer
+	~slot/value = 81
+	~g: [1 x %Guarantee] = zeroinitializer
+	~out: [2 x %AuthPool] = zeroinitializer
+	~storage: [512 x i8] = zeroinitializer
+	%pools = @slice.from<&const %AuthPool>(&addr(~old[0]), 2)
+	%none = @slice.from<&const %Guarantee>(&addr(~g[0]), 0)
+	%slots = @slice.from(&addr(~out[0]), 2)
+	%dst = @slice.from(&addr(~storage[0]), 512)
+	~priorQueue: [5120 x i8] = zeroinitializer
+	~priorQueue[32] = 12
+	~before: %AuthQueues = zeroinitializer
+	~before/hashes = @slice.from<&const i8>(&addr(~priorQueue[0]), 5120)
+	%baseline = &try @authorization.apply(@config.tiny(), ~slot, %pools, ~before, %none, %slots, %dst)
+	&try icmp eq i8 %baseline/data[0]/hashes/data[0], 12
+	~queue[32] = 3
+	~queue[2623] = 7
+	%next = &try @authorization.apply(@config.tiny(), ~slot, %pools, ~q, %none, %slots, %dst)
+	&try icmp eq i64 %next/data[0]/hashes/len, 32
+	&try icmp eq i8 ~storage[0], 3
+	&try icmp eq i64 ~out[1]/hashes/len, 256
+	&try icmp eq i8 ~out[1]/hashes/data[0], 9
+	&try icmp eq i8 ~storage[511], 7
+	&try icmp eq i8 ~queue[2623], 7
+	&try icmp eq i8 ~pool[0], 8
+}
+
+&test "remove the leftmost whole hash only and leave unmatched pools intact" {
+	~old: [2 x %AuthPool] = zeroinitializer
+	~pool: [128 x i8] = zeroinitializer
+	~pool[31] = 4
+	~pool[63] = 5
+	~pool[95] = 6
+	~pool[127] = 5
+	~old[0]/hashes = @slice.from<&const i8>(&addr(~pool[0]), 128)
+	~old[1]/hashes = ~old[0]/hashes
+	~queue: [5120 x i8] = zeroinitializer
+	~queue[2559] = 7
+	~queue[5119] = 8
+	~q: %AuthQueues = zeroinitializer
+	~q/hashes = @slice.from<&const i8>(&addr(~queue[0]), 5120)
+	~slot: %TimeSlot = zeroinitializer
+	~slot/value = 79
+	~g: [2 x %Guarantee] = zeroinitializer
+	~g[0]/report/authorizer/bytes = @slice.from<&const i8>(&addr(~queue[2528]), 32)
+	~g[1]/report/core/value = 1
+	~g[1]/report/authorizer/bytes = @slice.from<&const i8>(&addr(~pool[32]), 32)
+	~out: [2 x %AuthPool] = zeroinitializer
+	~storage: [512 x i8] = zeroinitializer
+	%pools = @slice.from<&const %AuthPool>(&addr(~old[0]), 2)
+	%reports = @slice.from<&const %Guarantee>(&addr(~g[0]), 2)
+	%slots = @slice.from(&addr(~out[0]), 2)
+	%dst = @slice.from(&addr(~storage[0]), 512)
+	%cfg = @config.tiny()
+	%next = &try @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, %dst)
+	&try icmp eq i64 %next/data[0]/hashes/len, 160
+	&try icmp eq i8 ~storage[159], 7
+	&try icmp eq i64 ~out[1]/hashes/len, 128
+	&try icmp eq i8 ~storage[287], 4
+	&try icmp eq i8 ~storage[319], 6
+	&try icmp eq i8 ~storage[351], 5
+	&try icmp eq i8 ~storage[383], 8
+	; Late failures must leave both destinations unchanged.
+	~storage[0] = 99
+	~out[0]/hashes/len = 17
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, @slice.from(&addr(~storage[0]), 511))
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, @slice.from(&addr(~out[0]), 1), %dst)
+	~g[1]/report/core/value = 0
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, %dst)
+	~g[1]/report/core/value = 2
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, %dst)
+	~g[1]/report/core/value = 1
+	~g[1]/report/authorizer/bytes/len = 31
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, %dst)
+	~g[1]/report/authorizer/bytes/len = 32
+	~old[1]/hashes/len = 127
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, %dst)
+	~old[1]/hashes/len = 128
+	~q/hashes/len = 5119
+	&try(none) @authorization.apply(%cfg, ~slot, %pools, ~q, %reports, %slots, %dst)
+	&try icmp eq i8 ~storage[0], 99
+	&try icmp eq i64 ~out[0]/hashes/len, 17
+}
