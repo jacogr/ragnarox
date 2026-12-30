@@ -1100,6 +1100,42 @@ The [deterministic stub](../tests/pvm/host.xlls) handles two calls, debits
 gas, updates a register and writes checked memory. It also demonstrates a
 page repair that neither invokes the host again nor prepays the block twice.
 
+## Appendix B dispatch
+
+Import `<rx-pvm:calls>` in an invocation callback. The generic interpreter
+knows only the [host reply contract](#generic-host-calls). The invocation
+chooses `&Environment::IsAuthorized`, `&Environment::Refine` or
+`&Environment::Accumulate` before entering the guest.
+
+Pass that environment, the complete call identifier and the borrowed
+gas and registers to `@calls.common(env, n, gas, regs)`. A present
+`%Reply` is final for this call. Forward it to the runner. An absent
+reply delegates an available operation with gas and registers unchanged.
+The callback must implement the delegated operation before continuing.
+
+| Invocation | Available identifiers |
+| --- | --- |
+| Is-Authorized | 0–2 |
+| Refine | 0–2, 7–15 |
+| Accumulate | 0–6, 16–29 |
+
+The [Appendix B](../vendor/graypaper/text/pvm_invocations.tex) mutators
+for ΨI, ΨR and ΨA all implement gas (0) and the unknown branch here.
+The [cost table](../vendor/graypaper/text/definitions.tex) charges ΩG
+48 gas and unknown calls 1,000 in addition to the interpreter's block
+price. ΩG writes the remaining balance to r7 on success. A shortfall
+consumes the balance and leaves r7 unchanged. Unknown calls always write
+WHAT to r7, including on exhaustion. Other registers, RAM and context
+are untouched. An exact payment continues at zero gas.
+
+Use `@calls.memory(rate, length)` for each separately rounded
+`fnmemgas` term. Sum host costs in i128 and pass the total to
+`@calls.charge(gas, cost)` before committing effects. A false result
+means the balance is now zero and the callback must return OutOfGas.
+`%Call` names the identifiers. `%HostCode` and `%InnerCode` encode
+the two guest result domains as 64-bit words. Neither uses interpreter
+exit numbering. See the [callback tests](../tests/pvm/calls.xlls).
+
 ## Standard initialization
 
 `@standard.decode(container, args)` in `<rx-pvm:standard>` checks the
