@@ -39,3 +39,31 @@ tools/native-xllc test tests/stf -I rx-stf=stf -I rx-types=types -I rx-codecs=co
   -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm \
   -I vendor/xllc-bindings/bindings/libc -O0
 ```
+
+## Signed block inputs
+
+After correction using `header.unsigned.state`, call
+`@history.apply(config, corrected, header, guarantees, outputs, work, store)`.
+Use the same header and the decoded guarantee sequence from the block.
+Block validity and accumulation execution are upstream responsibilities.
+
+The transition hashes the full encoded header including its seal with
+BLAKE2b-256. It sorts guarantee indices by unsigned package hash and
+pairs each key with its segment root. Duplicate keys fail. The original
+guarantee order is preserved. `@history.outputs(outputs, buffer, leaves,
+root)` uses the balanced Keccak tree over 36-byte leaves in supplied
+order. Each starts with the four-byte little-endian service index. An
+empty output list has a zero root. The result feeds `@history.finish`.
+
+Provide disjoint storage for `%HistoryWork` and its slices.
+
+- `buffer` holds the larger of the encoded signed header and 36 bytes
+  per output. `leaves` needs one byte view per output.
+- `order` needs one 64-bit index per guarantee. `pairs` needs 64 bytes
+  per guarantee.
+- The new record borrows `work.identity` and the populated `pairs`
+  prefix. Keep both live and unchanged alongside the storage described
+  above. Other work buffers can be reused after the call.
+
+Discard work and destination contents on failure. The transition does
+not change input descriptors or their bytes.

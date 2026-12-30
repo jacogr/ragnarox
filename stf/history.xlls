@@ -3,13 +3,20 @@
 
 ; Gray Paper v0.8.1 recent_history.tex, parent correction and finalization.
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
-&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:primitive> { %Hash, %TimeSlot, @hash.write }
 &import <rx-types:config> { %Config }
-&import <rx-types:context> { @pairs.ordered }
+&import <rx-types:context> { @pairs.ordered, @hash.less }
 &import <rx-types:statehistory> { %RecentBlock, %RecentHistory }
 &import <rx-merkle:node> { %Digest }
 &import <rx-merkle:mmr> { %Peak, @mmr.append, @mmr.superpeak }
 &import <rx-hash:keccak> { @keccak.256 }
+
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-types:header> { %Header, @header.stage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:stateoutput> { %AccOutput, @state.output.stage }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-merkle:balanced> { @balanced.root }
 
 %HistoryStore = &struct {
 	blocks: %Slice(%RecentBlock), peaks: %Slice(%Peak), zero: %Digest, superpeak: %Digest
@@ -82,4 +89,82 @@ define ?%RecentHistory @history.finish(%Config %config, %RecentHistory %correcte
 	~store/blocks/data[%keep]/slot = %slot
 	~store/blocks/data[%keep]/packages = %packages
 	&ret ~out
+}
+
+%HistoryWork = &struct {
+	buffer: %Slice(i8), leaves: %Slice(%Bytes), order: %Slice(i64),
+	pairs: %Slice(i8), identity: %Digest
+}
+
+; Commit to service indices and hashes in accumulation order, without a count.
+define i1 @history.outputs(%Slice(%AccOutput) %outputs, %Slice(i8) %buffer,
+		%Slice(%Bytes) %leaves, &ref %Digest ~root) {
+	&try icmp ule i64 %outputs/len, %leaves/len
+	&try icmp ule i64 %outputs/len, &(udiv i64 %buffer/len, 36)
+	~writer: %Writer = @writer.from(%buffer)
+	~i: i64 = 0
+	; Each leaf consists of one little-endian service ID and a fixed digest.
+	&while icmp ult i64 ~i, %outputs/len {
+		%offset = mul i64 ~i, 36
+		&try @state.output.stage(~writer, %outputs/data[~i])
+		%leaves/data[~i] = @slice.from<&const i8>(&addr(%buffer/data[%offset]), 36)
+		~i = add i64 ~i, 1
+	}
+	~scratch: [76 x i8]
+	%items = @slice.from<&const %Bytes>(%leaves/data, %outputs/len)
+	&ret @balanced.root(%items, @keccak.256, @slice.from(&addr(~scratch[0]), 76), ~root)
+}
+
+; Sort indices by package hash without changing the guarantees' core order.
+define private ?%Bytes @history.packages(%Config %config, %Slice(%Guarantee) %items,
+		%Slice(i64) %order, %Slice(i8) %pairs) {
+	; Bound the sorting scratch before indexing.
+	&if icmp ugt i64 %items/len, %order/len { &ret(none) }
+	; Each occupied core can contribute one pair.
+	&if icmp ugt i64 %items/len, &(zext i32 %config/cores to i64) { &ret(none) }
+	~i: i64 = 0
+	; Insert each index into the already sorted prefix.
+	&while icmp ult i64 ~i, %items/len {
+		~j: i64 = ~i
+		; Shift larger keys right until the insertion point is reached.
+		&while icmp ne i64 ~j, 0 {
+			%prev = sub i64 ~j, 1
+			~index: i64 = %order/data[%prev]
+			; The final dictionary check rejects equal keys.
+			&if !@hash.less(%items/data[~i]/report/availability/package, %items/data[~index]/report/availability/package) { &break }
+			%order/data[~j] = ~index
+			~j = %prev
+		}
+		%order/data[~j] = ~i
+		~i = add i64 ~i, 1
+	}
+	~w: %Writer = @writer.from(%pairs)
+	~i = 0
+	; Emit only the package hash and segment root from each guarantee.
+	&while icmp ult i64 ~i, %items/len {
+		~idx: i64 = %order/data[~i]
+		; Reject malformed hash views or insufficient pair storage.
+		&if !@hash.write(~w, %items/data[~idx]/report/availability/package) { &ret(none) }
+		; The corresponding root must also fit in full.
+		&if !@hash.write(~w, %items/data[~idx]/report/availability/root) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const i8>(%pairs/data, ~w/pos)
+}
+
+; Finalize a corrected history using the signed header and supplied outputs.
+define ?%RecentHistory @history.apply(%Config %config, %RecentHistory %corrected, %Header %header,
+		%Slice(%Guarantee) %guarantees, %Slice(%AccOutput) %outputs,
+		&ref %HistoryWork ~work, &ref %HistoryStore ~store) {
+	~stage: %Writer = @writer.from(~work/buffer)
+	; Include the seal in the BLAKE2b preimage.
+	&if !@header.stage(~stage, %config, %header) { &ret(none) }
+	@blake2b.256(@slice.from<&const i8>(~work/buffer/data, ~stage/pos), ~work/identity)
+	~hash: %Hash = zeroinitializer
+	~hash/bytes = @slice.from<&const i8>(&addr(~work/identity[0]), 32)
+	~root: %Digest
+	; The encoded header is no longer needed, so reuse its buffer.
+	&if !@history.outputs(%outputs, ~work/buffer, ~work/leaves, ~root) { &ret(none) }
+	%pairs = &try @history.packages(%config, %guarantees, ~work/order, ~work/pairs)
+	&ret &try @history.finish(%config, %corrected, ~hash, %header/unsigned/slot, %pairs, ~root, ~store)
 }
