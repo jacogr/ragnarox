@@ -1,0 +1,97 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, Accumulate write.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-stf:services> {
+	%Services, %DataRead, @services.account, @services.storage, @services.write
+}
+&import <rx-stf:servicepolicy> { @services.supervisor }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, @host.target }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::NONE, &HostCode::WHO, &HostCode::HUH, &HostCode::FULL,
+	@calls.charge, @calls.memory
+}
+
+%Modified = &struct { ids: %Slice(%ServiceId), count: i64 }
+%StorageScratch = &struct { key: %Slice(i8), value: %Slice(i8), work: %Slice(i8) }
+
+; Append only new identifiers so restoring a saved count recovers the set.
+define i1 @modified.add(&ref %Modified ~set, %ServiceId %id) {
+	~i: i64 = 0
+	; An existing member needs no spare slot.
+	&while icmp ult i64 ~i, ~set/count {
+		; Compare the full service identifiers.
+		&if icmp eq i32 ~set/ids/data[~i]/value, %id/value { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&try icmp ult i64 ~i, ~set/ids/len
+	~set/ids/data[~i] = %id
+	~set/count = add i64 ~i, 1
+	&ret true
+}
+
+; Commit the updated journal and modified set together. An unsuccessful
+; trial may touch only the unused suffix of the service workspace.
+define private !(%HostError)%Reply @storage.commit(&ref %Services ~view, &ref %Modified ~set,
+		%ServiceId %id, %Bytes %key, %Bytes %value, %Slice(i8) %work, &ref i64 ~r7) {
+	; Captured guest lengths are bounded by the address space.
+	&if icmp ult i64 %work/len, &(add i64 %key/len, 4) { &ret(failure) &HostError::Resources }
+	%old = &try(&HostError::State) @services.storage(~view, %id, %key, %work)
+	~change: %DataRead
+	~change/present = icmp ne i64 %value/len, 0
+	~change/value = %value
+	~trial: %Services = ~view
+	; The journal checks both funding and counter limits before staging.
+	%ok = &try(&HostError::State) @services.write(~trial, %id, %key, ~change, %work)
+	; A protocol refusal never consumes a modified-set slot.
+	&if !%ok {
+		~r7 = add i64 &HostCode::FULL, 0
+		&ret &Reply::Continue
+	}
+	; Local capacity failure leaves the live journal unchanged.
+	&if !@modified.add(~set, %id) { &ret(failure) &HostError::Resources }
+	~view = ~trial
+	~r7 = select i1 %old/present, i64 %old/value/len, i64 &HostCode::NONE
+	&ret &Reply::Continue
+}
+
+; A zero-length value removes the key. Source permission faults precede
+; presence, then effective-supervisor authorization, then threshold checks.
+define !(%HostError)%Reply @host.write(&ref %Services ~view, %ServiceId %self, &ref %Modified ~set,
+		&ref i64 ~gas, &ref [13 x i64] ~r, &const %Memory ~ram, %StorageScratch %scratch) {
+	%base = add i128 2442, &(@calls.memory(3358, ~r[9]))
+	%cost = add i128 %base, &(@calls.memory(216, ~r[11]))
+	; Charge independently rounded key and value terms before any read.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	%k = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], ~r[9], %scratch/key)
+	; A nonempty inaccessible key panics.
+	&if icmp ne i64 %k, ~r[9] { &ret &Reply::Panic }
+	%v = &try(&HostError::Resources) @memory.capture(~ram, ~r[10], ~r[11], %scratch/value)
+	; A deletion ignores the value pointer.
+	&if icmp ne i64 %v, ~r[11] { &ret &Reply::Panic }
+	; A wide non-sentinel selector falls through to WHO.
+	&if %id = @host.target(%self, ~r[7]) {
+		%account = &try(&HostError::State) @services.account(~view, %id)
+		; A missing target has no supervisor.
+		&if %account/present {
+			; The invoking account can always target its own storage.
+			&if icmp ne i32 %id/value, %self/value {
+				%supervisor = &try(&HostError::State) @services.supervisor(~view, %id)
+				; Other callers must be the current effective supervisor.
+				&if icmp ne i32 %supervisor/value, %self/value {
+					~r[7] = add i64 &HostCode::HUH, 0
+					&ret &Reply::Continue
+				}
+			}
+			%key = @slice.from<&const i8>(%scratch/key/data, %k)
+			%value = @slice.from<&const i8>(%scratch/value/data, %v)
+			&ret &try @storage.commit(~view, ~set, %id, %key, %value, %scratch/work, ~r[7])
+		}
+	}
+	~r[7] = add i64 &HostCode::WHO, 0
+	&ret &Reply::Continue
+}

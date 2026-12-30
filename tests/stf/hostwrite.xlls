@@ -1,0 +1,130 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::NONE, &HostCode::FULL, &HostCode::WHO, &HostCode::HUH }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put, @services.storage, @services.account }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-stf:hostwrite> { %Modified, %StorageScratch, @host.write }
+
+&test "write checks protocol limits and local capacity before publishing a funded storage change" {
+	~log: [6 x %ServiceChange]
+	~buf: [512 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 6), @slice.from(&addr(~buf[0]), 512))
+	~id: %ServiceId = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~a/balance = 146
+	&try @services.put(~view, ~id, ~a)
+	~set: %Modified = zeroinitializer
+	~key: [1 x i8]
+	~value: [2 x i8]
+	~work: [5 x i8]
+	~s: %StorageScratch
+	~s/key = @slice.from(&addr(~key[0]), 1)
+	~s/value = @slice.from(&addr(~value[0]), 2)
+	~s/work = @slice.from(&addr(~work[0]), 5)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.write(~ram, 65536, &s"kab")
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = -1
+	~r[8] = 65536
+	~r[9] = 1
+	~r[10] = 65537
+	~r[11] = 2
+	~gas: i64 = 2446
+	%short = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	~gas = 2447
+	%full = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %full, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::FULL
+	&try icmp eq i64 ~gas, 0
+	~r[7] = -1
+	~a/supervisorBalance = 1
+	&try @services.put(~view, ~id, ~a)
+	~gas = 2447
+	&try(failure = &HostError::Resources) @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	%absent = &try @services.storage(~view, ~id, &s"k", ~s/work)
+	&try !%absent/present
+	&try icmp eq i64 ~set/count, 0
+	~ids: [1 x %ServiceId]
+	~set/ids = @slice.from(&addr(~ids[0]), 1)
+	~gas = 2447
+	%ok = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::NONE
+	&try icmp eq i64 ~set/count, 1
+	%inserted = &try @services.storage(~view, ~id, &s"k", ~s/work)
+	&try @str.equal(%inserted/value, &s"ab")
+	~r[10] = -1
+	~r[11] = 0
+	~gas = 2446
+	%deleted = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %deleted, &Reply::Continue
+	&try icmp eq i64 ~r[7], 2
+	&try icmp eq i64 ~set/count, 1
+	%removed = &try @services.storage(~view, ~id, &s"k", ~s/work)
+	&try !%removed/present
+	%after = &try @services.account(~view, ~id)
+	&try icmp eq i32 %after/value/items, 0
+	&try icmp eq i64 %after/value/octets, 0
+}
+
+&test "write checks source before WHO and requires a live matching supervisor incarnation" {
+	~log: [5 x %ServiceChange]
+	~buf: [420 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 5), @slice.from(&addr(~buf[0]), 420))
+	~id: %ServiceId = zeroinitializer
+	~target: %ServiceId = zeroinitializer
+	~target/value = 1
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~a/balance = 100
+	~a/supervisorCreated/value = 12
+	&try @services.put(~view, ~target, ~a)
+	&try @services.put(~view, ~id, ~a)
+	~set: %Modified = zeroinitializer
+	~ids: [1 x %ServiceId]
+	~set/ids = @slice.from(&addr(~ids[0]), 1)
+	~work: [4 x i8]
+	~s: %StorageScratch = zeroinitializer
+	~s/work = @slice.from(&addr(~work[0]), 4)
+	~ram: %Memory = @memory.init(zeroinitializer)
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 4294967297
+	~r[10] = -1
+	~r[11] = 1
+	~gas: i64 = 2443
+	%fault = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %fault, &Reply::Panic
+	&try icmp eq i64 ~r[7], 4294967297
+	~r[11] = 0
+	~gas = 2442
+	%unknown = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %unknown, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	~r[7] = 1
+	~gas = 2442
+	%stale = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %stale, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~set/count, 0
+	~a/created/value = 12
+	&try @services.put(~view, ~id, ~a)
+	~r[7] = 1
+	~gas = 2442
+	%ok = &try @host.write(~view, ~id, ~set, ~gas, ~r, ~ram, ~s)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::NONE
+	&try icmp eq i64 ~set/count, 1
+	&try icmp eq i32 ~ids[0]/value, 1
+}
