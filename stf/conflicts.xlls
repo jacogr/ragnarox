@@ -1,0 +1,121 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, accpar. All raw service effects
+; share the same immutable round snapshot and independent journal storage.
+&import <lib:slice> { %Slice }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-stf:services> { %Services, @services.account, @services.merge }
+&import <rx-stf:servicepolicy> { @services.supervisor }
+
+%ServiceEffect = &struct {
+	id: %ServiceId, modified: %Slice(&const %ServiceId), view: %Services, suppressed: i1
+}
+
+; Modified IDs come from the invocation result, never from inferred writes.
+define private i1 @modified(%Slice(&const %ServiceId) %ids, %ServiceId %id) {
+	~i: i64 = 0
+	; No ordering of the modified set is required.
+	&while icmp ult i64 ~i, %ids/len {
+		; One matching identifier establishes membership.
+		&if icmp eq i32 %ids/data[~i]/value, %id/value { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Decide N(o) using the raw supervisor result even if that invocation
+; will itself be suppressed. No previously selected flag affects this test.
+define private ?i1 @suppress(&const %Services ~base, %Slice(%ServiceEffect) %effects, i64 %index) {
+	%id = %effects/data[%index]/id
+	; Only a competing self-modification can cause suppression.
+	&if !@modified(%effects/data[%index]/modified, %id) { &ret false }
+	%owner = &try @services.supervisor(~base, %id)
+	; A self-supervised account cannot compete with its own invocation.
+	&if icmp eq i32 %owner/value, %id/value { &ret false }
+	~i: i64 = 0
+	; An unselected supervisor made no changes in this round.
+	&while icmp ult i64 ~i, %effects/len {
+		; Resolve against the effective supervisor at round start.
+		&if icmp eq i32 %effects/data[~i]/id/value, %owner/value {
+			&ret @modified(%effects/data[~i]/modified, %id)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; A service may be written many times by one invocation. Select the first
+; occurrence only as an index, then inspect the final journal state.
+define private i1 @seen(&const %Services ~source, i64 %end, %ServiceId %id) {
+	~i: i64 = 0
+	; An earlier row already handled the complete retained service history.
+	&while icmp ult i64 ~i, %end {
+		; All record kinds use their recorded logical owner.
+		&if icmp eq i32 ~source/changes/data[~i]/service/value, %id/value { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; M takes the service's own changes or those of its effective supervisor.
+; The new-account union instead examines the final domain difference.
+define private i1 @integrate(&const %Services ~base, &ref %Services ~next, &const %ServiceEffect ~effect) {
+	~i: i64 = 0
+	; Visit every distinct retained service, including creations omitted
+	; from the modified set of the new host call.
+	&while icmp ult i64 ~i, ~effect/view/count {
+		%target = ~effect/view/changes/data[~i]/service
+		; Merge once per service to preserve its local journal order.
+		&if !@seen(~effect/view, ~i, %target) {
+			%old = &try(success) @services.account(~base, %target)
+			; An existing service may be updated or removed.
+			&if %old/present {
+				&try @modified(~effect/modified, %target)
+				%owner = &try(success) @services.supervisor(~base, %target)
+				&try or i1 &(icmp eq i32 ~effect/id/value, %target/value), &(icmp eq i32 ~effect/id/value, %owner/value)
+				&try @services.merge(~next, ~effect/view, %target)
+			; New IDs must still exist in the invocation's selected state.
+			} &else {
+				%final = &try(success) @services.account(~effect/view, %target)
+				; Discard transient entries that never became live accounts.
+				&if %final/present {
+					%other = &try(success) @services.account(~next, %target)
+					&try icmp eq i1 %other/present, false
+					&try @services.merge(~next, ~effect/view, %target)
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Compute suppression first and publish the selected dictionary atomically.
+; Gas and provisions are consumed by the caller for every raw effect.
+define i1 @parallel.accounts(&ref %Services ~view, %Slice(%ServiceEffect) %effects) {
+	~i: i64 = 0
+	; Each service has one raw invocation per round.
+	&while icmp ult i64 ~i, %effects/len {
+		~j: i64 = 0
+		; Reject duplicate selectors independently of the supplied order.
+		&while icmp ult i64 ~j, ~i {
+			&try icmp ne i32 %effects/data[~j]/id/value, %effects/data[~i]/id/value
+			~j = add i64 ~j, 1
+		}
+		%effects/data[~i]/suppressed = &try(success) @suppress(~view, %effects, ~i)
+		~i = add i64 ~i, 1
+	}
+	~trial: %Services = ~view
+	~i = 0
+	; Keep every invocation independent of earlier merges.
+	&while icmp ult i64 ~i, %effects/len {
+		; A normalized result contributes no service changes.
+		&if !%effects/data[~i]/suppressed {
+			&try @integrate(~view, ~trial, %effects/data[~i])
+		}
+		~i = add i64 ~i, 1
+	}
+	~view = ~trial
+	&ret true
+}

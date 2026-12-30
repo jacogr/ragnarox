@@ -166,3 +166,30 @@ journal changes. Discard the workspace and callback context on failure.
 
 Run `tools/native-xllc test tests/stf/schedule.xlls -O0` and repeat at
 `-O3` for [scheduler cases](../tests/stf/schedule.xlls).
+
+## Parallel account selection
+
+[The conflict resolver](conflicts.xlls) implements N, M and the union
+of new accounts in `eq:accpar`. Call `@parallel.accounts(view, effects)`
+on the unmodified round journal. Supply one `%ServiceEffect` per selected
+service with its ID, raw modified set and independent invocation journal
+over the [same immutable snapshot](ACCOUNTS.md#parallel-invocation-state).
+Keep every result alive through selection.
+
+A competing write by the effective supervisor suppresses a service that
+also modified itself. The test uses both raw modified sets and the
+supervisor at round start. A self-supervisor cannot suppress itself.
+Suppression flags are computed before merging any account. The caller
+must retain gas and provisions even for suppressed invocations and
+discard their transfers, control changes and yields.
+
+For a new service the resolver compares the final selected account
+domain with the round input. The funding account can be the only ID
+marked by the new host call. A discarded or transient creation never
+enters the posterior dictionary. Two surviving creations for the same
+ID are ambiguous and fail closed. Existing account effects must come
+from the service or its effective supervisor. On local failure the
+destination journal stays unchanged and flags must be discarded.
+
+Run `tools/native-xllc test tests/stf/conflicts.xlls -O0` and repeat at
+`-O3` for [selection cases](../tests/stf/conflicts.xlls).
