@@ -23,6 +23,9 @@
 	contest: %Safrole
 }
 %SafroleResult = &struct { state: %SafroleState, schedule: %Schedule }
+%PreparedSafrole = &struct {
+	result: %SafroleResult, phases: %Phases, submissionSeed: %Bytes, sealSeed: %Bytes, sealer: %Bytes
+}
 %SafroleWork = &struct {
 	pending: [1023 x %ValidatorKey], schedule: [85272 x i8], root: [144 x i8],
 	entropy: [128 x i8], ids: [16 x [32 x i8]], tickets: [600 x %Ticket], temp: [87040 x i8]
@@ -94,8 +97,9 @@ define private ?%Slice(%Ticket) @submit(%Config %cfg, %Phases %phases, i64 %capa
 }
 
 ; Compute all fields independent of the current block's entropy output.
-define private ?%SafroleResult @prepare(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
-		%Bytes %offenders, %TimeSlot %slot, %Phases %phases, %Submissions %xt, &ref %SafroleWork ~work) {
+define ?%PreparedSafrole @safrole.prepare(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
+		%Bytes %offenders, %TimeSlot %slot, %TimeSlot %ceiling, %Submissions %xt, &ref %SafroleWork ~work) {
+	%phases = &try @safrole.phases(%cfg, %prior/slot, %slot, %ceiling)
 	%capacity = &try @profile(%cfg)
 	~old: %Rotation
 	~old/active = %prior/active
@@ -125,16 +129,24 @@ define private ?%SafroleResult @prepare(%Config %cfg, %SafroleState %prior, %Sli
 	%seed = &try @slice.sub(%history, 32, 32)
 	~result/state/contest/accumulator = &try @submit(%cfg, %phases, %capacity, %prior/contest,
 		~result/state/contest, %seed, %xt, ~work)
-	&ret ~result
+	~prepared: %PreparedSafrole
+	~prepared/result = ~result
+	~prepared/phases = %phases
+	~prepared/submissionSeed = %seed
+	~prepared/sealSeed = &try @slice.sub(%history, 64, 32)
+	%slotIndex = zext i32 %phases/current to i64
+	%width = select i1 ~result/state/contest/fallback, i64 32, i64 33
+	~prepared/sealer = &try @slice.sub(~result/state/contest/sealers, &(mul i64 %slotIndex, %width), %width)
+	&ret ~prepared
 }
 
 ; Isolated STF only. It receives the entropy output and has no signed header.
 define ?%SafroleResult @safrole.isolated(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
 		%Bytes %offenders, %TimeSlot %slot, %TimeSlot %ceiling, %Submissions %xt, %Bytes %output,
 		&ref %SafroleWork ~work) {
-	%phases = &try @safrole.phases(%cfg, %prior/slot, %slot, %ceiling)
-	~result: %SafroleResult = &try @prepare(%cfg, %prior, %staging, %offenders, %slot, %phases, %xt, ~work)
-	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %phases/changed, %output, ~work/entropy)
+	%prepared = &try @safrole.prepare(%cfg, %prior, %staging, %offenders, %slot, %ceiling, %xt, ~work)
+	~result: %SafroleResult = %prepared/result
+	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %prepared/phases/changed, %output, ~work/entropy)
 	&ret ~result
 }
 
@@ -142,19 +154,14 @@ define ?%SafroleResult @safrole.isolated(%Config %cfg, %SafroleState %prior, %Sl
 define ?%SafroleResult @safrole.apply(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
 		%Bytes %offenders, %Block %block, %TimeSlot %ceiling, &ref %SafroleWork ~work) {
 	%slot = %block/header/unsigned/slot
-	%phases = &try @safrole.phases(%cfg, %prior/slot, %slot, %ceiling)
-	~result: %SafroleResult = &try @prepare(%cfg, %prior, %staging, %offenders, %slot, %phases,
+	%prepared = &try @safrole.prepare(%cfg, %prior, %staging, %offenders, %slot, %ceiling,
 		%block/extrinsic/tickets, ~work)
+	~result: %SafroleResult = %prepared/result
 	; Neither expected marker is supplied to the state derivation.
 	&if !@safrole.markers(~result/schedule, %block/header/unsigned) { &ret(none) }
-	%history = &try @safrole.history(%prior/entropy, %phases/changed)
-	%seed = &try @slice.sub(%history, 64, 32)
-	%slotIndex = zext i32 %phases/current to i64
-	%width = select i1 ~result/state/contest/fallback, i64 32, i64 33
-	%item = &try @slice.sub(~result/state/contest/sealers, &(mul i64 %slotIndex, %width), %width)
 	~entropy: [32 x i8]
-	%wire = &try @seal.verify(%cfg, %block/header, ~result/state/active, %item, %seed, ~work/temp, ~entropy)
+	%wire = &try @seal.verify(%cfg, %block/header, ~result/state/active, %prepared/sealer, %prepared/sealSeed, ~work/temp, ~entropy)
 	%output = @slice.from<&const i8>(&addr(~entropy[0]), 32)
-	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %phases/changed, %output, ~work/entropy)
+	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %prepared/phases/changed, %output, ~work/entropy)
 	&ret ~result
 }

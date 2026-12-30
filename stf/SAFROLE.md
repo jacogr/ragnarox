@@ -171,3 +171,19 @@ These cases supply the entropy output and post-judgment offenders.
 The archived slot doubles as the ceiling. Neither a signed header nor
 independent wall-clock evidence is available. The ticket counts exclude
 rejected batches, even when some proofs were verified before rejection.
+
+## Before sealing
+
+`@safrole.prepare` takes the same prior state, staging keys and post-judgment
+offenders as signed import, plus the proposed slot, inclusive ceiling,
+ticket submissions and a separate workspace. It checks the slot, rotates
+keys, derives markers and verifies the submitted tickets. An empty batch
+can be used to discover the pending ring before gathering submissions.
+Repeat preparation with the final batch before sealing.
+
+The returned view borrows the inputs and workspace. Its submission seed
+is posterior η₂. Its seal seed is posterior η₃. The sealer is the exact
+32-byte fallback key or 33-byte ticket for the proposed slot. The result
+has no current entropy yet and cannot be published as state. Signed import
+independently prepares the block, checks its markers, verifies both proofs
+and completes the entropy update.
