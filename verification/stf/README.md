@@ -73,6 +73,43 @@ with a Python trie each matched 1,000 C(1) values, 1,000 C(3) values and
 The [focused authorization tests](../../tests/stf/authorization.xlls)
 exercise changed queues separately.
 
+## Isolated assurances
+
+```sh
+python3 -B verification/stf/test_assurancecases.py
+python3 -B verification/stf/assurancecases.py /path/to/jam-test-vectors --level 0
+python3 -B verification/stf/assurancecases.py /path/to/jam-test-vectors --level 3
+```
+
+The [runner](assurancecases.py) authenticates separate manifests for
+the tiny and full directories using SHA-256 over sorted checksum lines.
+It independently reconstructs all JSON fields on the wire and checks
+the entire original binary. Only the assurance sequence, header fields,
+prior assignments and two supplied validator sequences enter the
+[adapter](assurancecases.xlls). No dispute extrinsic is present, so the
+supplied assignments serve as ρ†. No new guarantees enter the result.
+
+The isolated projection preserves invalid indices and ordering for
+production admission. The prior set uses the normal C(8) decoder. The
+adapter reads each complete posterior tuple and supplies only its count.
+Tiny includes a six-to-three resize outside Safrole. Full includes a
+1,023-to-six resize. Neither path changes block or state decoding.
+
+Each core has a dedicated assignment and report destination. The adapter
+supports up to 341 prior digests in total. Decoding errors and output
+staging failures abort the run. On success compare all ordered reports
+and every assignment byte with the supplied result. On rejection check
+unchanged destinations and an unchanged fixture state. Error labels are
+authenticated metadata. The optional production result independently
+establishes acceptance or rejection only.
+
+Expect five accepted and six rejected batches in each profile. The tiny
+successes include 18 signatures and four available reports. The full
+successes include 3,069 signatures and 49 available reports.
+
+Preflight at merged master `730702a` reproduced all 22 outcomes and these
+exact counts at both optimization levels with no skips.
+
 ## Isolated statistics
 
 Use the same pinned offline checkout at `3044cc34256adc5fad4699935d04c24a41e7e5cd`.

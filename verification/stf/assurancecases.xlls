@@ -1,0 +1,131 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated fixture bridge. Preserve duplicate, descending and invalid indices.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bits> { @bits.read.fixed }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-types:primitive> { @slot.read, @hash.read }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey, @validator.key.read, @ed.signature.read }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:statework> { %Assignment, @state.assignments.read, @state.assignments.write }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:report> { %WorkReport, @report.wire.stage }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+&import <rx-stf:assurancecheck> { @assurances.apply }
+
+; The host reserves aligned storage for both destinations and checks every
+; byte on rejection. Query the actual descriptor strides for this target.
+define i64 @rx_assignment_size() {
+	%next = getelementptr %Assignment, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; Each available report occupies one independent descriptor.
+define i64 @rx_report_size() {
+	%next = getelementptr %WorkReport, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; The strict block decoder would reject some test inputs before admission.
+define private ?%Slice(%Assurance) @project(%Bytes %input, i64 %cores, %Slice(%Assurance) %work) {
+	~r: %Reader = @reader.from(%input)
+	%n = &try @tag.read(~r, &(mul i64 %cores, 3))
+	%items = &try @slice.sub(%work, 0, %n)
+	~i: i64 = 0
+	; Decode each fixed field without changing its order or validator index.
+	&while icmp ult i64 ~i, %n {
+		%items/data[~i]/available = &try @bits.read.fixed(~r, %cores)
+		%items/data[~i]/validator = &try @fixed.read(~r, 2)
+		%items/data[~i]/signature = &try @ed.signature.read(~r)
+		~i = add i64 ~i, 1
+	}
+	; Never ignore bytes at the input boundary.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret %items
+}
+
+; This isolated context includes a six-to-three resize outside Safrole.
+define private ?i64 @post.count(%Bytes %raw, i64 %cores) {
+	~r: %Reader = @reader.from(%raw)
+	%n = &try @tag.read(~r, &(mul i64 %cores, 3))
+	~i: i64 = 0
+	; Consume every complete validator tuple, retaining only the count.
+	&while icmp ult i64 ~i, %n {
+		%key = &try @validator.key.read(~r)
+		~i = add i64 ~i, 1
+	}
+	; Reject unconsumed validator bytes independently of other chapters.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret %n
+}
+
+; Return zero only for an admission failure after every span was decoded.
+define private ?i64 @compute(%Config %cfg, ptr(&const %Bytes) %src, %AssuranceOutcome %slots,
+		%Slice(i8) %out, %Slice(i8) %scratch) {
+	%n = zext i32 %cfg/cores to i64
+	~votes: [1023 x %Assurance]
+	%items = &try @project(%src[0], %n, @slice.from(&addr(~votes[0]), 1023))
+	~r: %Reader = @reader.from(%src[1])
+	%slot = &try @slot.read(~r)
+	%parent = &try @hash.read(~r)
+	; The isolated header includes only slot and parent.
+	&if !@reader.empty(~r) { &ret(none) }
+	~old: [341 x %Assignment]
+	~digests: [341 x %WorkDigest]
+	~r = @reader.from(%src[2])
+	%prior = &try @state.assignments.read(~r, %cfg, @slice.from(&addr(~old[0]), 341), @slice.from(&addr(~digests[0]), 341))
+	; Excess reports or digest storage failures are adapter errors.
+	&if !@reader.empty(~r) { &ret(none) }
+	~keys: [1023 x %ValidatorKey]
+	~r = @reader.from(%src[3])
+	%active = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~keys[0]), 1023))
+	; Require exact prior C(8) framing and valid voter dimensions.
+	&if !@reader.empty(~r) { &ret(none) }
+	%posterior = &try @post.count(%src[4], %n)
+	; Both output arrays have a full slot for every core, even on rejection.
+	&if %result = @assurances.apply(%cfg, %slot, %parent, %active, %posterior, %prior, %items, %slots) {
+		~w: %Writer = @writer.from(%out)
+		; Emit a success discriminator only after admission.
+		&if !@writer.byte(~w, 0) { &ret(none) }
+		; Require space for the ordered report count before staging records.
+		&if !@natural.write(~w, %result/available/len) { &ret(none) }
+		~i: i64 = 0
+		; Preserve every available report in the order returned by the transition.
+		&while icmp ult i64 ~i, %result/available/len {
+			; Never count a staging failure as a protocol rejection.
+			&if !@report.wire.stage(~w, %cfg, %result/available/data[~i]) { &ret(none) }
+			~i = add i64 ~i, 1
+		}
+		%rows = @slice.from<&const %Assignment>(%result/assignments/data, %result/assignments/len)
+		; Append the complete post-assurance assignments before the loan ends.
+		&if !@state.assignments.write(~w, %cfg, %rows, %scratch) { &ret(none) }
+		&ret ~w/pos
+	}
+	&ret 0
+}
+
+; The host supplies five borrowed spans, one destination pair and two equal
+; buffers. Both descriptor arrays are scratch for rejection sentinels only.
+; On success they borrow local digest slots and must never be dereferenced
+; after return. Only the serialized output remains usable.
+; Negative one indicates a malformed fixture or serialization error.
+define i64 @rx_assurances(i1 %full, ptr(&const %Bytes) %src, ptr(%Assignment) %assignments,
+		ptr(%WorkReport) %reports, ptr(i8) %out, ptr(i8) %scratch, i64 %cap) {
+	~cfg: %Config = @config.tiny()
+	; Directory pins determine the expected profile.
+	&if %full { ~cfg = @config.full() }
+	%n = zext i32 ~cfg/cores to i64
+	~slots: %AssuranceOutcome = zeroinitializer
+	~slots/assignments = @slice.from(%assignments, %n)
+	~slots/available = @slice.from(%reports, %n)
+	; A protocol rejection is a present zero.
+	&if %size = @compute(~cfg, %src, ~slots, @slice.from(%out, %cap), @slice.from(%scratch, %cap)) { &ret %size }
+	&ret -1
+}
