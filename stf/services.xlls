@@ -9,13 +9,13 @@
 &import <lib:writer> { %Writer, @writer.from }
 &import <rx-hash:blake2b> { @blake2b.256 }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
-&import <rx-types:primitive> { %ServiceId, %Hash }
+&import <rx-types:primitive> { %ServiceId, %Hash, %TimeSlot }
 &import <rx-types:statekey> { %StateKey, @state.key.service }
 &import <rx-types:stateaccount> { %ServiceAccount, @state.account.read, @state.account.write }
 &import <rx-types:staterecord> {
 	%StateEntry, %RequestTimes, @state.lookup, @state.storage, @state.preimage, @state.request, @state.times.read
 }
-&import <rx-stf:footprint> { %Footprint, @footprint.storage, @account.replace, @account.funded }
+&import <rx-stf:footprint> { %Footprint, @footprint.request, @footprint.storage, @account.replace, @account.funded }
 
 %AccountRead = &struct { present: i1, value: %ServiceAccount }
 %DataRead = &struct { present: i1, value: %Bytes }
@@ -240,4 +240,154 @@ define ?i1 @services.write(&ref %Services ~view, %ServiceId %id, %Bytes %key, %D
 		&ret true
 	}
 	&ret false
+}
+
+; Stage a request or its tombstone with the exact codec prefix.
+define private i1 @request.change(&ref %Services ~view, %ServiceId %id, %Hash %hash, i32 %length,
+		%RequestTimes %times, i1 %present) {
+	~wire: [13 x i8]
+	~entry: %StateEntry
+	~history: %RequestTimes = %times
+	&try @state.request(%id, %hash, %length, ~history, @slice.from(&addr(~wire[0]), 13), ~entry)
+	~row: %DataRead
+	~row/present = %present
+	~row/value = ~entry/value
+	&ret @append(~view, ~entry/key, ~row)
+}
+
+; Appendix B new. The host chooses the service ID, funding source and terms.
+define i1 @services.create(&ref %Services ~view, %ServiceId %id, %ServiceAccount %account, i32 %length) {
+	%prior = &try(success) @services.account(~view, %id)
+	&try icmp eq i1 %prior/present, false
+	%cost = &try(success) @footprint.request(&(zext i32 %length to i64))
+	&try icmp eq i32 %account/items, %cost/items
+	&try icmp eq i64 %account/octets, %cost/octets
+	&try @account.funded(%account)
+	~empty: %RequestTimes = zeroinitializer
+	~trial: %Services = ~view
+	&try @request.change(~trial, %id, %account/code, %length, ~empty, true)
+	&try @services.put(~trial, %id, %account)
+	~view = ~trial
+	&ret true
+}
+
+; Appendix B solicit. Return 0 for success, 1 for an invalid transition
+; and 2 for an unaffordable or unrepresentable footprint.
+define ?i8 @services.solicit(&ref %Services ~view, %ServiceId %id, %Hash %hash, i32 %length, %TimeSlot %slot) {
+	%account = &try @services.account(~view, %id)
+	; The host handles missing services before entering the transition.
+	&if !%account/present { &ret(none) }
+	%prior = &try @services.request(~view, %id, %hash, %length)
+	~times: %RequestTimes = %prior/value
+	~next: %ServiceAccount = %account/value
+	; An unavailable preimage can be reopened without reserving more space.
+	&if %prior/present {
+		; Other present histories cannot be solicited again.
+		&if icmp ne i64 ~times/count, 2 { &ret 1 }
+		~times/count = 3
+		~times/slots[2] = %slot
+	; A new request reserves space for both dictionary records.
+	} &else {
+		%cost = &try @footprint.request(&(zext i32 %length to i64))
+		~zero: %Footprint = zeroinitializer
+		; Counter overflow has the same protocol outcome as insufficient funds.
+		&if %updated = @account.replace(~next, ~zero, %cost) {
+			~next = %updated
+		; Leave both records unchanged when the counters do not fit.
+		} &else { &ret 2 }
+	}
+	; Check funding even on a reopening, as required by solicit.
+	&if !@account.funded(~next) { &ret 2 }
+	~trial: %Services = ~view
+	; A short journal is a local failure.
+	&if !@request.change(~trial, %id, %hash, %length, ~times, true) { &ret(none) }
+	; Only first solicitation changes the account metadata.
+	&if !%prior/present {
+		; Keep both records private until the counters have been copied.
+		&if !@services.put(~trial, %id, ~next) { &ret(none) }
+	}
+	~view = ~trial
+	&ret 0
+}
+
+; Integrate a supplied preimage only while its exact request is still open.
+define ?i1 @services.provide(&ref %Services ~view, %ServiceId %id, %Bytes %bytes, %TimeSlot %slot) {
+	; A blob outside the request length domain has no possible matching key.
+	&if icmp uge i64 %bytes/len, 4294967294 { &ret false }
+	%account = &try @services.account(~view, %id)
+	; The recipient may have been ejected since the provision was made.
+	&if !%account/present { &ret false }
+	%length = trunc i64 %bytes/len to i32
+	~digest: [32 x i8]
+	@blake2b.256(%bytes, ~digest)
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	%prior = &try @services.request(~view, %id, ~hash, %length)
+	; An absent request cannot accept an unsolicited payload.
+	&if !%prior/present { &ret false }
+	; Only the empty sequence denotes a pending request.
+	&if icmp ne i64 %prior/value/count, 0 { &ret false }
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0] = %slot
+	~entry: %StateEntry
+	; Use the codec to produce the payload key independently of the request.
+	&if !@state.preimage(%id, ~hash, %bytes, ~entry) { &ret(none) }
+	~change: %DataRead
+	~change/present = true
+	~change/value = %bytes
+	~trial: %Services = ~view
+	; The original solicitation already charged this payload.
+	&if !@append(~trial, ~entry/key, ~change) { &ret(none) }
+	; Publish only once the opening slot is staged.
+	&if !@request.change(~trial, %id, ~hash, %length, ~times, true) { &ret(none) }
+	~view = ~trial
+	&ret true
+}
+
+; Appendix B forget. A failed eligibility check leaves all records live.
+define ?i1 @services.forget(&ref %Services ~view, %ServiceId %id, %Hash %hash, i32 %length,
+		%TimeSlot %slot, i32 %period) {
+	%account = &try @services.account(~view, %id)
+	; The host establishes the recipient before dispatch.
+	&if !%account/present { &ret(none) }
+	%prior = &try @services.request(~view, %id, %hash, %length)
+	; A missing request cannot be forgotten.
+	&if !%prior/present { &ret false }
+	~times: %RequestTimes = %prior/value
+	; Two or three markers require a strictly expired closing slot.
+	&if icmp uge i64 ~times/count, 2 {
+		%end = add i64 &(zext i32 ~times/slots[1]/value to i64), &(zext i32 %period to i64)
+		; Compare widened sums to avoid wrapping near either slot boundary.
+		&if icmp ule i64 &(zext i32 %slot/value to i64), %end { &ret false }
+	}
+	; Close an open interval and retain its payload and existing reservation.
+	&if or i1 &(icmp eq i64 ~times/count, 1), &(icmp eq i64 ~times/count, 3) {
+		; Drop the expired interval when closing a reopened request.
+		&if icmp eq i64 ~times/count, 3 { ~times/slots[0] = ~times/slots[2] }
+		~times/slots[1] = %slot
+		~times/count = 2
+		; Updating the sole request record is already atomic.
+		&if !@request.change(~view, %id, %hash, %length, ~times, true) { &ret(none) }
+		&ret true
+	}
+	%cost = &try @footprint.request(&(zext i32 %length to i64))
+	~zero: %Footprint = zeroinitializer
+	%updated = &try @account.replace(%account/value, %cost, ~zero)
+	~trial: %Services = ~view
+	; A cancelled empty solicitation must not erase a different length's blob.
+	&if icmp eq i64 ~times/count, 2 {
+		~entry: %StateEntry = zeroinitializer
+		; Construct the payload key even if the stored bytes are empty.
+		&if !@state.preimage(%id, %hash, ~entry/value, ~entry) { &ret(none) }
+		~absent: %DataRead = zeroinitializer
+		; The expired payload must disappear with the request.
+		&if !@append(~trial, ~entry/key, ~absent) { &ret(none) }
+	}
+	; Both cancellation and expunging release the entire reservation.
+	&if !@request.change(~trial, %id, %hash, %length, ~times, false) { &ret(none) }
+	; A resource failure cannot publish only part of this removal.
+	&if !@services.put(~trial, %id, %updated) { &ret(none) }
+	~view = ~trial
+	&ret true
 }

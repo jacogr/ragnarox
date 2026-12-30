@@ -148,3 +148,39 @@ Run `tools/native-xllc test tests/stf/services.xlls -O0` and repeat at
 
 Run `tools/native-xllc test tests/stf/servicepolicy.xlls -O0` and repeat
 at `-O3` for [policy cases](../tests/stf/servicepolicy.xlls).
+
+## Solicitation, provision and expunging
+
+The [service journal](services.xlls) implements the dictionary transitions
+from [Appendix B](../vendor/graypaper/text/pvm_invocations.tex) and
+[§12 preimage integration](../vendor/graypaper/text/accumulation.tex).
+Supply a consistent prior state, validated request lengths, the block slot
+and the selected profile period. The invocation layer first checks the
+register domain, target and caller permissions in host-call order.
+Optional results reserve `none` for invalid local inputs and failures
+such as insufficient journal space. An unsuccessful transition never
+publishes partial metadata or dictionary entries.
+
+* `@services.create(view, id, account, length)` requires an unused ID
+  and a funded account with the counters for one code request. It stages
+  both the supplied metadata and that empty request or returns false.
+  The caller chooses the ID, metadata and source of funds.
+* `@services.solicit(view, id, hash, length, slot)` reserves two items
+  and 81 + length bytes for a new request. For a two-marker request,
+  it appends the reopening slot without charging again. The result is
+  0 for success, 1 for an invalid transition and 2 for insufficient
+  funds or overflow.
+* `@services.provide(view, id, bytes, slot)` computes the digest and
+  stages the payload with its opening slot only if the exact request
+  remains empty. It returns false for an ineligible provision.
+* `@services.forget(view, id, hash, length, slot, period)` cancels a
+  pending request or closes a one-marker interval. With two or three
+  markers it requires `closingSlot + period < slot`. For two it removes
+  both records. For three it keeps the latest opening and closes it
+  at the current slot. Only removing a request releases its reservation.
+  Missing requests and premature expiration return false.
+
+The [tiny profile](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/README.md)
+uses 32 slots and the full profile uses 19,200 slots. Run
+`tools/native-xllc test tests/stf/requests.xlls -O0` and repeat at
+`-O3` for [request cases](../tests/stf/requests.xlls).
