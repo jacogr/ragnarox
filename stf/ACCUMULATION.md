@@ -129,3 +129,39 @@ An impossible reservation, malformed state, overflow or short space
 returns `none`. Treat all output space as scratch on failure.
 Run `tools/native-xllc test tests/stf/round.xlls -O0` and repeat at
 `-O3` for [partition cases](../tests/stf/round.xlls).
+
+## Sequential accumulation
+
+[The scheduler](schedule.xlls) iterates `eq:accseq` and derives the
+nonzero service dictionary in `eq:accumulationstatisticsdef`.
+Call `@schedule.run(view, initial, eligible, privileges, space, execute, context)`
+with the computed initial budget, eligible reports and initial free
+allocations. Each productive round consumes a whole report prefix,
+accepted transfers or the initial allocations. Stop when no work fits.
+Previously deferred transfers precede newly created ones.
+
+The synchronous `%ExecuteRound(T)` callback receives private context,
+a working journal, read-only jobs and an initially empty reply. Execute
+all jobs from the same round state and merge selected effects into the
+working journal. Return `ok`, one actual gas value per job in job order
+and the surviving transfers in service and emission order. Gas must
+include transfer charges. Supply a terminating, metered executor.
+The callback must never invalidate a prefix retained by the caller.
+Report a local failure by leaving `ok` false. Stage other effects in
+disposable context until the complete schedule succeeds.
+
+In addition to the round workspace, supply disjoint `%ScheduleSpace`
+slices for the largest pending sequence, all processed transfers and
+one nonzero total per service. Reply arrays must survive until the next
+callback. Transfer memo backing must survive the schedule and any use
+of the returned processed sequence. Every invocation may borrow its
+input arrays only for the duration of that callback.
+
+On success the service journal advances and the scheduler returns the
+number of accumulated reports, processed transfers in execution order
+and unsigned service-ordered totals for Statistics. Any local error,
+invalid gas result or exhausted storage returns `none` without publishing
+journal changes. Discard the workspace and callback context on failure.
+
+Run `tools/native-xllc test tests/stf/schedule.xlls -O0` and repeat at
+`-O3` for [scheduler cases](../tests/stf/schedule.xlls).
