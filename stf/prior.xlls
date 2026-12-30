@@ -1,0 +1,178 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, chapters C(1) through C(16).
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { %TimeSlot, @slot.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:stateauth> { %AuthPool, @state.pools.read, @state.queues.read }
+&import <rx-types:statehistory> { %RecentBlock, @state.history.read }
+&import <rx-types:statesafrole> { %Entropy, %Safrole, @state.validators.read, @state.entropy.read, @state.safrole.read }
+&import <rx-types:statecontrol> { %AlwaysAcc, %Judgements, @state.judgements.read, @state.privileges.read, @state.accumulated.read }
+&import <rx-types:stateactivity> { %Activity, @state.activity.read }
+&import <rx-types:statework> { %Assignment, %Ready, %ReadySlot, @state.assignments.read, @state.ready.read }
+&import <rx-types:stateoutput> { %AccOutput, @state.outputs.read }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:stateaccount> { @state.account.read }
+&import <rx-types:statekey> { %StateKey }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-stf:reportcontext> { %ReportContext, %ReportAccount }
+&import <rx-stf:accstate> { %AccControl }
+
+%Prior = &struct {
+	slot: %TimeSlot, entropy: %Entropy, contest: %Safrole, active: %Slice(%ValidatorKey),
+	previous: %Slice(%ValidatorKey), staging: %Slice(%ValidatorKey), sets: %Judgements, context: %ReportContext,
+	control: %AccControl, activity: %Activity, extra: %Slice(&const %StateEntry)
+}
+%PriorSpace = &struct {
+	pools: %Slice(%AuthPool), blocks: %Slice(%RecentBlock), peaks: %Slice(%Peak),
+	pending: %Slice(%ValidatorKey), tickets: %Slice(%Ticket), staging: %Slice(%ValidatorKey),
+	active: %Slice(%ValidatorKey), previous: %Slice(%ValidatorKey), assignments: %Slice(%Assignment),
+	assigned: %Slice(%WorkDigest), free: %Slice(%AlwaysAcc), activity: %Activity,
+	ready: %Slice(%ReadySlot), entries: %Slice(%Ready), queued: %Slice(%WorkDigest),
+	history: %Slice(%Bytes), outputs: %Slice(%AccOutput), accounts: %Slice(%ReportAccount)
+}
+
+; Decode only C(255,s). Service records have the identifier in the other lane.
+define private ?i32 @prior.id(&const %StateKey ~key) {
+	; The fixed discriminator and all padding bytes must match.
+	&if icmp ne i8 ~key[0], 255 { &ret(none) }
+	~id: i32 = 0
+	~i: i64 = 8
+	; Each odd byte contributes one little-endian octet.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		~id = or i32 &(shl i32 ~id, 8), &(zext i8 ~key[~i] to i32)
+		~i = sub i64 ~i, 1
+		; Exclude the discriminator from the zero checks.
+		&if icmp ne i64 ~i, 0 {
+			; Other interleaved records are opaque to Reports.
+			&if icmp ne i8 ~key[~i], 0 { &ret(none) }
+		}
+	}
+	~i = 8
+	; A hash suffix cannot be part of an account key.
+	&while icmp ult i64 ~i, 31 {
+		; Stop at the first nonzero suffix byte.
+		&if icmp ne i8 ~key[~i], 0 { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret ~id
+}
+
+; Build the canonical numeric account index directly from the prior map.
+define private ?%Slice(%ReportAccount) @prior.accounts(%Slice(&const %StateEntry) %entries, %Slice(%ReportAccount) %space) {
+	~n: i64 = 0
+	~i: i64 = 0
+	; Keep opaque values in the journal even when no account projection exists.
+	&while icmp ult i64 ~i, %entries/len {
+		; Insert each account exactly once in unsigned service order.
+		&if %id = @prior.id(%entries/data[~i]/key) {
+			; Reject short storage before moving any row.
+			&if icmp uge i64 ~n, %space/len { &ret(none) }
+			~at: i64 = ~n
+			; Shift larger identifiers out of the way.
+			&while icmp ne i64 ~at, 0 {
+				%prev = sub i64 ~at, 1
+				%key = %space/data[%prev]/id/value
+				; The input map must contain unique keys.
+				&if icmp eq i32 %key, %id { &ret(none) }
+				; Stop after the nearest lower identifier.
+				&if icmp ult i32 %key, %id { &break }
+				%space/data[~at] = %space/data[%prev]
+				~at = %prev
+			}
+			~r: %Reader = @reader.from(%entries/data[~i]/value)
+			%space/data[~at]/id/value = %id
+			%space/data[~at]/account = &try @state.account.read(~r)
+			; Account metadata has no extension bytes.
+			&if !@reader.empty(~r) { &ret(none) }
+			~n = add i64 ~n, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret &try @slice.sub(%space, 0, ~n)
+}
+
+; All positional chapters are mandatory, including replaced output logs.
+define ?%Prior @prior.read(%Config %cfg, %Slice(&const %Bytes) %chapters,
+		%Slice(&const %StateEntry) %extra, %PriorSpace %s) {
+	; Reject missing or additional chapter positions.
+	&if icmp ne i64 %chapters/len, 16 { &ret(none) }
+	~out: %Prior = zeroinitializer
+	~out/extra = %extra
+	~out/context/accounts = &try @prior.accounts(%extra, %s/accounts)
+	~r: %Reader
+	~r = @reader.from(%chapters/data[0])
+	~out/context/pools = &try @state.pools.read(~r, %cfg, %s/pools)
+	; Consume the entire C(1) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[1])
+	~out/control/queues = &try @state.queues.read(~r, %cfg)
+	; Consume the entire C(2) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[2])
+	~out/context/history = &try @state.history.read(~r, %cfg, %s/blocks, %s/peaks)
+	; Consume the entire C(3) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[3])
+	~out/contest = &try @state.safrole.read(~r, %cfg, %s/pending, %s/tickets)
+	; Consume the entire C(4) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[4])
+	~out/sets = &try @state.judgements.read(~r)
+	; Consume the entire C(5) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[5])
+	~out/entropy = &try @state.entropy.read(~r)
+	; Consume the entire C(6) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[6])
+	~out/staging = &try @state.validators.read(~r, %cfg, %s/staging)
+	; Consume the entire C(7) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[7])
+	~out/active = &try @state.validators.read(~r, %cfg, %s/active)
+	; Consume the entire C(8) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[8])
+	~out/previous = &try @state.validators.read(~r, %cfg, %s/previous)
+	; Consume the entire C(9) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[9])
+	~out/context/prior = &try @state.assignments.read(~r, %cfg, %s/assignments, %s/assigned)
+	; Consume the entire C(10) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[10])
+	~out/slot = &try @slot.read(~r)
+	; Consume the entire C(11) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[11])
+	~out/control/privileges = &try @state.privileges.read(~r, %cfg, %s/free)
+	; Consume the entire C(12) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[12])
+	~out/activity = &try @state.activity.read(~r, %cfg, %s/activity)
+	; Consume the entire C(13) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[13])
+	~out/context/ready = &try @state.ready.read(~r, %cfg, %s/ready, %s/entries, %s/queued)
+	; Consume the entire C(14) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[14])
+	~out/context/accumulated = &try @state.accumulated.read(~r, %cfg, %s/history)
+	; Consume the entire C(15) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%chapters/data[15])
+	%outputs = &try @state.outputs.read(~r, %s/outputs)
+	; Consume the entire C(16) value.
+	&if !@reader.empty(~r) { &ret(none) }
+	~out/control/staging = %chapters/data[6]
+	; Prior statistics and validator sets must agree on every voter.
+	&if icmp ne i64 ~out/activity/current/len, ~out/active/len { &ret(none) }
+	&ret ~out
+}
