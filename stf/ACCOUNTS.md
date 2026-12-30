@@ -184,3 +184,28 @@ The [tiny profile](https://github.com/jam-conformance/jam-test-vectors/blob/3044
 uses 32 slots and the full profile uses 19,200 slots. Run
 `tools/native-xllc test tests/stf/requests.xlls -O0` and repeat at
 `-O3` for [request cases](../tests/stf/requests.xlls).
+
+## Parallel invocation state
+
+`@services.snapshot(view, storage)` freezes the current journal into
+a sorted, unique index of `%StateEntry` records. Supply disjoint storage
+large enough for the prior entries and peak live key count while applying
+the retained changes. Duplicate prior keys or short space return `none`.
+The index borrows payloads from the immutable prior and retained journal
+prefix. Keep both alive and never restore across that prefix while the
+index is in use.
+
+Initialize each invocation with the same snapshot and separate writable
+journal rows and byte storage. After resolving the winning invocation
+for a service under §12, `@services.merge(destination, source, id)`
+copies only that service's live journal changes, including deletions,
+to the destination. A failed copy leaves the destination prefix intact.
+Use a distinct destination and retain each source until resolution ends.
+
+The journal records the logical service ID on every change because
+key hashing cannot reliably expose a record's owner. Raw `%ServiceChange`
+layouts now include this field. Allocate typed slots and initialize the
+journal with `@services.init`. No wire layout changes.
+
+Run `tools/native-xllc test tests/stf/snapshot.xlls -O0` and repeat at
+`-O3` for [journal isolation cases](../tests/stf/snapshot.xlls).

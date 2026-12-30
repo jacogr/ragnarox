@@ -21,7 +21,7 @@
 %DataRead = &struct { present: i1, value: %Bytes }
 %RequestRead = &struct { present: i1, value: %RequestTimes }
 
-%ServiceChange = &struct { entry: %StateEntry, present: i1, end: i64, serial: i64 }
+%ServiceChange = &struct { service: %ServiceId, entry: %StateEntry, present: i1, end: i64, serial: i64 }
 %Services = &struct {
 	prior: %Slice(&const %StateEntry), changes: %Slice(%ServiceChange), arena: %Slice(i8),
 	count: i64, used: i64, serial: i64
@@ -67,10 +67,11 @@ define i1 @services.restore(&ref %Services ~view, %ServiceMark %mark) {
 }
 
 ; Copy the encoded value before publishing a row. A deletion owns no bytes.
-define private i1 @append(&ref %Services ~view, &const %StateKey ~key, %DataRead %change) {
+define private i1 @append(&ref %Services ~view, %ServiceId %id, &const %StateKey ~key, %DataRead %change) {
 	&try icmp ult i64 ~view/count, ~view/changes/len
 	&try icmp ne i64 ~view/serial, -1
 	~row: %ServiceChange = zeroinitializer
+	~row/service = %id
 	~row/entry/key = ~key
 	~row/present = %change/present
 	~row/end = ~view/used
@@ -141,7 +142,7 @@ define i1 @services.put(&ref %Services ~view, %ServiceId %id, %ServiceAccount %a
 	~change: %DataRead
 	~change/present = true
 	~change/value = @slice.from<&const i8>(&addr(~encoded[0]), ~w/pos)
-	&ret @append(~view, ~key, ~change)
+	&ret @append(~view, %id, ~key, ~change)
 }
 
 ; The caller establishes the account is empty and deletion is authorized.
@@ -149,7 +150,7 @@ define i1 @services.delete(&ref %Services ~view, %ServiceId %id) {
 	~key: %StateKey
 	@state.key.service(255, %id, ~key)
 	~absent: %DataRead = zeroinitializer
-	&ret @append(~view, ~key, ~absent)
+	&ret @append(~view, %id, ~key, ~absent)
 }
 
 ; Storage keys need four bytes of prefix space in addition to the logical key.
@@ -233,7 +234,7 @@ define ?i1 @services.write(&ref %Services ~view, %ServiceId %id, %Bytes %key, %D
 		&if !@account.funded(%projected) { &ret false }
 		~trial: %Services = ~view
 		; Both writes touch only the unused suffix until the view is published.
-		&if !@append(~trial, ~entry/key, %change) { &ret(none) }
+		&if !@append(~trial, %id, ~entry/key, %change) { &ret(none) }
 		; Drop the tentative payload on a local metadata failure.
 		&if !@services.put(~trial, %id, %projected) { &ret(none) }
 		~view = ~trial
@@ -252,7 +253,7 @@ define private i1 @request.change(&ref %Services ~view, %ServiceId %id, %Hash %h
 	~row: %DataRead
 	~row/present = %present
 	~row/value = ~entry/value
-	&ret @append(~view, ~entry/key, ~row)
+	&ret @append(~view, %id, ~entry/key, ~row)
 }
 
 ; Appendix B new. The host chooses the service ID, funding source and terms.
@@ -338,7 +339,7 @@ define ?i1 @services.provide(&ref %Services ~view, %ServiceId %id, %Bytes %bytes
 	~change/value = %bytes
 	~trial: %Services = ~view
 	; The original solicitation already charged this payload.
-	&if !@append(~trial, ~entry/key, ~change) { &ret(none) }
+	&if !@append(~trial, %id, ~entry/key, ~change) { &ret(none) }
 	; Publish only once the opening slot is staged.
 	&if !@request.change(~trial, %id, ~hash, %length, ~times, true) { &ret(none) }
 	~view = ~trial
@@ -382,12 +383,121 @@ define ?i1 @services.forget(&ref %Services ~view, %ServiceId %id, %Hash %hash, i
 		&if !@state.preimage(%id, %hash, ~entry/value, ~entry) { &ret(none) }
 		~absent: %DataRead = zeroinitializer
 		; The expired payload must disappear with the request.
-		&if !@append(~trial, ~entry/key, ~absent) { &ret(none) }
+		&if !@append(~trial, %id, ~entry/key, ~absent) { &ret(none) }
 	}
 	; Both cancellation and expunging release the entire reservation.
 	&if !@request.change(~trial, %id, %hash, %length, ~times, false) { &ret(none) }
 	; A resource failure cannot publish only part of this removal.
 	&if !@services.put(~trial, %id, %updated) { &ret(none) }
 	~view = ~trial
+	&ret true
+}
+
+; Compare the full serialized key rather than guessing which records
+; represent account metadata from the bytes of a hashed suffix.
+define private i32 @compare.key(&const %StateKey ~a, &const %StateKey ~b) {
+	~i: i64 = 0
+	; Unsigned lexicographic order matches the extra entries in C.
+	&while icmp ult i64 ~i, 31 {
+		; The first difference determines the order.
+		&if icmp ne i8 ~a[~i], ~b[~i] {
+			&ret sub i32 &(zext i8 ~a[~i] to i32), &(zext i8 ~b[~i] to i32)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret 0
+}
+
+; Apply one record to a sorted scratch dictionary. Prior entries must
+; be unique, whereas a committed journal can overwrite earlier records.
+define private i1 @place(%Slice(%StateEntry) %out, &ref i64 ~count, &const %StateEntry ~entry,
+		i1 %present, i1 %prior) {
+	~lo: i64 = 0
+	~hi: i64 = ~count
+	; Lower-bound search includes a possible existing key.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		; Smaller keys are excluded from the insertion position.
+		&if icmp slt i32 &(@compare.key(%out/data[%mid]/key, ~entry/key)), 0 {
+			~lo = add i64 %mid, 1
+		; Keep larger or equal keys as the upper bound.
+		} &else {
+			~hi = %mid
+		}
+	}
+	; A match may represent an overwrite or deletion.
+	&if icmp ult i64 ~lo, ~count {
+		; Check all key bytes to distinguish a hit from its successor.
+		&if icmp eq i32 &(@compare.key(%out/data[~lo]/key, ~entry/key)), 0 {
+			&try icmp eq i1 %prior, false
+			; The latest visible payload wins, including an empty value.
+			&if %present {
+				%out/data[~lo] = ~entry
+				&ret true
+			}
+			~count = sub i64 ~count, 1
+			; Close the gap without mutating borrowed payload bytes.
+			&while icmp ult i64 ~lo, ~count {
+				%from = add i64 ~lo, 1
+				%out/data[~lo] = %out/data[%from]
+				~lo = %from
+			}
+			&ret true
+		}
+	}
+	; Deleting a missing key has no effect.
+	&if !%present { &ret true }
+	&try icmp ult i64 ~count, %out/len
+	~pos: i64 = ~count
+	; Move higher records back one position to insert the new key.
+	&while icmp ugt i64 ~pos, ~lo {
+		%prev = sub i64 ~pos, 1
+		%out/data[~pos] = %out/data[%prev]
+		~pos = %prev
+	}
+	%out/data[~lo] = ~entry
+	~count = add i64 ~count, 1
+	&ret true
+}
+
+; Freeze a journal prefix into a caller-owned index for a shared immutable
+; round input or posterior serialization. Payload bytes remain borrowed.
+define ?%Slice(&const %StateEntry) @services.snapshot(&const %Services ~view, %Slice(%StateEntry) %out) {
+	~count: i64 = 0
+	~i: i64 = 0
+	; Validate uniqueness without assuming a sorted prior dictionary.
+	&while icmp ult i64 ~i, ~view/prior/len {
+		; Reject duplicate prior rows and short output space.
+		&if !@place(%out, ~count, ~view/prior/data[~i], true, true) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Apply only retained rows in publication order.
+	&while icmp ult i64 ~i, ~view/count {
+		; The scratch space must support every intermediate dictionary.
+		&if !@place(%out, ~count, ~view/changes/data[~i]/entry, ~view/changes/data[~i]/present, false) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const %StateEntry>(%out/data, ~count)
+}
+
+; Copy the selected service's effects from an invocation over the shared
+; round snapshot. The caller has resolved its supervisor and authority.
+define i1 @services.merge(&ref %Services ~dest, &const %Services ~source, %ServiceId %id) {
+	~trial: %Services = ~dest
+	~i: i64 = 0
+	; Each logged row carries its logical service even for opaque state keys.
+	&while icmp ult i64 ~i, ~source/count {
+		%row = ~source/changes/data[~i]
+		; Never include another account's writes from the same invocation.
+		&if icmp eq i32 %row/service/value, %id/value {
+			~change: %DataRead
+			~change/present = %row/present
+			~change/value = %row/entry/value
+			&try @append(~trial, %id, ~source/changes/data[~i]/entry/key, ~change)
+		}
+		~i = add i64 ~i, 1
+	}
+	~dest = ~trial
 	&ret true
 }
