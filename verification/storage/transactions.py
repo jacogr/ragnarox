@@ -49,6 +49,7 @@ def incompatible(image, out, level):
         # A failed fixture must never count as a successful refusal.
         if image.sqlite3_open(path, c.byref(db)):
             raise ValueError(f"{level} cannot open fixture {index}")
+        # Seed the foreign schema with a row whose contents must survive refusal.
         try:
             # Populate the unrelated table too, so provisional creation must roll back.
             table = "unrelated" if "unrelated" in schema else "rx"
@@ -56,6 +57,7 @@ def incompatible(image, out, level):
             # Verify that the exact SQLite engine accepts the foreign schema.
             if image.sqlite3_exec(db, sql.encode(), None, None, None):
                 raise ValueError(f"{level} cannot populate fixture {index}")
+        # Release the fixture handle even if table creation or insertion failed.
         finally:
             # Close the setup connection before testing the adapter.
             if image.sqlite3_close(db):
