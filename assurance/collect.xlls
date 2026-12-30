@@ -1,0 +1,80 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex, eq:assurancesig.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <rx-codecs:bits> { @bits.at }
+&import <rx-types:primitive> { %Hash }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:statework> { %Assignment }
+&import <rx-stf:assurancecheck> { @assurances.attested }
+
+%AssuranceHead = &struct {
+	cfg: %Config, parent: %Hash, active: %Slice(%ValidatorKey), judged: %Slice(%Assignment)
+}
+
+; Authentication uses the prior validator sequence, including on resize.
+define i1 @assurance.head(&const %AssuranceHead ~head) {
+	&try icmp eq i64 ~head/parent/bytes/len, 32
+	&try icmp ule i32 ~head/cfg/cores, 341
+	&try icmp eq i64 ~head/judged/len, &(zext i32 ~head/cfg/cores to i64)
+	&ret @config.validators(~head/cfg, ~head/active/len)
+}
+
+; Stage in ascending validator order. Only publish after every signature,
+; index and set bit passes. Peers need no access to our local custody.
+define ?%Slice(%Assurance) @assurance.collect(&const %AssuranceHead ~head,
+		%Slice(%Assurance) %items, %Slice(%Assurance) %slots) {
+	; Validate dimensions even for the empty list.
+	&if !@assurance.head(~head) { &ret(none) }
+	; Distinct indices cannot exceed the number of registered validators.
+	&if icmp ugt i64 %items/len, ~head/active/len { &ret(none) }
+	%out = &try @slice.sub(%slots, 0, %items/len)
+	~positions: [1023 x i16] = zeroinitializer
+	~i: i64 = 0
+	; Save one-based source positions so zero can mark an unseen validator.
+	&while icmp ult i64 ~i, %items/len {
+		%item = %items/data[~i]
+		%v = %item/validator
+		; Only prior validator indices are admissible.
+		&if icmp uge i64 %v, ~head/active/len { &ret(none) }
+		; Reject a second statement even if the signature is identical.
+		&if icmp ne i16 ~positions[%v], 0 { &ret(none) }
+		; Never infer a different bit count from a matching byte count.
+		&if icmp ne i64 %item/available/len, ~head/judged/len { &ret(none) }
+		~core: i64 = 0
+		; Judgment removals take effect before this vote.
+		&while icmp ult i64 ~core, ~head/judged/len {
+			%set = &try @bits.at(%item/available, ~core)
+			; Do not inspect absent assignments behind unset bits.
+			&if %set {
+				; Even a single vote needs a surviving assignment.
+				&if !~head/judged/data[~core]/present { &ret(none) }
+				; A malformed caller view cannot move a report between cores.
+				&if icmp ne i64 ~head/judged/data[~core]/guarantee/report/core/value, ~core { &ret(none) }
+			}
+			~core = add i64 ~core, 1
+		}
+		%key = ~head/active/data[%v]/ed/bytes
+		; Authenticate even an entirely clear bitmap.
+		&if !@assurances.attested(~head/cfg, ~head/parent, %key, %item) { &ret(none) }
+		~i = add i64 ~i, 1
+		~positions[%v] = trunc i64 ~i to i16
+	}
+	~i = 0
+	~written: i64 = 0
+	; The destination is disjoint from all input records.
+	&while icmp ult i64 ~i, ~head/active/len {
+		%pos = zext i16 ~positions[~i] to i64
+		; Skip validators with no received statement.
+		&if icmp ne i64 %pos, 0 {
+			%source = sub i64 %pos, 1
+			%out/data[~written] = %items/data[%source]
+			~written = add i64 ~written, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret %out
+}

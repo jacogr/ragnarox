@@ -93,3 +93,22 @@ when retention expires. Empty exports have no timed rows. Keep shared
 proof material live for whichever class remains. After detaching either
 class start a fresh column for a new assignment. Preserve the obligation
 history to distinguish replays. The caller owns persistence and recovery.
+
+## Collecting peer statements
+
+Use [collect.xlls](collect.xlls) with an accepted parent hash, chain
+configuration, prior active validator order and assignments surviving
+judgments. Call `@assurance.collect(head, items, slots)` on unordered
+`%Assurance` values. Keep destination records disjoint from inputs.
+The result borrows the bitmaps and signatures and orders records by
+validator index. No record is written on failure. Invalid signatures,
+inconsistent widths or padding, absent core votes and repeated signers
+reject the batch. A clear bitmap still requires a valid signature.
+
+Use the result with [Assurances](../stf/ASSURANCES.md). Its transition
+checks strict order again and applies the supermajority before expiry
+and validator resizing. Peer signatures attest to their own custody.
+They do not provide evidence of local possession.
+
+Run `tools/native-xllc test tests/assurance/collect.xlls -O0` and repeat
+at `-O3` for reversed input order, duplicates and changed parents.

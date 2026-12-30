@@ -4,7 +4,7 @@
 ; Gray Paper v0.8.1 reporting_assurance.tex, The Assurances Extrinsic.
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:writer> { %Writer, @writer.from }
-&import <rx-codecs:bits> { @bits.at }
+&import <rx-codecs:bits> { %Bits, @bits.at, @bits.write.fixed }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
 &import <rx-types:primitive> { %Hash, %TimeSlot, @hash.write }
 &import <rx-types:config> { %Config, @config.validators }
@@ -16,18 +16,25 @@
 &import <rx-stf:assurances> { %AssuranceOutcome, @assurances.resolve }
 
 ; Signatures bind the header parent and the exact fixed-width availability bits.
-define private i1 @attested(%Hash %parent, %Bytes %key, %Assurance %item) {
+define i1 @assurances.message(%Config %cfg, %Hash %parent, %Bits %available, &ref [45 x i8] ~message) {
+	%n = zext i32 %cfg/cores to i64
+	&try icmp ule i64 %n, 341
 	~payload: [75 x i8]
 	~w: %Writer = @writer.from(@slice.from(&addr(~payload[0]), 75))
 	&try @hash.write(~w, %parent)
-	%bits = %item/available/bytes
-	&try @bytes.write.fixed(~w, %bits/len, %bits)
+	&try @bits.write.fixed(~w, %n, %available)
 	~digest: [32 x i8]
 	@blake2b.256(@slice.from<&const i8>(&addr(~payload[0]), ~w/pos), ~digest)
-	~message: [45 x i8]
 	~w = @writer.from(@slice.from(&addr(~message[0]), 45))
 	&try @bytes.write.fixed(~w, 13, &s"jam_available")
 	&try @bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~digest[0]), 32))
+	&ret true
+}
+
+; Share the same preimage and signature checks with off-chain collection.
+define i1 @assurances.attested(%Config %cfg, %Hash %parent, %Bytes %key, %Assurance %item) {
+	~message: [45 x i8]
+	&try @assurances.message(%cfg, %parent, %item/available, ~message)
 	&ret @ed25519.verify(%key, @slice.from<&const i8>(&addr(~message[0]), 45), %item/signature/bytes)
 }
 
@@ -70,7 +77,7 @@ define ?%AssuranceOutcome @assurances.apply(%Config %cfg, %TimeSlot %slot, %Hash
 			~core = add i64 ~core, 1
 		}
 		; Reconstruct and verify the signed message even for a clear bitmap.
-		&if !@attested(%parent, %active/data[%item/validator]/ed/bytes, %item) { &ret(none) }
+		&if !@assurances.attested(%cfg, %parent, %active/data[%item/validator]/ed/bytes, %item) { &ret(none) }
 		~i = add i64 ~i, 1
 	}
 	&ret &try @assurances.resolve(%cfg, %slot, %active/len, %posterior, %judged,
