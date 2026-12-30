@@ -1,0 +1,201 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-stf:accstate> { %AccState, %AccScratch, @acc.checkpoint, @acc.finish }
+&import <rx-stf:acchost> { @acc.host }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:statecontrol> { %Privileges }
+&import <rx-types:stateauth> { %AuthQueues }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, &Access::Write }
+&import <rx-pvm:calls> { &HostCode::CORE, &HostCode::WHO, &HostCode::HUH }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-stf:hostroles> { %ControlBytes, @host.assign, @host.designate }
+
+&test "assign checks the queue before the core and commits both replacement fields" {
+	%cfg = @config.tiny()
+	~p: %Privileges = zeroinitializer
+	~p/assigners = &s"\01\00\00\00\00\00\00\00"
+	~old: [5120 x i8] = zeroinitializer
+	~old[0] = 123
+	~q: %AuthQueues
+	~q/hashes = @slice.from<&const i8>(&addr(~old[0]), 5120)
+	~buf: [5128 x i8]
+	~arena: %ControlBytes = zeroinitializer
+	~arena/bytes = @slice.from(&addr(~buf[0]), 5128)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~pages[0]/bytes[2559] = 55
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 2
+	~r[8] = 67073
+	~r[9] = -1
+	~gas: i64 = 1818
+	%fault = &try @host.assign(%cfg, zeroinitializer, ~p, ~q, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %fault, &Reply::Panic
+	&try icmp eq i64 ~r[7], 2
+	~r[8] = 65536
+	~gas = 1818
+	%core = &try @host.assign(%cfg, zeroinitializer, ~p, ~q, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %core, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::CORE
+	~r[7] = 0
+	~gas = 1818
+	%denied = &try @host.assign(%cfg, zeroinitializer, ~p, ~q, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %denied, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~r[7] = 1
+	~gas = 1818
+	%who = &try @host.assign(%cfg, zeroinitializer, ~p, ~q, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %who, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	&try icmp eq i64 ~arena/used, 0
+	~r[7] = 1
+	~r[9] = 4294967295
+	~gas = 1818
+	%ok = &try @host.assign(%cfg, zeroinitializer, ~p, ~q, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 0
+	&try icmp eq i64 ~arena/used, 5128
+	&try icmp eq i8 ~p/assigners/data[0], 1
+	&try icmp eq i8 ~p/assigners/data[7], 255
+	&try icmp eq i8 ~q/hashes/data[0], 123
+	&try icmp eq i8 ~q/hashes/data[5119], 55
+	&try icmp eq i8 ~old[5119], 0
+}
+
+&test "designate charges wide counts and captures the staging set before publication" {
+	%cfg = @config.tiny()
+	~buf: [2017 x i8]
+	~arena: %ControlBytes = zeroinitializer
+	~arena/bytes = @slice.from(&addr(~buf[0]), 2017)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~pages[0]/bytes[2015] = 67
+	~staging: %Bytes = zeroinitializer
+	~d: %ServiceId = zeroinitializer
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 65536
+	~r[8] = -1
+	~gas: i64 = -1
+	%short = &try @host.designate(%cfg, ~d, ~d, ~staging, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	~r[8] = 5
+	~gas = 2610
+	%invalid = &try @host.designate(%cfg, ~d, ~d, ~staging, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %invalid, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~arena/used, 0
+	~r[7] = 65536
+	~r[8] = 6
+	~gas = 2912
+	~other: %ServiceId
+	~other/value = 1
+	%denied = &try @host.designate(%cfg, ~other, ~d, ~staging, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %denied, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~arena/used, 0
+	; Room for the raw keys alone cannot hold the full chapter.
+	~arena/bytes/len = 2016
+	~r[7] = 65536
+	~gas = 2912
+	&try(failure = &HostError::Resources) @host.designate(%cfg, ~d, ~d, ~staging, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i64 ~arena/used, 0
+	&try icmp eq i64 ~staging/len, 0
+	~arena/bytes/len = 2017
+	~gas = 2912
+	%ok = &try @host.designate(%cfg, ~d, ~d, ~staging, ~arena, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&try icmp eq i64 ~gas, 0
+	~pages[0]/bytes[2015] = 0
+	&try icmp eq i64 ~staging/len, 2017
+	&try icmp eq i64 ~arena/used, 2017
+	&try icmp eq i8 ~staging/data[0], 6
+	&try icmp eq i8 ~staging/data[2016], 67
+}
+
+; Assign core zero while retaining authority for the next update.
+define private i1 @repeat.assign(&ref %AccState ~s, &ref %Memory ~ram, i8 %byte) {
+	~ram/pages/data[0]/bytes[0] = %byte
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~gas: i64 = 1818
+	~reply: %Reply = &Reply::Panic
+	@acc.host(17, ~gas, ~r, ~ram, ~s, ~reply)
+	&try icmp eq i8 ~reply, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&ret icmp eq i8 ~s/current/control/queues/hashes/data[0], %byte
+}
+
+&test "assign reuses two pairs across checkpoints and reloads assigners changed by bless" {
+	~s: %AccState = zeroinitializer
+	~s/config = @config.tiny()
+	~old: [5120 x i8] = zeroinitializer
+	~s/current/control/queues/hashes = @slice.from<&const i8>(&addr(~old[0]), 5120)
+	~s/current/control/privileges/assigners = &s"\00\00\00\00\00\00\00\00"
+	~buf: [10264 x i8]
+	~s/arena/bytes = @slice.from(&addr(~buf[0]), 10264)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~i: i64 = 0
+	; Repeat without checkpointing inside one pair.
+	&while icmp ult i64 ~i, 12 {
+		&try @repeat.assign(~s, ~ram, &(trunc i64 ~i to i8))
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~s/arena/used, 5128
+	~gas: i64 = 103
+	~r: [13 x i64] = zeroinitializer
+	&try icmp eq i8 &(@acc.checkpoint(~s, ~gas, ~r[7])), &Reply::Continue
+	; A short second reservation leaves the protected pair untouched.
+	~s/arena/bytes/len = 10255
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 1818
+	~pages[0]/bytes[0] = 12
+	&try(failure = &HostError::Resources) @host.assign(~s/config, ~s/id, ~s/current/control/privileges,
+		~s/current/control/queues, ~s/arena, ~gas, ~r, ~ram)
+	&try icmp eq i64 ~s/arena/used, 5128
+	&try icmp eq i8 ~s/current/control/queues/hashes/data[0], 11
+	~s/arena/bytes/len = 10264
+	&try @repeat.assign(~s, ~ram, 12)
+	; Bless changes core one between two updates to core zero.
+	~pages[0]/bytes[0] = 0
+	~pages[0]/bytes[4] = 42
+	~r[7] = -1
+	~r[9] = -1
+	~r[10] = -1
+	~r[11] = -1
+	~gas = 422
+	~reply: %Reply = &Reply::Panic
+	@acc.host(16, ~gas, ~r, ~ram, ~s, ~reply)
+	&try icmp eq i8 ~reply, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&try @repeat.assign(~s, ~ram, 13)
+	&try icmp eq i8 ~s/current/control/privileges/assigners/data[4], 42
+	&try icmp eq i8 ~s/saved/control/privileges/assigners/data[4], 0
+	&try icmp eq i8 ~s/saved/control/queues/hashes/data[0], 11
+	~i = 14
+	; Double checkpoints must not return a still-protected pair to the writer.
+	&while icmp ult i64 ~i, 20 {
+		~gas = 206
+		&try icmp eq i8 &(@acc.checkpoint(~s, ~gas, ~r[7])), &Reply::Continue
+		&try icmp eq i8 &(@acc.checkpoint(~s, ~gas, ~r[7])), &Reply::Continue
+		&try @repeat.assign(~s, ~ram, &(trunc i64 ~i to i8))
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~s/arena/used, 10264
+	~scratch: %AccScratch = zeroinitializer
+	%out = &try @acc.finish(~s, ~scratch, 0, true, false)
+	&try icmp eq i8 %out/control/queues/hashes/data[0], 18
+	&try icmp eq i8 %out/control/privileges/assigners/data[4], 42
+	&try icmp eq i8 ~old[0], 0
+}

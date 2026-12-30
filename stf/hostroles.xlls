@@ -1,0 +1,146 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, assign and designate.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:natural> { @natural.size, @natural.write }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:statecontrol> { %Privileges }
+&import <rx-types:stateauth> { %AuthQueues }
+&import <rx-stf:servicepolicy> { @privileges.assigner }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::CORE, &HostCode::OK, &HostCode::WHO, &HostCode::HUH, @calls.charge
+}
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+
+%AssignBuffers = &struct { hashes: %Slice(i8), assigners: %Slice(i8) }
+%ControlBytes = &struct {
+	bytes: %Slice(i8), used: i64, writable: %AssignBuffers, saved: %AssignBuffers
+}
+
+; At checkpoint, protect the pair backing the new snapshot. Without an
+; intervening Assign the same pair remains protected, even across Bless.
+define void @control.save(&ref %ControlBytes ~arena, %Bytes %hashes) {
+	; Only Assign changes the queue pointer. A borrowed input never needs a swap.
+	&if icmp eq ptr ~arena/writable/hashes/data, %hashes/data {
+		%previous = ~arena/saved
+		~arena/saved = ~arena/writable
+		~arena/writable = %previous
+	}
+	&ret
+}
+
+; Allocate each half of a private pair at most once per invocation.
+define private ?%Slice(i8) @control.reserve(&ref %ControlBytes ~arena, i64 %length) {
+	%dst = &try @slice.sub(~arena/bytes, ~arena/used, %length)
+	~arena/used = add i64 ~arena/used, %length
+	&ret %dst
+}
+
+; Reuse a live private field or seed it from a disjoint immutable view.
+define private void @control.seed(%Slice(i8) %dst, %Bytes %src) {
+	; The current view already refers to the target between successive writes.
+	&if icmp eq ptr %dst/data, %src/data { &ret }
+	~w: %Writer = @writer.from(%dst)
+	; Lengths were checked before the first write.
+	&if !@bytes.write.fixed(~w, %src/len, %src) { unreachable }
+	&ret
+}
+
+; Replace one queue and its assigner without modifying either borrowed input.
+define !(%HostError)%Reply @host.assign(%Config %cfg, %ServiceId %self, &ref %Privileges ~p, &ref %AuthQueues ~queues,
+		&ref %ControlBytes ~arena, &ref i64 ~gas, &ref [13 x i64] ~r, &const %Memory ~ram) {
+	; Charge before reading the entire queue.
+	&if !@calls.charge(~gas, 1818) { &ret &Reply::OutOfGas }
+	~buf: [2560 x i8]
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], 2560, &(@slice.from(&addr(~buf[0]), 2560)))
+	; Bad memory takes precedence over an invalid core.
+	&if icmp ne i64 %n, 2560 { &ret &Reply::Panic }
+	%cores = zext i32 %cfg/cores to i64
+	; Do not narrow the core before checking its range.
+	&if icmp uge i64 ~r[7], %cores {
+		~r[7] = add i64 &HostCode::CORE, 0
+		&ret &Reply::Continue
+	}
+	%old = &try(&HostError::State) @privileges.assigner(%cfg, ~p, &(trunc i64 ~r[7] to i32))
+	; Only the current assigner can authorize this core.
+	&if icmp ne i32 %old/value, %self/value {
+		~r[7] = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	; Assignment has no self sentinel.
+	&if icmp ugt i64 ~r[9], 4294967295 {
+		~r[7] = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	; The caller must provide one complete queue per core.
+	&if icmp ne i64 ~queues/hashes/len, &(mul i64 %cores, 2560) { &ret(failure) &HostError::State }
+	~trial: %ControlBytes = ~arena
+	; Both reservations must fit before touching an existing field.
+	&if icmp eq i64 ~trial/writable/hashes/len, 0 {
+		~trial/writable/hashes = &try(&HostError::Resources) @control.reserve(~trial, ~queues/hashes/len)
+		~trial/writable/assigners = &try(&HostError::Resources) @control.reserve(~trial, ~p/assigners/len)
+	}
+	%hashes = ~trial/writable/hashes
+	%assigners = ~trial/writable/assigners
+	; Refuse a changed profile before editing either array.
+	&if icmp ne i64 %hashes/len, ~queues/hashes/len { &ret(failure) &HostError::State }
+	; Bless can replace only the assigners between two Assign calls.
+	&if icmp ne i64 %assigners/len, ~p/assigners/len { &ret(failure) &HostError::State }
+	@control.seed(%hashes, ~queues/hashes)
+	@control.seed(%assigners, ~p/assigners)
+	~q: %Writer = @writer.from(%hashes)
+	~q/pos = mul i64 ~r[7], 2560
+	%new = @slice.from<&const i8>(&addr(~buf[0]), 2560)
+	; Both writes are bounded by the validated core index.
+	&if !@bytes.write.fixed(~q, 2560, %new) { unreachable }
+	~a: %Writer = @writer.from(%assigners)
+	~a/pos = mul i64 ~r[7], 4
+	; Serialize the full 32-bit identifier little-endian.
+	&if !@fixed.write(~a, 4, ~r[9]) { unreachable }
+	~p/assigners = @slice.from<&const i8>(%assigners/data, %assigners/len)
+	~queues/hashes = @slice.from<&const i8>(%hashes/data, %hashes/len)
+	~arena = ~trial
+	~r[7] = add i64 &HostCode::OK, 0
+	&ret &Reply::Continue
+}
+
+; Read 336 bytes per validator before checking cardinality or delegator authority.
+define !(%HostError)%Reply @host.designate(%Config %cfg, %ServiceId %self, %ServiceId %delegator,
+		&ref %Bytes ~staging, &ref %ControlBytes ~arena, &ref i64 ~gas, &ref [13 x i64] ~r, &const %Memory ~ram) {
+	%cost = add i128 1100, &(mul i128 302, &(zext i64 ~r[8] to i128))
+	; Widen the linear term before comparing it with gas.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	; A larger count cannot fit anywhere in the 32-bit address space.
+	&if icmp ugt i64 ~r[8], 12782640 { &ret &Reply::Panic }
+	%size = mul i64 ~r[8], 336
+	%left = sub i64 ~arena/bytes/len, ~arena/used
+	%dst = &try(&HostError::Resources) @slice.sub(~arena/bytes, ~arena/used, %left)
+	; Reserve the C(7) count prefix without advancing the checkpointed cursor.
+	%prefix = @natural.size(~r[8])
+	%skip = select i1 &(icmp ult i64 %prefix, %left), i64 %prefix, i64 %left
+	%records = &try(&HostError::Resources) @slice.sub(%dst, %skip, &(sub i64 %left, %skip))
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[7], %size, %records)
+	; Capture checks guest access before local capacity.
+	&if icmp ne i64 %n, %size { &ret &Reply::Panic }
+	%valid = @config.validators(%cfg, ~r[8])
+	; The delegator is the sole authority for the staging set.
+	&if or i1 &(xor i1 %valid, true), &(icmp ne i32 %self/value, %delegator/value) {
+		~r[7] = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	~writer: %Writer = @writer.from(%dst)
+	; The guest supplies only records. The staging chapter includes their count.
+	&if !@natural.write(~writer, ~r[8]) { &ret(failure) &HostError::Resources }
+	%length = add i64 %prefix, %n
+	~staging = @slice.from<&const i8>(%dst/data, %length)
+	~arena/used = add i64 ~arena/used, %length
+	~r[7] = add i64 &HostCode::OK, 0
+	&ret &Reply::Continue
+}
