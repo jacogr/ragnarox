@@ -1,0 +1,125 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.full }
+&import <rx-types:stateactivity> { %ValidatorStats }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-stf:statistics> { %EpochStats, %ValidatorInput, @statistics.validators }
+
+&test "old assurances survive rotation while the new author and reporter use posterior indices" {
+	~current: [9 x %ValidatorStats] = zeroinitializer
+	~last: [6 x %ValidatorStats] = zeroinitializer
+	~current[8]/assurances = 10
+	~current[1]/blocks = 2
+	~last[0]/blocks = 99
+	~prior: %EpochStats = zeroinitializer
+	~prior/current = @slice.from(&addr(~current[0]), 9)
+	~prior/previous = @slice.from(&addr(~last[0]), 6)
+	~a: [6 x %ValidatorStats] = zeroinitializer
+	~b: [9 x %ValidatorStats] = zeroinitializer
+	~slots: %EpochStats = zeroinitializer
+	~slots/current = @slice.from(&addr(~a[0]), 6)
+	~slots/previous = @slice.from(&addr(~b[0]), 9)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~raw: [192 x i8] = zeroinitializer
+	~i: i64 = 0
+	; Distinguish keys at the last byte to require a complete comparison.
+	&while icmp ult i64 ~i, 6 {
+		%offset = mul i64 ~i, 32
+		~raw[&(add i64 %offset, 31)] = trunc i64 ~i to i8
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~raw[%offset]), 32)
+		~i = add i64 ~i, 1
+	}
+	~who: [3 x %Ed25519Key] = zeroinitializer
+	~who[0] = ~keys[4]/ed
+	~who[1] = ~keys[4]/ed
+	~other: [32 x i8] = zeroinitializer
+	~other[31] = 9
+	~who[2]/bytes = @slice.from<&const i8>(&addr(~other[0]), 32)
+	~in: %ValidatorInput = zeroinitializer
+	~in/priorSlot/value = 599
+	~in/slot/value = 600
+	~in/author = 1
+	~in/active = @slice.from(&addr(~keys[0]), 6)
+	~in/reporters = @slice.from(&addr(~who[0]), 3)
+	~assurances: [1 x %Assurance] = zeroinitializer
+	~assurances[0]/validator = 8
+	~xt: %Extrinsic = zeroinitializer
+	~xt/assurances = @slice.from(&addr(~assurances[0]), 1)
+	%result = &try @statistics.validators(@config.full(), ~prior, ~in, ~xt, ~slots)
+	&try icmp eq i64 %result/current/len, 6
+	&try icmp eq i64 %result/previous/len, 9
+	&try icmp eq i64 ~b[8]/assurances, 11
+	&try icmp eq i64 ~b[1]/blocks, 2
+	&try icmp eq i64 ~a[1]/blocks, 1
+	&try icmp eq i64 ~a[0]/guarantees, 0
+	&try icmp eq i64 ~a[4]/guarantees, 1
+	&try icmp eq i64 ~current[8]/assurances, 10
+	; A short previous destination cannot partially rotate the state.
+	~slots/previous/len = 8
+	~a[0]/blocks = 55
+	&try(none) @statistics.validators(@config.full(), ~prior, ~in, ~xt, ~slots)
+	&try icmp eq i64 ~a[0]/blocks, 55
+}
+
+&test "continuing epoch merges author reporter and assurance without partial overflow" {
+	~current: [6 x %ValidatorStats] = zeroinitializer
+	~last: [6 x %ValidatorStats] = zeroinitializer
+	~current[5]/preimageBytes = 9
+	~last[1]/blocks = 7
+	~prior: %EpochStats = zeroinitializer
+	~prior/current = @slice.from(&addr(~current[0]), 6)
+	~prior/previous = @slice.from(&addr(~last[0]), 6)
+	~a: [6 x %ValidatorStats] = zeroinitializer
+	~b: [6 x %ValidatorStats] = zeroinitializer
+	~slots: %EpochStats = zeroinitializer
+	~slots/current = @slice.from(&addr(~a[0]), 6)
+	~slots/previous = @slice.from(&addr(~b[0]), 6)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~raw: [785 x i8] = zeroinitializer
+	~i: i64 = 0
+	; The author is also the only reporting validator.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~raw[~i]), 32)
+		~i = add i64 ~i, 1
+	}
+	~raw[36] = 1
+	~in: %ValidatorInput = zeroinitializer
+	~in/slot/value = 1
+	~in/author = 5
+	~in/active = @slice.from(&addr(~keys[0]), 6)
+	~in/reporters = @slice.from(&addr(~keys[5]/ed), 1)
+	~xt: %Extrinsic = zeroinitializer
+	~xt/tickets/entries = @slice.from<&const i8>(&addr(~raw[0]), 785)
+	~images: [2 x %Preimage] = zeroinitializer
+	~images[0]/data = @slice.from<&const i8>(&addr(~raw[0]), 7)
+	~images[1]/data = @slice.from<&const i8>(&addr(~raw[0]), 4)
+	~xt/preimages = @slice.from(&addr(~images[0]), 2)
+	~assurances: [1 x %Assurance] = zeroinitializer
+	~assurances[0]/validator = 5
+	~xt/assurances = @slice.from(&addr(~assurances[0]), 1)
+	%next = &try @statistics.validators(@config.full(), ~prior, ~in, ~xt, ~slots)
+	&try icmp eq i64 %next/current/data[5]/blocks, 1
+	&try icmp eq i64 ~a[5]/preimageBytes, 20
+	&try icmp eq i64 ~a[5]/preimages, 2
+	&try icmp eq i64 ~a[5]/tickets, 1
+	&try icmp eq i64 ~a[5]/assurances, 1
+	&try icmp eq i64 ~a[5]/guarantees, 1
+	&try icmp eq i64 ~b[1]/blocks, 7
+	~a[0]/blocks = 17
+	~b[0]/blocks = 18
+	~current[5]/guarantees = -1
+	&try(none) @statistics.validators(@config.full(), ~prior, ~in, ~xt, ~slots)
+	~current[5]/guarantees = 0
+	~current[5]/preimageBytes = -10
+	&try(none) @statistics.validators(@config.full(), ~prior, ~in, ~xt, ~slots)
+	~current[5]/preimageBytes = 0
+	~current[5]/assurances = -1
+	&try(none) @statistics.validators(@config.full(), ~prior, ~in, ~xt, ~slots)
+	&try icmp eq i64 ~a[0]/blocks, 17
+	&try icmp eq i64 ~b[0]/blocks, 18
+}

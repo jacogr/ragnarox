@@ -1,0 +1,161 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 statistics.tex, validator activity.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-types:stateactivity> { %ValidatorStats }
+
+%EpochStats = &struct { current: %Slice(%ValidatorStats), previous: %Slice(%ValidatorStats) }
+%ValidatorInput = &struct {
+	priorSlot: %TimeSlot, slot: %TimeSlot, author: i64,
+	active: %Slice(%ValidatorKey), reporters: %Slice(%Ed25519Key)
+}
+
+; Natural counters must remain representable by the C(13) codec.
+define ?i64 @statistics.add(i64 %base, i64 %delta) {
+	%sum = add i64 %base, %delta
+	; Unsigned wrap would silently lose activity.
+	&if icmp ult i64 %sum, %base { &ret(none) }
+	&ret %sum
+}
+
+; Match the reporting stage's key set, never credential indices in the new epoch.
+define private i1 @reported(%Ed25519Key %key, %Slice(%Ed25519Key) %reporters) {
+	~i: i64 = 0
+	; Set membership credits at most one report per validator in this block.
+	&while icmp ult i64 ~i, %reporters/len {
+		; Stop at the first matching signer, even when keys repeat.
+		&if @str.equal(%key/bytes, %reporters/data[~i]/bytes) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Precompute the four author counters before publishing either epoch.
+define private ?%ValidatorStats @author.stats(%Config %cfg, %ValidatorStats %base, %Extrinsic %xt) {
+	~row: %ValidatorStats = %base
+	; Submissions are fixed-width entries, including their proofs.
+	&if icmp ne i64 &(urem i64 %xt/tickets/entries/len, 785), 0 { &ret(none) }
+	%tickets = udiv i64 %xt/tickets/entries/len, 785
+	; Keep the profile ticket limit even for constructed values.
+	&if icmp ugt i64 %tickets, &(zext i32 %cfg/maxTickets to i64) { &ret(none) }
+	~row/blocks = &try @statistics.add(~row/blocks, 1)
+	~row/tickets = &try @statistics.add(~row/tickets, %tickets)
+	~row/preimages = &try @statistics.add(~row/preimages, %xt/preimages/len)
+	~i: i64 = 0
+	; Count payload octets alone, excluding identifiers and lengths.
+	&while icmp ult i64 ~i, %xt/preimages/len {
+		~row/preimageBytes = &try @statistics.add(~row/preimageBytes, %xt/preimages/data[~i]/data/len)
+		~i = add i64 ~i, 1
+	}
+	&ret ~row
+}
+
+; The prior current rows are indexed by the prior active set. Only the new
+; active keys are needed because assurances carry prior indices directly.
+define ?%EpochStats @statistics.validators(%Config %cfg, %EpochStats %prior, %ValidatorInput %input,
+		%Extrinsic %xt, %EpochStats %slots) {
+	; Validate both old dimensions independently of the posterior set.
+	&if !@config.validators(%cfg, %prior/current/len) { &ret(none) }
+	; The previous epoch can have a different size.
+	&if !@config.validators(%cfg, %prior/previous/len) { &ret(none) }
+	; The new active set determines the accumulator size.
+	&if !@config.validators(%cfg, %input/active/len) { &ret(none) }
+	; Reject an undefined epoch quotient.
+	&if icmp eq i32 %cfg/epoch, 0 { &ret(none) }
+	; An admitted block advances the slot.
+	&if icmp ule i32 %input/slot/value, %input/priorSlot/value { &ret(none) }
+	; Only a posterior validator may be the author.
+	&if icmp uge i64 %input/author, %input/active/len { &ret(none) }
+	%old = udiv i32 %input/priorSlot/value, %cfg/epoch
+	%new = udiv i32 %input/slot/value, %cfg/epoch
+	%rotate = icmp ne i32 %old, %new
+	~last: %Slice(%ValidatorStats) = %prior/previous
+	~base: %ValidatorStats = zeroinitializer
+	; The old accumulator becomes the completed record across any epoch boundary.
+	&if %rotate {
+		~last = %prior/current
+	; Without rotation every prior accumulator index must still exist.
+	} &else {
+		; No resize is permitted within one epoch.
+		&if icmp ne i64 %prior/current/len, %input/active/len { &ret(none) }
+		~base = %prior/current/data[%input/author]
+	}
+	~out: %EpochStats = zeroinitializer
+	~out/current = &try @slice.sub(%slots/current, 0, %input/active/len)
+	~out/previous = &try @slice.sub(%slots/previous, 0, ~last/len)
+	%author = &try @author.stats(%cfg, ~base, %xt)
+	~i: i64 = 0
+	~minimum: i64 = 0
+	; Assurance indices belong to the old accumulator and occur in strict order.
+	&while icmp ult i64 ~i, %xt/assurances/len {
+		~v: i64 = %xt/assurances/data[~i]/validator
+		; Prevent duplicate and descending indices.
+		&if icmp ult i64 ~v, ~minimum { &ret(none) }
+		; Check bounds before reading the old counter.
+		&if icmp uge i64 ~v, %prior/current/len { &ret(none) }
+		; A single increment must fit even when this record rotates out.
+		&if icmp eq i64 %prior/current/data[~v]/assurances, -1 { &ret(none) }
+		~minimum = add i64 ~v, 1
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Check the entire supplied key collection, including unused keys.
+	&while icmp ult i64 ~i, %input/reporters/len {
+		; Short keys are never valid set members.
+		&if icmp ne i64 %input/reporters/data[~i]/bytes/len, 32 { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Check all remaining failure conditions before committing either slice.
+	&while icmp ult i64 ~i, %input/active/len {
+		; Membership compares complete Ed25519 keys.
+		&if icmp ne i64 %input/active/data[~i]/ed/bytes/len, 32 { &ret(none) }
+		; A rotated row starts at zero and cannot overflow.
+		&if !%rotate {
+			; Only a saturated row requires a membership check during preflight.
+			&if icmp eq i64 %prior/current/data[~i]/guarantees, -1 {
+				; Non-reporters retain their saturated counter unchanged.
+				&if @reported(%input/active/data[~i]/ed, %input/reporters) { &ret(none) }
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Copy the retained epoch before crediting its assurances.
+	&while icmp ult i64 ~i, ~last/len {
+		~out/previous/data[~i] = ~last/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Build the posterior accumulator using the already checked author totals.
+	&while icmp ult i64 ~i, %input/active/len {
+		~row: %ValidatorStats = zeroinitializer
+		; Only a continuing epoch inherits current counters.
+		&if !%rotate { ~row = %prior/current/data[~i] }
+		; Credit the author even when there are no submissions.
+		&if icmp eq i64 ~i, %input/author { ~row = %author }
+		; A repeated signer contributes exactly once.
+		&if @reported(%input/active/data[~i]/ed, %input/reporters) {
+			~row/guarantees = add i64 ~row/guarantees, 1
+		}
+		~out/current/data[~i] = ~row
+		~i = add i64 ~i, 1
+	}
+	~credited: %Slice(%ValidatorStats) = ~out/current
+	; Credit the old accumulator wherever it now resides.
+	&if %rotate { ~credited = ~out/previous }
+	~i = 0
+	; The preflight proved uniqueness, bounds and room for one credit.
+	&while icmp ult i64 ~i, %xt/assurances/len {
+		~index: i64 = %xt/assurances/data[~i]/validator
+		~credited/data[~index]/assurances = add i64 ~credited/data[~index]/assurances, 1
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
