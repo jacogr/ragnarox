@@ -1,0 +1,82 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify the intermediate report sequence and project the later C(10) overlay.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:block> { %Block }
+&import <rx-types:report> { %WorkReport, @report.wire.stage }
+&import <rx-types:statework> { %Assignment, @state.assignments.write }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+
+; Compare the complete canonical report encoding, including every digest.
+define private ?%Bytes @encoded(%WorkReport %report, %Slice(i8) %storage) {
+	~w: %Writer = @writer.from(%storage)
+	; Reject a short buffer before returning its initialized prefix.
+	&if !@report.wire.stage(~w, @config.tiny(), %report) { &ret(none) }
+	&ret @slice.from<&const i8>(%storage/data, ~w/pos)
+}
+
+; Return a bit mask for the host's independent C(13) popularity check.
+define ?i64 @trace.identities(%Slice(%Assignment) %judged, %AssuranceOutcome %result,
+		%Slice(i8) %a, %Slice(i8) %b) {
+	; Bound both independently supplied core arrays before indexing either one.
+	&if icmp ne i64 %judged/len, 2 { &ret(none) }
+	; Require the same two positions after assurance processing.
+	&if icmp ne i64 %result/assignments/len, 2 { &ret(none) }
+	~mask: i64 = 0
+	~next: i64 = 0
+	~i: i64 = 0
+	; Reports must refer to distinct occupied cores in increasing order.
+	&while icmp ult i64 ~i, %result/available/len {
+		%report = &addr(%result/available/data[~i])
+		~core: i64 = %report[0]/core/value
+		; Exclude duplicate or descending reports.
+		&if icmp ult i64 ~core, ~next { &ret(none) }
+		; Both slices have the tiny core count from the decoder and transition.
+		&if icmp uge i64 ~core, %judged/len { &ret(none) }
+		; Only a surviving assignment may become available.
+		&if !%judged/data[~core]/present { &ret(none) }
+		; Assurance processing must have cleared the corresponding position.
+		&if %result/assignments/data[~core]/present { &ret(none) }
+		%before = &try @encoded(%judged/data[~core]/guarantee/report, %a)
+		%after = &try @encoded(%report[0], %b)
+		; Compare against the post-judgment assignment before any overlay.
+		&if !@str.equal(%before, %after) { &ret(none) }
+		~mask = or i64 ~mask, &(shl i64 1, ~core)
+		~next = add i64 ~core, 1
+		~i = add i64 ~i, 1
+	}
+	&ret ~mask
+}
+
+; The trace supplies admitted guarantees. Require vacant cores and stamp
+; the header time separately from the guarantee's own signing slot.
+define ?i64 @trace.overlay(%Block %block, %Slice(%Assignment) %after, %Slice(i8) %out, %Slice(i8) %tmp) {
+	~rows: [2 x %Assignment]
+	; Keep both intermediate assignments intact for independent comparisons.
+	&if icmp ne i64 %after/len, 2 { &ret(none) }
+	~rows[0] = %after/data[0]
+	~rows[1] = %after/data[1]
+	~i: i64 = 0
+	; New guarantees affect only the final assignment chapter.
+	&while icmp ult i64 ~i, %block/extrinsic/guarantees/len {
+		%g = &addr(%block/extrinsic/guarantees/data[~i])
+		~core: i64 = %g[0]/report/core/value
+		; The tiny profile fixes two valid core positions.
+		&if icmp uge i64 ~core, 2 { &ret(none) }
+		; Neither a surviving assignment nor an earlier guarantee can be replaced.
+		&if ~rows[~core]/present { &ret(none) }
+		~rows[~core]/present = true
+		~rows[~core]/guarantee = %g[0]
+		~rows[~core]/timestamp = %block/header/unsigned/slot
+		~i = add i64 ~i, 1
+	}
+	~w: %Writer = @writer.from(%out)
+	%items = @slice.from<&const %Assignment>(&addr(~rows[0]), 2)
+	; Only expose complete C(10) bytes to the host.
+	&if !@state.assignments.write(~w, @config.tiny(), %items, %tmp) { &ret(none) }
+	&ret ~w/pos
+}

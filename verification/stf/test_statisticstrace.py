@@ -24,23 +24,25 @@ class Comparison(unittest.TestCase):
         block = bytes(96) + b"\x01" + bytes(207)
         keys = b"\x06" + bytes(6 * 336)
         prior = {stats.key(13): chapter(), stats.key(10): bytes(2),
-                 stats.key(11): bytes(4), stats.key(8): keys}
+                 stats.key(11): bytes(4), stats.key(8): keys,
+                 stats.key(5): bytes(4), stats.key(9): keys}
         expected = bytearray(chapter())
         expected[1] = 1
         with tempfile.TemporaryDirectory(dir=stats.verify.ROOT / "build") as tmp:
             lib = stats.native(Path(tmp))
-            raw, counts = stats.transition(lib, block, prior, keys, keys, bytes(4))
+            raw, sets, rows, mask, counts = stats.transition(lib, block, prior, keys, keys)
+            self.assertEqual((sets, rows, mask), (bytes(4), bytes(2), 0))
             self.assertEqual(raw, expected)
             self.assertEqual(counts["epochs"], 0)
-            # Adding a byte to any of the eight spans must break decoding.
-            for index in range(8):
-                args = [block, prior.copy(), keys, keys, bytes(4)]
+            # Adding a byte to any of the nine spans must break decoding.
+            for index in range(9):
+                args = [block, prior.copy(), keys, keys]
                 # Prior chapters are passed in a map, other arguments separately.
-                if 1 <= index <= 4:
-                    args[1][stats.key((13, 10, 11, 8)[index-1])] += bytes(1)
-                # Select the block or one of the three posterior inputs.
+                if 1 <= index <= 6:
+                    args[1][stats.key((13, 10, 11, 8, 5, 9)[index-1])] += bytes(1)
+                # Select the block or one of the two posterior inputs.
                 else:
-                    args[0 if index == 0 else index-3] += bytes(1)
+                    args[0 if index == 0 else index-5] += bytes(1)
                 with self.subTest(index=index), self.assertRaises(ValueError):
                     stats.transition(lib, *args)
 
@@ -89,10 +91,10 @@ class Comparison(unittest.TestCase):
 
     def test_root(self):
         """Pass a fresh map containing the mixed chapter to the trie checker."""
-        post = {stats.key(i): bytes([i]) for i in (5, 8, 9)}
+        post = {stats.key(i): bytes([i]) for i in (5, 8, 9, 10)}
         target = chapter((4, bytes(8), b"\x01\0\0"))
         post[stats.key(13)] = target
-        with patch.object(stats, "transition", return_value=(chapter(), Counter())), \
+        with patch.object(stats, "transition", return_value=(chapter(), bytes([5]), bytes([10]), 0, Counter())), \
                 patch.object(stats.verify, "rebuild") as rebuild:
             counts = stats.step((1, 2), "fixture", b"block", {}, post, b"root")
         self.assertEqual(counts["mixed_roots"], 1)
@@ -103,16 +105,42 @@ class Comparison(unittest.TestCase):
         self.assertIsNot(mixed[stats.key(13)], target)
         self.assertIs(post[stats.key(13)], target)
 
+    def test_availability(self):
+        """A tie on core zero and a quorum on core one select only core one."""
+        raw = bytearray(chapter())
+        raw[75] = 4
+        raw[83] = 5
+        self.assertEqual(stats.compare(raw, raw, 2)[0], raw)
+        # Swapping the two reports keeps the count and must fail identity.
+        for mask in (0, 1, 3):
+            with self.subTest(mask=mask), self.assertRaisesRegex(ValueError, "popularity"):
+                stats.compare(raw, raw, mask)
+
+    def test_targets(self):
+        """Each supplied target is checked before mixed root reconstruction."""
+        result = chapter(), bytes(4), bytes(2), 0, Counter()
+        # Corrupt each target separately without changing any input.
+        for index in (5, 10, 13):
+            post = {stats.key(5): bytes(4), stats.key(10): bytes(2),
+                    stats.key(13): chapter(), stats.key(8): b"x", stats.key(9): b"y"}
+            post[stats.key(index)] += bytes(1)
+            with patch.object(stats, "transition", return_value=result) as compute, \
+                    patch.object(stats.verify, "rebuild") as root:
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    stats.step((1, 2), "test", b"block", {}, post, b"root")
+                compute.assert_called_once_with(1, b"block", {}, b"x", b"y")
+                root.assert_not_called()
+
     def test_order(self):
         """A missing predicted key stops replay before any root comparison."""
-        post = {stats.key(i): b"" for i in (5, 8, 9)}
+        post = {stats.key(i): b"" for i in (5, 8, 9, 10)}
         post[stats.key(13)] = chapter()
         data = chapter((1, bytes(8), bytes(3)))
-        with patch.object(stats, "transition", return_value=(data, {})) as compute, \
+        with patch.object(stats, "transition", return_value=(data, b"", b"", 0, Counter())) as compute, \
                 patch.object(stats.verify, "rebuild") as rebuild:
             with self.assertRaises(ValueError):
                 stats.step((1, 2), "fixture", b"block", {}, post, b"root")
-            compute.assert_called_once_with(1, b"block", {}, b"", b"", b"")
+            compute.assert_called_once_with(1, b"block", {}, b"", b"")
             rebuild.assert_not_called()
 
 

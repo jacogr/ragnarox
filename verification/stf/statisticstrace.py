@@ -2,7 +2,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Compare observable C(13) fields before a separate mixed-state root check."""
+"""Compare C(5), C(10) and observable C(13) fields before a separate mixed-state root check."""
 
 import argparse
 from collections import Counter
@@ -21,30 +21,34 @@ class Span(c.Structure):
     _fields_ = [("data", c.c_char_p), ("length", c.c_uint64)]
 
 
-def native(out):
-    """Bind the tiny statistics bridge with eight independent input spans."""
-    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs"]
-    lib = verify.build_library(out, HERE / "statisticstrace.xlls", imports)
-    lib.rx_trace_stats.argtypes = [c.POINTER(Span), c.c_void_p, c.c_void_p, c.c_uint64, c.POINTER(c.c_uint64)]
+def native(out, *, level="-O3"):
+    """Bind the tiny statistics bridge with nine independent input spans."""
+    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
+               "-I", "rx-crypto=lib/crypto"]
+    lib = verify.build_library(out, HERE / "statisticstrace.xlls", imports, level=level)
+    lib.rx_trace_stats.argtypes = [c.POINTER(Span)] + [c.c_void_p] * 4 + [c.c_uint64, c.POINTER(c.c_uint64)]
     lib.rx_trace_stats.restype = c.c_uint64
     return lib
 
 
-def transition(lib, block, prior, active, archived, judgments):
-    """Supply posterior validator and offender context separately from prior chapters."""
-    values = (block, prior[key(13)], prior[key(10)], prior[key(11)], prior[key(8)], active, archived, judgments)
-    src = (Span * 8)(*(Span(v, len(v)) for v in values))
-    # Stage either one assigned report or a complete projected chapter.
-    cap = max(65536, len(prior[key(10)]))
-    out, tmp = c.create_string_buffer(cap), c.create_string_buffer(cap)
-    counts = (c.c_uint64 * 5)()
-    size = lib.rx_trace_stats(src, out, tmp, cap, counts)
-    # A failed decode or transition publishes no usable counters.
-    if not 0 < size <= cap:
-        raise ValueError("invalid input or failed statistics transition")
-    # Count occurrences separately from the credited validator counters.
-    names = ("archived_signers", "signers", "available", "submissions", "epochs")
-    return out.raw[:size], Counter(dict(zip(names, counts)))
+def transition(lib, block, prior, active, archived):
+    """Supply only posterior validator context alongside prior state and block."""
+    values = (block, prior[key(13)], prior[key(10)], prior[key(11)], prior[key(8)],
+              active, archived, prior[key(5)], prior[key(9)])
+    src = (Span * 9)(*(Span(v, len(v)) for v in values))
+    # Keep the three encoded outputs disjoint from scratch during native use.
+    cap = 1 << 20
+    out, tmp, sets, rows = (c.create_string_buffer(cap) for _ in range(4))
+    words = (c.c_uint64 * 14)()
+    size = lib.rx_trace_stats(src, out, tmp, sets, rows, cap, words)
+    mask, nsets, nrows = words[11:]
+    # A failed decode or transition publishes no usable chapters.
+    if not all(0 < n <= cap for n in (size, nsets, nrows)):
+        raise ValueError("invalid input or failed signed transition")
+    names = ("archived_signers", "signers", "available", "submissions", "epochs",
+             "assurance_signatures", "verdicts", "judgment_signatures", "culprit_signatures",
+             "fault_signatures", "incoming_guarantees")
+    return out[:size], sets[:nsets], rows[:nrows], mask, Counter(dict(zip(names, words[:11])))
 
 
 def split(raw):
@@ -78,8 +82,11 @@ def split(raw):
         for _ in range(count * 6):
             read()
     # Two fixed core rows follow, each containing eight counters.
-    for _ in range(16):
-        read()
+    popularity = []
+    # Popularity is the second natural in each row.
+    for _ in range(2):
+        fields = [read() for _ in range(8)]
+        popularity.append(fields[1])
     prefix = raw[:pos]
     services = {}
     last = -1
@@ -103,13 +110,17 @@ def split(raw):
     # Require complete consumption of the chapter.
     if pos != len(raw):
         raise ValueError("trailing activity data")
-    return prefix, services
+    return prefix, services, popularity
 
 
-def compare(result, target):
+def compare(result, target, mask=0):
     """Check all observable counters before carrying any unsupported bytes."""
-    prefix, rows = split(result)
-    expected, supplied = split(target)
+    prefix, rows, _ = split(result)
+    expected, supplied, popularity = split(target)
+    # Tiny prior C(8) always contains six keys. Compare the returned core
+    # identities with an independent strict threshold on supplied counters.
+    if mask != sum(1 << i for i, count in enumerate(popularity) if count > 4):
+        raise ValueError("availability disagrees with supplied popularity")
     # Compare both validator sequences and all core rows byte for byte.
     if prefix != expected:
         raise ValueError("validator or core mismatch")
@@ -140,13 +151,19 @@ def compare(result, target):
 def step(libs, path, block, prior, post, root):
     """Rebuild the mixed map only after the independent field comparisons."""
     stats, trie = libs
-    result, counts = transition(stats, block, prior, post[key(8)], post[key(9)], post[key(5)])
-    chapter, coverage = compare(result, post[key(13)])
+    result, sets, rows, mask, counts = transition(stats, block, prior, post[key(8)], post[key(9)])
+    # Compare judgment state independently of the later assignment overlay.
+    if sets != post[key(5)]:
+        raise ValueError("judgment mismatch")
+    # C(10) already includes this block's newly guaranteed reports.
+    if rows != post[key(10)]:
+        raise ValueError("assignment mismatch")
+    chapter, coverage = compare(result, post[key(13)], mask)
     mixed = post.copy()
-    mixed[key(13)] = chapter
+    mixed[key(5)], mixed[key(10)], mixed[key(13)] = sets, rows, chapter
     verify.rebuild(trie, path, (mixed, root), verbose=False)
     counts.update(coverage)
-    counts.update(blocks=1, mixed_roots=1)
+    counts.update(blocks=1, judgments=1, assignments=1, mixed_roots=1)
     return counts
 
 
@@ -154,6 +171,7 @@ def main():
     """Require every numbered tiny step and label mixed roots separately."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--level", choices=("0", "3"), default="3")
     args = parser.parse_args()
     # Do not silently use a different binary revision or family list.
     if traces.BINARY.keys() != sweep.FAMILIES.keys() or traces.examples.REVISION != verify.REVISION:
@@ -163,7 +181,7 @@ def main():
         out = Path(tmp)
         trie = out / "trie"
         trie.mkdir()
-        libs = native(out), verify.compile_bridge(trie)
+        libs = native(out, level="-O" + args.level), verify.compile_bridge(trie)
         # Reuse the authenticated raw block framing and continuity checks.
         for family in sweep.FAMILIES:
             counts = replay.family_counts(libs, args.root, family, transition=step)
