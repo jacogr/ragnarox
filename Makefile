@@ -6,8 +6,13 @@ XLLC ?= build/xllc
 export PVM_FUSION ?= 0
 
 .PHONY: check setup verify-pvm bench-pvm bench-ed25519
-check: setup
+check: check-debug check-release
+
+.PHONY: check-debug check-release
+check-debug: setup
 	XLLC="$(XLLC)" tools/native-xllc test tests -O0
+
+check-release: setup
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
 
 # Run the independent interpreter comparison separately from PR checks.

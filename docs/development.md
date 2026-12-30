@@ -33,9 +33,10 @@ instruction per prepared handler. To enable fusion, use
 or pass `-Dpvm_fusion` directly to xllc.
 Prepared handlers always use LLVM `musttail` dispatch.
 
-`make check` includes setup and runs all tests under `tests/` at both `-O0` and
-`-O3`. Linux CI runs the same command. The toolchain test exercises both library
-imports.
+Pull requests run `make check-release` to test every file under `tests/` at
+`-O3`. Pushes to `master` run `make check`, which runs the same suite at
+`-O0` and `-O3` after a single setup. Locally, use `make check-debug` for
+`-O0` alone. Each target includes setup.
 
 The [state transitions](../stf/README.md) use `-I rx-stf=stf` and typed caller-owned state.
 
