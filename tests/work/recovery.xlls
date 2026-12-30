@@ -1,0 +1,80 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-erasure:shards> { %IndexedChunk }
+&import <rx-work:distribution> { %DistributionSpace, %ShardPair, %AuditProof, %AuditShard, @distribution.build, @distribution.audit }
+&import <rx-work:recovery> { %RecoverySpace, @recovery.bundle }
+
+; Supply only parity shards. The package contains a nonzero payload
+; so shortening its claimed length also tests the authenticated padding.
+define private i1 @audit.case(%Config %cfg, &const %ErasureField ~field, i64 %v) {
+	~input: [268 x i8] = zeroinitializer
+	~input[207] = 1
+	~input[262] = 3
+	~input[265] = 77
+	%wire = @slice.from<&const i8>(&addr(~input[0]), 268)
+	~padded: [684 x i8]
+	~audit: [2046 x i8]
+	~pairs: [1023 x %ShardPair]
+	~leaves: [1023 x %Bytes]
+	~space: %DistributionSpace = zeroinitializer
+	~space/padded = @slice.from(&addr(~padded[0]), 684)
+	~space/audit = @slice.from(&addr(~audit[0]), 2046)
+	~space/pairs = @slice.from(&addr(~pairs[0]), %v)
+	~space/leaves = @slice.from(&addr(~leaves[0]), %v)
+	~dist = &try(success) @distribution.build(%cfg, ~field, %v, %wire, %wire, zeroinitializer, ~space)
+	~proofs: [342 x %AuditProof]
+	~shards: [342 x %AuditShard]
+	%d = ~dist/layout/originals
+	~i: i64 = 0
+	; Descending indices include the last real validator on both profiles.
+	&while icmp ult i64 ~i, %d {
+		%index = sub i64 &(sub i64 %v, 1), ~i
+		~shards[~i] = &try(success) @distribution.audit(~dist, %index, ~proofs[~i])
+		~i = add i64 ~i, 1
+	}
+	~set = @slice.from<&const %AuditShard>(&addr(~shards[0]), %d)
+	~chunks: [342 x %IndexedChunk]
+	~buffer: [684 x i8]
+	~work: %RecoverySpace
+	~work/chunks = @slice.from(&addr(~chunks[0]), %d)
+	~work/padded = @slice.from(&addr(~buffer[0]), 684)
+	%got = &try(success) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	&try @str.equal(%got, %wire)
+	; Reject a different erasure root and a different package hash.
+	~space/erasure[0] = xor i8 ~space/erasure[0], 1
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	~space/erasure[0] = xor i8 ~space/erasure[0], 1
+	~space/package[31] = xor i8 ~space/package[31], 1
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	~space/package[31] = xor i8 ~space/package[31], 1
+	~space/root[31] = 1
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	~space/root[31] = 0
+	; Alter the first byte of a received parity chunk.
+	%pos = sub i64 ~dist/audit/len, ~dist/layout/auditWidth
+	~audit[%pos] = xor i8 ~audit[%pos], 1
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	~audit[%pos] = xor i8 ~audit[%pos], 1
+	; The recovered suffix includes a nonzero payload octet at offset 265.
+	~dist/spec/length = 265
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	~dist/spec/length = 268
+	~set/len = sub i64 %d, 1
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	~set/len = %d
+	~shards[1] = ~shards[0]
+	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
+	&ret true
+}
+
+&test "audit recovery binds parity chunks to validator indices and the package" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	&try @audit.case(@config.tiny(), ~field, 6)
+	&try @audit.case(@config.full(), ~field, 1023)
+}

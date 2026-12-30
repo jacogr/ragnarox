@@ -1,0 +1,130 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, Audit and Import DA.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-erasure:field> { %ErasureField }
+&import <rx-erasure:shards> { %IndexedChunk, @erasure.recover }
+&import <rx-merkle:node> { %MerkleDigest }
+&import <rx-merkle:balanced> { @balanced.verify }
+&import <rx-types:config> { %Config }
+&import <rx-types:availability> { %Availability }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:package> { @package.read }
+&import <rx-work:layout> { %ShardLayout, @distribution.layout }
+&import <rx-work:distribution> { %AuditShard }
+
+%RecoverySpace = &struct { chunks: %Slice(%IndexedChunk), padded: %Slice(i8) }
+
+; A one-leaf sibling must have the exact protocol width. Larger siblings
+; are already reduced to digests by the well-balanced tree.
+define private i1 @recovery.path(i64 %count, i64 %index, i64 %width, %Slice(&const %Bytes) %path) {
+	&try icmp ult i64 %index, %count
+	~size: i64 = %count
+	~at: i64 = %index
+	~depth: i64 = 0
+	; Follow the same ceiling split as the well-balanced root.
+	&while icmp ugt i64 ~size, 1 {
+		&try icmp ult i64 ~depth, %path/len
+		%right = lshr i64 ~size, 1
+		%left = sub i64 ~size, %right
+		%first = icmp ult i64 ~at, %left
+		%other = select i1 %first, i64 %right, i64 %left
+		%expected = select i1 &(icmp eq i64 %other, 1), i64 %width, i64 32
+		&try icmp eq i64 %path/data[~depth]/len, %expected
+		~at = sub i64 ~at, &(select i1 %first, i64 0, i64 %left)
+		~size = sub i64 ~size, %other
+		~depth = add i64 ~depth, 1
+	}
+	&ret icmp eq i64 ~depth, %path/len
+}
+
+; The outer leaf is the audit chunk hash followed by the column root.
+define private i1 @recovery.outer(%Availability %spec, i64 %index, %Bytes %audit,
+		%Bytes %segments, %Slice(&const %Bytes) %path) {
+	&try icmp eq i64 %spec/erasure/bytes/len, 32
+	&try icmp eq i64 %audit/len, 32
+	&try icmp eq i64 %segments/len, 32
+	&try @recovery.path(%spec/shards, %index, 64, %path)
+	~pair: [64 x i8]
+	~root: %MerkleDigest
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~pair[0]), ptr %audit/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~pair[32]), ptr %segments/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~root[0]), ptr %spec/erasure/bytes/data, i64 32, i1 false)
+	~buf: [132 x i8]
+	%leaf = @slice.from<&const i8>(&addr(~pair[0]), 64)
+	&ret @balanced.verify(%leaf, %index, %spec/shards, %path, @blake2b.256, &(@slice.from(&addr(~buf[0]), 132)), ~root)
+}
+
+; Verify the package prefix and declared export count before handing
+; the remaining bundle to the manifest and import verifier.
+define private i1 @recovery.package(%Availability %spec, %Bytes %bytes) {
+	~r: %Reader = @reader.from(%bytes)
+	~items: [16 x %WorkItem]
+	%pkg = &try(success) @package.read(~r, &(@slice.from(&addr(~items[0]), 16)))
+	~hash: %MerkleDigest
+	@blake2b.256(@slice.from<&const i8>(%bytes/data, ~r/pos), ~hash)
+	&try @str.equal(%spec/package/bytes, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+	~count: i64 = 0
+	~i: i64 = 0
+	; Failed items retain their declared export positions.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~count = add i64 ~count, %pkg/items/data[~i]/exports
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~count, %spec/segments
+}
+
+; Authenticate a threshold subset before interpolation. The received
+; specifier supplies the original validator count and unpadded length.
+define ?%Bytes @recovery.bundle(%Config %cfg, &const %ErasureField ~field, %Availability %spec,
+		%Slice(&const %AuditShard) %shards, %RecoverySpace %space) {
+	%s = &try @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
+	; Without exports the constant-depth tree has a unique zero root.
+	&if icmp ne i64 %spec/root/bytes/len, 32 { &ret(none) }
+	~zero: %MerkleDigest = zeroinitializer
+	; Nonempty export roots are checked against the rerun in a full audit.
+	&if icmp eq i64 %spec/segments, 0 {
+		; Require the empty-tree commitment before trusting the supplied layout.
+		&if !@str.equal(%spec/root/bytes, &(@slice.from<&const i8>(&addr(~zero[0]), 32))) { &ret(none) }
+	}
+	; The caller selects exactly one threshold set.
+	&if icmp ne i64 %shards/len, %s/originals { &ret(none) }
+	%chunks = &try @slice.sub(%space/chunks, 0, %s/originals)
+	~i: i64 = 0
+	; Never supply unauthenticated chunks to the reconstruction step.
+	&while icmp ult i64 ~i, %shards/len {
+		%shard = %shards/data[~i]
+		; Compare against the protocol length before hashing.
+		&if icmp ne i64 %shard/chunk/data/len, %s/auditWidth { &ret(none) }
+		~hash: %MerkleDigest
+		@blake2b.256(%shard/chunk/data, ~hash)
+		%audit = @slice.from<&const i8>(&addr(~hash[0]), 32)
+		; An empty column also has a zero balanced-tree root.
+		&if icmp eq i64 %s/rows, 0 {
+			; The column cannot contain any additional hidden rows.
+			&if !@str.equal(%shard/segments, &(@slice.from<&const i8>(&addr(~zero[0]), 32))) { &ret(none) }
+		}
+		; The sibling path binds this validator's index and both commitments.
+		&if !@recovery.outer(%spec, %shard/chunk/index, %audit, %shard/segments, %shard/path) { &ret(none) }
+		%chunks/data[~i] = %shard/chunk
+		~i = add i64 ~i, 1
+	}
+	%set = @slice.from<&const %IndexedChunk>(%chunks/data, %chunks/len)
+	%raw = &try @erasure.recover(~field, %spec/shards, %set, %space/padded)
+	~i = %spec/length
+	; The zero suffix is part of the authenticated encoding.
+	&while icmp ult i64 ~i, %raw/len {
+		; Silently discarding nonzero padding would accept a different blob.
+		&if icmp ne i8 %raw/data[~i], 0 { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	%bundle = &try @slice.sub(%raw, 0, %spec/length)
+	; Bind the recovered package to the report even for a valid shard set.
+	&if !@recovery.package(%spec, %bundle) { &ret(none) }
+	&ret %bundle
+}
