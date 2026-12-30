@@ -1,0 +1,101 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Replay one signed tiny Safrole step from prior state and computed post-judgment offenders.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.le32 }
+&import <lib:endian> { @store.le32 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %TimeSlot, @slot.read, @slot.write }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:statesafrole> {
+	@state.validators.read, @state.validators.write, @state.safrole.read, @state.safrole.write,
+	@state.entropy.read, @state.entropy.write
+}
+&import <rx-types:block> { %Block }
+&import <rx-stf:safrole> { %SafroleState, %SafroleWork, @safrole.apply }
+
+; Fill a reserved prefix after serializing a chapter in the bounded staging buffer.
+define private void @length(%Writer %w, i64 %start) {
+	%n = sub i64 %w/pos, &(add i64 %start, 4)
+	@store.le32(&addr(%w/bytes/data[%start]), &(trunc i64 %n to i32))
+	&ret
+}
+
+; Provide disjoint scratch (32 KiB) and output. Publish all five chapters together.
+define ?i64 @trace.safrole(%Block %block, %Bytes %offenders, %Bytes %c4, %Bytes %c6, %Bytes %c7,
+		%Bytes %c8, %Bytes %c9, %Bytes %c11, %TimeSlot %ceiling, %Slice(i8) %scratch, %Slice(i8) %out) {
+	%cfg = @config.tiny()
+	~prior: %SafroleState = zeroinitializer
+	~tickets: [12 x %Ticket]
+	~r: %Reader = @reader.from(%c4)
+	~pending: [6 x %ValidatorKey]
+	~prior/contest = &try @state.safrole.read(~r, %cfg, @slice.from(&addr(~pending[0]), 6), @slice.from(&addr(~tickets[0]), 12))
+	; Consume C(4) exactly.
+	&if icmp ne i64 ~r/pos, %c4/len { &ret(none) }
+	~r = @reader.from(%c6)
+	~prior/entropy = &try @state.entropy.read(~r)
+	; Consume C(6) exactly.
+	&if icmp ne i64 ~r/pos, %c6/len { &ret(none) }
+	~r = @reader.from(%c7)
+	~staging: [6 x %ValidatorKey]
+	%staging = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~staging[0]), 6))
+	; Consume C(7) exactly.
+	&if icmp ne i64 ~r/pos, %c7/len { &ret(none) }
+	~r = @reader.from(%c8)
+	~active: [6 x %ValidatorKey]
+	~prior/active = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~active[0]), 6))
+	; Consume C(8) exactly.
+	&if icmp ne i64 ~r/pos, %c8/len { &ret(none) }
+	~r = @reader.from(%c9)
+	~previous: [6 x %ValidatorKey]
+	~prior/previous = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 6))
+	; Consume C(9) exactly.
+	&if icmp ne i64 ~r/pos, %c9/len { &ret(none) }
+	~r = @reader.from(%c11)
+	~prior/slot = &try @slot.read(~r)
+	; Consume C(11) exactly.
+	&if icmp ne i64 ~r/pos, %c11/len { &ret(none) }
+	%stage = &try @slice.sub(%scratch, 0, 16384)
+	%tmp = &try @slice.sub(%scratch, 16384, 16384)
+	~work: %SafroleWork
+	%result = &try @safrole.apply(%cfg, ~prior, %staging, %offenders, %block, %ceiling, ~work)
+	~w: %Writer = @writer.from(%stage)
+	%p4 = add i64 ~w/pos, 0
+	; Reserve C(4) length.
+	&if !@writer.le32(~w, 0) { &ret(none) }
+	; Encode computed contest.
+	&if !@state.safrole.write(~w, %cfg, %result/state/contest, %tmp) { &ret(none) }
+	@length(~w, %p4)
+	%p6 = add i64 ~w/pos, 0
+	; Reserve C(6) length.
+	&if !@writer.le32(~w, 0) { &ret(none) }
+	; Encode computed entropy.
+	&if !@state.entropy.write(~w, %result/state/entropy) { &ret(none) }
+	@length(~w, %p6)
+	%p8 = add i64 ~w/pos, 0
+	; Reserve C(8) length.
+	&if !@writer.le32(~w, 0) { &ret(none) }
+	; Encode computed active.
+	&if !@state.validators.write(~w, %cfg, @slice.from<&const %ValidatorKey>(%result/state/active/data, %result/state/active/len), %tmp) { &ret(none) }
+	@length(~w, %p8)
+	%p9 = add i64 ~w/pos, 0
+	; Reserve C(9) length.
+	&if !@writer.le32(~w, 0) { &ret(none) }
+	; Encode computed previous.
+	&if !@state.validators.write(~w, %cfg, @slice.from<&const %ValidatorKey>(%result/state/previous/data, %result/state/previous/len), %tmp) { &ret(none) }
+	@length(~w, %p9)
+	%p11 = add i64 ~w/pos, 0
+	; Reserve C(11) length.
+	&if !@writer.le32(~w, 0) { &ret(none) }
+	; Encode computed slot.
+	&if !@slot.write(~w, %result/state/slot) { &ret(none) }
+	@length(~w, %p11)
+	~dst: %Writer = @writer.from(%out)
+	; A short destination must stay intact.
+	&if !@bytes.write.fixed(~dst, ~w/pos, @slice.from<&const i8>(%stage/data, ~w/pos)) { &ret(none) }
+	&ret ~w/pos
+}

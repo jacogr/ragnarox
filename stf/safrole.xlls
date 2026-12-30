@@ -1,0 +1,214 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Safrole. This module requires the linked Bandersnatch verifier.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statesafrole> { %Safrole, %Entropy }
+&import <rx-types:config> { %Config, @config.entry.valid }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:submissions> { %Submissions }
+&import <rx-types:header> { %Header, @header.stage }
+&import <rx-types:block> { %Block }
+&import <rx-crypto:bandersnatch> { @bander.commit, @bander.ring, @bander.thin }
+&import <rx-stf:safrolekeys> { %Phases, %Rotation, @safrole.phases, @safrole.rotate }
+&import <rx-stf:safroleschedule> { %Schedule, @safrole.entropy, @safrole.history, @safrole.schedule, @safrole.markers }
+&import <rx-stf:safroletickets> { @safrole.window, @safrole.accumulate }
+
+%SafroleState = &struct {
+	slot: %TimeSlot, entropy: %Entropy, previous: %Slice(%ValidatorKey), active: %Slice(%ValidatorKey),
+	contest: %Safrole
+}
+%SafroleResult = &struct { state: %SafroleState, schedule: %Schedule }
+%SafroleWork = &struct {
+	pending: [1023 x %ValidatorKey], schedule: [85272 x i8], root: [144 x i8],
+	entropy: [128 x i8], ids: [16 x [32 x i8]], tickets: [600 x %Ticket], temp: [87040 x i8]
+}
+
+; Setup capacity is fixed by the profile even when the actual ring shrinks.
+define private ?i64 @profile(%Config %cfg) {
+	; Match every field that constrains our fixed workspace.
+	&if icmp eq i32 %cfg/cores, 2 {
+		; Only the pinned tiny epoch and ticket limits apply.
+		&if icmp ne i32 %cfg/epoch, 12 { &ret(none) }
+		; Reject a mismatched block limit before indexing identifiers.
+		&if icmp ne i32 %cfg/maxTickets, 3 { &ret(none) }
+		&ret 6
+	}
+	; Full uses the same SRS with a different setup.
+	&if icmp ne i32 %cfg/cores, 341 { &ret(none) }
+	; The fixed schedule reserves up to 600 slots.
+	&if icmp ne i32 %cfg/epoch, 600 { &ret(none) }
+	; Identifier storage accommodates at most sixteen submissions.
+	&if icmp ne i32 %cfg/maxTickets, 16 { &ret(none) }
+	&ret 1023
+}
+
+; Commit the entire filtered pending sequence, including null positions.
+define private ?%Bytes @commit(i64 %capacity, %Slice(%ValidatorKey) %pending, &ref %SafroleWork ~work) {
+	~w: %Writer = @writer.from(@slice.from(&addr(~work/temp[0]), 87040))
+	~i: i64 = 0
+	; Only the first 32 bytes of each validator enter the commitment.
+	&while icmp ult i64 ~i, %pending/len {
+		; Never silently drop a malformed key.
+		&if !@bytes.write.fixed(~w, 32, %pending/data[~i]/bander/bytes) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	%bytes = @slice.from<&const i8>(&addr(~work/temp[0]), ~w/pos)
+	; The upstream setup must be available for this capacity.
+	&if !@bander.commit(%capacity, %bytes, ~work/root) { &ret(none) }
+	&ret @slice.from<&const i8>(&addr(~work/root[0]), 144)
+}
+
+; Build one JAM VRF input. Only ticket statements include the trailing attempt.
+define private ?%Bytes @domain(%Bytes %tag, %Bytes %seed, i1 %ticket, i8 %entry, &ref [49 x i8] ~data) {
+	~w: %Writer = @writer.from(@slice.from(&addr(~data[0]), 49))
+	; ASCII domains exclude the notation's dollar sign.
+	&if !@bytes.write.fixed(~w, %tag/len, %tag) { &ret(none) }
+	; The separator is followed immediately by the 32-byte randomness.
+	&if !@bytes.write.fixed(~w, 32, %seed) { &ret(none) }
+	; Ticket proofs and ticketed seals bind their individual attempt byte.
+	&if %ticket {
+		; Include even a zero attempt.
+		&if !@writer.byte(~w, %entry) { &ret(none) }
+	}
+	&ret @slice.from<&const i8>(&addr(~data[0]), ~w/pos)
+}
+
+; Verify all ring statements before asking the contest to rank any scores.
+define private ?%Slice(%Ticket) @submit(%Config %cfg, %Phases %phases, i64 %capacity, %Safrole %prior,
+		%Safrole %post, %Bytes %seed, %Submissions %xt, &ref %SafroleWork ~work) {
+	; Validate complete attempt-proof records even for caller-built views.
+	&if icmp ne i64 &(urem i64 %xt/entries/len, 785), 0 { &ret(none) }
+	%n = udiv i64 %xt/entries/len, 785
+	; Reject closed-window or oversized submissions before any proof work.
+	&if !@safrole.window(%cfg, %phases, %n) { &ret(none) }
+	~batch: [16 x %Ticket]
+	~data: [49 x i8]
+	~i: i64 = 0
+	; A ticket's identifier is never taken from caller-supplied state.
+	&while icmp ult i64 ~i, %n {
+		%pos = mul i64 ~i, 785
+		%entry = %xt/entries/data[%pos]
+		; Use the actual posterior pending set, independently of setup capacity.
+		&if !@config.entry.valid(%cfg, %post/pending/len, %entry) { &ret(none) }
+		%input = &try @domain(&s"jam_ticket_seal", %seed, true, %entry, ~data)
+		%proof = &try @slice.sub(%xt/entries, &(add i64 %pos, 1), 784)
+		; Submission randomness is posterior η₂, and the ring is posterior too.
+		&if !@bander.ring(%capacity, %post/root, %input, %proof, ~work/ids[~i]) { &ret(none) }
+		~batch[~i]/id/bytes = @slice.from<&const i8>(&addr(~work/ids[~i][0]), 32)
+		~batch[~i]/entry = %entry
+		~i = add i64 ~i, 1
+	}
+	%slots = @slice.from(&addr(~work/tickets[0]), 600)
+	&ret &try @safrole.accumulate(%cfg, %phases, %post/pending/len, %prior/accumulator,
+		@slice.from(&addr(~batch[0]), %n), %slots)
+}
+
+; Compute all fields independent of the current block's entropy output.
+define private ?%SafroleResult @prepare(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
+		%Bytes %offenders, %TimeSlot %slot, %Phases %phases, %Submissions %xt, &ref %SafroleWork ~work) {
+	%capacity = &try @profile(%cfg)
+	~old: %Rotation
+	~old/active = %prior/active
+	~old/previous = %prior/previous
+	~old/pending = %prior/contest/pending
+	%rotated = &try @safrole.rotate(%cfg, %phases, ~old, %staging, %offenders,
+		@slice.from(&addr(~work/pending[0]), 1023))
+	~result: %SafroleResult = zeroinitializer
+	~result/schedule = &try @safrole.schedule(%cfg, %phases, %prior/contest, %prior/entropy, %rotated,
+		@slice.from(&addr(~work/schedule[0]), 85272))
+	~result/state/slot = %slot
+	~result/state/active = %rotated/active
+	~result/state/previous = %rotated/previous
+	~result/state/contest/pending = %rotated/pending
+	~result/state/contest/fallback = ~result/schedule/fallback
+	~result/state/contest/sealers = ~result/schedule/sealers
+	; Recompute the pending commitment only on an epoch transition.
+	&if %phases/changed {
+		~result/state/contest/root = &try @commit(%capacity, %rotated/pending, ~work)
+	; The prior state owns the unchanged commitment.
+	} &else {
+		; Retain only a complete root.
+		&if icmp ne i64 %prior/contest/root/len, 144 { &ret(none) }
+		~result/state/contest/root = %prior/contest/root
+	}
+	%history = &try @safrole.history(%prior/entropy, %phases/changed)
+	%seed = &try @slice.sub(%history, 32, 32)
+	~result/state/contest/accumulator = &try @submit(%cfg, %phases, %capacity, %prior/contest,
+		~result/state/contest, %seed, %xt, ~work)
+	&ret ~result
+}
+
+; Isolated STF only. It receives the entropy output and has no signed header.
+define ?%SafroleResult @safrole.isolated(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
+		%Bytes %offenders, %TimeSlot %slot, %TimeSlot %ceiling, %Submissions %xt, %Bytes %output,
+		&ref %SafroleWork ~work) {
+	%phases = &try @safrole.phases(%cfg, %prior/slot, %slot, %ceiling)
+	~result: %SafroleResult = &try @prepare(%cfg, %prior, %staging, %offenders, %slot, %phases, %xt, ~work)
+	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %phases/changed, %output, ~work/entropy)
+	&ret ~result
+}
+
+; The author must match the selected key or reproduce the winning ticket output.
+define private ?%Bytes @seal(%Config %cfg, %Header %h, %SafroleState %state, %Phases %phases, %Bytes %seed,
+		&ref [87040 x i8] ~temp, &ref [32 x i8] ~entropy) {
+	%author = %h/unsigned/author
+	; Select the author only from the posterior active sequence.
+	&if icmp uge i64 %author, %state/active/len { &ret(none) }
+	%key = %state/active/data[%author]/bander/bytes
+	%slot = zext i32 %phases/current to i64
+	%width = select i1 %state/contest/fallback, i64 32, i64 33
+	%item = &try @slice.sub(%state/contest/sealers, &(mul i64 %slot, %width), %width)
+	%first = &try @slice.sub(%item, 0, 32)
+	~input: %Bytes
+	~data: [49 x i8]
+	; Fallback uses a key directly without a ticket entry byte.
+	&if %state/contest/fallback {
+		; A correct signature from a different validator cannot fill this slot.
+		&if !@str.equal(%key, %first) { &ret(none) }
+		~input = &try @domain(&s"jam_fallback_seal", %seed, false, 0, ~data)
+	; In ticket mode the attempt is the last byte of the selected element.
+	} &else {
+		~input = &try @domain(&s"jam_ticket_seal", %seed, true, %item/data[32], ~data)
+	}
+	~w: %Writer = @writer.from(@slice.from(&addr(~temp[0]), 87040))
+	; Stage canonical header bytes and exclude only its fixed 96-byte final seal.
+	&if !@header.stage(~w, %cfg, %h) { &ret(none) }
+	%message = @slice.from<&const i8>(&addr(~temp[0]), &(sub i64 ~w/pos, 96))
+	~proof: [32 x i8]
+	; The seal uses posterior η₃, distinct from the ticket submission seed.
+	&if !@bander.thin(%key, ~input, %message, %h/seal/bytes, ~proof) { &ret(none) }
+	%verified = @slice.from<&const i8>(&addr(~proof[0]), 32)
+	; Winning ticket identifiers must match the verified seal output.
+	&if !%state/contest/fallback {
+		; Compare the entire identifier independently of the attempt.
+		&if !@str.equal(%verified, %first) { &ret(none) }
+	}
+	%context = &try @domain(&s"jam_entropy", %verified, false, 0, ~data)
+	~empty: %Bytes = zeroinitializer
+	; Bind the second proof to the first proof's verified output with no message.
+	&if !@bander.thin(%key, %context, ~empty, %h/unsigned/vrf/bytes, ~entropy) { &ret(none) }
+	&ret @slice.from<&const i8>(&addr(~entropy[0]), 32)
+}
+
+; Publish a borrowed Safrole result only after all required proofs and markers match.
+define ?%SafroleResult @safrole.apply(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
+		%Bytes %offenders, %Block %block, %TimeSlot %ceiling, &ref %SafroleWork ~work) {
+	%slot = %block/header/unsigned/slot
+	%phases = &try @safrole.phases(%cfg, %prior/slot, %slot, %ceiling)
+	~result: %SafroleResult = &try @prepare(%cfg, %prior, %staging, %offenders, %slot, %phases,
+		%block/extrinsic/tickets, ~work)
+	; Neither expected marker is supplied to the state derivation.
+	&if !@safrole.markers(~result/schedule, %block/header/unsigned) { &ret(none) }
+	%history = &try @safrole.history(%prior/entropy, %phases/changed)
+	%seed = &try @slice.sub(%history, 64, 32)
+	~entropy: [32 x i8]
+	%output = &try @seal(%cfg, %block/header, ~result/state, %phases, %seed, ~work/temp, ~entropy)
+	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %phases/changed, %output, ~work/entropy)
+	&ret ~result
+}
