@@ -1,0 +1,97 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put }
+&import <rx-stf:hostread> { &HostError::Resources, &HostError::State }
+&import <rx-stf:accstate> { %AccRequest, %AccScratch, %AccResult }
+&import <rx-types:statecontrol> { %AlwaysAcc }
+&import <rx-types:stateoutput> { %AccOutput }
+&import <rx-stf:parallel> { %ParallelInput, %ParallelSpace, %InvocationSpace, @parallel.run }
+&import <rx-stf:round> { %ServiceJob }
+&import <rx-stf:conflicts> { %ServiceEffect }
+&import <rx-stf:statisticsservices> { %AccumulationStats }
+
+&test "a mandatory service publishes its checkpoint yield through the complete schedule" {
+	; The guest yields a, checkpoints, yields b and traps.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\0A\13\33\07\20\00\01\0A\1B\00\3F\54\28"
+	~req: %AccRequest = zeroinitializer
+	~req/config = @config.tiny()
+	~req/entropy/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~digest: [32 x i8]
+	@blake2b.256(~code, ~digest)
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~prior: [2 x %StateEntry]
+	&try @state.preimage(~req/id, ~hash, ~code, ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~tag: [5 x i8]
+	&try @state.request(~req/id, ~hash, &(trunc i64 ~code/len to i32), ~times, @slice.from(&addr(~tag[0]), 5), ~prior[1])
+	~log: [3 x %ServiceChange]
+	~buf: [211 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 3), @slice.from(&addr(~buf[0]), 211))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code = ~hash
+	~a/balance = 146
+	&try @services.put(~view, ~req/id, ~a)
+	~scratch: %AccScratch = zeroinitializer
+	~pages: [2 x %Page]
+	~scratch/pages = @slice.from(&addr(~pages[0]), 2)
+	~bytes: [123 x i8]
+	~scratch/bytes = @slice.from(&addr(~bytes[0]), 123)
+	~ids: [1 x %ServiceId]
+	~scratch/modified = @slice.from(&addr(~ids[0]), 1)
+	~input: %ParallelInput = zeroinitializer
+	~input/config = ~req/config
+	~input/entropy = ~req/entropy
+	~assigners: [8 x i8] = zeroinitializer
+	~queues: [5120 x i8] = zeroinitializer
+	~input/control/privileges/assigners = @slice.from<&const i8>(&addr(~assigners[0]), 8)
+	~input/control/queues/hashes = @slice.from<&const i8>(&addr(~queues[0]), 5120)
+	~free: [1 x %AlwaysAcc] = zeroinitializer
+	~free[0]/gas = 1000
+	~input/control/privileges/always = @slice.from(&addr(~free[0]), 1)
+	~work: %ParallelSpace = zeroinitializer
+	~frames: [1 x %InvocationSpace] = zeroinitializer
+	~frames[0]/scratch = ~scratch
+	~work/frames = @slice.from(&addr(~frames[0]), 1)
+	~base: [3 x %StateEntry]
+	~work/base = @slice.from(&addr(~base[0]), 3)
+	~rows: [1 x %ServiceEffect]
+	~results: [1 x %AccResult]
+	~work/rows/effects = @slice.from(&addr(~rows[0]), 1)
+	~work/rows/results = @slice.from(&addr(~results[0]), 1)
+	~control: [5128 x i8]
+	~work/control = @slice.from(&addr(~control[0]), 5128)
+	~used: [1 x i64]
+	~work/effects/used = @slice.from(&addr(~used[0]), 1)
+	~jobs: [1 x %ServiceJob]
+	~work/schedule/round/jobs = @slice.from(&addr(~jobs[0]), 1)
+	~totals: [1 x %AccumulationStats]
+	~work/schedule/totals = @slice.from(&addr(~totals[0]), 1)
+	; Invalid entropy must preserve the typed invocation error through the callback.
+	~input/entropy/bytes/len = 31
+	&try(failure = &HostError::State) @parallel.run(~view, ~input, 1000, zeroinitializer, ~work)
+	&try icmp eq i64 ~view/count, 1
+	~input/entropy = ~req/entropy
+	; An exhausted output log must fail even after the guest ran.
+	&try(failure = &HostError::Resources) @parallel.run(~view, ~input, 1000, zeroinitializer, ~work)
+	&try icmp eq i64 ~view/count, 1
+	~outputs: [1 x %AccOutput]
+	~work/effects/log = @slice.from(&addr(~outputs[0]), 1)
+	%out = &try(success) @parallel.run(~view, ~input, 1000, zeroinitializer, ~work)
+	&try icmp eq i64 %out/outputs/len, 1
+	&try @str.equal(%out/outputs/data[0]/hash/bytes, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	&try icmp eq i64 %out/execution/count, 0
+	&try icmp eq i64 %out/execution/totals/len, 1
+	&try icmp ugt i64 %out/execution/totals/data[0]/gas, 0
+	&try icmp ult i64 %out/execution/totals/data[0]/gas, 1000
+}
