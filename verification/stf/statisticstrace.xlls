@@ -1,0 +1,126 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Compute the observable projection of tiny trace C(13) without its target.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-types:primitive> { @slot.read }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:statecontrol> { @state.judgements.read }
+&import <rx-types:statework> { %Assignment, @state.assignments.read }
+&import <rx-types:stateactivity> { %Activity, %ValidatorStats, %CoreStats, %ServiceStats, @state.activity.read, @state.activity.write }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:block> { %BlockSlots, @block.wire.decode }
+&import <rx-stf:statistics> { %EpochStats, %ValidatorInput, @statistics.validators }
+&import <rx-stf:statisticsservices> { %AccumulationStats, @statistics.services }
+&import <rx-stf:statisticscores> { @statistics.cores }
+&import "statisticsinputs.xlls" { @trace.available, @trace.reporters }
+
+; Keep the decoded backing arrays live through final serialization.
+define private ?i64 @compute(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8) %tmp, ptr(i64) %counts) {
+	%cfg = @config.tiny()
+	~images: [256 x %Preimage]
+	~guarantees: [2 x %Guarantee]
+	~digests: [32 x %WorkDigest]
+	~votes: [6 x %Assurance]
+	~verdicts: [16 x %Verdict]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~images[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~guarantees[0]), 2)
+	~slots/digests = @slice.from(&addr(~digests[0]), 32)
+	~slots/assurances = @slice.from(&addr(~votes[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~verdicts[0]), 16)
+	%block = &try @block.wire.decode(%src[0], %cfg, ~slots)
+	~current: [6 x %ValidatorStats]
+	~last: [6 x %ValidatorStats]
+	~cores: [2 x %CoreStats]
+	~services: [512 x %ServiceStats]
+	~capacity: %Activity = zeroinitializer
+	~capacity/current = @slice.from(&addr(~current[0]), 6)
+	~capacity/previous = @slice.from(&addr(~last[0]), 6)
+	~capacity/cores = @slice.from(&addr(~cores[0]), 2)
+	~capacity/services = @slice.from(&addr(~services[0]), 512)
+	~r: %Reader = @reader.from(%src[1])
+	%prior = &try @state.activity.read(~r, %cfg, ~capacity)
+	; No trailing data in prior C(13).
+	&if icmp ne i64 ~r/pos, %src[1]/len { &ret(none) }
+	~assignments: [2 x %Assignment]
+	~assigned: [32 x %WorkDigest]
+	~r = @reader.from(%src[2])
+	%old = &try @state.assignments.read(~r, %cfg, @slice.from(&addr(~assignments[0]), 2), @slice.from(&addr(~assigned[0]), 32))
+	; Require exactly two prior assignment options.
+	&if icmp ne i64 ~r/pos, %src[2]/len { &ret(none) }
+	~input: %ValidatorInput = zeroinitializer
+	~r = @reader.from(%src[3])
+	~input/priorSlot = &try @slot.read(~r)
+	; Prior C(11) must contain only the slot.
+	&if icmp ne i64 ~r/pos, %src[3]/len { &ret(none) }
+	~priorKeys: [6 x %ValidatorKey]
+	~r = @reader.from(%src[4])
+	%keys = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~priorKeys[0]), 6))
+	; Check prior C(8) independently of both posterior sequences.
+	&if icmp ne i64 ~r/pos, %src[4]/len { &ret(none) }
+	; Prior counters must cover every voter.
+	&if icmp ne i64 %keys/len, %prior/current/len { &ret(none) }
+	~active: [6 x %ValidatorKey]
+	~previous: [6 x %ValidatorKey]
+	~r = @reader.from(%src[5])
+	~input/active = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~active[0]), 6))
+	; Posterior C(8) contains only active validators.
+	&if icmp ne i64 ~r/pos, %src[5]/len { &ret(none) }
+	~r = @reader.from(%src[6])
+	%prev = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 6))
+	; Posterior C(9) contains only archived validators.
+	&if icmp ne i64 ~r/pos, %src[6]/len { &ret(none) }
+	~r = @reader.from(%src[7])
+	%judgements = &try @state.judgements.read(~r)
+	; Require the complete posterior judgment chapter.
+	&if icmp ne i64 ~r/pos, %src[7]/len { &ret(none) }
+	~signers: [6 x %Ed25519Key]
+	~input/slot = %block/header/unsigned/slot
+	~input/author = %block/header/unsigned/author
+	~input/reporters = &try @trace.reporters(%block, ~input/active, %prev, %judgements/offenders, @slice.from(&addr(~signers[0]), 6), %counts[0])
+	~before: %EpochStats = zeroinitializer
+	~before/current = %prior/current
+	~before/previous = %prior/previous
+	~next: [6 x %ValidatorStats]
+	~archived: [6 x %ValidatorStats]
+	~space: %EpochStats = zeroinitializer
+	~space/current = @slice.from(&addr(~next[0]), 6)
+	~space/previous = @slice.from(&addr(~archived[0]), 6)
+	%epochs = &try @statistics.validators(%cfg, ~before, ~input, %block/extrinsic, ~space)
+	~reports: [2 x %WorkReport]
+	%available = &try @trace.available(%block, %old, %keys/len, @slice.from(&addr(~reports[0]), 2), %tmp)
+	~result: %Activity = zeroinitializer
+	~result/current = %epochs/current
+	~result/previous = %epochs/previous
+	~rows: [2 x %CoreStats]
+	~result/cores = &try @statistics.cores(%cfg, %block/extrinsic, %available, @slice.from(&addr(~rows[0]), 2))
+	; Empty accumulation input excludes unsupported counters from the projection.
+	~empty: %Slice(%AccumulationStats) = zeroinitializer
+	~work: [288 x %ServiceStats]
+	~result/services = &try @statistics.services(%block/extrinsic, ~empty, @slice.from(&addr(~work[0]), 288))
+	%counts[1] = ~input/reporters/len
+	%counts[2] = %available/len
+	%counts[3] = %block/extrinsic/preimages/len
+	%counts[4] = zext i1 &(icmp ne i32 &(udiv i32 ~input/slot/value, 12), &(udiv i32 ~input/priorSlot/value, 12)) to i64
+	~w: %Writer = @writer.from(%out)
+	; Reuse staging only after the report hashes are consumed.
+	&if !@state.activity.write(~w, %cfg, ~result, %tmp) { &ret(none) }
+	&ret ~w/pos
+}
+
+; Eight borrowed spans, disjoint output and staging, and five diagnostic counts.
+define i64 @rx_trace_stats(ptr(&const %Bytes) %src, ptr(i8) %out, ptr(i8) %tmp, i64 %cap, ptr(i64) %counts) {
+	; Ignore diagnostic counts unless the entire encoded chapter succeeded.
+	&if %size = @compute(%src, @slice.from(%out, %cap), @slice.from(%tmp, %cap), %counts) { &ret %size }
+	&ret 0
+}
