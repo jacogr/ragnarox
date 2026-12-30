@@ -1,0 +1,147 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper safrole.tex. Local identities never enter the anonymous wire.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:config> { %Config, @config.entry.valid }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Ticket, %Submission, @submission.write }
+&import <rx-types:submissions> { %Submissions }
+&import <rx-stf:seal> { @seal.domain }
+&import <rx-stf:safrole> { %SafroleState, %SafroleWork, @safrole.prepare }
+&import <rx-stf:safrolekeys> { @safrole.null }
+&import <rx-stf:safroletickets> { @safrole.window }
+&import <rx-crypto:bandersnatch> { @bander.ring, @bander.thin }
+&import <rx-author:contest> { %Contest, @author.rank }
+
+%TicketRound = &struct {
+	contest: %Contest, keys: %Slice(%ValidatorKey), root: %Bytes, seed: %Bytes
+}
+%TicketRequest = &struct {
+	index: i64, key: %Bytes, entry: i8, root: %Bytes, domain: %Bytes
+}
+
+; The prospective pending ring can change on this very block. Keep all
+; source views and workspace alive until the last response has been checked.
+define ?%TicketRound @author.round(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
+		%Bytes %offenders, %TimeSlot %slot, %TimeSlot %ceiling, &ref %SafroleWork ~work) {
+	%prepared = &try @safrole.prepare(%cfg, %prior, %staging, %offenders, %slot, %ceiling, zeroinitializer, ~work)
+	~out: %TicketRound
+	~out/contest/cfg = %cfg
+	~out/contest/phases = %prepared/phases
+	~out/contest/prior = %prior/contest/accumulator
+	~out/keys = %prepared/result/state/contest/pending
+	~out/contest/pending = ~out/keys/len
+	~out/root = %prepared/result/state/contest/root
+	~out/seed = %prepared/submissionSeed
+	&ret ~out
+}
+
+; Check the attempt against the actual number of pending positions.
+define private ?%Bytes @domain(%TicketRound %round, i8 %entry, &ref [49 x i8] ~data) {
+	%cfg = %round/contest/cfg
+	; Do not ask for a proof outside the submission period.
+	&if !@safrole.window(%cfg, %round/contest/phases, 1) { &ret(none) }
+	; Require the population bound to match the supplied ring.
+	&if icmp ne i64 %round/keys/len, %round/contest/pending { &ret(none) }
+	; Incomplete commitments cannot bind a provider response.
+	&if icmp ne i64 %round/root/len, 144 { &ret(none) }
+	; Never truncate an out-of-range ticket attempt into the domain.
+	&if !@config.entry.valid(%cfg, %round/keys/len, %entry) { &ret(none) }
+	&ret &try @seal.domain(&s"jam_ticket_seal", %round/seed, true, %entry, ~data)
+}
+
+; Bind a private request to a specific local identity and ring position.
+define ?%TicketRequest @author.request(%TicketRound %round, i64 %index, %Bytes %key, i8 %entry,
+		&ref [49 x i8] ~data) {
+	; The index must be present in the new pending set.
+	&if icmp uge i64 %index, %round/keys/len { &ret(none) }
+	; Require a complete Bandersnatch public key.
+	&if icmp ne i64 %key/len, 32 { &ret(none) }
+	%null = @safrole.null()
+	; Filtered validators cannot issue tickets.
+	&if @str.equal(%key, %null/bander/bytes) { &ret(none) }
+	; A changed ordering invalidates the old index.
+	&if !@str.equal(%key, %round/keys/data[%index]/bander/bytes) { &ret(none) }
+	~out: %TicketRequest
+	~out/index = %index
+	~out/key = %key
+	~out/entry = %entry
+	~out/root = %round/root
+	~out/domain = &try @domain(%round, %entry, ~data)
+	&ret ~out
+}
+
+; Check an anonymous submission against the live pending commitment.
+define private i1 @verify.ticket(%TicketRound %round, %Submission %item, &ref [32 x i8] ~id) {
+	~data: [49 x i8]
+	%input = &try(success) @domain(%round, %item/entry, ~data)
+	%capacity = mul i64 &(zext i32 %round/contest/cfg/cores to i64), 3
+	&ret @bander.ring(%capacity, %round/root, %input, %item/proof/bytes, ~id)
+}
+
+; A local Thin proof with empty auxiliary data must give the same identifier
+; as the anonymous proof. Keep the Thin proof private to the issuer.
+define ?%Submission @author.issued(%TicketRound %round, %TicketRequest %request, %Bytes %ring, %Bytes %thin,
+		&ref [32 x i8] ~id) {
+	~data: [49 x i8]
+	%current = &try @author.request(%round, %request/index, %request/key, %request/entry, ~data)
+	; Reject a response crossing a change of ring.
+	&if !@str.equal(%request/root, %current/root) { &ret(none) }
+	; Reject a response crossing a change of randomness.
+	&if !@str.equal(%request/domain, %current/domain) { &ret(none) }
+	~local: [32 x i8]
+	; Establish the local key's identifier independently.
+	&if !@bander.thin(%current/key, %current/domain, zeroinitializer, %thin, ~local) { &ret(none) }
+	~out: %Submission
+	~out/entry = %current/entry
+	~out/proof/bytes = %ring
+	~verified: [32 x i8]
+	; A valid proof from some other pending validator is insufficient.
+	&if !@verify.ticket(%round, ~out, ~verified) { &ret(none) }
+	; Compare both full identifiers before publishing either result.
+	&if !@str.equal(@slice.from<&const i8>(&addr(~local[0]), 32),
+			@slice.from<&const i8>(&addr(~verified[0]), 32)) { &ret(none) }
+	~id = ~verified
+	&ret ~out
+}
+
+; Authenticate a block-sized batch before ordering. Invalid proof inputs
+; reject the batch, whereas duplicates and losing tickets are omitted.
+define ?%Submissions @author.collect(%TicketRound %round, %Slice(%Submission) %items, %Slice(i8) %dst) {
+	; Never index the fixed identifier workspace with an unchecked count.
+	&if icmp ugt i64 %items/len, 16 { &ret(none) }
+	; Check the block limit before any proof work.
+	&if !@safrole.window(%round/contest/cfg, %round/contest/phases, %items/len) { &ret(none) }
+	~ids: [16 x [32 x i8]]
+	~batch: [16 x %Ticket]
+	~indices: [16 x i64]
+	~i: i64 = 0
+	; The sender supplies no trusted score or order.
+	&while icmp ult i64 ~i, %items/len {
+		%item = %items/data[~i]
+		; Reverify even locally issued tickets before inclusion.
+		&if !@verify.ticket(%round, %item, ~ids[~i]) { &ret(none) }
+		~batch[~i]/entry = %item/entry
+		~batch[~i]/id/bytes = @slice.from<&const i8>(&addr(~ids[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	%order = &try @author.rank(%round/contest, @slice.from(&addr(~batch[0]), %items/len),
+		@slice.from(&addr(~indices[0]), 16))
+	; Reserve every complete entry before touching the destination.
+	&if icmp ult i64 %dst/len, &(mul i64 %order/len, 785) { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	~i = 0
+	; Only the public attempt and proof belong on the wire.
+	&while icmp ult i64 ~i, %order/len {
+		; Fixed proof widths were checked at verification.
+		&if !@submission.write(~w, %items/data[%order/data[~i]]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~out: %Submissions
+	~out/entries = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret ~out
+}

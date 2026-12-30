@@ -1,0 +1,70 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Link external public prover responses with native issuance and collection.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Submission }
+&import <rx-stf:safrolekeys> { @safrole.null }
+&import <rx-stf:safrole> { %SafroleState, %SafroleWork, @safrole.prepare }
+&import <rx-author:tickets> { @author.round, @author.request, @author.issued, @author.collect }
+
+; Derive the new commitment on an epoch change instead of accepting one
+; from the external provider. The fixture supplies no prior tickets.
+define i1 @rx_tickets(i64 %n, ptr(&const %Bytes) %fields) {
+	~cfg = @config.full()
+	; Both profiles use all validator positions.
+	&if icmp eq i64 %n, 6 { ~cfg = @config.tiny() }
+	&try icmp eq i64 %n, &(mul i64 &(zext i32 ~cfg/cores to i64), 3)
+	~keys: [1023 x %ValidatorKey]
+	~i: i64 = 0
+	; Only Bandersnatch keys are used in this isolated transition.
+	&while icmp ult i64 ~i, %n {
+		~keys[~i] = @safrole.null()
+		~keys[~i]/bander/bytes = &try(success) @slice.sub(%fields[0], &(mul i64 ~i, 32), 32)
+		~i = add i64 ~i, 1
+	}
+	~prior: %SafroleState = zeroinitializer
+	~prior/entropy/hashes = %fields[1]
+	~prior/active = @slice.from(&addr(~keys[0]), %n)
+	~prior/previous = ~prior/active
+	~prior/contest/pending = ~prior/active
+	~slot: %TimeSlot
+	~slot/value = ~cfg/epoch
+	~work: %SafroleWork
+	%round = &try(success) @author.round(~cfg, ~prior, ~prior/active, zeroinitializer, ~slot, ~slot, ~work)
+	&try @str.equal(%round/root, %fields[2])
+	~data: [49 x i8]
+	%key = ~keys[0]/bander/bytes
+	%request = &try(success) @author.request(%round, 0, %key, 0, ~data)
+	~id: [32 x i8]
+	~extra: [49 x i8]
+	; Refuse the wrong key for this index before invoking a provider.
+	&if %badIndex = @author.request(%round, 1, %key, 0, ~extra) { &ret false }
+	; A live proof from another ring member cannot authenticate this key.
+	&if %other = @author.issued(%round, %request, %fields[8], %fields[4], ~id) { &ret false }
+	~changed = %round
+	~changed/seed = &try(success) @slice.sub(%fields[1], 0, 32)
+	; An outstanding request cannot silently follow a changed seed.
+	&if %stale = @author.issued(~changed, %request, %fields[3], %fields[4], ~id) { &ret false }
+	~items: [3 x %Submission]
+	~items[0] = &try(success) @author.issued(%round, %request, %fields[3], %fields[4], ~id)
+	&try @str.equal(@slice.from<&const i8>(&addr(~id[0]), 32), %fields[5])
+	~items[1]/entry = 1
+	~items[1]/proof/bytes = %fields[6]
+	~items[2] = ~items[0]
+	~out: [1570 x i8]
+	%batch = @slice.from(&addr(~items[0]), 3)
+	; Check exact destination limits before publishing any entry.
+	~out[0] = 77
+	&if %short = @author.collect(%round, %batch, @slice.from(&addr(~out[0]), 1569)) { &ret false }
+	&try icmp eq i8 ~out[0], 77
+	%xt = &try(success) @author.collect(%round, %batch, @slice.from(&addr(~out[0]), 1570))
+	&try @str.equal(%xt/entries, %fields[7])
+	; Import independently checks the exact selected submissions and count.
+	%prepared = &try(success) @safrole.prepare(~cfg, ~prior, ~prior/active, zeroinitializer, ~slot, ~slot, %xt, ~work)
+	&ret icmp eq i64 %prepared/result/state/contest/accumulator/len, 2
+}

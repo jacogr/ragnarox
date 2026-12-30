@@ -1,0 +1,82 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper safrole.tex, ticketsextrinsic and enforceticketlimit.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:config> { %Config, @config.entries }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:context> { @hash.less }
+&import <rx-stf:safrolekeys> { %Phases }
+&import <rx-stf:safroletickets> { @safrole.window, @safrole.accumulate }
+
+%Contest = &struct {
+	cfg: %Config, phases: %Phases, pending: i64, prior: %Slice(%Ticket)
+}
+
+; Select from a bounded batch of verified identifiers. Return the permutation
+; into the original proof array, discarding duplicates and losing tickets.
+define ?%Slice(i64) @author.rank(%Contest %contest, %Slice(%Ticket) %items, %Slice(i64) %indices) {
+	%cfg = %contest/cfg
+	%phases = %contest/phases
+	%prior = %contest/prior
+	%limit = zext i32 %cfg/epoch to i64
+	; Bound the workspace even when passed a custom profile.
+	&if icmp ugt i64 %limit, 600 { &ret(none) }
+	; A batch contains at most one block of submissions.
+	&if icmp ugt i64 %items/len, 16 { &ret(none) }
+	; A closed window accepts only an empty batch.
+	&if !@safrole.window(%cfg, %phases, %items/len) { &ret(none) }
+	%entries = &try @config.entries(%cfg, %contest/pending)
+	~scratch: [600 x %Ticket]
+	; Validate ordering and length before indexing any prior ticket.
+	%base = &try @safrole.accumulate(%cfg, %phases, %contest/pending, %prior,
+		zeroinitializer, @slice.from(&addr(~scratch[0]), 600))
+	~order: [16 x i64]
+	~i: i64 = 0
+	; Insert candidates by ascending identifier.
+	&while icmp ult i64 ~i, %items/len {
+		%candidate = %items/data[~i]
+		; Only complete identifiers can be compared.
+		&if icmp ne i64 %candidate/id/bytes/len, 32 { &ret(none) }
+		; Reject an attempt outside the actual pending population bound.
+		&if icmp uge i64 &(zext i8 %candidate/entry to i64), %entries { &ret(none) }
+		~j: i64 = ~i
+		; Insert before larger identifiers, preserving input order for ties.
+		&while icmp ne i64 ~j, 0 {
+			%prev = sub i64 ~j, 1
+			%index = add i64 ~order[%prev], 0
+			; The prefix is already sorted.
+			&if !@hash.less(%candidate/id, %items/data[%index]/id) { &break }
+			~order[~j] = %index
+			~j = %prev
+		}
+		~order[~j] = ~i
+		~i = add i64 ~i, 1
+	}
+	~batch: [16 x %Ticket]
+	~count: i64 = 0
+	~i = 0
+	; Ask import to check each growing prefix. Later scores cannot evict a
+	; smaller accepted identifier. A duplicate or useless score is skipped.
+	&while icmp ult i64 ~i, %items/len {
+		%selected = add i64 ~order[~i], 0
+		~batch[~count] = %items/data[%selected]
+		%next = add i64 ~count, 1
+		; All structural checks and storage bounds have already passed.
+		&if %accepted = @safrole.accumulate(%cfg, %phases, %contest/pending, %prior,
+				@slice.from(&addr(~batch[0]), %next), @slice.from(&addr(~scratch[0]), 600)) {
+			~order[~count] = %selected
+			~count = %next
+		}
+		~i = add i64 ~i, 1
+	}
+	; Keep the destination unchanged on capacity failure.
+	&if icmp ugt i64 ~count, %indices/len { &ret(none) }
+	~j: i64 = 0
+	; Publish only the surviving permutation.
+	&while icmp ult i64 ~j, ~count {
+		%indices/data[~j] = ~order[~j]
+		~j = add i64 ~j, 1
+	}
+	&ret @slice.from(%indices/data, ~count)
+}
