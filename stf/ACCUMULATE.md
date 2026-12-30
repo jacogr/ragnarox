@@ -66,3 +66,30 @@ provisions are empty until the corresponding host calls land.
 
 See the [initialization](../tests/stf/accinit.xlls) and
 [guest execution](../tests/stf/accumulate.xlls) cases.
+
+## Service authority
+
+Upgrade (21) charges 1028 and reads the code hash from r8 before
+resolving r7. A service or its effective supervisor can replace its
+code hash and minimum gas allowances from r9 and r10. Supervisor (29)
+charges 1000. Only the current effective supervisor can hand off the
+role. The new authority is bound to the creation slot of the service
+in r8. Both selectors accept the self sentinel.
+
+Eject (23) charges 458 and treats r7 literally. A supervisor can remove
+another service with zero items created before the current slot. Both
+balances go to the caller's ordinary balance. An unrepresentable sum
+aborts the invocation locally. The journal and modified set commit
+both accounts together. See the [authority tests](../tests/stf/hostcontrol.xlls).
+
+## Service creation
+
+New (20) charges 3855 and reads the 60-byte descriptor at r10.
+The funder in r7 pays the new account's checked minimum, including
+the pending code request. Bit zero of r9 selects supervisor funds
+and bit one selects a supervisor credit. Only the manager may grant
+gratis storage. A registrar can request a reserved identifier in r8.
+Otherwise the current public candidate is used and the next search
+starts 42 positions ahead. Per ΩN, the funding identifier enters
+the modified set and the new account appears in the journal.
+See the [creation tests](../tests/stf/hostnew.xlls).

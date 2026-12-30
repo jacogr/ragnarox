@@ -1,0 +1,129 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %ServiceChange, @services.init, @services.put, @services.account, @services.request }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic }
+&import <rx-pvm:calls> { &HostCode::HUH, &HostCode::WHO, &HostCode::CASH, &HostCode::FULL }
+&import <rx-stf:accstate> { %AccState }
+&import <rx-stf:hostnew> { @host.new }
+
+&test "new reserves a code request and advances public identifiers only for public allocations" {
+	~s: %AccState = zeroinitializer
+	~log: [7 x %ServiceChange]
+	~buf: [535 x i8]
+	~s/services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 7), @slice.from(&addr(~buf[0]), 535))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~a/created/value = 4
+	~a/balance = 302
+	~a/supervisorBalance = 202
+	&try @services.put(~s/services, ~s/id, ~a)
+	~s/current/next/value = 4294967039
+	~ids: [1 x %ServiceId]
+	~s/current/modified/ids = @slice.from(&addr(~ids[0]), 1)
+	~slot: %TimeSlot
+	~slot/value = 5
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~pages[0]/bytes[32] = 1
+	~pages[0]/bytes[36] = 2
+	~pages[0]/bytes[44] = 3
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = -1
+	~r[8] = 65535
+	~r[10] = 65536
+	~gas: i64 = 3855
+	%reserved = &try @host.new(~s, ~slot, ~gas, ~r, ~ram)
+	&try icmp eq i8 %reserved, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 65535
+	&try icmp eq i32 ~s/current/next/value, 4294967039
+	~id: %ServiceId
+	~id/value = 65535
+	%child = &try @services.account(~s/services, ~id)
+	&try %child/present
+	&try icmp eq i32 %child/value/created/value, 5
+	&try icmp eq i32 %child/value/supervisorCreated/value, 4
+	&try icmp eq i64 %child/value/balance, 202
+	&try icmp eq i64 %child/value/minAccGas, 2
+	&try icmp eq i64 %child/value/minMemoGas, 3
+	&try icmp eq i64 %child/value/octets, 82
+	&try icmp eq i32 %child/value/items, 2
+	%request = &try @services.request(~s/services, ~id, %child/value/code, 1)
+	&try %request/present
+	&try icmp eq i64 %request/value/count, 0
+	~gas = 3855
+	~r[7] = -1
+	%cash = &try @host.new(~s, ~slot, ~gas, ~r, ~ram)
+	&try icmp eq i8 %cash, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::CASH
+	~gas = 3855
+	~r[7] = -1
+	~r[9] = 3
+	%busy = &try @host.new(~s, ~slot, ~gas, ~r, ~ram)
+	&try icmp eq i8 %busy, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::FULL
+	~gas = 3855
+	~r[7] = -1
+	~r[8] = 65536
+	%public = &try @host.new(~s, ~slot, ~gas, ~r, ~ram)
+	&try icmp eq i8 %public, &Reply::Continue
+	&try icmp eq i64 ~r[7], 4294967039
+	&try icmp eq i32 ~s/current/next/value, 65577
+	&try icmp eq i64 ~s/current/modified/count, 1
+	&try icmp eq i32 ~ids[0]/value, 0
+	%parent = &try @services.account(~s/services, ~s/id)
+	&try icmp eq i64 %parent/value/balance, 100
+	&try icmp eq i64 %parent/value/supervisorBalance, 0
+	~id/value = 4294967039
+	%last = &try @services.account(~s/services, ~id)
+	&try icmp eq i64 %last/value/supervisorBalance, 202
+}
+
+&test "new rejects inaccessible descriptors, reserved lengths, missing sources and unauthorized credits in order" {
+	~s: %AccState = zeroinitializer
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~s/services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~s/services, ~s/id, ~a)
+	~s/current/control/privileges/manager/value = 1
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 4294967296
+	~r[10] = 69573
+	~gas: i64 = 3855
+	%fault = &try @host.new(~s, zeroinitializer, ~gas, ~r, ~ram)
+	&try icmp eq i8 %fault, &Reply::Panic
+	&try icmp eq i64 ~r[7], 4294967296
+	~r[10] = 65536
+	~pages[0]/bytes[32] = 254
+	~pages[0]/bytes[33] = 255
+	~pages[0]/bytes[34] = 255
+	~pages[0]/bytes[35] = 255
+	~gas = 3855
+	%bad = &try @host.new(~s, zeroinitializer, ~gas, ~r, ~ram)
+	&try icmp eq i8 %bad, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~pages[0]/bytes[32] = 253
+	~pages[0]/bytes[52] = 1
+	~gas = 3855
+	%gone = &try @host.new(~s, zeroinitializer, ~gas, ~r, ~ram)
+	&try icmp eq i8 %gone, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	~r[7] = -1
+	~gas = 3855
+	%denied = &try @host.new(~s, zeroinitializer, ~gas, ~r, ~ram)
+	&try icmp eq i8 %denied, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~s/services/count, 1
+	&try icmp eq i64 ~s/current/modified/count, 0
+}

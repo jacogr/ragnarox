@@ -1,0 +1,132 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put, @services.account }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::HUH, &HostCode::WHO }
+&import <rx-stf:hostread> { &HostError::Resources, &HostError::Unrepresentable }
+&import <rx-stf:hostwrite> { %Modified }
+&import <rx-stf:hostcontrol> { @host.upgrade, @host.supervisor, @host.eject }
+
+&test "supervisor binds creation time and upgrade copies the guest hash after checking access" {
+	~log: [4 x %ServiceChange]
+	~buf: [420 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 4), @slice.from(&addr(~buf[0]), 420))
+	~id: %ServiceId = zeroinitializer
+	~other: %ServiceId
+	~other/value = 1
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~view, ~id, ~a)
+	~a/created/value = 99
+	&try @services.put(~view, ~other, ~a)
+	~ids: [1 x %ServiceId]
+	~set: %Modified = zeroinitializer
+	~set/ids = @slice.from(&addr(~ids[0]), 1)
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = -1
+	~r[8] = 4294967297
+	~gas: i64 = 1000
+	%wide = &try @host.supervisor(~view, ~id, ~set, ~gas, ~r)
+	&try icmp eq i8 %wide, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	~r[7] = -1
+	~r[8] = 1
+	~gas = 1000
+	%handoff = &try @host.supervisor(~view, ~id, ~set, ~gas, ~r)
+	&try icmp eq i8 %handoff, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 0
+	~r[7] = -1
+	~r[8] = -1
+	~gas = 1000
+	%denied = &try @host.supervisor(~view, ~id, ~set, ~gas, ~r)
+	&try icmp eq i8 %denied, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~gas = 1028
+	%bad = &try @host.upgrade(~view, ~other, ~set, ~gas, ~r, ~ram)
+	&try icmp eq i8 %bad, &Reply::Panic
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~r[7] = 0
+	~r[8] = 65536
+	~r[9] = -1
+	~r[10] = 77
+	&try @memory.write(~ram, 65536, &s"abcdefghijklmnopqrstuv0123456789")
+	~gas = 1028
+	%ok = &try @host.upgrade(~view, ~other, ~set, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 0
+	&try icmp eq i64 ~set/count, 1
+	~pages[0]/bytes[0] = 0
+	%post = &try @services.account(~view, ~id)
+	&try @str.equal(%post/value/code/bytes, &s"abcdefghijklmnopqrstuv0123456789")
+	&try icmp eq i32 %post/value/supervisor/value, 1
+	&try icmp eq i32 %post/value/supervisorCreated/value, 99
+	&try icmp eq i64 %post/value/minAccGas, -1
+	&try icmp eq i64 %post/value/minMemoGas, 77
+}
+
+&test "eject checks the slot, rejects overflow and commits both accounts together" {
+	~log: [5 x %ServiceChange]
+	~buf: [420 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 5), @slice.from(&addr(~buf[0]), 420))
+	~id: %ServiceId = zeroinitializer
+	~other: %ServiceId
+	~other/value = 1
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~a/balance = -1
+	&try @services.put(~view, ~id, ~a)
+	~a/balance = 3
+	~a/supervisorBalance = 5
+	&try @services.put(~view, ~other, ~a)
+	~ids: [2 x %ServiceId]
+	~set: %Modified = zeroinitializer
+	~set/ids = @slice.from(&addr(~ids[0]), 1)
+	~slot: %TimeSlot = zeroinitializer
+	~target: i64 = 1
+	~gas: i64 = 457
+	%short = &try @host.eject(~view, ~id, ~slot, ~set, ~gas, ~target)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	&try icmp eq i64 ~target, 1
+	~gas = 458
+	%same = &try @host.eject(~view, ~id, ~slot, ~set, ~gas, ~target)
+	&try icmp eq i8 %same, &Reply::Continue
+	&try icmp eq i64 ~target, &HostCode::HUH
+	~slot/value = 1
+	~target = -1
+	~gas = 458
+	%literal = &try @host.eject(~view, ~id, ~slot, ~set, ~gas, ~target)
+	&try icmp eq i8 %literal, &Reply::Continue
+	&try icmp eq i64 ~target, &HostCode::WHO
+	~target = 1
+	~gas = 458
+	&try(failure = &HostError::Unrepresentable) @host.eject(~view, ~id, ~slot, ~set, ~gas, ~target)
+	~a/balance = 10
+	&try @services.put(~view, ~id, ~a)
+	~gas = 458
+	&try(failure = &HostError::Resources) @host.eject(~view, ~id, ~slot, ~set, ~gas, ~target)
+	&try icmp eq i64 ~view/count, 3
+	&try icmp eq i64 ~set/count, 0
+	~set/ids/len = 2
+	~gas = 458
+	%ok = &try @host.eject(~view, ~id, ~slot, ~set, ~gas, ~target)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~target, 0
+	&try icmp eq i64 ~set/count, 2
+	%after = &try @services.account(~view, ~id)
+	&try icmp eq i64 %after/value/balance, 18
+	&try icmp eq i64 %after/value/supervisorBalance, 5
+	%gone = &try @services.account(~view, ~other)
+	&try !%gone/present
+}
