@@ -1,0 +1,215 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, T, accseq, accpar and accone.
+&import <lib:slice> { %Slice, @slice.from, @slice.sub }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:statecontrol> { %AlwaysAcc }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:accinput> { %Transfer, %Operand, %AccInputs }
+&import <rx-stf:services> { %Services, @services.account }
+&import <rx-stf:servicepolicy> { @services.supervisor }
+&import <rx-stf:statistics> { @statistics.add }
+&import <rx-stf:budget> { @budget.prefix }
+
+%ServiceJob = &struct { id: %ServiceId, gas: i64, inputs: %AccInputs }
+%RoundSpace = &struct {
+	jobs: %Slice(%ServiceJob), transfers: %Slice(%Transfer), operands: %Slice(%Operand),
+	accepted: %Slice(%Transfer), deferred: %Slice(%Transfer)
+}
+%Round = &struct {
+	jobs: %Slice(%ServiceJob), reports: i64, accepted: %Slice(%Transfer), deferred: %Slice(%Transfer)
+}
+
+; Find or insert the next invocation in unsigned service-index order.
+define private ?i64 @job(%Slice(%ServiceJob) %space, &ref i64 ~count, %ServiceId %id) {
+	~at: i64 = 0
+	; Stop at the first identifier not less than the requested service.
+	&while icmp ult i64 ~at, ~count {
+		%key = %space/data[~at]/id/value
+		; All occurrences contribute to one invocation.
+		&if icmp eq i32 %key, %id/value { &ret ~at }
+		; A larger key is the insertion point.
+		&if icmp ugt i32 %key, %id/value { &break }
+		~at = add i64 ~at, 1
+	}
+	; Reserve the last slot before shifting any live rows.
+	&if icmp uge i64 ~count, %space/len { &ret(none) }
+	~i: i64 = ~count
+	; Shift backwards to preserve unread entries.
+	&while icmp ugt i64 ~i, ~at {
+		%prev = sub i64 ~i, 1
+		%space/data[~i] = %space/data[%prev]
+		~i = %prev
+	}
+	~fresh: %ServiceJob = zeroinitializer
+	~fresh/id = %id
+	%space/data[~at] = ~fresh
+	~count = add i64 ~count, 1
+	&ret ~at
+}
+
+; T checks the report/free set and the live transfer destinations already
+; selected this round. Ejected destinations still receive a processed row.
+define private ?i1 @conflict(&const %Services ~view, %Slice(%ServiceJob) %jobs, %ServiceId %dest) {
+	%target = &try @services.account(~view, %dest)
+	; An absent target cannot be an effective supervisor.
+	&if !%target/present { &ret false }
+	%owner = &try @services.supervisor(~view, %dest)
+	~i: i64 = 0
+	; Repeated transfers to one service may stay in the same round.
+	&while icmp ult i64 ~i, %jobs/len {
+		%job = %jobs/data[~i]
+		; Exclude the destination itself in both directions.
+		&if icmp ne i32 %job/id/value, %dest/value {
+			; The destination's supervisor already has a job.
+			&if icmp eq i32 %job/id/value, %owner/value { &ret true }
+			; Only earlier accepted transfers contribute to the reverse test.
+			&if icmp ne i64 %job/inputs/transfers/len, 0 {
+				%other = &try @services.account(~view, %job/id)
+				; Missing destinations do not enter the accepted live set.
+				&if %other/present {
+					%supervisor = &try @services.supervisor(~view, %job/id)
+					; A previously selected child must run without this supervisor.
+					&if icmp eq i32 %supervisor/value, %dest/value { &ret true }
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Reserve contiguous partitions from exact occurrence counts, then fill
+; them in input order. The resulting operands borrow report fields.
+define private i1 @group(%Slice(%WorkReport) %reports, %RoundSpace %space, &ref %Round ~round) {
+	~t: i64 = 0
+	~d: i64 = 0
+	~i: i64 = 0
+	; Each service receives all matching transfers before any operands.
+	&while icmp ult i64 ~i, ~round/jobs/len {
+		~job: %ServiceJob = ~round/jobs/data[~i]
+		%ts = &try(success) @slice.sub(%space/transfers, ~t, ~job/inputs/transfers/len)
+		%ds = &try(success) @slice.sub(%space/operands, ~d, ~job/inputs/operands/len)
+		~job/inputs/transfers = @slice.from<&const %Transfer>(%ts/data, %ts/len)
+		~job/inputs/operands = @slice.from<&const %Operand>(%ds/data, %ds/len)
+		~j: i64 = 0
+		; Keep the order established by transfer partitioning.
+		&while icmp ult i64 ~j, ~round/accepted/len {
+			%x = ~round/accepted/data[~j]
+			; Never mix another destination's memo into this invocation.
+			&if icmp eq i32 %x/dest/value, ~job/id/value {
+				%space/transfers/data[~t] = %x
+				~t = add i64 ~t, 1
+			}
+			~j = add i64 ~j, 1
+		}
+		~j = 0
+		; Work reports retain their original eligible order.
+		&while icmp ult i64 ~j, %reports/len {
+			%r = %reports/data[~j]
+			~k: i64 = 0
+			; Multiple digests for a service are separate operands.
+			&while icmp ult i64 ~k, %r/digests/len {
+				%item = %r/digests/data[~k]
+				; Combine digest fields with the enclosing report context.
+				&if icmp eq i32 %item/service/value, ~job/id/value {
+					~op: %Operand
+					~op/package = %r/availability/package
+					~op/segments = %r/availability/root
+					~op/authorizer = %r/authorizer
+					~op/payload = %item/payload
+					~op/limit = %item/limit
+					~op/trace = %r/trace
+					~op/result = %item/result
+					%space/operands/data[~d] = ~op
+					~d = add i64 ~d, 1
+				}
+				~k = add i64 ~k, 1
+			}
+			~j = add i64 ~j, 1
+		}
+		~round/jobs/data[~i] = ~job
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Build one parallel round from a single immutable prior state. The gas
+; reservation includes all pending transfers, even those later deferred.
+define ?%Round @schedule.round(&const %Services ~view, i64 %gas, %Slice(%WorkReport) %reports,
+		%Slice(%Transfer) %pending, %Slice(%AlwaysAcc) %free, %RoundSpace %space) {
+	~round: %Round = zeroinitializer
+	~round/jobs/data = %space/jobs/data
+	~round/accepted/data = %space/accepted/data
+	~round/deferred/data = %space/deferred/data
+	~reserved: i64 = 0
+	~i: i64 = 0
+	; Privileged services are selected even for a zero gas allocation.
+	&while icmp ult i64 ~i, %free/len {
+		%row = %free/data[~i]
+		; Require the canonical privilege dictionary supplied by C(12).
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			; Never credit duplicate service allocations.
+			&if icmp uge i32 %free/data[%prev]/service/value, %row/service/value { &ret(none) }
+		}
+		%k = &try @job(%space/jobs, ~round/jobs/len, %row/service)
+		~round/jobs/data[%k]/gas = %row/gas
+		~reserved = &try @statistics.add(~reserved, %row/gas)
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Reserve pending transfer gas before choosing the report prefix.
+	&while icmp ult i64 ~i, %pending/len {
+		~reserved = &try @statistics.add(~reserved, %pending/data[~i]/gas)
+		~i = add i64 ~i, 1
+	}
+	~round/reports = &try @budget.prefix(%gas, ~reserved, %reports)
+	%chosen = &try @slice.sub(%reports, 0, ~round/reports)
+	~i = 0
+	; Build the service set from the entire chosen prefix before T.
+	&while icmp ult i64 ~i, %chosen/len {
+		%items = %chosen/data[~i]/digests
+		~j: i64 = 0
+		; Count each matching digest for the later contiguous partition.
+		&while icmp ult i64 ~j, %items/len {
+			%d = %items/data[~j]
+			%index = &try @job(%space/jobs, ~round/jobs/len, %d/service)
+			~work: %ServiceJob = ~round/jobs/data[%index]
+			~work/gas = &try @statistics.add(~work/gas, %d/limit)
+			~work/inputs/operands/len = &try @statistics.add(~work/inputs/operands/len, 1)
+			~round/jobs/data[%index] = ~work
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Greedy stable partition, evaluated against earlier accepted destinations.
+	&while icmp ult i64 ~i, %pending/len {
+		%x = %pending/data[~i]
+		%blocked = &try @conflict(~view, ~round/jobs, %x/dest)
+		; Deferred entries keep their order ahead of future transfers.
+		&if %blocked {
+			; Fail on short space rather than losing funds.
+			&if icmp uge i64 ~round/deferred/len, %space/deferred/len { &ret(none) }
+			~round/deferred/data[~round/deferred/len] = %x
+			~round/deferred/len = add i64 ~round/deferred/len, 1
+		; Accepted destinations gain both memo inputs and transfer gas.
+		} &else {
+			; Retain the original order independently of service grouping.
+			&if icmp uge i64 ~round/accepted/len, %space/accepted/len { &ret(none) }
+			~round/accepted/data[~round/accepted/len] = %x
+			~round/accepted/len = add i64 ~round/accepted/len, 1
+			%position = &try @job(%space/jobs, ~round/jobs/len, %x/dest)
+			~job: %ServiceJob = ~round/jobs/data[%position]
+			~job/gas = &try @statistics.add(~job/gas, %x/gas)
+			~job/inputs/transfers/len = add i64 ~job/inputs/transfers/len, 1
+			~round/jobs/data[%position] = ~job
+		}
+		~i = add i64 ~i, 1
+	}
+	; Publish only when every service input fits.
+	&if !@group(%chosen, %space, ~round) { &ret(none) }
+	&ret ~round
+}

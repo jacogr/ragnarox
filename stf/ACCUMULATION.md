@@ -96,3 +96,36 @@ All amounts are unsigned 64-bit gas. Invalid reservations, excessive
 consumption and unrepresentable totals return `none`.
 Run `tools/native-xllc test tests/stf/budget.xlls -O0` and repeat at
 `-O3` for [budget cases](../tests/stf/budget.xlls).
+
+## One parallel round
+
+[The round planner](round.xlls) implements T and the input selection
+in `eq:accseq`, `eq:accpar` and `eq:accone`.
+Call `@schedule.round(view, gas, reports, pending, free, space)`
+with the current service view, remaining gas, eligible suffix, pending
+transfers and canonical always-accumulate dictionary. Only the first
+round receives free allocations. All selection reads the same prior
+journal prefix.
+
+The planner reserves all pending gas before choosing whole reports.
+It then partitions transfers in order. A transfer waits if the live
+destination has a different supervisor already selected by reports,
+privileges or earlier accepted transfers. It also waits if an earlier
+accepted live destination is a different service supervised by the
+new destination. Repeated destinations may share a round. A missing
+destination still enters the processed sequence, as required by T.
+
+Jobs are ordered by unsigned service ID. Each receives free gas plus
+matching transfer gas and digest limits. Within a job, transfers keep
+their accepted order. Operands keep report and digest order, including
+multiple digests for a service. The caller retains the original accepted
+sequence separately for transfer accounting.
+
+Supply disjoint `%RoundSpace` slices for the unique jobs, accepted
+transfers, deferred transfers, grouped transfer copies and one operand
+per chosen digest. Jobs borrow the grouped slices, reports and original
+memo backing. The returned round borrows those buffers until reused.
+An impossible reservation, malformed state, overflow or short space
+returns `none`. Treat all output space as scratch on failure.
+Run `tools/native-xllc test tests/stf/round.xlls -O0` and repeat at
+`-O3` for [partition cases](../tests/stf/round.xlls).

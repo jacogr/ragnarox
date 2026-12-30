@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:statecontrol> { %AlwaysAcc }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:accinput> { %Transfer, %Operand }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.put }
+&import <rx-stf:round> { %ServiceJob, %RoundSpace, @schedule.round }
+
+&test "all pending transfers reserve gas before report selection and supervisor partitioning" {
+	~view: %Services = zeroinitializer
+	~log: [2 x %ServiceChange]
+	~buf: [210 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 2)
+	~view/arena = @slice.from(&addr(~buf[0]), 210)
+	~account: %ServiceAccount = zeroinitializer
+	~account/code/bytes = &s"01234567890123456789012345678901"
+	~account/supervisor/value = 10
+	~child: %ServiceId = zeroinitializer
+	~child/value = 3
+	&try @services.put(~view, ~account/supervisor, ~account)
+	&try @services.put(~view, ~child, ~account)
+	~transfers: [3 x %Transfer] = zeroinitializer
+	~transfers[0]/dest = ~child
+	~transfers[0]/gas = 2
+	~transfers[1]/dest = ~account/supervisor
+	~transfers[1]/gas = 3
+	~transfers[2]/dest = ~child
+	~transfers[2]/gas = 4
+	%pending = @slice.from(&addr(~transfers[0]), 3)
+	~items: [2 x %WorkDigest] = zeroinitializer
+	~items[0]/service = ~account/supervisor
+	~items[0]/limit = 2
+	~items[1]/service = ~account/supervisor
+	~items[1]/limit = 3
+	~report: %WorkReport = zeroinitializer
+	~report/digests = @slice.from(&addr(~items[0]), 2)
+	%reports = @slice.from(&addr(~report), 1)
+	~free: %AlwaysAcc = zeroinitializer
+	~free/service/value = -1
+	~free/gas = 1
+	%privilege = @slice.from(&addr(~free), 1)
+	~jobs: [2 x %ServiceJob]
+	~accepted: [3 x %Transfer]
+	~deferred: [3 x %Transfer]
+	~inputs: [3 x %Transfer]
+	~operands: [2 x %Operand]
+	~space: %RoundSpace
+	~space/jobs = @slice.from(&addr(~jobs[0]), 2)
+	~space/transfers = @slice.from(&addr(~inputs[0]), 3)
+	~space/operands = @slice.from(&addr(~operands[0]), 2)
+	~space/accepted = @slice.from(&addr(~accepted[0]), 3)
+	~space/deferred = @slice.from(&addr(~deferred[0]), 3)
+	%fit = &try @schedule.round(~view, 15, %reports, %pending, %privilege, ~space)
+	&try icmp eq i64 %fit/reports, 1
+	&try icmp eq i64 %fit/accepted/len, 1
+	&try icmp eq i64 %fit/deferred/len, 2
+	&try icmp eq i64 ~deferred[0]/gas, 2
+	&try icmp eq i64 ~deferred[1]/gas, 4
+	&try icmp eq i64 %fit/jobs/len, 2
+	&try icmp eq i32 ~jobs[0]/id/value, 10
+	&try icmp eq i64 ~jobs[0]/gas, 8
+	&try icmp eq i64 ~jobs[0]/inputs/operands/len, 2
+	&try icmp eq i64 ~jobs[0]/inputs/operands/data[0]/limit, 2
+	&try icmp eq i64 ~jobs[0]/inputs/operands/data[1]/limit, 3
+	&try icmp eq i32 ~jobs[1]/id/value, -1
+	&try icmp eq i64 ~jobs[1]/gas, 1
+	%short = &try @schedule.round(~view, 14, %reports, %pending, %privilege, ~space)
+	&try icmp eq i64 %short/reports, 0
+	&try icmp eq i64 %short/accepted/len, 2
+	&try icmp eq i64 %short/deferred/len, 1
+	&try icmp eq i32 ~deferred[0]/dest/value, 10
+	&try icmp eq i32 ~jobs[0]/id/value, 3
+	&try icmp eq i64 ~jobs[0]/gas, 6
+	&try icmp eq i64 ~jobs[0]/inputs/transfers/data[0]/gas, 2
+	&try icmp eq i64 ~jobs[0]/inputs/transfers/data[1]/gas, 4
+	~space/transfers/len = 1
+	&try(none) @schedule.round(~view, 14, %reports, %pending, %privilege, ~space)
+	&try(none) @schedule.round(~view, 9, %reports, %pending, %privilege, ~space)
+}
