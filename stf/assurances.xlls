@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex, Available Reports.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:report> { %WorkReport }
+
+%AssuranceOutcome = &struct { assignments: %Slice(%Assignment), available: %Slice(%WorkReport) }
+
+; Resolve already authenticated counts against post-judgment assignments.
+; This helper neither admits assurances nor installs new guarantees.
+define ?%AssuranceOutcome @assurances.resolve(%Config %cfg, %TimeSlot %slot, i64 %prior, i64 %posterior,
+		%Slice(%Assignment) %judged, %Slice(i64) %votes, %AssuranceOutcome %slots) {
+	; Only the prior set votes. Safrole admits the posterior set.
+	&if !@config.validators(%cfg, %prior) { &ret(none) }
+	%n = zext i32 %cfg/cores to i64
+	; Every core retains its position even when the assignment is absent.
+	&if icmp ne i64 %judged/len, %n { &ret(none) }
+	; Tallies cover the same fixed core domain.
+	&if icmp ne i64 %votes/len, %n { &ret(none) }
+	%threshold = mul i64 &(udiv i64 %prior, 3), 2
+	~count: i64 = 0
+	~i: i64 = 0
+	; Check eligibility and determine the exact output length before publication.
+	&while icmp ult i64 ~i, %n {
+		%v = %votes/data[~i]
+		; Each prior validator can vote at most once per core.
+		&if icmp ugt i64 %v, %prior { &ret(none) }
+		; A live report must name the core that holds its assignment.
+		&if %judged/data[~i]/present {
+			; Do not clear the wrong assignment for an inconsistent input.
+			&if icmp ne i64 %judged/data[~i]/guarantee/report/core/value, ~i { &ret(none) }
+			; Only a strict supermajority contributes a report.
+			&if icmp ugt i64 %v, %threshold { ~count = add i64 ~count, 1 }
+		; A single vote for an idle or invalidated core is already invalid.
+		} &else {
+			; Idle positions require an exact zero tally.
+			&if icmp ne i64 %v, 0 { &ret(none) }
+		}
+		~i = add i64 ~i, 1
+	}
+	~out: %AssuranceOutcome = zeroinitializer
+	~out/assignments = &try @slice.sub(%slots/assignments, 0, %n)
+	~out/available = &try @slice.sub(%slots/available, 0, ~count)
+	%now = zext i32 %slot/value to i64
+	%stable = icmp eq i64 %prior, %posterior
+	~i = 0
+	~used: i64 = 0
+	; All checks are complete. Emit reports in ascending core order.
+	&while icmp ult i64 ~i, %n {
+		~next: %Assignment = zeroinitializer
+		; Absent assignments stay empty without inspecting their payload.
+		&if %judged/data[~i]/present {
+			; Availability takes precedence over simultaneous expiry or resizing.
+			&if icmp ugt i64 %votes/data[~i], %threshold {
+				~out/available/data[~used] = %judged/data[~i]/guarantee/report
+				~used = add i64 ~used, 1
+			; Widen before adding the five-slot timeout to avoid u32 wrap.
+			} &else {
+				%start = zext i32 %judged/data[~i]/timestamp/value to i64
+				%live = icmp ult i64 %now, &(add i64 %start, 5)
+				; The entire prior assignment survives only with a stable size.
+				&if and i1 %stable, %live { ~next = %judged/data[~i] }
+			}
+		}
+		~out/assignments/data[~i] = ~next
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}

@@ -1,0 +1,119 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:statework> { %Assignment }
+&import <rx-stf:assurances> { %AssuranceOutcome, @assurances.resolve }
+
+&test "availability precedes timeout and resizing and preserves core order" {
+	~cfg: %Config = @config.tiny()
+	~cfg/cores = 3
+	~src: [3 x %Assignment] = zeroinitializer
+	~i: i64 = 0
+	; All reports arrive together but have different availability.
+	&while icmp ult i64 ~i, 3 {
+		~src[~i]/present = true
+		~src[~i]/guarantee/report/core/value = ~i
+		~src[~i]/timestamp/value = 10
+		~i = add i64 ~i, 1
+	}
+	~src[1]/guarantee/slot/value = 7
+	~votes: [3 x i64] = zeroinitializer
+	~votes[0] = 5
+	~votes[1] = 4
+	~votes[2] = 6
+	%prior = @slice.from(&addr(~src[0]), 3)
+	%counts = @slice.from(&addr(~votes[0]), 3)
+	~dst: [3 x %Assignment]
+	~reports: [2 x %WorkReport]
+	~slots: %AssuranceOutcome = zeroinitializer
+	~slots/assignments = @slice.from(&addr(~dst[0]), 3)
+	~slots/available = @slice.from(&addr(~reports[0]), 2)
+	~now: %TimeSlot = zeroinitializer
+	~now/value = 14
+	%tie = &try @assurances.resolve(~cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	&try icmp eq i64 %tie/available/len, 2
+	&try !~dst[0]/present
+	&try ~dst[1]/present
+	&try icmp eq i32 ~dst[1]/guarantee/slot/value, 7
+	&try !~dst[2]/present
+	%resize = &try @assurances.resolve(~cfg, ~now, 6, 9, %prior, %counts, ~slots)
+	&try icmp eq i64 %resize/available/len, 2
+	&try !~dst[1]/present
+	~now/value = 15
+	%expiry = &try @assurances.resolve(~cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	&try !~dst[1]/present
+	&try icmp eq i64 %expiry/available/data[0]/core/value, 0
+	&try icmp eq i64 %expiry/available/data[1]/core/value, 2
+	%shrink = &try @assurances.resolve(~cfg, ~now, 9, 6, %prior, %counts, ~slots)
+	&try icmp eq i64 %shrink/available/len, 0
+	~src[1]/timestamp/value = -3
+	~now/value = -1
+	%wide = &try @assurances.resolve(~cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	&try %wide/assignments/data[1]/present
+}
+
+&test "invalid votes or short outputs preserve both destinations" {
+	~src: [2 x %Assignment] = zeroinitializer
+	~src[0]/present = true
+	~votes: [2 x i64] = zeroinitializer
+	~votes[0] = 5
+	~votes[1] = 1
+	%prior = @slice.from(&addr(~src[0]), 2)
+	%counts = @slice.from(&addr(~votes[0]), 2)
+	~dst: [2 x %Assignment] = zeroinitializer
+	~dst[0]/present = true
+	~reports: [1 x %WorkReport] = zeroinitializer
+	~reports[0]/core/value = 77
+	~slots: %AssuranceOutcome = zeroinitializer
+	~slots/assignments = @slice.from(&addr(~dst[0]), 2)
+	~slots/available = @slice.from(&addr(~reports[0]), 1)
+	%cfg = @config.tiny()
+	~now: %TimeSlot = zeroinitializer
+	&try(none) @assurances.resolve(%cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	~src[1]/present = true
+	&try(none) @assurances.resolve(%cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	~src[1]/present = false
+	~votes[1] = 0
+	~votes[0] = 7
+	&try(none) @assurances.resolve(%cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	~votes[0] = 5
+	&try(none) @assurances.resolve(%cfg, ~now, 9, 6, %prior, %counts, ~slots)
+	~slots/assignments/len = 1
+	&try(none) @assurances.resolve(%cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	~slots/assignments/len = 2
+	~slots/available/len = 0
+	&try(none) @assurances.resolve(%cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	&try ~dst[0]/present
+	&try icmp eq i64 ~reports[0]/core/value, 77
+	~votes[0] = 4
+	%empty = &try @assurances.resolve(%cfg, ~now, 6, 6, %prior, %counts, ~slots)
+	&try icmp eq i64 %empty/available/len, 0
+	&try !%empty/assignments/data[1]/present
+}
+
+&test "a full set resize clears the tied assignment and emits a simultaneous quorum" {
+	~src: [341 x %Assignment] = zeroinitializer
+	~src[0]/present = true
+	~src[340]/present = true
+	~src[340]/guarantee/report/core/value = 340
+	~votes: [341 x i64] = zeroinitializer
+	~votes[0] = 682
+	~votes[340] = 683
+	~dst: [341 x %Assignment]
+	~reports: [1 x %WorkReport]
+	~slots: %AssuranceOutcome = zeroinitializer
+	~slots/assignments = @slice.from(&addr(~dst[0]), 341)
+	~slots/available = @slice.from(&addr(~reports[0]), 1)
+	~now: %TimeSlot = zeroinitializer
+	~now/value = 1
+	%result = &try @assurances.resolve(@config.full(), ~now, 1023, 1020,
+		@slice.from(&addr(~src[0]), 341), @slice.from(&addr(~votes[0]), 341), ~slots)
+	&try icmp eq i64 %result/available/len, 1
+	&try icmp eq i64 %result/available/data[0]/core/value, 340
+	&try !%result/assignments/data[0]/present
+	&try !%result/assignments/data[340]/present
+}
