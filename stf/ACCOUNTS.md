@@ -54,3 +54,61 @@ to spend protected funds.
 
 Run [the focused cases](../tests/stf/footprint.xlls) with
 `tools/native-xllc test tests/stf/footprint.xlls -O0` and repeat at `-O3`.
+
+## Service journal
+
+Import [the service view](services.xlls) from `<rx-stf:services>`.
+`@services.init(prior, changes, arena)` borrows a unique-key dictionary
+of immutable `%StateEntry` records, a writable slice of `%ServiceChange`
+rows and a writable byte slice. Use disjoint, live buffers and a single
+writer per journal. The prior may be unsorted. Keep inputs and scratch
+disjoint from the writable suffix. Treat the fields of the view and
+its marks as private. Only the first `count` changes and `used` bytes
+are live. A failed operation may dirty unused space.
+
+`@services.mark(view)` captures the current prefix. Pass a mark from
+the same invocation to `@services.restore(view, mark)` to discard later
+changes. A discarded prefix fails validation even if its final row has
+since been reused. Discard invalidates all borrows into the suffix.
+Marks expire when the view is reinitialized. Reads and writes require
+no interpreter state.
+
+### Reading
+
+Each typed read returns an optional record with `present` and `value`.
+Absence has a successful result with `present = false`. Read the value
+only when present. A malformed record or local error returns `none`.
+Bytes and account code hashes borrow the prior or retained journal.
+The newest entry wins, including a deletion. Inner dictionary reads
+address a single record. Check account existence separately.
+
+| Call | Result and checks |
+| --- | --- |
+| `@services.account(view, id)` | `%AccountRead` with a fully decoded C(255,s) record |
+| `@services.storage(view, id, key, scratch)` | `%DataRead` with the raw value, including present empty. Supply 4 + key length bytes of scratch |
+| `@services.request(view, id, hash, length)` | `%RequestRead` with a complete `%RequestTimes` sequence, including an empty solicitation |
+| `@services.preimage(view, id, hash)` | `%DataRead` checked against the digest and matching request key under `eq:preimageconstraints`, independent of historical availability |
+
+### Staging changes
+
+`@services.put(view, id, account)` copies encoded metadata, including
+the code hash. `@services.delete(view, id)` masks the metadata alone.
+Both return false on local failure. The caller establishes authority,
+funding and counter consistency for these low-level operations and
+must verify emptiness before deleting an account.
+
+`@services.write(view, id, key, change, scratch)` accepts a `%DataRead`
+for the desired entry. Use a zero-initialized record for deletion.
+An explicit present empty value is supported. The Appendix B caller
+checks permissions and maps a zero-length host write to deletion.
+The same scratch rule as for storage reads applies. The service must exist.
+
+A successful write copies the payload and stages the adjusted account
+in one publication. The result is true on success, false for a counter
+overflow or insufficient funds and `none` for invalid input, inconsistent
+prior counters or resource failure. Both refusal paths preserve the
+previous live prefix. The journal cannot verify unrelated counters
+or recover logical keys from hashed records.
+
+Run `tools/native-xllc test tests/stf/services.xlls -O0` and repeat at
+`-O3` for [journal and dictionary cases](../tests/stf/services.xlls).
