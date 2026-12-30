@@ -1168,7 +1168,13 @@ writable. A failed copy preserves r7 and guest bytes. See the
 ΩY selector 0. Only the complete Full and Tiny profiles from
 `<rx-types:config>` are supported. Tiny uses the pinned
 [jam-test-vectors profile](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc3/README.md)
-and the gas allowances from that module.
+and the gas allowances from that module. The four-byte lookup horizon
+at offset 74 matches [report admission](../stf/REPORTS.md). Full uses
+14,400 slots under [Appendix B](../vendor/graypaper/text/pvm_invocations.tex)
+and the [Full constants](../vendor/graypaper/text/definitions.tex).
+Tiny uses 24 slots. The [Tiny report fixture](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/stf/reports/tiny/lookup_anchor_not_recent-1.json)
+rejects slot 13 at slot 38. The [fuzzy block 74 trace](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/traces/fuzzy/00000074.json)
+also exercises the selector through a guest storage write.
 
 For Accumulate use `@fetch.accumulate(config, entropy, inputs, bytes, slots)`
 from `<rx-pvm:fetchacc>`. Reserve 122 bytes plus the counted input
