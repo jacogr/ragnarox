@@ -83,3 +83,30 @@ are supplied by the independent guarantee fixture for assurances of
 core one by the first 5 or 683 validators. These are signed component
 fixtures. The linked test supplies a separate minimal accepted report
 view and exercises a prior-set resize independently of block admission.
+
+## Announcing duties
+
+Supply JAM seconds to `@audit.tranche(slot, now)`. Slots start every six
+seconds and tranches are eight seconds from that block's slot start.
+A timestamp before the slot has no current tranche. The result remains
+wide even though serialization supports only 0 through 255. In
+[notation.tex](../vendor/graypaper/text/notation.tex), append adds one
+element to a sequence. No larger octet encoding is specified. Reject
+larger indices without wrapping or invalidating earlier commitments.
+
+1. Give the verified block, clock, validator and proof to `@announce.first`.
+   It derives the initial set, including when that set is empty.
+2. Use `@announce.message` and a disposable `%AnnouncementBuffer` to
+   obtain the exact registered key and message for the external signer.
+   The message borrows the buffer. Set members are byte strings, so
+   LE16(256) precedes LE16(1). The fixed-width members have no count prefix
+   under [set serialization](../vendor/graypaper/text/serialization.tex).
+3. Pass every returned or received signature with its proof to
+   `@announce.initial`. It reconstructs the complete signed statement.
+   The low-level `@announce.signed` authenticates bytes alone and cannot
+   authorize an announcement without selection evidence. Keep the
+   signature and proof with the returned claim for forwarding.
+
+Run `tools/native-xllc test tests/audit/announce.xlls -O0` and repeat at
+`-O3`. The linked check above also uses Node.js for independent signatures
+over the expected initial set and intentionally incorrect sets.

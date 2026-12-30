@@ -1,0 +1,81 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex eq:announcement, serialization.tex sets.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le16 }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-audit:block> { %AuditBlock }
+
+; One flag per possible core. The signed statement has a single canonical order.
+%AuditSet = &struct { has: [341 x i1] }
+%Announcement = &struct { validator: i64, tranche: i64, cores: %AuditSet }
+%Statement = &struct { key: %Bytes, message: %Bytes }
+%AnnouncementBuffer = &struct { data: [11639 x i8] }
+
+; JAM clock seconds are an explicit input. Return the full tranche number
+; even when it exceeds the range supported by the announcement encoding.
+define ?i64 @audit.tranche(i32 %slot, i64 %now) {
+	%start = mul i64 &(zext i32 %slot to i64), 6
+	; An early block has no current tranche yet.
+	&if icmp ult i64 %now, %start { &ret(none) }
+	&ret udiv i64 &(sub i64 %now, %start), 8
+}
+
+; Emit members by the lexical order of LE16(core) || H(report). Set
+; serialization concatenates fixed-width elements without a length tag.
+define private i1 @members(&const %AuditBlock ~block, &const %AuditSet ~set, &ref %Writer ~w) {
+	~lo: i64 = 0
+	; Full has at most two indices sharing a given low byte.
+	&while icmp ult i64 ~lo, 256 {
+		~core: i64 = ~lo
+		; Visit the smaller high byte first within each low byte.
+		&while icmp ult i64 ~core, 341 {
+			; Never silently drop a claim outside the active candidate set.
+			&if ~set/has[~core] {
+				&try icmp ult i64 ~core, ~block/reports/len
+				&try ~block/reports/data[~core]/present
+				&try @writer.le16(~w, &(trunc i64 ~core to i16))
+				%hash = @slice.from<&const i8>(&addr(~block/reports/data[~core]/hash[0]), 32)
+				&try @bytes.write.fixed(~w, 32, %hash)
+			}
+			~core = add i64 ~core, 256
+		}
+		~lo = add i64 ~lo, 1
+	}
+	&ret true
+}
+
+; Serialize an already derived duty set for an external signer. This pure
+; encoding helper does not establish entitlement to the claimed duties.
+define ?%Statement @announce.message(&const %AuditBlock ~block, &const %Announcement ~claim,
+		&ref %AnnouncementBuffer ~buf) {
+	; The index selects the prior registered Ed25519 key.
+	&if icmp uge i64 ~claim/validator, ~block/validators/len { &ret(none) }
+	~out: %Statement
+	~out/key = ~block/validators/data[~claim/validator]/ed/bytes
+	; A malformed key cannot be sent to a signing provider.
+	&if icmp ne i64 ~out/key/len, 32 { &ret(none) }
+	; GP append denotes one element. Larger tranche encodings are unspecified.
+	&if icmp ugt i64 ~claim/tranche, 255 { &ret(none) }
+	~w: %Writer = @writer.from(@slice.from(&addr(~buf/data[0]), 11639))
+	; The domain is ASCII without the notation's dollar sign.
+	&if !@bytes.write.fixed(~w, 12, &s"jam_announce") { &ret(none) }
+	; Serialize only after the range check above.
+	&if !@writer.byte(~w, &(trunc i64 ~claim/tranche to i8)) { &ret(none) }
+	; All report commitments come from this block's matched assignments.
+	&if !@members(~block, ~claim/cores, ~w) { &ret(none) }
+	%id = @slice.from<&const i8>(&addr(~block/hash[0]), 32)
+	; Include the complete signed header identity even for the empty set.
+	&if !@bytes.write.fixed(~w, 32, %id) { &ret(none) }
+	~out/message = @slice.from<&const i8>(&addr(~buf/data[0]), ~w/pos)
+	&ret ~out
+}
+
+; Check only the signature. Selection evidence must also establish the set.
+define i1 @announce.signed(&const %AuditBlock ~block, &const %Announcement ~claim, %Bytes %signature) {
+	~buf: %AnnouncementBuffer
+	%request = &try(success) @announce.message(~block, ~claim, ~buf)
+	&ret @ed25519.verify(%request/key, %request/message, %signature)
+}
