@@ -1,0 +1,118 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline adapter. Only isolated authorization cases use the projected prefix.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-types:primitive> { %TimeSlot, @slot.read, @hash.read }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:stateauth> { %AuthPool, @state.pools.read, @state.queues.read, @state.pools.write }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:block> { %BlockSlots, @block.wire.decode }
+&import <rx-stf:authorization> { @authorization.apply }
+
+; Each isolated example supplies just the header slot and core/hash records.
+define private ?%Slice(%Guarantee) @project(%Bytes %input, %Config %cfg, &ref %TimeSlot ~slot, %Slice(%Guarantee) %slots) {
+	~r: %Reader = @reader.from(%input)
+	~slot = &try @slot.read(~r)
+	%n = &try @tag.read(~r, &(zext i32 %cfg/cores to i64))
+	%items = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; Fixture cores have fixed width, unlike the core inside a wire report.
+	&while icmp ult i64 ~i, %n {
+		%items/data[~i]/report/core/value = &try @fixed.read(~r, 2)
+		%items/data[~i]/report/authorizer = &try @hash.read(~r)
+		~i = add i64 ~i, 1
+	}
+	; Never let a shifted input boundary borrow from the first pool.
+	&if icmp ne i64 ~r/pos, %input/len { &ret(none) }
+	&ret %items
+}
+
+; All typed views remain live through transition and serialization.
+define private ?i64 @compute(%Config %cfg, i1 %trace, %Bytes %pools, %Bytes %queues, %Bytes %input,
+		%Slice(i8) %output, %Slice(i8) %stage, %Slice(i8) %storage, &ref i64 ~removed) {
+	~old: [341 x %AuthPool]
+	~next: [341 x %AuthPool]
+	~reports: [341 x %Guarantee]
+	~a: %Reader = @reader.from(%pools)
+	~b: %Reader = @reader.from(%queues)
+	%prior = &try @state.pools.read(~a, %cfg, @slice.from(&addr(~old[0]), 341))
+	%queue = &try @state.queues.read(~b, %cfg)
+	; Reject a suffix on either serialized state entry.
+	&if icmp ne i64 ~a/pos, %pools/len { &ret(none) }
+	; Require the exact queue extent for the supplied profile.
+	&if icmp ne i64 ~b/pos, %queues/len { &ret(none) }
+	~slot: %TimeSlot = zeroinitializer
+	~items: %Slice(%Guarantee) = zeroinitializer
+	~slots: %BlockSlots = zeroinitializer
+	~slots/guarantees = @slice.from(&addr(~reports[0]), 341)
+	~images: [256 x %Preimage]
+	~digests: [32 x %WorkDigest]
+	~assurances: [6 x %Assurance]
+	~verdicts: [16 x %Verdict]
+	; Trace runs must consume the actual signed tiny block.
+	&if %trace {
+		~slots/preimages = @slice.from(&addr(~images[0]), 256)
+		~slots/digests = @slice.from(&addr(~digests[0]), 32)
+		~slots/assurances = @slice.from(&addr(~assurances[0]), 6)
+		~slots/verdicts = @slice.from(&addr(~verdicts[0]), 16)
+		%block = &try @block.wire.decode(%input, %cfg, ~slots)
+		~slot = %block/header/unsigned/slot
+		~items = %block/extrinsic/guarantees
+	; Only the isolated cases lack a complete block.
+	} &else {
+		~items = &try @project(%input, %cfg, ~slot, ~slots/guarantees)
+	}
+	%src = @slice.from<&const %AuthPool>(%prior/data, %prior/len)
+	%used = @slice.from<&const %Guarantee>(~items/data, ~items/len)
+	%result = &try @authorization.apply(%cfg, ~slot, %src, %queue, %used, @slice.from(&addr(~next[0]), 341), %storage)
+	~removed = 0
+	~i: i64 = 0
+	; Count matching guarantees once each, even if a pool contains duplicates.
+	&while icmp ult i64 ~i, ~items/len {
+		~core: i64 = ~items/data[~i]/report/core/value
+		~pool: %Bytes = %prior/data[~core]/hashes
+		~j: i64 = 0
+		; Compare whole prior hashes after the transition has validated all indices.
+		&while icmp ult i64 ~j, ~pool/len {
+			%hash = &try @slice.sub(~pool, ~j, 32)
+			; The leftmost occurrence accounts for the only removal.
+			&if @str.equal(%hash, ~items/data[~i]/report/authorizer/bytes) {
+				~removed = add i64 ~removed, 1
+				&break
+			}
+			~j = add i64 ~j, 32
+		}
+		~i = add i64 ~i, 1
+	}
+	~w: %Writer = @writer.from(%output)
+	%encoded = @slice.from<&const %AuthPool>(%result/data, %result/len)
+	; Surface serialization failure without publishing a length.
+	&if !@state.pools.write(~w, %cfg, %encoded, %stage) { &ret(none) }
+	&ret ~w/pos
+}
+
+; Host buffers are separately allocated with equal capacities. Zero signals failure.
+define i64 @rx_auth(i1 %full, i1 %trace, ptr(&const i8) %a, i64 %na, ptr(&const i8) %b, i64 %nb,
+		ptr(&const i8) %input, i64 %length, ptr(i8) %out, ptr(i8) %stage, ptr(i8) %storage, i64 %cap, ptr(i64) %removed) {
+	~cfg: %Config = @config.tiny()
+	; Isolated examples also cover all 341 cores.
+	&if %full { ~cfg = @config.full() }
+	%pools = @slice.from<&const i8>(%a, %na)
+	%queues = @slice.from<&const i8>(%b, %nb)
+	%data = @slice.from<&const i8>(%input, %length)
+	; Publish only a complete result.
+	&if %size = @compute(~cfg, %trace, %pools, %queues, %data, @slice.from(%out, %cap), @slice.from(%stage, %cap), @slice.from(%storage, %cap), %removed[0]) {
+		&ret %size
+	}
+	&ret 0
+}
