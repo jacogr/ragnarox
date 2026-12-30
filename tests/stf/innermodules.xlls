@@ -1,0 +1,247 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-stf:services> { %ServiceChange, @services.init, @services.put }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::NONE, &HostCode::FULL, &HostCode::WHO, &HostCode::HUH }
+&import <rx-stf:refinedata> { %Historical }
+&import <rx-stf:innermodules> { %Module, %Instance, %Inner, @inner.init, @host.compile, @host.machine, @host.expunge }
+
+&test "expunged code survives through the last machine and only then releases the handle" {
+	~modules: [2 x %Module]
+	~machines: [2 x %Instance] = zeroinitializer
+	~code: [21 x i8]
+	~s: %Inner = @inner.init(@slice.from(&addr(~modules[0]), 2), @slice.from(&addr(~machines[0]), 2), @slice.from(&addr(~code[0]), 21))
+	~h: %Historical = zeroinitializer
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	; ecalli 7 then trap at PC 2.
+	&try @memory.write(~ram, 65536, &s"\00\00\03\0A\07\00\05")
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~r[9] = 7
+	~gas: i64 = 1864
+	%compiled = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %compiled, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 0
+	~pages[0]/bytes[3] = 0
+	&try icmp eq i8 ~modules[0]/program/frame/code/data[0], 10
+	~r[8] = 1
+	~gas = 1862
+	%operand = &try @host.machine(~s, ~gas, ~r)
+	&try icmp eq i8 %operand, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~r[7] = 0
+	~r[8] = 2
+	~gas = 1862
+	%first = &try @host.machine(~s, ~gas, ~r)
+	&try icmp eq i8 %first, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	~gas = 1862
+	%second = &try @host.machine(~s, ~gas, ~r)
+	&try icmp eq i8 %second, &Reply::Continue
+	&try icmp eq i64 ~r[7], 1
+	~r[8] = 0
+	~gas = 335
+	&try icmp eq i8 &(@host.expunge(~s, ~gas, ~r)), &Reply::Continue
+	&try icmp eq i64 ~modules[0]/references, 2
+	~gas = 1862
+	%gone = &try @host.machine(~s, ~gas, ~r)
+	&try icmp eq i8 %gone, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	~r[7] = 0
+	~gas = 335
+	&try icmp eq i8 &(@host.expunge(~s, ~gas, ~r)), &Reply::Continue
+	&try icmp eq i64 ~r[7], 2
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 1864
+	%busy = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %busy, &Reply::Continue
+	&try icmp eq i64 ~r[7], 1
+	~r[7] = 0
+	~r[8] = 1
+	~gas = 335
+	&try icmp eq i8 &(@host.expunge(~s, ~gas, ~r)), &Reply::Continue
+	&try icmp eq i64 ~r[7], 2
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 1864
+	%free = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %free, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+}
+
+&test "module and machine limits precede pointer and handle validation" {
+	~modules: [128 x %Module]
+	~machines: [63 x %Instance]
+	~s: %Inner = @inner.init(@slice.from(&addr(~modules[0]), 128), @slice.from(&addr(~machines[0]), 63), zeroinitializer)
+	~i: i64 = 0
+	; Fill both namespaces independently.
+	&while icmp ult i64 ~i, 128 {
+		~modules[~i]/present = true
+		; Machines have a smaller bound.
+		&if icmp ult i64 ~i, 63 { ~machines[~i]/present = true }
+		~i = add i64 ~i, 1
+	}
+	~h: %Historical = zeroinitializer
+	~ram: %Memory = @memory.init(zeroinitializer)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = -1
+	~r[9] = 1
+	~gas: i64 = 1863
+	%full = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %full, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::FULL
+	~r[7] = -1
+	~gas = 1862
+	%limit = &try @host.machine(~s, ~gas, ~r)
+	&try icmp eq i8 %limit, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::FULL
+	~modules[127]/present = false
+	~r[7] = 0
+	~gas = 1863
+	%fault = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %fault, &Reply::Panic
+	&try icmp eq i64 ~r[7], 0
+}
+
+&test "compile clips historical programs at the lookup slot without consuming arena bytes" {
+	~h: %Historical = zeroinitializer
+	~prior: [2 x %StateEntry]
+	~digest: [32 x i8]
+	@blake2b.256(&s"x\00\00\01\00\01", ~digest)
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	&try @state.preimage(~h/self, ~hash, &s"x\00\00\01\00\01", ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 2
+	~times/slots[0]/value = 1
+	~times/slots[1]/value = 2
+	~tag: [9 x i8]
+	&try @state.request(~h/self, ~hash, 6, ~times, @slice.from(&addr(~tag[0]), 9), ~prior[1])
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~h/services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code = ~hash
+	&try @services.put(~h/services, ~h/self, ~a)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.write(~ram, 65536, ~hash/bytes)
+	~r: [13 x i64] = zeroinitializer
+	~modules: [1 x %Module]
+	~s: %Inner = @inner.init(@slice.from(&addr(~modules[0]), 1), zeroinitializer, zeroinitializer)
+	~r[7] = 1
+	~r[8] = 65536
+	~r[9] = 8
+	~r[10] = 1
+	~r[11] = -1
+	~gas: i64 = 1865
+	%missing = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %missing, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::NONE
+	~h/slot/value = 1
+	~r[7] = 1
+	~r[10] = -1
+	~gas = 1865
+	%bad = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %bad, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	~r[7] = 1
+	~r[10] = 1
+	~gas = 1865
+	%ok = &try @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 0
+	&try icmp eq i64 ~s/used, 0
+	&try icmp eq i64 ~modules[0]/program/frame/code/len, 1
+}
+
+; Compile from the same guest address and check the smallest available handle.
+define private i1 @copy.module(&ref %Inner ~s, &ref %Memory ~ram, %Bytes %code, i64 %expected) {
+	&try @memory.write(~ram, 65536, %code)
+	~h: %Historical = zeroinitializer
+	~gas: i64 = 2000
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~r[9] = %code/len
+	%reply = &try(success) @host.compile(~s, ~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %reply, &Reply::Continue
+	&ret icmp eq i64 ~r[7], %expected
+}
+
+; All test machines begin at PC zero, also the successful module removal result.
+define private i1 @drop.handle(&ref %Inner ~s, i64 %mode, i64 %id) {
+	~gas: i64 = 335
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = %mode
+	~r[8] = %id
+	&try icmp eq i8 &(@host.expunge(~s, ~gas, ~r)), &Reply::Continue
+	&ret icmp eq i64 ~r[7], 0
+}
+
+&test "expunge returns all five bytes for the next exact-capacity compile" {
+	~modules: [1 x %Module]
+	~buf: [5 x i8]
+	~s: %Inner = @inner.init(@slice.from(&addr(~modules[0]), 1), zeroinitializer, @slice.from(&addr(~buf[0]), 5))
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~i: i64 = 0
+	; Repeat with no room for even one additional byte.
+	&while icmp ult i64 ~i, 12 {
+		&try @copy.module(~s, ~ram, &s"\00\00\01\00\01", 0)
+		&try icmp eq i64 ~s/used, 5
+		&try @drop.handle(~s, 1, 0)
+		&try icmp eq i64 ~s/used, 0
+		~i = add i64 ~i, 1
+	}
+}
+
+&test "out-of-order removals allow compaction around a retired module with a live machine" {
+	~modules: [3 x %Module]
+	~machines: [1 x %Instance] = zeroinitializer
+	~buf: [17 x i8]
+	~s: %Inner = @inner.init(@slice.from(&addr(~modules[0]), 3), @slice.from(&addr(~machines[0]), 1), @slice.from(&addr(~buf[0]), 17))
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @copy.module(~s, ~ram, &s"\00\00\01\00\01", 0)
+	&try @copy.module(~s, ~ram, &s"\00\00\03\0A\07\00\05", 1)
+	&try @copy.module(~s, ~ram, &s"\00\00\01\00\01", 2)
+	~gas: i64 = 1862
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 1
+	%machine = &try @host.machine(~s, ~gas, ~r)
+	&try icmp eq i8 %machine, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&try @drop.handle(~s, 1, 2)
+	&try @drop.handle(~s, 1, 1)
+	&try @drop.handle(~s, 1, 0)
+	&try icmp eq i64 ~s/used, 7
+	; Two five-byte holes must fit a ten-byte program after an overlapping move.
+	&try @copy.module(~s, ~ram, &s"\00\00\06\0A\02\00\00\00\00\3D", 0)
+	&try icmp eq i64 ~s/used, 17
+	&try icmp eq i64 ~machines[0]/handle, 1
+	&try icmp eq i64 ~modules[1]/references, 1
+	&try icmp eq i8 ~modules[1]/program/frame/code/data[1], 7
+	&try icmp eq i8 ~modules[1]/program/frame/mask/bytes/data[0], 5
+	; Only machine removal releases handle one and its seven bytes.
+	&try @drop.handle(~s, 0, 0)
+	&try icmp eq i64 ~s/used, 10
+	&try @copy.module(~s, ~ram, &s"\00\00\03\0A\09\00\05", 1)
+	&try icmp eq i8 ~modules[0]/program/frame/code/data[1], 2
+	&try icmp eq i8 ~modules[1]/program/frame/code/data[1], 9
+}
