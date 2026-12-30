@@ -54,3 +54,44 @@ MiB/s uses that latency and is zero for empty input. Each ratio is the
 median of twelve within-round Ragnaröx/reference elapsed time ratios.
 Values below one favor Ragnaröx. This is a hot-input microbenchmark.
 Shared host load can affect results and there is no speed threshold.
+
+## Compression selection
+
+The [one-process trial](https://github.com/jacogr/ragnarox/actions/runs/52748689416)
+compared the original scalar loop with fixed scalar rounds and four-lane
+vector rounds. Both candidates forced compression inlining. The results
+include that change. All three used the same one-shot wrapper and passed
+the digest checks at O0 and O3. Only O3 was timed, pinned to one logical
+CPU per runner with Clang 21.1.8 and xllc 0.0.261230.0928-0a360ed.
+
+| Linux runner | Selected | Loop / selected | Fixed / four-lane | Loop / fixed / four-lane text bytes |
+|---|---|---:|---:|---:|
+| Neoverse-N2, default ARM64 flags | Fixed scalar | 1.099–1.233× | 0.512–0.545× | 1,548 / 12,512 / 9,144 |
+| AMD EPYC 7763, x86-64-v3 | Four-lane | 1.396–1.497× | 1.067–1.161× | 2,006 / 16,134 / 8,582 |
+
+Each range spans 38 medians of paired elapsed-time ratios, one for each
+size and offset above. Values above one favor the denominator. The selected
+implementation was fastest in all 38 cases on its runner. These observations
+apply to those CPUs and compiler flags. The extra code size is the cost of
+specializing twelve rounds. Sizes cover each standalone bridge object's
+text section, including common helpers and excluding constant data.
+
+The [historical trial source](https://github.com/jacogr/ragnarox/tree/b8d80bfeea2f6211e3de53a1f29ac3fda345d962/verification/hash/trial)
+and its manual workflow were retired after selection. To reproduce the
+comparison, use a checkout of that revision with submodules initialized,
+Python 3.11+, stable Rust, Clang 21 and the system `size` command.
+
+```sh
+make setup
+python3 -B verification/hash/trial/test_trial.py
+python3 -B verification/hash/trial/run.py
+```
+
+The historical runner writes raw samples and the summary under
+`build/verification/hash/trial/`. For a code comparison, generate the two
+modules with that revision's `generate.variants` and compile the same
+`verification/hash/bridge.xlls` twice per target, changing only the
+`rx-hash` import root. At O3 with `--emit=obj --clang-arg=-fPIC`, the
+promoted source matched the selected trial module byte for byte in
+local Linux cross-builds for both targets using Apple Clang 21.
+The ongoing master comparison above uses independent reference libraries.

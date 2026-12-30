@@ -31,6 +31,14 @@ define void @example(&ref [32 x i8] ~digest) {
 }
 ```
 
+The compression code is original Ragnaröx xllc under MIT OR Apache-2.0.
+The round function and message permutations follow RFC 7693 sections
+2.7 and 3. Both paths use one sequence of twelve round calls. At compile
+time, x86-64 selects four parallel G functions per half-round. The project
+targets x86-64-v3. Other architectures use fixed scalar rounds. There is
+no runtime CPU detection. See the [selection measurements](../../verification/hash/README.md#compression-selection)
+for the speed and code size tradeoff.
+
 The [standalone consumer](../../tests/hash/blake2b.xlls) checks independent
 answers from Python's `hashlib.blake2b(message, digest_size=32).digest()`.
 Boundary inputs use `bytes(i % 256 for i in range(length))`.
