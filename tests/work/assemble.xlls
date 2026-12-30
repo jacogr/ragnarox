@@ -1,0 +1,72 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-pvm:fetchpackage> { %PackageScratch, @fetch.package }
+&import <rx-types:availability> { %Availability }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.read }
+&import <rx-work:compute> { %WorkRequest, %Computation }
+&import <rx-work:digests> { %WorkOutputs }
+&import <rx-work:assemble> { @work.assemble }
+
+&test "checked report assembly binds the package hash and unframed authorizer configuration" {
+	~req: %WorkRequest = zeroinitializer
+	~req/config = @config.tiny()
+	~req/core/value = 1
+	~wire: [268 x i8] = zeroinitializer
+	~wire[206] = 3
+	~wire[207] = 97
+	~wire[208] = 98
+	~wire[209] = 99
+	~wire[210] = 1
+	~run: %Computation = zeroinitializer
+	~run/package/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~i: i64 = 0
+	; Embed the authorization code hash at the fixed header offset.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 4)] = ~run/package/code/bytes/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~req/wire = @slice.from<&const i8>(&addr(~wire[0]), 268)
+	~hash: [32 x i8]
+	@blake2b.256(~req/wire, ~hash)
+	~spec: %Availability = zeroinitializer
+	~spec/package/bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~spec/shards = 6
+	~spec/length = 268
+	~spec/root = ~spec/package
+	~spec/erasure = ~spec/package
+	~decoded: %PackageScratch
+	%input = &try @fetch.package(~req/config, ~req/wire, ~decoded)
+	~run/package = %input/package
+	~run/gas = 22
+	~run/trace = &s"ok"
+	~out: %WorkOutputs = zeroinitializer
+	~out/count = 1
+	~out/digests[0]/code = ~spec/package
+	~out/digests[0]/payload = ~spec/package
+	~out/digests[0]/result/tag = 5
+	~storage: [512 x i8]
+	%space = @slice.from(&addr(~storage[0]), 512)
+	%wire = &try @work.assemble(~req, ~run, ~out, ~spec, %space)
+	~r: %Reader = @reader.from(%wire)
+	~slots: [1 x %WorkDigest]
+	%report = &try @report.read(~r, ~req/config, &(@slice.from(&addr(~slots[0]), 1)))
+	&try icmp eq i64 ~r/pos, %wire/len
+	&try icmp eq i64 %report/core/value, 1
+	&try icmp eq i64 %report/gas, 22
+	&try @str.equal(%report/trace, &s"ok")
+	&try icmp eq i8 ~slots[0]/result/tag, 5
+	&try @str.equal(%report/authorizer/bytes, &s"\7f\79\3c\92\1e\75\3d\44\78\b3\72\fa\7b\bb\6f\b4\02\1b\22\6e\57\09\1c\3a\72\36\f0\69\47\4a\c4\aa")
+	&try(none) @work.assemble(~req, ~run, ~out, ~spec, &(@slice.from(&addr(~storage[0]), &(sub i64 %wire/len, 1))))
+	~spec/segments = 1
+	&try(none) @work.assemble(~req, ~run, ~out, ~spec, %space)
+	~spec/segments = 0
+	~wire[207] = 98
+	&try(none) @work.assemble(~req, ~run, ~out, ~spec, %space)
+}
