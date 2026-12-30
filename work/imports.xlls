@@ -1,0 +1,72 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, computereport and segment-root lookup.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %Hash, @hash.read }
+&import <rx-types:manifest> { @import.ref.read }
+&import <rx-types:context> { @pairs.ordered }
+&import <rx-types:package> { %WorkPackage }
+
+%SegmentKey = &struct { root: %Hash, index: i16 }
+%VerifiedSegment = &struct { key: %SegmentKey, data: %Bytes }
+
+; Only tagged references consume dictionary keys. Repeated references
+; share a bit even if the manifest uses different segment indices.
+define private ?%Hash @imports.lookup(%Bytes %lookup, %Hash %hash, &ref i64 ~seen) {
+	~r: %Reader = @reader.from(%lookup)
+	; The entire dictionary contains at most eight pairs.
+	&while icmp ult i64 ~r/pos, %lookup/len {
+		%bit = lshr i64 ~r/pos, 6
+		%key = &try @hash.read(~r)
+		%root = &try @hash.read(~r)
+		; Compare the complete hash rather than its borrowed address.
+		&if @str.equal(%key/bytes, %hash/bytes) {
+			~seen = or i64 ~seen, &(shl i64 1, %bit)
+			&ret %root
+		}
+	}
+	&ret(none)
+}
+
+; Resolve a decoded package in item order, then in manifest order.
+; Return only the populated prefix. Discard partial slots on failure.
+define ?%Slice(&const %SegmentKey) @imports.resolve(%WorkPackage %pkg, %Bytes %lookup,
+		%Slice(%SegmentKey) %slots) {
+	; Bound the dictionary before reading any pairs or shifting the bitset.
+	&if icmp ugt i64 %lookup/len, 512 { &ret(none) }
+	; Require complete pairs with strictly increasing package keys.
+	&if !@pairs.ordered(%lookup) { &ret(none) }
+	%pairs = udiv i64 %lookup/len, 64
+	%room = mul i64 &(sub i64 8, %pairs), 32
+	; Prerequisites and package keys share the report dependency limit.
+	&if icmp ugt i64 %pkg/context/prerequisites/len, %room { &ret(none) }
+	~seen: i64 = 0
+	~used: i64 = 0
+	~i: i64 = 0
+	; Empty item manifests occupy no positions in the flattened sequence.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~r: %Reader = @reader.from(%pkg/items/data[~i]/imports)
+		; One output descriptor per occurrence, including duplicates.
+		&while icmp ult i64 ~r/pos, ~r/bytes/len {
+			%ref = &try @import.ref.read(~r)
+			; No exporting package may contain more than 3072 segments.
+			&if icmp uge i16 %ref/index, 3072 { &ret(none) }
+			; Keep both the protocol and local array bounds.
+			&if or i1 &(icmp uge i64 ~used, 3072), &(icmp uge i64 ~used, %slots/len) { &ret(none) }
+			~root: %Hash = %ref/hash
+			; A direct root is already resolved, even when it equals a key.
+			&if %ref/package { ~root = &try @imports.lookup(%lookup, %ref/hash, ~seen) }
+			%slots/data[~used]/root = ~root
+			%slots/data[~used]/index = %ref/index
+			~used = add i64 ~used, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	; Every key must have occurred at least once as a tagged reference.
+	%all = sub i64 &(shl i64 1, %pairs), 1
+	&if icmp ne i64 ~seen, %all { &ret(none) }
+	&ret @slice.from<&const %SegmentKey>(%slots/data, ~used)
+}
