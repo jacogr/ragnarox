@@ -1,0 +1,114 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-erasure:shards> { %IndexedChunk, @erasure.recover, @erasure.encode }
+
+&test "all twenty Tiny subsets recover the independent codeword in reverse order" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	~wire: %Bytes = &s"\13\38\5D\82\A7\CC\68\A3\14\B7\D0\1D"
+	~rows: [3 x %IndexedChunk]
+	%chunks = @slice.from<&const %IndexedChunk>(&addr(~rows[0]), 3)
+	~dst: [6 x i8]
+	%out = @slice.from(&addr(~dst[0]), 6)
+	~a: i64 = 2
+	; Enumerate every largest validator index.
+	&while icmp ult i64 ~a, 6 {
+		~rows[0]/index = ~a
+		~rows[0]/data = &try @slice.sub(~wire, &(mul i64 ~a, 2), 2)
+		~b: i64 = 1
+		; Choose the middle index strictly below the largest.
+		&while icmp ult i64 ~b, ~a {
+			~rows[1]/index = ~b
+			~rows[1]/data = &try @slice.sub(~wire, &(mul i64 ~b, 2), 2)
+			~c: i64 = 0
+			; The smallest index closes the subset without duplicates.
+			&while icmp ult i64 ~c, ~b {
+				~rows[2]/index = ~c
+				~rows[2]/data = &try @slice.sub(~wire, &(mul i64 ~c, 2), 2)
+				%got = &try @erasure.recover(~field, 6, %chunks, %out)
+				&try @str.equal(%got, &s"\13\38\5D\82\A7\CC")
+				~c = add i64 ~c, 1
+			}
+			~b = add i64 ~b, 1
+		}
+		~a = add i64 ~a, 1
+	}
+}
+
+&test "recover a Full segment with no original chunks and with a mixed subset" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	~input: [4104 x i8]
+	~buf: [12276 x i8]
+	~dst: [4104 x i8]
+	~rows: [342 x %IndexedChunk]
+	~i: i64 = 0
+	; Reuse the independent segment pattern with different high and low octets.
+	&while icmp ult i64 ~i, 4104 {
+		%linear = add i64 &(mul i64 ~i, 37), 19
+		~input[~i] = trunc i64 &(add i64 %linear, &(udiv i64 ~i, 11)) to i8
+		~i = add i64 ~i, 1
+	}
+	%data = @slice.from<&const i8>(&addr(~input[0]), 4104)
+	%wire = &try @erasure.encode(~field, 1023, %data, &(@slice.from(&addr(~buf[0]), 12276)))
+	%chunks = @slice.from<&const %IndexedChunk>(&addr(~rows[0]), 342)
+	%out = @slice.from(&addr(~dst[0]), 4104)
+	~pass: i64 = 0
+	; First use descending parity only, then stride across the whole domain.
+	&while icmp ult i64 ~pass, 2 {
+		~i = 0
+		; Seventeen is coprime to 1023, so all indices are distinct.
+		&while icmp ult i64 ~i, 342 {
+			%mixed = urem i64 &(mul i64 ~i, 17), 1023
+			%id = select i1 &(icmp eq i64 ~pass, 0), i64 &(sub i64 1022, ~i), i64 %mixed
+			~rows[~i]/index = %id
+			~rows[~i]/data = &try @slice.sub(%wire, &(mul i64 %id, 12), 12)
+			~i = add i64 ~i, 1
+		}
+		~dst = zeroinitializer
+		%got = &try @erasure.recover(~field, 1023, %chunks, %out)
+		&try @str.equal(%got, %data)
+		~pass = add i64 ~pass, 1
+	}
+}
+
+&test "reject malformed threshold sets before writing even with empty chunks" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	~rows: [4 x %IndexedChunk] = zeroinitializer
+	~chunks = @slice.from<&const %IndexedChunk>(&addr(~rows[0]), 3)
+	~dst: [6 x i8] = zeroinitializer
+	~dst[0] = 77
+	~out = @slice.from(&addr(~dst[0]), 6)
+	~rows[1]/index = 2
+	~rows[2]/index = 5
+	%empty = &try @erasure.recover(~field, 6, ~chunks, zeroinitializer)
+	&try icmp eq i64 %empty/len, 0
+	~rows[2]/index = 2
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~rows[2]/index = 6
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~rows[2]/index = -1
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~rows[2]/index = 5
+	~rows[0]/data = &s"a"
+	~rows[1]/data = &s"b"
+	~rows[2]/data = &s"c"
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~rows[0]/data = &s"ab"
+	~rows[1]/data = &s"cd"
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~rows[2]/data = &s"ef"
+	~chunks/len = 2
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~chunks/len = 4
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	~chunks/len = 3
+	~out/len = 5
+	&try(none) @erasure.recover(~field, 6, ~chunks, ~out)
+	&try icmp eq i8 ~dst[0], 77
+}
