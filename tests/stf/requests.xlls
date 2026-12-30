@@ -1,0 +1,138 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes }
+&import <rx-stf:services> {
+	%Services, %ServiceChange, @services.put, @services.create, @services.solicit, @services.forget,
+	@services.provide, @services.account, @services.request, @services.preimage
+}
+
+&test "new service reserves its code once and strict expiry protects both windows" {
+	~view: %Services = zeroinitializer
+	~log: [16 x %ServiceChange]
+	~buf: [512 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 16)
+	~view/arena = @slice.from(&addr(~buf[0]), 512)
+	~digest: [32 x i8]
+	@blake2b.256(&s"abc", ~digest)
+	~id: %ServiceId = zeroinitializer
+	~slot: %TimeSlot = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~a/balance = 204
+	&try !@services.create(~view, ~id, ~a, 3)
+	~a/items = 2
+	~a/octets = 84
+	&try @services.create(~view, ~id, ~a, 3)
+	&try !@services.create(~view, ~id, ~a, 3)
+	%pending = &try @services.request(~view, ~id, ~a/code, 3)
+	&try %pending/present
+	&try icmp eq i64 %pending/value/count, 0
+	%duplicate = &try @services.solicit(~view, ~id, ~a/code, 3, ~slot)
+	&try icmp eq i8 %duplicate, 1
+	%wrong = &try @services.provide(~view, ~id, &s"xyz", ~slot)
+	&try icmp eq i1 %wrong, false
+	~slot/value = 1
+	%ok = &try @services.provide(~view, ~id, &s"abc", ~slot)
+	&try %ok
+	%again = &try @services.provide(~view, ~id, &s"abc", ~slot)
+	&try icmp eq i1 %again, false
+	~slot/value = 2
+	%closed = &try @services.forget(~view, ~id, ~a/code, 3, ~slot, 32)
+	&try %closed
+	%early = &try @services.forget(~view, ~id, ~a/code, 3, ~slot, 32)
+	&try icmp eq i1 %early, false
+	~slot/value = 3
+	%reopen = &try @services.solicit(~view, ~id, ~a/code, 3, ~slot)
+	&try icmp eq i8 %reopen, 0
+	%live = &try @services.account(~view, ~id)
+	&try icmp eq i64 %live/value/octets, 84
+	~slot/value = 34
+	%boundary = &try @services.forget(~view, ~id, ~a/code, 3, ~slot, 32)
+	&try icmp eq i1 %boundary, false
+	~slot/value = 35
+	%retired = &try @services.forget(~view, ~id, ~a/code, 3, ~slot, 32)
+	&try %retired
+	%row = &try @services.request(~view, ~id, ~a/code, 3)
+	~times: %RequestTimes = %row/value
+	&try icmp eq i64 ~times/count, 2
+	&try icmp eq i32 ~times/slots[0]/value, 3
+	&try icmp eq i32 ~times/slots[1]/value, 35
+	~slot/value = 67
+	%kept = &try @services.forget(~view, ~id, ~a/code, 3, ~slot, 32)
+	&try icmp eq i1 %kept, false
+	~slot/value = 68
+	%removed = &try @services.forget(~view, ~id, ~a/code, 3, ~slot, 32)
+	&try %removed
+	%missing = &try @services.request(~view, ~id, ~a/code, 3)
+	&try icmp eq i1 %missing/present, false
+	%blob = &try @services.preimage(~view, ~id, ~a/code)
+	&try icmp eq i1 %blob/present, false
+	%empty = &try @services.account(~view, ~id)
+	&try icmp eq i32 %empty/value/items, 0
+	&try icmp eq i64 %empty/value/octets, 0
+}
+
+&test "solicit checks funding and cancellation releases the reserved bytes" {
+	~view: %Services = zeroinitializer
+	~log: [5 x %ServiceChange]
+	~buf: [317 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 5)
+	~view/arena = @slice.from(&addr(~buf[0]), 317)
+	~id: %ServiceId = zeroinitializer
+	~slot: %TimeSlot = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"01234567890123456789012345678901"
+	~a/supervisorBalance = 201
+	&try @services.put(~view, ~id, ~a)
+	%tooMuch = &try @services.solicit(~view, ~id, ~a/code, 1, ~slot)
+	&try icmp eq i8 %tooMuch, 2
+	&try icmp eq i64 ~view/count, 1
+	%ok = &try @services.solicit(~view, ~id, ~a/code, 0, ~slot)
+	&try icmp eq i8 %ok, 0
+	%cancel = &try @services.forget(~view, ~id, ~a/code, 0, ~slot, 32)
+	&try %cancel
+	%missing = &try @services.forget(~view, ~id, ~a/code, 0, ~slot, 32)
+	&try icmp eq i1 %missing, false
+	%account = &try @services.account(~view, ~id)
+	&try icmp eq i32 %account/value/items, 0
+	&try icmp eq i64 %account/value/octets, 0
+}
+
+&test "failed provision and expunge do not publish partial records" {
+	~view: %Services = zeroinitializer
+	~log: [8 x %ServiceChange]
+	~buf: [221 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 8)
+	~view/arena = @slice.from(&addr(~buf[0]), 106)
+	~digest: [32 x i8]
+	@blake2b.256(&s"", ~digest)
+	~id: %ServiceId = zeroinitializer
+	~slot: %TimeSlot = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~a/items = 2
+	~a/octets = 81
+	~a/balance = 201
+	&try @services.create(~view, ~id, ~a, 0)
+	&try(none) @services.provide(~view, ~id, &s"", ~slot)
+	%absent = &try @services.preimage(~view, ~id, ~a/code)
+	&try icmp eq i1 %absent/present, false
+	~view/arena/len = 221
+	%delivered = &try @services.provide(~view, ~id, &s"", ~slot)
+	&try %delivered
+	~slot/value = 1
+	%closed = &try @services.forget(~view, ~id, ~a/code, 0, ~slot, 32)
+	&try %closed
+	~slot/value = 34
+	&try(none) @services.forget(~view, ~id, ~a/code, 0, ~slot, 32)
+	%available = &try @services.preimage(~view, ~id, ~a/code)
+	&try %available/present
+	%history = &try @services.request(~view, ~id, ~a/code, 0)
+	&try icmp eq i64 %history/value/count, 2
+	&try icmp eq i64 ~view/count, 5
+}
