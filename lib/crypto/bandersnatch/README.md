@@ -10,10 +10,10 @@ cites [draft 35](https://github.com/davxy/bandersnatch-vrf-spec/tree/26d0e2463a9
 The [pinned JAM vectors](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd/stf/safrole)
 name [ark-vrf v0.6.0](https://github.com/davxy/ark-vrf/tree/dfb696dfb92425009af80dbbb403e647f6c9e3e4).
 Use `suites::bandersnatch` (Bandersnatch-SHA512-ELL2-v1). Draft 35's
-example uses an older Rust API. The locked crate's VCS revision and
-Rust sources match the vector revision. Its archive SHA-256 is
-`578e43862345b4c7900667809bc0b3664dea55aa79c1d8448d853d1d8ee98a6a`.
-See [upstream MIT license](LICENSE-ark-vrf). The Rust code here only
+example uses an older Rust API. Git pins [vendor/ark-vrf](../../../vendor/ark-vrf)
+at the vector revision. Cargo builds that checkout directly, checks the
+exact version and locks its dependencies in [Cargo.lock](Cargo.lock).
+See the [upstream MIT license](../../../vendor/ark-vrf/LICENSE). The Rust code here only
 adapts serialization, setup, commitments and verification. It delegates
 the cryptographic operations and output hash to upstream.
 
@@ -23,8 +23,9 @@ The vector file, draft 35 asset and ark-vrf Zcash asset match exactly.
 Fetch the SRS with the pinned vectors. Both Python and Rust check its
 digest. Rust additionally uses validated exact deserialization.
 For any update, compare the specification revision, suite and SRS with
-the new vectors, verify the crate provenance, regenerate the lockfile,
-then repeat the focused tests and merged profile and trace checks.
+the new vectors. Update the submodule pin and the version in
+[Cargo.toml](Cargo.toml) together, refresh the lockfile and repeat the
+focused tests and profile and trace checks.
 
 ## Explicit build and smoke test
 
