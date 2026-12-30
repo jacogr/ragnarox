@@ -55,3 +55,41 @@ pad to a power of two with zero hashes, and hash pairs prefixed by
 tools/native-xllc test tests/work/pages.xlls -O0
 tools/native-xllc test tests/work/pages.xlls -O3
 ```
+
+## Canonical audit bundles
+
+[Bundle assembly](bundle.xlls) implements `eq:makebundle`. Call
+`@bundle.encode(wire, lookup, xts, evidence, space, dst)` with the exact
+package bytes and lookup pairs. Supply the external payloads and segment
+evidence in two flat lists in item order then manifest order. The
+function verifies each payload length and BLAKE2b-256 digest, resolves
+the complete dictionary and verifies all segment justifications. It
+writes the package bytes, all external payloads, all imported segments
+and finally all justifications. Only the paths have a count prefix.
+The result borrows the populated prefix of the disjoint destination.
+Discard partial writes on failure.
+
+Call `@bundle.read(bundle, lookup, space)` with the exact unpadded bytes.
+The return value exposes the original package prefix as `wire`, its
+decoded `package`, the ordered `extrinsics` and verified `imports`.
+It rejects missing and trailing bytes, noncanonical counts, digest
+mismatches and unverified imports. There is no erasure padding here.
+
+Provide separate writable `%BundleSpace` slices. Both operations need
+one work-item slot per item, plus one resolved key and one verified
+descriptor per import. Decoding also needs a byte-view slot per
+extrinsic and an evidence slot per import. The maxima are 16 items,
+128 extrinsics and 3,072 imports. Keep the decoding workspace, lookup
+and input bytes live and unchanged while using the result.
+
+The [mixed-manifest test](../tests/work/bundle.xlls) uses two items
+with direct and package-hash imports. Independent Python BLAKE2b-256
+vectors bind the two hashes of external payloads, the prefixed two-leaf
+tree and the complete 8,739-byte encoding. Its first segment begins
+with 01 and is followed by the all-zero segment. The two paths therefore
+carry the left and right leaf digests in that order.
+
+```sh
+tools/native-xllc test tests/work/bundle.xlls -O0
+tools/native-xllc test tests/work/bundle.xlls -O3
+```

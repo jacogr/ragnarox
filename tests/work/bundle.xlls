@@ -1,0 +1,120 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memset.p0.i64, @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:item> { %WorkItem }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment }
+&import <rx-work:proofs> { %SegmentEvidence }
+&import <rx-work:bundle> { %BundleSpace, @bundle.encode, @bundle.read }
+
+&test "mixed direct and referred imports retain the canonical unframed bundle order" {
+	; Two items each reference one segment and one external payload.
+	~pkg: [462 x i8] = zeroinitializer
+	~pkg[207] = 2
+	~pkg[263] = 1
+	~pkg[296] = 1
+	~pkg[298] = 1
+	~pkg[331] = 1
+	~pkg[390] = 1
+	~pkg[424] = 128
+	~pkg[425] = 1
+	~pkg[458] = 2
+	~root: %Bytes = &s"\1C\FF\DE\46\6A\0A\2E\55\C5\EB\12\25\C9\56\DF\56\6D\F4\7B\1E\89\FA\A6\E0\AF\EF\E9\1A\8E\18\8F\33"
+	~a: %Bytes = &s"\89\28\AA\E6\3C\84\D8\7E\A0\98\56\4D\1E\03\AD\81\3F\10\7A\DD\47\4E\56\AE\DD\28\63\49\C0\C0\3E\A4"
+	~b: %Bytes = &s"\34\DA\99\09\A8\B6\64\8D\8C\6E\E3\7A\1C\B9\04\A8\95\40\4A\01\81\16\BF\28\67\D9\9D\EE\9D\D8\61\70"
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~pkg[264]), ptr ~root/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~pkg[299]), ptr ~a/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~pkg[426]), ptr ~b/data, i64 32, i1 false)
+	%wire = @slice.from<&const i8>(&addr(~pkg[0]), 462)
+	~dict: [64 x i8] = zeroinitializer
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~dict[32]), ptr ~root/data, i64 32, i1 false)
+	%lookup = @slice.from<&const i8>(&addr(~dict[0]), 64)
+	~data: [8208 x i8]
+	call void @llvm.memset.p0.i64(ptr &addr(~data[0]), i8 0, i64 8208, i1 false)
+	~data[0] = 1
+	~proofs: [2 x %SegmentEvidence]
+	~proofs[0]/data = @slice.from<&const i8>(&addr(~data[0]), 4104)
+	~proofs[0]/path = &s"\6A\14\FC\52\0E\43\0C\55\DE\98\31\61\52\0C\AF\8A\9C\57\95\7B\D3\A9\3A\CB\BC\CA\2D\03\A8\5E\42\BD"
+	~proofs[1]/data = @slice.from<&const i8>(&addr(~data[4104]), 4104)
+	~proofs[1]/path = &s"\7E\BF\4D\0B\73\44\25\63\8E\5D\6E\28\86\FE\A6\A4\0A\31\90\88\AE\BC\AD\17\64\32\32\EC\5B\8A\C4\AA"
+	%evidence = @slice.from<&const %SegmentEvidence>(&addr(~proofs[0]), 2)
+	~payloads: [2 x %Bytes]
+	~payloads[0] = &s"a"
+	~payloads[1] = &s"bb"
+	%xts = @slice.from<&const %Bytes>(&addr(~payloads[0]), 2)
+	~items: [2 x %WorkItem]
+	~keys: [2 x %SegmentKey]
+	~verified: [2 x %VerifiedSegment]
+	~external: [2 x %Bytes]
+	~rows: [2 x %SegmentEvidence]
+	~space: %BundleSpace
+	~space/items = @slice.from(&addr(~items[0]), 2)
+	~space/keys = @slice.from(&addr(~keys[0]), 2)
+	~space/verified = @slice.from(&addr(~verified[0]), 2)
+	~space/extrinsics = @slice.from(&addr(~external[0]), 2)
+	~space/evidence = @slice.from(&addr(~rows[0]), 2)
+	~buf: [8740 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 8739)
+	%bundle = &try @bundle.encode(%wire, %lookup, %xts, %evidence, ~space, %dst)
+	&try icmp eq i64 %bundle/len, 8739
+	~digest: [32 x i8]
+	@blake2b.256(%bundle, ~digest)
+	&try @str.equal(@slice.from<&const i8>(&addr(~digest[0]), 32), &s"\F5\5E\77\32\49\8E\CE\DB\3B\62\6B\E2\BB\2F\3C\F8\6B\74\05\4C\1C\FA\28\E8\BF\59\D9\BD\65\8E\AD\C3")
+	%decoded = &try @bundle.read(%bundle, %lookup, ~space)
+	&try @str.equal(%decoded/wire, %wire)
+	&try icmp eq i64 %decoded/package/items/len, 2
+	&try icmp eq i64 %decoded/extrinsics/len, 2
+	&try @str.equal(%decoded/extrinsics/data[1], &s"bb")
+	&try icmp eq i64 %decoded/imports/len, 2
+	&try icmp eq i16 %decoded/imports/data[0]/key/index, 1
+	&try icmp eq i16 %decoded/imports/data[1]/key/index, 0
+	&try @str.equal(%decoded/imports/data[1]/key/root/bytes, ~root)
+	; Reject trailing content and a truncated last sibling.
+	~buf[8739] = 0
+	&try(none) @bundle.read(&(@slice.from<&const i8>(&addr(~buf[0]), 8740)), %lookup, ~space)
+	&try(none) @bundle.read(&(@slice.from<&const i8>(&addr(~buf[0]), 8738)), %lookup, ~space)
+	&try(none) @bundle.read(%bundle, zeroinitializer, ~space)
+	; Neither side of a manifest boundary may absorb a different payload.
+	~buf[462] = 98
+	&try(none) @bundle.read(%bundle, %lookup, ~space)
+	~buf[462] = 97
+	~buf[465] = 0
+	&try(none) @bundle.read(%bundle, %lookup, ~space)
+	~buf[465] = 1
+	~buf[8673] = 13
+	&try(none) @bundle.read(%bundle, %lookup, ~space)
+	~buf[8673] = 1
+	~buf[8738] = xor i8 ~buf[8738], 1
+	&try(none) @bundle.read(%bundle, %lookup, ~space)
+	; Construction also requires exact evidence and payloads.
+	&try(none) @bundle.encode(%wire, %lookup, %xts, zeroinitializer, ~space, %dst)
+	~payloads[1] = &s"bc"
+	&try(none) @bundle.encode(%wire, %lookup, %xts, %evidence, ~space, %dst)
+	~payloads[1] = &s"bb"
+	%short = &try @slice.sub(%dst, 0, 8738)
+	&try(none) @bundle.encode(%wire, %lookup, %xts, %evidence, ~space, %short)
+}
+
+&test "a package without side data is its complete unpadded bundle" {
+	~input: [266 x i8] = zeroinitializer
+	~input[207] = 1
+	~item: %WorkItem
+	~space: %BundleSpace = zeroinitializer
+	~space/items = @slice.from(&addr(~item), 1)
+	%wire = @slice.from<&const i8>(&addr(~input[0]), 265)
+	%long = @slice.from<&const i8>(&addr(~input[0]), 266)
+	~buf: [266 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 266)
+	%bytes = &try @bundle.encode(%wire, zeroinitializer, zeroinitializer, zeroinitializer, ~space, %dst)
+	&try @str.equal(%bytes, %wire)
+	%decoded = &try @bundle.read(%bytes, zeroinitializer, ~space)
+	&try @str.equal(%decoded/wire, %bytes)
+	&try icmp eq i64 %decoded/extrinsics/len, 0
+	&try icmp eq i64 %decoded/imports/len, 0
+	&try(none) @bundle.encode(%long, zeroinitializer, zeroinitializer, zeroinitializer, ~space, %dst)
+	&try(none) @bundle.read(%long, zeroinitializer, ~space)
+	&try(none) @bundle.read(%bytes, zeroinitializer, zeroinitializer)
+}

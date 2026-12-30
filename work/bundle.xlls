@@ -1,0 +1,148 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, eq:makebundle.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.byte }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:package> { %WorkPackage, @package.read }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:manifest> { @extrinsic.ref.read }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment, @imports.resolve }
+&import <rx-work:proofs> { %SegmentEvidence, @proofs.verify }
+
+%BundleSpace = &struct {
+	items: %Slice(%WorkItem), keys: %Slice(%SegmentKey), verified: %Slice(%VerifiedSegment),
+	extrinsics: %Slice(%Bytes), evidence: %Slice(%SegmentEvidence)
+}
+%Bundle = &struct {
+	wire: %Bytes, package: %WorkPackage, extrinsics: %Slice(&const %Bytes), imports: %Slice(&const %VerifiedSegment)
+}
+
+; Each commitment binds one payload and its exact boundary. Adjacent
+; payloads with the same concatenation cannot be substituted for it.
+define private i1 @bundle.check(%WorkPackage %pkg, %Slice(&const %Bytes) %xts) {
+	~i: i64 = 0
+	~next: i64 = 0
+	; Flatten in the original item order.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~refs: %Reader = @reader.from(%pkg/items/data[~i]/extrinsics)
+		; Zero-length payloads still consume one manifest reference.
+		&while icmp ult i64 ~refs/pos, ~refs/bytes/len {
+			%ref = &try(success) @extrinsic.ref.read(~refs)
+			&try icmp ult i64 ~next, %xts/len
+			%data = %xts/data[~next]
+			&try icmp eq i64 %data/len, &(zext i32 %ref/length to i64)
+			~hash: [32 x i8]
+			@blake2b.256(%data, ~hash)
+			&try @str.equal(%ref/hash/bytes, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+			~next = add i64 ~next, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~next, %xts/len
+}
+
+; Delimit the unframed payload sequence with the decoded package's lengths.
+define private ?%Slice(&const %Bytes) @bundle.payloads(&ref %Reader ~r, %WorkPackage %pkg, %Slice(%Bytes) %slots) {
+	~i: i64 = 0
+	~next: i64 = 0
+	; Traverse every item even when it declares no external data.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		~refs: %Reader = @reader.from(%pkg/items/data[~i]/extrinsics)
+		; Bound the descriptors separately from the remaining bundle bytes.
+		&while icmp ult i64 ~refs/pos, ~refs/bytes/len {
+			; The caller must retain one slot per occurrence.
+			&if icmp uge i64 ~next, %slots/len { &ret(none) }
+			%ref = &try @extrinsic.ref.read(~refs)
+			%slots/data[~next] = &try @reader.take(~r, &(zext i32 %ref/length to i64))
+			~next = add i64 ~next, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const %Bytes>(%slots/data, ~next)
+}
+
+; Parse the exact unpadded bundle. All returned bytes borrow the original
+; input except referred roots, which borrow the supplied dictionary.
+define ?%Bundle @bundle.read(%Bytes %wire, %Bytes %lookup, %BundleSpace %space) {
+	; Bound the wire before any hashing or manifest traversal.
+	&if icmp ugt i64 %wire/len, 13904950 { &ret(none) }
+	~r: %Reader = @reader.from(%wire)
+	~bundle: %Bundle
+	~bundle/package = &try @package.read(~r, %space/items)
+	~bundle/wire = @slice.from<&const i8>(%wire/data, ~r/pos)
+	%keys = &try @imports.resolve(~bundle/package, %lookup, %space/keys)
+	~bundle/extrinsics = &try @bundle.payloads(~r, ~bundle/package, %space/extrinsics)
+	; Reject substituted extrinsics before verifying any of the paths.
+	&if !@bundle.check(~bundle/package, ~bundle/extrinsics) { &ret(none) }
+	%rows = &try @slice.sub(%space/evidence, 0, %keys/len)
+	~i: i64 = 0
+	; All fixed-size segments precede the first justification.
+	&while icmp ult i64 ~i, %keys/len {
+		%rows/data[~i]/data = &try @reader.take(~r, 4104)
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each path counts hashes, so every legal prefix is a one-byte natural.
+	&while icmp ult i64 ~i, %keys/len {
+		%depth = zext i8 &(&try @reader.byte(~r)) to i64
+		; The largest segment tree has height twelve.
+		&if icmp ugt i64 %depth, 12 { &ret(none) }
+		%rows/data[~i]/path = &try @reader.take(~r, &(mul i64 %depth, 32))
+		~i = add i64 ~i, 1
+	}
+	; Erasure padding must already have been removed.
+	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	%evidence = @slice.from<&const %SegmentEvidence>(%rows/data, %rows/len)
+	~bundle/imports = &try @proofs.verify(%keys, %evidence, %space/verified)
+	&ret ~bundle
+}
+
+; Verify the original package wire and side data before assembling a
+; bundle. A short destination can contain a partial prefix on failure.
+define ?%Bytes @bundle.encode(%Bytes %wire, %Bytes %lookup, %Slice(&const %Bytes) %xts,
+		%Slice(&const %SegmentEvidence) %evidence, %BundleSpace %space, %Slice(i8) %dst) {
+	~r: %Reader = @reader.from(%wire)
+	%pkg = &try @package.read(~r, %space/items)
+	; This input must contain just the canonical package.
+	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	%keys = &try @imports.resolve(%pkg, %lookup, %space/keys)
+	; Validate every extrinsic against its own reference.
+	&if !@bundle.check(%pkg, %xts) { &ret(none) }
+	%imports = &try @proofs.verify(%keys, %evidence, %space/verified)
+	~w: %Writer = @writer.from(%dst)
+	; Keep the exact package bytes used for its hash.
+	&if !@bytes.write.fixed(~w, %wire/len, %wire) { &ret(none) }
+	~i: i64 = 0
+	; The manifest supplies every payload length.
+	&while icmp ult i64 ~i, %xts/len {
+		%xt = %xts/data[~i]
+		; Do not publish a prefix ending inside an extrinsic.
+		&if !@bytes.write.fixed(~w, %xt/len, %xt) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Emit exactly the segments accepted by the proof verifier.
+	&while icmp ult i64 ~i, %imports/len {
+		; Reserve each complete segment before writing it.
+		&if !@bytes.write.fixed(~w, 4104, %imports/data[~i]/data) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Justifications form the final sequence in the same manifest order.
+	&while icmp ult i64 ~i, %evidence/len {
+		%path = %evidence/data[~i]/path
+		; Verification already bounded the count at twelve.
+		&if !@writer.byte(~w, &(trunc i64 &(udiv i64 %path/len, 32) to i8)) { &ret(none) }
+		; Copy the root-to-leaf hashes with no byte-length prefix.
+		&if !@bytes.write.fixed(~w, %path/len, %path) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	; Enforce the availability field's limit at the production boundary.
+	&if icmp ugt i64 ~w/pos, 13904950 { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
