@@ -138,7 +138,7 @@ def spans(raw, source):
 def native(out, *, level="-O3"):
     """Build the isolated adapter with the production admission logic."""
     imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
-               "-I", "rx-crypto=lib/crypto", "-I", "rx-merkle=merkle"]
+               "-I", "rx-merkle=merkle"]
     lib = verify.build_library(out, HERE / "reportcases.xlls", imports, level=level)
     lib.rx_assignment_size.restype = lib.rx_reporter_size.restype = c.c_uint64
     lib.rx_reports.argtypes = [c.c_bool, c.POINTER(Span)] + [c.c_void_p] * 4 + [c.c_uint64]

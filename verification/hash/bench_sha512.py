@@ -100,9 +100,6 @@ def main():
         objdump = Path(llvm) / "llvm-objdump" if llvm else "objdump"
         assembly = bench.capture(objdump, "-d", Path(directory) / "bridge.o")
         metadata["compression"] = compression(assembly)
-        # Report the wrapper's private selector only when the object confirms it.
-        if metadata["compression"]["path"] == "arm-sha512":
-            metadata["native_flags"].append("-Dsha512_arm")
         machine = bench.host()
         args = [f"{size}:{calls(size)}" for size in SIZES]
         version, flags, *lines = subprocess.check_output([binary, *args], input=data).decode().splitlines()

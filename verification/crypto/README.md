@@ -5,6 +5,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Offline Ed25519 verification
 
+Ragnaröx imports `@ed25519.verify` from `<lib:crypto/ed25519>`.
+Pass the public key, domain-prefixed message and signature in that order.
+The [upstream verifier](../../vendor/xllc-lib/lib/crypto/ed25519.xlls)
+checks the original encodings and canonical signature scalar with JAM's
+cofactored ZIP 215 equation. Linux ARM64 uses a scalar projective loop.
+Darwin ARM64 and x86-64 use packed arithmetic. See the [upstream notes
+and license notices](../../vendor/xllc-lib/lib/crypto/README.md), including
+[dalek](../../vendor/xllc-lib/lib/crypto/LICENSE-dalek) and
+[TweetNaCl](../../vendor/xllc-lib/lib/crypto/UNLICENSE).
+
 Run on merged `master` from the repository root. For conformance Rust builds the
 independent reference only. The native library and its tests use xllc.
 
@@ -113,9 +123,7 @@ and ratios. These reports do not impose a speed threshold.
 
 ## Reproducing the historical comparison
 
-The public verifier uses one four-lane point loop on both architectures.
-The normal three-way benchmark above measures that implementation against
-stock OpenSSL and locked Zebra. The two-path experiment is archived at
+The two-path experiment is archived at
 [2769881](https://github.com/jacogr/ragnarox/tree/2769881623404348c5d7c20c56e949fba6581f17/verification/crypto).
 To reproduce its four launches and separate full Assurances diagnostics,
 use a clean checkout of that revision on native x86-64 Linux with LLVM 21,
@@ -134,14 +142,16 @@ See the [original run](https://github.com/jacogr/ragnarox/actions/runs/527370984
 and that revision's README for the schedule, control measurements and
 limits of the diagnostic phase. Timing depends on CPU and runner load.
 
-## Native Linux ARM64 diagnosis
+## Historical Linux ARM64 diagnosis
 
-The manual Trial Ed25519 Linux ARM64 workflow runs on master. It extracts
-the scalar sources and four-way driver from the pinned 2769881 revision
-above into a temporary build directory. To reproduce it on Linux ARM64
-with that commit available in local Git history, run from the current tree
+The retired manual workflow used local arithmetic symbols and a packed
+Linux loop. Reproduce the four-way diagnostic on Linux ARM64 in a
+separate checkout with full history. The automatic benchmark above
+measures the current upstream verifier.
 
 ```sh
+git switch --detach a9e282e12af882801e73e29f63d1dd211a94fd29
+git submodule update --init --recursive
 export LLVM_BIN=/usr/lib/llvm-21/bin RUSTUP_TOOLCHAIN=stable
 PYTHONPATH=verification/crypto python3 -B -m unittest test_bench_ed25519 test_arm_trial
 make check
@@ -152,7 +162,7 @@ Both libraries use the same compiler, native ARM defaults and bridge.
 Both must match the independent answers at O0 and O3 before timing.
 Each of four launches shares one CPU and one copy each of stock OpenSSL
 and Zebra with normal backend selection. Each workload covers all 24
-orders. V/S below one means the current loop took less time than the
+orders. V/S below one means the archived packed loop took less time than the
 historical scalar loop on this host.
 
 The artifact under `build/verification/crypto/arm-trial` includes linked

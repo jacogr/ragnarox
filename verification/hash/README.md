@@ -18,7 +18,7 @@ tool versions, build flags, linked libsodium version and raw elapsed times.
 A release-mode Rust driver calls three unkeyed, sequential one-shot APIs
 on the same borrowed slice in one process.
 
-- Ragnaröx uses a thin ABI bridge to `@blake2b.256` at O3.
+- Ragnaröx uses a thin ABI bridge to `@blake2b.256` from `<lib:hashing/blake2b>` at O3.
 - `blake2b_simd` uses its default features and a reusable `Params` with
   `hash_length(32)`. Each `hash` initializes and finishes a new message.
 - The system libsodium uses `crypto_generichash_blake2b` with a 32-byte

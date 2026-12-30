@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 [Gray Paper v0.8.1](../vendor/graypaper/text/merklization.tex) defines the
 state commitment over serialized key and value pairs. Import through
-`-I rx-trie=trie` with `-I rx-hash=lib/hash`, xllc-lib and LLVM bindings.
+`-I rx-trie=trie` with `-I lib=vendor/xllc-lib/lib` and LLVM bindings.
 The trie does not interpret the state schema.
 
 ## Node encoding

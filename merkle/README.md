@@ -13,7 +13,7 @@ and the [upstream clarification](https://github.com/gavofyork/graypaper/issues/5
 
 [Gray Paper v0.8.1](../vendor/graypaper/text/merklization.tex) defines the
 node function `N` and top-down trace `T`. Import `<rx-merkle:node>` for
-`%Digest` (32 bytes) and `%HashFn`. Pass `@blake2b.256` for the default hash,
+`%MerkleDigest` (32 bytes) and `%HashFn`. Pass `@blake2b.256` for the default hash,
 or `@keccak.256` where the protocol selects Keccak. Hash callbacks must
 consume their input synchronously and write the full digest.
 

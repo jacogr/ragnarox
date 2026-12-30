@@ -23,7 +23,7 @@ Failure leaves the prior state and destination slots unchanged. Discard
 staging storage and scratch on failure.
 
 `@disputes.verify` performs structural and evidence checks, then checks
-each signature through [Ed25519](../lib/crypto/README.md). Verdict
+each signature through [Ed25519](../verification/crypto/README.md). Verdict
 votes use the indexed Ed25519 key from the verdict epoch. Culprits
 and faults use their named public keys. Signatures cover the ASCII
 domain followed by the exact 32-byte target. The domains are

@@ -111,6 +111,7 @@ def build(folder):
     packages = tomllib.loads(manifest.with_name("Cargo.lock").read_text())["package"]
     return {
         "commit": capture("git", "rev-parse", "HEAD"),
+        "xllc_lib": capture("git", "-C", "vendor/xllc-lib", "rev-parse", "HEAD"),
         "architecture": platform.machine(),
         "platform": platform.platform(),
         "cpu": cpu_identity(),

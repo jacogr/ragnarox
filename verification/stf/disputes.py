@@ -194,7 +194,7 @@ def main():
         for level in ("-O0", "-O3"):
             out = Path(directory) / level
             out.mkdir()
-            imports = ["-I", "rx-crypto=lib/crypto", "-I", "rx-stf=stf", "-I", "rx-types=types",
+            imports = ["-I", "rx-stf=stf", "-I", "rx-types=types",
                        "-I", "rx-codecs=codecs"]
             fn = bind(verify.build_library(out, HERE / "disputescases.xlls", imports, level=level))
             # The two inventories have distinct names, counts and pins.
