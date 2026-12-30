@@ -1,0 +1,56 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, grow_heap. Only this call can extend a
+; standard invocation's initial contiguous writable data pages.
+&import <rx-pvm:standard> { %Image }
+&import <rx-pvm:memory> { %Memory, @memory.map, &Access::Write }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::OutOfGas }
+&import <rx-pvm:calls> { @calls.charge }
+
+%Heap = &struct { end: i64, limit: i64 }
+
+; Use the same decoded image as standard.init. Both bounds are exclusive page indices.
+define %Heap @heap.init(%Image %image) {
+	~heap: %Heap
+	~heap/end = lshr i64 &(add i64 %image/rwBase, %image/rwSize), 12
+	; Round stack bytes up to whole zones. Subtract 3 guard zones and the argument zone.
+	%zones = lshr i64 &(add i64 %image/stackSize, 65535), 16
+	~heap/limit = sub i64 1044432, &(shl i64 %zones, 4)
+	&ret ~heap
+}
+
+; Return none for insufficient local backing. The invocation must surface a local limit.
+define ?%Reply @heap.grow(&ref %Heap ~heap, &ref i64 ~gas, &ref [13 x i64] ~regs, &ref %Memory ~ram) {
+	%request = ~regs[7]
+	%extend = and i1 &(icmp ugt i64 %request, ~heap/end), &(icmp ule i64 %request, ~heap/limit)
+	%end = select i1 %extend, i64 %request, i64 ~heap/end
+	%extra = sub i64 %end, ~heap/end
+	; At most 2^20 pages can contribute to the cost.
+	%cost = add i64 275, &(mul i64 %extra, 121)
+	~remaining: i64 = ~gas
+	; A protocol shortfall takes precedence over local capacity.
+	&if !@calls.charge(~remaining, &(zext i64 %cost to i128)) {
+		~gas = 0
+		&ret &Reply::OutOfGas
+	}
+	; Only standard sparse memory supports this invocation.
+	&if icmp ne ptr ~ram/regions, null { &ret(none) }
+	; Image snapshots cannot grow.
+	&if icmp ne ptr ~ram/image, null { &ret(none) }
+	; Preflight all new pages before exposing the first.
+	&if icmp ugt i64 %extra, &(sub i64 ~ram/pages/len, ~ram/used) { &ret(none) }
+	; Fresh sparse mappings start with zeroed bytes.
+	&while icmp ult i64 ~heap/end, %end {
+		; Standard layout and the capacity check guarantee each new page.
+		&if @memory.map(~ram, &(shl i64 ~heap/end, 12), &Access::Write) {
+			~heap/end = add i64 ~heap/end, 1
+		; The decoded bounds exclude protected and out-of-range addresses.
+		} &else %error {
+			unreachable
+		}
+	}
+	~gas = ~remaining
+	~regs[7] = %end
+	&ret &Reply::Continue
+}

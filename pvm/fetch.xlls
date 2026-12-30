@@ -1,0 +1,126 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, Omega_Y. All views borrow immutable invocation inputs.
+&import <lib:slice> { %Bytes, %Slice, @slice.sub }
+&import <rx-pvm:memory> { %Memory, @memory.write }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::OutOfGas, &Reply::Panic }
+&import <rx-pvm:calls> {
+	%Environment, &Environment::Accumulate, &Environment::Refine, &HostCode::NONE,
+	@calls.charge, @calls.memory
+}
+
+%Fetch = &struct {
+	env: %Environment, parameters: %Bytes, entropy: %Bytes, trace: %Bytes, index: i64,
+	extrinsics: %Slice(&const %Slice(&const %Bytes)), imports: %Slice(&const %Slice(&const %Bytes)),
+	package: %Bytes, config: %Bytes, token: %Bytes, context: %Bytes, summaries: %Bytes,
+	items: %Slice(&const %Bytes), payloads: %Slice(&const %Bytes),
+	inputs: %Bytes, entries: %Slice(&const %Bytes)
+}
+
+; Charge by requested size even if the selected data is shorter or absent.
+define private i128 @fetch.cost(i64 %selector, i64 %z) {
+	; The fallback has no memory term.
+	&if icmp uge i64 %selector, 16 { &ret 80 }
+	~base: [16 x i64] = [
+		i64 390, i64 103, i64 80, i64 85, i64 85, i64 171, i64 171, i64 85,
+		i64 84, i64 88, i64 111, i64 317, i64 250, i64 95, i64 287, i64 355
+	]
+	~rate: [16 x i64] = [
+		i64 0, i64 0, i64 96, i64 96, i64 96, i64 0, i64 0, i64 96,
+		i64 0, i64 0, i64 0, i64 0, i64 0, i64 96, i64 400, i64 344
+	]
+	&ret add i128 &(zext i64 ~base[%selector] to i128), &(@calls.memory(~rate[%selector], %z))
+}
+
+; A valid zero-length value differs from a missing index.
+define private ?%Bytes @fetch.element(%Slice(&const %Bytes) %items, i64 %index) {
+	; Do not narrow the guest index.
+	&if icmp uge i64 %index, %items/len { &ret(none) }
+	&ret %items/data[%index]
+}
+
+; Resolve only selectors defined for the particular invocation.
+define private ?%Bytes @fetch.select(&const %Fetch ~f, i64 %s, i64 %a, i64 %b) {
+	; All three invocations expose the same parameter encoding.
+	&if icmp eq i64 %s, 0 { &ret ~f/parameters }
+	; Accumulate has entropy and inputs, but no work package.
+	&if icmp eq i8 ~f/env, &Environment::Accumulate {
+		; Posterior entropy accumulator.
+		&if icmp eq i64 %s, 1 { &ret ~f/entropy }
+		; Full counted input sequence.
+		&if icmp eq i64 %s, 14 { &ret ~f/inputs }
+		; One tagged entry without the outer count.
+		&if icmp eq i64 %s, 15 { &ret &try @fetch.element(~f/entries, %a) }
+		&ret(none)
+	}
+	; Both package invocations share selectors 7 through 13.
+	; Entire encoded package.
+	&if icmp eq i64 %s, 7 { &ret ~f/package }
+	; Authorization configuration.
+	&if icmp eq i64 %s, 8 { &ret ~f/config }
+	; Authorization token.
+	&if icmp eq i64 %s, 9 { &ret ~f/token }
+	; Refine context.
+	&if icmp eq i64 %s, 10 { &ret ~f/context }
+	; Counted work-item summaries.
+	&if icmp eq i64 %s, 11 { &ret ~f/summaries }
+	; Individual summary.
+	&if icmp eq i64 %s, 12 { &ret &try @fetch.element(~f/items, %a) }
+	; Individual payload.
+	&if icmp eq i64 %s, 13 { &ret &try @fetch.element(~f/payloads, %a) }
+	; Only Refine has authorization output and imported data.
+	&if icmp ne i8 ~f/env, &Environment::Refine { &ret(none) }
+	; Selector 1 is the specified zero hash in Refine.
+	&if icmp eq i64 %s, 1 { &ret &s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" }
+	; Authorization output may be empty.
+	&if icmp eq i64 %s, 2 { &ret ~f/trace }
+	; Only two pairs of indexed selectors remain.
+	&if icmp ugt i64 %s, 6 { &ret(none) }
+	%own = icmp eq i64 &(and i64 %s, 1), 0
+	%i = select i1 %own, i64 ~f/index, i64 %a
+	%j = select i1 %own, i64 %a, i64 %b
+	; The first pair indexes the extrinsic matrix.
+	&if icmp ule i64 %s, 4 {
+		; Validate the outer index before reading its row.
+		&if icmp uge i64 %i, ~f/extrinsics/len { &ret(none) }
+		&ret &try @fetch.element(~f/extrinsics/data[%i], %j)
+	}
+	; The second pair indexes import segments.
+	&if icmp uge i64 %i, ~f/imports/len { &ret(none) }
+	&ret &try @fetch.element(~f/imports/data[%i], %j)
+}
+
+; Shared clipped copy. A bad destination must preserve the prior r7 and all RAM.
+define %Reply @calls.copy(&ref %Memory ~ram, &ref i64 ~r7, i64 %dest, i64 %offset, i64 %size, %Bytes %value) {
+	%start = select i1 &(icmp ult i64 %offset, %value/len), i64 %offset, i64 %value/len
+	%left = sub i64 %value/len, %start
+	%n = select i1 &(icmp ult i64 %size, %left), i64 %size, i64 %left
+	; Empty copies require neither a valid guest pointer nor a live source pointer.
+	&if icmp ne i64 %n, 0 {
+		; Both bounds were clamped before taking the view.
+		&if %part = @slice.sub(%value, %start, %n) {
+			; The memory API validates the full range before copying.
+			&if !@memory.write(~ram, %dest, %part) { &ret &Reply::Panic }
+		; The clamped region always exists.
+		} &else {
+			unreachable
+		}
+	}
+	~r7 = %value/len
+	&ret &Reply::Continue
+}
+
+; Fetch consumes gas before selecting or inspecting guest memory.
+define %Reply @fetch.call(&const %Fetch ~f, &ref i64 ~gas, &ref [13 x i64] ~regs, &ref %Memory ~ram) {
+	%selector = add i64 ~regs[10], 0
+	; An unpaid operation has no register or memory effects.
+	&if !@calls.charge(~gas, @fetch.cost(%selector, ~regs[9])) { &ret &Reply::OutOfGas }
+	; A present item returns its entire length, even for a zero-byte copy.
+	&if %value = @fetch.select(~f, %selector, ~regs[11], ~regs[12]) {
+		%dest = add i64 ~regs[7], 0
+		&ret @calls.copy(~ram, ~regs[7], %dest, ~regs[8], ~regs[9], %value)
+	}
+	~regs[7] = add i64 &HostCode::NONE, 0
+	&ret &Reply::Continue
+}
