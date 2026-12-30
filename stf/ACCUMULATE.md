@@ -60,8 +60,7 @@ lengths and inaccessible ranges leave that yield in place. Gas used is
 the difference between the initial and final balances for either choice.
 
 A local error publishes no journal prefix, including any checkpoints.
-Discard scratch on failure. The known calls still tracked by #384 raise
-`&HostError::Unsupported` until implemented.
+Discard scratch on failure.
 
 See the [initialization](../tests/stf/accinit.xlls) and
 [guest execution](../tests/stf/accumulate.xlls) cases.
@@ -128,3 +127,31 @@ after merging accounts. Supply one provision slot per accepted pair
 and enough blob space for the retained prefix plus the next candidate.
 Result views borrow these buffers until scratch reuse. See the
 [provision tests](../tests/stf/hostprovide.xlls).
+
+## Privileges, queues and staging
+
+Bless (16) charges 422 plus 20 per record even for an omitted dictionary.
+All-ones scalar words retain individual roles. An all-ones array pointer
+preserves the prior array and an all-ones packed assigner preserves one
+core. The always-accumulate dictionary accepts arbitrary guest order
+and rejects duplicate service identifiers. Permissions are evaluated
+before rejecting out-of-range role identifiers.
+
+Assign (17) charges 1818 and reads 80 hashes before checking the core,
+authority and new assigner. Designate (18) charges 1100 plus 302 per
+validator. Only the delegator may replace the staging set with a valid
+number of complete 336-byte key records. Both input and output staging
+views contain the full C(7) chapter including the natural validator count.
+
+Control results borrow prior backing and caller scratch until reuse.
+The control byte arena retains 2564 bytes per core for each successful
+Assign, a natural count plus 336 bytes per validator for each
+Designate and four bytes per core for each new Bless assigner array.
+Leave room at the end for the next candidate, including 12 bytes per
+proposed dictionary entry.
+Supply one persistent always slot per retained entry and one temporary
+slot per entry in the largest proposed dictionary. Subsequent changes
+never overwrite a checkpoint's arrays.
+
+See the [role](../tests/stf/hostroles.xlls) and
+[privilege](../tests/stf/hostbless.xlls) tests.

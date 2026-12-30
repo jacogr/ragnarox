@@ -1,0 +1,107 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:statecontrol> { %Privileges, %AlwaysAcc }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:calls> { &HostCode::WHO, &HostCode::HUH }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-stf:hostroles> { %ControlBytes }
+&import <rx-stf:hostbless> { %AlwaysSpace, @host.bless }
+
+&test "bless canonicalizes the guest dictionary and resolves packed assigner sentinels" {
+	%cfg = @config.tiny()
+	~p: %Privileges = zeroinitializer
+	~p/assigners = &s"\01\00\00\00\02\00\00\00"
+	~entries: [3 x %AlwaysAcc]
+	~temp: [3 x %AlwaysAcc]
+	~space: %AlwaysSpace = zeroinitializer
+	~space/entries = @slice.from(&addr(~entries[0]), 3)
+	~space/temp = @slice.from(&addr(~temp[0]), 3)
+	~buf: [44 x i8]
+	~arena: %ControlBytes = zeroinitializer
+	~arena/bytes = @slice.from(&addr(~buf[0]), 44)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.write(~ram, 65536, &s"\FF\FF\FF\FF\03\00\00\00")
+	~pages[0]/bytes[11] = 128
+	~pages[0]/bytes[12] = 42
+	~pages[0]/bytes[20] = 1
+	~pages[0]/bytes[24] = 7
+	~pages[0]/bytes[32] = 1
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 4294967296
+	~r[8] = 65536
+	~r[9] = -1
+	~r[10] = -1
+	~r[11] = 65544
+	~r[12] = 3
+	~gas: i64 = 482
+	%dup = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %dup, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i64 ~space/used, 0
+	&try icmp eq i64 ~arena/used, 0
+	~pages[0]/bytes[33] = 1
+	~r[7] = 4294967296
+	~gas = 482
+	%wide = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %wide, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	&try icmp eq i64 ~p/always/len, 0
+	~r[7] = 4294967295
+	~gas = 482
+	%ok = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 0
+	&try icmp eq i32 ~p/manager/value, -1
+	&try icmp eq i8 ~p/assigners/data[0], 1
+	&try icmp eq i8 ~p/assigners/data[4], 3
+	&try icmp eq i64 ~p/always/len, 3
+	&try icmp eq i32 ~p/always/data[0]/service/value, 1
+	&try icmp eq i64 ~p/always/data[0]/gas, 7
+	&try icmp eq i32 ~p/always/data[1]/service/value, 257
+	&try icmp eq i32 ~p/always/data[2]/service/value, 2147483648
+	&try icmp eq i64 ~p/always/data[2]/gas, 42
+}
+
+&test "bless validates wide authority before narrowing and prices omitted records" {
+	%cfg = @config.tiny()
+	~p: %Privileges = zeroinitializer
+	~p/manager/value = 1
+	~p/assigners = &s"\00\00\00\00\00\00\00\00"
+	~space: %AlwaysSpace = zeroinitializer
+	~arena: %ControlBytes = zeroinitializer
+	~ram: %Memory = @memory.init(zeroinitializer)
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 4294967297
+	~r[8] = -1
+	~r[9] = 2
+	~r[10] = -1
+	~r[11] = -1
+	~r[12] = -1
+	~gas: i64 = -1
+	%short = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	~r[12] = 1
+	~gas = 442
+	%denied = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %denied, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try icmp eq i32 ~p/delegator/value, 0
+	~r[7] = -1
+	~gas = 442
+	%ok = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&try icmp eq i32 ~p/delegator/value, 2
+	~r[11] = 0
+	~gas = 442
+	%bad = &try @host.bless(%cfg, zeroinitializer, ~p, ~arena, ~space, ~gas, ~r, ~ram)
+	&try icmp eq i8 %bad, &Reply::Panic
+}

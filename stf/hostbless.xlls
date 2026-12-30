@@ -1,0 +1,202 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, bless.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-types:primitive> { %ServiceId, @service.read }
+&import <rx-types:config> { %Config }
+&import <rx-types:statecontrol> { %Privileges, %AlwaysAcc }
+&import <rx-stf:servicepolicy> { @privileges.bless }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::HUH, &HostCode::WHO, &HostCode::OK, @calls.charge }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+&import <rx-stf:hostroles> { %ControlBytes }
+
+%AlwaysSpace = &struct { entries: %Slice(%AlwaysAcc), temp: %Slice(%AlwaysAcc), used: i64 }
+
+; A stable counting pass over one byte of the unsigned service index.
+define private void @always.pass(%Slice(%AlwaysAcc) %src, %Slice(%AlwaysAcc) %dst, i32 %shift) {
+	~counts: [256 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Count each digit in the selected byte.
+	&while icmp ult i64 ~i, %src/len {
+		%digit = zext i32 &(and i32 &(lshr i32 %src/data[~i]/service/value, %shift), 255) to i64
+		~counts[%digit] = add i64 ~counts[%digit], 1
+		~i = add i64 ~i, 1
+	}
+	~total: i64 = 0
+	~i = 0
+	; Convert counts to starting positions.
+	&while icmp ult i64 ~i, 256 {
+		%count = add i64 ~counts[~i], 0
+		~counts[~i] = ~total
+		~total = add i64 ~total, %count
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Preserve order within one digit.
+	&while icmp ult i64 ~i, %src/len {
+		%d = zext i32 &(and i32 &(lshr i32 %src/data[~i]/service/value, %shift), 255) to i64
+		%pos = add i64 ~counts[%d], 0
+		%dst/data[%pos] = %src/data[~i]
+		~counts[%d] = add i64 %pos, 1
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; The guest supplies a set in arbitrary order. Normalize it to the sorted
+; dictionary required by the state codec before comparing with prior claims.
+define private i1 @always.decode(%Bytes %wire, %Slice(%AlwaysAcc) %items, %Slice(%AlwaysAcc) %temp) {
+	~r: %Reader = @reader.from(%wire)
+	~i: i64 = 0
+	; Decode one fixed service and gas pair per record.
+	&while icmp ult i64 ~i, %items/len {
+		%id = &try(success) @service.read(~r)
+		%gas = &try(success) @fixed.read(~r, 8)
+		%items/data[~i]/service = %id
+		%items/data[~i]/gas = %gas
+		~i = add i64 ~i, 1
+	}
+	; Four passes return the sorted entries to the persistent allocation.
+	&if icmp ugt i64 %items/len, 1 {
+		@always.pass(%items, %temp, 0)
+		@always.pass(%temp, %items, 8)
+		@always.pass(%items, %temp, 16)
+		@always.pass(%temp, %items, 24)
+	}
+	~i = 1
+	; Duplicate services are invalid even if the gas values agree.
+	&while icmp ult i64 ~i, %items/len {
+		%prior = sub i64 ~i, 1
+		&try icmp ne i32 %items/data[%prior]/service/value, %items/data[~i]/service/value
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Replace individual all-ones words with the corresponding prior assigner.
+define private void @assigners.resolve(%Slice(i8) %dst, %Bytes %old) {
+	~i: i64 = 0
+	; The caller has checked the exact core width.
+	&while icmp ult i64 ~i, %old/len {
+		~j: i64 = ~i
+		%end = add i64 ~i, 4
+		~sentinel: i1 = true
+		; Test all four bytes before modifying the guest copy.
+		&while icmp ult i64 ~j, %end {
+			~sentinel = and i1 ~sentinel, &(icmp eq i8 %dst/data[~j], 255)
+			~j = add i64 ~j, 1
+		}
+		; A sentinel preserves exactly one existing identifier.
+		&if ~sentinel {
+			~j = ~i
+			; The packed value is already little-endian.
+			&while icmp ult i64 ~j, %end {
+				%dst/data[~j] = %old/data[~j]
+				~j = add i64 ~j, 1
+			}
+		}
+		~i = %end
+	}
+	&ret
+}
+
+; Resolve a scalar sentinel without narrowing an out-of-domain proposal.
+define private i64 @role(i64 %word, %ServiceId %old) {
+	&ret select i1 &(icmp eq i64 %word, -1), i64 &(zext i32 %old/value to i64), i64 %word
+}
+
+; A non-manager may change only a role they hold. A wide value always
+; differs from the prior identifier, regardless of its low bits.
+define private i1 @role.allowed(%ServiceId %self, %ServiceId %old, i64 %next) {
+	&ret or i1 &(icmp eq i32 %old/value, %self/value), &(icmp eq i64 %next, &(zext i32 %old/value to i64))
+}
+
+; Preserve HUH-before-WHO ordering for wide proposals before policy comparison.
+define private i1 @roles.allowed(%ServiceId %self, %Privileges %old, i64 %manager, i64 %delegator, i64 %registrar) {
+	; Managers control the whole privilege record.
+	&if icmp eq i32 %self/value, %old/manager/value { &ret true }
+	&try icmp eq i64 %manager, &(zext i32 %old/manager/value to i64)
+	&try @role.allowed(%self, %old/delegator, %delegator)
+	&ret @role.allowed(%self, %old/registrar, %registrar)
+}
+
+; Capture both arrays before evaluating authority. The caller supplies
+; disjoint control bytes, persistent records and temporary sorting slots.
+define !(%HostError)%Reply @host.bless(%Config %cfg, %ServiceId %self, &ref %Privileges ~p,
+		&ref %ControlBytes ~arena, &ref %AlwaysSpace ~space, &ref i64 ~gas,
+		&ref [13 x i64] ~r, &const %Memory ~ram) {
+	%count = add i64 ~r[12], 0
+	%cost = add i128 422, &(mul i128 20, &(zext i64 %count to i128))
+	; The record count contributes even when its pointer is a sentinel.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	~next: %Privileges = ~p
+	~trial: %ControlBytes = ~arena
+	~used: i64 = ~space/used
+	; An omitted assigner array preserves all previous entries.
+	&if icmp ne i64 ~r[8], -1 {
+		%width = mul i64 4, &(zext i32 %cfg/cores to i64)
+		; Require a complete prior core assignment vector.
+		&if icmp ne i64 ~p/assigners/len, %width { &ret(failure) &HostError::State }
+		%remaining = sub i64 ~trial/bytes/len, ~trial/used
+		%dst = &try(&HostError::Resources) @slice.sub(~trial/bytes, ~trial/used, %remaining)
+		%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], %width, %dst)
+		; No proposal can override a bad input span.
+		&if icmp ne i64 %n, %width { &ret &Reply::Panic }
+		@assigners.resolve(%dst, ~p/assigners)
+		~next/assigners = @slice.from<&const i8>(%dst/data, %width)
+		~trial/used = add i64 ~trial/used, %width
+	}
+	; The record byte span is temporary. The decoded entries remain live.
+	&if icmp ne i64 ~r[11], -1 {
+		; Larger spans cannot be readable in 32-bit memory.
+		&if icmp ugt i64 %count, 357913941 { &ret &Reply::Panic }
+		%size = mul i64 12, %count
+		%left = sub i64 ~trial/bytes/len, ~trial/used
+		%records = &try(&HostError::Resources) @slice.sub(~trial/bytes, ~trial/used, %left)
+		%read = &try(&HostError::Resources) @memory.capture(~ram, ~r[11], %size, %records)
+		; A fault precedes all authority and uniqueness tests.
+		&if icmp ne i64 %read, %size { &ret &Reply::Panic }
+		%items = &try(&HostError::Resources) @slice.sub(~space/entries, ~used, %count)
+		%tmp = &try(&HostError::Resources) @slice.sub(~space/temp, 0, %count)
+		%bytes = @slice.from<&const i8>(%records/data, %size)
+		; Repeated identifiers cannot describe a dictionary.
+		&if !@always.decode(%bytes, %items, %tmp) {
+			~r[7] = add i64 &HostCode::HUH, 0
+			&ret &Reply::Continue
+		}
+		~next/always = %items
+		~used = add i64 ~used, %count
+	}
+	%m = @role(~r[7], ~p/manager)
+	%v = @role(~r[9], ~p/delegator)
+	%rgr = @role(~r[10], ~p/registrar)
+	; Resolve scalar permissions without truncating wide guest values.
+	&if !@roles.allowed(%self, ~p, %m, %v, %rgr) {
+		~r[7] = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	; Compare assigner and dictionary claims before checking scalar widths.
+	&if !@privileges.bless(%cfg, %self, ~p, ~next) {
+		~r[7] = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	%words = or i64 %m, &(or i64 %v, %rgr)
+	; WHO is reserved for an authorized but out-of-range role.
+	&if icmp ugt i64 %words, 4294967295 {
+		~r[7] = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	~next/manager/value = trunc i64 %m to i32
+	~next/delegator/value = trunc i64 %v to i32
+	~next/registrar/value = trunc i64 %rgr to i32
+	~p = ~next
+	~arena = ~trial
+	~space/used = ~used
+	~r[7] = add i64 &HostCode::OK, 0
+	&ret &Reply::Continue
+}
