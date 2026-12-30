@@ -1,0 +1,157 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper header.tex. Only the ordinary signed transition can import a proposal.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:config> { %Config }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:block> { %BlockSlots, %Extrinsic, @extrinsic.wire.write }
+&import <rx-types:header> { %Header, %UnsignedHeader, @header.read, @header.unsigned.write }
+&import <rx-stf:prior> { %Prior }
+&import <rx-stf:admission> { @admission.commit }
+&import <rx-stf:disputes> { %Judges, %Findings, @disputes.verify, @disputes.stage }
+&import <rx-stf:safrole> { %SafroleState, %SafroleWork, @safrole.prepare }
+&import <rx-stf:seal> { @seal.verify }
+&import <rx-stf:sealdomain> { @seal.domain }
+&import <rx-crypto:bandersnatch> { @bander.thin }
+&import <rx-chain:history> { %ChainTarget }
+&import <rx-author:slot> { %AuthorSlot, @author.ceiling, @author.slot }
+
+%AuthorSpace = &struct {
+	slots: %BlockSlots, body: %Slice(i8), sets: %Slice(i8), scratch: %Slice(i8),
+	roles: %SafroleWork, digest: [32 x i8], domain: [49 x i8]
+}
+%Assembly = &struct {
+	cfg: %Config, header: %UnsignedHeader, body: %Bytes, signer: %AuthorSlot,
+	active: %Slice(%ValidatorKey), sealer: %Bytes, seed: %Bytes
+}
+%SealRequest = &struct {
+	header: %UnsignedHeader, message: %Bytes, digest: [32 x i8]
+}
+
+; Require the exact selected signed parent and the slot of its decoded state.
+; The snapshot provider authenticates the map against the posterior root.
+define private i1 @parent.valid(%Config %cfg, %ChainTarget %parent, %TimeSlot %slot) {
+	&try icmp eq i64 %parent/root/len, 32
+	~r: %Reader = @reader.from(%parent/header)
+	%h = &try(success) @header.read(~r, %cfg)
+	&try icmp eq i64 ~r/pos, %parent/header/len
+	&try icmp eq i32 %h/unsigned/slot/value, %slot/value
+	~digest: [32 x i8]
+	@blake2b.256(%parent/header, ~digest)
+	&ret @str.equal(%parent/hash, @slice.from<&const i8>(&addr(~digest[0]), 32))
+}
+
+; Freeze the five encoded components and derive the exact scheduled slot
+; from the selected snapshot. Keep the parent and workspace immutable.
+define ?%Assembly @author.assemble(%Config %cfg, %ChainTarget %parent, %Prior %prior,
+		%TimeSlot %slot, i64 %seconds, %Bytes %key, %Extrinsic %items, &ref %AuthorSpace ~s) {
+	%ceiling = @author.ceiling(%seconds)
+	; Reject a stale or future slot before any expensive proof work.
+	&if icmp ule i32 %slot/value, %prior/slot/value { &ret(none) }
+	; The very first second of the slot is admissible.
+	&if icmp ugt i32 %slot/value, %ceiling/value { &ret(none) }
+	; A parent header and its posterior state have distinct commitments.
+	&if !@parent.valid(%cfg, %parent, %prior/slot) { &ret(none) }
+	~w: %Writer = @writer.from(~s/body)
+	; Encode before computing any component span.
+	&if !@extrinsic.wire.write(~w, %cfg, %items, ~s/scratch) { &ret(none) }
+	%body = @slice.from<&const i8>(~s/body/data, ~w/pos)
+	%xt = &try @admission.commit(%cfg, %body, ~s/slots, ~s/scratch, ~s/digest)
+	~judges: %Judges
+	~judges/slot = %prior/slot
+	~judges/current = %prior/active
+	~judges/previous = %prior/previous
+	~found: %Findings = &try @disputes.verify(%cfg, ~judges, %prior/sets, %xt/disputes)
+	%judged = &try @disputes.stage(%prior/sets, ~found, ~s/sets)
+	~before: %SafroleState
+	~before/slot = %prior/slot
+	~before/active = %prior/active
+	~before/previous = %prior/previous
+	~before/entropy = %prior/entropy
+	~before/contest = %prior/contest
+	%prepared = &try @safrole.prepare(%cfg, ~before, %prior/staging, %judged/sets/offenders,
+		%slot, %ceiling, %xt/tickets, ~s/roles)
+	~out: %Assembly = zeroinitializer
+	~out/cfg = %cfg
+	~out/active = %prepared/result/state/active
+	~out/sealer = %prepared/sealer
+	~out/seed = %prepared/sealSeed
+	~out/signer = &try @author.slot(~out/active, ~out/sealer, ~out/seed, %key, ~s/domain)
+	~out/body = %body
+	~out/header/parent/bytes = %parent/hash
+	~out/header/state/bytes = %parent/root
+	~out/header/extrinsic/bytes = @slice.from<&const i8>(&addr(~s/digest[0]), 32)
+	~out/header/slot = %slot
+	~out/header/epoch = %prepared/result/schedule/epoch
+	~out/header/winners = %prepared/result/schedule/winners
+	~out/header/author = ~out/signer/index
+	~out/header/offenders = %judged/marker
+	&ret ~out
+}
+
+; An empty-message Thin proof reveals the deterministic seal output.
+; A ticket must belong to this key before requesting the entropy proof.
+define ?%Bytes @author.entropy(%Assembly %a, %Bytes %proof, &ref [49 x i8] ~data) {
+	~output: [32 x i8]
+	; Never accept an unverified output from the provider.
+	&if !@bander.thin(%a/signer/key, %a/signer/domain, zeroinitializer, %proof, ~output) { &ret(none) }
+	%verified = @slice.from<&const i8>(&addr(~output[0]), 32)
+	; Only a ticketed schedule carries an expected identifier.
+	&if icmp ne i64 %a/signer/ticket/len, 0 {
+		; Compare the full winning output.
+		&if !@str.equal(%verified, %a/signer/ticket) { &ret(none) }
+	}
+	&ret &try @seal.domain(&s"jam_entropy", %verified, false, 0, ~data)
+}
+
+; Verify both fixed-domain responses and serialize the only message eligible
+; for durable reservation. No unsigned header has been signed at this point.
+define ?%SealRequest @author.unsigned(%Assembly %a, %Bytes %proof, %Bytes %entropy,
+		%Slice(i8) %dst, %Slice(i8) %scratch) {
+	~data: [49 x i8]
+	%domain = &try @author.entropy(%a, %proof, ~data)
+	~output: [32 x i8]
+	; A provider may return an unrelated but well-formed signature.
+	&if !@bander.thin(%a/signer/key, %domain, zeroinitializer, %entropy, ~output) { &ret(none) }
+	~out: %SealRequest
+	~out/header = %a/header
+	~out/header/vrf/bytes = %entropy
+	~w: %Writer = @writer.from(%dst)
+	; The seal itself is excluded from its message.
+	&if !@header.unsigned.write(~w, %a/cfg, ~out/header, %scratch) { &ret(none) }
+	~out/message = @slice.from<&const i8>(%dst/data, ~w/pos)
+	@blake2b.256(~out/message, ~out/digest)
+	&ret ~out
+}
+
+; Rebuild from the immutable assembly and check the returned seal with
+; import's verifier before copying the exact signed header and frozen body.
+define ?%Bytes @author.sealed(%Assembly %a, %SealRequest %request, %Bytes %seal,
+		&ref [87040 x i8] ~temp, %Slice(i8) %dst) {
+	~h: %Header
+	~h/unsigned = %a/header
+	~h/unsigned/vrf = %request/header/vrf
+	~h/seal/bytes = %seal
+	~entropy: [32 x i8]
+	%header = &try @seal.verify(%a/cfg, ~h, %a/active, %a/sealer, %a/seed, ~temp, ~entropy)
+	%prefix = &try @slice.sub(%header, 0, &(sub i64 %header/len, 96))
+	; A delayed response must still match the exact signing request.
+	&if !@str.equal(%prefix, %request/message) { &ret(none) }
+	; Check capacity without adding potentially unbounded lengths.
+	&if icmp ult i64 %dst/len, %header/len { &ret(none) }
+	; Reserve the whole body before publishing the header.
+	&if icmp ult i64 &(sub i64 %dst/len, %header/len), %a/body/len { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	; Copy the verified signed bytes without rebuilding the header again.
+	&if !@bytes.write.fixed(~w, %header/len, %header) { &ret(none) }
+	; Include the original component counts and payloads.
+	&if !@bytes.write.fixed(~w, %a/body/len, %a/body) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}

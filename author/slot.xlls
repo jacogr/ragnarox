@@ -1,0 +1,54 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper header.tex, epochsandslots. Time is in seconds since JAM genesis.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-stf:sealdomain> { @seal.domain }
+&import <rx-stf:safrolekeys> { @safrole.null }
+
+; Convert an injected clock without narrowing a large quotient into the past.
+define %TimeSlot @author.ceiling(i64 %seconds) {
+	%now = udiv i64 %seconds, 6
+	~slot: %TimeSlot
+	~slot/value = select i1 &(icmp ugt i64 %now, 4294967295), i32 -1, i32 &(trunc i64 %now to i32)
+	&ret ~slot
+}
+
+%AuthorSlot = &struct { index: i64, key: %Bytes, domain: %Bytes, ticket: %Bytes }
+
+; Find the local key in the rotated set. Ticket ownership still requires
+; a verified output for this domain before requesting entropy.
+define ?%AuthorSlot @author.slot(%Slice(%ValidatorKey) %active, %Bytes %item, %Bytes %seed,
+		%Bytes %key, &ref [49 x i8] ~data) {
+	; The selected public identity must be complete.
+	&if icmp ne i64 %key/len, 32 { &ret(none) }
+	%null = @safrole.null()
+	; A filtered entry cannot sign.
+	&if @str.equal(%key, %null/bander/bytes) { &ret(none) }
+	~out: %AuthorSlot = zeroinitializer
+	~out/key = %key
+	; Use the first matching position even if a key occurs more than once.
+	&while icmp ult i64 ~out/index, %active/len {
+		; Match the actual key, independently of any old index.
+		&if @str.equal(%active/data[~out/index]/bander/bytes, %key) { &break }
+		~out/index = add i64 ~out/index, 1
+	}
+	; A departed key cannot request a seal.
+	&if icmp eq i64 ~out/index, %active/len { &ret(none) }
+	; A fallback slot contains its designated public key directly.
+	&if icmp eq i64 %item/len, 32 {
+		; The index alone never confers eligibility.
+		&if !@str.equal(%item, %key) { &ret(none) }
+		~out/domain = &try @seal.domain(&s"jam_fallback_seal", %seed, false, 0, ~data)
+	; Ticketed slots include the exact winning attempt.
+	} &else {
+		; Reject a truncated or extended identifier before indexing.
+		&if icmp ne i64 %item/len, 33 { &ret(none) }
+		~out/ticket = &try @slice.sub(%item, 0, 32)
+		~out/domain = &try @seal.domain(&s"jam_ticket_seal", %seed, true, %item/data[32], ~data)
+	}
+	&ret ~out
+}

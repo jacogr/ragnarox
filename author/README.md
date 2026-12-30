@@ -60,3 +60,51 @@ seeds. It builds each ordered ring once for proof generation, then checks
 both optimization levels on Tiny and Full. This small batch exercises a
 real epoch rotation, local identity binding, stale randomness, duplicate
 removal, short output storage and the importer's own ticket validation.
+
+## Proposal assembly
+
+Use `<rx-author:assembly>` with a selected `%ChainTarget` and the decoded
+prior from its verified posterior map. Pass an unsigned count of whole
+seconds since the JAM epoch. `@author.ceiling` divides by six and saturates
+at the maximum wire slot. The block slot must strictly exceed the parent
+slot and can equal the ceiling.
+
+1. `@author.assemble` checks the signed parent header identity and slot,
+   encodes the supplied extrinsic, computes its five-part commitment,
+   verifies disputes and derives the offender and Safrole markers. It
+   selects the first occurrence of the local public key in the rotated
+   active set. A fallback key must match directly. A ticket needs proof
+   of ownership in the next step.
+2. Ask the external provider for a Thin proof on `signer.domain` with
+   empty auxiliary data. `@author.entropy` verifies this proof, checks
+   the winning identifier if present and returns the entropy domain.
+   Obtain a second empty-message proof for that domain.
+3. `@author.unsigned` checks both responses and produces the canonical
+   unsigned header and its BLAKE2b-256 digest. Before requesting a seal,
+   atomically reserve the actual signer key and slot against the current
+   eligible parent, posterior root, selection revision and digest. Only
+   a newly committed reservation permits a signing call. A timeout or
+   uncertain result leaves the slot unavailable for another signature.
+4. Sign the exact unsigned message in the original seal domain. Pass
+   the returned seal to `@author.sealed` to check the signed header
+   against the request and append the frozen body. Import the bytes
+   with the ordinary [signed transition](../stf/TRANSITION.md). Check
+   live selection again before releasing the proposal.
+
+These low-level helpers perform no storage or signing calls. They trust
+the snapshot provider to authenticate the prior map and root. Keep the
+assembly, provider responses, target and workspace immutable until the
+whole operation finishes. Use disjoint body, slots, sets, scratch,
+message, temporary and output buffers. Size the body for the encoded
+extrinsic and the scratch for encoding and commitment projections.
+The sets buffer holds the dispute marker and resulting judgments.
+Discard all temporary views on failure.
+
+The following test-only calls use synthetic schedules, empty bodies and
+public identities without durable storage. They compare complete block
+bytes against the Python encoder, reimport and reconstruct trie roots.
+
+```sh
+XLLC="$PWD/build/xllc" python3 -B verification/author/assemble.py build/conformance tiny
+XLLC="$PWD/build/xllc" python3 -B verification/author/assemble.py build/conformance full
+```
