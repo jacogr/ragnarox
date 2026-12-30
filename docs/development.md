@@ -14,10 +14,23 @@ Set `LLVM_BIN` to the directory containing Clang if needed.
 
 Native x86-64 builds require a CPU and operating system supporting
 **x86-64-v3**. The project selects `-march=x86-64-v3 -mtune=generic`
-through xllc. ARM64 uses the compiler target defaults. The pinned
-xllc-lib selects ARM SHA-512 only when Clang defines
-`__ARM_FEATURE_SHA512` for the target. An ARM64 Linux build can therefore
-use portable compression even on a host with SHA-512 instructions.
+through xllc. Darwin ARM64 uses compiler defaults.
+
+Native **Linux ARM64 requires Armv8.2-A plus SHA3 and SHA-512**.
+The wrapper passes `-march=armv8.2-a+sha3 -mtune=generic` to Clang.
+This enables the Armv8.2-A baseline including CRC, LSE atomics and RDM,
+plus SHA-1, SHA-256, SHA3 and SHA-512. Selection is static. Binaries
+require a compatible execution host even when built elsewhere.
+An explicit target triple (including one in the source) or forwarded
+machine option such as `--clang-arg=-march=armv8-a` suppresses the Linux
+ARM64 defaults. Pass the same options to source inspection and builds.
+
+The [benchmark target settings](../verification/native_target.py) give
+source-built C shims the same Clang flags. Cargo applies
+`-C target-cpu=generic -C target-feature=+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh`
+to Rust drivers and dependencies, including PolkaVM, Zebra and the hash
+references. System OpenSSL and libsodium retain their optimized dispatch.
+
 For standalone tests and builds use [tools/native-xllc](../tools/native-xllc) from the root, with
 `XLLC=/path/to/xllc` if needed.
 

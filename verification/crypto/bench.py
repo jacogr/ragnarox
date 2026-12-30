@@ -12,11 +12,15 @@ import platform
 import shlex
 import statistics
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 from conformance import RFC
 from inputs import GROUPS, REVISION, acquire, prepare
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_target import build_bridge, targets as target_flags
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -74,17 +78,6 @@ def cpu_label(fields):
     return ", ".join(f"{key}={'/'.join(values)}" for key, values in fields.items())
 
 
-def target_flags(machine):
-    """Match tools/native-xllc on x86-64. ARM64 uses compiler defaults."""
-    # Use the same ISA floor for the native wrapper, C shim and Rust dependencies.
-    if machine == "x86_64":
-        return ["-march=x86-64-v3", "-mtune=generic"], ["-C", "target-cpu=x86-64-v3"]
-    # Accept both host spellings without overriding ARM64 compiler defaults.
-    if machine in ("arm64", "aarch64"):
-        return [], []
-    raise ValueError(f"unsupported benchmark host: {machine}")
-
-
 def build(folder):
     """Use a fresh target so Cargo cannot reuse a link with an earlier native object."""
     xllc = Path(os.environ.get("XLLC", ROOT / "build/xllc")).resolve()
@@ -95,8 +88,8 @@ def build(folder):
     native = folder / "native.o"
     shim = folder / "openssl.o"
     native_flags = ["-O3", "--emit=obj", "--clang-arg=-fPIC"]
-    subprocess.run([ROOT / "tools/native-xllc", "build", HERE / "bridge.xlls", *native_flags, "-o", native],
-                   cwd=ROOT, env=dict(os.environ, XLLC=str(xllc)), check=True)
+    native_flags = build_bridge(ROOT, HERE / "bridge.xlls", native_flags, native, cpu,
+                                env=dict(os.environ, XLLC=str(xllc)))
     subprocess.run([clang, *cflags, "-c", HERE / "openssl.c", "-o", shim], check=True)
 
     manifest = HERE / "oracle/Cargo.toml"
@@ -116,8 +109,7 @@ def build(folder):
         "platform": platform.platform(),
         "cpu": cpu_identity(),
         "xllc": capture(xllc, "--version"),
-        # The native wrapper appends these arguments for x86_64:build.
-        "native_flags": native_flags + ["--clang-arg=" + flag for flag in cpu],
+        "native_flags": native_flags,
         "rustc": capture("rustc", "-Vv"),
         "cargo": capture("cargo", "-V"),
         "cargo_flags": ["--locked", *flags],

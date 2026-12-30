@@ -116,7 +116,8 @@ def check_builds(builds, variants, fused):
 
 def check_dispatch_commands(data, previous=None):
     """Allow only the selected source or define and the object destination to vary."""
-    target = flags(bench.X86_TARGET) if data["arch"] == "x86_64" else []
+    isa = bench.native_isa(data["arch"], data.get("os", "Linux"))
+    target = flags(isa) if isa else []
     builds = data["builds"]
     tool = builds["default"]["perf"]["compiler"]["xllc"][0]
     for arm, defines in EXPERIMENTS[data["experiment"]][1].items():
@@ -262,7 +263,7 @@ def main():
     # Run the tail comparison only on its native measurement host.
     if experiment == "dynamic-tail" and (arch != "x86_64" or platform.system() != "Linux"):
         raise ValueError("dynamic tail comparison requires native x86-64 Linux")
-    isa = bench.X86_TARGET if arch == "x86_64" else ""
+    isa = bench.native_isa(arch, platform.system()) or ""
     cargo = out.parent.resolve() / "cargo-home"
     # The resident store handler requires the parent flag on both arms.
     fused = experiment == "post-rw"
@@ -270,7 +271,7 @@ def main():
                RX_BENCH_ISA=isa, RX_BENCH_OPT="O3", CARGO_HOME=str(cargo),
                CARGO_TARGET_DIR=str(out.resolve() / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    env["RUSTFLAGS"] = f"-C target-cpu={isa}" if isa else ""
+    env["RUSTFLAGS"] = " ".join(bench.rust_flags(bench.target_info(isa))) if isa else ""
     # Exercise the same opt-in configurations and target as the native drivers.
     if args.check_interpreter:
         for defines in variants.values():
@@ -288,7 +289,7 @@ def main():
     data = dict(schema=bench.SCHEMA, windows=bench.INDICES, revision=revision, experiment=experiment,
                 pvm_fusion=fused, baseline="directional dispatch with eager branch linking "
                 + ("and fusion" if fused else "without fusion"),
-                cpu=bench.cpu_model(), arch=arch, compiler=bench.output(env["XLLC"], "--version"),
+                cpu=bench.cpu_model(), arch=arch, os=platform.system(), compiler=bench.output(env["XLLC"], "--version"),
                 rust=bench.output("rustc", "--version"), rustflags=env["RUSTFLAGS"], builds=builds,
                 fixture=digest(bench.FIXTURE), fixtures=fixtures, micro=series("perf", cases, folder, out, pair, experiment),
                 guests=series("guest", guests.CASES, folder, out, pair, experiment))

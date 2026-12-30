@@ -73,7 +73,7 @@ is opt-in through the oracle manifest's `benchmark` feature and uses
 the same lockfile. The native bridge and C wrapper use O3. On x86-64,
 `tools/native-xllc` and the C wrapper use `-march=x86-64-v3 -mtune=generic`.
 Cargo uses `-C target-cpu=x86-64-v3` for the release runner and its
-dependencies. ARM64 uses compiler defaults. The installed libcrypto
+dependencies. Linux ARM64 uses the [shared Armv8.2-A and SHA3 target](../../docs/development.md). Darwin ARM64 uses compiler defaults. The installed libcrypto
 retains its own build settings and runtime dispatch. Its version and
 compiler flags come from the linked library.
 

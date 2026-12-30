@@ -27,7 +27,7 @@ on the same borrowed slice in one process.
 The digest size is an initialization parameter. No arm truncates a
 64-byte hash, caches message state or batches messages. Each call consumes
 the complete digest through Rust's `black_box`. The usual x86-64-v3 target
-applies to Ragnaröx and Rust. ARM64 uses compiler defaults. Reference
+applies to Ragnaröx and Rust. Linux ARM64 uses the [shared Armv8.2-A and SHA3 target](../../docs/development.md). Darwin ARM64 uses compiler defaults. Reference
 libraries retain normal runtime dispatch.
 
 ## Inputs and measurements

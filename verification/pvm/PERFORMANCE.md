@@ -20,7 +20,7 @@ requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
 passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
 objects. Cargo gets `-C target-cpu=x86-64-v3` for the same pass, retaining
 other flags from `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` in precedence
-order. ARM64 keeps its ordinary CPU settings. The historical DOOM
+order. Linux ARM64 uses the [shared Armv8.2-A and SHA3 target](../../docs/development.md) for both bridges and Rust dependencies. Darwin ARM64 uses compiler defaults. The historical DOOM
 comparison uses its original driver and compilation settings.
 
 New JSON records `optimization`, both bridge compiler commands under
@@ -540,6 +540,6 @@ Each of the 22 workloads runs eight fresh process pairs. The default runs
 first in odd rounds and second in even rounds, for 352 processes per host.
 Each window reports the candidate/default median ratio and paired wins.
 The workflow saves separate `pvm-checked` or `pvm-checked64` artifacts for x86-64-v3 and ARM64.
-ARM64 uses the native toolchains' default targets. To run on either Linux
+Linux ARM64 uses the same target as the ordinary benchmark. To run on either Linux
 host after setup, use `python3 verification/pvm/placement.py --mode checked`
 or `python3 verification/pvm/placement.py --mode checked64`.

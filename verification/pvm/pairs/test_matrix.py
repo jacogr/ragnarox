@@ -69,7 +69,7 @@ class MatrixTests(unittest.TestCase):
         sizes = {k: dict(handlers={}, object_text=1, linked_text=2) for k, _ in matrix.BRIDGES}
         data = dict(dispatch="musttail", revision="current", arch="aarch64", cpu="test", compiler="test", cargo="test",
                     rust="test", dirty=False, optimization="O3", schema=matrix.bench.SCHEMA,
-                    windows=matrix.bench.INDICES,
+                    windows=matrix.bench.INDICES, target=matrix.bench.target_info(matrix.bench.ARM_TARGET),
                     polkavm=matrix.POLKAVM, rustc_flags={"polkavm": "test"},
                     lock=matrix.linked.digest(matrix.bench.HERE / "reference/Cargo.lock"),
                     fixture=matrix.linked.digest(matrix.bench.FIXTURE), cases=cases, **series(cases),

@@ -16,8 +16,13 @@ class BenchmarkTests(unittest.TestCase):
         """Keep both compilers on the ordinary project target."""
         self.assertEqual(bench.targets("x86_64"),
                          (["-march=x86-64-v3", "-mtune=generic"], ["-C", "target-cpu=x86-64-v3"]))
-        self.assertEqual(bench.targets("aarch64"), ([], []))
-        self.assertEqual(bench.targets("arm64"), ([], []))
+        # Check both host spellings independently of the test runner.
+        for arch in ("arm64", "aarch64"):
+            self.assertEqual(bench.targets(arch, "Darwin"), ([], []))
+            self.assertEqual(bench.targets(arch, "Linux"),
+                             (["-march=armv8.2-a+sha3", "-mtune=generic"],
+                              ["-C", "target-cpu=generic", "-C",
+                               "target-feature=+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh"]))
         with self.assertRaises(ValueError):
             bench.targets("unknown")
 

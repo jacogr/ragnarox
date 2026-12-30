@@ -77,6 +77,7 @@ def stage(folder, arm, revision):
     (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
     here = folder / bench.HERE
     shutil.copytree(bench.HERE, here, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(bench.HERE.parent / "native_target.py", here.parent)
     # The frozen core exposes gas execution under the original qualified name.
     if arm == "baseline":
         # Only the frozen sources dispatch through a loop. Label their report
@@ -168,13 +169,13 @@ def diagnose(folder, data):
     """Count actual handler calls in a separate cold and first-reuse replay."""
     instrument(folder)
     here = folder / bench.HERE
-    target = data.get("target", {}).get("rust_cpu", "")
+    target = data.get("target", {}).get("march", "")
     env = dict(os.environ, PVM_FUSION=str(int(folder.name == "pairs")),
                XLLC=str(COMPILER), RX_BENCH_OPT="O3", RX_BENCH_ISA=target,
                CARGO_HOME=str(OUT / "cargo-home"), CARGO_TARGET_DIR=str(OUT / "target"))
     # Select the identical Rust ISA in the isolated diagnostic build.
     if target:
-        env["RUSTFLAGS"] = f"-C target-cpu={target}"
+        env["RUSTFLAGS"] = " ".join(bench.rust_flags(data["target"]))
     results = {}
     # Relink both drivers with counters in separate objects after timing.
     for stem, example in BRIDGES:
@@ -297,8 +298,8 @@ def validate(arms):
     expected_drivers = drivers(bench.HERE)
     keys = ("revision", "arch", "cpu", "os", "run_id", "attempt", "compiler", "cargo",
             "rust", "target", "lock", "polkavm", "fixture", "cases")
-    target = bench.target_info(bench.X86_TARGET) if first_pass["arch"] == "x86_64" else None
-    # Only x86-64 uses explicit ISA and tuning flags.
+    target = bench.target_info(bench.native_isa(first_pass["arch"], "Linux"))
+    # Both Linux runners require explicit target evidence.
     if first_pass.get("target") != target or first_pass["arch"] not in ("x86_64", "aarch64"):
         raise ValueError("unexpected architecture or ISA")
     # Check the immutable input even if all variants share the same wrong fixture.
@@ -379,7 +380,7 @@ def summary(arms):
     lines = [f"## Ragnaröx on {base['arch']}", "", base["cpu"], "",
              f"Baseline `{BASE}`, current and pairs `{current['revision']}`, PolkaVM `{POLKAVM}`.",
              f"{base['compiler']}, {clang}, O3. {base['cargo']}, {base['rust']}, locked release.", ""]
-    # Only the x86-64 reports carry explicit target metadata.
+    # Archived runs may lack target metadata.
     if "target" in base:
         lines.extend([bench.target_label(base["target"]), ""])
     lines.extend(["The historical baseline uses a shared loop. Only current and pairs isolate fusion with musttail dispatch.",

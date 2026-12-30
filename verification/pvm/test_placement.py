@@ -45,7 +45,7 @@ class PlacementTests(unittest.TestCase):
     def evidence(self, mode, arch="x86_64"):
         """Provide distinct builds and one checked address record per handler."""
         builds, rows = {}, {}
-        backend = ["-march=x86-64-v3", "-mtune=generic"] if arch == "x86_64" else []
+        isa, backend, rustflags = p.target(mode, arch)
         # Give each arm a distinct identity.
         for i, arm in enumerate(p.MODES[mode], 1):
             flags = ["-Dpvm_direct_next"] if arm == "direct-next" else []
@@ -98,8 +98,8 @@ class PlacementTests(unittest.TestCase):
                                   align16=jump + 5, align32=jump + 5,
                                   padding=dict(padded=[0, 32], align16=[5, 27], align32=[5, 27]))
         return dict(mode=mode, schema=bench.SCHEMA, windows=bench.INDICES, revision="test", cpu="test",
-                    arch=arch, os="Linux", isa=bench.X86_TARGET if backend else "",
-                    rustflags="-C target-cpu=x86-64-v3" if backend else "",
+                    arch=arch, os="Linux", isa=isa,
+                    rustflags=rustflags,
                     pvm_fusion=False, builds=builds, excluded=[] if mode in p.FULL else sorted(p.EXCLUDED),
                     addresses=dict(perf=rows, guest=rows), fixture=p.maps.digest(bench.FIXTURE),
                     fixtures=dict.fromkeys(guests.CASES, "a" * 64))
@@ -280,7 +280,7 @@ class PlacementTests(unittest.TestCase):
         if mode in p.CHECKED_MODES:
             self.assertIn(f"default → {arms[1]}", text)
             self.assertIn(f"16 and {arms[1][-2:]} bytes", text)
-            self.assertIn("aarch64" if arch == "aarch64" else "x86-64-v3", text)
+            self.assertIn(bench.ARM_TARGET if arch == "aarch64" else "x86-64-v3", text)
         elif mode == "entry":
             self.assertIn("82 verified entries per bridge", text)
             self.assertIn("entry32 → entry64", text)
