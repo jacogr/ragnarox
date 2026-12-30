@@ -1,0 +1,47 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, computereport and implied authorizer.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { %Blake2b256, @blake2b.256, @blake2b.init, @blake2b.update, @blake2b.finish }
+&import <rx-types:availability> { %Availability }
+&import <rx-types:report> { %WorkReport, @report.stage }
+&import <rx-work:compute> { %WorkRequest, %Computation }
+&import <rx-work:digests> { %WorkOutputs }
+
+; Serialize one execution paired with its computed availability.
+define ?%Bytes @work.assemble(&const %WorkRequest ~req, &const %Computation ~run,
+		&ref %WorkOutputs ~out, %Availability %spec, %Slice(i8) %space) {
+	; Reject an unrelated package or incomplete execution.
+	&if icmp ne i64 ~run/package/items/len, ~out/count { &ret(none) }
+	; The digest array has one slot per possible item.
+	&if icmp ugt i64 ~out/count, 16 { &ret(none) }
+	; Each declared export occupies one segment, including failed items.
+	&if icmp ne i64 ~out/exported, %spec/segments { &ret(none) }
+	~hash: [32 x i8]
+	@blake2b.256(~req/wire, ~hash)
+	%bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	; The availability specifier commits to the canonical package bytes.
+	&if !@str.equal(%spec/package/bytes, %bytes) { &ret(none) }
+	; Stream the raw code hash followed by the unframed configuration.
+	&if icmp ne i64 ~run/package/code/bytes/len, 32 { &ret(none) }
+	~state: %Blake2b256
+	@blake2b.init(~state)
+	@blake2b.update(~state, ~run/package/code/bytes)
+	@blake2b.update(~state, ~run/package/config)
+	~report: %WorkReport
+	~report/availability = %spec
+	~report/context = ~run/package/context
+	~report/core = ~req/core
+	~report/authorizer/bytes = @blake2b.finish(~state)
+	~report/gas = ~run/gas
+	~report/trace = ~run/trace
+	~report/lookup = ~req/lookup
+	~report/digests = @slice.from(&addr(~out/digests[0]), ~out/count)
+	~w: %Writer = @writer.from(%space)
+	; Apply the checked report codec, including aggregate limits.
+	&if !@report.stage(~w, ~req/config, ~report) { &ret(none) }
+	&ret @slice.from<&const i8>(%space/data, ~w/pos)
+}

@@ -58,3 +58,15 @@ Discard partial results on failure. A Refine guest error, oversized output
 or mismatched export count yields an item error with its gas charge and
 zero segments filling its declared span. Only successful outputs consume
 the remaining variable budget.
+
+## Assembling the canonical report
+
+Pass the original request, successful computation, retained outputs and
+matching availability specifier to `@work.assemble` in
+`<rx-work:assemble>`. Use the same execution for all four inputs. This
+serialization step checks the package hash and export count. It relies on
+the distribution step for the erasure and segment commitments.
+
+Provide a separate disposable byte buffer for the encoded report.
+The authorizer hash streams the code hash and configuration directly.
+The returned bytes borrow this buffer. Discard its contents on failure.
