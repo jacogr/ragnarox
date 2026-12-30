@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:view> { @observations.start, @observations.vote }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:evaluation> { %Evaluation, &AuditDecision::Pending, &AuditDecision::Valid, &AuditDecision::Invalid }
+&import <rx-audit:judgment> { @judgment.request, @judgment.accept, @judgment.sign }
+
+; External signer stub with independent Node Ed25519 fixtures for seed 01 x 32.
+define private i1 @sign(ptr %ctx, i64 %validator, %Bytes %message, &ref [64 x i8] ~data) {
+	&try icmp eq i64 %validator, 0
+	~sig: %Bytes
+	; Refuse any message except the two exact report preimages.
+	&if @str.equal(%message, &s"\6A\61\6D\5F\76\61\6C\69\64\09\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00") {
+		~sig = &s"\4B\DE\D3\A3\89\44\0A\C3\63\AE\A8\A9\E0\78\79\8A\47\6E\6F\99\76\2C\40\6D\33\BE\09\0C\2A\31\D1\97\6D\24\EA\4E\96\79\CF\CE\60\73\C6\77\72\81\EB\C9\A5\9F\76\EF\3E\4C\A2\D7\9E\02\E4\52\46\93\D5\07"
+	; The negative domain is two bytes longer.
+	} &else {
+		&try @str.equal(%message, &s"\6A\61\6D\5F\69\6E\76\61\6C\69\64\09\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
+		~sig = &s"\6E\50\B9\A0\A3\61\3B\DB\2A\24\41\8B\3C\6F\F8\CF\B2\F1\E6\23\81\C7\4D\8F\AF\C9\49\FA\32\4C\2D\B8\8D\D6\06\4B\7C\E2\83\2F\EC\0D\F5\1F\97\AA\0B\DA\8F\DE\CD\FD\2D\60\51\54\86\CF\29\EC\CA\AE\6B\03"
+	}
+	~i: i64 = 0
+	; Publish the fixture signature only in the caller's destination.
+	&while icmp ult i64 ~i, 64 {
+		~data[~i] = ~sig/data[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; An unavailable signer never authorizes a fallback statement.
+define private i1 @offline(ptr %ctx, i64 %validator, %Bytes %message, &ref [64 x i8] ~data) {
+	&ret false
+}
+
+&test "local judgment needs a matching conclusive evaluation and a verified signer" {
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~keys[0]/ed/bytes = &s"\8A\88\E3\DD\74\09\F1\95\FD\52\DB\2D\3C\BA\5D\72\CA\67\09\BF\1D\94\12\1B\F3\74\88\01\B4\0F\6F\5C"
+	~q: [2 x %Candidate] = zeroinitializer
+	~q[1]/present = true
+	~q[1]/hash[0] = 9
+	~block: %AuditBlock = zeroinitializer
+	~block/hash[31] = 7
+	~block/validators = @slice.from(&addr(~keys[0]), 6)
+	~block/reports = @slice.from(&addr(~q[0]), 2)
+	~votes: [2 x %Vote]
+	~view = @observations.start(~block, zeroinitializer, &(@slice.from(&addr(~votes[0]), 2)))
+	~msg: [43 x i8]
+	~sig: [64 x i8]
+	~result: %Evaluation = zeroinitializer
+	~result/core = 1
+	~result/block = ~block/hash
+	~result/report = ~q[1]/hash
+	~result/decision = &AuditDecision::Pending
+	&try(none) @judgment.request(~view, ~result, 1, 0, ~msg)
+	&try(none) @judgment.sign(~view, ~result, 1, 0, @sign, null, ~sig)
+	~result/decision = &AuditDecision::Valid
+	~result/block[31] = 8
+	&try(none) @judgment.request(~view, ~result, 1, 0, ~msg)
+	~result/block[31] = 7
+	~result/report[0] = 10
+	&try(none) @judgment.request(~view, ~result, 1, 0, ~msg)
+	~result/report[0] = 9
+	&try(none) @judgment.request(~view, ~result, 0, 0, ~msg)
+	&try(none) @judgment.request(~view, ~result, 1, 6, ~msg)
+	&try(none) @judgment.sign(~view, ~result, 1, 0, @offline, null, ~sig)
+	&try(none) @judgment.accept(~view, ~result, 1, 0, &s"\6E\50\B9\A0\A3\61\3B\DB\2A\24\41\8B\3C\6F\F8\CF\B2\F1\E6\23\81\C7\4D\8F\AF\C9\49\FA\32\4C\2D\B8\8D\D6\06\4B\7C\E2\83\2F\EC\0D\F5\1F\97\AA\0B\DA\8F\DE\CD\FD\2D\60\51\54\86\CF\29\EC\CA\AE\6B\03")
+	&try icmp eq i64 ~view/voted, 0
+	~view/votes/len = 0
+	&try(none) @judgment.request(~view, ~result, 1, 0, ~msg)
+	~view/votes/len = 1
+	%yes = &try @judgment.sign(~view, ~result, 1, 0, @sign, null, ~sig)
+	&try %yes/valid
+	%again = &try @judgment.accept(~view, ~result, 1, 0, %yes/signature)
+	&try %again/valid
+	&try icmp eq i64 ~view/voted, 1
+	; Keep both signed outcomes as peer evidence, but do not solicit a conflict locally.
+	~result/decision = &AuditDecision::Invalid
+	&try(none) @judgment.request(~view, ~result, 1, 0, ~msg)
+	~other: [1 x %Vote]
+	~separate = @observations.start(~block, zeroinitializer, &(@slice.from(&addr(~other[0]), 1)))
+	~negative: [64 x i8]
+	%no = &try @judgment.sign(~separate, ~result, 1, 0, @sign, null, ~negative)
+	&try !%no/valid
+	~view/votes/len = 2
+	&try @observations.vote(~view, %no)
+	&try icmp eq i64 ~view/voted, 2
+}

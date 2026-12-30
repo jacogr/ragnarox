@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex eq:judgments. Only a conclusive
+; evaluation of this block and report may produce a local signing request.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-audit:evaluation> { %Evaluation, @evaluation.verdict }
+&import <rx-audit:announce> { %Statement }
+&import <rx-audit:view> { %Observations, @observations.vote }
+&import <rx-audit:vote> { %Vote, @vote.statement }
+
+; Permit a retry with the same outcome, never solicit a contradictory vote.
+define private ?i1 @decision(&const %Observations ~view, &const %Evaluation ~result, i64 %core, i64 %validator) {
+	%valid = &try @evaluation.verdict(~result, ~view/block, %core)
+	; The local validator must belong to this block's electorate.
+	&if icmp uge i64 %validator, ~view/block/validators/len { &ret(none) }
+	~known: i1 = false
+	~i: i64 = 0
+	; Refuse a local signing request if the other sign is already known.
+	&while icmp ult i64 ~i, ~view/voted {
+		%vote = ~view/votes/data[~i]
+		%ours = icmp eq i64 %vote/validator, %validator
+		%same = icmp eq i64 %vote/core, %core
+		; Other judges and unrelated reports cannot constrain this decision.
+		&if and i1 %ours, %same {
+			; Preserve the old signature even if later evaluation disagrees.
+			&if icmp ne i1 %vote/valid, %valid { &ret(none) }
+			~known = true
+		}
+		~i = add i64 ~i, 1
+	}
+	; A first signature needs a free observation slot. Same-sign retries do not.
+	&if !~known {
+		; Avoid invoking a signer when the returned vote cannot be retained.
+		&if icmp uge i64 ~view/voted, ~view/votes/len { &ret(none) }
+	}
+	&ret %valid
+}
+
+; The caller passes the registered key and borrowed message to its signer.
+define ?%Statement @judgment.request(&const %Observations ~view, &const %Evaluation ~result,
+		i64 %core, i64 %validator, &ref [43 x i8] ~data) {
+	%valid = &try @decision(~view, ~result, %core, %validator)
+	&ret &try @vote.statement(~view/block, %core, %validator, %valid, ~data)
+}
+
+; Recheck the evaluation binding and signer response before publication.
+; The signature remains borrowed for the lifetime of the observations.
+define ?%Vote @judgment.accept(&ref %Observations ~view, &const %Evaluation ~result,
+		i64 %core, i64 %validator, %Bytes %signature) {
+	~vote: %Vote
+	~vote/valid = &try @decision(~view, ~result, %core, %validator)
+	~vote/core = %core
+	~vote/validator = %validator
+	~vote/signature = %signature
+	; A bad signature or unavailable storage cannot create a new judgment.
+	&if !@observations.vote(~view, ~vote) { &ret(none) }
+	&ret ~vote
+}
+
+%JudgmentSigner = &alias ptr(i1 (ptr, i64, %Bytes, &ref [64 x i8]))
+
+; Synchronous adapter for an external signer with the guarantee callback
+; shape. On failure discard the signature buffer and leave observations intact.
+define ?%Vote @judgment.sign(&ref %Observations ~view, &const %Evaluation ~result, i64 %core,
+		i64 %validator, %JudgmentSigner %sign, ptr %ctx, &ref [64 x i8] ~signature) {
+	~data: [43 x i8]
+	%request = &try @judgment.request(~view, ~result, %core, %validator, ~data)
+	; An unavailable signer yields no statement of either sign.
+	&if !%sign(%ctx, %validator, %request/message, ~signature) { &ret(none) }
+	%bytes = @slice.from<&const i8>(&addr(~signature[0]), 64)
+	&ret &try @judgment.accept(~view, ~result, %core, %validator, %bytes)
+}
