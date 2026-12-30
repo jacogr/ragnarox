@@ -138,3 +138,61 @@ define ?%Bytes @erasure.encode(&const %ErasureField ~f, i64 %v, %Bytes %data, %S
 	}
 	&ret %result
 }
+
+; Each index is a validator number, before inserting the implicit zero points.
+%IndexedChunk = &struct { index: i64, data: %Bytes }
+
+; Recover exactly d authenticated chunks. The caller verifies membership
+; proofs and selects the threshold subset before interpolation.
+define ?%Bytes @erasure.recover(&const %ErasureField ~f, i64 %v,
+		%Slice(&const %IndexedChunk) %chunks, %Slice(i8) %out) {
+	%d = &try @erasure.originals(%v)
+	; The code defines recovery on a threshold set, never a partial set.
+	&if icmp ne i64 %chunks/len, %d { &ret(none) }
+	%width = %chunks/data[0]/data/len
+	; Every column consists of complete field words.
+	&if icmp ne i64 &(urem i64 %width, 2), 0 { &ret(none) }
+	; Require space for all originals without wrapping the product.
+	&if icmp ugt i64 %width, &(udiv i64 %out/len, %d) { &ret(none) }
+	~plan: %ErasurePlan
+	~plan/d = %d
+	~plan/n = @erasure.padded(%d)
+	~positions: [1023 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Validate even empty chunks before publishing or writing anything.
+	&while icmp ult i64 ~i, %d {
+		%chunk = %chunks/data[~i]
+		%index = %chunk/index
+		; Only validator indices may address the position table.
+		&if icmp uge i64 %index, %v { &ret(none) }
+		; One-based positions distinguish slot zero from absence.
+		&if icmp ne i64 ~positions[%index], 0 { &ret(none) }
+		; Unequal columns would mix different polynomials.
+		&if icmp ne i64 %chunk/data/len, %width { &ret(none) }
+		~positions[%index] = add i64 ~i, 1
+		~plan/chunks[~i] = %chunk/data
+		%gap = sub i64 ~plan/n, %d
+		~plan/points[~i] = select i1 &(icmp ult i64 %index, %d), i64 %index, i64 &(add i64 %index, %gap)
+		~i = add i64 ~i, 1
+	}
+	%result = @slice.from<&const i8>(%out/data, &(mul i64 %width, %d))
+	; An empty column needs no backing storage.
+	&if icmp eq i64 %width, 0 { &ret %result }
+	@erasure.prepare(~f, ~plan)
+	~i = 0
+	; Restore validator order regardless of the incoming subset order.
+	&while icmp ult i64 ~i, %d {
+		%start = mul i64 ~i, %width
+		%slot = ~positions[~i]
+		; Only missing originals require polynomial evaluation.
+		&if icmp eq i64 %slot, 0 {
+			@erasure.evaluate(~f, ~plan, ~i, &addr(%out/data[%start]), %width)
+		; A known sample is already the desired original.
+		} &else {
+			%known = sub i64 %slot, 1
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(%out/data[%start]), ptr ~plan/chunks[%known]/data, i64 %width, i1 false)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret %result
+}

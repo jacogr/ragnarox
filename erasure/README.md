@@ -64,3 +64,32 @@ digests over the entire output.
 | 6 | 3 | 1368 | `11c46d6d3781c9ec25fcb57d3858f0092590aec993558ff02ae7a83930d15d32` |
 | 1020 | 228 | 18 | `33ef3525b5d42b3b961181b539558ed271558b8730c1d288f41fbe145fa20be2` |
 | 1023 | 342 | 12 | `e00dc3831f05df9fd2e49f70a33db470172f36d48d6f971355f9cfaf51378d9d` |
+
+## Indexed recovery
+
+`@erasure.recover(field, v, chunks, out)` from [shards](shards.xlls)
+implements `eq:erasurecodinginv`. Supply exactly d distinct
+`%IndexedChunk` entries in any order. Each entry contains an unsigned
+validator index below v and a borrowed byte view. Select and authenticate
+the threshold subset before calling. The codec alone cannot detect
+tampering with a correctly sized payload.
+
+Provide d times the common even chunk width in disjoint writable storage.
+Keep all input descriptors, bytes and tables immutable during recovery.
+Invalid counts, repeated or out-of-range indices, mismatched widths,
+partial pairs and short storage return `none` before writing. Empty chunks
+still require a complete threshold set. The result borrows just the
+reconstructed prefix of the output. In addition to the local plan, recovery
+uses an 8,184-byte position table.
+
+The supplied validator indices select interpolation points, skipping the
+same implicit zeros as encoding. Reinsert those zeros to complete the
+domain. Copy known originals and evaluate missing ones at their original
+indices. This restores the original blob including any caller padding.
+
+Run the [recovery cases](../tests/erasure/recover.xlls) at both levels.
+
+```sh
+tools/native-xllc test tests/erasure/recover.xlls -O0
+tools/native-xllc test tests/erasure/recover.xlls -O3
+```
