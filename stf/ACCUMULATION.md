@@ -145,7 +145,8 @@ a working journal, read-only jobs and an initially empty reply. Execute
 all jobs from the same round state and merge selected effects into the
 working journal. Return `ok`, one actual gas value per job in job order
 and the surviving transfers in service and emission order. Gas must
-include transfer charges. Supply a terminating, metered executor.
+include transfer charges. The scheduler rejects created transfer gas
+above the total spent in that round. Supply a terminating, metered executor.
 The callback must never invalidate a prefix retained by the caller.
 Report a local failure by leaving `ok` false. Stage other effects in
 disposable context until the complete schedule succeeds.
