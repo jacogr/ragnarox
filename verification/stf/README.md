@@ -103,3 +103,20 @@ and removes this synthetic suffix. These cases cover only validators.
 
 Preflight on merged master `8f64032` matched all four tiny and four full
 pairs, including the full-profile resize.
+
+## Tiny statistics inputs
+
+```sh
+tools/native-xllc test verification/stf/statisticsinputs_test.xlls -O0
+tools/native-xllc test verification/stf/statisticsinputs_test.xlls -O3
+```
+
+The [input adapter](statisticsinputs.xlls) assumes admitted signed blocks
+and verdicts. It resolves credentials in the current or preceding
+four-slot rotation. Only a rotation crossing a twelve-slot epoch uses
+archived keys. It rejects filtered signers. Signer counts include repeated
+occurrences before membership checks. Each assured prior assignment must
+survive judgments. A matching bad or wonky verdict clears it. Newly
+available reports require votes from strictly more than two thirds of
+the prior validators. Synthetic tests exercise the tie, cleared and
+missing assignments and both rotation cases without trace dependencies.

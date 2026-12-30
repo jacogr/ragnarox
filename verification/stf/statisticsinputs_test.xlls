@@ -1,0 +1,102 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:block> { %Block }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:report> { %WorkReport, @report.wire.read }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import "statisticsinputs.xlls" { @trace.reporters, @trace.available }
+
+&test "previous rotation switches keys only across an epoch and rejects filtered signers" {
+	~active: [6 x %ValidatorKey] = zeroinitializer
+	~prior: [6 x %ValidatorKey] = zeroinitializer
+	~bytes: [64 x i8] = zeroinitializer
+	~bytes[0] = 1
+	~bytes[32] = 2
+	~active[1]/ed/bytes = @slice.from<&const i8>(&addr(~bytes[0]), 32)
+	~prior[1]/ed/bytes = @slice.from<&const i8>(&addr(~bytes[32]), 32)
+	~g: [1 x %Guarantee] = zeroinitializer
+	~g[0]/count = 1
+	~g[0]/credentials[0]/validator = 1
+	~g[0]/slot/value = 11
+	~block: %Block = zeroinitializer
+	~block/header/unsigned/slot/value = 12
+	~block/extrinsic/guarantees = @slice.from(&addr(~g[0]), 1)
+	~out: [1 x %Ed25519Key]
+	~old: i64 = 0
+	~empty: %Bytes = zeroinitializer
+	%a = @slice.from(&addr(~active[0]), 6)
+	%b = @slice.from(&addr(~prior[0]), 6)
+	%dst = @slice.from(&addr(~out[0]), 1)
+	%before = &try @trace.reporters(~block, %a, %b, ~empty, %dst, ~old)
+	&try icmp eq i64 ~old, 1
+	&try icmp eq i8 %before/data[0]/bytes/data[0], 2
+	&try(none) @trace.reporters(~block, %a, %b, ~prior[1]/ed/bytes, %dst, ~old)
+	~block/header/unsigned/slot/value = 16
+	&try(none) @trace.reporters(~block, %a, %b, ~empty, %dst, ~old)
+	~g[0]/slot/value = 15
+	%after = &try @trace.reporters(~block, %a, %b, ~empty, %dst, ~old)
+	&try icmp eq i64 ~old, 0
+	&try icmp eq i8 %after/data[0]/bytes/data[0], 1
+}
+
+&test "four of six is insufficient and judgment invalidation precedes availability" {
+	~raw: [393 x i8] = zeroinitializer
+	~raw[68] = 6
+	~raw[309] = 1
+	%wire = @slice.from<&const i8>(&addr(~raw[0]), 393)
+	~r: %Reader = @reader.from(%wire)
+	~digests: [1 x %WorkDigest]
+	%report = &try @report.wire.read(~r, @config.tiny(), @slice.from(&addr(~digests[0]), 1))
+	~prior: [2 x %Assignment] = zeroinitializer
+	~prior[0]/guarantee/report = %report
+	~assurances: [5 x %Assurance] = zeroinitializer
+	~bits: [1 x i8] = zeroinitializer
+	~bits[0] = 1
+	~i: i64 = 0
+	; Assign distinct validators to votes on the first core.
+	&while icmp ult i64 ~i, 5 {
+		~assurances[~i]/validator = ~i
+		~assurances[~i]/available/bytes = @slice.from<&const i8>(&addr(~bits[0]), 1)
+		~assurances[~i]/available/len = 2
+		~i = add i64 ~i, 1
+	}
+	~block: %Block = zeroinitializer
+	~block/extrinsic/assurances = @slice.from(&addr(~assurances[0]), 4)
+	~out: [2 x %WorkReport]
+	~scratch: [393 x i8]
+	%src = @slice.from(&addr(~prior[0]), 2)
+	%dst = @slice.from(&addr(~out[0]), 2)
+	%tmp = @slice.from(&addr(~scratch[0]), 393)
+	&try(none) @trace.available(~block, %src, 6, %dst, %tmp)
+	~prior[0]/present = true
+	%tie = &try @trace.available(~block, %src, 6, %dst, %tmp)
+	&try icmp eq i64 %tie/len, 0
+	~block/extrinsic/assurances/len = 5
+	%quorum = &try @trace.available(~block, %src, 6, %dst, %tmp)
+	&try icmp eq i64 %quorum/len, 1
+	~hash: [32 x i8]
+	@blake2b.256(%wire, ~hash)
+	~votes: [335 x i8] = zeroinitializer
+	~v: [1 x %Verdict] = zeroinitializer
+	~v[0]/target/bytes = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~v[0]/votes = @slice.from<&const i8>(&addr(~votes[0]), 335)
+	~block/extrinsic/disputes/verdicts = @slice.from(&addr(~v[0]), 1)
+	&try(none) @trace.available(~block, %src, 6, %dst, %tmp)
+	~votes[0] = 1
+	~votes[67] = 1
+	&try(none) @trace.available(~block, %src, 6, %dst, %tmp)
+	~votes[134] = 1
+	~votes[201] = 1
+	~votes[268] = 1
+	%good = &try @trace.available(~block, %src, 6, %dst, %tmp)
+	&try icmp eq i64 %good/len, 1
+}
