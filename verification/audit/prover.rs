@@ -10,6 +10,7 @@ fn validator(index: u32) -> Secret {
     // Preserve the six original Tiny seeds in the Full profile.
     let seed = if index < 6 {
         vec![(index + 1) as u8; 32]
+    // Repeated LE32 retains distinct Full indices beyond 255.
     } else {
         (index + 1).to_le_bytes().repeat(8)
     };
