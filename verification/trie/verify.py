@@ -98,14 +98,17 @@ def array(pairs):
     return (Entry * len(pairs))(*(Entry((c.c_uint8 * 31).from_buffer_copy(k), v, len(v)) for k, v in pairs))
 
 
-def build_library(out, source, imports):
+def build_library(out, source, imports, *, level="-O3"):
     """Build a local verification bridge with the repository toolchain."""
+    # Only the two repository test configurations are supported here.
+    if level not in ("-O0", "-O3"):
+        raise ValueError("unsupported optimization level")
     obj = out / "bridge.o"
     library = out / "bridge.so"
     subprocess.run([ROOT / "tools/native-xllc", "build", source, *imports,
                     "-I", "rx-trie=trie", "-I", "rx-hash=lib/hash", "-I", "lib=vendor/xllc-lib/lib",
                     "-I", "llvm=vendor/xllc-bindings/bindings/llvm", "--clang-arg=-fPIC",
-                    "-O3", "--emit=obj", "-o", obj], cwd=ROOT, check=True)
+                    level, "--emit=obj", "-o", obj], cwd=ROOT, check=True)
     clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
     mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
     subprocess.run([clang, mode, obj, "-o", library], check=True)
