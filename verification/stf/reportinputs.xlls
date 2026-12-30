@@ -1,0 +1,96 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Tiny signed replay. All descriptors below live through admission.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-codecs:bytes> { @bytes.read.fixed }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-types:primitive> { @service.read }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:header> { %Header, @header.read }
+&import <rx-types:block> { %Block }
+&import <rx-types:statework> { %Assignment, %Ready, %ReadySlot, @state.ready.read }
+&import <rx-types:statecontrol> { @state.accumulated.read }
+&import <rx-types:statehistory> { %RecentBlock, @state.history.read }
+&import <rx-types:stateauth> { %AuthPool, @state.pools.read }
+&import <rx-types:stateaccount> { @state.account.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-stf:history> { @history.correct }
+&import <rx-stf:reportrotation> { %ReportEpoch }
+&import <rx-stf:reportcontext> { %ReportContext, %ReportAncestor, %ReportAccount, @reports.ancestor }
+&import <rx-stf:reports> { %ReportResult, @reports.apply }
+
+; Walk newest first, starting with the signed block as the immediate child.
+define private ?%Slice(%ReportAncestor) @ancestry(%Header %head, %Bytes %archive, %Slice(%ReportAncestor) %slots) {
+	~r: %Reader = @reader.from(%archive)
+	~child: %Header = %head
+	~n: i64 = 0
+	; Every retained header must match the next child, including genesis.
+	&while icmp ult i64 ~r/pos, %archive/len {
+		; One slot can hold at most one ancestor.
+		&if icmp uge i64 ~n, %slots/len { &ret(none) }
+		%size = &try @fixed.read(~r, 4)
+		%wire = &try @bytes.read.fixed(~r, %size)
+		%slots/data[~n] = &try @reports.ancestor(@config.tiny(), %wire, ~child)
+		~header: %Reader = @reader.from(%wire)
+		~child = &try @header.read(~header, @config.tiny())
+		~n = add i64 ~n, 1
+	}
+	; Every numbered step has at least a parent.
+	&if icmp eq i64 ~n, 0 { &ret(none) }
+	&ret &try @slice.sub(%slots, 0, ~n)
+}
+
+; Inputs are C(1), C(3), C(14), C(15), projected prior service accounts
+; and the authenticated header archive. No posterior chapter is supplied.
+define ?%ReportResult @trace.admit(%Block %block, %ReportEpoch %epoch, %Bytes %offenders,
+		%Slice(%Assignment) %prior, %Slice(%Assignment) %free, ptr(&const %Bytes) %src,
+		%Slice(i8) %scratch, %ReportResult %slots) {
+	%cfg = @config.tiny()
+	~state: %ReportContext = zeroinitializer
+	~state/prior = %prior
+	~state/horizon = 24
+	~pools: [2 x %AuthPool]
+	~r: %Reader = @reader.from(%src[0])
+	~state/pools = &try @state.pools.read(~r, %cfg, @slice.from(&addr(~pools[0]), 2))
+	; C(1) must contain only the two actual pools.
+	&if !@reader.empty(~r) { &ret(none) }
+	~recent: [8 x %RecentBlock]
+	~corrected: [8 x %RecentBlock]
+	~peaks: [64 x %Peak]
+	~r = @reader.from(%src[1])
+	%history = &try @state.history.read(~r, %cfg, @slice.from(&addr(~recent[0]), 8), @slice.from(&addr(~peaks[0]), 64))
+	; Bind all of C(3) before correcting the newest parent state.
+	&if !@reader.empty(~r) { &ret(none) }
+	~state/history = &try @history.correct(%history, %block/header/unsigned/state, @slice.from(&addr(~corrected[0]), 8))
+	~ready: [12 x %ReadySlot]
+	~records: [24 x %Ready]
+	~digests: [384 x %WorkDigest]
+	~r = @reader.from(%src[2])
+	~state/ready = &try @state.ready.read(~r, %cfg, @slice.from(&addr(~ready[0]), 12),
+		@slice.from(&addr(~records[0]), 24), @slice.from(&addr(~digests[0]), 384))
+	; Require every ready queue to consume its complete encoding.
+	&if !@reader.empty(~r) { &ret(none) }
+	~done: [12 x %Bytes]
+	~r = @reader.from(%src[3])
+	~state/accumulated = &try @state.accumulated.read(~r, %cfg, @slice.from(&addr(~done[0]), 12))
+	; Do not treat unknown trailing sets as empty.
+	&if !@reader.empty(~r) { &ret(none) }
+	~accounts: [512 x %ReportAccount]
+	~r = @reader.from(%src[4])
+	~n: i64 = 0
+	; Reconstruct prior service metadata in increasing service order.
+	&while icmp ult i64 ~r/pos, %src[4]/len {
+		; Fail on excess input before indexing the verification buffer.
+		&if icmp uge i64 ~n, 512 { &ret(none) }
+		~accounts[~n]/id = &try @service.read(~r)
+		~accounts[~n]/account = &try @state.account.read(~r)
+		~n = add i64 ~n, 1
+	}
+	~state/accounts = @slice.from(&addr(~accounts[0]), ~n)
+	~links: [24 x %ReportAncestor]
+	~state/retained = &try @ancestry(%block/header, %src[5], @slice.from(&addr(~links[0]), 24))
+	&ret &try @reports.apply(%cfg, %epoch, %offenders, ~state, %free, %block/extrinsic/guarantees, %scratch, %slots)
+}
