@@ -1,0 +1,163 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put, @services.account, @services.storage }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-stf:accstate> { %AccRequest, %AccScratch }
+&import <rx-stf:accumulate> { @accumulate.run }
+
+; Install a service with its code preimage and execute one standard guest.
+define private i1 @exercise(%Bytes %code, i64 %gas, %Bytes %expected, i64 %expectedGas, i64 %changes, i1 %local) {
+	~req: %AccRequest = zeroinitializer
+	~req/config = @config.tiny()
+	~req/entropy/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~req/gas = %gas
+	~digest: [32 x i8]
+	@blake2b.256(%code, ~digest)
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~prior: [2 x %StateEntry]
+	&try @state.preimage(~req/id, ~hash, %code, ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~tag: [5 x i8]
+	&try @state.request(~req/id, ~hash, &(trunc i64 %code/len to i32), ~times, @slice.from(&addr(~tag[0]), 5), ~prior[1])
+	~log: [3 x %ServiceChange]
+	~buf: [211 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 3), @slice.from(&addr(~buf[0]), 211))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code = ~hash
+	~a/balance = 146
+	&try @services.put(~view, ~req/id, ~a)
+	~scratch: %AccScratch = zeroinitializer
+	~pages: [2 x %Page]
+	~scratch/pages = @slice.from(&addr(~pages[0]), 2)
+	~bytes: [123 x i8]
+	~scratch/bytes = @slice.from(&addr(~bytes[0]), 123)
+	~ids: [1 x %ServiceId]
+	~scratch/modified = @slice.from(&addr(~ids[0]), 1)
+	~key: [1 x i8]
+	~value: [1 x i8]
+	~work: [5 x i8]
+	~scratch/storage/key = @slice.from(&addr(~key[0]), 1)
+	~scratch/storage/value = @slice.from(&addr(~value[0]), 1)
+	~scratch/storage/work = @slice.from(&addr(~work[0]), 5)
+	; A second read needs more key scratch than the first write.
+	&if %local {
+		; Any guest result would wrongly publish the tentative journal.
+		&if %unexpected = @accumulate.run(~req, ~view, ~scratch) {
+			&ret false
+		; Even a checkpointed write must be discarded on a local error.
+		} &else %error {
+			&try icmp eq i8 %error, &HostError::Resources
+			&ret icmp eq i64 ~view/count, 1
+		}
+	}
+	%out = &try(success) @accumulate.run(~req, ~view, ~scratch)
+	&try @str.equal(%out/yield, %expected)
+	&try icmp eq i64 %out/modified/len, %changes
+	%storage = &try(success) @services.storage(~view, ~req/id, &s"a", ~scratch/storage/work)
+	&try icmp eq i1 %storage/present, &(icmp ne i64 %changes, 0)
+	; A retained write owns its stored value.
+	&if %storage/present { &try @str.equal(%storage/value, &s"a") }
+	; A maximal expected value asks only for a nonzero partial charge.
+	&if icmp eq i64 %expectedGas, -1 {
+		&try icmp ugt i64 %out/used, 0
+		&ret icmp ult i64 %out/used, %gas
+	}
+	&ret icmp eq i64 %out/used, %expectedGas
+}
+&test "explicit 32-byte output overrides yield" {
+	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\33\07\20\00\01\33\08\20\32\00\3F\14\12"
+	&try @exercise(~code, 1000, &s"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", -1, 0, false)
+}
+
+&test "a 33-byte output retains the regular yield" {
+	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\33\07\00\00\01\33\08\21\32\00\3F\14\12"
+	&try @exercise(~code, 1000, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, 0, false)
+}
+
+&test "panic rolls back to checkpoint after a second yield" {
+	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\1C\00\00\00\00\00\16\00\00\00\00\00\33\07\00\00\01\0A\1B\0A\13\33\07\20\00\01\0A\1B\00\3F\54\28"
+	&try @exercise(~code, 1000, &s"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, 0, false)
+}
+
+&test "an uncheckpointed yield is lost on trap" {
+	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\12\00\00\00\00\00\0D\00\00\00\00\00\33\07\00\00\01\0A\1B\00\3F\14"
+	&try @exercise(~code, 1000, &s"", -1, 0, false)
+}
+
+&test "gas exhaustion selects the initial checkpoint" {
+	; Five trap bytes precede the entry at PC 5. Read-only data holds two hashes.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\13\00\00\00\00\00\0E\00\00\00\00\00\33\07\00\00\01\0A\1B\32\00\3F\14"
+	&try @exercise(~code, 150, &s"", 150, 0, false)
+}
+
+&test "missing code retains both transfer credits and missing accounts remain absent" {
+	~req: %AccRequest = zeroinitializer
+	~ts: [2 x %Transfer] = zeroinitializer
+	~ts[0]/amount = 5
+	~ts[1]/supervisor = true
+	~ts[1]/amount = 7
+	~req/inputs/transfers = @slice.from<&const %Transfer>(&addr(~ts[0]), 2)
+	~log: [2 x %ServiceChange]
+	~buf: [210 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 2), @slice.from(&addr(~buf[0]), 210))
+	~scratch: %AccScratch = zeroinitializer
+	%missing = &try @accumulate.run(~req, ~view, ~scratch)
+	&try icmp eq i64 %missing/used, 0
+	&try icmp eq i64 %missing/modified/len, 0
+	&try icmp eq i64 ~view/count, 0
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~view, ~req/id, ~a)
+	&try(failure = &HostError::Resources) @accumulate.run(~req, ~view, ~scratch)
+	&try icmp eq i64 ~view/count, 1
+	~ids: [1 x %ServiceId]
+	~scratch/modified = @slice.from(&addr(~ids[0]), 1)
+	%out = &try @accumulate.run(~req, ~view, ~scratch)
+	&try icmp eq i64 %out/used, 0
+	&try icmp eq i64 %out/yield/len, 0
+	&try icmp eq i64 %out/modified/len, 1
+	%after = &try @services.account(~view, ~req/id)
+	&try icmp eq i64 %after/value/balance, 5
+	&try icmp eq i64 %after/value/supervisorBalance, 7
+}
+
+&test "trap discards a storage write" {
+	; Write one byte at key a before the final host calls and trap.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\22\00\00\00\00\00\1B\00\00\00\00\00\33\07\FF\33\08\00\00\01\33\09\01\33\0A\01\00\01\33\0B\01\0A\05\00\3F\21\21\05"
+	&try @exercise(~code, 10000, &s"", -1, 0, false)
+}
+
+&test "checkpoint retains a storage write before trap" {
+	; Write one byte at key a before the final host calls and trap.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\24\00\00\00\00\00\1D\00\00\00\00\00\33\07\FF\33\08\00\00\01\33\09\01\33\0A\01\00\01\33\0B\01\0A\05\0A\13\00\3F\21\21\15"
+	&try @exercise(~code, 10000, &s"", -1, 1, false)
+}
+
+&test "local refusal discards even checkpointed storage" {
+	; Write one byte at key a before the final host calls and trap.
+	~code: %Bytes = &s"\00\40\00\00\00\00\00\00\00\00\00\00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\2D\00\00\00\00\00\25\00\00\00\00\00\33\07\FF\33\08\00\00\01\33\09\01\33\0A\01\00\01\33\0B\01\0A\05\0A\13\33\07\FF\33\09\02\0A\04\00\3F\21\21\95\14"
+	&try @exercise(~code, 10000, &s"", -1, 0, true)
+}
+
+&test "unpaid entry block preserves gas while an exactly funded return consumes it" {
+	; Five traps then jump_ind r0 at byte five.
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\0B\00\00\00\00\00\07\00\00\00\00\00\32\00\3F"
+	&try @exercise(~code, 21, &s"", 0, 0, false)
+	&try @exercise(~code, 22, &s"", 22, 0, false)
+}

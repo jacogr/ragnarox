@@ -1,0 +1,104 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, implications and accinvocation.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:primitive> { %Hash, %ServiceId, %TimeSlot }
+&import <rx-types:config> { %Config }
+&import <rx-types:accinput> { %Transfer, %AccInputs }
+&import <rx-types:statecontrol> { %Privileges }
+&import <rx-types:stateauth> { %AuthQueues }
+&import <rx-stf:services> { %Services, %ServiceMark, @services.mark, @services.restore }
+&import <rx-stf:hostread> { %HostError, &HostError::State }
+&import <rx-stf:hostwrite> { %Modified, %StorageScratch }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { @calls.charge }
+&import <rx-pvm:heap> { %Heap }
+&import <rx-pvm:fetch> { %Fetch }
+
+%AccControl = &struct { privileges: %Privileges, queues: %AuthQueues, staging: %Bytes }
+%AccRequest = &struct {
+	config: %Config, slot: %TimeSlot, id: %ServiceId, gas: i64,
+	entropy: %Hash, inputs: %AccInputs, control: %AccControl
+}
+%Provision = &struct { service: %ServiceId, data: %Bytes }
+%AccResult = &struct {
+	control: %AccControl, modified: %Slice(&const %ServiceId),
+	transfers: %Slice(&const %Transfer), provisions: %Slice(&const %Provision),
+	yield: %Bytes, used: i64
+}
+%AccScratch = &struct {
+	pages: %Slice(%Page), bytes: %Slice(i8), entries: %Slice(%Bytes),
+	storage: %StorageScratch, modified: %Slice(%ServiceId), output: [32 x i8]
+}
+
+; Keep the yield by value. Append-only lists can share checkpoint prefixes.
+%Effects = &struct {
+	control: %AccControl, modified: %Modified, next: %ServiceId,
+	yielded: i1, hash: [32 x i8]
+}
+%AccState = &struct {
+	id: %ServiceId, services: %Services, current: %Effects, saved: %Effects, mark: %ServiceMark,
+	storage: %StorageScratch, heap: %Heap, fetch: %Fetch, failed: i1, error: %HostError
+}
+
+; The exceptional context is also initialized this way before the first block.
+define void @acc.save(&ref %AccState ~state) {
+	~state/saved = ~state/current
+	~state/mark = @services.mark(~state/services)
+	&ret
+}
+
+; Checkpoint publishes the remaining gas and replaces the exceptional snapshot.
+define %Reply @acc.checkpoint(&ref %AccState ~state, &ref i64 ~gas, &ref i64 ~r7) {
+	; An unpaid checkpoint preserves the previous snapshot.
+	&if !@calls.charge(~gas, 103) { &ret &Reply::OutOfGas }
+	@acc.save(~state)
+	~r7 = ~gas
+	&ret &Reply::Continue
+}
+
+; Yield replaces only the regular hash. Capture preflights the entire range.
+define %Reply @acc.yield(&ref %AccState ~state, &ref i64 ~gas, &ref i64 ~r7, &const %Memory ~ram) {
+	; Charge before touching guest memory.
+	&if !@calls.charge(~gas, 98) { &ret &Reply::OutOfGas }
+	%dst = @slice.from(&addr(~state/current/hash[0]), 32)
+	; The destination has exactly the required capacity.
+	&if %n = @memory.capture(~ram, ~r7, 32, %dst) {
+		; Zero indicates an unreadable interval.
+		&if icmp ne i64 %n, 32 { &ret &Reply::Panic }
+		~state/current/yielded = true
+		~r7 = 0
+		&ret &Reply::Continue
+	}
+	unreachable
+}
+
+; Collapse without rolling back consumed gas. An explicit 32-byte halt
+; result already occupies scratch.output and overrides a regular yield.
+define !(%HostError)%AccResult @acc.finish(&ref %AccState ~state, &ref %AccScratch ~scratch,
+		i64 %used, i1 %exceptional, i1 %explicit) {
+	; Restore the saved live prefix before returning any views.
+	&if %exceptional {
+		; Only a broken journal invariant can invalidate our saved mark.
+		&if !@services.restore(~state/services, ~state/mark) { &ret(failure) &HostError::State }
+		~state/current = ~state/saved
+	}
+	~out: %AccResult = zeroinitializer
+	~out/used = %used
+	~out/control = ~state/current/control
+	~out/modified = @slice.from<&const %ServiceId>(~state/current/modified/ids/data, ~state/current/modified/count)
+	; Exceptional outcomes never select the machine output.
+	&if and i1 %explicit, &(xor i1 %exceptional, true) {
+		~out/yield = @slice.from<&const i8>(&addr(~scratch/output[0]), 32)
+	; An absent explicit result falls back to the selected context's yield.
+	} &else {
+		; Copy the selected hash out of the stack-local state.
+		&if ~state/current/yielded {
+			~scratch/output = ~state/current/hash
+			~out/yield = @slice.from<&const i8>(&addr(~scratch/output[0]), 32)
+		}
+	}
+	&ret ~out
+}

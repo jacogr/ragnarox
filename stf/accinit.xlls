@@ -1,0 +1,85 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, accinvocation and newserviceindex.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot, %Hash, @hash.write }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-stf:services> { %Services, @services.account }
+
+; Bare slot, service and count are general naturals in the entry arguments.
+define ?%Bytes @acc.arguments(%TimeSlot %slot, %ServiceId %id, i64 %count, %Slice(i8) %scratch) {
+	~w: %Writer = @writer.from(%scratch)
+	; The two u32 fields use up to five bytes each.
+	&if !@natural.write(~w, &(zext i32 %slot/value to i64)) { &ret(none) }
+	; Preserve the full service index.
+	&if !@natural.write(~w, &(zext i32 %id/value to i64)) { &ret(none) }
+	; The total input count uses up to nine bytes.
+	&if !@natural.write(~w, %count) { &ret(none) }
+	&ret @slice.from<&const i8>(%scratch/data, ~w/pos)
+}
+
+; Search exactly one cycle of the public service range, excluding the top 256.
+define ?%ServiceId @acc.free(&const %Services ~view, i64 %offset) {
+	%start = urem i64 %offset, 4294901504
+	~next: i64 = %start
+	; A full namespace has no representable next identifier.
+	&while true {
+		~candidate: %ServiceId
+		~candidate/value = trunc i64 &(add i64 ~next, 65536) to i32
+		%account = &try @services.account(~view, ~candidate)
+		; Only a vacant service slot can be allocated.
+		&if !%account/present { &ret ~candidate }
+		~next = urem i64 &(add i64 ~next, 1), 4294901504
+		; Never loop indefinitely if every candidate is occupied.
+		&if icmp eq i64 ~next, %start { &ret(none) }
+	}
+	unreachable
+}
+
+; The identifier seed has a different field order from the entry arguments.
+define ?%ServiceId @acc.next(&const %Services ~view, %ServiceId %id, %Hash %entropy, %TimeSlot %slot) {
+	~buf: [42 x i8]
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 42)))
+	; Encode the creating service first.
+	&if !@natural.write(~w, &(zext i32 %id/value to i64)) { &ret(none) }
+	; The posterior accumulator must supply exactly 32 bytes.
+	&if !@hash.write(~w, %entropy) { &ret(none) }
+	; Finish with the current slot.
+	&if !@natural.write(~w, &(zext i32 %slot/value to i64)) { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(&(@slice.from<&const i8>(&addr(~buf[0]), ~w/pos)), ~digest)
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~digest[0]), 4)))
+	%prefix = &try @fixed.read(~r, 4)
+	&ret &try @acc.free(~view, %prefix)
+}
+
+; Credit all filtered transfers before code lookup. Projection by value
+; prevents a partial update if either balance would overflow.
+define ?%ServiceAccount @acc.credit(%ServiceAccount %account, %Slice(&const %Transfer) %transfers) {
+	~a: %ServiceAccount = %account
+	~i: i64 = 0
+	; Each incoming transfer selects one of the two balances.
+	&while icmp ult i64 ~i, %transfers/len {
+		%t = %transfers/data[~i]
+		%old = select i1 %t/supervisor, i64 ~a/supervisorBalance, i64 ~a/balance
+		%new = add i64 %old, %t/amount
+		; A wrapped balance cannot be serialized faithfully.
+		&if icmp ult i64 %new, %old { &ret(none) }
+		; Supervisor-directed amounts stay separate.
+		&if %t/supervisor {
+			~a/supervisorBalance = %new
+		; Ordinary transfers credit the main balance.
+		} &else {
+			~a/balance = %new
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~a
+}

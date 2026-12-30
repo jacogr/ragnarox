@@ -1,0 +1,59 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, Accumulate mutator F.
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:host> { %Reply, &Reply::Panic }
+&import <rx-pvm:calls> {
+	&Environment::Accumulate, @calls.common, &Call::GrowHeap, &Call::Fetch, &Call::Info,
+	&Call::Lookup, &Call::Read, &Call::Write, &Call::Checkpoint, &Call::Yield
+}
+&import <rx-pvm:heap> { @heap.grow }
+&import <rx-pvm:fetch> { @fetch.call }
+&import <rx-stf:hostread> { %HostError, &HostError::Resources, &HostError::Unsupported, @host.info, @host.read, @host.lookup }
+&import <rx-stf:hostwrite> { @host.write }
+&import <rx-stf:accstate> { %AccState, @acc.checkpoint, @acc.yield }
+
+; Keep protocol replies separate from local refusal.
+define private !(%HostError)%Reply @acc.dispatch(i64 %n, &ref i64 ~gas, &ref [13 x i64] ~r,
+		&ref %Memory ~ram, &ref %AccState ~s) {
+	; Common dispatch handles gas and unsupported identifiers for this environment.
+	&if %reply = @calls.common(&Environment::Accumulate, %n, ~gas, ~r) { &ret %reply }
+	; Extend the standard data mapping only.
+	&if icmp eq i64 %n, &Call::GrowHeap { &ret &try(&HostError::Resources) @heap.grow(~s/heap, ~gas, ~r, ~ram) }
+	; Input views remain immutable across all checkpoints.
+	&if icmp eq i64 %n, &Call::Fetch { &ret @fetch.call(~s/fetch, ~gas, ~r, ~ram) }
+	; Preimages are selected by service and hash.
+	&if icmp eq i64 %n, &Call::Lookup { &ret &try @host.lookup(~s/services, ~s/id, ~gas, ~r, ~ram) }
+	; Storage reads see previously committed writes.
+	&if icmp eq i64 %n, &Call::Read {
+		&ret &try @host.read(~s/services, ~s/id, ~gas, ~r, ~ram, ~s/storage/key, ~s/storage/work)
+	}
+	; Storage writes update the regular modified set.
+	&if icmp eq i64 %n, &Call::Write {
+		&ret &try @host.write(~s/services, ~s/id, ~s/current/modified, ~gas, ~r, ~ram, ~s/storage)
+	}
+	; Service metadata includes the computed minimum balance.
+	&if icmp eq i64 %n, &Call::Info { &ret &try @host.info(~s/services, ~s/id, ~gas, ~r, ~ram) }
+	; Checkpoint changes the exceptional state.
+	&if icmp eq i64 %n, &Call::Checkpoint { &ret @acc.checkpoint(~s, ~gas, ~r[7]) }
+	; Yield records a fallback hash.
+	&if icmp eq i64 %n, &Call::Yield { &ret @acc.yield(~s, ~gas, ~r[7], ~ram) }
+	; Remaining known Accumulate functions are tracked in #384.
+	&ret(failure) &HostError::Unsupported
+}
+
+; On local failure stop the generic runner and propagate the error before collapse.
+define void @acc.host(i64 %n, &ref i64 ~gas, &ref [13 x i64] ~r,
+		&ref %Memory ~ram, &ref %AccState ~s, &ref %Reply ~reply) {
+	; Only guest outcomes are eligible for collapse.
+	&if %result = @acc.dispatch(%n, ~gas, ~r, ~ram, ~s) {
+		~reply = %result
+	; A local error invalidates all effects including checkpoints.
+	} &else %error {
+		~s/failed = true
+		~s/error = %error
+		~reply = &Reply::Panic
+	}
+	&ret
+}

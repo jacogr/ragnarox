@@ -1,0 +1,58 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %Hash, %ServiceId, %TimeSlot }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-stf:accinit> { @acc.arguments, @acc.next, @acc.free, @acc.credit }
+
+&test "accumulation arguments and candidate seed use distinct natural field orders" {
+	~buf: [19 x i8]
+	%space = @slice.from(&addr(~buf[0]), 19)
+	~slot: %TimeSlot
+	~slot/value = 1
+	~id: %ServiceId
+	~id/value = 128
+	%args = &try @acc.arguments(~slot, ~id, 3, %space)
+	&try @str.equal(%args, &s"\01\80\80\03")
+	&try(none) @acc.arguments(~slot, ~id, 3, &(@slice.from(&addr(~buf[0]), 3)))
+	~log: [2 x %ServiceChange]
+	~arena: [210 x i8]
+	~view: %Services = @services.init(zeroinitializer, @slice.from(&addr(~log[0]), 2), @slice.from(&addr(~arena[0]), 210))
+	~zeros: [32 x i8] = zeroinitializer
+	~entropy: %Hash
+	~entropy/bytes = @slice.from<&const i8>(&addr(~zeros[0]), 32)
+	; BLAKE2b-256(80 80 || zero32 || 01) starts 63 d3 fc 0e.
+	%candidate = &try @acc.next(~view, ~id, ~entropy, ~slot)
+	&try icmp eq i32 %candidate/value, 251515747
+	~a: %ServiceAccount = zeroinitializer
+	~a/code = ~entropy
+	&try @services.put(~view, %candidate, ~a)
+	%second = &try @acc.next(~view, ~id, ~entropy, ~slot)
+	&try icmp eq i32 %second/value, 251515748
+	~id/value = 4294967039
+	&try @services.put(~view, ~id, ~a)
+	%wrapped = &try @acc.free(~view, 4294901503)
+	&try icmp eq i32 %wrapped/value, 65536
+}
+
+&test "incoming balances are credited separately and reject overflow" {
+	~a: %ServiceAccount = zeroinitializer
+	~a/balance = 3
+	~a/supervisorBalance = 1
+	~ts: [3 x %Transfer] = zeroinitializer
+	~ts[0]/amount = 2
+	~ts[1]/supervisor = true
+	~ts[1]/amount = 9
+	~ts[2]/amount = 4
+	%transfers = @slice.from<&const %Transfer>(&addr(~ts[0]), 3)
+	%post = &try @acc.credit(~a, %transfers)
+	&try icmp eq i64 %post/balance, 9
+	&try icmp eq i64 %post/supervisorBalance, 10
+	~a/supervisorBalance = -1
+	&try(none) @acc.credit(~a, %transfers)
+	&try icmp eq i64 ~a/balance, 3
+}
