@@ -43,8 +43,8 @@ same serial backend. Five diagonal terms and ten doubled cross terms
 produce exactly the coefficients of multiplication with equal inputs.
 All terms are nonnegative, so even the doubled intermediate sums are
 bounded by their final coefficients. The same 128-bit accumulation
-and carry bounds apply. Decoding and projective doubling use this
-operation wherever the two factors coincide.
+and carry bounds apply. Point decoding uses this operation when
+the two factors coincide.
 
 Subtraction adds the digits of p scaled by 16 before subtracting,
 so each difference is nonnegative and below 24R. Weak reduction masks
@@ -61,8 +61,10 @@ h + 19q represent h − pq.
 scalarmult and the base point from scalarbase. Coordinates are (X,Y,Z,T)
 with x = X/Z, y = Y/Z and XY = ZT. The constants D, D2, I, X and Y
 are expressed directly in radix 2^51. Addition takes two immutable points
-and returns a fresh point. Inputs from decoding, multiplication and
-subtraction have limbs below R + 8192. The largest deferred sum is
+and returns a fresh point. Field decoding, multiplication
+and subtraction return limbs below R + 8192. The unpacked joint result
+has limbs below 1.006R, so adding its X and Y limbs stays below 2.012R.
+The largest deferred sum is
 2Z₁Z₂ + 2dT₁T₂ after the products, so each limb is below
 3 × (R + 8192) < 8R. Subtraction reduces before returning.
 
@@ -103,15 +105,49 @@ Recoding preserves each integer exactly without a subgroup assumption.
 
 Each shared doubling advances both prefixes. Mixed addition handles
 a negative digit by exchanging the two sum and difference coordinates
-and reversing the sign of the 2dT term. Completed coordinates (X/Z, Y/T)
-convert to (XT, YZ, ZT) between bits, with XY as the fourth coordinate
-when extended form is needed. The completed coordinates are used only
-as inputs to field products. All projective and extended outputs are
-products. Fixed table limbs are below 2R. Variable table limbs and
-doubling inputs are below 2 × (R + 8192) after addition. The largest
-mixed sum is below 3 × (R + 8192), so every multiplication and
-subtraction input remains below 8R. This code branches and indexes
-tables on public digits only.
+and reversing the sign of the 2dT term. The loop retains an extended
+point with one coordinate per lane. Only the final result returns to
+radix 2^51 for the cofactored comparison. Branches and table indices
+depend on public digits only.
+
+## Four-lane point arithmetic
+
+[ed25519vector.xlls](ed25519vector.xlls) adapts the public point operations in
+[edwards.rs](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/backend/vector/avx2/edwards.rs)
+and the four-way field arithmetic in
+[field.rs](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/backend/vector/avx2/field.rs)
+from curve25519-dalek 4.1.3. See [LICENSE-dalek](LICENSE-dalek).
+The same portable LLVM vector operations serve both native architectures.
+Scalar arithmetic handles decoding, odd table construction and the final check.
+Use only for public verification.
+
+Each of ten digits stores four independent 32-bit lanes. The radix Bᵢ
+alternates between 2^26 and 2^25 starting at digit zero. The weight is
+2^ceil(51i/2). Odd times odd therefore gets a factor of two. Products with
+i+j ≥ 10 get a factor of 19. The square doubles off-diagonal terms.
+
+Both kernel inputs must be below 3.1 Bᵢ. Multiplication by 19 fits in
+32 bits even at the largest even digit. Doubling an odd digit also fits.
+The maximum folded sum at these limits is 5,388,309,235,448,760,258.
+One way to check this is to substitute floor(3.1 Bᵢ) for every digit in
+the ten nonnegative convolutions. Each incoming carry is below 2^38
+before wrapping, so each accumulation stays below 2^63. Carry 0 through
+3 and 4 through 7 independently, then 4 and 8, then 9 with factor 19
+into 0, then 0 into 1. The wrapped carry fits in 64 bits. Bounding each
+masked digit by Bᵢ − 1 gives excess at most 1825 at digit 1 and 1133
+at digit 5. All outputs are below 1.005 Bᵢ.
+
+The accumulator starts at (0,1,1,0). Doubling squares at most 2.01 Bᵢ.
+Each subtraction adds the corresponding digit of 2p before subtracting
+a reduced digit. The largest loose doubling digit is below 5.015 Bᵢ.
+One parallel carry pass adds at most 5 to each masked digit, or 95 to
+digit zero, restoring the 1.005 Bᵢ bound. Mixed addition uses reduced
+inputs in each difference and sum, giving at most 3.005 Bᵢ per digit.
+The cached tuple is (Y−X,Y+X,2Z,2dT) with sign applied before packing.
+Scalar products, weak subtraction, sums of two reduced fields and fixed
+table entries all have limbs below 2.01 times 2^51. Splitting them at
+bit 26 thus also respects the kernel bound. Recombining reduced pairs
+gives limbs below 1.005 times 2^51 plus 1.005, within the scalar limits.
 
 ## Cofactored comparison
 
@@ -154,42 +190,3 @@ at most one, preserving the bound. The final high-nibble correction
 has magnitude at most 16 times a byte. Signed shifts replace floor
 division, and the final two passes from modL are combined by propagating
 each corrected carry to the next byte before reducing that byte.
-
-## Local four-lane verification trial
-
-The opt-in `-Ded25519_vector` path adapts the public point operations in
-[edwards.rs](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/backend/vector/avx2/edwards.rs)
-and the four-way field arithmetic in
-[field.rs](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/backend/vector/avx2/field.rs)
-from curve25519-dalek 4.1.3. See [LICENSE-dalek](LICENSE-dalek).
-The existing signed digits, odd multiples, point decoding, encoded challenge,
-scalar checks and cofactored comparison are shared. The default stays scalar.
-Use only for public verification.
-
-Each of ten digits stores four independent 32-bit lanes. The radix Bᵢ
-alternates between 2^26 and 2^25 starting at digit zero. The weight is
-2^ceil(51i/2). Odd times odd therefore gets a factor of two. Products with
-i+j ≥ 10 get a factor of 19. The square doubles off-diagonal terms.
-
-Both kernel inputs must be below 3.1 Bᵢ. Multiplication by 19 fits in
-32 bits even at the largest even digit. Doubling an odd digit also fits.
-The maximum folded sum at these limits is 5,388,309,235,448,760,258.
-One way to check this is to substitute floor(3.1 Bᵢ) for every digit in
-the ten nonnegative convolutions. Each incoming carry is below 2^38
-before wrapping, so each accumulation stays below 2^63. Carry 0 through
-3 and 4 through 7 independently, then 4 and 8, then 9 with factor 19
-into 0, then 0 into 1. The wrapped carry fits in 64 bits. Bounding each
-masked digit by Bᵢ − 1 gives excess at most 1825 at digit 1 and 1133
-at digit 5. All outputs are below 1.005 Bᵢ.
-
-The accumulator starts at (0,1,1,0). Doubling squares at most 2.01 Bᵢ.
-Each subtraction adds the corresponding digit of 2p before subtracting
-a reduced digit. The largest loose doubling digit is below 5.015 Bᵢ.
-One parallel carry pass adds at most 5 to each masked digit, or 95 to
-digit zero, restoring the 1.005 Bᵢ bound. Mixed addition uses reduced
-inputs in each difference and sum, giving at most 3.005 Bᵢ per digit.
-The cached tuple is (Y−X,Y+X,2Z,2dT) with sign applied before packing.
-Scalar products, weak subtraction, sums of two reduced fields and fixed
-table entries all have limbs below 2.01 times 2^51. Splitting them at
-bit 26 thus also respects the kernel bound. Recombining reduced pairs
-gives limbs below 1.005 times 2^51 plus 1.005, within the scalar limits.

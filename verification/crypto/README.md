@@ -111,19 +111,18 @@ and median within-round Ragnaröx / reference time ratios. Below one
 means lower Ragnaröx latency. Shared runner load can move both times
 and ratios. These reports do not impose a speed threshold.
 
-## Manual x86-64 vector trial
+## Reproducing the historical comparison
 
-[Trial Ed25519 vector](../../.github/workflows/trial-ed25519.yml) runs only
-by manual dispatch on master. It accepts no inputs. One native Linux
-x86-64 job tests two configurations at the same SHA. Both use the normal
-x86-64-v3 settings. Only the candidate adds `-Ded25519_vector` through
-[vector-xllc](vector-xllc). Normal builds and the published three-way
-benchmark retain the scalar path.
-
-To reproduce on native Linux x86-64 with LLVM 21, the normal build
-dependencies, pkg-config, OpenSSL 3 and stable Rust, run from the root.
+The public verifier uses one four-lane point loop on both architectures.
+The normal three-way benchmark above measures that implementation against
+stock OpenSSL and locked Zebra. The two-path experiment is archived at
+[2769881](https://github.com/jacogr/ragnarox/tree/2769881623404348c5d7c20c56e949fba6581f17/verification/crypto).
+To reproduce its four launches and separate full Assurances diagnostics,
+use a clean checkout of that revision on native x86-64 Linux with LLVM 21,
+stable Rust and the dependencies listed above.
 
 ```sh
+git switch --detach 2769881623404348c5d7c20c56e949fba6581f17
 export LLVM_BIN=/usr/lib/llvm-21/bin RUSTUP_TOOLCHAIN=stable
 PYTHONPATH=verification/crypto python3 -B -m unittest test_bench_ed25519 test_vector_trial
 make check
@@ -131,58 +130,6 @@ make check XLLC="$PWD/verification/crypto/vector-xllc"
 python3 -B verification/crypto/vector_trial.py
 ```
 
-### One process per launch
-
-The trial uses one authenticated input set, two private shared libraries
-and one executable with the normal OpenSSL shim and locked Zebra. The
-only public function in each library is `rx_ed25519`. The loader resolves
-the same symbol separately on each local handle, checks the file behind
-each pointer, requires distinct addresses and reports relative offsets
-for comparison with the exported symbol tables. The trial checks actual
-calls from the joint loop and packed products in the linked candidate.
-It archives both disassemblies and the executable symbol maps.
-
-Both configurations run locked conformance at O0 and O3. The final
-shared libraries also check the expected raw byte-slice answers, including
-the rejection cases. Before each launch, check the pinned stream hashes.
-Each launch checks all records with all four implementations before the
-first warmup. No key or signature preparation is cached in these timings.
-Both Ragnaröx paths pay the same indirect call overhead. OpenSSL and
-Zebra retain their normal optimized implementations.
-
-Pin one CPU and launch the same driver four times. Map scalar first,
-then vector first twice, then scalar first. Alternate workload direction
-and rotate the starting block. For each workload exclude one warmup and
-run all 24 permutations of S (scalar), V (vector), O (OpenSSL) and Z
-(Zebra). Each four-round block balances every position and every ordered
-immediate predecessor within a round. Run whole passes to reach at least
-360 calls per arm. Check the acceptance count after each timed interval.
-
-The artifact in `build/verification/crypto/trial/` includes CPU and build
-metadata, raw nanoseconds, paired ratios for every round, medians by
-launch, reference times by position and predecessor, and the linked
-code evidence. The summary uses the median of four launch medians and
-shows each launch separately for V/S and both reference controls.
-A ratio below one means the numerator took less time. Retain all launches
-including outliers. This experiment never changes defaults.
-
-### Diagnostic limits
-
-Only after all primary samples finish, run a separate binary on full
-Assurances. It directly links a vector diagnostic bridge. Verify the raw
-verdicts, digest, reduced challenge, S and both cofactored equations before
-measurement. Exclude one warmup and alternate which side runs first for
-12 measured pairs. Record a fresh complete verification baseline in that
-binary, then compare individual operations using precomputed inputs.
-
-The reference column uses Zebra for whole verification and key parsing,
-sha2 for SHA-512 and the locked Dalek public operations for R decoding,
-scalar parsing, reduction, joint multiplication and the cofactored finish.
-The key stage includes Zebra key construction. Ragnaröx decodes negative
-points, while Dalek decodes positive R and subtracts in the opposite
-direction at the finish. Standalone stages include different ABI, copying,
-cache and intermediate materialization costs. The raw path includes
-signature preparation. A stage sum is only an estimate of the full cost.
-Report the signed residual for each side as diagnostic raw time minus the
-sum of the seven stage medians. Keep this table separate from primary
-end-to-end results.
+See the [original run](https://github.com/jacogr/ragnarox/actions/runs/52737098457)
+and that revision's README for the schedule, control measurements and
+limits of the diagnostic phase. Timing depends on CPU and runner load.
