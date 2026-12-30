@@ -122,6 +122,7 @@ class Engine:
             phase = c.c_uint64()
             arena = c.c_void_p()
             rows = (Output * (n + 16))()
+            # Keep native values alive until every output byte has been copied.
             try:
                 count = self.lib.rx_step(c.byref(arena), src, extra, len(extra), len(self.headers),
                                          ceiling, n, frames, bulk, size, rows, c.byref(phase))
@@ -140,6 +141,7 @@ class Engine:
                 if len(candidate) != count:
                     raise ValueError("duplicate key")
                 break
+            # Release this arena on retry and rejection as well as success.
             finally:
                 self.lib.rx_release(c.byref(arena))
         # All growth attempts left the original engine untouched.
@@ -186,8 +188,10 @@ def reject_cases(engine, block, slot):
         cases.append((flip(index), slot))
     # Every rejection must preserve the state, root and exact retained header sequence.
     for wire, ceiling in cases:
+        # Submit each damaged input through the ordinary execution path.
         try:
             engine.step(wire, ceiling)
+        # Expect rejection and check that the original head is still usable.
         except ValueError:
             # Even a failed proof after staging must leave the chain intact.
             if (engine.state, engine.root, tuple(engine.headers)) != before:
@@ -226,6 +230,7 @@ def family_steps(engine, root, family):
         # Exercise rollback before applying the unmodified block from the same head.
         if family == "fallback" and number == 1:
             reject_cases(engine, block, slot)
+        # Derive the successor before parsing any expected state for this block.
         try:
             entries, digest = engine.step(block, slot)
         # Preserve the exact family and block on rejection.
