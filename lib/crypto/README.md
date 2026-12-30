@@ -13,51 +13,109 @@ library. The Ed25519 implementation below needs only xllc.
 These internal helpers operate on public verification inputs only. They
 branch on public values. Do not use them for secret-key operations.
 
-The arithmetic follows [TweetNaCl.js 1.0.3, nacl.js](https://github.com/dchest/tweetnacl-js/blob/5bf1ff5fa15e89ae249401b0d5aa54c5c5955041/nacl.js),
+The point and scalar arithmetic follows [TweetNaCl.js 1.0.3, nacl.js](https://github.com/dchest/tweetnacl-js/blob/5bf1ff5fa15e89ae249401b0d5aa54c5c5955041/nacl.js),
 ported in 2014 by Dmitry Chestnykh and Devi Mandiri from TweetNaCl
 20140427. The upstream code is public domain. See the verbatim
 [Unlicense](UNLICENSE).
 
 ## Field representation
 
-[ed25519field.xlls](ed25519field.xlls) ports unpack25519, A, Z, M,
-car25519 and the reduction in pack25519. Sixteen little-endian signed
-64-bit limbs represent powers of 65536 modulo p = 2^255 − 19. Arithmetic
-right shift and masking replace floating-point floor division and its
-offset. The wrap factor is 38 because 2^256 = 2p + 38. Equality and
-parity use reduced limbs directly, skipping the byte packing step.
+[ed25519field.xlls](ed25519field.xlls) adapts FieldElement51 from
+[curve25519-dalek 4.1.3](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/backend/serial/u64/field.rs).
+See [LICENSE-dalek](LICENSE-dalek) for the upstream BSD notices, conditions
+and disclaimers. Include these with source and binary distributions.
 
-Keep each input limb within ±2^19, including after any deferred addition
-or subtraction. A product coefficient has magnitude at most 16 × 2^38.
-After folding high powers, 39 × 16 × 2^38 is below 2^48. The incoming
-carry stays below 2^33. Limb 15 has no high partner, so its first outgoing
-carry has magnitude below 2^27. The wrapped contribution to limb zero
-is below 38 × 2^27. On the second pass the first carry is below 2^17
-in magnitude, the next is at most 2, and subsequent carries are at most
-1. The result has limbs in [0,65535] except limb zero in [−38,65573].
-Even four such limbs summed with either sign fit the input bound.
+Five little-endian unsigned limbs use radix R = 2^51 modulo p = R^5 − 19.
+Decoding uses overlapping unaligned little-endian loads to keep the low
+255 bits. Equality and parity use canonical limbs directly.
 
-For normalization three carry passes suffice. After the first pass only
-limb zero can be outside the radix, by at most 9 × 38. A second wrap of
-+38 requires a positive carry from limb zero through all higher limbs,
-leaving their digits zero and the low digit small. A negative wrap
-similarly leaves high digits full and the low digit near 65535.
-The third pass yields a 256-bit representative below 3p. Two conditional
-subtractions produce the unique value below p.
+Keep multiplication and subtraction inputs below 8R per limb. In each
+product, scaling a limb by 19 fits below 2^59. Each folded coefficient
+including its incoming carry is below 77 × 2^108 + 2^64 < 2^115,
+so the carry after shifting by 51 fits in 64 bits. The final coefficient
+has only five unscaled products. Its carry is below 5 × 2^57 + 2^13.
+Multiplying this by 19 and adding a digit below R fits in 64 bits.
+Carry once more from limb zero into limb one. The result has digits
+below R except limb one, which is below R + 8192.
+
+Squaring follows one iteration of FieldElement51::pow2k from the
+same serial backend. Five diagonal terms and ten doubled cross terms
+produce exactly the coefficients of multiplication with equal inputs.
+All terms are nonnegative, so even the doubled intermediate sums are
+bounded by their final coefficients. The same 128-bit accumulation
+and carry bounds apply. Decoding and projective doubling use this
+operation wherever the two factors coincide.
+
+Subtraction adds the digits of p scaled by 16 before subtracting,
+so each difference is nonnegative and below 24R. Weak reduction masks
+each limb and adds the previous limb's original carry, multiplying the
+top carry by 19 on wrap. Each resulting limb is below R + 19 × 23.
+For canonicalization even arbitrary unsigned 64-bit inputs reduce to
+limbs below R + 19 × 8192, giving a representative h below 2p.
+The carry out of h + 19 gives q = floor(h/p). The low 255 bits of
+h + 19q represent h − pq.
 
 ## Extended points
 
-[ed25519point.xlls](ed25519point.xlls) ports pow2523, unpackneg, add,
+[ed25519point.xlls](ed25519point.xlls) ports unpackneg, add,
 scalarmult and the base point from scalarbase. Coordinates are (X,Y,Z,T)
 with x = X/Z, y = Y/Z and XY = ZT. The constants D, D2, I, X and Y
-retain the upstream limbs. Addition takes two immutable points and
-returns a fresh point. Inputs from decoding or multiplication have
-absolute limb values at most 65573. The largest sum or difference
-before a product is 2Z₁Z₂ ± 2dT₁T₂, at most three such limbs after
-the multiplications, within the field bound.
+are expressed directly in radix 2^51. Addition takes two immutable points
+and returns a fresh point. Inputs from decoding, multiplication and
+subtraction have limbs below R + 8192. The largest deferred sum is
+2Z₁Z₂ + 2dT₁T₂ after the products, so each limb is below
+3 × (R + 8192) < 8R. Subtraction reduces before returning.
 
-The public scalar bit selects the double and sum directly in place of
-two conditional swaps. Decoding returns the negated point, retaining
+The square-root exponent uses the fixed addition chain from
+[curve25519-dalek 4.1.3 field.rs](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/field.rs)
+(pow22501 and pow_p58). See [LICENSE-dalek](LICENSE-dalek).
+Starting with x^31, squaring x^(2^m − 1) n times and multiplying by
+x^(2^n − 1) gives x^(2^(m+n) − 1). The chain builds exponents with
+5, 10, 20, 40, 50, 100, 200 and 250 consecutive one bits. Two final
+squares and a multiplication by x give x^(2^252 − 3), including for
+zero. Each operation restores the field product bound.
+
+## Public double-scalar multiplication
+
+[ed25519window.xlls](ed25519window.xlls) adapts the variable-time
+[serial double-scalar loop](https://github.com/dalek-cryptography/curve25519-dalek/blob/5312a0311ec40df95be953eacfa8a11b9a34bc54/curve25519-dalek/src/backend/serial/scalar_mul/vartime_double_base.rs)
+from curve25519-dalek 4.1.3, its scalar.rs non-adjacent form and
+backend/serial/curve_models/mod.rs formulas. [ed25519base.xlls](ed25519base.xlls)
+uses AFFINE_ODD_MULTIPLES_OF_BASEPOINT from backend/serial/u64/constants.rs
+at the same revision. See [LICENSE-dalek](LICENSE-dalek). The original
+single-scalar ladder remains available for comparison.
+
+For the negative public key Q, compute [S]B + [h]Q. Width 8 for S uses
+64 fixed odd multiples of B in affine Niels form (y+x, y−x, 2dxy).
+Width 5 for h uses eight odd multiples of Q in projective Niels form
+(Y+X, Y−X, Z, 2dT), built on every call. Starting with Q and adding 2Q
+seven times works for small-order inputs too. No inversion is needed.
+
+At position i the remaining integer is floor(k / 2^i) plus a carry
+of zero or one. If even, divide by two and retain that carry. If odd,
+emit its centered residue modulo 2^w and divide the difference by 2^w.
+This skips w−1 zeros and leaves a carry of zero or one. Digit 256
+absorbs a final carry for full-width inputs. The largest byte read
+is 33 in the zero-padded 34-byte buffer. Nonzero digits are odd with
+magnitude at most 127 or 15, so halving the magnitude selects indices
+0–63 or 0–7. The last affine coordinate has index 3 × 63 + 2 = 191.
+Recoding preserves each integer exactly without a subgroup assumption.
+
+Each shared doubling advances both prefixes. Mixed addition handles
+a negative digit by exchanging the two sum and difference coordinates
+and reversing the sign of the 2dT term. Completed coordinates (X/Z, Y/T)
+convert to (XT, YZ, ZT) between bits, with XY as the fourth coordinate
+when extended form is needed. The completed coordinates are used only
+as inputs to field products. All projective and extended outputs are
+products. Fixed table limbs are below 2R. Variable table limbs and
+doubling inputs are below 2 × (R + 8192) after addition. The largest
+mixed sum is below 3 × (R + 8192), so every multiplication and
+subtraction input remains below 8R. This code branches and indexes
+tables on public digits only.
+
+## Cofactored comparison
+
+Decoding returns the negated point, retaining
 the original bytes separately for the challenge. As in unpackneg, a
 second square-root candidate is needed only if the first fails.
 [ZIP 215](https://zips.z.cash/zip-0215) permits unreduced y and both
