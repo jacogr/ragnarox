@@ -1,0 +1,127 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, Accumulate lookup, read and info.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-types:primitive> { %ServiceId, %Hash, @hash.write, @service.write, @slot.write }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:footprint> { @account.minimum }
+&import <rx-stf:services> {
+	%Services, %AccountRead, %DataRead, @services.account, @services.preimage, @services.storage
+}
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::NONE, @calls.charge, @calls.memory }
+&import <rx-pvm:fetch> { @calls.copy }
+
+%HostError = &enum i8 { State, Resources, Unrepresentable }
+
+; Only the full 64-bit sentinel aliases the invoking account.
+define ?%ServiceId @host.target(%ServiceId %self, i64 %word) {
+	; Test before narrowing to the service domain.
+	&if icmp eq i64 %word, -1 { &ret %self }
+	; A wider guest value cannot match an account.
+	&if icmp ugt i64 %word, 4294967295 { &ret(none) }
+	~id: %ServiceId
+	~id/value = trunc i64 %word to i32
+	&ret ~id
+}
+
+; All three reads report missing data without touching the destination.
+define private %Reply @missing(&ref i64 ~r7) {
+	~r7 = add i64 &HostCode::NONE, 0
+	&ret &Reply::Continue
+}
+
+; Encode the 112-byte info record, distinct from state serialization.
+define private i1 @info.stage(&ref %Writer ~w, %ServiceAccount %a, i64 %minimum) {
+	&try @hash.write(~w, %a/code)
+	&try @service.write(~w, %a/supervisor)
+	&try @slot.write(~w, %a/supervisorCreated)
+	&try @fixed.write(~w, 8, %a/balance)
+	&try @fixed.write(~w, 8, %a/supervisorBalance)
+	&try @fixed.write(~w, 8, %minimum)
+	&try @fixed.write(~w, 8, %a/minAccGas)
+	&try @fixed.write(~w, 8, %a/minMemoGas)
+	&try @fixed.write(~w, 8, %a/octets)
+	&try @fixed.write(~w, 4, &(zext i32 %a/items to i64))
+	&try @fixed.write(~w, 8, %a/gratis)
+	&try @slot.write(~w, %a/created)
+	&try @slot.write(~w, %a/lastAcc)
+	&ret @service.write(~w, %a/parent)
+}
+
+; Charge before testing presence. An unencodable threshold is a local error.
+define !(%HostError)%Reply @host.info(&const %Services ~view, %ServiceId %self,
+		&ref i64 ~gas, &ref [13 x i64] ~r, &ref %Memory ~ram) {
+	; No lookup occurs on a shortfall.
+	&if !@calls.charge(~gas, 703) { &ret &Reply::OutOfGas }
+	; Resolve a valid identifier against the live service overlay.
+	&if %id = @host.target(%self, ~r[7]) {
+		%account = &try(&HostError::State) @services.account(~view, %id)
+		; Only a present account has a threshold.
+		&if %account/present {
+			%minimum = &try(&HostError::Unrepresentable) @account.minimum(%account/value)
+			~buf: [112 x i8]
+			~w: %Writer = @writer.from(&(@slice.from(&addr(~buf[0]), 112)))
+			; The fixed buffer fits every representable record.
+			&if !@info.stage(~w, %account/value, %minimum) { &ret(failure) &HostError::State }
+			%value = @slice.from<&const i8>(&addr(~buf[0]), ~w/pos)
+			&ret @calls.copy(~ram, ~r[7], ~r[8], ~r[9], ~r[10], %value)
+		}
+	}
+	&ret @missing(~r[7])
+}
+
+; Lookup reads a full hash before inspecting the service or output address.
+define !(%HostError)%Reply @host.lookup(&const %Services ~view, %ServiceId %self,
+		&ref i64 ~gas, &ref [13 x i64] ~r, &ref %Memory ~ram) {
+	%cost = add i128 600, &(@calls.memory(248, ~r[11]))
+	; Price the requested length even if no preimage exists.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	~buf: [32 x i8]
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], 32, &(@slice.from(&addr(~buf[0]), 32)))
+	; An inaccessible hash wins over an unknown service.
+	&if icmp ne i64 %n, 32 { &ret &Reply::Panic }
+	; Resolve the account only after copying the entire source.
+	&if %id = @host.target(%self, ~r[7]) {
+		%account = &try(&HostError::State) @services.account(~view, %id)
+		; Never look through a missing account to a detached record.
+		&if %account/present {
+			~hash: %Hash
+			~hash/bytes = @slice.from<&const i8>(&addr(~buf[0]), 32)
+			%data = &try(&HostError::State) @services.preimage(~view, %id, ~hash)
+			; The selected payload may itself be empty.
+			&if %data/present { &ret @calls.copy(~ram, ~r[7], ~r[9], ~r[10], ~r[11], %data/value) }
+		}
+	}
+	&ret @missing(~r[7])
+}
+
+; Read captures the guest key and hashes it in disjoint caller workspace.
+define !(%HostError)%Reply @host.read(&const %Services ~view, %ServiceId %self,
+		&ref i64 ~gas, &ref [13 x i64] ~r, &ref %Memory ~ram, %Slice(i8) %key, %Slice(i8) %work) {
+	%base = add i128 2407, &(@calls.memory(1736, ~r[9]))
+	%cost = add i128 %base, &(@calls.memory(248, ~r[12]))
+	; Each length has its own rounding term.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], ~r[9], %key)
+	; An empty key is readable even at an invalid pointer.
+	&if icmp ne i64 %n, ~r[9] { &ret &Reply::Panic }
+	; Keep wide identifiers out of the service dictionary.
+	&if %id = @host.target(%self, ~r[7]) {
+		%account = &try(&HostError::State) @services.account(~view, %id)
+		; Only a live account needs a storage key.
+		&if %account/present {
+			; A captured key is bounded by the address space.
+			&if icmp ult i64 %work/len, &(add i64 %n, 4) { &ret(failure) &HostError::Resources }
+			%bytes = @slice.from<&const i8>(%key/data, %n)
+			%data = &try(&HostError::State) @services.storage(~view, %id, %bytes, %work)
+			; Copy only the requested portion, returning the full length.
+			&if %data/present { &ret @calls.copy(~ram, ~r[7], ~r[10], ~r[11], ~r[12], %data/value) }
+		}
+	}
+	&ret @missing(~r[7])
+}
