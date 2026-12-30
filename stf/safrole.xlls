@@ -3,8 +3,8 @@
 
 ; Gray Paper v0.8.1 Safrole. This module requires the linked Bandersnatch verifier.
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
-&import <lib:str> { @str.equal }
-&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-stf:seal> { @seal.domain, @seal.verify }
+&import <lib:writer> { %Writer, @writer.from }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
 &import <rx-types:primitive> { %TimeSlot }
 &import <rx-types:keys> { %ValidatorKey }
@@ -12,9 +12,8 @@
 &import <rx-types:config> { %Config, @config.entry.valid }
 &import <rx-types:tickets> { %Ticket }
 &import <rx-types:submissions> { %Submissions }
-&import <rx-types:header> { %Header, @header.stage }
 &import <rx-types:block> { %Block }
-&import <rx-crypto:bandersnatch> { @bander.commit, @bander.ring, @bander.thin }
+&import <rx-crypto:bandersnatch> { @bander.commit, @bander.ring }
 &import <rx-stf:safrolekeys> { %Phases, %Rotation, @safrole.phases, @safrole.rotate }
 &import <rx-stf:safroleschedule> { %Schedule, @safrole.entropy, @safrole.history, @safrole.schedule, @safrole.markers }
 &import <rx-stf:safroletickets> { @safrole.window, @safrole.accumulate }
@@ -64,21 +63,6 @@ define private ?%Bytes @commit(i64 %capacity, %Slice(%ValidatorKey) %pending, &r
 	&ret @slice.from<&const i8>(&addr(~work/root[0]), 144)
 }
 
-; Build one JAM VRF input. Only ticket statements include the trailing attempt.
-define private ?%Bytes @domain(%Bytes %tag, %Bytes %seed, i1 %ticket, i8 %entry, &ref [49 x i8] ~data) {
-	~w: %Writer = @writer.from(@slice.from(&addr(~data[0]), 49))
-	; ASCII domains exclude the notation's dollar sign.
-	&if !@bytes.write.fixed(~w, %tag/len, %tag) { &ret(none) }
-	; The separator is followed immediately by the 32-byte randomness.
-	&if !@bytes.write.fixed(~w, 32, %seed) { &ret(none) }
-	; Ticket proofs and ticketed seals bind their individual attempt byte.
-	&if %ticket {
-		; Include even a zero attempt.
-		&if !@writer.byte(~w, %entry) { &ret(none) }
-	}
-	&ret @slice.from<&const i8>(&addr(~data[0]), ~w/pos)
-}
-
 ; Verify all ring statements before asking the contest to rank any scores.
 define private ?%Slice(%Ticket) @submit(%Config %cfg, %Phases %phases, i64 %capacity, %Safrole %prior,
 		%Safrole %post, %Bytes %seed, %Submissions %xt, &ref %SafroleWork ~work) {
@@ -96,7 +80,7 @@ define private ?%Slice(%Ticket) @submit(%Config %cfg, %Phases %phases, i64 %capa
 		%entry = %xt/entries/data[%pos]
 		; Use the actual posterior pending set, independently of setup capacity.
 		&if !@config.entry.valid(%cfg, %post/pending/len, %entry) { &ret(none) }
-		%input = &try @domain(&s"jam_ticket_seal", %seed, true, %entry, ~data)
+		%input = &try @seal.domain(&s"jam_ticket_seal", %seed, true, %entry, ~data)
 		%proof = &try @slice.sub(%xt/entries, &(add i64 %pos, 1), 784)
 		; Submission randomness is posterior η₂, and the ring is posterior too.
 		&if !@bander.ring(%capacity, %post/root, %input, %proof, ~work/ids[~i]) { &ret(none) }
@@ -154,48 +138,6 @@ define ?%SafroleResult @safrole.isolated(%Config %cfg, %SafroleState %prior, %Sl
 	&ret ~result
 }
 
-; The author must match the selected key or reproduce the winning ticket output.
-define private ?%Bytes @seal(%Config %cfg, %Header %h, %SafroleState %state, %Phases %phases, %Bytes %seed,
-		&ref [87040 x i8] ~temp, &ref [32 x i8] ~entropy) {
-	%author = %h/unsigned/author
-	; Select the author only from the posterior active sequence.
-	&if icmp uge i64 %author, %state/active/len { &ret(none) }
-	%key = %state/active/data[%author]/bander/bytes
-	%slot = zext i32 %phases/current to i64
-	%width = select i1 %state/contest/fallback, i64 32, i64 33
-	%item = &try @slice.sub(%state/contest/sealers, &(mul i64 %slot, %width), %width)
-	%first = &try @slice.sub(%item, 0, 32)
-	~input: %Bytes
-	~data: [49 x i8]
-	; Fallback uses a key directly without a ticket entry byte.
-	&if %state/contest/fallback {
-		; A correct signature from a different validator cannot fill this slot.
-		&if !@str.equal(%key, %first) { &ret(none) }
-		~input = &try @domain(&s"jam_fallback_seal", %seed, false, 0, ~data)
-	; In ticket mode the attempt is the last byte of the selected element.
-	} &else {
-		~input = &try @domain(&s"jam_ticket_seal", %seed, true, %item/data[32], ~data)
-	}
-	~w: %Writer = @writer.from(@slice.from(&addr(~temp[0]), 87040))
-	; Stage canonical header bytes and exclude only its fixed 96-byte final seal.
-	&if !@header.stage(~w, %cfg, %h) { &ret(none) }
-	%message = @slice.from<&const i8>(&addr(~temp[0]), &(sub i64 ~w/pos, 96))
-	~proof: [32 x i8]
-	; The seal uses posterior η₃, distinct from the ticket submission seed.
-	&if !@bander.thin(%key, ~input, %message, %h/seal/bytes, ~proof) { &ret(none) }
-	%verified = @slice.from<&const i8>(&addr(~proof[0]), 32)
-	; Winning ticket identifiers must match the verified seal output.
-	&if !%state/contest/fallback {
-		; Compare the entire identifier independently of the attempt.
-		&if !@str.equal(%verified, %first) { &ret(none) }
-	}
-	%context = &try @domain(&s"jam_entropy", %verified, false, 0, ~data)
-	~empty: %Bytes = zeroinitializer
-	; Bind the second proof to the first proof's verified output with no message.
-	&if !@bander.thin(%key, %context, ~empty, %h/unsigned/vrf/bytes, ~entropy) { &ret(none) }
-	&ret @slice.from<&const i8>(&addr(~entropy[0]), 32)
-}
-
 ; Publish a borrowed Safrole result only after all required proofs and markers match.
 define ?%SafroleResult @safrole.apply(%Config %cfg, %SafroleState %prior, %Slice(%ValidatorKey) %staging,
 		%Bytes %offenders, %Block %block, %TimeSlot %ceiling, &ref %SafroleWork ~work) {
@@ -207,8 +149,12 @@ define ?%SafroleResult @safrole.apply(%Config %cfg, %SafroleState %prior, %Slice
 	&if !@safrole.markers(~result/schedule, %block/header/unsigned) { &ret(none) }
 	%history = &try @safrole.history(%prior/entropy, %phases/changed)
 	%seed = &try @slice.sub(%history, 64, 32)
+	%slotIndex = zext i32 %phases/current to i64
+	%width = select i1 ~result/state/contest/fallback, i64 32, i64 33
+	%item = &try @slice.sub(~result/state/contest/sealers, &(mul i64 %slotIndex, %width), %width)
 	~entropy: [32 x i8]
-	%output = &try @seal(%cfg, %block/header, ~result/state, %phases, %seed, ~work/temp, ~entropy)
+	%wire = &try @seal.verify(%cfg, %block/header, ~result/state/active, %item, %seed, ~work/temp, ~entropy)
+	%output = @slice.from<&const i8>(&addr(~entropy[0]), 32)
 	~result/state/entropy = &try @safrole.entropy(%prior/entropy, %phases/changed, %output, ~work/entropy)
 	&ret ~result
 }

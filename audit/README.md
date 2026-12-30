@@ -31,3 +31,55 @@ at `-O3`. Independent Python checks used `hashlib.blake2b` with a 32-byte
 digest over a zero seed and four-byte little-endian group counter. Each
 little-endian word selects a position modulo the remaining pool size.
 Replace that position with the tail and pop the tail.
+
+## Accepted headers and initial duties
+
+Use `@audit.open(cfg, input, space)` once per accepted block. The caller
+must supply a consistent accepted transition. This function checks the
+seal and entropy proofs with [Safrole's verifier](../stf/seal.xlls).
+It does not perform block admission or derive the schedule. Supply
+
+- the signed header, posterior active validators, posterior η₃ and the
+  selected schedule entry (32-byte fallback key or 33-byte winning ticket)
+- prior validator records, prior assignments and the complete accepted
+  list of newly available reports as described above
+- separate `%AuditSpace` header storage, report scratch and candidate slots.
+
+The resulting `%AuditBlock` owns the signed header hash and entropy output.
+Keep prior validator descriptors, key bytes and candidate slots alive and
+immutable for all duties. Reuse the header and report scratch immediately.
+Use only successful results, with separate live storage for each fork.
+A proof of selection binds the entropy output. Two headers may share that
+output. Signed announcements also bind the full signed header hash.
+
+Call `@audit.challenge(block, validator, data)` with a 41-byte buffer and
+pass the returned registered public key, context and empty auxiliary
+message to an external Thin prover. Keep the buffer live for the request.
+Pass the 96-byte answer to `@audit.initial(block, validator, proof)` even for
+your own proofs. An absent result indicates failure. A present result
+with count zero is a verified empty selection.
+
+### Linked checks
+
+After [Bandersnatch setup](../lib/crypto/bandersnatch/README.md), run
+
+```sh
+python3 -B verification/audit/check.py
+python3 -B verification/stf/safrolecheck.py build/conformance
+```
+
+The latter requires the pinned JAM vector tree at the supplied path.
+[fixture.py](../verification/audit/fixture.py) exposes `fixture(n)` for
+6 and 1023 validators. Its dictionary contains concatenated Bandersnatch
+`keys`, signed `header`, verified `entropy`, `seal_context` and concatenated
+initial `proofs` for indices zero through five. A separate Rust program
+generates and verifies Thin proofs with locked ark-vrf and public test
+seeds. It never uses node secrets. For position i below six repeat byte
+i + 1 32 times. Otherwise repeat LE32(i + 1) eight times.
+
+Slot six uses a zero fallback seed, parent byte 0x55 repeated 32 times,
+zero state commitment and no markers or offenders. The extrinsic hashes
+are supplied by the independent guarantee fixture for assurances of
+core one by the first 5 or 683 validators. These are signed component
+fixtures. The linked test supplies a separate minimal accepted report
+view and exercises a prior-set resize independently of block admission.

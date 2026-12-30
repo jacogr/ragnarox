@@ -1,0 +1,76 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Linked selection check. Fixed argument list supplied by check.py.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:header> { @header.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport, @report.read }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:initial> { %AuditInput, %AuditSpace, @audit.open, @audit.challenge, @audit.initial }
+
+; Verify a signed fixture against a separately supplied prior set.
+define i1 @rx_initial(i64 %v, i64 %validator, ptr(&const %Bytes) %args, i64 %expected) {
+	~cfg = @config.full()
+	; The fixture's posterior set determines the selected capacity.
+	&if icmp eq i64 %args[1]/len, 192 { ~cfg = @config.tiny() }
+	%n = mul i64 &(zext i32 ~cfg/cores to i64), 3
+	&try icmp eq i64 %args[1]/len, &(mul i64 %n, 32)
+	&try icmp ule i64 %v, %n
+	&try icmp eq i64 %args[2]/len, &(mul i64 %v, 32)
+	~prior: [1023 x %ValidatorKey] = zeroinitializer
+	~post: [1023 x %ValidatorKey] = zeroinitializer
+	~i: i64 = 0
+	; Assign keys by position, keeping the prior and posterior arrays disjoint.
+	&while icmp ult i64 ~i, %n {
+		%at = mul i64 ~i, 32
+		~post[~i]/bander/bytes = &try(success) @slice.sub(%args[1], %at, 32)
+		; An epoch transition may enlarge the validator set.
+		&if icmp ult i64 ~i, %v {
+			~prior[~i]/bander/bytes = &try(success) @slice.sub(%args[2], %at, 32)
+		}
+		~i = add i64 ~i, 1
+	}
+	~input: %AuditInput = zeroinitializer
+	~r: %Reader = @reader.from(%args[0])
+	~input/header = &try(success) @header.read(~r, ~cfg)
+	&try icmp eq i64 ~r/pos, %args[0]/len
+	~input/posterior = @slice.from(&addr(~post[0]), %n)
+	~input/prior = @slice.from(&addr(~prior[0]), %v)
+	~input/sealer = %args[3]
+	~input/seed = %args[4]
+	~assigned: [341 x %Assignment] = zeroinitializer
+	~input/assignments = @slice.from(&addr(~assigned[0]), &(udiv i64 %n, 3))
+	~reports: [1 x %WorkReport]
+	~digests: [1 x %WorkDigest]
+	; Keep the empty case on the same authentication path.
+	&if icmp ne i64 %args[5]/len, 0 {
+		~r = @reader.from(%args[5])
+		~reports[0] = &try(success) @report.read(~r, ~cfg, &(@slice.from(&addr(~digests[0]), 1)))
+		&try icmp eq i64 ~r/pos, %args[5]/len
+		~assigned[1]/present = true
+		~assigned[1]/guarantee/report = ~reports[0]
+		~input/available = @slice.from(&addr(~reports[0]), 1)
+	}
+	~buf: [393 x i8]
+	~slots: [341 x %Candidate]
+	~space: %AuditSpace
+	~space/scratch = @slice.from(&addr(~buf[0]), 393)
+	~space/slots = @slice.from(&addr(~slots[0]), 341)
+	~block = &try(success) @audit.open(~cfg, ~input, ~space)
+	&try @str.equal(%args[6], &(@slice.from<&const i8>(&addr(~block/hash[0]), 32)))
+	~data: [41 x i8]
+	%request = &try(success) @audit.challenge(~block, %validator, ~data)
+	&try @str.equal(%request/context, %args[7])
+	&try icmp eq i64 %request/message/len, 0
+	~duties = &try(success) @audit.initial(~block, %validator, %args[8])
+	&try icmp eq i64 ~duties/count, %expected
+	; Only core one can be selected in this sparse fixture.
+	&if icmp ne i64 %expected, 0 { &try icmp eq i16 ~duties/cores[0], 1 }
+	&ret true
+}
