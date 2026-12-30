@@ -5,7 +5,7 @@ XLLC ?= build/xllc
 # Set PVM_FUSION=1 to enable prepared instruction fusion.
 export PVM_FUSION ?= 0
 
-.PHONY: check setup verify-pvm bench-pvm
+.PHONY: check setup verify-pvm bench-pvm bench-ed25519
 check: setup
 	XLLC="$(XLLC)" tools/native-xllc test tests -O0
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
@@ -16,6 +16,9 @@ verify-pvm: setup
 
 bench-pvm: setup
 	XLLC="$(XLLC)" python3 verification/pvm/bench.py
+
+bench-ed25519: setup
+	XLLC="$(XLLC)" python3 -B verification/crypto/bench.py
 
 setup:
 	git submodule update --init
