@@ -86,3 +86,21 @@ pass the native verifier before it can enter the view.
 
 The fixture keeps reservations in memory for one process only. Live callers
 must persist the reservation before signing and recover it across restarts.
+
+## Local assurance
+
+In the positive scenario validator zero obtains its real audit chunk
+and path from the prepared guarantor. This package has no exports.
+After verified custody the local request goes to an external public
+test signer. The provider checks the parent, canonical bitmap and
+registered key before signing once. The native adapter verifies the
+reply and compares it with the independently signed sealed envelope.
+The harness places this record last, collects the complete batch in
+validator order and submits it to Assurances before opening audit duties.
+
+These offline scenarios use fixed, independent fixtures. The remaining
+votes are peer inputs. Nonempty exports and proof pages are tested in
+[the custody cases](../../tests/assurance/column.xlls). Production callers
+must pin delivered data independently of guarantor storage and reserve
+signing before provider invocation as described in
+[availability assurance](../../assurance/README.md).
