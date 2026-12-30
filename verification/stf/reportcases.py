@@ -158,16 +158,21 @@ def transition(lib, full, values):
     # Bound output by old plus incoming wire data, keys, pairs and counters.
     cap = len(values[0]) + len(values[3]) + 512 * cores + 1024
     out, scratch = c.create_string_buffer(cap), c.create_string_buffer(cap)
+    # A premature zero success tag must be observable on rejection.
+    c.memset(out, 0xA5, cap)
     size = lib.rx_reports(full, src, *destinations, out, scratch, cap)
     # A missing context or failed serialization is never a protocol rejection.
     if size in (-2, 0):
         # Even a late rejection must leave both destinations intact.
-        if any(bytes(d) != b"\xa5" * c.sizeof(d) for d in destinations) or any(out.raw):
+        if any(bytes(d) != b"\xa5" * c.sizeof(d) for d in (*destinations, out)):
             raise ValueError("rejection changed destinations")
         return size
     # Successful calls publish only the serialized prefix.
     if not 0 < size <= cap:
         raise ValueError("fixture decode or staging failed")
+    # Serialization has no permission to touch bytes past the published prefix.
+    if out.raw[size:] != b"\xa5" * (cap - size):
+        raise ValueError("serialization changed unused output bytes")
     return out.raw[:size]
 
 
