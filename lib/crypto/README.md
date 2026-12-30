@@ -58,3 +58,36 @@ second square-root candidate is needed only if the first fails.
 [ZIP 215](https://zips.z.cash/zip-0215) permits unreduced y and both
 signs for x = 0. Check the cofactored difference with three doublings
 and X = 0, Y = Z, Z ≠ 0, avoiding inversion and re-encoding.
+
+## Verification
+
+Import `@ed25519.verify` from `<rx-crypto:ed25519>`. Pass the public
+key (32 bytes), message and signature (64 bytes) as borrowed `%Bytes`
+in that order. The result is a Boolean. Callers supply any protocol
+domain prefix as part of the message. There is no signing API.
+
+[ed25519.xlls](ed25519.xlls) implements the plain Ed25519 verification
+equation from [RFC 8032 §5.1.7](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7)
+with [ZIP 215](https://zips.z.cash/zip-0215) validation as specified in
+[notation.tex](../../vendor/graypaper/text/notation.tex). It checks
+S < L and decodes both the public key A and signature point R.
+It hashes the original bytes R ‖ A ‖ message using the streaming
+[SHA-512](../hash/sha512.xlls) implementation. With h equal to that
+digest reduced modulo L, it accepts exactly when
+[8]([S]B − [h]A − R) is the identity. This replaces the upstream
+packed-point comparison and avoids copying the message.
+
+[ed25519scalar.xlls](ed25519scalar.xlls) ports reduce and modL.
+The signature scalar is compared directly, never reduced. Only the
+challenge uses signed byte coefficients. Each high coefficient starts
+at most 255 in magnitude. Each folded digit is recentered to [−128,127].
+The final carry can reach a given position directly only once, as the
+fold moves down one byte at a time. With a coefficient bound of 256,
+the product is at most 16 × 256 × 255. Including the incoming carry
+and rounding offset keeps the intermediate below 2^21 in magnitude
+and the outgoing carry below 8192. The last four order digits in each
+fold are zero. Those four carry steps reduce the carry magnitude to
+at most one, preserving the bound. The final high-nibble correction
+has magnitude at most 16 times a byte. Signed shifts replace floor
+division, and the final two passes from modL are combined by propagating
+each corrected carry to the next byte before reducing that byte.
