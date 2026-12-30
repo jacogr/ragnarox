@@ -343,3 +343,11 @@ divided by 121, capped at the entire 32-bit page domain. The driver
 can retry with larger local storage for effects and serialization.
 Exhausting verifier workspace is a local failure and never changes
 guest gas or commits an incomplete map.
+
+The [signed forks](../chain/README.md) also use
+`native(out, root, level, full=True)`. Run each profile in a separate
+process for its matching Bandersnatch setup. The Full image retains up
+to 14,400 headers and sizes the validator, core and epoch arrays for
+Full. Its synthetic chains carry no work. The replay workspace still
+limits the prior backlog to 24 ready entries and 384 queued digests.
+The trace extent helper `@rx_extent` and historical driver remain Tiny only.

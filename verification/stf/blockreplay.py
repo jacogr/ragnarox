@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Derive complete tiny state from genesis and a sequence of signed blocks."""
+"""Derive complete state from genesis and a sequence of signed blocks."""
 
 from collections import deque
 import argparse
@@ -27,13 +27,16 @@ class Output(c.Structure):
     _fields_ = [("key", c.c_uint8 * 31), ("data", c.c_void_p), ("length", c.c_uint64)]
 
 
-def native(out: Path, root: Path, level: str):
+def native(out: Path, root: Path, level: str, *, full=False):
     """Build the linked STF and root calculator. Only SRS bytes come from root."""
     imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
                "-I", "rx-crypto=lib/crypto", "-I", "rx-merkle=merkle", "-I", "rx-pvm=pvm",
                "-I", "vendor/xllc-bindings/bindings/libc"]
+    # Select both the transition constants and matching verification setup.
+    if full:
+        imports.append("-Dreplay_full")
     lib = verify.build_library(out, HERE / "blockreplay.xlls", imports, level=level, libraries=(bander.build(),))
-    bander.initialize(lib, root, 6)
+    bander.initialize(lib, root, 1023 if full else 6)
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_record_size.restype = size
     # Match the stride before reading or writing any host array.
@@ -56,16 +59,16 @@ def native(out: Path, root: Path, level: str):
         raise ValueError("trie layout mismatch")
     trie.rx_rebuild.argtypes = [ptr, size, ptr, ptr]
     trie.rx_rebuild.restype = c.c_bool
-    return Engine(lib, trie)
+    return Engine(lib, trie, full=full)
 
 
 class Engine:
     """Hold only successfully derived map entries, root and signed ancestors."""
 
-    def __init__(self, lib, trie):
+    def __init__(self, lib, trie, *, full=False):
         """Start without an authenticated parent."""
         self.lib, self.trie = lib, trie
-        self.headers = deque(maxlen=24)
+        self.headers = deque(maxlen=14400 if full else 24)
         self.state, self.root = {}, b""
 
     def commitment(self, state):

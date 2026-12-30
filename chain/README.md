@@ -90,3 +90,6 @@ voting on a finality conflict.
 
 Run `tools/native-xllc test tests/chain/selection.xlls -O0` and repeat at
 `-O3` for fork policy, equivocations, evidence changes and finalization.
+
+The [signed fork integration](../verification/chain/README.md) exercises
+Tiny and Full transitions with independent state root checks.
