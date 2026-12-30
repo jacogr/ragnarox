@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 statistics.tex, per-block core activity.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <rx-codecs:bits> { @bits.at }
+&import <rx-types:config> { %Config }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:stateactivity> { %CoreStats }
+&import <rx-stf:statistics> { @statistics.add }
+
+; Incoming reports contribute refinement counters and the auditable bundle.
+define private ?%CoreStats @incoming(%CoreStats %prior, %WorkReport %report) {
+	~row: %CoreStats = %prior
+	~row/bundleBytes = &try @statistics.add(~row/bundleBytes, %report/availability/length)
+	~i: i64 = 0
+	; Every digest contributes actual gas, including unsuccessful refinements.
+	&while icmp ult i64 ~i, %report/digests/len {
+		%d = &addr(%report/digests/data[~i])
+		~row/imports = &try @statistics.add(~row/imports, %d[0]/imports)
+		~row/exports = &try @statistics.add(~row/exports, %d[0]/exports)
+		~row/extrinsics = &try @statistics.add(~row/extrinsics, %d[0]/extrinsics)
+		~row/extrinsicBytes = &try @statistics.add(~row/extrinsicBytes, %d[0]/size)
+		~row/gas = &try @statistics.add(~row/gas, %d[0]/used)
+		~i = add i64 ~i, 1
+	}
+	&ret ~row
+}
+
+; Populate disposable core rows from admitted guarantees, assurance bits
+; and the separate newly available reports supplied by assurance processing.
+define ?%Slice(%CoreStats) @statistics.cores(%Config %cfg, %Extrinsic %xt,
+		%Slice(%WorkReport) %available, %Slice(%CoreStats) %work) {
+	%n = zext i32 %cfg/cores to i64
+	%rows = &try @slice.sub(%work, 0, %n)
+	~i: i64 = 0
+	; Reset every core, including those absent from both report lists.
+	&while icmp ult i64 ~i, %n {
+		~row: %CoreStats = zeroinitializer
+		~j: i64 = 0
+		; Popularity counts each set bit, independent of the quorum threshold.
+		&while icmp ult i64 ~j, %xt/assurances/len {
+			%bits = &addr(%xt/assurances/data[~j]/available)
+			; The selected profile fixes the exact bit count.
+			&if icmp ne i64 %bits[0]/len, %n { &ret(none) }
+			%set = &try @bits.at(%bits[0], ~i)
+			~row/popularity = add i64 ~row/popularity, &(zext i1 %set to i64)
+			~j = add i64 ~j, 1
+		}
+		%rows/data[~i] = ~row
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Only incoming guaranteed reports count toward this block's refinement.
+	&while icmp ult i64 ~i, %xt/guarantees/len {
+		%report = &addr(%xt/guarantees/data[~i]/report)
+		~core: i64 = %report[0]/core/value
+		; Check the report before indexing caller storage.
+		&if icmp uge i64 ~core, %n { &ret(none) }
+		%rows/data[~core] = &try @incoming(%rows/data[~core], %report[0])
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Newly available bundles and padded segments contribute only DA load.
+	&while icmp ult i64 ~i, %available/len {
+		~index: i64 = %available/data[~i]/core/value
+		; Available reports can address different cores from incoming ones.
+		&if icmp uge i64 ~index, %n { &ret(none) }
+		~segments: i64 = %available/data[~i]/availability/segments
+		; The protocol bound also keeps the ceiling and multiplication in range.
+		&if icmp ugt i64 ~segments, 3072 { &ret(none) }
+		%padded = udiv i64 &(add i64 &(mul i64 ~segments, 65), 63), 64
+		%load = &try @statistics.add(%available/data[~i]/availability/length, &(mul i64 %padded, 4104))
+		%rows/data[~index]/daLoad = &try @statistics.add(%rows/data[~index]/daLoad, %load)
+		~i = add i64 ~i, 1
+	}
+	&ret %rows
+}

@@ -54,3 +54,19 @@ Success returns the live prefix sorted by unsigned service ID. On short
 storage, unordered or duplicate accumulation keys or overflow, the function
 returns `none`. Discard work on failure. Commit only the successful slice
 to state. Neither inputs nor any previously committed rows may alias work.
+
+## Core rows
+
+Use `@statistics.cores(config, extrinsic, available, work)` from
+`<rx-stf:statisticscores>`. Supply the admitted extrinsic and a separate
+slice of newly available work reports from assurance processing.
+Incoming reports contribute their bundle length and digest loads.
+Popularity counts set assurance bits per core. Only newly available
+reports contribute data load, with 4,104 bytes per segment after rounding
+the padded segment count up to the nearest integer.
+
+Reserve one disposable `%CoreStats` row per configured core, separate
+from inputs and committed state. Success returns all rows in core order,
+including zero rows. Short storage, invalid report cores, malformed
+assurance bitmaps, excessive segment counts or unsigned 64-bit overflow
+return `none`. Discard work on failure.
