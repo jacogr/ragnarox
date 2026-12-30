@@ -68,3 +68,31 @@ for all 117 submissions. The remaining 939 blocks have no substitutions.
 The replay does not execute transfers, check signatures or cover full
 block traces. Adapter capacities match the tiny block checker (256
 preimages, two guarantees, 32 digests, six assurances and 16 verdicts).
+
+## Isolated preimage cases
+
+Run the generated checks without external files. Run the nine isolated
+cases per profile on master against the same pinned checkout.
+
+```sh
+python3 -B verification/stf/test_preimages_cases.py
+python3 -B verification/stf/preimages_cases.py /path/to/jam-test-vectors
+```
+
+The verifier authenticates each profile's nine binary and nine JSON
+files with SHA-256 over sorted checksum lines. It reconstructs the
+complete binary framing independently from JSON before passing the
+original input prefix to xllc. Account projections use C(255, s) presence
+markers and exact blob and request keys. No unprovided account fields
+are inferred. The isolated model has no transfers, so both admission
+and integration receive the same prior accounts.
+
+Each profile has four accepted batches and five rejected
+batches, including duplicates, ordering errors, unrequested data and
+already supplied data. The error labels belong to the fixtures. Rejection
+must leave the original state unchanged. On acceptance the verifier
+compares all account records and serialized service counters. The prior
+statistics are empty, and admitted submissions feed
+`@statistics.services` once with no other activity. The 256-item case
+exercises the maximum batch count. Generated tests cover the 32 MiB
+limit independently because no oversized fixture is supplied.
