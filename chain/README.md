@@ -70,9 +70,12 @@ one immutable snapshot.
   ineligible. A later conflicting header cannot displace finality.
 * With `strict = false`, the GP audit condition applies to the candidate.
   With `strict = true`, a conservative local voter additionally requires
-  every unfinalized ancestor to be audited. The anchor itself remains
-  eligible unless a finalized accumulation conflicts with verified
-  evidence. That case returns `conflict = true` without any candidates.
+  every unfinalized ancestor to be audited. Only genesis is intrinsically
+  audited. An unaudited finalized anchor cannot itself be selected, but
+  audited descendants remain reachable. If no head qualifies, the best
+  set is empty and `@chain.latest` returns absence. A finalized accumulation
+  conflicting with verified evidence separately sets `conflict = true`
+  and withholds all candidates.
 * The result lists **all** maximum-score entries, including fallback
   descendants tied with ancestors. `@chain.latest` is an optional local
   preference for the latest slot among those ties. `@chain.target`
