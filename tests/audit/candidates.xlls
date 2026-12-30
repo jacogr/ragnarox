@@ -1,0 +1,101 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport, @report.read }
+&import <rx-audit:candidates> { %Candidate, @audit.candidates, @audit.draw }
+
+&test "Tiny candidates match prior reports and preserve holes across forks" {
+	%cfg = @config.tiny()
+	~wire: [393 x i8] = zeroinitializer
+	~wire[68] = 6
+	~wire[273] = 1
+	~wire[309] = 1
+	~r: %Reader = @reader.from(@slice.from<&const i8>(&addr(~wire[0]), 393))
+	~digests: [1 x %WorkDigest]
+	~items: [2 x %WorkReport]
+	~items[0] = &try @report.read(~r, %cfg, &(@slice.from(&addr(~digests[0]), 1)))
+	~prior: [2 x %Assignment] = zeroinitializer
+	~prior[1]/present = true
+	~prior[1]/guarantee/report = ~items[0]
+	%assignments = @slice.from(&addr(~prior[0]), 2)
+	~available = @slice.from(&addr(~items[0]), 1)
+	~buf: [393 x i8]
+	%work = @slice.from(&addr(~buf[0]), 393)
+	~a: [2 x %Candidate]
+	~b: [2 x %Candidate]
+	%slots = @slice.from(&addr(~a[0]), 2)
+	%other = @slice.from(&addr(~b[0]), 2)
+	%q = &try @audit.candidates(%cfg, 6, %assignments, ~available, %slots, %work)
+	%empty = &try @audit.candidates(%cfg, 6, %assignments, zeroinitializer, %other, %work)
+	&try !%q/data[0]/present
+	&try %q/data[1]/present
+	~seed: [32 x i8] = zeroinitializer
+	%bytes = @slice.from<&const i8>(&addr(~seed[0]), 32)
+	~draw = &try @audit.draw(%q, %bytes)
+	&try icmp eq i64 ~draw/count, 1
+	&try icmp eq i16 ~draw/cores[0], 1
+	%none = &try @audit.draw(%empty, %bytes)
+	&try icmp eq i64 %none/count, 0
+	; Changing the report without moving cores must invalidate the match.
+	~items[0]/gas = 1
+	&try(none) @audit.candidates(%cfg, 6, %assignments, ~available, %other, %work)
+	~items[0]/gas = 0
+	~items[1] = ~items[0]
+	~available/len = 2
+	&try(none) @audit.candidates(%cfg, 6, %assignments, ~available, %other, %work)
+	~items[1]/core/value = 0
+	~prior[0]/present = true
+	~prior[0]/guarantee/report = ~items[1]
+	&try(none) @audit.candidates(%cfg, 6, %assignments, ~available, %other, %work)
+	~available/len = 1
+	~prior[1]/present = false
+	&try(none) @audit.candidates(%cfg, 6, %assignments, ~available, %other, %work)
+	&try(none) @audit.candidates(%cfg, 9, %assignments, zeroinitializer, %other, %work)
+}
+
+&test "Full removes holes after ten draws and retains the prior active prefix" {
+	~prior: [341 x %Assignment] = zeroinitializer
+	%assignments = @slice.from(&addr(~prior[0]), 341)
+	~slots: [341 x %Candidate]
+	%out = @slice.from(&addr(~slots[0]), 341)
+	%cfg = @config.full()
+	%short = &try @audit.candidates(%cfg, 33, %assignments, zeroinitializer, %out, zeroinitializer)
+	&try icmp eq i64 %short/len, 11
+	~slots[0]/present = true
+	~seed: [32 x i8] = zeroinitializer
+	%bytes = @slice.from<&const i8>(&addr(~seed[0]), 32)
+	; With eleven active cores the only live core is drawn last.
+	%miss = &try @audit.draw(%short, %bytes)
+	&try icmp eq i64 %miss/count, 0
+	%full = &try @audit.candidates(%cfg, 1023, %assignments, zeroinitializer, %out, zeroinitializer)
+	&try icmp eq i64 %full/len, 341
+	~i: i64 = 0
+	; Make every draw visible to check both little-endian counter groups.
+	&while icmp ult i64 ~i, 341 {
+		~slots[~i]/present = true
+		~i = add i64 ~i, 1
+	}
+	~all = &try @audit.draw(%full, %bytes)
+	&try icmp eq i64 ~all/count, 10
+	&try icmp eq i16 ~all/cores[0], 104
+	&try icmp eq i16 ~all/cores[1], 37
+	&try icmp eq i16 ~all/cores[2], 187
+	&try icmp eq i16 ~all/cores[3], 93
+	&try icmp eq i16 ~all/cores[4], 1
+	&try icmp eq i16 ~all/cores[5], 70
+	&try icmp eq i16 ~all/cores[6], 8
+	&try icmp eq i16 ~all/cores[7], 234
+	&try icmp eq i16 ~all/cores[8], 290
+	&try icmp eq i16 ~all/cores[9], 265
+	~slots[37]/present = false
+	~less = &try @audit.draw(%full, %bytes)
+	&try icmp eq i64 ~less/count, 9
+	&try icmp eq i16 ~less/cores[1], 187
+	&try icmp eq i16 ~less/cores[8], 265
+	&try(none) @audit.draw(%full, &s"short")
+}

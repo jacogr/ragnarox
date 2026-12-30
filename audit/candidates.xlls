@@ -1,0 +1,120 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex eq:auditselection and eq:initialaudit.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le32, @store.le32 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:report> { %WorkReport, @report.stage }
+&import <rx-types:statework> { %Assignment }
+
+%Candidate = &struct { present: i1, hash: [32 x i8] }
+%InitialDuties = &struct { count: i64, cores: [10 x i16] }
+
+; Commit the entire canonical report, including lookup and work digests.
+define private i1 @identify(%Config %cfg, %WorkReport %report, %Slice(i8) %scratch, &ref [32 x i8] ~hash) {
+	~w: %Writer = @writer.from(%scratch)
+	&try @report.stage(~w, %cfg, %report)
+	@blake2b.256(@slice.from<&const i8>(%scratch/data, ~w/pos), ~hash)
+	&ret true
+}
+
+; Match the accepted Assurances output to prior C(10) before any resize.
+; Only the active prefix participates. Scratch and slots are disposable on failure.
+define ?%Slice(%Candidate) @audit.candidates(%Config %cfg, i64 %validators, %Slice(%Assignment) %prior,
+		%Slice(%WorkReport) %available, %Slice(%Candidate) %slots, %Slice(i8) %scratch) {
+	; Bound the prior set independently of the posterior epoch marker.
+	&if !@config.validators(%cfg, %validators) { &ret(none) }
+	; Assignment storage covers the configured capacity even for a shorter set.
+	&if icmp ne i64 %prior/len, &(zext i32 %cfg/cores to i64) { &ret(none) }
+	%n = udiv i64 %validators, 3
+	; The two profiles share the Full shuffle bound.
+	&if icmp ugt i64 %n, 341 { &ret(none) }
+	%out = &try @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	; A missing entry consumes a draw just like a live entry.
+	&while icmp ult i64 ~i, %n {
+		%out/data[~i]/present = false
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Assurances emits each newly available report once, in core order.
+	&while icmp ult i64 ~i, %available/len {
+		%core = %available/data[~i]/core/value
+		; An idle or inactive core cannot become available.
+		&if icmp uge i64 %core, %n { &ret(none) }
+		; The accepted report requires a live prior assignment.
+		&if !%prior/data[%core]/present { &ret(none) }
+		; Reject duplicate or reordered entries before indexing the output again.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			; Strict increase enforces uniqueness as well as order.
+			&if icmp ule i64 %core, %available/data[%prev]/core/value { &ret(none) }
+		}
+		~hash: [32 x i8]
+		; Use the same report identity as announcements and judgments.
+		&if !@identify(%cfg, %prior/data[%core]/guarantee/report, %scratch, ~hash) { &ret(none) }
+		; The incoming report must also be encodable and fit the workspace.
+		&if !@identify(%cfg, %available/data[~i], %scratch, %out/data[%core]/hash) { &ret(none) }
+		%expected = @slice.from<&const i8>(&addr(~hash[0]), 32)
+		%actual = @slice.from<&const i8>(&addr(%out/data[%core]/hash[0]), 32)
+		; A different report for the same core cannot replace its assignment.
+		&if !@str.equal(%expected, %actual) { &ret(none) }
+		%out/data[%core]/present = true
+		~i = add i64 ~i, 1
+	}
+	&ret %out
+}
+
+; utilities.tex eq:sequencefromhash. Consume at most the first ten draws
+; of the removal shuffle. The caller must authenticate the seed separately.
+define ?%InitialDuties @audit.draw(%Slice(%Candidate) %q, %Bytes %seed) {
+	; Require an active profile and a complete Bandersnatch output.
+	&if icmp ult i64 %q/len, 2 { &ret(none) }
+	; Keep every pool access inside the fixed Full capacity.
+	&if icmp ugt i64 %q/len, 341 { &ret(none) }
+	; The trailing four bytes belong to the digest counter.
+	&if icmp ne i64 %seed/len, 32 { &ret(none) }
+	~input: [36 x i8]
+	~hash: [32 x i8]
+	~pool: [341 x i16]
+	~i: i64 = 0
+	; Copy the seed once for both groups of eight words.
+	&while icmp ult i64 ~i, 32 {
+		~input[~i] = %seed/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each active core occurs once regardless of availability.
+	&while icmp ult i64 ~i, %q/len {
+		~pool[~i] = trunc i64 ~i to i16
+		~i = add i64 ~i, 1
+	}
+	~out: %InitialDuties = zeroinitializer
+	%limit = select i1 &(icmp ult i64 %q/len, 10), i64 %q/len, i64 10
+	~i = 0
+	; Replace each selected position by the current tail before drawing again.
+	&while icmp ult i64 ~i, %limit {
+		%word = urem i64 ~i, 8
+		; Only draws zero and eight need a fresh digest.
+		&if icmp eq i64 %word, 0 {
+			@store.le32(&addr(~input[32]), &(trunc i64 &(udiv i64 ~i, 8) to i32))
+			@blake2b.256(@slice.from<&const i8>(&addr(~input[0]), 36), ~hash)
+		}
+		%draw = @load.le32(&addr(~hash[&(mul i64 %word, 4)]))
+		%left = sub i64 %q/len, ~i
+		%at = urem i64 &(zext i32 %draw to i64), %left
+		%core = ~pool[%at]
+		~pool[%at] = ~pool[&(sub i64 %left, 1)]
+		; Filter holes only after spending their draw.
+		&if %q/data[&(zext i16 %core to i64)]/present {
+			~out/cores[~out/count] = %core
+			~out/count = add i64 ~out/count, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
