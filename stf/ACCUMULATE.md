@@ -61,7 +61,7 @@ the difference between the initial and final balances for either choice.
 
 A local error publishes no journal prefix, including any checkpoints.
 Discard scratch on failure. The known calls still tracked by #384 raise
-`&HostError::Unsupported` until implemented. Provisions are empty until provide lands.
+`&HostError::Unsupported` until implemented.
 
 See the [initialization](../tests/stf/accinit.xlls) and
 [guest execution](../tests/stf/accumulate.xlls) cases.
@@ -108,3 +108,23 @@ transfer slot and 128 memo bytes per deferred transfer. Result
 transfers borrow both arrays until scratch reuse. Their order and
 live prefix follow the selected checkpoint. See the
 [transfer tests](../tests/stf/hosttransfer.xlls).
+
+## Preimage requests
+
+Query (24), solicit (25) and forget (26) charge 643, 2193 and 3250
+respectively. Each checks r9 against the preimage length domain before
+reading the 32-byte hash at r8 or resolving r7. Query packs the count
+and up to three slots in r7 and r8. Missing and pending requests have
+distinct encodings. Mutations require the service or its effective
+supervisor. The journal applies deposit checks and the configured
+expunge period. See the [request tests](../tests/stf/hostrequest.xlls).
+
+## Provisions
+
+Provide (28) charges 3980 plus mem(2264, r9). A matching pending
+request permits one copy of the blob per recipient. The journal
+remains unchanged. The §12 caller applies the selected provisions
+after merging accounts. Supply one provision slot per accepted pair
+and enough blob space for the retained prefix plus the next candidate.
+Result views borrow these buffers until scratch reuse. See the
+[provision tests](../tests/stf/hostprovide.xlls).
