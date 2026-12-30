@@ -61,8 +61,11 @@ Import [the service view](services.xlls) from `<rx-stf:services>`.
 `@services.init(prior, changes, arena)` borrows a unique-key dictionary
 of immutable `%StateEntry` records, a writable slice of `%ServiceChange`
 rows and a writable byte slice. Use disjoint, live buffers and a single
-writer per journal. The prior may be unsorted. Keep inputs and scratch
-disjoint from the writable suffix. Treat the fields of the view and
+writer per journal. The prior may be unsorted. Keep scratch disjoint from the
+entire journal, immutable prior, input key and payload. Storage key
+construction writes the prefix before reading the key, and a write
+copies the payload later. Inputs may borrow retained journal values
+but must stay disjoint from the writable suffix. Treat the view and
 its marks as private. Only the first `count` changes and `used` bytes
 are live. A failed operation may dirty unused space.
 
