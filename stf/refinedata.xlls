@@ -1,0 +1,76 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, historical_lookup and export.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot, %Hash }
+&import <rx-stf:services> { %Services, %DataRead, @services.account }
+&import <rx-stf:servicepolicy> { @services.historical }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, @host.target }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::NONE, &HostCode::FULL, @calls.charge, @calls.memory }
+&import <rx-pvm:fetch> { @calls.copy }
+
+%Segment = &struct { bytes: [4104 x i8] }
+%Exports = &struct { slots: %Slice(%Segment), offset: i64, count: i64 }
+%Historical = &struct { services: %Services, self: %ServiceId, slot: %TimeSlot }
+
+; The historical lookup and compile calls share this read-only account selection.
+define ?%DataRead @historical.find(&const %Historical ~h, i64 %word, %Hash %hash) {
+	; The all-ones sentinel selects the work item service.
+	&if %id = @host.target(~h/self, %word) {
+		%account = &try @services.account(~h/services, %id)
+		; An absent service has no historical payload.
+		&if %account/present { &ret &try @services.historical(~h/services, %id, %hash, ~h/slot) }
+	}
+	~missing: %DataRead = zeroinitializer
+	&ret ~missing
+}
+
+; Charge by requested bytes and check the hash before resolving the target.
+define !(%HostError)%Reply @host.historical(&const %Historical ~h, &ref i64 ~gas,
+		&ref [13 x i64] ~r, &ref %Memory ~ram) {
+	%cost = add i128 1125, &(@calls.memory(264, ~r[11]))
+	; A shortfall preserves registers and memory.
+	&if !@calls.charge(~gas, %cost) { &ret &Reply::OutOfGas }
+	~buf: [32 x i8]
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], 32, &(@slice.from(&addr(~buf[0]), 32)))
+	; A partial hash interval is unreadable.
+	&if icmp ne i64 %n, 32 { &ret &Reply::Panic }
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~buf[0]), 32)
+	%data = &try(&HostError::State) @historical.find(~h, ~r[7], ~hash)
+	; An absent historical value ignores the output pointer.
+	&if !%data/present {
+		~r[7] = add i64 &HostCode::NONE, 0
+		&ret &Reply::Continue
+	}
+	&ret @calls.copy(~ram, ~r[7], ~r[9], ~r[10], ~r[11], %data/value)
+}
+
+; Append one owned, zero-padded segment at its package-wide index.
+define !(%HostError)%Reply @host.export(&ref %Exports ~out, &ref i64 ~gas,
+		&ref [13 x i64] ~r, &const %Memory ~ram) {
+	; The cost is fixed even for empty input.
+	&if !@calls.charge(~gas, 3521) { &ret &Reply::OutOfGas }
+	%size = select i1 &(icmp ult i64 ~r[8], 4104), i64 ~r[8], i64 4104
+	~segment: %Segment = zeroinitializer
+	%dst = @slice.from(&addr(~segment/bytes[0]), 4104)
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[7], %size, %dst)
+	; Input permission precedes even a full package.
+	&if icmp ne i64 %n, %size { &ret &Reply::Panic }
+	%index = add i128 &(zext i64 ~out/offset to i128), &(zext i64 ~out/count to i128)
+	; The package-wide limit is independent of local slots.
+	&if icmp uge i128 %index, 3072 {
+		~r[7] = add i64 &HostCode::FULL, 0
+		&ret &Reply::Continue
+	}
+	; Never report a caller allocation shortfall as FULL.
+	&if icmp uge i64 ~out/count, ~out/slots/len { &ret(failure) &HostError::Resources }
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out/slots/data[~out/count]/bytes[0]), ptr &addr(~segment/bytes[0]), i64 4104, i1 false)
+	~out/count = add i64 ~out/count, 1
+	~r[7] = trunc i128 %index to i64
+	&ret &Reply::Continue
+}

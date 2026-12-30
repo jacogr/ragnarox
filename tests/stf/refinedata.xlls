@@ -1,0 +1,110 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-stf:services> { %ServiceChange, @services.init, @services.put }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::NONE, &HostCode::FULL }
+&import <rx-stf:refinedata> { %Historical, %Segment, %Exports, @host.export, @host.historical }
+
+&test "export clips, pads and checks guest access before the package limit" {
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 2))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~pages[0]/bytes[0] = 9
+	~pages[1]/bytes[7] = 8
+	~slots: [2 x %Segment]
+	~out: %Exports = zeroinitializer
+	~out/offset = 3070
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = 65536
+	~r[8] = 1
+	~gas: i64 = 3521
+	&try(failure = &HostError::Resources) @host.export(~out, ~gas, ~r, ~ram)
+	&try icmp eq i64 ~out/count, 0
+	~out/slots = @slice.from(&addr(~slots[0]), 2)
+	~gas = 3521
+	%first = &try @host.export(~out, ~gas, ~r, ~ram)
+	&try icmp eq i8 %first, &Reply::Continue
+	&try icmp eq i64 ~r[7], 3070
+	&try icmp eq i8 ~slots[0]/bytes[0], 9
+	&try icmp eq i8 ~slots[0]/bytes[4103], 0
+	~r[7] = 65536
+	~r[8] = -1
+	~gas = 3521
+	%last = &try @host.export(~out, ~gas, ~r, ~ram)
+	&try icmp eq i8 %last, &Reply::Continue
+	&try icmp eq i64 ~r[7], 3071
+	&try icmp eq i8 ~slots[1]/bytes[4103], 8
+	~gas = 3521
+	%fault = &try @host.export(~out, ~gas, ~r, ~ram)
+	&try icmp eq i8 %fault, &Reply::Panic
+	&try icmp eq i64 ~r[7], 3071
+	~out/offset = -1
+	~r[8] = 0
+	~gas = 3521
+	%full = &try @host.export(~out, ~gas, ~r, ~ram)
+	&try icmp eq i8 %full, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::FULL
+	&try icmp eq i64 ~out/count, 2
+}
+
+&test "historical lookup uses the anchor slot, clips output and checks the full hash" {
+	~h: %Historical = zeroinitializer
+	~prior: [2 x %StateEntry]
+	~digest: [32 x i8]
+	@blake2b.256(&s"abc", ~digest)
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	&try @state.preimage(~h/self, ~hash, &s"abc", ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 2
+	~times/slots[0]/value = 1
+	~times/slots[1]/value = 2
+	~tag: [9 x i8]
+	&try @state.request(~h/self, ~hash, 3, ~times, @slice.from(&addr(~tag[0]), 9), ~prior[1])
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~h/services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code = ~hash
+	&try @services.put(~h/services, ~h/self, ~a)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.write(~ram, 65536, ~hash/bytes)
+	~r: [13 x i64] = zeroinitializer
+	~r[7] = -1
+	~r[8] = 65536
+	~r[9] = 69631
+	~r[10] = 2
+	~r[11] = 4
+	~gas: i64 = 1126
+	%short = &try @host.historical(~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	~h/slot/value = 1
+	~gas = 1127
+	%ok = &try @host.historical(~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %ok, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~r[7], 3
+	&try icmp eq i8 ~pages[0]/bytes[4095], 99
+	~h/slot/value = 2
+	~r[7] = -1
+	~r[9] = -1
+	~gas = 1127
+	%missing = &try @host.historical(~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %missing, &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::NONE
+	~r[8] = 69601
+	~gas = 1127
+	%bad = &try @host.historical(~h, ~gas, ~r, ~ram)
+	&try icmp eq i8 %bad, &Reply::Panic
+}
