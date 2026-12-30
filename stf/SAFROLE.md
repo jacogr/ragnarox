@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 These intermediate helpers follow [safrole.tex](../vendor/graypaper/text/safrole.tex)
 and [header.tex](../vendor/graypaper/text/header.tex) at Gray Paper v0.8.1.
-They do not authorize a block or validate a proof.
+The linked transition checks proofs. The individual helpers below operate on supplied inputs.
 
 ## Slots and keys
 
@@ -78,3 +78,66 @@ must be disjoint from the prior accumulator, even when the epoch changes.
 The new competition starts empty on a reset. Otherwise the best epoch's
 worth of identifiers survive the sorted merge. Reject the entire batch
 if any new ticket would be dropped.
+
+## Authenticated transition
+
+Import `<rx-stf:safrole>` and link the
+[Bandersnatch verifier](../lib/crypto/bandersnatch/README.md).
+Initialize the pinned setup for the selected profile before replay.
+A missing setup fails any required commitment or ring verification.
+Use `@config.tiny()` or `@config.full()`.
+
+Call `@safrole.apply` with these inputs in order.
+
+1. Supply the profile and a valid prior `%SafroleState` containing C(11),
+   C(6), C(9), C(8) and C(4).
+2. Pass prior staging keys C(7) and the raw sorted offender keys from
+   **computed post-judgment** C(5). These differ from the offender marker.
+3. Pass the decoded block and an inclusive wall-clock slot ceiling.
+4. Provide one exclusive, disjoint `%SafroleWork`. The workspace covers
+   the larger profile, including 1,023 validators, 600 slots, 16 ticket
+   submissions and a staged header. Reuse it only after consuming the result.
+
+Ticket ring proofs use the posterior pending commitment, posterior η₂
+and each entry byte. An epoch change recomputes that commitment after
+filtering even when there are no submissions. The selected author belongs
+to posterior C(8). A fallback seal requires the scheduled key. A ticketed
+seal must reproduce its scheduled identifier with the scheduled attempt.
+Both use posterior η₃ and the canonical header excluding its final 96 bytes.
+The entropy proof binds the verified seal output and has an empty message.
+Only then is posterior η₀ available.
+
+On failure discard the workspace. On success the optional result borrows
+prior state, staging and workspace bytes. Keep them live and unchanged.
+Use `state.active`, `state.previous`, `state.entropy` and `state.slot`
+for downstream consumers alongside their separately retained prior inputs.
+Publish only after all required transitions succeed. The caller still
+validates block ancestry, extrinsic commitment and other subsystems.
+
+`@safrole.isolated` accepts a slot, ceiling, submissions and a supplied
+32-byte entropy output in place of a signed block and ceiling. It checks
+ring proofs and derives markers but has no author, seal or entropy proof.
+Use it only for isolated STF inputs.
+
+## Signed replay
+
+After the linked verifier setup, run the focused check on the pinned
+`3044cc34256adc5fad4699935d04c24a41e7e5cd` vector checkout.
+
+```sh
+python3 -B verification/stf/safrolecheck.py /path/to/jam-test-vectors
+```
+
+The check authenticates four binary/JSON pairs in `traces/safrole`.
+Steps 1, 10, 12 and 13 cover fallback, the winning marker, epoch
+handover and ticketed sealing. All have empty prior judgments and no
+new offenders. The archived JSON slot is a replay ceiling. No wall
+clock is available. The check compares all five chapters and requires
+unchanged destinations on rejection, including altered proofs, seed
+inputs, markers, authors, a stale ceiling and a short destination.
+
+The combined replay calls `@trace.safrole` with the signed tiny block,
+post-judgment offender bytes, prior C(4), C(6), C(7), C(8), C(9), C(11),
+ceiling, 32 KiB of scratch and a separate output buffer (16 KiB suffices).
+It returns the byte count on success. C(4), C(6), C(8), C(9) and C(11)
+each have a four-byte little-endian length followed by the chapter bytes.
