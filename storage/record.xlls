@@ -1,0 +1,202 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local format for a signed transition and its complete posterior map.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty, @reader.le32, @reader.le64 }
+&import <lib:writer> { %Writer, @writer.from, @writer.le32, @writer.le64 }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable, @bytes.read.variable }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:header> { @header.read }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-chain:history> { %ChainTarget }
+
+%StoredBlock = &struct {
+	target: %ChainTarget, wire: %Bytes, parent: %Bytes, slot: %TimeSlot,
+	sealer: %Bytes, accumulated: %Bytes, state: %Slice(&const %StateEntry)
+}
+%Snapshot = &struct { block: %StoredBlock, ancestry: %Slice(&const %Bytes) }
+%MapSpace = &struct { entries: %Slice(%Entry), order: %Slice(i64) }
+
+; Translate the public state representation without casting typed pointers.
+define i1 @record.root(%Slice(&const %StateEntry) %state, %MapSpace %space, &ref [32 x i8] ~root) {
+	&try icmp uge i64 %space/entries/len, %state/len
+	~i: i64 = 0
+	; Copy keys but borrow each value, including present zero-length values.
+	&while icmp ult i64 ~i, %state/len {
+		%space/entries/data[~i]/key = %state/data[~i]/key
+		%space/entries/data[~i]/value = %state/data[~i]/value
+		~i = add i64 ~i, 1
+	}
+	%entries = @slice.from<&const %Entry>(%space/entries/data, %state/len)
+	&ret @trie.root(%entries, %space/order, ~root)
+}
+
+; Verify the full signed header prefix and its parent. The caller has
+; already checked the seal, extrinsics and transition under this profile.
+define private i1 @record.identity(%Config %cfg, &const %StoredBlock ~block) {
+	~r: %Reader = @reader.from(~block/wire)
+	%h = &try(success) @header.read(~r, %cfg)
+	%prefix = @slice.from<&const i8>(~block/wire/data, ~r/pos)
+	&try @str.equal(%prefix, ~block/target/header)
+	&try @str.equal(%h/unsigned/parent/bytes, ~block/parent)
+	&try icmp eq i32 %h/unsigned/slot/value, ~block/slot/value
+	&try icmp eq i64 &(urem i64 ~block/accumulated/len, 32), 0
+	~hash: [32 x i8]
+	@blake2b.256(%prefix, ~hash)
+	&try @str.equal(~block/target/hash, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+	; Only a genesis record is a bare header without transition facts.
+	&if @reader.empty(~r) {
+		&try icmp eq i64 ~block/accumulated/len, 0
+		&ret icmp eq i64 ~block/sealer/len, 0
+	}
+	%size = ~block/sealer/len
+	&ret or i1 &(icmp eq i64 %size, 32), &(icmp eq i64 %size, 33)
+}
+
+; Validate the lexicographic permutation left by the trie's MSB-first
+; partition. Never serialize an unchecked scratch index or repeated key.
+define private i1 @record.ordered(%Slice(&const %StateEntry) %state, %Slice(i64) %order) {
+	~i: i64 = 0
+	~prev: i64 = 0
+	; Strictly increasing distinct entries of this length form a permutation.
+	&while icmp ult i64 ~i, %state/len {
+		%at = %order/data[~i]
+		&try icmp ult i64 %at, %state/len
+		; Compare adjacent keys by their first differing byte.
+		&if icmp ne i64 ~i, 0 {
+			~j: i64 = 0
+			; The trie has already ruled out equal keys.
+			&while icmp ult i64 ~j, 31 {
+				%a = %state/data[~prev]/key[~j]
+				%b = %state/data[%at]/key[~j]
+				; A smaller leading byte fixes the complete order.
+				&if icmp ult i8 %a, %b { &break }
+				&try icmp eq i8 %a, %b
+				~j = add i64 ~j, 1
+			}
+			&try icmp ult i64 ~j, 31
+		}
+		~prev = %at
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; All payloads use exact lengths. A checksum covers local metadata and
+; extrinsic bytes as well as the two independently checked commitments.
+define ?%Bytes @record.encode(%Config %cfg, &const %StoredBlock ~block, %MapSpace %space, %Slice(i8) %dst) {
+	; Refuse inconsistent caller views before serializing anything.
+	&if !@record.identity(%cfg, ~block) { &ret(none) }
+	~digest: [32 x i8]
+	%state = ~block/state
+	; Computing the trie root rejects duplicate state keys.
+	&if !@record.root(%state, %space, ~digest) { &ret(none) }
+	%root = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	; The target root belongs to this block, not its parent.
+	&if !@str.equal(%root, ~block/target/root) { &ret(none) }
+	; Require a complete permutation before emitting canonical map order.
+	&if !@record.ordered(%state, %space/order) { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	; Version and profile delimit a single local record.
+	&if !@bytes.write.fixed(~w, 4, &s"RXB1") { &ret(none) }
+	; Store both chain geometry fields used by the header reader.
+	&if !@writer.le32(~w, %cfg/cores) { &ret(none) }
+	; Reject a truncated epoch field.
+	&if !@writer.le32(~w, %cfg/epoch) { &ret(none) }
+	; The signed hash is also the immutable lookup key.
+	&if !@bytes.write.fixed(~w, 32, ~block/target/hash) { &ret(none) }
+	; Keep the exact posterior target alongside the signed identity.
+	&if !@bytes.write.fixed(~w, 32, %root) { &ret(none) }
+	; Retain the whole original wire block including its extrinsic.
+	&if !@bytes.write.variable(~w, -1, ~block/wire) { &ret(none) }
+	; Preserve the verified fallback key or winning ticket.
+	&if !@bytes.write.variable(~w, 33, ~block/sealer) { &ret(none) }
+	; Only actual accumulation contributes to chain selection.
+	&if !@bytes.write.variable(~w, -1, ~block/accumulated) { &ret(none) }
+	; Bound decoding work by the declared number of entries.
+	&if !@writer.le64(~w, %state/len) { &ret(none) }
+	~i: i64 = 0
+	; Key order makes identical maps byte-identical across reimports.
+	&while icmp ult i64 ~i, %state/len {
+		%at = %space/order/data[~i]
+		%key = @slice.from<&const i8>(&addr(%state/data[%at]/key[0]), 31)
+		; The key occupies all 31 bytes, including leading zeroes.
+		&if !@bytes.write.fixed(~w, 31, %key) { &ret(none) }
+		; Values have an explicit length even when empty.
+		&if !@bytes.write.variable(~w, -1, %state/data[%at]/value) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~checksum: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(%dst/data, ~w/pos), ~checksum)
+	; Only a complete record may be committed.
+	&if !@bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~checksum[0]), 32))) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Decode a complete local record into caller-owned slots. Returned values
+; and header fields borrow the input, never a backend statement buffer.
+define ?%StoredBlock @record.decode(%Config %cfg, %Bytes %src, %Slice(%StateEntry) %slots, %MapSpace %space) {
+	; Bound the suffix subtraction before projecting the checksum.
+	&if icmp ult i64 %src/len, 32 { &ret(none) }
+	%length = sub i64 %src/len, 32
+	%payload = @slice.from<&const i8>(%src/data, %length)
+	%checksum = @slice.from<&const i8>(&addr(%src/data[%length]), 32)
+	~digest: [32 x i8]
+	@blake2b.256(%payload, ~digest)
+	; Reject a torn or damaged record before trusting its counts.
+	&if !@str.equal(%checksum, &(@slice.from<&const i8>(&addr(~digest[0]), 32))) { &ret(none) }
+	~r: %Reader = @reader.from(%payload)
+	%magic = &try @reader.take(~r, 4)
+	; Never infer a different version from its record length.
+	&if !@str.equal(%magic, &s"RXB1") { &ret(none) }
+	%cores = &try @reader.le32(~r)
+	%epoch = &try @reader.le32(~r)
+	; Pin the profile before interpreting the signed header.
+	&if icmp ne i32 %cores, %cfg/cores { &ret(none) }
+	; Epoch length also determines the ticket marker extent.
+	&if icmp ne i32 %epoch, %cfg/epoch { &ret(none) }
+	~b: %StoredBlock = zeroinitializer
+	~b/target/hash = &try @reader.take(~r, 32)
+	~b/target/root = &try @reader.take(~r, 32)
+	~b/wire = &try @bytes.read.variable(~r, -1)
+	~b/sealer = &try @bytes.read.variable(~r, 33)
+	~b/accumulated = &try @bytes.read.variable(~r, -1)
+	~h: %Reader = @reader.from(~b/wire)
+	%header = &try @header.read(~h, %cfg)
+	~b/target/header = @slice.from<&const i8>(~b/wire/data, ~h/pos)
+	~b/slot = %header/unsigned/slot
+	~b/parent = %header/unsigned/parent/bytes
+	; Check the derived header and local transition facts before reading state.
+	&if !@record.identity(%cfg, ~b) { &ret(none) }
+	%count = &try @reader.le64(~r)
+	%rows = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	; Copy fixed keys and retain the exact value views.
+	&while icmp ult i64 ~i, %count {
+		%key = &try @reader.take(~r, 31)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%rows/data[~i]/key[0]), ptr %key/data, i64 31, i1 false)
+		%rows/data[~i]/value = &try @bytes.read.variable(~r, -1)
+		~i = add i64 ~i, 1
+	}
+	; No trailing payload can hide another state entry.
+	&if !@reader.empty(~r) { &ret(none) }
+	~b/state = @slice.from<&const %StateEntry>(%rows/data, %count)
+	; Recompute the root even when the record checksum matched.
+	&if !@record.root(~b/state, %space, ~digest) { &ret(none) }
+	; The decoded map must be the posterior state named by the target.
+	&if !@str.equal(~b/target/root, &(@slice.from<&const i8>(&addr(~digest[0]), 32))) { &ret(none) }
+	~i = 0
+	; Canonical records already have trie traversal order.
+	&while icmp ult i64 ~i, %count {
+		; An out-of-order permutation is not a canonical encoding.
+		&if icmp ne i64 %space/order/data[~i], ~i { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret ~b
+}
