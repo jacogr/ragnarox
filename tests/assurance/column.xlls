@@ -20,6 +20,9 @@
 &import <rx-assurance:retention> { %Obligation, %CustodyClock, @custody.advance, @custody.start,
 	@custody.attach, @custody.split, @custody.holds, @custody.audit, @custody.audited, @custody.row, @custody.release }
 
+&import <rx-assurance:collect> { %AssuranceHead }
+&import <rx-assurance:issue> { %Assurer, %AssuranceSpace, @assurance.request, @assurance.accept }
+
 ; Build one column from the last real validator of each population.
 define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %count) {
 	~input: [265 x i8] = zeroinitializer
@@ -152,6 +155,57 @@ define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v
 	&try @custody.holds(~store, ~t, %one, ~clock)
 	&try !@custody.holds(~store, ~other, %one, ~clock)
 	&try !@custody.holds(~store, ~t, %two, ~clock)
+	~assurer: %Assurer
+	~assurer/key = %key
+	~assurer/validator = %owner
+	~origins: [341 x %Bytes]
+	~origins[1] = %one
+	%cores = zext i32 %cfg/cores to i64
+	~assurer/origins = @slice.from(&addr(~origins[0]), %cores)
+	~assurer/stores = @slice.from(&addr(~store), 1)
+	~assign: [341 x %Assignment]
+	~assign[1] = ~a
+	~assign[1]/guarantee/report/gas = 0
+	~head: %AssuranceHead
+	~head/active = %set
+	~head/cfg = %cfg
+	~head/parent/bytes = %one
+	~head/judged = @slice.from(&addr(~assign[0]), %cores)
+	~msg: %AssuranceSpace
+	~msg/scratch = %buf
+	%request = &try(success) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	&try icmp eq i64 %request/available/len, %cores
+	&try icmp eq i8 %request/available/bytes/data[0], 2
+	&try icmp eq i64 %request/message/len, 45
+	~assign[1]/guarantee/report/gas = 1
+	%updated = &try(success) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	&try icmp eq i8 %updated/available/bytes/data[0], 0
+	~assign[1]/guarantee/report/gas = 0
+	~assign[1]/present = false
+	%removed = &try(success) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	&try icmp eq i8 %removed/available/bytes/data[0], 0
+	~assign[1]/present = true
+	; A live index in a smaller active population cannot reuse the old column.
+	&if icmp eq i64 %v, 1023 {
+		~head/active = @slice.from(&addr(~keys[0]), 6)
+		~assurer/validator = 0
+		~assurer/key = ~keys[0]/ed/bytes
+		%resized = &try(success) @assurance.request(~head, ~assurer, ~clock, ~msg)
+		&try icmp eq i8 %resized/available/bytes/data[0], 0
+		~head/active = %set
+		~assurer/validator = %owner
+		~assurer/key = %key
+	}
+	~origins[1] = %three
+	%forked = &try(success) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	&try icmp eq i8 %forked/available/bytes/data[0], 0
+	~origins[1] = %one
+	~msg/scratch/len = 1
+	&try(none) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	~msg/scratch = %buf
+	~assurer/validator = 0
+	&try(none) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	~assurer/validator = %owner
 	&try @custody.advance(~clock, 200)
 	&try @custody.attach(~store, ~t, %one, ~clock)
 	&try icmp eq i64 ~store/until, 2419300
@@ -222,6 +276,10 @@ define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v
 	&try(none) @custody.row(~store, 0, ~clock)
 	@custody.release(~store, ~clock)
 	&try icmp eq i64 ~store/column/rows/len, 0
+	; An expired obligation no longer supplies the requested bit.
+	~origins[1] = %two
+	%expired = &try(success) @assurance.request(~head, ~assurer, ~clock, ~msg)
+	&try icmp eq i8 %expired/available/bytes/data[0], &(select i1 &(icmp eq i64 %count, 0), i8 2, i8 0)
 	; An empty column still holds its audit bytes after the nominal deadline.
 	&if icmp eq i64 %count, 0 {
 		&try @custody.holds(~store, ~t, %two, ~clock)
@@ -251,4 +309,41 @@ define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v
 	&try @column.case(@config.tiny(), ~field, 6, 2)
 	&try @column.case(@config.full(), ~field, 1023, 0)
 	&try @column.case(@config.full(), ~field, 1023, 2)
+}
+
+; The public validator-zero seed (01 x 32) signs the zero parent and a
+; single zero byte via verification/validator/edkeys.py and Python hashlib.
+&test "empty assurance verifies against the original parent and signer" {
+	~head: %AssuranceHead
+	~head/cfg = @config.tiny()
+	~zero: [32 x i8] = zeroinitializer
+	~head/parent/bytes = @slice.from<&const i8>(&addr(~zero[0]), 32)
+	~active: [6 x %ValidatorKey] = zeroinitializer
+	~active[0]/ed/bytes = &s"\8A\88\E3\DD\74\09\F1\95\FD\52\DB\2D\3C\BA\5D\72\CA\67\09\BF\1D\94\12\1B\F3\74\88\01\B4\0F\6F\5C"
+	~head/active = @slice.from(&addr(~active[0]), 6)
+	~slots: [2 x %Assignment] = zeroinitializer
+	~head/judged = @slice.from(&addr(~slots[0]), 2)
+	~clock: %CustodyClock = zeroinitializer
+	~origins: [2 x %Bytes] = zeroinitializer
+	~local: %Assurer = zeroinitializer
+	~local/key = ~active[0]/ed/bytes
+	~local/origins = @slice.from(&addr(~origins[0]), 2)
+	~before: %AssuranceSpace = zeroinitializer
+	~after: %AssuranceSpace = zeroinitializer
+	%request = &try @assurance.request(~head, ~local, ~clock, ~before)
+	~sig: %Bytes = &s"\9E\3C\71\DD\2A\BF\09\66\74\47\1F\A9\93\48\96\1E\EB\8D\EC\4A\B1\79\96\11\7F\C3\98\B2\0E\EC\93\FA\8B\F5\AB\1C\0C\46\66\07\52\FD\B5\60\EA\C5\D5\68\98\D6\33\3A\2B\6C\56\37\E6\A0\89\8A\83\60\83\0A"
+	&try(none) @assurance.accept(~head, ~local, ~clock, %request, zeroinitializer, ~after)
+	~zero[31] = 1
+	&try(none) @assurance.accept(~head, ~local, ~clock, %request, ~sig, ~after)
+	; A fresh valid signature cannot authorize an earlier different request.
+	~old: %AssuranceSpace = zeroinitializer
+	%stale = &try @assurance.request(~head, ~local, ~clock, ~old)
+	~zero[31] = 0
+	&try(none) @assurance.accept(~head, ~local, ~clock, %stale, ~sig, ~after)
+	~before/bitmap[0] = 1
+	&try(none) @assurance.accept(~head, ~local, ~clock, %request, ~sig, ~after)
+	~before/bitmap[0] = 0
+	%item = &try @assurance.accept(~head, ~local, ~clock, %request, ~sig, ~after)
+	&try icmp eq i64 %item/available/len, 2
+	&try icmp eq i8 %item/available/bytes/data[0], 0
 }

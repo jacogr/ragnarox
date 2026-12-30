@@ -112,3 +112,33 @@ They do not provide evidence of local possession.
 
 Run `tools/native-xllc test tests/assurance/collect.xlls -O0` and repeat
 at `-O3` for reversed input order, duplicates and changed parents.
+
+## Issuing a local statement
+
+Use [issue.xlls](issue.xlls) with the same accepted head as collection.
+Provide a registered prior validator key and index, the current
+obligation ID per assigned core and the local store views. The caller
+selects and validates the ancestry. The original population, signer,
+report and duty must still match. Only complete live custody sets a bit.
+Partial coverage and the all-zero bitmap are valid. Advance the shared
+clock before requesting and again before accepting a delayed response.
+
+1. Supply separate `%AssuranceSpace` for each step with report scratch
+   for the largest relevant assignment. Serialize requests against clock
+   and custody changes. Call `@assurance.request`. It returns a borrowed
+   bitmap, message, index and registered public key.
+2. Before asking the external provider to sign, durably reserve one
+   message per registered key and parent hash. This is local policy.
+   Share the reservation across forks and restarts. An uncertain reply
+   stays reserved. Pass the exact 45 bytes to the signer. The preimage
+   is ASCII `jam_available` followed by BLAKE2b-256 of the parent hash
+   and the fixed-width core bitmap.
+3. Keep the original request immutable. Call `@assurance.accept` with
+   the current head, custody, clock, original request, response and
+   fresh space. It recomputes coverage and verifies the returned
+   signature. Publish only a successful result. Its bitmap borrows the
+   second space and its signature borrows the response through admission.
+
+Key custody, serialization of signing and transport are external. Run
+`tools/native-xllc test tests/assurance/column.xlls -O0` and repeat at
+`-O3` to check assignment changes, local identity and signed empty coverage.

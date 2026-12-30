@@ -1,0 +1,86 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 assurance.tex and reporting_assurance.tex.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bits> { %Bits, @bits.pack }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-stf:assurancecheck> { @assurances.message, @assurances.attested }
+&import <rx-assurance:column> { @column.target }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, @custody.holds }
+&import <rx-assurance:collect> { %AssuranceHead, @assurance.head }
+
+%Assurer = &struct { validator: i64, key: %Bytes, origins: %Slice(%Bytes), stores: %Slice(%Custody) }
+%AssuranceSpace = &struct { bitmap: [43 x i8], message: [45 x i8], scratch: %Slice(i8) }
+%AssuranceRequest = &struct { validator: i64, key: %Bytes, available: %Bits, message: %Bytes }
+
+; Derive the entire prior validator statement from the current retained views.
+define ?%AssuranceRequest @assurance.request(&const %AssuranceHead ~head, &const %Assurer ~local,
+		&const %CustodyClock ~clock, &ref %AssuranceSpace ~space) {
+	; Verify profile, validator count, parent and assignment dimensions.
+	&if !@assurance.head(~head) { &ret(none) }
+	%n = ~head/judged/len
+	; Origin hashes name the active obligation on this branch for each core.
+	&if icmp ne i64 ~local/origins/len, %n { &ret(none) }
+	%v = ~local/validator
+	; The prior set signs even when the new set changes size.
+	&if icmp uge i64 %v, ~head/active/len { &ret(none) }
+	; Require the whole registered key before invoking a signer.
+	&if icmp ne i64 ~local/key/len, 32 { &ret(none) }
+	; An index alone cannot establish signer identity.
+	&if !@str.equal(~local/key, ~head/active/data[%v]/ed/bytes) { &ret(none) }
+	~flags: [341 x i1] = zeroinitializer
+	~i: i64 = 0
+	; Old columns may still be retained for requests after reassignment.
+	&while icmp ult i64 ~i, ~local/stores/len {
+		%core = ~local/stores/data[~i]/column/target/core
+		; Only a surviving, in-profile assignment can contribute.
+		&if icmp ult i64 %core, %n {
+			%a = ~head/judged/data[%core]
+			; Invalidation removes the core before assurances.
+			&if %a/present {
+				; The population must still correspond to the distributed column.
+				&if icmp eq i64 %a/guarantee/report/availability/shards, ~head/active/len {
+					~t = &try @column.target(~head/cfg, %a, %core, ~head/active, %v, ~local/key, ~space/scratch)
+					%origin = ~local/origins/data[%core]
+					; A matching live store is sufficient even with other historical entries.
+					&if @custody.holds(~local/stores/data[~i], ~t, %origin, ~clock) { ~flags[%core] = true }
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~out: %AssuranceRequest
+	~out/validator = %v
+	~out/key = ~local/key
+	~out/available = &try @bits.pack(@slice.from(&addr(~space/bitmap[0]), 43), @slice.from<&const i1>(&addr(~flags[0]), %n))
+	; Empty coverage signs the canonical all-zero bitmap.
+	&if !@assurances.message(~head/cfg, ~head/parent, ~out/available, ~space/message) { &ret(none) }
+	~out/message = @slice.from<&const i8>(&addr(~space/message[0]), 45)
+	&ret ~out
+}
+
+; Rebuild from live custody before accepting a delayed response. Supply
+; fresh space disjoint from the outstanding request and retained signatures.
+define ?%Assurance @assurance.accept(&const %AssuranceHead ~head, &const %Assurer ~local,
+		&const %CustodyClock ~clock, %AssuranceRequest %request, %Bytes %signature, &ref %AssuranceSpace ~space) {
+	%now = &try @assurance.request(~head, ~local, ~clock, ~space)
+	; The original index and signer must still be registered together.
+	&if icmp ne i64 %request/validator, %now/validator { &ret(none) }
+	; Reject a substituted signer even if the message is unchanged.
+	&if !@str.equal(%request/key, %now/key) { &ret(none) }
+	; A profile change can preserve the byte count while changing the bit count.
+	&if icmp ne i64 %request/available/len, %now/available/len { &ret(none) }
+	; Require the retained bitmap and its signed message to agree.
+	&if !@str.equal(%request/available/bytes, %now/available/bytes) { &ret(none) }
+	; The message binds both the parent and the current coverage.
+	&if !@str.equal(%request/message, %now/message) { &ret(none) }
+	~item: %Assurance
+	~item/validator = %now/validator
+	~item/available = %now/available
+	~item/signature/bytes = %signature
+	; An external provider is never trusted to return a valid signature.
+	&if !@assurances.attested(~head/cfg, ~head/parent, %now/key, ~item) { &ret(none) }
+	&ret ~item
+}
