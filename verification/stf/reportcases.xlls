@@ -1,0 +1,181 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated Reports only. The caller supplies posterior Safrole state and
+; intermediate vacancies. No lookup headers or prior pipeline are available.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-types:primitive> { @slot.read, @service.read }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:statework> { %Assignment, %ReadySlot, @state.assignments.read, @state.assignments.write }
+&import <rx-types:statesafrole> { @state.validators.read, @state.entropy.read }
+&import <rx-types:statecontrol> { @state.hashes.read }
+&import <rx-types:stateauth> { %AuthPool, @state.pools.read }
+&import <rx-types:statehistory> { %RecentBlock, @state.history.read }
+&import <rx-types:stateaccount> { @state.account.read }
+&import <rx-types:stateactivity> { %CoreStats, %ServiceStats, @core.stats.stage, @service.stats.stage }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:guarantee> { %Guarantee, @guarantees.wire.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-stf:history> { @history.packages }
+&import <rx-stf:statisticscores> { @statistics.cores }
+&import <rx-stf:statisticsservices> { %AccumulationStats, @statistics.services }
+&import <rx-stf:reportrotation> { %ReportEpoch }
+&import <rx-stf:reportcontext> { %ReportContext, %ReportAncestor, %ReportAccount }
+&import <rx-stf:reports> { %ReportResult, @reports.apply }
+
+; Query both target strides so the host can check every rejection byte.
+define i64 @rx_assignment_size() {
+	%next = getelementptr %Assignment, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; The second output contains sorted Ed25519 key descriptors.
+define i64 @rx_reporter_size() {
+	%next = getelementptr %Ed25519Key, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; Encode the successful output, assignments and both statistics projections.
+define private i1 @emit(%Config %cfg, %Slice(%Guarantee) %items, %ReportResult %result,
+		&ref %Writer ~w, %Slice(i8) %scratch) {
+	~order: [341 x i64]
+	~pairs: [21824 x i8]
+	%packages = &try(success) @history.packages(%cfg, %items, @slice.from(&addr(~order[0]), 341), @slice.from(&addr(~pairs[0]), 21824))
+	&try @writer.byte(~w, 0)
+	&try @natural.write(~w, %items/len)
+	&try @bytes.write.fixed(~w, %packages/len, %packages)
+	&try @natural.write(~w, %result/reporters/len)
+	~i: i64 = 0
+	; Publish the actual set produced by credential verification.
+	&while icmp ult i64 ~i, %result/reporters/len {
+		&try @bytes.write.fixed(~w, 32, %result/reporters/data[~i]/bytes)
+		~i = add i64 ~i, 1
+	}
+	%rows = @slice.from<&const %Assignment>(%result/assignments/data, %result/assignments/len)
+	&try @state.assignments.write(~w, %cfg, %rows, %scratch)
+	~xt: %Extrinsic = zeroinitializer
+	~xt/guarantees = %items
+	~cores: [341 x %CoreStats]
+	~services: [341 x %ServiceStats]
+	~available: %Slice(%WorkReport) = zeroinitializer
+	~acc: %Slice(%AccumulationStats) = zeroinitializer
+	%core = &try(success) @statistics.cores(%cfg, ~xt, ~available, @slice.from(&addr(~cores[0]), 341))
+	%service = &try(success) @statistics.services(~xt, ~acc, @slice.from(&addr(~services[0]), 341))
+	&try @core.stats.stage(~w, %core)
+	&ret @service.stats.stage(~w, %service)
+}
+
+; Context decoding errors are distinct from malformed guarantee wire data.
+define private ?i64 @compute(%Config %cfg, ptr(&const %Bytes) %src, %ReportResult %slots,
+		%Slice(i8) %out, %Slice(i8) %scratch) {
+	~epoch: %ReportEpoch = zeroinitializer
+	~state: %ReportContext = zeroinitializer
+	~epoch/period = 4
+	~state/horizon = 24
+	; The two profiles differ in both rotation and lookup age.
+	&if icmp eq i32 %cfg/cores, 341 {
+		~epoch/period = 10
+		~state/horizon = 14400
+	}
+	~r: %Reader = @reader.from(%src[1])
+	~epoch/slot = &try @slot.read(~r)
+	; The isolated slot is the entire supplied header projection.
+	&if !@reader.empty(~r) { &ret(none) }
+	~vacant: [341 x %Assignment]
+	~old: [341 x %WorkDigest]
+	~r = @reader.from(%src[3])
+	%free = &try @state.assignments.read(~r, %cfg, @slice.from(&addr(~vacant[0]), 341), @slice.from(&addr(~old[0]), 341))
+	; Trailing bytes cannot count as a protocol rejection.
+	&if !@reader.empty(~r) { &ret(none) }
+	~active: [1023 x %ValidatorKey]
+	~previous: [1023 x %ValidatorKey]
+	~r = @reader.from(%src[4])
+	~epoch/active = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~active[0]), 1023))
+	~epoch/previous = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 1023))
+	~epoch/entropy = &try @state.entropy.read(~r)
+	%offenders = &try @state.hashes.read(~r)
+	~blocks: [8 x %RecentBlock]
+	~peaks: [64 x %Peak]
+	~state/history = &try @state.history.read(~r, %cfg, @slice.from(&addr(~blocks[0]), 8), @slice.from(&addr(~peaks[0]), 64))
+	~pools: [341 x %AuthPool]
+	~state/pools = &try @state.pools.read(~r, %cfg, @slice.from(&addr(~pools[0]), 341))
+	~account: [1 x %ReportAccount]
+	%count = &try @natural.read(~r)
+	; Every pinned case supplies exactly one prior account.
+	&if icmp ne i64 %count, 1 { &ret(none) }
+	~account[0]/id = &try @service.read(~r)
+	~account[0]/account = &try @state.account.read(~r)
+	~state/accounts = @slice.from(&addr(~account[0]), 1)
+	; The final account must consume the entire read-only context.
+	&if !@reader.empty(~r) { &ret(none) }
+	~links: [8 x %ReportAncestor]
+	~i: i64 = 0
+	; Conditional projection only. These fixtures supply history records
+	; without parent and child headers, so no ancestry is authenticated here.
+	&while icmp ult i64 ~i, ~state/history/blocks/len {
+		~links[~i]/slot = ~blocks[~i]/slot
+		~links[~i]/header = ~blocks[~i]/header
+		~links[~i]/state = ~blocks[~i]/state
+		~i = add i64 ~i, 1
+	}
+	~state/retained = @slice.from(&addr(~links[0]), ~i)
+	~prior: [341 x %Assignment] = zeroinitializer
+	~ready: [600 x %ReadySlot] = zeroinitializer
+	~sets: [600 x %Bytes] = zeroinitializer
+	~state/prior = @slice.from(&addr(~prior[0]), &(zext i32 %cfg/cores to i64))
+	~state/ready = @slice.from(&addr(~ready[0]), &(zext i32 %cfg/epoch to i64))
+	~state/accumulated = @slice.from(&addr(~sets[0]), ~state/ready/len)
+	; The supplied known_packages union stands in for absent prior C(10),
+	; C(14) and C(15). Only membership matters, so use one hash bucket.
+	~r = @reader.from(%src[2])
+	%n = &try @natural.read(~r)
+	; Check count multiplication before borrowing the entire list.
+	&if icmp ugt i64 %n, &(udiv i64 %src[2]/len, 32) { &ret(none) }
+	~sets[0] = &try @bytes.read.fixed(~r, &(mul i64 %n, 32))
+	; Do not ignore a partial final hash.
+	&if !@reader.empty(~r) { &ret(none) }
+	~items: [341 x %Guarantee]
+	~digests: [341 x %WorkDigest]
+	~r = @reader.from(%src[0])
+	; The production wire decoder rejects malformed guarantee sequences first.
+	&if %batch = @guarantees.wire.read(~r, %cfg, @slice.from(&addr(~items[0]), 341), @slice.from(&addr(~digests[0]), 341)) {
+		; Paired framing must agree with the decoder on the exact endpoint.
+		&if !@reader.empty(~r) { &ret(none) }
+		; Only a fully admitted batch can reach output serialization.
+		&if %result = @reports.apply(%cfg, ~epoch, %offenders, ~state, %free, %batch, %scratch, %slots) {
+			~w: %Writer = @writer.from(%out)
+			; Never present a short writer as a protocol rejection.
+			&if !@emit(%cfg, %batch, %result, ~w, %scratch) { &ret(none) }
+			&ret ~w/pos
+		}
+		&ret 0
+	}
+	&ret -2
+}
+
+; Five spans, two host sentinel arrays and equal disjoint byte buffers.
+; Assignment descriptors borrow local digest slots only during this call.
+; Success publishes serialized bytes. Negative one is an adapter error,
+; negative two is wire rejection, and zero is a Reports rejection.
+define i64 @rx_reports(i1 %full, ptr(&const %Bytes) %src, ptr(%Assignment) %assignments,
+		ptr(%Ed25519Key) %keys, ptr(i8) %out, ptr(i8) %scratch, i64 %cap) {
+	~cfg: %Config = @config.tiny()
+	; Directory pins determine all profile dimensions.
+	&if %full { ~cfg = @config.full() }
+	%n = zext i32 ~cfg/cores to i64
+	~slots: %ReportResult
+	~slots/assignments = @slice.from(%assignments, %n)
+	~slots/reporters = @slice.from(%keys, &(mul i64 %n, 3))
+	; Scratch must fit any canonical report contained in the input.
+	&if icmp ult i64 %cap, %src[0]/len { &ret -1 }
+	; Keep both rejection categories separate from absent context.
+	&if %size = @compute(~cfg, %src, ~slots, @slice.from(%out, %cap), @slice.from(%scratch, %cap)) { &ret %size }
+	&ret -1
+}
