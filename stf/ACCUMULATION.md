@@ -193,3 +193,50 @@ destination journal stays unchanged and flags must be discarded.
 
 Run `tools/native-xllc test tests/stf/conflicts.xlls -O0` and repeat at
 `-O3` for [selection cases](../tests/stf/conflicts.xlls).
+
+## Control selection
+
+[The control resolver](control.xlls) applies X and R from `eq:accpar`.
+Call `@parallel.control(config, prior, rows, assigners, queues)` after
+account selection with aligned raw invocation results and effects.
+The selected manager result determines the new manager and the
+always-accumulate dictionary. For each owned role, a change by the
+prior manager wins. Otherwise the prior holder can pass the role on.
+The prior delegator determines staging and each prior assigner determines
+its own authorization queue, regardless of reassignment. A suppressed
+or unselected service contributes the prior control values.
+
+Supply separate writable buffers with 4 bytes per core for assigners
+and 2,560 bytes per core for the queues. They must be disjoint from all
+live results and prior state. The returned control borrows those buffers
+and the selected staging and dictionary storage. Retain all backing
+until consumption and discard workspace on failure.
+
+Run `tools/native-xllc test tests/stf/control.xlls -O0` and repeat at
+`-O3` for [control cases](../tests/stf/control.xlls).
+
+## Gas, provisions, transfers and yields
+
+[The effects collector](effects.xlls) implements N, I and the output
+union from `eq:accpar`, `eq:accseq` and `eq:finalstateaccumulation`.
+Call `@parallel.effects(merged, slot, rows, space)` after resolving the
+service changes. All raw invocations contribute actual gas and provisions.
+Apply provisions only to matching live requests in the merged dictionary.
+Skip dropped requests and ejected services. Surviving transfers retain
+service and emission order.
+
+Start the output log empty and reuse it across rounds. C(16) and the
+history commitment use the same set of service/hash pairs in ascending
+numeric service order. For distinct hashes of one service we interpret
+the conversion from a set to a sequence as lexicographic ordering on
+the 32 hash bytes. Only identical pairs collapse. The pinned traces
+have no same-service tie within a block, so focused tests cover this case.
+
+Supply one gas slot per job, transfer slots for all surviving emissions
+in the current round and log slots for all distinct outputs in the block.
+The log borrows original yield storage. Transfers borrow memo bytes.
+Keep invocation scratch alive and disjoint from all destination buffers.
+On failure discard the workspace. The service prefix is unchanged.
+
+Run `tools/native-xllc test tests/stf/effects.xlls -O0` and repeat at
+`-O3` for [effect selection cases](../tests/stf/effects.xlls).

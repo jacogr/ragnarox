@@ -1,0 +1,65 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-stf:accstate> { %AccControl, %AccResult }
+&import <rx-stf:conflicts> { %ServiceEffect }
+&import <rx-stf:control> { %RoundEffects, @parallel.control }
+
+&test "manager overrides roles but previous owners publish their own queues and staging" {
+	~prior: %AccControl = zeroinitializer
+	~prior/privileges/delegator/value = 1
+	~prior/privileges/registrar/value = 2
+	~prior/privileges/assigners = &s"\01\00\00\00\02\00\00\00"
+	~old: [5120 x i8] = zeroinitializer
+	~prior/queues/hashes = @slice.from<&const i8>(&addr(~old[0]), 5120)
+	~prior/staging = &s"old"
+	~effects: [3 x %ServiceEffect] = zeroinitializer
+	~results: [3 x %AccResult] = zeroinitializer
+	~buffers: [3 x [5120 x i8]] = zeroinitializer
+	~i: i64 = 0
+	; Give each result distinct bytes for both queues.
+	&while icmp ult i64 ~i, 3 {
+		~effects[~i]/id/value = trunc i64 ~i to i32
+		~results[~i]/control = ~prior
+		~buffers[~i][0] = trunc i64 ~i to i8
+		~buffers[~i][2560] = trunc i64 ~i to i8
+		~results[~i]/control/queues/hashes = @slice.from<&const i8>(&addr(~buffers[~i][0]), 5120)
+		~i = add i64 ~i, 1
+	}
+	~results[0]/control/privileges/manager/value = 3
+	~results[0]/control/privileges/delegator/value = 4
+	~results[0]/control/privileges/assigners = &s"\04\00\00\00\02\00\00\00"
+	~results[1]/control/privileges/delegator/value = 5
+	~results[1]/control/privileges/assigners = &s"\05\00\00\00\02\00\00\00"
+	~results[1]/control/staging = &s"new"
+	~results[2]/control/privileges/registrar/value = 6
+	~results[2]/control/privileges/assigners = &s"\01\00\00\00\06\00\00\00"
+	~rows: %RoundEffects
+	~rows/effects = @slice.from(&addr(~effects[0]), 3)
+	~rows/results = @slice.from(&addr(~results[0]), 3)
+	~ids: [8 x i8]
+	~out: [5120 x i8]
+	%space = @slice.from(&addr(~ids[0]), 8)
+	%queues = @slice.from(&addr(~out[0]), 5120)
+	%selected = &try @parallel.control(@config.tiny(), ~prior, ~rows, %space, %queues)
+	&try icmp eq i32 %selected/privileges/manager/value, 3
+	&try icmp eq i32 %selected/privileges/delegator/value, 4
+	&try icmp eq i32 %selected/privileges/registrar/value, 6
+	&try icmp eq i8 ~ids[0], 4
+	&try icmp eq i8 ~ids[4], 6
+	&try icmp eq i8 ~out[0], 1
+	&try icmp eq i8 ~out[2560], 2
+	&try icmp eq i8 %selected/staging/data[0], 110
+	~effects[0]/suppressed = true
+	~effects[2]/suppressed = true
+	%without = &try @parallel.control(@config.tiny(), ~prior, ~rows, %space, %queues)
+	&try icmp eq i32 %without/privileges/manager/value, 0
+	&try icmp eq i32 %without/privileges/delegator/value, 5
+	&try icmp eq i32 %without/privileges/registrar/value, 2
+	&try icmp eq i8 ~ids[0], 5
+	&try icmp eq i8 ~ids[4], 2
+	&try icmp eq i8 ~out[2560], 0
+	&try(none) @parallel.control(@config.tiny(), ~prior, ~rows, %space, @slice.from(&addr(~out[0]), 5119))
+}
