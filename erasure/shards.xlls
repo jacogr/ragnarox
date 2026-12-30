@@ -1,0 +1,140 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 erasure_coding.tex, eq:ecoriginalshards and eq:erasurecoding.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:endian> { @load.le16, @store.le16 }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-erasure:field> { %ErasureField }
+
+; Maximize d <= v/3 + 1 such that 2d divides a 4104-byte segment.
+define ?i64 @erasure.originals(i64 %v) {
+	; The two profiles together admit multiples of three from 6 to 1023.
+	&if icmp ult i64 %v, 6 { &ret(none) }
+	; Bound the padded interpolation domain before computing any sizes.
+	&if icmp ugt i64 %v, 1023 { &ret(none) }
+	; A partial validator group cannot be assigned a core.
+	&if icmp ne i64 &(urem i64 %v, 3), 0 { &ret(none) }
+	~d: i64 = add i64 &(udiv i64 %v, 3), 1
+	; One divides every segment, so this never reaches a zero divisor.
+	&while icmp ne i64 &(urem i64 2052, ~d), 0 {
+		~d = sub i64 ~d, 1
+	}
+	&ret ~d
+}
+
+; The unused points from d to the next power of two have fixed value zero.
+define private i64 @erasure.padded(i64 %d) {
+	~n: i64 = 1
+	; Find the smallest complete interpolation domain.
+	&while icmp ult i64 ~n, %d { ~n = mul i64 ~n, 2 }
+	&ret ~n
+}
+
+; The first d points have supplied payloads and the remainder are zero.
+%ErasurePlan = &struct {
+	d: i64, n: i64, points: [512 x i64], chunks: [342 x %Bytes],
+	denominator: [342 x i64], weights: [342 x i64]
+}
+
+; Sum the logs of the nonzero factors (x + point) of the nodal product.
+define private i64 @erasure.product(&const %ErasureField ~f, &const %ErasurePlan ~plan, i64 %x) {
+	~sum: i64 = 0
+	~j: i64 = 0
+	; Include the fixed zero samples as interpolation constraints.
+	&while icmp ult i64 ~j, ~plan/n {
+		%delta = xor i64 %x, ~plan/points[~j]
+		; At a sample point omit the vanishing factor for its denominator.
+		&if icmp ne i64 %delta, 0 {
+			~sum = add i64 ~sum, &(zext i16 ~f/log[%delta] to i64)
+		}
+		~j = add i64 ~j, 1
+	}
+	&ret urem i64 ~sum, 65535
+}
+
+; Complete the domain with implicit zeros and prepare each Lagrange denominator.
+define private void @erasure.prepare(&const %ErasureField ~f, &ref %ErasurePlan ~plan) {
+	~i: i64 = ~plan/d
+	; These points never correspond to delivered shards.
+	&while icmp ult i64 ~i, ~plan/n {
+		~plan/points[~i] = ~i
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Zero samples have no coefficient to apply.
+	&while icmp ult i64 ~i, ~plan/d {
+		~plan/denominator[~i] = @erasure.product(~f, ~plan, ~plan/points[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; Evaluate a missing point. Each pair offset is an independent polynomial.
+define private void @erasure.evaluate(&const %ErasureField ~f, &ref %ErasurePlan ~plan,
+		i64 %x, ptr(i8) %dst, i64 %width) {
+	%total = @erasure.product(~f, ~plan, %x)
+	~i: i64 = 0
+	; Remove the sample's own factor and divide by its denominator.
+	&while icmp ult i64 ~i, ~plan/d {
+		%delta = xor i64 %x, ~plan/points[~i]
+		%divisor = add i64 ~plan/denominator[~i], &(zext i16 ~f/log[%delta] to i64)
+		; Two complete periods keep the subtraction nonnegative.
+		~plan/weights[~i] = sub i64 &(add i64 %total, 131070), %divisor
+		~i = add i64 ~i, 1
+	}
+	~offset: i64 = 0
+	; Read one little-endian word from every supplied chunk in this column.
+	&while icmp ult i64 ~offset, %width {
+		~value: i16 = 0
+		~i = 0
+		; All columns share the same interpolation weights.
+		&while icmp ult i64 ~i, ~plan/d {
+			%word = zext i16 &(@load.le16(&addr(~plan/chunks[~i]/data[~offset]))) to i64
+			; A zero word contributes nothing and has no logarithm.
+			&if icmp ne i64 %word, 0 {
+				%log = add i64 ~plan/weights[~i], &(zext i16 ~f/log[%word] to i64)
+				~value = xor i16 ~value, ~f/exp[&(urem i64 %log, 65535)]
+			}
+			~i = add i64 ~i, 1
+		}
+		@store.le16(&addr(%dst[~offset]), ~value)
+		~offset = add i64 ~offset, 2
+	}
+	&ret
+}
+
+; Emit equal-length validator chunks as one contiguous byte slice.
+define ?%Bytes @erasure.encode(&const %ErasureField ~f, i64 %v, %Bytes %data, %Slice(i8) %out) {
+	%d = &try @erasure.originals(%v)
+	; Padding belongs to the enclosing protocol.
+	&if icmp ne i64 &(urem i64 %data/len, &(mul i64 %d, 2)), 0 { &ret(none) }
+	%width = udiv i64 %data/len, %d
+	; Check capacity without overflowing the encoded byte count.
+	&if icmp ugt i64 %width, &(udiv i64 %out/len, %v) { &ret(none) }
+	%result = @slice.from<&const i8>(%out/data, &(mul i64 %width, %v))
+	; Empty input produces v empty chunks without dereferencing any buffer.
+	&if icmp eq i64 %width, 0 { &ret %result }
+	~plan: %ErasurePlan
+	~plan/d = %d
+	~plan/n = @erasure.padded(%d)
+	~i: i64 = 0
+	; The systematic prefix reproduces the original blob in order.
+	call void @llvm.memcpy.p0.p0.i64(ptr %out/data, ptr %data/data, i64 %data/len, i1 false)
+	; Split the prefix into consecutive chunks before transposing pairs.
+	&while icmp ult i64 ~i, %d {
+		~plan/points[~i] = ~i
+		%start = mul i64 ~i, %width
+		~plan/chunks[~i] = @slice.from<&const i8>(&addr(%data/data[%start]), %width)
+		~i = add i64 ~i, 1
+	}
+	@erasure.prepare(~f, ~plan)
+	; Validator d receives point d', skipping all implicit zero samples.
+	&while icmp ult i64 ~i, %v {
+		%x = add i64 ~plan/n, &(sub i64 ~i, %d)
+		%dest = mul i64 ~i, %width
+		@erasure.evaluate(~f, ~plan, %x, &addr(%out/data[%dest]), %width)
+		~i = add i64 ~i, 1
+	}
+	&ret %result
+}
