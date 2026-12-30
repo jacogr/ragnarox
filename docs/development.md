@@ -58,6 +58,11 @@ execution budget. CI publishes one report per architecture on ARM64 and x86-64.
 
 ## Import roots
 
+From the repository root, `tools/native-xllc` supplies the project imports
+for build, test, check, inspect and expand. For example, run
+`tools/native-xllc inspect stf/history.xlls --symbol @history.apply`.
+If you pass any `-I`, provide the complete list for that invocation.
+
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The [wire types](../types/README.md)
 use `-I rx-types=types` and the PVM uses `-I rx-pvm=pvm`. Both depend on

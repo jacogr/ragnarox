@@ -35,9 +35,7 @@ the cursor and all destination bytes.
 Run the standalone examples from the repository root after `make setup`.
 
 ```sh
-tools/native-xllc test tests/types -I rx-types=types -I rx-codecs=codecs -I rx-hash=lib/hash -I rx-merkle=merkle \
-  -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm \
-  -I vendor/xllc-bindings/bindings/libc -O3
+tools/native-xllc test tests/types -O3
 ```
 
 ## Chain parameters and state-dependent bounds

@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 Import transition modules with `-I rx-stf=stf`. Run focused tests from the root.
 
 ```sh
-tools/native-xllc test tests/stf -I rx-stf=stf -I rx-types=types -I rx-codecs=codecs -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm -I vendor/xllc-bindings/bindings/libc -I rx-merkle=merkle -I rx-hash=lib/hash -O0
+tools/native-xllc test tests/stf -O0
 ```
 
 Repeat with `-O3`. The repository checks run both levels.

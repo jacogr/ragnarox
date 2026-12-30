@@ -52,9 +52,7 @@ Empty and singleton roots need no work space. A path has at most
 Run the [standalone consumer](../tests/merkle/balanced.xlls) after setup.
 
 ```sh
-tools/native-xllc test tests/merkle/balanced.xlls -O3 \
-  -I rx-merkle=merkle -I rx-hash=lib/hash \
-  -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm
+tools/native-xllc test tests/merkle/balanced.xlls -O3
 ```
 
 ## Constant-depth trees

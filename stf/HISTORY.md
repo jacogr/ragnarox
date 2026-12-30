@@ -35,9 +35,7 @@ Run the standalone checks from the repository root after setup, repeating
 with `-O3` for the optimized build.
 
 ```sh
-tools/native-xllc test tests/stf -I rx-stf=stf -I rx-types=types -I rx-codecs=codecs -I rx-hash=lib/hash -I rx-merkle=merkle \
-  -I lib=vendor/xllc-lib/lib -I llvm=vendor/xllc-bindings/bindings/llvm \
-  -I vendor/xllc-bindings/bindings/libc -O0
+tools/native-xllc test tests/stf -O0
 ```
 
 ## Signed block inputs

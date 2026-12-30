@@ -35,6 +35,19 @@ Use `rx-<component>` for Ragnaröx modules, for example `-I rx-codecs=codecs`
 and `&import <rx-pvm:frame> { %Frame }`. Keep directory and symbol names
 unprefixed. Use `<lib:…>` for upstream xllc-lib.
 
+After `make setup`, use the wrapper from the repository root for focused work.
+It supplies the same import roots as `make check`. Passing any `-I` replaces
+the entire default list. Report missing roots or inspection gaps with the
+command and diagnostic.
+
+```sh
+tools/native-xllc inspect stf/history.xlls --symbol @history.apply
+tools/native-xllc inspect stf/history.xlls --refs @history.finish
+tools/native-xllc check stf/history.xlls
+tools/native-xllc expand stf/history.xlls --function @history.apply
+tools/native-xllc test tests/stf/history.xlls -O3
+```
+
 ## Copyright headers
 
 - Start xllc source and fixtures with a copyright header
