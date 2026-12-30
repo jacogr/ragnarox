@@ -230,3 +230,31 @@ evidence and signature checks pass.
 
 Run `tools/native-xllc test tests/audit/quorum.xlls -O0` and repeat at
 `-O3` to check exact quotas, excess votes, conflicts and epoch bounds.
+
+## Producing a judgment
+
+Use [judgment.xlls](judgment.xlls) with an admitted block view and the
+evaluation for that exact report. The evaluation must be conclusive and
+bound to this header and candidate. An unavailable bundle, insufficient
+workspace or any other indeterminate result produces no signing request.
+
+`@judgment.request(view, result, core, validator, data)` returns a
+registered key and a message borrowing 43 bytes of caller storage. Sign
+only the returned length. The ASCII domain is `jam_valid` or
+`jam_invalid`, followed by the report hash. Keep the evaluated material
+and statement live through signing. Pass the signature back through
+`@judgment.accept` for verification and admission. Alternatively use
+`@judgment.sign` with a synchronous external callback and a fresh 64-byte
+signature buffer per vote. Keep all recorded signatures live and
+unchanged for the lifetime of the view.
+
+The local path refuses a known opposite vote and allows same-sign retries.
+The caller serializes signing across concurrent requests and forks.
+Identify local obligations before requesting evaluation. Unsolicited
+peer votes go through `@observations.vote` and preserve both sides of any
+conflict. A signature binds the report independently of observation time.
+Only a successful local return may be published. Network publication
+and key custody are external.
+
+Run `tools/native-xllc test tests/audit/judgment.xlls -O0` and repeat at
+`-O3` for signed responses, retries, conflicts and refusal cases.
