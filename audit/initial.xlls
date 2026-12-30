@@ -1,0 +1,69 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex eq:initialaudit.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-crypto:bandersnatch> { @bander.thin }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:header> { %Header }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:report> { %WorkReport }
+&import <rx-stf:seal> { @seal.verify }
+&import <rx-audit:candidates> { %Candidate, %InitialDuties, @audit.candidates, @audit.draw }
+&import <rx-audit:block> { %AuditBlock }
+
+%AuditInput = &struct {
+	header: %Header, posterior: %Slice(%ValidatorKey), sealer: %Bytes, seed: %Bytes,
+	prior: %Slice(%ValidatorKey), assignments: %Slice(%Assignment), available: %Slice(%WorkReport)
+}
+%AuditSpace = &struct { header: [87040 x i8], scratch: %Slice(i8), slots: %Slice(%Candidate) }
+%AuditChallenge = &struct { key: %Bytes, context: %Bytes, message: %Bytes }
+
+; Use accepted transition inputs. The seal uses the posterior schedule,
+; while the duties and active core count refer to the prior validators.
+define ?%AuditBlock @audit.open(%Config %cfg, %AuditInput %input, &ref %AuditSpace ~space) {
+	; Bound the author's set separately across an epoch change.
+	&if !@config.validators(%cfg, %input/posterior/len) { &ret(none) }
+	~block: %AuditBlock
+	%wire = &try @seal.verify(%cfg, %input/header, %input/posterior, %input/sealer, %input/seed,
+		~space/header, ~block/entropy)
+	@blake2b.256(%wire, ~block/hash)
+	~block/slot = %input/header/unsigned/slot/value
+	~block/validators = %input/prior
+	~block/reports = &try @audit.candidates(%cfg, %input/prior/len, %input/assignments,
+		%input/available, ~space/slots, ~space/scratch)
+	&ret ~block
+}
+
+; Supply exactly the registered key, VRF context and empty auxiliary message
+; to the external prover. The context borrows the caller's 41-byte buffer.
+define ?%AuditChallenge @audit.challenge(&const %AuditBlock ~block, i64 %validator, &ref [41 x i8] ~data) {
+	; The requester must have held a prior validator position.
+	&if icmp uge i64 %validator, ~block/validators/len { &ret(none) }
+	~request: %AuditChallenge = zeroinitializer
+	~request/key = ~block/validators/data[%validator]/bander/bytes
+	; Refuse malformed key descriptors before requesting a proof.
+	&if icmp ne i64 ~request/key/len, 32 { &ret(none) }
+	~w: %Writer = @writer.from(@slice.from(&addr(~data[0]), 41))
+	; ASCII without the notation's dollar sign.
+	&if !@bytes.write.fixed(~w, 9, &s"jam_audit") { &ret(none) }
+	%entropy = @slice.from<&const i8>(&addr(~block/entropy[0]), 32)
+	; This is the entropy proof output, distinct from the seal output.
+	&if !@bytes.write.fixed(~w, 32, %entropy) { &ret(none) }
+	~request/context = @slice.from<&const i8>(&addr(~data[0]), ~w/pos)
+	&ret ~request
+}
+
+; Verify the returned proof even for a block with no live candidates.
+define ?%InitialDuties @audit.initial(&const %AuditBlock ~block, i64 %validator, %Bytes %proof) {
+	~data: [41 x i8]
+	%request = &try @audit.challenge(~block, %validator, ~data)
+	~output: [32 x i8]
+	; Never permit an unverified seed to select a validator's duties.
+	&if !@bander.thin(%request/key, %request/context, %request/message, %proof, ~output) { &ret(none) }
+	&ret &try @audit.draw(~block/reports, &(@slice.from<&const i8>(&addr(~output[0]), 32)))
+}
