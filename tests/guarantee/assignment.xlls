@@ -1,0 +1,113 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-guarantee:assignment> { %Guarantors, %GuaranteeHead, %GuaranteeDuty, @guarantee.assigned }
+
+; Populate complete validator descriptors with distinguishable test indices.
+define private void @validators(%Slice(%ValidatorKey) %keys, &ref [1023 x [144 x i8]] ~bytes) {
+	call void @llvm.memset.p0.i64(ptr &addr(~bytes[0][0]), i8 0, i64 147312, i1 false)
+	~i: i64 = 0
+	; Two bytes suffice for all Full indices.
+	&while icmp ult i64 ~i, %keys/len {
+		~bytes[~i][0] = 45
+		~bytes[~i][1] = trunc i64 &(lshr i64 ~i, 8) to i8
+		~bytes[~i][2] = trunc i64 ~i to i8
+		%p = &addr(~bytes[~i][0])
+		%keys/data[~i]/bander/bytes = @slice.from<&const i8>(%p, 32)
+		%keys/data[~i]/ed/bytes = %keys/data[~i]/bander/bytes
+		%keys/data[~i]/bls/bytes = @slice.from<&const i8>(%p, 144)
+		%keys/data[~i]/metadata = @slice.from<&const i8>(%p, 128)
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+&test "Tiny rejects stale snapshots and filters offenders without renumbering guarantors" {
+	~head: %GuaranteeHead = zeroinitializer
+	~head/config = @config.tiny()
+	~head/hash/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~keys: [6 x %ValidatorKey]
+	~data: [1023 x [144 x i8]]
+	~head/epoch/active = @slice.from(&addr(~keys[0]), 6)
+	@validators(~head/epoch/active, ~data)
+	~entropy: [128 x i8] = zeroinitializer
+	~head/epoch/entropy/hashes = @slice.from<&const i8>(&addr(~entropy[0]), 128)
+	~head/epoch/period = 4
+	~head/epoch/slot/value = 5
+	~cores: [2 x %Assignment] = zeroinitializer
+	~head/context/prior = @slice.from(&addr(~cores[0]), 2)
+	~d: %GuaranteeDuty = zeroinitializer
+	~d/head = ~head/hash
+	~d/slot/value = 5
+	~d/signed/value = 5
+	~d/core/value = 1
+	~d/validator = 1
+	; Independent shuffle for zero entropy selects 1, 2, 5.
+	~team: %Guarantors = &try @guarantee.assigned(~head, ~d)
+	&try icmp eq i64 ~team/count, 3
+	&try icmp eq i64 ~team/members[0]/index, 1
+	&try icmp eq i64 ~team/members[1]/index, 2
+	&try icmp eq i64 ~team/members[2]/index, 5
+	~head/offenders = ~keys[2]/ed/bytes
+	~two: %Guarantors = &try @guarantee.assigned(~head, ~d)
+	&try icmp eq i64 ~two/count, 2
+	&try icmp eq i64 ~two/members[1]/index, 5
+	~d/validator = 2
+	&try(none) @guarantee.assigned(~head, ~d)
+	~d/validator = 0
+	&try(none) @guarantee.assigned(~head, ~d)
+	~d/validator = 1
+	~cores[1]/present = true
+	&try(none) @guarantee.assigned(~head, ~d)
+	~cores[1]/present = false
+	~d/signed/value = 6
+	&try(none) @guarantee.assigned(~head, ~d)
+	~d/signed/value = 5
+	~head/epoch/slot/value = 6
+	&try(none) @guarantee.assigned(~head, ~d)
+	~head/epoch/slot/value = 5
+	~d/head/bytes = &s"0123456789abcdefghijklmnopqrstuw"
+	&try(none) @guarantee.assigned(~head, ~d)
+}
+
+&test "Full uses the signing population for keys and the active population for shards" {
+	~head: %GuaranteeHead = zeroinitializer
+	~head/config = @config.full()
+	~head/hash/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	~keys: [1023 x %ValidatorKey]
+	~data: [1023 x [144 x i8]]
+	~head/epoch/previous = @slice.from(&addr(~keys[0]), 1023)
+	@validators(~head/epoch/previous, ~data)
+	~head/epoch/active = @slice.from(&addr(~keys[1]), 6)
+	~entropy: [128 x i8] = zeroinitializer
+	~head/epoch/entropy/hashes = @slice.from<&const i8>(&addr(~entropy[0]), 128)
+	~head/epoch/period = 10
+	~head/epoch/slot/value = 600
+	~cores: [341 x %Assignment]
+	~cores[1]/present = false
+	~head/context/prior = @slice.from(&addr(~cores[0]), 341)
+	~d: %GuaranteeDuty = zeroinitializer
+	~d/head = ~head/hash
+	~d/slot/value = 600
+	~d/signed/value = 599
+	~d/core/value = 1
+	~d/validator = 1019
+	~team: %Guarantors = &try @guarantee.assigned(~head, ~d)
+	&try icmp eq i64 ~team/shards, 6
+	&try icmp eq i64 ~team/members[0]/index, 87
+	&try icmp eq i64 ~team/members[1]/index, 122
+	&try icmp eq i64 ~team/members[2]/index, 1019
+	&try icmp eq ptr ~team/members[2]/key/bytes/data, &addr(~data[1019][0])
+	~d/signed/value = 589
+	&try(none) @guarantee.assigned(~head, ~d)
+	; Core 340 was assigned to validator 1, but has since been retired.
+	~d/signed/value = 599
+	~d/core/value = 340
+	~d/validator = 1
+	&try(none) @guarantee.assigned(~head, ~d)
+}
