@@ -1,0 +1,80 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, computereport and auditability.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %CoreIndex }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.read }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-erasure:field> { %ErasureField }
+&import <rx-work:proofs> { %SegmentEvidence }
+&import <rx-work:bundle> { %BundleSpace, @bundle.encode, @bundle.read }
+&import <rx-work:distribution> { %Distribution, %DistributionSpace, %AuditShard, @distribution.build }
+&import <rx-work:recovery> { %RecoverySpace, @recovery.bundle }
+&import <rx-work:compute> { %WorkRequest, %WorkScratch, %Computation, @work.compute }
+&import <rx-work:digests> { %WorkOutputs }
+&import <rx-work:assemble> { @work.assemble }
+
+%OfflineContext = &struct { config: %Config, core: %CoreIndex, validators: i64, lookup: %Bytes }
+%OfflineSpace = &struct {
+	bundle: %BundleSpace, work: %WorkScratch, outputs: %WorkOutputs,
+	distribution: %DistributionSpace, report: %Slice(i8)
+}
+%Produced = &struct { wire: %Bytes, distribution: %Distribution }
+
+; Both entry points start execution from a complete, verified bundle.
+define private ?%Produced @offline.run(%OfflineContext %ctx, &const %ErasureField ~field,
+		&const %Services ~view, %Bytes %wire, &ref %OfflineSpace ~s) {
+	%bundle = &try @bundle.read(%wire, %ctx/lookup, ~s/bundle)
+	~req: %WorkRequest
+	~req/config = %ctx/config
+	~req/core = %ctx/core
+	~req/wire = %bundle/wire
+	~req/lookup = %ctx/lookup
+	~req/imports = %bundle/imports
+	~req/extrinsics = %bundle/extrinsics
+	; Refuse incomplete execution before constructing commitments.
+	&if %run = @work.compute(~req, ~view, ~s/work, ~s/outputs) {
+		~execution: %Computation = %run
+		%exports = @slice.from<&const %Segment>(~s/outputs/segments/data, ~s/outputs/exported)
+		~made: %Produced
+		~made/distribution = &try @distribution.build(%ctx/config, ~field, %ctx/validators,
+			%bundle/wire, %wire, %exports, ~s/distribution)
+		~made/wire = &try @work.assemble(~req, ~execution, ~s/outputs, ~made/distribution/spec, ~s/report)
+		&ret ~made
+	; Host errors never become item results.
+	} &else %error {
+		&ret(none)
+	}
+}
+
+; Produce canonical report bytes and the distribution used to serve audits.
+define ?%Produced @offline.produce(%OfflineContext %ctx, &const %ErasureField ~field,
+		&const %Services ~view, %Bytes %package, %Slice(&const %Bytes) %extrinsics,
+		%Slice(&const %SegmentEvidence) %evidence, %Slice(i8) %dst, &ref %OfflineSpace ~s) {
+	%wire = &try @bundle.encode(%package, %ctx/lookup, %extrinsics, %evidence, ~s/bundle, %dst)
+	%result = &try @offline.run(%ctx, ~field, ~view, %wire, ~s)
+	&ret %result
+}
+
+; Decode only to obtain commitments and check the external assignment.
+; Never reuse reported item outputs, exports or the authorization trace.
+define i1 @offline.replay(%OfflineContext %ctx, &const %ErasureField ~field,
+		&const %Services ~view, %Bytes %received, %Slice(&const %AuditShard) %shards,
+		%RecoverySpace %recovery, &ref %OfflineSpace ~s) {
+	~slots: [16 x %WorkDigest]
+	~r: %Reader = @reader.from(%received)
+	%report = &try(success) @report.read(~r, %ctx/config, &(@slice.from(&addr(~slots[0]), 16)))
+	&try icmp eq i64 ~r/pos, %received/len
+	&try icmp eq i64 %report/core/value, %ctx/core/value
+	&try icmp eq i64 %report/availability/shards, %ctx/validators
+	&try @str.equal(%report/lookup, %ctx/lookup)
+	%wire = &try(success) @recovery.bundle(%ctx/config, ~field, %report/availability, %shards, %recovery)
+	%made = &try(success) @offline.run(%ctx, ~field, ~view, %wire, ~s)
+	&ret @str.equal(%made/wire, %received)
+}
