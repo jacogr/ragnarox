@@ -1,0 +1,99 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, Psi_A and collapse C.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-pvm:machine> { &Reason::Halt }
+&import <rx-pvm:program> { @program.validate }
+&import <rx-pvm:memory> { @memory.capture }
+&import <rx-pvm:standard> { %Initial, @standard.decode, @standard.init }
+&import <rx-pvm:host> { @host.run }
+&import <rx-pvm:heap> { @heap.init }
+&import <rx-pvm:fetchacc> { @fetch.accumulate }
+&import <rx-stf:services> { %Services, @services.account, @services.put }
+&import <rx-stf:servicepolicy> { @services.code }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, &HostError::Unrepresentable }
+&import <rx-stf:hostwrite> { @modified.add }
+&import <rx-stf:accinit> { @acc.arguments, @acc.next, @acc.credit }
+&import <rx-stf:accstate> { %AccRequest, %AccResult, %AccScratch, %AccState, @acc.save, @acc.finish }
+&import <rx-stf:acchost> { @acc.host }
+
+; Run the validated standard machine at PC 5. Only a 32-byte result
+; can override yield, so larger results need no local output allocation.
+define private !(%HostError)%AccResult @acc.execute(%AccRequest %request, %Bytes %code,
+		&ref %AccState ~s, &ref %AccScratch ~scratch) {
+	~buf: [19 x i8]
+	%count = ~s/fetch/entries/len
+	%args = &try(&HostError::State) @acc.arguments(%request/slot, ~s/id, %count, &(@slice.from(&addr(~buf[0]), 19)))
+	; A malformed container selects the initial exceptional context.
+	&if %image = @standard.decode(%code, %args) {
+		; Raw program validation also precedes gas charges.
+		&if %program = @program.validate(%image/blob) {
+			; The standard initializer can refuse insufficient local pages.
+			&if %initial = @standard.init(%image, 5, %request/gas, ~scratch/pages) {
+				~m: %Initial = %initial
+				~s/heap = @heap.init(%image)
+				%exit = @host.run(%program, ~m/machine, ~m/ram, @acc.host, ~s)
+				; The callback stopped on a local error before guest collapse.
+				&if ~s/failed { &ret(failure) ~s/error }
+				; Gas is unsigned and host calls cannot increase it.
+				&if icmp ugt i64 %exit/gas, %request/gas { &ret(failure) &HostError::State }
+				%used = sub i64 %request/gas, %exit/gas
+				; Panic, page fault and gas exhaustion select the last checkpoint.
+				&if icmp ne i8 %exit/reason, &Reason::Halt {
+					&ret &try @acc.finish(~s, ~scratch, %used, true, false)
+				}
+				~explicit: i1 = false
+				; An unreadable return interval yields the empty output of Psi_M.
+				&if icmp eq i64 ~m/machine/regs[8], 32 {
+					%dst = @slice.from(&addr(~scratch/output[0]), 32)
+					%n = &try(&HostError::Resources) @memory.capture(~m/ram, ~m/machine/regs[7], 32, %dst)
+					~explicit = icmp eq i64 %n, 32
+				}
+				&ret &try @acc.finish(~s, ~scratch, %used, false, ~explicit)
+			; A resource refusal never selects a guest context.
+			} &else %limit {
+				&ret(failure) &HostError::Resources
+			}
+		}
+	}
+	&ret &try @acc.finish(~s, ~scratch, 0, true, false)
+}
+
+; Operate on a tentative journal whose live prefix remains immutable.
+define private !(%HostError)%AccResult @acc.apply(%AccRequest %request, &ref %AccState ~s, &ref %AccScratch ~scratch) {
+	~s/id = %request/id
+	~s/current/control = %request/control
+	~s/current/modified/ids = ~scratch/modified
+	~s/storage = ~scratch/storage
+	%account = &try(&HostError::State) @services.account(~s/services, ~s/id)
+	; An absent receiver consumes neither transfers nor gas.
+	&if !%account/present { &ret &try @acc.finish(~s, ~scratch, 0, false, false) }
+	; Incoming credits survive even an immediate guest trap.
+	&if icmp ne i64 %request/inputs/transfers/len, 0 {
+		%post = &try(&HostError::Unrepresentable) @acc.credit(%account/value, %request/inputs/transfers)
+		; Reserve the modified identifier before appending metadata.
+		&if !@modified.add(~s/current/modified, ~s/id) { &ret(failure) &HostError::Resources }
+		; A local refusal discards the tentative journal.
+		&if !@services.put(~s/services, ~s/id, %post) { &ret(failure) &HostError::Resources }
+	}
+	%code = &try(&HostError::State) @services.code(~s/services, ~s/id)
+	; Missing or oversized code returns the credited state directly.
+	&if or i1 &(xor i1 %code/present, true), &(icmp ugt i64 %code/value/len, 4000000) {
+		&ret &try @acc.finish(~s, ~scratch, 0, false, false)
+	}
+	~s/current/next = &try(&HostError::State) @acc.next(~s/services, ~s/id, %request/entropy, %request/slot)
+	~s/fetch = &try(&HostError::Resources) @fetch.accumulate(%request/config, %request/entropy,
+		%request/inputs, ~scratch/bytes, ~scratch/entries)
+	@acc.save(~s)
+	&ret &try @acc.execute(%request, %code/value, ~s, ~scratch)
+}
+
+; Publish only the selected journal after the entire invocation succeeds.
+define !(%HostError)%AccResult @accumulate.run(%AccRequest %request, &ref %Services ~view, &ref %AccScratch ~scratch) {
+	~state: %AccState = zeroinitializer
+	~state/services = ~view
+	%out = &try @acc.apply(%request, ~state, ~scratch)
+	~view = ~state/services
+	&ret %out
+}
