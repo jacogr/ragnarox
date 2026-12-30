@@ -74,13 +74,32 @@ including arbitrary empty or unaligned parts. This supports the Ed25519
 verification input R followed by A and the message. Keep all input storage
 live through the call. Neither entry point allocates or retains references.
 
-This original xllc implementation follows
-[FIPS 180-4, August 2015](https://doi.org/10.6028/NIST.FIPS.180-4),
-sections 4.1.3, 4.2.3, 5 and 6.4. It uses the project MIT OR Apache-2.0
-license and incorporates no third-party implementation. The round
-constants use the fractional cube roots specified in section 4.2.3.
-All three unsigned 64-bit byte lengths widen before summation and
-conversion to the 128-bit bit count.
+The implementation follows [FIPS 180-4, August 2015](https://doi.org/10.6028/NIST.FIPS.180-4),
+sections 4.1.3, 4.2.3, 5 and 6.4. The round constants use the fractional
+cube roots specified in section 4.2.3. All three unsigned 64-bit byte
+lengths widen before summation and conversion to the 128-bit bit count.
+Partial spans fill a private block up to its remaining capacity. Complete
+blocks can be read directly from the caller's storage.
+
+The portable compressor processes sixteen rounds per iteration. Its
+sixteen-word circular schedule replaces W[t-16] after reading W[t-15],
+W[t-7] and W[t-2]. Each round writes two words and rotates the argument
+order. Sixteen rounds restore both the schedule and state ordering.
+
+For native ARM64 builds, `tools/native-xllc` selects the two-round ARM
+implementation only when Linux reports both SHA3 and SHA512 in AT_HWCAP,
+or Darwin reports both corresponding sysctl features. Only the private
+compression function has LLVM's `+sha3` attribute. The ARM word pairing
+follows [RustCrypto sha2 0.11.3](https://docs.rs/crate/sha2/0.11.3/source/src/sha512/aarch64_sha3.rs),
+which credits Mbed TLS. See [the upstream MIT license](LICENSE-RustCrypto).
+
+Selection happens at compile time. Native ARM binaries built with these
+extensions require a compatible CPU wherever they run. For distribution
+to generic ARM64 hosts use `SHA512_PORTABLE=1` with Make or the wrapper.
+An explicit cross target, a CPU override, an unavailable feature probe
+or an unconfigured xllc invocation uses the portable compressor.
+The [benchmark notes](../../verification/hash/sha512/README.md) include
+the measured tradeoffs and historical trial instructions.
 
 The [tests](../../tests/hash/sha512.xlls) compare both interfaces against
 Python `hashlib.sha512` for empty input, `abc`, the 111/112-byte padding
