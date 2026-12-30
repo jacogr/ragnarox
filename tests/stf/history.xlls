@@ -7,7 +7,12 @@
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:primitive> { %Hash, %TimeSlot }
 &import <rx-types:statehistory> { %RecentBlock, %RecentHistory }
-&import <rx-stf:history> { %HistoryStore, @history.correct, @history.finish }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:header> { @header.read }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:stateoutput> { %AccOutput }
+&import <rx-stf:history> { %HistoryWork, @history.apply, @history.outputs, %HistoryStore, @history.correct, @history.finish }
 
 &test "empty history appends the first root and a zero placeholder" {
 	~prior: %RecentHistory = zeroinitializer
@@ -87,4 +92,59 @@
 	&try !~peaks[0]/present
 	&try !~peaks[1]/present
 	&try ~peaks[2]/present
+}
+
+&test "signed header and ordered outputs commit independently of package sorting" {
+	~wire: [297 x i8] = zeroinitializer
+	~wire[96] = 9
+	~wire[296] = 37
+	~reader: %Reader = @reader.from(&(@slice.from<&const i8>(&addr(~wire[0]), 297)))
+	%tiny = @config.tiny()
+	%header = &try @header.read(~reader, %tiny)
+	~guarantees: [2 x %Guarantee] = zeroinitializer
+	~guarantees[0]/report/availability/package/bytes = @slice.from<&const i8>(&addr(~wire[265]), 32)
+	~guarantees[0]/report/availability/root/bytes = @slice.from<&const i8>(&addr(~wire[96]), 32)
+	~guarantees[1]/report/availability/package/bytes = @slice.from<&const i8>(&addr(~wire[0]), 32)
+	~guarantees[1]/report/availability/root/bytes = @slice.from<&const i8>(&addr(~wire[265]), 32)
+	%items = @slice.from(&addr(~guarantees[0]), 2)
+	~outputs: [2 x %AccOutput] = zeroinitializer
+	~outputs[0]/service/value = 16909060
+	~outputs[1]/service/value = 1
+	~outputs[0]/hash = %header/unsigned/parent
+	~outputs[1]/hash = %header/unsigned/parent
+	%log = @slice.from(&addr(~outputs[0]), 2)
+	~buffer: [297 x i8]
+	~leaves: [2 x %Bytes]
+	~order: [2 x i64]
+	~pairs: [128 x i8]
+	~work: %HistoryWork = zeroinitializer
+	~work/buffer = @slice.from(&addr(~buffer[0]), 297)
+	~work/leaves = @slice.from(&addr(~leaves[0]), 2)
+	~work/order = @slice.from(&addr(~order[0]), 2)
+	~work/pairs = @slice.from(&addr(~pairs[0]), 127)
+	~store: %HistoryStore = zeroinitializer
+	~block: %RecentBlock
+	~peak: %Peak
+	~store/blocks = @slice.from(&addr(~block), 1)
+	~store/peaks = @slice.from(&addr(~peak), 1)
+	~view: %RecentHistory = zeroinitializer
+	&try(none) @history.apply(%tiny, ~view, %header, %items, %log, ~work, ~store)
+	~work/pairs/len = 128
+	%post = &try @history.apply(%tiny, ~view, %header, %items, %log, ~work, ~store)
+	&try icmp eq i32 %post/blocks/data[0]/slot/value, 9
+	; Independent hashlib BLAKE2b-256 over all 297 bytes including the seal.
+	&try @str.equal(~block/header/bytes, &s"\87\06\17\0B\3E\67\11\8D\FA\9E\55\FE\FF\2B\06\AD\8D\E6\49\0A\06\42\14\00\EC\F5\79\6A\28\95\8E\8F")
+	; OpenSSL Keccak-256 of node followed by the two unsorted 36-byte leaves.
+	&try @str.equal(~block/superpeak/bytes, &s"\A7\93\95\C4\3D\AF\15\52\50\D4\68\6F\21\38\35\B3\2E\A3\EB\34\0F\24\B9\6C\22\96\73\6F\FC\B5\7C\02")
+	&try icmp eq i8 ~pairs[31], 0
+	&try icmp eq i8 ~pairs[63], 37
+	&try icmp eq i8 ~pairs[95], 37
+	&try icmp eq i8 ~pairs[96], 9
+	&try icmp eq i8 ~guarantees[0]/report/availability/package/bytes/data[31], 37
+	~guarantees[0]/report/availability/package = ~guarantees[1]/report/availability/package
+	&try(none) @history.apply(%tiny, ~view, %header, %items, %log, ~work, ~store)
+	~root: %Digest
+	&try @history.outputs(@slice.from(&addr(~outputs[0]), 0), ~work/buffer, ~work/leaves, ~root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32), %header/unsigned/parent/bytes)
+	&try !@history.outputs(%log, @slice.from(&addr(~buffer[0]), 71), ~work/leaves, ~root)
 }
