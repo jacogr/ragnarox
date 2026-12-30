@@ -1,0 +1,110 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:statework> { %Ready, %ReadySlot }
+&import <rx-stf:queue> { %QueueState, %QueuePlan, %QueueOutput, @queue.finish }
+
+&test "posterior queue uses actual prefix and skips expired rows across wraparound" {
+	~keys: [4 x [32 x i8]] = zeroinitializer
+	~reports: [4 x %WorkReport] = zeroinitializer
+	~i: i64 = 0
+	; Assign one distinct package hash to each report.
+	&while icmp ult i64 ~i, 4 {
+		~keys[~i][0] = trunc i64 ~i to i8
+		~reports[~i]/availability/package/bytes = @slice.from<&const i8>(&addr(~keys[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	~rows: [12 x %ReadySlot] = zeroinitializer
+	~sets: [12 x %Bytes] = zeroinitializer
+	~sets[1] = ~reports[0]/availability/package/bytes
+	~old: [2 x %Ready] = zeroinitializer
+	~old[0]/report = ~reports[1]
+	~old[1]/report = ~reports[2]
+	~old[1]/dependencies = ~reports[1]/availability/package/bytes
+	~rows[10] = @slice.from(&addr(~old[0]), 2)
+	~rows[11] = @slice.from(&addr(~old[1]), 1)
+	~rows[0] = ~rows[11]
+	~prior: %QueueState
+	~prior/ready = @slice.from(&addr(~rows[0]), 12)
+	~prior/history = @slice.from(&addr(~sets[0]), 12)
+	~fresh: %Ready = zeroinitializer
+	~fresh/report = ~reports[3]
+	~fresh/dependencies = ~reports[2]/availability/package/bytes
+	~plan: %QueuePlan
+	~plan/slot/value = 13
+	~plan/eligible = @slice.from(&addr(~reports[1]), 3)
+	~plan/queued = @slice.from(&addr(~fresh), 1)
+	~before: %TimeSlot = zeroinitializer
+	~before/value = 10
+	~outRows: [12 x %ReadySlot]
+	~outSets: [12 x %Bytes]
+	~packed: [96 x i8]
+	~entries: [3 x %Ready]
+	~out: %QueueOutput
+	~out/ready = @slice.from(&addr(~outRows[0]), 12)
+	~out/history = @slice.from(&addr(~outSets[0]), 12)
+	~out/entries = @slice.from(&addr(~entries[0]), 3)
+	~out/bytes = @slice.from(&addr(~packed[0]), 96)
+	%next = &try @queue.finish(@config.tiny(), ~before, ~prior, ~plan, 1, ~out)
+	&try icmp eq i64 %next/ready/data[11]/len, 0
+	&try icmp eq i64 %next/ready/data[0]/len, 0
+	&try icmp eq i64 %next/ready/data[10]/len, 1
+	&try icmp eq i64 ~outRows[10]/data[0]/dependencies/len, 0
+	&try icmp eq i64 ~outRows[1]/data[0]/dependencies/len, 32
+	&try icmp eq i8 ~outRows[1]/data[0]/dependencies/data[0], 2
+	&try icmp eq i8 ~outSets[0]/data[0], 0
+	&try icmp eq i64 ~outSets[11]/len, 32
+	&try icmp eq i8 ~outSets[11]/data[0], 1
+	&try icmp eq i64 ~old[1]/dependencies/len, 32
+	~out/bytes/len = 63
+	&try(none) @queue.finish(@config.tiny(), ~before, ~prior, ~plan, 1, ~out)
+	~out/bytes/len = 96
+	&try(none) @queue.finish(@config.tiny(), ~before, ~prior, ~plan, 4, ~out)
+	~before/value = 13
+	&try(none) @queue.finish(@config.tiny(), ~before, ~prior, ~plan, 1, ~out)
+	~before/value = 1
+	%expired = &try @queue.finish(@config.tiny(), ~before, ~prior, ~plan, 0, ~out)
+	&try icmp eq i64 %expired/ready/data[10]/len, 0
+	&try icmp eq i64 %expired/ready/data[1]/len, 1
+	&try icmp eq i64 ~outSets[11]/len, 0
+	; P collapses duplicate hashes and restores canonical order.
+	~reports[1] = ~reports[3]
+	%done = &try @queue.finish(@config.tiny(), ~before, ~prior, ~plan, 3, ~out)
+	&try icmp eq i64 %done/ready/data[1]/len, 0
+	&try icmp eq i64 ~outSets[11]/len, 64
+	&try icmp eq i8 ~outSets[11]/data[0], 2
+	&try icmp eq i8 ~outSets[11]/data[32], 3
+}
+
+&test "the full profile keeps the previous row when the current index wraps to zero" {
+	~prior: %QueueState
+	~rows: [600 x %ReadySlot] = zeroinitializer
+	~sets: [600 x %Bytes] = zeroinitializer
+	~prior/ready = @slice.from(&addr(~rows[0]), 600)
+	~prior/history = @slice.from(&addr(~sets[0]), 600)
+	~old: %Ready = zeroinitializer
+	~old/report/availability/package/bytes = &s"01234567890123456789012345678901"
+	~rows[599] = @slice.from(&addr(~old), 1)
+	~sets[599] = &s"98765432109876543210987654321098"
+	~priorSlot: %TimeSlot = zeroinitializer
+	~priorSlot/value = 599
+	~plan: %QueuePlan = zeroinitializer
+	~plan/slot/value = 600
+	~outRows: [600 x %ReadySlot]
+	~outSets: [600 x %Bytes]
+	~entry: %Ready
+	~out: %QueueOutput = zeroinitializer
+	~out/ready = @slice.from(&addr(~outRows[0]), 600)
+	~out/history = @slice.from(&addr(~outSets[0]), 600)
+	&try(none) @queue.finish(@config.full(), ~priorSlot, ~prior, ~plan, 0, ~out)
+	~out/entries = @slice.from(&addr(~entry), 1)
+	%next = &try @queue.finish(@config.full(), ~priorSlot, ~prior, ~plan, 0, ~out)
+	&try icmp eq i64 %next/ready/data[599]/len, 1
+	&try icmp eq i64 %next/ready/data[0]/len, 0
+	&try icmp eq i64 %next/history/data[598]/len, 32
+	&try icmp eq i64 %next/history/data[599]/len, 0
+}

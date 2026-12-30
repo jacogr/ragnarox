@@ -245,3 +245,128 @@ define ?%QueuePlan @queue.plan(%Config %cfg, %TimeSlot %slot, %QueueState %prior
 	}
 	&ret ~plan
 }
+
+; Storage for posterior C(14) rows, their retained reports, C(15) sets,
+; and the packed bytes of the new set and outstanding dependencies.
+%QueueOutput = &struct {
+	ready: %Slice(%ReadySlot), entries: %ReadySlot, history: %Slice(%Bytes), bytes: %Slice(i8)
+}
+
+; P maps a sequence to a canonical set. Repeated package hashes occupy
+; one position regardless of the incoming sequence order.
+define private ?%Bytes @packages(%Slice(%WorkReport) %prefix, &ref %Writer ~w) {
+	~last: %Hash = zeroinitializer
+	; Select the least key strictly after the previous output.
+	&while true {
+		~candidate: %Hash = zeroinitializer
+		~i: i64 = 0
+		; Compare original bytes without reordering the executed prefix.
+		&while icmp ult i64 ~i, %prefix/len {
+			%key = %prefix/data[~i]/availability/package
+			; Validate even when supplied an independently constructed plan.
+			&if icmp ne i64 %key/bytes/len, 32 { &ret(none) }
+			; A zero-length sentinel starts the first selection.
+			&if or i1 &(icmp eq i64 ~last/bytes/len, 0), &(@hash.less(~last, %key)) {
+				; Keep only the smallest unconsumed key.
+				&if or i1 &(icmp eq i64 ~candidate/bytes/len, 0), &(@hash.less(%key, ~candidate)) {
+					~candidate = %key
+				}
+			}
+			~i = add i64 ~i, 1
+		}
+		; Exhausting the set also handles an empty prefix.
+		&if icmp eq i64 ~candidate/bytes/len, 0 { &break }
+		; Short space cannot silently omit a package from C(15).
+		&if !@bytes.write.fixed(~w, 32, ~candidate/bytes) { &ret(none) }
+		~last = ~candidate
+	}
+	&ret @slice.from<&const i8>(~w/bytes/data, ~w/pos)
+}
+
+; E removes executed packages and dependencies while preserving row order.
+define private ?%ReadySlot @retain(%ReadySlot %source, %Bytes %done, %ReadySlot %entries,
+		&ref i64 ~used, &ref %Writer ~w) {
+	%start = ~used
+	~i: i64 = 0
+	; Edit only surviving rows against the actual executed set.
+	&while icmp ult i64 ~i, %source/len {
+		%entry = %source/data[~i]
+		%key = %entry/report/availability/package
+		; A malformed package cannot participate in set subtraction.
+		&if icmp ne i64 %key/bytes/len, 32 { &ret(none) }
+		; Accumulated reports and all their dependencies disappear together.
+		&if !@contains(%done, %key) {
+			; Limit writes to caller-provided report slots.
+			&if icmp uge i64 ~used, %entries/len { &ret(none) }
+			%deps = %entry/dependencies
+			; Preserve canonical dependency order under filtering.
+			&if !@hashes.ordered(%deps) { &ret(none) }
+			%begin = ~w/pos
+			~j: i64 = 0
+			; Retain unmet dependencies, even on a report now eligible.
+			&while icmp ult i64 ~j, %deps/len {
+				~dep: %Hash
+				~dep/bytes = @slice.from<&const i8>(&addr(%deps/data[~j]), 32)
+				; The budget may have stopped before this package.
+				&if !@contains(%done, ~dep) {
+					; Dropping a dependency on exhaustion would change eligibility.
+					&if !@bytes.write.fixed(~w, 32, ~dep/bytes) { &ret(none) }
+				}
+				~j = add i64 ~j, 32
+			}
+			%bytes = @slice.from<&const i8>(~w/bytes/data, ~w/pos)
+			%entries/data[~used]/report = %entry/report
+			%entries/data[~used]/dependencies = &try @slice.sub(%bytes, %begin, &(sub i64 ~w/pos, %begin))
+			~used = add i64 ~used, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret &try @slice.sub(%entries, %start, &(sub i64 ~used, %start))
+}
+
+; Shift history once per block. The ready ring instead expires by slot age.
+define ?%QueueState @queue.finish(%Config %cfg, %TimeSlot %before, %QueueState %prior,
+		%QueuePlan %plan, i64 %count, %QueueOutput %out) {
+	%epoch = zext i32 %cfg/epoch to i64
+	; Reject an empty ring before computing the cyclic index.
+	&if icmp eq i64 %epoch, 0 { &ret(none) }
+	; Require the checked plan and prior state to share their epoch width.
+	&if icmp ne i64 %prior/ready/len, %epoch { &ret(none) }
+	; History has its own independent backing store.
+	&if icmp ne i64 %prior/history/len, %epoch { &ret(none) }
+	; The incoming block must advance time.
+	&if icmp uge i32 %before/value, %plan/slot/value { &ret(none) }
+	%prefix = &try @slice.sub(%plan/eligible, 0, %count)
+	~next: %QueueState
+	~next/ready = &try @slice.sub(%out/ready, 0, %epoch)
+	~next/history = &try @slice.sub(%out/history, 0, %epoch)
+	~w: %Writer = @writer.from(%out/bytes)
+	%done = &try @packages(%prefix, ~w)
+	%last = sub i64 %epoch, 1
+	~next/history/data[%last] = %done
+	%current = urem i64 &(zext i32 %plan/slot/value to i64), %epoch
+	%elapsed = zext i32 &(sub i32 %plan/slot/value, %before/value) to i64
+	~used: i64 = 0
+	~i: i64 = 0
+	; Build rows in serialized index order, independent of eligibility order.
+	&while icmp ult i64 ~i, %epoch {
+		; History advances one position even after a gap of many slots.
+		&if icmp ult i64 ~i, %last {
+			%from = add i64 ~i, 1
+			~next/history/data[~i] = %prior/history/data[%from]
+		}
+		%age = urem i64 &(sub i64 &(add i64 %current, %epoch), ~i), %epoch
+		~source: %ReadySlot = zeroinitializer
+		; Replace the current row with only newly deferred reports.
+		&if icmp eq i64 %age, 0 {
+			~source = %plan/queued
+		; Skipped rows stay empty and all older unexpired rows survive.
+		} &else {
+			; A gap of at least one epoch expires every previous row.
+			&if icmp uge i64 %age, %elapsed { ~source = %prior/ready/data[~i] }
+		}
+		~next/ready/data[~i] = &try @retain(~source, %done, %out/entries, ~used, ~w)
+		~i = add i64 ~i, 1
+	}
+	&ret ~next
+}

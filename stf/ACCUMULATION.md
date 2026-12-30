@@ -49,3 +49,29 @@ checked report fields unrelated to scheduling.
 
 Run `tools/native-xllc test tests/stf/eligibility.xlls -O0` and repeat
 at `-O3` for [eligibility cases](../tests/stf/eligibility.xlls).
+
+## Posterior queue and history
+
+After execution call `@queue.finish(config, before, prior, plan, count, out)`
+with the same prior state and unmodified plan, previous state slot and
+number of reports actually accumulated. P forms the sorted unique set
+of executed package hashes. C(15) shifts once per block and appends this
+set, even if several slots were skipped. Retained sets borrow prior bytes.
+
+C(14) replaces the current row with the new deferred row, clears skipped
+rows, and preserves older unexpired rows. An entire epoch gap expires all
+prior rows. E removes only the executed packages and dependencies from
+surviving rows. An eligible report outside the actual prefix therefore
+does not satisfy dependencies. Immediate reports never enter the deferred
+row. These are the final queue equations under Final State Integration.
+
+Provide separate epoch-sized `ready` and `history` buffers, one `entries`
+slot per retained report and `bytes` for the new set and remaining
+dependencies, 32 bytes per hash. All buffers must be disjoint from
+each other and all live inputs. The result borrows this storage and
+the original reports. A nonadvancing slot, excessive count, mismatched
+epoch or short workspace returns `none`. Publish only a successful
+result. No prior row is mutated.
+
+Run `tools/native-xllc test tests/stf/queue.xlls -O0` and repeat at
+`-O3` for [posterior cases](../tests/stf/queue.xlls).
