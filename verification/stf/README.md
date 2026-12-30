@@ -72,3 +72,34 @@ with a Python trie each matched 1,000 C(1) values, 1,000 C(3) values and
 944 history evictions, 140 nonempty output logs and zero queue changes.
 The [focused authorization tests](../../tests/stf/authorization.xlls)
 exercise changed queues separately.
+
+## Isolated statistics
+
+Use the same pinned offline checkout at `3044cc34256adc5fad4699935d04c24a41e7e5cd`.
+
+```sh
+python3 -B verification/stf/test_statisticscases.py
+python3 -B verification/stf/statisticscases.py /path/to/jam-test-vectors
+```
+
+The [runner](statisticscases.py) checks SHA-256 over sorted checksum lines
+for the eight original files in each profile. It frames the binary input,
+prior counters, context and expected counters using the paired JSON.
+Only the input, prior counters and unchanged context enter the transition.
+The prior slot is supplied separately from the input slot. The two
+validator sequences are compared byte for byte. Expect four pairs in
+each profile, with one full-profile resize and no tiny resize.
+
+The supplied `curr_validators` are the posterior active set, even in
+the pre-state. Reporter lookup is conditional on those keys. These
+fixtures supply no previous rotation or offender context. Their repeated
+core-zero guarantees contain zero-shard placeholder reports and a zero
+slot. The [fixture adapter](statisticscases.xlls) requires the production
+decoder to reject each placeholder, then checks the exact 397-byte report
+and slot before reading credentials. It assumes admitted activity and
+does not validate signatures. Zero core rows and an empty service map
+complete the prior C(13) encoding for the shared codec. The runner checks
+and removes this synthetic suffix. These cases cover only validators.
+
+Preflight on merged master `8f64032` matched all four tiny and four full
+pairs, including the full-profile resize.
