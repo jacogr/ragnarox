@@ -1,0 +1,137 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, accseq and accumulationstatisticsdef.
+&import <lib:slice> { %Slice, @slice.from, @slice.sub }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:statecontrol> { %AlwaysAcc }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:statistics> { @statistics.add }
+&import <rx-stf:statisticsservices> { %AccumulationStats }
+&import <rx-stf:budget> { @budget.remaining }
+&import <rx-stf:round> { %ServiceJob, %RoundSpace, @schedule.round }
+
+%RoundReply = &struct { ok: i1, used: %Slice(&const i64), created: %Slice(&const %Transfer) }
+%ExecuteRound = &alias<T> ptr(void (&ref T, &ref %Services, %Slice(&const %ServiceJob), &ref %RoundReply))
+%ScheduleSpace = &struct {
+	round: %RoundSpace, pending: %Slice(%Transfer), processed: %Slice(%Transfer), totals: %Slice(%AccumulationStats)
+}
+%AccSchedule = &struct { count: i64, processed: %Slice(%Transfer), totals: %Slice(%AccumulationStats) }
+
+; Add one invocation to the sorted nonzero statistics dictionary.
+define private i1 @record(%Slice(%AccumulationStats) %space, &ref i64 ~count, %ServiceJob %job, i64 %used) {
+	%work = %job/inputs/operands/len
+	%transfers = %job/inputs/transfers/len
+	; An idle service with no gas use has no accumulation statistics entry.
+	&if icmp eq i64 &(or i64 %used, &(or i64 %work, %transfers)), 0 { &ret true }
+	~index: i64 = 0
+	; Locate an earlier round's totals or the position for this new key.
+	&while icmp ult i64 ~index, ~count {
+		%key = %space/data[~index]/service/value
+		; Aggregate all three fields for an existing service.
+		&if icmp eq i32 %key, %job/id/value {
+			~row: %AccumulationStats = %space/data[~index]
+			~row/accumulations = &try(success) @statistics.add(~row/accumulations, %work)
+			~row/transfers = &try(success) @statistics.add(~row/transfers, %transfers)
+			~row/gas = &try(success) @statistics.add(~row/gas, %used)
+			%space/data[~index] = ~row
+			&ret true
+		}
+		; Keep numeric service order for the Statistics transition.
+		&if icmp ugt i32 %key, %job/id/value { &break }
+		~index = add i64 ~index, 1
+	}
+	&try icmp ult i64 ~count, %space/len
+	~i: i64 = ~count
+	; Move the higher keys back one position without overwriting live rows.
+	&while icmp ugt i64 ~i, ~index {
+		%from = sub i64 ~i, 1
+		%space/data[~i] = %space/data[%from]
+		~i = %from
+	}
+	%space/data[~index]/service = %job/id
+	%space/data[~index]/accumulations = %work
+	%space/data[~index]/transfers = %transfers
+	%space/data[~index]/gas = %used
+	~count = add i64 ~count, 1
+	&ret true
+}
+
+; Iterate accseq with one working service prefix. Callback effects outside
+; the journal stay in the caller's disposable transaction workspace.
+define<T> ?%AccSchedule @schedule.run(&ref %Services ~view, i64 %initial, %Slice(%WorkReport) %eligible,
+		%Slice(%AlwaysAcc) %privileges, %ScheduleSpace %space, %ExecuteRound(T) %execute, &ref T ~context) {
+	~trial: %Services = ~view
+	~result: %AccSchedule = zeroinitializer
+	~result/processed/data = %space/processed/data
+	~result/totals/data = %space/totals/data
+	~pending: %Slice(%Transfer) = %space/pending
+	~pending/len = 0
+	~free: %Slice(%AlwaysAcc) = %privileges
+	~gas: i64 = %initial
+	; A round runs only when it consumes reports, transfers or free allocations.
+	&while true {
+		%left = sub i64 %eligible/len, ~result/count
+		%reports = &try @slice.sub(%eligible, ~result/count, %left)
+		%round = &try @schedule.round(~trial, ~gas, %reports, ~pending, ~free, %space/round)
+		%work = or i64 %round/reports, %round/accepted/len
+		; No work means no further refunds can release the blocked prefix.
+		&if icmp eq i64 &(or i64 %work, ~free/len), 0 { &break }
+		~reply: %RoundReply = zeroinitializer
+		%jobs = @slice.from<&const %ServiceJob>(%round/jobs/data, %round/jobs/len)
+		%execute(~context, ~trial, %jobs, ~reply)
+		; A local execution failure invalidates the entire schedule.
+		&if !~reply/ok { &ret(none) }
+		; Require a gas result for every selected service.
+		&if icmp ne i64 ~reply/used/len, %jobs/len { &ret(none) }
+		~spent: i64 = 0
+		~i: i64 = 0
+		; Check per-invocation limits before aggregating actual gas.
+		&while icmp ult i64 ~i, %jobs/len {
+			%used = ~reply/used/data[~i]
+			; Other services cannot lend their unused gas to this invocation.
+			&if icmp ugt i64 %used, %jobs/data[~i]/gas { &ret(none) }
+			~spent = &try @statistics.add(~spent, %used)
+			; Never lose a statistics row on capacity or counter failure.
+			&if !@record(%space/totals, ~result/totals/len, %jobs/data[~i], %used) { &ret(none) }
+			~i = add i64 ~i, 1
+		}
+		~i = 0
+		; Preserve processed transfer order independently of service grouping.
+		&while icmp ult i64 ~i, %round/accepted/len {
+			; The caller needs the entire processed sequence.
+			&if icmp uge i64 ~result/processed/len, %space/processed/len { &ret(none) }
+			~result/processed/data[~result/processed/len] = %round/accepted/data[~i]
+			~result/processed/len = add i64 ~result/processed/len, 1
+			~i = add i64 ~i, 1
+		}
+		~pending/len = &try @statistics.add(%round/deferred/len, ~reply/created/len)
+		; Reserve the combined next-round transfer sequence.
+		&if icmp ugt i64 ~pending/len, %space/pending/len { &ret(none) }
+		~i = 0
+		; Prior deferrals precede every new transfer.
+		&while icmp ult i64 ~i, %round/deferred/len {
+			~pending/data[~i] = %round/deferred/data[~i]
+			~i = add i64 ~i, 1
+		}
+		~created: i64 = 0
+		~j: i64 = 0
+		; Only fresh transfer gas augments the next budget.
+		&while icmp ult i64 ~j, ~reply/created/len {
+			%transfer = ~reply/created/data[~j]
+			~pending/data[~i] = %transfer
+			~created = &try @statistics.add(~created, %transfer/gas)
+			~i = add i64 ~i, 1
+			~j = add i64 ~j, 1
+		}
+		; New transfer allowances were already charged to their senders.
+		&if icmp ugt i64 ~created, ~spent { &ret(none) }
+		~gas = &try @budget.remaining(~gas, ~created, ~spent)
+		~result/count = add i64 ~result/count, %round/reports
+		~free/len = 0
+	}
+	~view = ~trial
+	&ret ~result
+}
