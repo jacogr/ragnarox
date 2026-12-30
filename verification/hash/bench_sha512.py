@@ -6,7 +6,9 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -17,6 +19,16 @@ SIZES = (0, 1, 32, 63, 64, 65, 66, 105, 107, 109, 111, 112, 113, 127, 128, 129,
          239, 240, 241, 255, 256, 257, 1024, 1087, 4096, 65536)
 PARTS = tuple(size for size in SIZES if size >= 64)
 ARMS = ("Ragnaröx", "sha2", "OpenSSL")
+
+
+def compression(assembly):
+    """Identify the compiled code independently of host features and requested flags."""
+    ops = ("sha512h", "sha512h2", "sha512su0", "sha512su1")
+    counts = {op: len(re.findall(rf"\s{op}\b", assembly)) for op in ops}
+    # A partial opcode inventory cannot identify the measured implementation.
+    if any(counts.values()) and not all(counts.values()):
+        raise ValueError(f"incomplete ARM SHA-512 instruction set {counts}")
+    return {"path": "arm-sha512" if all(counts.values()) else "portable", "instructions": counts}
 
 
 def calls(size):
@@ -58,6 +70,7 @@ def summary(report):
     """Keep contiguous and segmented timings in separate tables."""
     build = report["build"]
     lines = ["## SHA-512", "", ", ".join(report["host"]["identity"]), "",
+             f"Ragnaröx compression: {build['compression']['path']}", "",
              "R = Ragnaröx, S = Rust sha2, O = OpenSSL. Each cell shows ns/hash and MiB/s.",
              "Ratios below one favor Ragnaröx. Offsets are relative to a 64-byte boundary."]
     # Report total input lengths for direct comparison across both tables.
@@ -83,6 +96,13 @@ def main():
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         binary, metadata = bench.build(Path(directory), source=bench.HERE / "sha512",
                                        library="libcrypto", runner="bench-sha512")
+        llvm = os.environ.get("LLVM_BIN")
+        objdump = Path(llvm) / "llvm-objdump" if llvm else "objdump"
+        assembly = bench.capture(objdump, "-d", Path(directory) / "bridge.o")
+        metadata["compression"] = compression(assembly)
+        # Report the wrapper's private selector only when the object confirms it.
+        if metadata["compression"]["path"] == "arm-sha512":
+            metadata["native_flags"].append("-Dsha512_arm")
         machine = bench.host()
         args = [f"{size}:{calls(size)}" for size in SIZES]
         version, flags, *lines = subprocess.check_output([binary, *args], input=data).decode().splitlines()

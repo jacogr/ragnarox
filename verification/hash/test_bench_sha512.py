@@ -44,3 +44,12 @@ class ShaTests(unittest.TestCase):
                     [lines[0].replace("1,0,", "1,2,", 1), *lines[1:]]):
             with self.assertRaises(ValueError):
                 sha.samples(bad)
+
+    def test_compression(self):
+        """Recognize ARM and Darwin mnemonics without mistaking function names for opcodes."""
+        self.assertEqual(sha.compression("0000 <rx_sha512>:")["path"], "portable")
+        asm = " sha512h q0\n sha512h2 q1\n sha512su0 v2\n sha512su1 v3"
+        self.assertEqual(sha.compression(asm)["path"], "arm-sha512")
+        self.assertEqual(sha.compression(asm.replace(" v", ".2d v"))["path"], "arm-sha512")
+        with self.assertRaises(ValueError):
+            sha.compression(" sha512h q0")

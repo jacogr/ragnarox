@@ -14,8 +14,11 @@ Set `LLVM_BIN` to the directory containing Clang if needed.
 
 Native x86-64 builds require a CPU and operating system supporting
 **x86-64-v3**. The project selects `-march=x86-64-v3 -mtune=generic`
-through xllc. ARM64 keeps its ordinary CPU settings. These are repository
-defaults and do not change the installed compiler. For standalone tests
+through xllc. Native ARM64 builds keep ordinary CPU settings except for
+[SHA-512 compression](../lib/hash/README.md), which uses hardware instructions
+when the host reports both SHA3 and SHA512. Set `SHA512_PORTABLE=1` for
+distribution to generic ARM64 hosts. These are repository defaults and do not change the installed compiler.
+For standalone tests
 and builds use [tools/native-xllc](../tools/native-xllc) from the root, with
 `XLLC=/path/to/xllc` if needed.
 
