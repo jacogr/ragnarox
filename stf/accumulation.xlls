@@ -1,0 +1,72 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, finalstateaccumulation through preimages.
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, @services.init, @services.account, @services.put, @services.snapshot }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+&import <rx-stf:statisticsservices> { %AccumulationStats }
+&import <rx-stf:budget> { @budget.initial }
+&import <rx-stf:queue> { %QueueState, %QueueSpace, %QueueOutput, @queue.plan, @queue.finish }
+&import <rx-stf:parallel> { %ParallelInput, %ParallelSpace, %ParallelResult, @parallel.run }
+&import <rx-stf:preimages> { @preimages.valid, @preimages.apply }
+
+%AccumulationInput = &struct {
+	before: %TimeSlot, prior: %QueueState, invocation: %ParallelInput,
+	available: %Slice(%WorkReport), preimages: %Slice(%Preimage)
+}
+%AccumulationSpace = &struct {
+	plan: %QueueSpace, execution: %ParallelSpace, queue: %QueueOutput,
+	records: %Slice(%StateEntry), time: %Slice(i8)
+}
+%Accumulation = &struct { result: %ParallelResult, queue: %QueueState, records: %Slice(&const %StateEntry) }
+
+; Statistics include missing transfer destinations. Only surviving
+; accounts acquire the new last-accumulation slot.
+define private i1 @stamp(&ref %Services ~view, %TimeSlot %slot, %Slice(%AccumulationStats) %totals) {
+	~i: i64 = 0
+	; The scheduler already omitted all zero triples.
+	&while icmp ult i64 ~i, %totals/len {
+		%id = %totals/data[~i]/service
+		%row = &try(success) @services.account(~view, %id)
+		; Retain the selected account's other fields verbatim.
+		&if %row/present {
+			~next: %ServiceAccount = %row/value
+			~next/lastAcc = %slot
+			&try @services.put(~view, %id, ~next)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Start with a fresh journal and return the final map, including opaque
+; entries. The working journal never escapes on either return path.
+define !(%HostError)%Accumulation @accumulation.run(%Services %base, %AccumulationInput %input, %AccumulationSpace %space) {
+	; Preimage admission must see the unmodified prior state.
+	&if icmp ne i64 %base/count, 0 { &ret(failure) &HostError::State }
+	; Reject unsolicited lookups even when the guest might request them later.
+	&if !@preimages.valid(%base/prior, %input/preimages) { &ret(failure) &HostError::State }
+	%cfg = %input/invocation/config
+	%slot = %input/invocation/slot
+	%plan = &try(&HostError::Resources) @queue.plan(%cfg, %slot, %input/prior, %input/available, %space/plan)
+	%gas = &try(&HostError::Resources) @budget.initial(%cfg, %input/invocation/control/privileges/always)
+	~view: %Services = %base
+	~out: %Accumulation
+	~out/result = &try @parallel.run(~view, %input/invocation, %gas, %plan/eligible, %space/execution)
+	~out/queue = &try(&HostError::Resources) @queue.finish(%cfg, %input/before, %input/prior, %plan, ~out/result/execution/count, %space/queue)
+	; Update only accounts selected by nonzero statistics before integration.
+	&if !@stamp(~view, %slot, ~out/result/execution/totals) { &ret(failure) &HostError::Resources }
+	%live = &try(&HostError::Resources) @services.snapshot(~view, %space/execution/base)
+	%integrated = &try(&HostError::Resources) @preimages.apply(%base/prior, %live, %input/preimages, %slot, %space/records, %space/time)
+	; Preimages appends new blobs. Restore canonical service-key order for C.
+	%entries = @slice.from<&const %StateEntry>(%integrated/data, %integrated/len)
+	~final: %Services = @services.init(%entries, zeroinitializer, zeroinitializer)
+	~out/records = &try(&HostError::Resources) @services.snapshot(~final, %space/execution/base)
+	&ret ~out
+}
