@@ -1,0 +1,128 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Fixture-only projections and bounded scratch for the pinned history cases.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-types:primitive> { @hash.read, @slot.read }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:statehistory> { %RecentBlock, %RecentHistory, @state.history.read, @state.history.write }
+&import <rx-types:stateoutput> { %AccOutput, @state.outputs.read }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:block> { %BlockSlots, @block.wire.decode }
+&import <rx-merkle:node> { %Digest }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-stf:history> { %HistoryStore, %HistoryWork, @history.correct, @history.finish, @history.apply }
+
+; The isolated STF gives both hashes and the root directly.
+define private ?%RecentHistory @isolated(%Config %cfg, %RecentHistory %prior, %Bytes %input,
+		%Slice(%RecentBlock) %slots, &ref %HistoryStore ~store) {
+	~r: %Reader = @reader.from(%input)
+	%header = &try @hash.read(~r)
+	%parent = &try @hash.read(~r)
+	%acc = &try @hash.read(~r)
+	%slot = &try @slot.read(~r)
+	%count = &try @tag.read(~r, &(zext i32 %cfg/cores to i64))
+	%pairs = &try @bytes.read.fixed(~r, &(mul i64 %count, 64))
+	; Enforce the original input boundary before transitioning.
+	&if !@reader.empty(~r) { &ret(none) }
+	~root: %Digest
+	~i: i64 = 0
+	; Copy the supplied fixed-width hash into a typed Merkle digest.
+	&while icmp ult i64 ~i, 32 {
+		~root[~i] = %acc/bytes/data[~i]
+		~i = add i64 ~i, 1
+	}
+	%view = &try @history.correct(%prior, %parent, %slots)
+	&ret &try @history.finish(%cfg, %view, %header, %slot, %pairs, ~root, ~store)
+}
+
+; Decode the actual block and supplied output log. No target history is available.
+define private ?%RecentHistory @trace(%Config %cfg, %RecentHistory %prior, %Bytes %wire, %Bytes %log,
+		%Slice(%RecentBlock) %records, &ref %HistoryStore ~store, &ref %HistoryWork ~work) {
+	~images: [256 x %Preimage] = zeroinitializer
+	~guarantees: [2 x %Guarantee] = zeroinitializer
+	~digests: [32 x %WorkDigest] = zeroinitializer
+	~assurances: [6 x %Assurance] = zeroinitializer
+	~verdicts: [16 x %Verdict] = zeroinitializer
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~images[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~guarantees[0]), 2)
+	~slots/digests = @slice.from(&addr(~digests[0]), 32)
+	~slots/assurances = @slice.from(&addr(~assurances[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~verdicts[0]), 16)
+	%block = &try @block.wire.decode(%wire, %cfg, ~slots)
+	~r: %Reader = @reader.from(%log)
+	~outputs: [4 x %AccOutput]
+	%items = &try @state.outputs.read(~r, @slice.from(&addr(~outputs[0]), 4))
+	; A suffix after the canonical C(16) value is invalid.
+	&if !@reader.empty(~r) { &ret(none) }
+	%view = &try @history.correct(%prior, %block/header/unsigned/state, %records)
+	&ret &try @history.apply(%cfg, %view, %block/header, %block/extrinsic/guarantees, %items, ~work, ~store)
+}
+
+; Caller supplies separate input, encoding and scratch regions and two result words.
+define i1 @rx_recent(i32 %mode, ptr(&const i8) %before, i64 %n, ptr(&const i8) %data, i64 %size,
+		ptr(&const i8) %outputs, i64 %length, ptr(i8) %out, ptr(i8) %scratch, i64 %capacity, ptr(i64) %result) {
+	&try icmp ule i32 %mode, 2
+	~cfg: %Config = @config.tiny()
+	; Mode one selects the full isolated cases. Mode two selects tiny blocks.
+	&if icmp eq i32 %mode, 1 { ~cfg = @config.full() }
+	~r: %Reader = @reader.from(&(@slice.from<&const i8>(%before, %n)))
+	~old: [8 x %RecentBlock]
+	~belt: [8 x %Peak]
+	~prior: %RecentHistory
+	; Require complete valid prior state.
+	&if %history = @state.history.read(~r, ~cfg, @slice.from(&addr(~old[0]), 8), @slice.from(&addr(~belt[0]), 8)) {
+		~prior = %history
+	; A malformed or oversized prior cannot be used.
+	} &else { &ret false }
+	&try @reader.empty(~r)
+	~corrected: [8 x %RecentBlock]
+	%slots = @slice.from(&addr(~corrected[0]), 8)
+	~next: [8 x %RecentBlock]
+	~peaks: [9 x %Peak]
+	~store: %HistoryStore = zeroinitializer
+	~store/blocks = @slice.from(&addr(~next[0]), 8)
+	~store/peaks = @slice.from(&addr(~peaks[0]), 9)
+	~work: %HistoryWork = zeroinitializer
+	~pairs: [128 x i8]
+	~leaves: [4 x %Bytes]
+	~order: [2 x i64]
+	~post: %RecentHistory
+	%input = @slice.from<&const i8>(%data, %size)
+	; The trace path derives the signed hash and accumulation root from typed inputs.
+	&if icmp eq i32 %mode, 2 {
+		~work/buffer = @slice.from(%scratch, %capacity)
+		~work/order = @slice.from(&addr(~order[0]), 2)
+		~work/leaves = @slice.from(&addr(~leaves[0]), 4)
+		~work/pairs = @slice.from(&addr(~pairs[0]), 128)
+		%log = @slice.from<&const i8>(%outputs, %length)
+		; Retain the work backing the new record through serialization.
+		&if %state = @trace(~cfg, ~prior, %input, %log, %slots, ~store, ~work) {
+			~post = %state
+		; Fail on any invalid block, log or capacity.
+		} &else { &ret false }
+	; Isolated inputs already include a computed root.
+	} &else {
+		&try icmp eq i64 %length, 0
+		; Consume exactly the fixture projection.
+		&if %beta = @isolated(~cfg, ~prior, %input, %slots, ~store) {
+			~post = %beta
+		; Reject invalid projections.
+		} &else { &ret false }
+	}
+	~w: %Writer = @writer.from(&(@slice.from(%out, %capacity)))
+	&try @state.history.write(~w, ~cfg, ~post, @slice.from(%scratch, %capacity))
+	%last = sub i64 ~post/blocks/len, 1
+	%result[0] = ~w/pos
+	%result[1] = udiv i64 ~post/blocks/data[%last]/packages/len, 64
+	&ret true
+}
