@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Public verification arithmetic from TweetNaCl.js 1.0.3, nacl.js.
+; See README.md and UNLICENSE for source, notices and representation bounds.
+&import <lib:slice> { %Bytes }
+
+%Field = &alias [16 x i64]
+
+; Decode the little-endian y coordinate without testing canonicality.
+define ?%Field @fe.decode(%Bytes %in) {
+	; The last bit carries the sign of x.
+	&if icmp ne i64 %in/len, 32 { &ret(none) }
+	~y: %Field
+	~i: i64 = 0
+	; Form each limb from a pair of bytes, allowing unaligned input.
+	&while icmp ult i64 ~i, 16 {
+		%j = mul i64 ~i, 2
+		%lo = zext i8 %in/data[%j] to i64
+		%hi = zext i8 %in/data[&(add i64 %j, 1)] to i64
+		~y[~i] = or i64 %lo, &(shl i64 %hi, 8)
+		~i = add i64 ~i, 1
+	}
+	~y[15] = and i64 ~y[15], 32767
+	&ret ~y
+}
+
+; Add independently, leaving the carries for multiplication or normalization.
+define %Field @fe.add(&const %Field ~a, &const %Field ~b) {
+	~out: %Field
+	~i: i64 = 0
+	; Keep signed headroom for point formulas.
+	&while icmp ult i64 ~i, 16 {
+		~out[~i] = add i64 ~a[~i], ~b[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Subtraction may leave negative limbs.
+define %Field @fe.sub(&const %Field ~a, &const %Field ~b) {
+	~out: %Field
+	~i: i64 = 0
+	; Defer borrows just like carries.
+	&while icmp ult i64 ~i, 16 {
+		~out[~i] = sub i64 ~a[~i], ~b[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Arithmetic shift gives floor division even for a negative limb.
+define private void @fe.carry(&ref %Field ~x) {
+	~c: i64 = 0
+	~i: i64 = 0
+	; Propagate low to high, then fold 2^256 back as 38.
+	&while icmp ult i64 ~i, 16 {
+		%v = add i64 ~x[~i], ~c
+		~x[~i] = and i64 %v, 65535
+		~c = ashr i64 %v, 16
+		~i = add i64 ~i, 1
+	}
+	~x[0] = add i64 ~x[0], &(mul i64 ~c, 38)
+	ret void
+}
+
+; Multiply two signed radix-65536 expansions modulo 2^255 - 19.
+define %Field @fe.mul(&const %Field ~a, &const %Field ~b) {
+	~t: [31 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Convolve the sixteen rows before propagating any carries.
+	&while icmp ult i64 ~i, 16 {
+		~j: i64 = 0
+		; Equal powers of the radix share one coefficient.
+		&while icmp ult i64 ~j, 16 {
+			%k = add i64 ~i, ~j
+			~t[%k] = add i64 ~t[%k], &(mul i64 ~a[~i], ~b[~j])
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	~out: %Field
+	~i = 0
+	; Only degrees zero through fourteen have high partners.
+	&while icmp ult i64 ~i, 15 {
+		~out[~i] = add i64 ~t[~i], &(mul i64 ~t[&(add i64 ~i, 16)], 38)
+		~i = add i64 ~i, 1
+	}
+	~out[15] = ~t[15]
+	@fe.carry(~out)
+	@fe.carry(~out)
+	&ret ~out
+}
+
+; Reduce into [0,p) as in pack25519, keeping the result in limbs.
+define private %Field @fe.normalize(&const %Field ~a) {
+	~t: %Field = ~a
+	@fe.carry(~t)
+	@fe.carry(~t)
+	@fe.carry(~t)
+	~round: i64 = 0
+	; A 256-bit value needs at most two subtractions.
+	&while icmp ult i64 ~round, 2 {
+		~m: %Field
+		~m[0] = sub i64 ~t[0], 65517
+		~i: i64 = 1
+		; Negative differences borrow one unit from the next limb.
+		&while icmp ult i64 ~i, 16 {
+			%prev = sub i64 ~i, 1
+			%borrow = ashr i64 ~m[%prev], 16
+			~m[%prev] = and i64 ~m[%prev], 65535
+			%p = select i1 &(icmp eq i64 ~i, 15), i64 32767, i64 65535
+			~m[~i] = add i64 &(sub i64 ~t[~i], %p), %borrow
+			~i = add i64 ~i, 1
+		}
+		; Public inputs permit a branch when the subtraction succeeds.
+		&if icmp sge i64 ~m[15], 0 { ~t = ~m }
+		~round = add i64 ~round, 1
+	}
+	&ret ~t
+}
+
+; Compare canonical representatives of public values.
+define i1 @fe.equal(&const %Field ~a, &const %Field ~b) {
+	~x: %Field = @fe.normalize(~a)
+	~y: %Field = @fe.normalize(~b)
+	~i: i64 = 0
+	; All sixteen limbs must match.
+	&while icmp ult i64 ~i, 16 {
+		; Stop at the first mismatch.
+		&if icmp ne i64 ~x[~i], ~y[~i] { &ret false }
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; The sign bit of an Edwards coordinate uses its canonical low bit.
+define i1 @fe.odd(&const %Field ~a) {
+	~x: %Field = @fe.normalize(~a)
+	&ret trunc i64 ~x[0] to i1
+}
