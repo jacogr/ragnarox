@@ -1,0 +1,125 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 safrole.tex, nullvalkey, blacklistfilter and key rotation.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:context> { @hash.less, @hashes.ordered }
+&import <rx-types:config> { %Config, @config.validators }
+
+%Phases = &struct { prior: i32, current: i32, changed: i1, adjacent: i1 }
+%Rotation = &struct {
+	previous: %Slice(%ValidatorKey), active: %Slice(%ValidatorKey), pending: %Slice(%ValidatorKey)
+}
+
+; The caller converts the wall clock to its last admissible slot (header.tex).
+define ?%Phases @safrole.phases(%Config %cfg, %TimeSlot %prior, %TimeSlot %slot, %TimeSlot %ceiling) {
+	; The supplied profile must define an epoch.
+	&if icmp eq i32 %cfg/epoch, 0 { &ret(none) }
+	; Require strict forward progress without adding to the prior slot.
+	&if icmp ule i32 %slot/value, %prior/value { &ret(none) }
+	; The current wall-clock slot itself is allowed.
+	&if icmp ugt i32 %slot/value, %ceiling/value { &ret(none) }
+	%before = udiv i32 %prior/value, %cfg/epoch
+	%after = udiv i32 %slot/value, %cfg/epoch
+	~out: %Phases
+	~out/prior = urem i32 %prior/value, %cfg/epoch
+	~out/current = urem i32 %slot/value, %cfg/epoch
+	~out/changed = icmp ne i32 %before, %after
+	~out/adjacent = icmp eq i32 &(sub i32 %after, %before), 1
+	&ret ~out
+}
+
+@null.zeros = private constant [144 x i8] zeroinitializer
+
+; All null key components borrow immutable static bytes.
+define private %ValidatorKey @null.key() {
+	%zero: ptr(&const i8) = getelementptr [144 x i8], ptr @null.zeros, i64 0, i64 0
+	~key: %ValidatorKey
+	~key/bander/bytes = @slice.from<&const i8>(%zero, 32)
+	~key/ed/bytes = &s"\02\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
+	~key/bls/bytes = @slice.from<&const i8>(%zero, 144)
+	~key/metadata = @slice.from<&const i8>(%zero, 128)
+	&ret ~key
+}
+
+; Search the strictly ordered posterior C(5) offender keys.
+define private i1 @offender(%Bytes %set, %Bytes %key) {
+	~lo: i64 = 0
+	~hi: i64 = udiv i64 %set/len, 32
+	~wanted: %Hash = zeroinitializer
+	~wanted/bytes = %key
+	; Each bound is a count of complete 32-byte keys.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = lshr i64 &(add i64 ~lo, ~hi), 1
+		~candidate: %Hash = zeroinitializer
+		~candidate/bytes = @slice.from<&const i8>(&addr(%set/data[&(mul i64 %mid, 32)]), 32)
+		; Equality uses the full Ed25519 key.
+		&if @str.equal(~candidate/bytes, %key) { &ret true }
+		; Discard the lower half when the candidate precedes the target.
+		&if @hash.less(~candidate, ~wanted) {
+			~lo = add i64 %mid, 1
+		; Larger candidates exclude the upper half.
+		} &else { ~hi = %mid }
+	}
+	&ret false
+}
+
+; Require a complete wire descriptor before publishing any borrowed views.
+define private i1 @valid.keys(%Config %cfg, %Slice(%ValidatorKey) %keys) {
+	&try @config.validators(%cfg, %keys/len)
+	~i: i64 = 0
+	; Metadata and the two other keys also travel through rotation.
+	&while icmp ult i64 ~i, %keys/len {
+		&try icmp eq i64 %keys/data[~i]/bander/bytes/len, 32
+		&try icmp eq i64 %keys/data[~i]/ed/bytes/len, 32
+		&try icmp eq i64 %keys/data[~i]/bls/bytes/len, 144
+		&try icmp eq i64 %keys/data[~i]/metadata/len, 128
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Apply Φ into separate caller slots, preserving all indices and multiplicities.
+define ?%Slice(%ValidatorKey) @safrole.filter(%Config %cfg, %Slice(%ValidatorKey) %keys,
+		%Bytes %offenders, %Slice(%ValidatorKey) %slots) {
+	; Finish all input and capacity checks before writing any descriptors.
+	&if !@valid.keys(%cfg, %keys) { &ret(none) }
+	; Use the set, never the header marker which may contain repeated entries.
+	&if !@hashes.ordered(%offenders) { &ret(none) }
+	%out = &try @slice.sub(%slots, 0, %keys/len)
+	%null = @null.key()
+	~i: i64 = 0
+	; Do not remove an offender's position from the ring.
+	&while icmp ult i64 ~i, %keys/len {
+		; Replace every component of an offending key.
+		&if @offender(%offenders, %keys/data[~i]/ed/bytes) {
+			%out/data[~i] = %null
+		; Retain the exact source views of other validators.
+		} &else { %out/data[~i] = %keys/data[~i] }
+		~i = add i64 ~i, 1
+	}
+	&ret %out
+}
+
+; Rotate once even after skipped epochs. Only incoming pending keys use Φ.
+define ?%Rotation @safrole.rotate(%Config %cfg, %Phases %phases, %Rotation %prior,
+		%Slice(%ValidatorKey) %staging, %Bytes %offenders, %Slice(%ValidatorKey) %slots) {
+	; Prior active and pending counts need not equal each other.
+	&if !@valid.keys(%cfg, %prior/active) { &ret(none) }
+	; Pending supplies the next active set unchanged.
+	&if !@valid.keys(%cfg, %prior/pending) { &ret(none) }
+	; Within an epoch all three sets keep their backing storage.
+	&if !%phases/changed {
+		; The archived set is retained only in this branch.
+		&if !@valid.keys(%cfg, %prior/previous) { &ret(none) }
+		&ret %prior
+	}
+	~out: %Rotation
+	~out/previous = %prior/active
+	~out/active = %prior/pending
+	~out/pending = &try @safrole.filter(%cfg, %staging, %offenders, %slots)
+	&ret ~out
+}
