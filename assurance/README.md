@@ -40,3 +40,56 @@ does not authorize an assurance for another head.
 
 Run `tools/native-xllc test tests/assurance/column.xlls -O0` and repeat
 at `-O3` for Tiny and Full with empty exports and with a proof page.
+
+## Retention and requests
+
+[Retention](retention.xlls) uses a caller-owned store per column. Pass
+`@custody.start` the column and separate obligation slots. Use one
+`%CustodyClock` for every view. Under a shared lock call
+`@custody.advance` with trusted unsigned JAM seconds before timed
+operations. Stop on failure. Persist its high water mark and the store
+before using or publishing the results. Restore both before processing
+requests after restart. A regressing clock is rejected. An unavailable
+clock cannot authorize disposal.
+
+Pass `@custody.attach` the target and the hash of the accepted block that
+introduced this assignment. Keep that hash live. A complete verified
+delivery establishes custody. For matching assignments on two forks,
+attach each origin separately. Use the same origin for a descendant
+that simply carries the original assignment. A different target needs a
+new store. Keep immutable bytes pinned until all referencing stores
+release them. Never mutate a column behind an active store.
+
+The caller supplies authenticated ancestry from accepted chain history.
+For a common assignment that branches into independent audits, use
+`@custody.split` with the open origin and the two distinct accepted child
+hashes **before** reporting either completion. New IDs must never be
+reused. The split records two fresh obligations and closes the original.
+Descendants now refer to their branch ID. Additional branches can attach
+independently. Duplicate registrations and delayed completion of a closed
+ID cannot close the surviving branch or change its deadline. Failure
+leaves the common hold intact. Retry with more slots or fresh complete
+data when needed. Never discharge a shared duty on one branch's result.
+A reorganization alone is not audit completion.
+
+The Gray Paper specifies 28 days for exports. Our conservative local
+anchor is successful verified attachment. Each distinct origin extends
+retention through another 2,419,200 seconds from its attachment time.
+A duplicate does not move the deadline. Reject deadline overflow and
+insufficient obligation storage. `@custody.holds` checks the exact
+origin, assignment, live audit duty, deadline and all retained proofs.
+A failure prevents a local assurance. It never establishes invalidity.
+
+After authorizing the requesting validator externally, route by the
+original assignment and column. `@custody.audit` serves the verified
+audit chunk while at least one audit is outstanding. Use
+`@custody.audited` for each established completed audit independently.
+`@custody.row` serves an export or proof page strictly before the last
+deadline, including after audit completion. Both return borrowed views.
+
+Call `@custody.release` after outstanding requests finish. It detaches
+the audit view when every duty is discharged and the row descriptors
+when retention expires. Empty exports have no timed rows. Keep shared
+proof material live for whichever class remains. After detaching either
+class start a fresh column for a new assignment. Preserve the obligation
+history to distinguish replays. The caller owns persistence and recovery.
