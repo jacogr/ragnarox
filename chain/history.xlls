@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 header.tex and best_chain.tex. Keep every accepted
+; sibling, even one whose parent is no longer a viable best head.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config }
+&import <rx-types:header> { @header.read }
+
+%ChainEntry = &struct {
+	header: %Bytes, root: %Bytes, accumulated: %Bytes, hash: [32 x i8], slot: i32,
+	parent: i64, tickets: i64, ticketed: i1, equivocation: i1
+}
+%Chain = &struct { config: %Config, entries: %Slice(%ChainEntry), count: i64, finalized: i64 }
+%ChainTarget = &struct { header: %Bytes, hash: %Bytes, root: %Bytes }
+%AcceptedBlock = &struct { header: %Bytes, root: %Bytes, sealer: %Bytes, accumulated: %Bytes }
+
+; Match the complete signed identity, including the seal.
+define ?i64 @chain.find(&const %Chain ~chain, %Bytes %hash) {
+	~i: i64 = 0
+	; Only populated entries have an initialized digest.
+	&while icmp ult i64 ~i, ~chain/count {
+		%digest = @slice.from<&const i8>(&addr(~chain/entries/data[~i]/hash[0]), 32)
+		; One index represents all duplicate deliveries.
+		&if @str.equal(%digest, %hash) { &ret ~i }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Consensus supplies genesis and its computed posterior root. No slot
+; sealer earns a ticket here, and there is no parent or audit obligation.
+define ?%Chain @chain.start(%Config %cfg, %Bytes %header, %Bytes %root, %Slice(%ChainEntry) %entries) {
+	; Require room even for an otherwise empty chain.
+	&if icmp eq i64 %entries/len, 0 { &ret(none) }
+	; Vote identity includes a complete posterior root.
+	&if icmp ne i64 %root/len, 32 { &ret(none) }
+	~r: %Reader = @reader.from(%header)
+	%h = &try @header.read(~r, %cfg)
+	; Reject a block or any suffix in place of its signed header.
+	&if icmp ne i64 ~r/pos, %header/len { &ret(none) }
+	~first: %ChainEntry = zeroinitializer
+	~first/header = %header
+	~first/root = %root
+	~first/slot = %h/unsigned/slot/value
+	@blake2b.256(%header, ~first/hash)
+	%entries/data[0] = ~first
+	~out: %Chain = zeroinitializer
+	~out/config = %cfg
+	~out/entries = %entries
+	~out/count = 1
+	&ret ~out
+}
+
+; The caller supplies only successful signed transitions and retains
+; immutable header, root and accumulated report hashes for the entry's life.
+define ?i64 @chain.accept(&ref %Chain ~chain, %AcceptedBlock %block) {
+	; A parent root cannot substitute for an unavailable posterior root.
+	&if icmp ne i64 %block/root/len, 32 { &ret(none) }
+	; This is the exact schedule entry already checked by Safrole.
+	%ticket = icmp eq i64 %block/sealer/len, 33
+	; Fallback keys are exactly 32 bytes.
+	&if !&(or i1 %ticket, &(icmp eq i64 %block/sealer/len, 32)) { &ret(none) }
+	; Every accumulated report is represented by a complete digest.
+	&if icmp ne i64 &(urem i64 %block/accumulated/len, 32), 0 { &ret(none) }
+	~r: %Reader = @reader.from(%block/header)
+	%h = &try @header.read(~r, ~chain/config)
+	; Only exact encodings are comparable to the parent links.
+	&if icmp ne i64 ~r/pos, %block/header/len { &ret(none) }
+	%parent = &try @chain.find(~chain, %h/unsigned/parent/bytes)
+	; Strictly increasing slots allow gaps and prevent cycles.
+	&if icmp ule i32 %h/unsigned/slot/value, ~chain/entries/data[%parent]/slot { &ret(none) }
+	; The child commits to its parent's posterior state.
+	&if !@str.equal(%h/unsigned/state/bytes, ~chain/entries/data[%parent]/root) { &ret(none) }
+	~new: %ChainEntry = zeroinitializer
+	@blake2b.256(%block/header, ~new/hash)
+	%digest = @slice.from<&const i8>(&addr(~new/hash[0]), 32)
+	; Identical retries succeed even if there is no space for another entry.
+	&if %index = @chain.find(~chain, %digest) {
+		%old = ~chain/entries/data[%index]
+		; Never change the bytes behind an accepted identity.
+		&if !@str.equal(%block/header, %old/header) { &ret(none) }
+		; Different posterior roots are different GRANDPA targets.
+		&if !@str.equal(%block/root, %old/root) { &ret(none) }
+		; The same transition cannot change its sealing class.
+		&if icmp ne i1 %ticket, %old/ticketed { &ret(none) }
+		; Preserve the exact accumulation sequence for subsequent evidence.
+		&if !@str.equal(%block/accumulated, %old/accumulated) { &ret(none) }
+		&ret %index
+	}
+	; Failure must leave old equivocation evidence unchanged.
+	&if icmp uge i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	~new/header = %block/header
+	~new/root = %block/root
+	~new/accumulated = %block/accumulated
+	~new/slot = %h/unsigned/slot/value
+	~new/parent = %parent
+	~new/ticketed = %ticket
+	~new/tickets = add i64 ~chain/entries/data[%parent]/tickets, &(zext i1 %ticket to i64)
+	~i: i64 = 1
+	; Equivocation is defined by distinct accepted headers at one slot.
+	&while icmp ult i64 ~i, ~chain/count {
+		; Compare across all branches, independently of author or parent.
+		&if icmp eq i32 ~chain/entries/data[~i]/slot, ~new/slot {
+			~chain/entries/data[~i]/equivocation = true
+			~new/equivocation = true
+		}
+		~i = add i64 ~i, 1
+	}
+	%position = add i64 ~chain/count, 0
+	~chain/entries/data[%position] = ~new
+	~chain/count = add i64 %position, 1
+	&ret %position
+}
+
+; The ancestor set includes the candidate itself. Parent indices decrease
+; strictly and entry zero terminates every accepted path.
+define i1 @chain.ancestor(&const %Chain ~chain, i64 %ancestor, i64 %candidate) {
+	&try icmp ult i64 %candidate, ~chain/count
+	~at: i64 = %candidate
+	; A smaller index cannot have a larger ancestor.
+	&while icmp ugt i64 ~at, %ancestor {
+		~at = ~chain/entries/data[~at]/parent
+	}
+	&ret icmp eq i64 ~at, %ancestor
+}
+
+; Return the exact header and posterior state pair. Its hash borrows the
+; entry array and must be reacquired after moving that storage.
+define ?%ChainTarget @chain.target(&const %Chain ~chain, i64 %index) {
+	; Never read beyond the accepted prefix.
+	&if icmp uge i64 %index, ~chain/count { &ret(none) }
+	~out: %ChainTarget
+	~out/header = ~chain/entries/data[%index]/header
+	~out/hash = @slice.from<&const i8>(&addr(~chain/entries/data[%index]/hash[0]), 32)
+	~out/root = ~chain/entries/data[%index]/root
+	&ret ~out
+}
