@@ -1,0 +1,78 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex, The Assurances Extrinsic.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bits> { @bits.at }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %Hash, %TimeSlot, @hash.write }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-crypto:ed25519> { @ed25519.verify }
+&import <rx-stf:assurances> { %AssuranceOutcome, @assurances.resolve }
+
+; Signatures bind the header parent and the exact fixed-width availability bits.
+define private i1 @attested(%Hash %parent, %Bytes %key, %Assurance %item) {
+	~payload: [75 x i8]
+	~w: %Writer = @writer.from(@slice.from(&addr(~payload[0]), 75))
+	&try @hash.write(~w, %parent)
+	%bits = %item/available/bytes
+	&try @bytes.write.fixed(~w, %bits/len, %bits)
+	~digest: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(&addr(~payload[0]), ~w/pos), ~digest)
+	~message: [45 x i8]
+	~w = @writer.from(@slice.from(&addr(~message[0]), 45))
+	&try @bytes.write.fixed(~w, 13, &s"jam_available")
+	&try @bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~digest[0]), 32))
+	&ret @ed25519.verify(%key, @slice.from<&const i8>(&addr(~message[0]), 45), %item/signature/bytes)
+}
+
+; Authenticate each prior validator once, then resolve the complete vote set.
+define ?%AssuranceOutcome @assurances.apply(%Config %cfg, %TimeSlot %slot, %Hash %parent,
+		%Slice(%ValidatorKey) %active, i64 %posterior, %Slice(%Assignment) %judged,
+		%Slice(%Assurance) %items, %AssuranceOutcome %slots) {
+	%n = zext i32 %cfg/cores to i64
+	; Bound the fixed tally and signed payload storage for both profiles.
+	&if icmp ugt i64 %n, 341 { &ret(none) }
+	; Authentication uses the prior validator sequence even across an epoch.
+	&if !@config.validators(%cfg, %active/len) { &ret(none) }
+	; The supplied parent is the fixed-width header field.
+	&if icmp ne i64 %parent/bytes/len, 32 { &ret(none) }
+	; Check core dimensions before indexing the post-judgment assignments.
+	&if icmp ne i64 %judged/len, %n { &ret(none) }
+	~counts: [341 x i64] = zeroinitializer
+	~minimum: i64 = 0
+	~i: i64 = 0
+	; Counts remain private until every signature and vote has been checked.
+	&while icmp ult i64 ~i, %items/len {
+		%item = %items/data[~i]
+		; Reject duplicate and descending indices in caller-built sequences.
+		&if icmp ult i64 %item/validator, ~minimum { &ret(none) }
+		; A profile-valid index may still exceed the actual prior set.
+		&if icmp uge i64 %item/validator, %active/len { &ret(none) }
+		~minimum = add i64 %item/validator, 1
+		; Typed input still requires the exact profile width and canonical padding.
+		&if icmp ne i64 %item/available/len, %n { &ret(none) }
+		~core: i64 = 0
+		; Every set bit needs a surviving assignment, even below quorum.
+		&while icmp ult i64 ~core, %n {
+			%yes = &try @bits.at(%item/available, ~core)
+			; Do not read the payload of an absent assignment.
+			&if %yes {
+				; Judgment invalidation takes effect before voting.
+				&if !%judged/data[~core]/present { &ret(none) }
+				~counts[~core] = add i64 ~counts[~core], 1
+			}
+			~core = add i64 ~core, 1
+		}
+		; Reconstruct and verify the signed message even for a clear bitmap.
+		&if !@attested(%parent, %active/data[%item/validator]/ed/bytes, %item) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret &try @assurances.resolve(%cfg, %slot, %active/len, %posterior, %judged,
+		@slice.from(&addr(~counts[0]), %n), %slots)
+}

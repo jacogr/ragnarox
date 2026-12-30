@@ -33,3 +33,25 @@ Only the prior voting population is validated here. The posterior count
 serves only to detect a resize. Safrole admits the actual posterior set.
 The isolated tiny six-to-three example exercises the resize rule outside
 the Safrole domain. Three validators cannot form a valid C(8) chapter.
+
+## Signed admission
+
+Call `@assurances.apply(config, slot, parent, active, posterior, judged,
+items, slots)` from `<rx-stf:assurancecheck>`. Supply the header slot and
+parent hash, **prior** active validator keys, posterior validator count,
+post-judgment assignments, assurances in original order and disjoint
+output storage as above. Header linkage and the validator transition
+belong to the caller. The implementation supports up to 341 cores.
+
+Each validator index must occur once at most, in increasing order.
+The bitmap spans exactly the configured core count with zero high padding.
+Only occupied cores may receive votes. Every signature, including one over
+a clear bitmap, is checked with the indexed prior Ed25519 key. The signed
+message consists of the 13 ASCII bytes `jam_available` followed by
+Blake2b-256 of the parent hash and packed bitmap, with no length prefixes.
+The dollar sign in the Gray Paper denotes the ASCII string.
+
+Malformed input, a failed signature or insufficient capacity returns
+`none`. No destination changes until the entire batch has passed.
+Use this entry point for extrinsic admission. The count helper alone
+cannot establish that any validator attested.
