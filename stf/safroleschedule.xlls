@@ -1,0 +1,156 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 safrole.tex, entropy, slot sealers and header markers.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le32, @store.le32 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Ticket, @ticket.write }
+&import <rx-types:header> { %EpochMark, %UnsignedHeader }
+&import <rx-types:statesafrole> { %Safrole, %Entropy }
+&import <rx-stf:safrolekeys> { %Phases, %Rotation }
+
+%Schedule = &struct { fallback: i1, sealers: %Bytes, epoch: %EpochMark, winners: %Bytes }
+
+; The two supported profiles close their contests at phase 10 or 500.
+define ?i32 @safrole.close(%Config %cfg) {
+	; Tiny JAM vectors specify a 12-slot epoch.
+	&if icmp eq i32 %cfg/epoch, 12 { &ret 10 }
+	; Gray Paper v0.8.1 specifies a 600-slot epoch.
+	&if icmp eq i32 %cfg/epoch, 600 { &ret 500 }
+	&ret(none)
+}
+
+; This suffix can be determined before the new entropy proof is verified.
+define ?%Bytes @safrole.history(%Entropy %prior, i1 %changed) {
+	; All three retained values come from the original four hashes.
+	&if icmp ne i64 %prior/hashes/len, 128 { &ret(none) }
+	%start = select i1 %changed, i64 0, i64 32
+	&ret &try @slice.sub(%prior/hashes, %start, 96)
+}
+
+; Mix only the original accumulator and the block entropy output.
+define ?%Entropy @safrole.entropy(%Entropy %prior, i1 %changed, %Bytes %output, &ref [128 x i8] ~storage) {
+	%history = &try @safrole.history(%prior, %changed)
+	%old = &try @slice.sub(%prior/hashes, 0, 32)
+	~data: [64 x i8]
+	~input: %Writer = @writer.from(@slice.from(&addr(~data[0]), 64))
+	; Stage both fields before writing to caller storage.
+	&if !@bytes.write.fixed(~input, 32, %old) { &ret(none) }
+	; Reject a truncated or oversized output.
+	&if !@bytes.write.fixed(~input, 32, %output) { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(&addr(~data[0]), 64), ~digest)
+	~w: %Writer = @writer.from(@slice.from(&addr(~storage[0]), 128))
+	; The new accumulator precedes the three historical entries.
+	&if !@bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~digest[0]), 32)) { &ret(none) }
+	; Rotate exactly once on an epoch change regardless of the gap.
+	&if !@bytes.write.fixed(~w, 96, %history) { &ret(none) }
+	~out: %Entropy
+	~out/hashes = @slice.from<&const i8>(&addr(~storage[0]), 128)
+	&ret ~out
+}
+
+; Z takes the lowest then the highest remaining ticket without changing the prior array.
+define private i1 @outside.in(&ref %Writer ~w, %Slice(%Ticket) %tickets) {
+	~i: i64 = 0
+	; An odd sequence would visit its middle position only once.
+	&while icmp ult i64 ~i, %tickets/len {
+		%lo = lshr i64 ~i, 1
+		%hi = sub i64 &(sub i64 %tickets/len, 1), %lo
+		%index = select i1 &(trunc i64 ~i to i1), i64 %hi, i64 %lo
+		&try @ticket.write(~w, %tickets/data[%index])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; F draws one Bandersnatch key per slot from the posterior active set.
+define private i1 @fallback(&ref %Writer ~w, %Config %cfg, %Bytes %seed, %Slice(%ValidatorKey) %active) {
+	&try @config.validators(%cfg, %active/len)
+	~data: [36 x i8]
+	~input: %Writer = @writer.from(@slice.from(&addr(~data[0]), 36))
+	&try @bytes.write.fixed(~input, 32, %seed)
+	~hash: [32 x i8]
+	~i: i32 = 0
+	; Both the slot index and the first four digest bytes are little-endian.
+	&while icmp ult i32 ~i, %cfg/epoch {
+		@store.le32(&addr(~data[32]), ~i)
+		@blake2b.256(@slice.from<&const i8>(&addr(~data[0]), 36), ~hash)
+		%word = zext i32 &(@load.le32(&addr(~hash[0]))) to i64
+		%index = urem i64 %word, %active/len
+		&try @bytes.write.fixed(~w, 32, %active/data[%index]/bander/bytes)
+		~i = add i32 ~i, 1
+	}
+	&ret true
+}
+
+; Derive both header markers and the slot sequence in separate staging bytes.
+define ?%Schedule @safrole.schedule(%Config %cfg, %Phases %phases, %Safrole %prior,
+		%Entropy %entropy, %Rotation %keys, %Slice(i8) %storage) {
+	%close = &try @safrole.close(%cfg)
+	%length = zext i32 %cfg/epoch to i64
+	%history = &try @safrole.history(%entropy, %phases/changed)
+	; The prior state cannot contain more tickets than slots.
+	&if icmp ugt i64 %prior/accumulator/len, %length { &ret(none) }
+	%full = icmp eq i64 %prior/accumulator/len, %length
+	%closed = icmp uge i32 %phases/prior, %close
+	~out: %Schedule = zeroinitializer
+	~w: %Writer = @writer.from(%storage)
+	; In the same epoch only crossing the contest boundary can produce a marker.
+	&if !%phases/changed {
+		%width = select i1 %prior/fallback, i64 32, i64 33
+		; Retain the complete previous schedule including all ticket attempts.
+		&if icmp ne i64 %prior/sealers/len, &(mul i64 %length, %width) { &ret(none) }
+		~out/fallback = %prior/fallback
+		~out/sealers = %prior/sealers
+		%crossing = and i1 &(xor i1 %closed, true), &(icmp uge i32 %phases/current, %close)
+		; Winning tickets are announced exactly once if the contest filled.
+		&if and i1 %crossing, %full {
+			; The marker carries the outside-in order of the prior accumulator.
+			&if !@outside.in(~w, %prior/accumulator) { &ret(none) }
+			~out/winners = @slice.from<&const i8>(%storage/data, ~w/pos)
+		}
+		&ret ~out
+	}
+	; Every epoch marker includes the entire filtered pending sequence.
+	&if !@config.validators(%cfg, %keys/pending/len) { &ret(none) }
+	~out/epoch/entropy/bytes = &try @slice.sub(%history, 0, 32)
+	~out/epoch/tickets/bytes = &try @slice.sub(%history, 32, 32)
+	~i: i64 = 0
+	; Emit only the Bandersnatch and Ed25519 components in validator order.
+	&while icmp ult i64 ~i, %keys/pending/len {
+		; Each pair starts with a complete Bandersnatch key.
+		&if !@bytes.write.fixed(~w, 32, %keys/pending/data[~i]/bander/bytes) { &ret(none) }
+		; Ed25519 follows even when this validator was nulled.
+		&if !@bytes.write.fixed(~w, 32, %keys/pending/data[~i]/ed/bytes) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	%start = ~w/pos
+	~out/epoch/keys = @slice.from<&const i8>(%storage/data, %start)
+	; A complete closed contest selects tickets only for the adjacent epoch.
+	&if and i1 %phases/adjacent, &(and i1 %full, %closed) {
+		; Reuse the same sequencing rule as the earlier winning marker.
+		&if !@outside.in(~w, %prior/accumulator) { &ret(none) }
+	; A missed epoch or an incomplete contest requires fallback.
+	} &else {
+		~out/fallback = true
+		; The second retained value is posterior η₂.
+		&if !@fallback(~w, %cfg, ~out/epoch/tickets/bytes, %keys/active) { &ret(none) }
+	}
+	~out/sealers = @slice.from<&const i8>(&addr(%storage/data[%start]), &(sub i64 ~w/pos, %start))
+	&ret ~out
+}
+
+; Absent markers have empty views. Compare every field including ticket attempts.
+define i1 @safrole.markers(%Schedule %expected, %UnsignedHeader %header) {
+	&try @str.equal(%expected/epoch/entropy/bytes, %header/epoch/entropy/bytes)
+	&try @str.equal(%expected/epoch/tickets/bytes, %header/epoch/tickets/bytes)
+	&try @str.equal(%expected/epoch/keys, %header/epoch/keys)
+	&ret @str.equal(%expected/winners, %header/winners)
+}
