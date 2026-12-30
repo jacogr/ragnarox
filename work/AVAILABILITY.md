@@ -69,3 +69,32 @@ One additional Tiny vector starts with a 301-byte package containing
 a single manifest entry for the three ASCII bytes `xyz`. The package
 hash covers 301 bytes, the reported bundle length is 304, and the
 audit encoder consumes 306 bytes after padding.
+
+## Audit recovery
+
+Call `@distribution.audit(dist, validator, proof)` with a successful
+distribution and separate `%AuditProof` storage per live result. The
+returned `%AuditShard` contains an indexed audit chunk, the matching
+32-byte segment column root and the validator trace. It borrows bytes
+from both the distribution and the proof. Traces are top-down. A raw
+sibling occupies 64 bytes and an internal sibling occupies 32.
+
+[Recovery](recovery.xlls) takes the report's availability specifier
+and independently received shards. Call
+`@recovery.bundle(cfg, field, spec, shards, space)` with exactly
+`layout.originals` distinct shards, in any order. Allocate that many
+`%IndexedChunk` descriptors in `space.chunks` and `layout.padded` bytes
+in `space.padded`. Keep both buffers disjoint from the evidence.
+The operation authenticates each shard against the erasure root before
+interpolation, checks padding, the package hash and the declared export
+count, and returns the unpadded prefix of the recovery buffer. Discard
+scratch on failure.
+
+The received specifier supplies the bundle length. Validate the entire
+reconstructed [bundle](PROOFS.md) with its lookup before use. Audit
+also requires recomputing exports and comparing the resulting report.
+Membership of the selected shards alone does not establish that the
+whole distribution was encoded consistently.
+
+Run `tools/native-xllc test tests/work/recovery.xlls -O0` and repeat
+at `-O3` for the [parity and mutation cases](../tests/work/recovery.xlls).
