@@ -36,12 +36,32 @@ define private i1 @summary.stage(&ref %Writer ~w, %WorkItem %item) {
 	&ret @fixed.write(~w, 4, %item/payload/len)
 }
 
+; Equation wplimits. The wire decoder enforces Full bounds. Check both
+; selected profile limits before staging any selector data.
+define private i1 @package.budgets(%Config %config, %WorkPackage %pkg) {
+	~refine: i64 = %config/reportRefineGas
+	~accumulate: i64 = %config/reportAccGas
+	~i: i64 = 0
+	; Spend each allowance independently across all work items.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		%item = %pkg/items/data[~i]
+		&try icmp ule i64 %item/refine, ~refine
+		&try icmp ule i64 %item/accumulate, ~accumulate
+		~refine = sub i64 ~refine, %item/refine
+		~accumulate = sub i64 ~accumulate, %item/accumulate
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
 ; Decode exactly one canonical package. Views borrow both wire and scratch.
 define ?%PackageFetch @fetch.package(%Config %config, %Bytes %wire, &ref %PackageScratch ~scratch) {
 	~r: %Reader = @reader.from(%wire)
 	%pkg = &try @package.read(~r, &(@slice.from(&addr(~scratch/items[0]), 16)))
 	; A suffix would change selector 7 without changing the decoded fields.
 	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
+	; Is-Authorized and Refine share this admission step.
+	&if !@package.budgets(%config, %pkg) { &ret(none) }
 	~out: %PackageFetch = zeroinitializer
 	~out/package = %pkg
 	~out/fetch/env = &Environment::IsAuthorized
@@ -62,11 +82,12 @@ define ?%PackageFetch @fetch.package(%Config %config, %Bytes %wire, &ref %Packag
 	~i: i64 = 0
 	; Preserve package order and share summary bytes with selector 12.
 	&while icmp ult i64 ~i, %pkg/items/len {
+		%item = %pkg/items/data[~i]
 		%at = add i64 ~w/pos, 0
 		; Each summary consumes exactly 62 bytes.
-		&if !@summary.stage(~w, %pkg/items/data[~i]) { &ret(none) }
+		&if !@summary.stage(~w, %item) { &ret(none) }
 		~scratch/summaries[~i] = @slice.from<&const i8>(&addr(~scratch/bytes[%at]), 62)
-		~scratch/payloads[~i] = %pkg/items/data[~i]/payload
+		~scratch/payloads[~i] = %item/payload
 		~i = add i64 ~i, 1
 	}
 	~out/fetch/summaries = @slice.from<&const i8>(&addr(~scratch/bytes[%start]), &(sub i64 ~w/pos, %start))

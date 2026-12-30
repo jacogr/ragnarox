@@ -1182,7 +1182,8 @@ general natural gas limit. `@accinput.stage` writes selector 14.
 
 For Is-Authorized use `@fetch.package(config, wire, scratch)` from
 `<rx-pvm:fetchpackage>` with one complete canonical package and a
-disjoint `%PackageScratch`. The decoded package and fetch views borrow
+disjoint `%PackageScratch`. Both aggregate gas allowances must fit the
+selected profile (Gray Paper equation `wplimits`). The decoded package and fetch views borrow
 both. The 62-byte summaries in selector 12 share the counted sequence
 in selector 11. For Refine, set the returned fetch environment to
 Refine and supply the item index, trace and both data matrices.
