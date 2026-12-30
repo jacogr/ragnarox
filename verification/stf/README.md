@@ -203,6 +203,55 @@ accumulation fields. All mixed roots matched with zero skips.
 
 The pinned signed blocks contain no verdicts. Only the synthetic tests
 exercise judgment invalidation.
+
+## Isolated disputes
+
+Run separately on merged `master` after `make setup`. Use the same
+[v0.8.1 snapshot](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd/stf/disputes)
+as the other STF checks.
+
+```sh
+python3 -B verification/stf/test_disputes.py
+python3 -B verification/stf/disputes.py /path/to/jam-test-vectors
+```
+
+[disputes.py](disputes.py) checks SHA-256 manifests over all paths
+and file contents separately for 40 tiny and 42 full binary/JSON pairs.
+It reconstructs each binary including both entire states, votes, error
+codes, marker order, validator metadata and the exact end of input.
+The native bridge receives only original spans of the extrinsic and
+prior state. No expected marker or posterior bytes enter the computation.
+
+For 14 tiny and 15 full successes require the exact counted offender
+marker, all four C(5) sets and every ρ† option. Require unchanged C(8),
+C(9) and C(11) in the fixture. The remaining 26 tiny and 27 full
+examples must reject and preserve the entire sentinel destination.
+The runner also checks that the original state is unchanged in these
+negative pairs. Fixture error codes describe the expected failure,
+without prescribing the order in which production checks must reject.
+Only impossible vote counts can reject at the codec boundary.
+
+### Conditional assignment coverage
+
+Only `progress_invalidates_avail_assignments-1` in each profile has
+occupied positions. All 2 tiny and 341 full prior assignments have
+zero erasure shards and empty guarantee credentials. The bridge
+supplies 341 digest slots for at most 341 one-digest reports. It requires
+strict C(10) rejection, then checks each original report separately
+with the strict report decoder and room for all 16 possible digests.
+The Python adapter fixes every dummy field except the package hash and position, including the output bytes,
+service, gas and both timestamps. The native adapter frames the original
+wire spans, hashes the report alone with Blake2b-256 and calls the
+same `@disputes.cancels` decision as production. No bytes are repaired
+or re-encoded before hashing. It copies each surviving assignment
+verbatim and emits an empty option for a cancellation. There is one
+cancellation per profile. This checks decision matching and retention
+conditionally on those dummy spans. It provides no positive coverage
+of admission for those reports or guarantees. The other 80 inputs
+have only absent cores. Successful ones exercise the strict assignment
+reader, transition and writer. The focused STF tests cover cancellation
+of valid wire reports.
+
 ## Signed dispute projection
 
 [disputetrace.xlls](disputetrace.xlls) takes the decoded tiny block,
