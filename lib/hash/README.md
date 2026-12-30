@@ -9,8 +9,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 as 32 bytes. Import these byte-oriented functions through `-I rx-hash=lib/hash`.
 They require only xllc-lib and the LLVM bindings.
 
-Pass a borrowed `%Bytes` view of any live, contiguous byte range whose
-length fits an unsigned 64-bit count. Input may be unaligned and may
+For the 32-byte hashes, pass a borrowed `%Bytes` view of any live,
+contiguous byte range whose length fits an unsigned 64-bit count.
+Input may be unaligned and may
 contain zero bytes. An empty view may have a null data pointer. Supply
 a separate caller-owned `[32 x i8]` destination. The call writes all
 32 bytes, uses fixed stack storage and retains no references.
@@ -55,6 +56,27 @@ The [Keccak consumer](../../tests/hash/keccak.xlls) uses the same input
 pattern with independent answers from `openssl dgst -keccak-256 -binary`
 in OpenSSL 4.0.3. Neither implementation requires OpenSSL at build time
 or runtime.
+
+## SHA-512
+
+`@sha512(input, out)` and `@sha512.parts(first, second, message, out)`
+in `<rx-hash:sha512>` write a separate caller-owned **64-byte** digest.
+The latter hashes the three borrowed views in order without separators,
+including arbitrary empty or unaligned parts. This supports the Ed25519
+verification input R followed by A and the message. Keep all input storage
+live through the call. Neither entry point allocates or retains references.
+
+This original xllc implementation follows
+[FIPS 180-4, August 2015](https://doi.org/10.6028/NIST.FIPS.180-4),
+sections 4.1.3, 4.2.3, 5 and 6.4. It uses the project MIT OR Apache-2.0
+license and incorporates no third-party implementation. The round
+constants use the fractional cube roots specified in section 4.2.3.
+All three unsigned 64-bit byte lengths widen before summation and
+conversion to the 128-bit bit count.
+
+The [tests](../../tests/hash/sha512.xlls) compare both interfaces against
+Python `hashlib.sha512` for empty input, `abc`, the 111/112-byte padding
+boundary and single and multiple block boundaries.
 
 ## Standalone tests
 
