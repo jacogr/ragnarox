@@ -120,3 +120,49 @@ survive judgments. A matching bad or wonky verdict clears it. Newly
 available reports require votes from strictly more than two thirds of
 the prior validators. Synthetic tests exercise the tie, cleared and
 missing assignments and both rotation cases without trace dependencies.
+
+## Tiny trace statistics
+
+```sh
+python3 -B verification/stf/test_statisticstrace.py
+python3 -B verification/stf/statisticstrace.py /path/to/jam-test-vectors
+```
+
+The [statistics runner](statisticstrace.py) reuses the authenticated
+trace traversal above. It supplies the original signed block and prior
+C(13) statistics, C(10) assignments, C(11) slot and C(8) validators.
+It also supplies posterior C(8) active keys, C(9) archived keys and C(5)
+judgments for the offender list. It assumes admitted blocks and verdicts.
+It does not verify signatures, assignments or the validator transition.
+
+The [bridge](statisticstrace.xlls) uses the strict tiny block decoder.
+It reserves 256 preimages, two guarantees, 32 digests per report set,
+six assurances, 16 verdicts and 512 prior services. Oversized inputs
+stop the replay. The 288 output slots cover every submitted service
+and digest even with no overlap.
+
+The direct comparison checks both validator sequences, both core rows
+and the eight provision and refinement counters per service. Missing
+computed keys and unexpected nonzero observable counters fail the check.
+The traces omit the accumulation dictionary for each block. Count three
+unsupported fields per supplied row and report target-only keys separately.
+Those keys must have zero observable activity. Their membership cannot be
+verified independently, even if all three accumulation counters are zero.
+
+The separate **mixed root** check carries just these keys and the supplied
+accumulation suffixes into the computed chapter. It retains all other
+posterior chapters. This check does not establish full execution.
+The [preimage checks](../../stf/PREIMAGES.md) use separate
+[isolated](preimages_cases.py) and [trace](preimages.py) commands.
+Their conditional predictions about post-transfer requests do not feed
+statistics. Provision counts use submissions exactly once.
+
+Preflight on merged master `8f64032` matched both validator sequences
+and both core rows at all 1,000 steps. The run counted 80 epoch changes,
+1,977 credentials including 129 archived occurrences, 634 newly available
+reports and 117 submissions. It computed 906 service rows. The 1,000
+mixed roots retained 614 unsupported key memberships and 4,560 supplied
+accumulation fields. All mixed roots matched with zero skips.
+
+The pinned signed blocks contain no verdicts. Only the synthetic tests
+exercise judgment invalidation.

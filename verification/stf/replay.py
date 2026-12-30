@@ -50,7 +50,7 @@ def step(libs, path, block, prior, post, root):
                    nonempty_outputs=int(nonempty), packages=packages)
 
 
-def family_counts(libs, root, family):
+def family_counts(libs, root, family, transition=step):
     """Authenticate both manifests and stream one step at a time."""
     checks, binary = traces.authenticate(root, family)
     counts = Counter()
@@ -70,12 +70,12 @@ def family_counts(libs, root, family):
             if number == 0:
                 previous = after
                 continue
-            # A broken chain must fail before either computation.
+            # A broken chain must fail before applying the selected transition.
             if pre != previous:
                 raise ValueError("state continuity mismatch")
             prior, _ = verify.snapshot(data["pre_state"])
             post, expected = verify.snapshot(data["post_state"])
-            counts.update(step(libs, path, block, prior, post, expected))
+            counts.update(transition(libs, path, block, prior, post, expected))
             previous = after
         # Fail at the first discrepancy with the family and step number.
         except (ValueError, KeyError) as exc:
