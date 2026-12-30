@@ -1,0 +1,139 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, service authority and lifecycle.
+&import <lib:slice> { @slice.from }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, @services.account, @services.put, @services.delete }
+&import <rx-stf:servicepolicy> { @services.supervisor }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::OK, &HostCode::HUH, &HostCode::WHO, @calls.charge }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, &HostError::Unrepresentable, @host.target }
+&import <rx-stf:hostwrite> { %Modified, @modified.add }
+
+; Publish a metadata change and its identifier as a single operation.
+define !(%HostError)%Reply @host.replace(&ref %Services ~view, &ref %Modified ~set,
+		%ServiceId %id, %ServiceAccount %account, &ref i64 ~r7) {
+	~trial: %Services = ~view
+	; The journal copies any guest-sourced hash before this call returns.
+	&if !@services.put(~trial, %id, %account) { &ret(failure) &HostError::Resources }
+	; A short set discards the tentative journal suffix.
+	&if !@modified.add(~set, %id) { &ret(failure) &HostError::Resources }
+	~view = ~trial
+	~r7 = add i64 &HostCode::OK, 0
+	&ret &Reply::Continue
+}
+
+; Upgrade requires the whole code hash even for an unknown target.
+define !(%HostError)%Reply @host.upgrade(&ref %Services ~view, %ServiceId %self, &ref %Modified ~set,
+		&ref i64 ~gas, &ref [13 x i64] ~r, &const %Memory ~ram) {
+	; Charge before reading the guest hash.
+	&if !@calls.charge(~gas, 1028) { &ret &Reply::OutOfGas }
+	~code: [32 x i8]
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], 32, &(@slice.from(&addr(~code[0]), 32)))
+	; A bad pointer leaves r7 unchanged.
+	&if icmp ne i64 %n, 32 { &ret &Reply::Panic }
+	; The sentinel denotes self.
+	&if %id = @host.target(%self, ~r[7]) {
+		%account = &try(&HostError::State) @services.account(~view, %id)
+		; Only a present target can authorize an update.
+		&if %account/present {
+			%supervisor = &try(&HostError::State) @services.supervisor(~view, %id)
+			; The service itself and its effective supervisor can upgrade.
+			&if and i1 &(icmp ne i32 %id/value, %self/value), &(icmp ne i32 %supervisor/value, %self/value) {
+				~r[7] = add i64 &HostCode::HUH, 0
+				&ret &Reply::Continue
+			}
+			~a: %ServiceAccount = %account/value
+			~a/code/bytes = @slice.from<&const i8>(&addr(~code[0]), 32)
+			~a/minAccGas = ~r[9]
+			~a/minMemoGas = ~r[10]
+			&ret &try @host.replace(~view, ~set, %id, ~a, ~r[7])
+		}
+	}
+	~r[7] = add i64 &HostCode::WHO, 0
+	&ret &Reply::Continue
+}
+
+; Replace both supervisor fields, binding authority to the new account's creation slot.
+define !(%HostError)%Reply @host.supervisor(&ref %Services ~view, %ServiceId %self, &ref %Modified ~set,
+		&ref i64 ~gas, &ref [13 x i64] ~r) {
+	; A shortfall preserves both selectors.
+	&if !@calls.charge(~gas, 1000) { &ret &Reply::OutOfGas }
+	; Either selector may independently denote self.
+	&if %id = @host.target(%self, ~r[7]) {
+		; A wide replacement identifier has no corresponding account.
+		&if %next = @host.target(%self, ~r[8]) {
+			%account = &try(&HostError::State) @services.account(~view, %id)
+			%new = &try(&HostError::State) @services.account(~view, %next)
+			; Require both accounts before resolving authority.
+			&if and i1 %account/present, %new/present {
+				%old = &try(&HostError::State) @services.supervisor(~view, %id)
+				; Only the current supervisor can hand off this role.
+				&if icmp ne i32 %old/value, %self/value {
+					~r[7] = add i64 &HostCode::HUH, 0
+					&ret &Reply::Continue
+				}
+				~a: %ServiceAccount = %account/value
+				~a/supervisor = %next
+				~a/supervisorCreated = %new/value/created
+				&ret &try @host.replace(~view, ~set, %id, ~a, ~r[7])
+			}
+		}
+	}
+	~r[7] = add i64 &HostCode::WHO, 0
+	&ret &Reply::Continue
+}
+
+; Eject uses a literal service identifier without a self sentinel.
+define !(%HostError)%Reply @host.eject(&ref %Services ~view, %ServiceId %self, %TimeSlot %slot,
+		&ref %Modified ~set, &ref i64 ~gas, &ref i64 ~r7) {
+	; No lookup occurs on a shortfall.
+	&if !@calls.charge(~gas, 458) { &ret &Reply::OutOfGas }
+	; Wide values cannot designate a service.
+	&if icmp ugt i64 ~r7, 4294967295 {
+		~r7 = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	~id: %ServiceId
+	~id/value = trunc i64 ~r7 to i32
+	%target = &try(&HostError::State) @services.account(~view, ~id)
+	; Presence precedes all authority checks.
+	&if !%target/present {
+		~r7 = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	%supervisor = &try(&HostError::State) @services.supervisor(~view, ~id)
+	%denied = or i1 &(icmp eq i32 %self/value, ~id/value), &(icmp ne i32 %self/value, %supervisor/value)
+	%busy = or i1 &(icmp eq i32 %target/value/created/value, %slot/value), &(icmp ne i32 %target/value/items, 0)
+	; Only an older, empty, supervised target may be ejected.
+	&if or i1 %denied, %busy {
+		~r7 = add i64 &HostCode::HUH, 0
+		&ret &Reply::Continue
+	}
+	%caller = &try(&HostError::State) @services.account(~view, %self)
+	; The invoking account must remain live.
+	&if !%caller/present { &ret(failure) &HostError::State }
+	~a: %ServiceAccount = %caller/value
+	%credit = add i128 &(zext i64 %target/value/balance to i128), &(zext i64 %target/value/supervisorBalance to i128)
+	%total = add i128 %credit, &(zext i64 ~a/balance to i128)
+	; The sum must fit the state balance field.
+	&if icmp ugt i128 %total, 18446744073709551615 { &ret(failure) &HostError::Unrepresentable }
+	~a/balance = trunc i128 %total to i64
+	~trial: %Services = ~view
+	~ids: %Modified = ~set
+	; Retain the old view until both changes and both identifiers fit.
+	&if !@services.delete(~trial, ~id) { &ret(failure) &HostError::Resources }
+	; The caller receives both balances.
+	&if !@services.put(~trial, %self, ~a) { &ret(failure) &HostError::Resources }
+	; Record the deleted identifier as modified too.
+	&if !@modified.add(~ids, ~id) { &ret(failure) &HostError::Resources }
+	; Neither prefix is published on a short buffer.
+	&if !@modified.add(~ids, %self) { &ret(failure) &HostError::Resources }
+	~view = ~trial
+	~set = ~ids
+	~r7 = add i64 &HostCode::OK, 0
+	&ret &Reply::Continue
+}

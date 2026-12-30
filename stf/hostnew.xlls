@@ -1,0 +1,152 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, new.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot, @hash.read }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-stf:services> { %Services, @services.account, @services.create, @services.put }
+&import <rx-stf:servicepolicy> { @services.supervisor }
+&import <rx-stf:footprint> { @footprint.request, @account.minimum, @account.funded }
+&import <rx-pvm:memory> { %Memory, @memory.capture }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::WHO, &HostCode::HUH, &HostCode::FULL, &HostCode::CASH, @calls.charge
+}
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources, @host.target }
+&import <rx-stf:hostwrite> { @modified.add }
+&import <rx-stf:accinit> { @acc.free }
+&import <rx-stf:accstate> { %AccState }
+
+%Creation = &struct { account: %ServiceAccount, length: i32, minimum: i64 }
+
+; Project a new service with a single pending request. All fields are fixed width.
+define private ?%Creation @creation.read(%Bytes %bytes, %ServiceId %self, %TimeSlot %slot, i64 %mode) {
+	~r: %Reader = @reader.from(%bytes)
+	~new: %Creation = zeroinitializer
+	~new/account/code = &try @hash.read(~r)
+	%length = &try @fixed.read(~r, 4)
+	%cost = &try @footprint.request(%length)
+	~new/length = trunc i64 %length to i32
+	~new/account/items = %cost/items
+	~new/account/octets = %cost/octets
+	~new/account/minAccGas = &try @fixed.read(~r, 8)
+	~new/account/minMemoGas = &try @fixed.read(~r, 8)
+	~new/account/gratis = &try @fixed.read(~r, 8)
+	~new/account/supervisor = %self
+	~new/account/parent = %self
+	~new/account/created = %slot
+	~new/minimum = &try @account.minimum(~new/account)
+	; Modes 0 and 1 fund the ordinary balance.
+	&if icmp ult i64 %mode, 2 {
+		~new/account/balance = ~new/minimum
+	; Modes 2 and 3 fund the supervisor balance.
+	} &else {
+		~new/account/supervisorBalance = ~new/minimum
+	}
+	&ret ~new
+}
+
+; Charge exactly the initial minimum and check the funding account's own threshold.
+define private ?%ServiceAccount @creation.fund(%ServiceAccount %source, i1 %regular, i64 %amount) {
+	~a: %ServiceAccount = %source
+	; Each mode allows exactly one source balance.
+	&if %regular {
+		; Refuse a negative ordinary balance.
+		&if icmp ult i64 ~a/balance, %amount { &ret(none) }
+		~a/balance = sub i64 ~a/balance, %amount
+	; Odd modes debit supervisor funds.
+	} &else {
+		; Refuse a negative supervisor balance.
+		&if icmp ult i64 ~a/supervisorBalance, %amount { &ret(none) }
+		~a/supervisorBalance = sub i64 ~a/supervisorBalance, %amount
+	}
+	; Retain the source's full deposit.
+	&if !@account.funded(~a) { &ret(none) }
+	&ret ~a
+}
+
+; A reserved registrar choice leaves the next public identifier untouched.
+define private !(%HostError)%Reply @creation.commit(&ref %AccState ~s, %ServiceId %source,
+		%ServiceAccount %funded, %Creation %new, i64 %desired, &ref i64 ~r7) {
+	%registrar = icmp eq i32 ~s/id/value, ~s/current/control/privileges/registrar/value
+	%reserved = and i1 %registrar, &(icmp ult i64 %desired, 65536)
+	~id: %ServiceId = ~s/current/next
+	~next: %ServiceId = ~id
+	; Reserved identifiers can collide with existing accounts.
+	&if %reserved {
+		~id/value = trunc i64 %desired to i32
+		%prior = &try(&HostError::State) @services.account(~s/services, ~id)
+		; Funding errors already took precedence.
+		&if %prior/present {
+			~r7 = add i64 &HostCode::FULL, 0
+			&ret &Reply::Continue
+		}
+	; Public allocation advances by 42 then probes for a free slot.
+	} &else {
+		%offset = sub i64 &(zext i32 ~id/value to i64), 65536
+		~next = &try(&HostError::State) @acc.free(~s/services, &(add i64 %offset, 42))
+	}
+	%caller = &try(&HostError::State) @services.account(~s/services, ~s/id)
+	; The creating service must remain live.
+	&if !%caller/present { &ret(failure) &HostError::State }
+	~a: %ServiceAccount = %new/account
+	~a/supervisorCreated = %caller/value/created
+	~trial: %Services = ~s/services
+	; Stage both accounts and the code request without publishing a prefix.
+	&if !@services.create(~trial, ~id, ~a, %new/length) { &ret(failure) &HostError::Resources }
+	; Charge the funding service only on success.
+	&if !@services.put(~trial, %source, %funded) { &ret(failure) &HostError::Resources }
+	; Omega_N adds only the funding account to the modified set.
+	&if !@modified.add(~s/current/modified, %source) { &ret(failure) &HostError::Resources }
+	~s/services = ~trial
+	~s/current/next = ~next
+	~r7 = zext i32 ~id/value to i64
+	&ret &Reply::Continue
+}
+
+; Resolve the funding account only after decoding the full descriptor.
+define !(%HostError)%Reply @host.new(&ref %AccState ~s, %TimeSlot %slot, &ref i64 ~gas,
+		&ref [13 x i64] ~r, &const %Memory ~ram) {
+	; Base gas is independent of creation mode.
+	&if !@calls.charge(~gas, 3855) { &ret &Reply::OutOfGas }
+	~buf: [60 x i8]
+	%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[10], 60, &(@slice.from(&addr(~buf[0]), 60)))
+	; An inaccessible descriptor wins over all other failures.
+	&if icmp ne i64 %n, 60 { &ret &Reply::Panic }
+	%bytes = @slice.from<&const i8>(&addr(~buf[0]), 60)
+	; Only a reserved preimage length can invalidate a complete descriptor.
+	&if %new = @creation.read(%bytes, ~s/id, %slot, ~r[9]) {
+		; The self sentinel selects the caller as funder.
+		&if %id = @host.target(~s/id, ~r[7]) {
+			%source = &try(&HostError::State) @services.account(~s/services, %id)
+			; Validate authority only for an existing funding account.
+			&if %source/present {
+				%regular = icmp eq i64 &(and i64 ~r[9], 1), 0
+				%own = and i1 %regular, &(icmp eq i32 ~s/id/value, %id/value)
+				%sup = &try(&HostError::State) @services.supervisor(~s/services, %id)
+				%allowed = or i1 %own, &(icmp eq i32 ~s/id/value, %sup/value)
+				%manager = icmp eq i32 ~s/id/value, ~s/current/control/privileges/manager/value
+				%gratis = or i1 %manager, &(icmp eq i64 %new/account/gratis, 0)
+				%valid = and i1 %allowed, &(and i1 %gratis, &(icmp ule i64 ~r[9], 3))
+				; Privilege and mode errors precede the balance test.
+				&if !%valid {
+					~r[7] = add i64 &HostCode::HUH, 0
+					&ret &Reply::Continue
+				}
+				; Stage allocation only when the funding projection succeeds.
+				&if %funded = @creation.fund(%source/value, %regular, %new/minimum) {
+					&ret &try @creation.commit(~s, %id, %funded, %new, ~r[8], ~r[7])
+				}
+				~r[7] = add i64 &HostCode::CASH, 0
+				&ret &Reply::Continue
+			}
+		}
+		~r[7] = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	~r[7] = add i64 &HostCode::HUH, 0
+	&ret &Reply::Continue
+}
