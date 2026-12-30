@@ -1,0 +1,160 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-stf:hostread> { &HostError::State }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId, %CoreIndex }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-stf:innermodules> { %Module, %Instance }
+&import <rx-stf:refine> { %RefineScratch, %RefineRequest, @refine.run }
+
+; One minimal item and a two-byte config. The host's own code hash differs
+; from the package reference, which is available starting at slot one.
+define private i1 @run(%Bytes %code, i8 %slot, i8 %tag, i64 %limit, i64 %exports, i1 %echo, i1 %nested) {
+	~wire: [267 x i8] = zeroinitializer
+	~wire[168] = %slot
+	~wire[206] = 2
+	~wire[207] = 9
+	~wire[208] = 10
+	~wire[209] = 1
+	~wire[246] = trunc i64 %limit to i8
+	~wire[247] = trunc i64 &(lshr i64 %limit, 8) to i8
+	~wire[262] = 1
+	~digest: [32 x i8]
+	@blake2b.256(%code, ~digest)
+	~i: i64 = 0
+	; Embed the selected hash in the package.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 214)] = ~digest[~i]
+		~i = add i64 ~i, 1
+	}
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~id: %ServiceId = zeroinitializer
+	~prior: [2 x %StateEntry]
+	&try @state.preimage(~id, ~hash, %code, ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0]/value = 1
+	~history: [5 x i8]
+	&try @state.request(~id, ~hash, &(trunc i64 %code/len to i32), ~times, @slice.from(&addr(~history[0]), 5), ~prior[1])
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~view, ~id, ~a)
+	~scratch: %RefineScratch = zeroinitializer
+	~pages: [2 x %Page]
+	~scratch/pages = @slice.from(&addr(~pages[0]), 2)
+	~modules: [1 x %Module]
+	~machines: [1 x %Instance] = zeroinitializer
+	~codeBytes: [6 x i8]
+	~scratch/modules = @slice.from(&addr(~modules[0]), 1)
+	~scratch/machines = @slice.from(&addr(~machines[0]), 1)
+	~scratch/code = @slice.from(&addr(~codeBytes[0]), 6)
+	~output: [36 x i8]
+	~args: [36 x i8]
+	~segments: [1 x %Segment]
+	~scratch/output = @slice.from(&addr(~output[0]), 36)
+	~scratch/args = @slice.from(&addr(~args[0]), 36)
+	~scratch/segments = @slice.from(&addr(~segments[0]), 1)
+	~req: %RefineRequest = zeroinitializer
+	~req/config = @config.tiny()
+	~req/core/value = 1
+	~req/wire = @slice.from<&const i8>(&addr(~wire[0]), 267)
+	~empty: [1 x %Slice(&const %Bytes)] = zeroinitializer
+	~req/imports = @slice.from<&const %Slice(&const %Bytes)>(&addr(~empty[0]), 1)
+	~req/extrinsics = ~req/imports
+	%out = &try(success) @refine.run(~req, ~view, ~scratch)
+	&try icmp eq i8 %out/result/tag, %tag
+	&try icmp eq i64 %out/exports/len, %exports
+	&try icmp ule i64 %out/used, %limit
+	; Exported data contains the original argument bytes.
+	&if icmp ne i64 %exports, 0 {
+		&try icmp eq i8 %out/exports/data[0]/bytes[0], 1
+		&try icmp eq i8 %out/exports/data[0]/bytes[36], 0
+	}
+	; The nested guest returns the remaining gas word from its exchange record.
+	&if %nested {
+		&try @str.equal(%out/result/output, &s"\03\00\00\00\00\00\00\00")
+		&try icmp eq i1 ~machines[0]/present, false
+		&try icmp eq i1 ~modules[0]/present, false
+		&try icmp eq i64 ~modules[0]/references, 0
+	}
+	; A simple return exposes the exact argument bytes.
+	&if %echo {
+		&try icmp eq i64 %out/used, 22
+		&try icmp eq i64 %out/result/output/len, 36
+		&try @str.equal(&(@slice.from<&const i8>(&addr(~output[0]), 4)), &s"\01\00\00\00")
+		@blake2b.256(~req/wire, ~digest)
+		&try @str.equal(&(@slice.from<&const i8>(&addr(~output[4]), 32)), &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	}
+	&ret true
+}
+
+&test "Refine uses the historical item code and passes the encoded arguments at entry" {
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	&try @run(~code, 0, 5, 22, 0, false, false)
+	&try @run(~code, 1, 0, 22, 0, true, false)
+	&try @run(~code, 1, 1, 21, 0, false, false)
+	&try @run(&s"bad", 1, 2, 22, 0, false, false)
+}
+
+&test "Refine publishes exported segments only on normal halt" {
+	; Export the arguments then return, trap or run out of gas on a second export.
+	&try @run(&s"\00\00\00\00\00\00\00\00\00\00\00\00\08\00\00\00\00\00\04\0A\08\32\00\05", 1, 0, 5000, 1, false, false)
+	&try @run(&s"\00\00\00\00\00\00\00\00\00\00\00\00\07\00\00\00\00\00\03\0A\08\00\05", 1, 2, 5000, 0, false, false)
+	&try @run(&s"\00\00\00\00\00\00\00\00\00\00\00\00\09\00\00\00\00\00\05\0A\08\0A\08\00\15", 1, 1, 5000, 0, false, false)
+}
+
+&test "Refine rejects invalid indices, missing rows and mismatched extrinsic bytes before code lookup" {
+	~wire: [303 x i8] = zeroinitializer
+	~wire[206] = 2
+	~wire[209] = 1
+	~wire[266] = 1
+	~digest: [32 x i8]
+	@blake2b.256(&s"abc", ~digest)
+	~i: i64 = 0
+	; Commit one three-byte extrinsic after the empty import list.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 267)] = ~digest[~i]
+		~i = add i64 ~i, 1
+	}
+	~wire[299] = 3
+	~req: %RefineRequest = zeroinitializer
+	~req/config = @config.tiny()
+	~req/wire = @slice.from<&const i8>(&addr(~wire[0]), 303)
+	~view: %Services = zeroinitializer
+	~scratch: %RefineScratch = zeroinitializer
+	&try(failure = &HostError::State) @refine.run(~req, ~view, ~scratch)
+	~empty: [1 x %Slice(&const %Bytes)] = zeroinitializer
+	~rows: [1 x %Slice(&const %Bytes)]
+	~blobs: [1 x %Bytes]
+	~blobs[0] = &s"abd"
+	~rows[0] = @slice.from<&const %Bytes>(&addr(~blobs[0]), 1)
+	~req/imports = @slice.from<&const %Slice(&const %Bytes)>(&addr(~empty[0]), 1)
+	~req/extrinsics = @slice.from<&const %Slice(&const %Bytes)>(&addr(~rows[0]), 1)
+	&try(failure = &HostError::State) @refine.run(~req, ~view, ~scratch)
+	~blobs[0] = &s"abc"
+	~req/index = -1
+	&try(failure = &HostError::State) @refine.run(~req, ~view, ~scratch)
+	~req/index = 0
+	%missing = &try @refine.run(~req, ~view, ~scratch)
+	&try icmp eq i8 %missing/result/tag, 5
+	&try icmp eq i64 %missing/used, 0
+}
+
+&test "Refine invokes a live machine after expunging its module and returns the refunded gas" {
+	; RW starts with jump_ind r0. At offset 16 the record has 25 gas and the halt address.
+	; Compile and create, drop the module, invoke, then drop the halted machine.
+	~code: %Bytes = &s"\00\00\00\00\20\00\00\00\00\00\00\00\00\00\02\32\00\01\00\00\00\00\00\00\00\00\00\00\19\00\00\00\00\00\00\00\00\00\FF\FF\00\00\00\00\39\00\00\00\00\00\30\33\07\00\33\08\00\00\02\33\09\06\0A\09\33\08\00\0A\0A\33\07\01\33\08\00\0A\0F\33\08\10\00\02\0A\0E\33\08\00\0A\0F\33\07\10\00\02\33\08\08\32\00\09\29\25\85\52\48"
+	&try @run(~code, 1, 0, 7000, 0, false, true)
+}

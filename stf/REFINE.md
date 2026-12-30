@@ -79,3 +79,28 @@ HOST advances over the instruction and returns the host index in r8.
 FAULT returns the page address and keeps the PC for retry. HALT,
 PANIC and OOG leave r8 unchanged. All five are ordinary returns to
 the outer guest.
+
+## Invocation
+
+Use `@refine.run(request, services, scratch)` from `rx-stf:refine`
+for one work item. This is the off-chain invocation in Appendix B
+(refinvocation and refinemutator). Supply the canonical package wire,
+profile, core, item index, authorization output in trace, previous
+export count in offset and one row per item in both data matrices.
+The importer supplies verified 4104-byte segments in manifest order.
+The invocation checks extrinsic lengths and BLAKE2b-256 digests.
+Keep the service state and input views live and immutable.
+
+The work item's historical code runs at PC zero with its refine gas
+limit. Arguments encode core, index and service as general naturals,
+then the variable payload and the hash of the entire package.
+Provide separate writable argument space (payload length plus 64
+bytes suffices), standard pages, output buffer, export slots and the
+module, machine and arena storage described above. Keep all scratch
+disjoint from inputs and from other active invocations.
+
+The result reports gas used and the work result. Output and exports
+borrow the caller buffers until reuse. Only success (0) publishes
+segments. Out of gas (1) and panic (2) discard them. Missing code (5)
+and code over 4,000,000 bytes (6) consume no gas. Invalid invocation
+inputs and local resource refusals stay outside these result tags.

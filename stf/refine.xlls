@@ -1,0 +1,209 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, refinvocation and refinemutator.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:fixed> { @fixed.read }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %CoreIndex, @hash.read }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkResult }
+&import <rx-types:package> { %WorkPackage }
+&import <rx-types:item> { %WorkItem }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+&import <rx-pvm:memory> { %Page, %Memory }
+&import <rx-pvm:host> { %Reply, &Reply::Panic }
+&import <rx-pvm:calls> {
+	&Environment::Refine, @calls.common, &Call::Fetch, &Call::GrowHeap, &Call::HistoricalLookup,
+	&Call::Export, &Call::Compile, &Call::Machine, &Call::Peek, &Call::Poke, &Call::Pages,
+	&Call::Invoke, &Call::Expunge
+}
+&import <rx-pvm:heap> { %Heap, @heap.init, @heap.grow }
+&import <rx-pvm:fetch> { %Fetch, @fetch.call }
+&import <rx-pvm:fetchpackage> { %PackageScratch, @fetch.package }
+&import <rx-pvm:standard> { @standard.decode }
+&import <rx-pvm:invoke> { @invoke, &Outcome::Output, &Outcome::OutOfGas }
+&import <rx-stf:refinedata> { %Historical, %Segment, %Exports, @historical.find, @host.historical, @host.export }
+&import <rx-stf:innermodules> { %Module, %Instance, %Inner, @inner.init, @host.compile, @host.machine, @host.expunge }
+&import <rx-stf:innerpages> { @host.exchange, @host.pages }
+&import <rx-stf:innerinvoke> { @host.invoke }
+
+%RefineRequest = &struct {
+	config: %Config, core: %CoreIndex, index: i64, wire: %Bytes, trace: %Bytes, offset: i64,
+	imports: %Slice(&const %Slice(&const %Bytes)), extrinsics: %Slice(&const %Slice(&const %Bytes))
+}
+%RefineScratch = &struct {
+	package: %PackageScratch, args: %Slice(i8), pages: %Slice(%Page), output: %Slice(i8),
+	segments: %Slice(%Segment), modules: %Slice(%Module), machines: %Slice(%Instance), code: %Slice(i8)
+}
+%Refinement = &struct { result: %WorkResult, exports: %Slice(&const %Segment), used: i64 }
+%RefineState = &struct {
+	fetch: %Fetch, heap: %Heap, history: %Historical, inner: %Inner, exports: %Exports,
+	failed: i1, error: %HostError
+}
+
+; Match the caller's data to every work item in manifest order.
+define private i1 @refine.inputs(&const %RefineRequest ~req, %WorkPackage %pkg) {
+	&try icmp eq i64 ~req/imports/len, %pkg/items/len
+	&try icmp eq i64 ~req/extrinsics/len, %pkg/items/len
+	~i: i64 = 0
+	; Resolve each row independently, including empty rows.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		%item = %pkg/items/data[~i]
+		%imports = ~req/imports/data[~i]
+		%extrinsics = ~req/extrinsics/data[~i]
+		&try icmp eq i64 %imports/len, &(udiv i64 %item/imports/len, 34)
+		&try icmp eq i64 %extrinsics/len, &(udiv i64 %item/extrinsics/len, 36)
+		~j: i64 = 0
+		; Segment proofs are verified by the importer.
+		&while icmp ult i64 ~j, %imports/len {
+			&try icmp eq i64 %imports/data[~j]/len, 4104
+			~j = add i64 ~j, 1
+		}
+		~r: %Reader = @reader.from(%item/extrinsics)
+		~j = 0
+		; Verify both length and digest before exposing extrinsic bytes.
+		&while icmp ult i64 ~j, %extrinsics/len {
+			%hash = &try(success) @hash.read(~r)
+			%length = &try(success) @fixed.read(~r, 4)
+			%blob = %extrinsics/data[~j]
+			&try icmp eq i64 %length, %blob/len
+			~digest: [32 x i8]
+			@blake2b.256(%blob, ~digest)
+			&try @str.equal(%hash/bytes, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; The package hash commits to the complete canonical wire.
+define private ?%Bytes @refine.args(&const %RefineRequest ~req, %WorkItem %item, %Slice(i8) %space) {
+	~w: %Writer = @writer.from(%space)
+	; All three leading indices use general natural encoding.
+	&if !@natural.write(~w, ~req/core/value) { &ret(none) }
+	; Position in the work package.
+	&if !@natural.write(~w, ~req/index) { &ret(none) }
+	; Service identifiers occupy up to five bytes here.
+	&if !@natural.write(~w, &(zext i32 %item/service/value to i64)) { &ret(none) }
+	; Payloads are length prefixed.
+	&if !@bytes.write.variable(~w, 13791360, %item/payload) { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(~req/wire, ~digest)
+	; Append the digest without a length prefix.
+	&if !@bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32))) { &ret(none) }
+	&ret @slice.from<&const i8>(%space/data, ~w/pos)
+}
+
+; The common dispatcher rejects all calls outside the Refine table.
+define private !(%HostError)%Reply @refine.dispatch(i64 %n, &ref i64 ~gas, &ref [13 x i64] ~r,
+		&ref %Memory ~ram, &ref %RefineState ~s) {
+	; Gas or unknown.
+	&if %done = @calls.common(&Environment::Refine, %n, ~gas, ~r) { &ret %done }
+	; Extend the outer heap.
+	&if icmp eq i64 %n, &Call::GrowHeap { &ret &try(&HostError::Resources) @heap.grow(~s/heap, ~gas, ~r, ~ram) }
+	; Copy the selected work data.
+	&if icmp eq i64 %n, &Call::Fetch { &ret @fetch.call(~s/fetch, ~gas, ~r, ~ram) }
+	; Look up a historical preimage.
+	&if icmp eq i64 %n, &Call::HistoricalLookup { &ret &try @host.historical(~s/history, ~gas, ~r, ~ram) }
+	; Append one segment.
+	&if icmp eq i64 %n, &Call::Export { &ret &try @host.export(~s/exports, ~gas, ~r, ~ram) }
+	; Validate code before publishing its handle.
+	&if icmp eq i64 %n, &Call::Compile { &ret &try @host.compile(~s/inner, ~s/history, ~gas, ~r, ~ram) }
+	; Bind an instance to a module.
+	&if icmp eq i64 %n, &Call::Machine { &ret &try @host.machine(~s/inner, ~gas, ~r) }
+	; Read the inner memory.
+	&if icmp eq i64 %n, &Call::Peek { &ret @host.exchange(~s/inner, true, ~gas, ~r, ~ram) }
+	; Write the inner memory.
+	&if icmp eq i64 %n, &Call::Poke { &ret @host.exchange(~s/inner, false, ~gas, ~r, ~ram) }
+	; Adjust inner permissions.
+	&if icmp eq i64 %n, &Call::Pages { &ret &try @host.pages(~s/inner, ~gas, ~r) }
+	; Resume until the next inner interrupt.
+	&if icmp eq i64 %n, &Call::Invoke { &ret @host.invoke(~s/inner, ~gas, ~r, ~ram) }
+	; Release the selected handle.
+	&if icmp eq i64 %n, &Call::Expunge { &ret @host.expunge(~s/inner, ~gas, ~r) }
+	&ret(failure) &HostError::State
+}
+
+; Stop on local failure and preserve its cause outside the guest outcome.
+define private void @refine.host(i64 %n, &ref i64 ~gas, &ref [13 x i64] ~r,
+		&ref %Memory ~ram, &ref %RefineState ~s, &ref %Reply ~reply) {
+	; Successful host evaluation includes guest exceptional exits.
+	&if %result = @refine.dispatch(%n, ~gas, ~r, ~ram, ~s) {
+		~reply = %result
+	; Report local failures to the caller.
+	} &else %error {
+		~s/failed = true
+		~s/error = %error
+		~reply = &Reply::Panic
+	}
+	&ret
+}
+
+; Each invocation starts with fresh machine and module namespaces.
+define !(%HostError)%Refinement @refine.run(&const %RefineRequest ~req, &const %Services ~view,
+		&ref %RefineScratch ~scratch) {
+	; The invocation domain excludes an invalid core or package.
+	&if icmp uge i64 ~req/core/value, &(zext i32 ~req/config/cores to i64) { &ret(failure) &HostError::State }
+	%input = &try(&HostError::State) @fetch.package(~req/config, ~req/wire, ~scratch/package)
+	%pkg = %input/package
+	; Check the full item index before subscripting the package.
+	&if icmp uge i64 ~req/index, %pkg/items/len { &ret(failure) &HostError::State }
+	; Require complete data for selectors that can access other work items.
+	&if !@refine.inputs(~req, %pkg) { &ret(failure) &HostError::State }
+	%item = %pkg/items/data[~req/index]
+	~s: %RefineState = zeroinitializer
+	~s/history/services = ~view
+	~s/history/self = %item/service
+	~s/history/slot = %pkg/context/lookupTime
+	~out: %Refinement = zeroinitializer
+	~out/result/tag = 5
+	%code = &try(&HostError::State) @historical.find(~s/history, -1, %item/code)
+	; Absent account or code.
+	&if !%code/present { &ret ~out }
+	; Excess code size costs no execution gas.
+	&if icmp ugt i64 %code/value/len, 4000000 {
+		~out/result/tag = 6
+		&ret ~out
+	}
+	%args = &try(&HostError::Resources) @refine.args(~req, %item, ~scratch/args)
+	~out/result/tag = 2
+	; Malformed containers panic without consuming gas.
+	&if %image = @standard.decode(%code/value, %args) {
+		~s/heap = @heap.init(%image)
+		~s/fetch = %input/fetch
+		~s/fetch/env = &Environment::Refine
+		~s/fetch/index = ~req/index
+		~s/fetch/imports = ~req/imports
+		~s/fetch/extrinsics = ~req/extrinsics
+		~s/fetch/trace = ~req/trace
+		~s/exports/offset = ~req/offset
+		~s/exports/slots = ~scratch/segments
+		~s/inner = @inner.init(~scratch/modules, ~scratch/machines, ~scratch/code)
+		; Standard invocation validates the raw program before execution.
+		&if %run = @invoke(%code/value, 0, %item/refine, %args, @refine.host, ~s, ~scratch/pages, ~scratch/output) {
+			; Never present local workspace errors as guest exits.
+			&if ~s/failed { &ret(failure) ~s/error }
+			~out/used = %run/consumed
+			; Only a regular halt publishes the exports.
+			&if icmp eq i8 %run/outcome, &Outcome::Output {
+				~out/result/tag = 0
+				~out/result/output = %run/bytes
+				~out/exports = @slice.from<&const %Segment>(~s/exports/slots/data, ~s/exports/count)
+			}
+			; Out of gas and panic return no segments.
+			&if icmp eq i8 %run/outcome, &Outcome::OutOfGas { ~out/result/tag = 1 }
+		; Local scratch exhaustion aborts the invocation.
+		} &else %limit {
+			&ret(failure) &HostError::Resources
+		}
+	}
+	&ret ~out
+}
