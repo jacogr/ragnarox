@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 merklization.tex, combining encoded state entries.
+&import <lib:slice> { %Bytes, %Slice, @slice.sub }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:statekey> { %StateKey, @state.key.component, @state.key.service }
+&import <rx-types:staterecord> { %StateEntry }
+
+; Pair an encoded account with its sparse service key.
+define %StateEntry @state.account.entry(%ServiceId %service, %Bytes %value) {
+	~entry: %StateEntry
+	@state.key.service(255, %service, ~entry/key)
+	~entry/value = %value
+	&ret ~entry
+}
+
+; Only the exact zero suffix reserves a component's chapter key.
+define private i1 @chapter.key(&const %StateKey ~key) {
+	&try icmp uge i8 ~key[0], 1
+	&try icmp ule i8 ~key[0], 16
+	~i: i64 = 1
+	; Service keys can start with the same byte as a chapter.
+	&while icmp ult i64 ~i, 31 {
+		&try icmp eq i8 ~key[~i], 0
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Strict unsigned byte order excludes duplicates in a single pass.
+define private i1 @key.before(&const %StateKey ~left, &const %StateKey ~right) {
+	~i: i64 = 0
+	; The first difference decides the order of two distinct keys.
+	&while icmp ult i64 ~i, 31 {
+		; Compare both octets as unsigned values.
+		&if icmp ne i8 ~left[~i], ~right[~i] {
+			&ret icmp ult i8 ~left[~i], ~right[~i]
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Preflight all keys and capacity before publishing any borrowed views.
+define ?%Slice(%StateEntry) @state.map(%Slice(&const %Bytes) %chapters,
+		%Slice(&const %StateEntry) %extra, %Slice(%StateEntry) %storage) {
+	; Each chapter has exactly one positional value.
+	&if icmp ne i64 %chapters/len, 16 { &ret(none) }
+	; Bound the extra length before adding the fixed prefix.
+	&if icmp ult i64 %storage/len, 16 { &ret(none) }
+	; Insufficient output must leave the entire destination intact.
+	&if icmp ugt i64 %extra/len, &(sub i64 %storage/len, 16) { &ret(none) }
+	%rows = &try @slice.sub(%storage, 0, &(add i64 %extra/len, 16))
+	~i: i64 = 0
+	; Check opaque and known entries by the same complete key.
+	&while icmp ult i64 ~i, %extra/len {
+		; A chapter cannot be supplied a second time.
+		&if @chapter.key(%extra/data[~i]/key) { &ret(none) }
+		; Require a strictly increasing sequence across all service entries.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			; Reject reversed rows and repeated keys even when values agree.
+			&if !@key.before(%extra/data[%prev]/key, %extra/data[~i]/key) { &ret(none) }
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Position zero corresponds to the first component.
+	&while icmp ult i64 ~i, 16 {
+		%index = add i64 ~i, 1
+		@state.key.component(&(trunc i64 %index to i8), %rows/data[~i]/key)
+		%rows/data[~i]/value = %chapters/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Preserve every service key and value view verbatim.
+	&while icmp ult i64 ~i, %extra/len {
+		%target = add i64 ~i, 16
+		%rows/data[%target] = %extra/data[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret %rows
+}

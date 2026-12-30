@@ -35,6 +35,12 @@ def native(out):
     lib.rx_roundtrip.restype = c.c_bool
     lib.rx_history.argtypes = [c.c_void_p, c.c_uint64] * 3
     lib.rx_history.restype = c.c_int32
+    lib.rx_state_size.restype = c.c_uint64
+    # Match the stride of the host key and byte-view record before passing arrays.
+    if lib.rx_state_size() != c.sizeof(verify.Entry):
+        raise ValueError("state entry ABI mismatch")
+    lib.rx_map.argtypes = [c.c_void_p, c.c_uint64, c.c_void_p]
+    lib.rx_map.restype = c.c_bool
     return lib
 
 
@@ -106,7 +112,19 @@ def records(lib, label, entries, result):
     return preimages, requests
 
 
-def check(lib, trie, label, snapshot, totals):
+def mapped_root(lib, label, result, expected):
+    """Supply positional chapters and strictly ordered extra keys to the native map."""
+    chapters = [bytes([index]) + bytes(30) for index in CHAPTERS]
+    extras = sorted(result.keys() - set(chapters))
+    items = verify.array([(key, result[key]) for key in chapters + extras])
+    root = c.create_string_buffer(32)
+    # A failed map or trie build does not publish an identity.
+    if not lib.rx_map(items, len(items), root):
+        raise ValueError(f"{label}: mapping failed or fixture capacity exceeded")
+    verify.compare(label, root, expected)
+
+
+def check(lib, label, snapshot, totals):
     """Replace typed entries, preserve opaque records and verify the resulting root."""
     entries, expected = snapshot
     result = entries.copy()
@@ -123,7 +141,7 @@ def check(lib, trie, label, snapshot, totals):
     accounts = 0
     # Match the entire sparse account key, since record keys can start with ff.
     for raw, value in entries.items():
-        # Leave hashed record keys and unimplemented chapters byte-exact.
+        # Skip all keys outside the sparse account layout.
         if raw[0] != 255 or any(raw[2:8:2]) or any(raw[8:]):
             continue
         service = int.from_bytes(raw[1:8:2], "little")
@@ -134,13 +152,13 @@ def check(lib, trie, label, snapshot, totals):
         result[key.raw] = encode(lib, f"{label} service {service}", 255, value)
         accounts += 1
     preimages, requests = records(lib, label, entries, result)
-    verify.rebuild(trie, label, (result, expected), verbose=False)
+    mapped_root(lib, label, result, expected)
     opaque = len(entries) - typed - accounts - preimages - requests
     totals.update(chapters=typed, accounts=accounts, preimages=preimages, requests=requests,
                   passthrough=opaque, roots=1)
 
 
-def family_checks(lib, trie, root, checks, totals):
+def family_checks(lib, root, checks, totals):
     """Release each step before loading the next one."""
     snapshots = steps = nonempty = 0
     history = bytes([3]) + bytes(30)
@@ -150,9 +168,9 @@ def family_checks(lib, trie, root, checks, totals):
         before, after = sweep.step_states(root, name, digest, snapshots == 0)
         # Only numbered files carry a pre-state.
         if before is not None:
-            check(lib, trie, name + " pre", before, totals)
+            check(lib, name + " pre", before, totals)
             snapshots += 1
-        check(lib, trie, name, after, totals)
+        check(lib, name, after, totals)
         # Only a complete pre/post pair defines an accumulation append.
         if before is not None:
             try:
@@ -177,9 +195,6 @@ def main():
     build.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=build) as temp:
         lib = native(Path(temp))
-        trie_dir = Path(temp) / "trie"
-        trie_dir.mkdir()
-        trie = verify.compile_bridge(trie_dir)
         totals = Counter()
         # Check the whole pinned inventory only on explicit request.
         if args.all:
@@ -187,7 +202,7 @@ def main():
             # Reuse the raw runner's pinned manifests and exact-width checks.
             for family, (steps, digest) in sweep.FAMILIES.items():
                 checks = sweep.manifest(args.root, family, steps, digest)
-                count, pairs, nonempty = family_checks(lib, trie, args.root, checks, totals)
+                count, pairs, nonempty = family_checks(lib, args.root, checks, totals)
                 print(f"{family} snapshots={count} appends={pairs} nonempty={nonempty}", flush=True)
                 total += count
                 comparisons += pairs
@@ -196,7 +211,7 @@ def main():
         # The small check requires only the existing pinned fallback genesis.
         else:
             state = verify.load_file(args.root, verify.GENESIS)["state"]
-            check(lib, trie, verify.GENESIS, verify.snapshot(state), totals)
+            check(lib, verify.GENESIS, verify.snapshot(state), totals)
             total = 1
     print(" ".join(f"{key}={value}" for key, value in totals.items()))
     print(f"{verify.REVISION} chapters {CHAPTERS} passed, snapshots={total}")

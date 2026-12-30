@@ -252,3 +252,31 @@ can alter the buffers. The corresponding `@state.assignments.write` and
 `@state.ready.write` take a writer, configuration, populated slice and
 disjoint scratch for the complete chapter. A failed write can change
 scratch only.
+
+## Assemble a serialized state
+
+Use `@state.map(chapters, extra, storage)` from `<rx-types:statemap>`
+after encoding the values. Supply exactly sixteen `%Bytes` views in
+chapter order. Position zero is C(1). The mapping layer accepts already
+encoded values and does no field validation.
+
+For C(255, s), pass the service index and encoded account bytes to
+`@state.account.entry(service, value)`. Combine these entries with the
+inner service records and any preserved opaque rows in `extra`. Sort by
+unsigned lexicographic order of the complete 31-byte key. Each key must
+be unique and distinct from every chapter key. A zero-length byte view
+is present. Omit an optional service row to represent absence.
+
+Supply disjoint storage for at least `16 + extra.len` entries. The result
+uses that prefix, chapters first, then the extra rows in their original
+order. It copies keys and borrows values. Keep all value bytes live and
+unchanged through lookup or hashing. The input descriptor arrays can be
+released after assembly. A wrong chapter count, insufficient capacity,
+duplicate, chapter collision or out-of-order key returns none and leaves
+storage untouched.
+
+The [verification consumer](../verification/state/bridge.xlls) converts
+each row to a trie entry by copying its key and borrowing its byte view.
+For N rows, supply N trie entries and N scratch indices of type `i64`
+to compute the [trie root](../trie/root.xlls). No trie import is needed
+by the state codecs.
