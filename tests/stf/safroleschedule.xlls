@@ -1,0 +1,131 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:header> { %UnsignedHeader }
+&import <rx-types:statesafrole> { %Safrole, %Entropy }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-stf:safrolekeys> { %Phases, %Rotation }
+&import <rx-stf:safroleschedule> { @safrole.close, @safrole.entropy, @safrole.schedule, @safrole.markers }
+
+&test "entropy mixes prior zero and rotates original history once" {
+	~data: [160 x i8]
+	~i: i64 = 0
+	; Use four distinct prior hashes and an independent output hash.
+	&while icmp ult i64 ~i, 160 {
+		~data[~i] = trunc i64 &(udiv i64 ~i, 32) to i8
+		~i = add i64 ~i, 1
+	}
+	~prior: %Entropy = zeroinitializer
+	~prior/hashes = @slice.from<&const i8>(&addr(~data[0]), 128)
+	%proof = @slice.from<&const i8>(&addr(~data[128]), 32)
+	~buf: [128 x i8]
+	~buf[0] = 45
+	&try(none) @safrole.entropy(~prior, true, ~prior/hashes, ~buf)
+	&try icmp eq i8 ~buf[0], 45
+	%a = &try @safrole.entropy(~prior, false, %proof, ~buf)
+	%history = &try @slice.sub(%a/hashes, 32, 96)
+	&try @str.equal(%history, @slice.from<&const i8>(&addr(~data[32]), 96))
+	%b = &try @safrole.entropy(~prior, true, %proof, ~buf)
+	%rotated = &try @slice.sub(%b/hashes, 32, 96)
+	&try @str.equal(%rotated, @slice.from<&const i8>(&addr(~data[0]), 96))
+	%new = &try @slice.sub(%b/hashes, 0, 32)
+	; Python hashlib.blake2b(bytes(32) + bytes([4])*32, digest_size=32).
+	&try @str.equal(%new, &s"\76\74\DF\2E\15\A7\DD\51\70\74\09\67\F9\FD\28\A5\AF\3C\4C\4D\2A\C8\0D\82\3F\41\D8\2B\13\D0\67\DB")
+}
+
+&test "announce outside-in tickets once, then use them or draw fallback after a gap" {
+	%cfg = @config.tiny()
+	%full = &try @safrole.close(@config.full())
+	&try icmp eq i32 %full, 500
+	~prior: %Safrole = zeroinitializer
+	~old: [384 x i8] = zeroinitializer
+	~prior/sealers = @slice.from<&const i8>(&addr(~old[0]), 384)
+	~prior/fallback = true
+	~eta: %Entropy = zeroinitializer
+	~data: [128 x i8] = zeroinitializer
+	~i: i64 = 0
+	; Prior η₁ becomes the seed for the posterior fallback schedule.
+	&while icmp ult i64 ~i, 32 {
+		~data[&(add i64 ~i, 32)] = 1
+		~i = add i64 ~i, 1
+	}
+	~eta/hashes = @slice.from<&const i8>(&addr(~data[0]), 128)
+	~tickets: [12 x %Ticket] = zeroinitializer
+	~ids: [12 x [32 x i8]] = zeroinitializer
+	~validators: [6 x %ValidatorKey] = zeroinitializer
+	~i = 0
+	; Ordered identifiers distinguish both ends. Attempts travel with each ID.
+	&while icmp ult i64 ~i, 12 {
+		~ids[~i][0] = trunc i64 ~i to i8
+		~tickets[~i]/id/bytes = @slice.from<&const i8>(&addr(~ids[~i][0]), 32)
+		~tickets[~i]/entry = trunc i64 &(urem i64 ~i, 4) to i8
+		; Reuse the first six byte patterns for the two key fields.
+		&if icmp ult i64 ~i, 6 {
+			~validators[~i]/bander/bytes = ~tickets[~i]/id/bytes
+			~validators[~i]/ed/bytes = ~tickets[~i]/id/bytes
+		}
+		~i = add i64 ~i, 1
+	}
+	~keys: %Rotation = zeroinitializer
+	~keys/active = @slice.from(&addr(~validators[0]), 6)
+	~keys/pending = ~keys/active
+	~prior/accumulator = @slice.from(&addr(~tickets[0]), 12)
+	~p: %Phases = zeroinitializer
+	~p/prior = 9
+	~p/current = 10
+	~buf: [780 x i8]
+	%space = @slice.from(&addr(~buf[0]), 780)
+	~prior/accumulator/len = 11
+	%partial = &try @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %space)
+	&try icmp eq i64 %partial/winners/len, 0
+	~prior/accumulator/len = 12
+	%mark = &try @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %space)
+	&try icmp eq i64 %mark/winners/len, 396
+	&try icmp eq i8 %mark/winners/data[33], 11
+	&try icmp eq i8 %mark/winners/data[65], 3
+	&try icmp eq i8 %mark/winners/data[363], 6
+	~header: %UnsignedHeader = zeroinitializer
+	&try !@safrole.markers(%mark, ~header)
+	~header/winners = %mark/winners
+	&try @safrole.markers(%mark, ~header)
+	~p/prior = 10
+	~p/current = 11
+	%later = &try @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %space)
+	&try icmp eq i64 %later/winners/len, 0
+	~p/current = 0
+	~p/changed = true
+	~p/adjacent = true
+	%short = @slice.from(&addr(~buf[0]), 779)
+	&try(none) @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %short)
+	%ticketed = &try @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %space)
+	&try !%ticketed/fallback
+	&try icmp eq i8 %ticketed/sealers/data[33], 11
+	&try icmp eq i64 %ticketed/epoch/keys/len, 384
+	&try icmp eq i8 %ticketed/epoch/keys/data[352], 5
+	&try icmp eq i8 %ticketed/epoch/entropy/bytes/data[0], 0
+	&try icmp eq i8 %ticketed/epoch/tickets/bytes/data[0], 1
+	~header = zeroinitializer
+	~header/epoch = %ticketed/epoch
+	&try @safrole.markers(%ticketed, ~header)
+	~header/epoch/entropy = %ticketed/epoch/tickets
+	&try !@safrole.markers(%ticketed, ~header)
+	~p/prior = 9
+	%early = &try @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %space)
+	&try %early/fallback
+	~p/prior = 10
+	~p/adjacent = false
+	%gap = &try @safrole.schedule(%cfg, ~p, ~prior, ~eta, ~keys, %space)
+	&try %gap/fallback
+	; Python hashlib.blake2b on 32 ones and each four-byte LE slot, digest_size=32.
+	~expected: [12 x i8] = c"\05\02\03\05\02\00\00\05\00\00\00\03"
+	~i = 0
+	; Each selected key has its index as first byte.
+	&while icmp ult i64 ~i, 12 {
+		&try icmp eq i8 %gap/sealers/data[&(mul i64 ~i, 32)], ~expected[~i]
+		~i = add i64 ~i, 1
+	}
+}

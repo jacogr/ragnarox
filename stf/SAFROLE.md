@@ -34,3 +34,28 @@ Keep all source bytes and retained descriptor arrays alive and immutable.
 Provide separate slots for at least the input count when filtering.
 The result borrows these slots and either original or static bytes.
 All fallible checks finish before the first destination write.
+
+## Entropy, schedule and markers
+
+Import `<rx-stf:safroleschedule>`. Pass the four prior C(6) hashes and
+the epoch change flag to `@safrole.history` to borrow posterior η₁, η₂,
+η₃ in order. This suffix is available before proof verification.
+`@safrole.entropy` writes a new 128-byte buffer after receiving a complete
+32-byte entropy output. The new η₀ hashes prior η₀ and that output.
+The isolated STF supplies the output. A block must authenticate it.
+
+Pass the validated phases, prior C(4), prior C(6) and rotated keys
+to `@safrole.schedule`. The valid prior accumulator is already ordered
+and unique. The contest closes at phase 10 in tiny and 500 in full.
+A saturated accumulator produces a winning marker only when crossing
+this boundary within an epoch. Its outside-in order also determines
+the next slot schedule when advancing exactly one epoch from a closed
+contest. Otherwise an epoch change draws a fallback schedule from
+posterior η₂ and posterior active keys. An epoch marker contains prior
+η₀ and η₁ followed by every posterior pending Bandersnatch/Ed25519 pair.
+
+Provide disjoint staging space for 64 bytes per pending validator plus
+33 bytes per slot. The result can borrow the prior schedule, prior entropy
+and this storage. Keep those live and unchanged. Discard staging bytes on
+failure. `@safrole.markers` compares the derived fields with the unsigned
+header including absent markers. Neither helper authenticates the seal.
