@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex, Guarantor Assignments.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:endian> { @load.le32, @store.le32 }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:statesafrole> { %Entropy }
+&import <rx-types:keys> { %ValidatorKey }
+
+; Both validator sequences and the entropy are posterior to Safrole.
+%ReportEpoch = &struct {
+	slot: %TimeSlot, period: i32, active: %Slice(%ValidatorKey),
+	previous: %Slice(%ValidatorKey), entropy: %Entropy
+}
+%ReportRotation = &struct { validators: %Slice(%ValidatorKey), cores: %Slice(i16) }
+
+; A present false selects the header rotation. Reject older and future slots.
+define ?i1 @reports.previous(%ReportEpoch %epoch, %TimeSlot %signed) {
+	; Reject an undefined rotation before division.
+	&if icmp eq i32 %epoch/period, 0 { &ret(none) }
+	; Even within a rotation the guarantee cannot postdate its header.
+	&if icmp ugt i32 %signed/value, %epoch/slot/value { &ret(none) }
+	%now = udiv i32 %epoch/slot/value, %epoch/period
+	%then = udiv i32 %signed/value, %epoch/period
+	%age = sub i32 %now, %then
+	; Only the immediately preceding rotation is permitted.
+	&if icmp ugt i32 %age, 1 { &ret(none) }
+	&ret icmp eq i32 %age, 1
+}
+
+; utilities.tex, sequence from hash and removal by replacement with the tail.
+; The selected index is emitted before replacing its pool entry.
+define private void @shuffle(%Bytes %seed, i64 %shift, %Slice(i16) %out) {
+	~pool: [1023 x i16]
+	~input: [36 x i8]
+	~hash: [32 x i8]
+	~i: i64 = 0
+	; Leave four trailing bytes for the little-endian group counter.
+	&while icmp ult i64 ~i, 32 {
+		~input[~i] = %seed/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Populate exactly three entries for each active core in this rotation.
+	&while icmp ult i64 ~i, %out/len {
+		~pool[~i] = trunc i64 &(udiv i64 ~i, 3) to i16
+		~i = add i64 ~i, 1
+	}
+	%active = udiv i64 %out/len, 3
+	~i = 0
+	; Draw one word per validator, reducing against the shrinking pool.
+	&while icmp ult i64 ~i, %out/len {
+		%word = urem i64 ~i, 8
+		; Each digest supplies eight consecutive little-endian u32 values.
+		&if icmp eq i64 %word, 0 {
+			@store.le32(&addr(~input[32]), &(trunc i64 &(udiv i64 ~i, 8) to i32))
+			@blake2b.256(@slice.from<&const i8>(&addr(~input[0]), 36), ~hash)
+		}
+		%draw = @load.le32(&addr(~hash[&(mul i64 %word, 4)]))
+		%remaining = sub i64 %out/len, ~i
+		%index = urem i64 &(zext i32 %draw to i64), %remaining
+		%core = zext i16 ~pool[%index] to i64
+		%out/data[~i] = trunc i64 &(urem i64 &(add i64 %core, %shift), %active) to i16
+		~pool[%index] = ~pool[&(sub i64 %remaining, 1)]
+		~i = add i64 ~i, 1
+	}
+	ret void
+}
+
+; Return validator-indexed core numbers and the corresponding original key
+; sequence. Credential verification must apply the posterior offender filter.
+define ?%ReportRotation @reports.rotation(%Config %cfg, %ReportEpoch %epoch, i1 %prior, %Slice(i16) %slots) {
+	; Bound the fixed shuffle pool by the full profile.
+	&if icmp ugt i32 %cfg/cores, 341 { &ret(none) }
+	; The two profiles both consist of complete rotations.
+	&if icmp eq i32 %epoch/period, 0 { &ret(none) }
+	; No epoch quotient exists at length zero.
+	&if icmp eq i32 %cfg/epoch, 0 { &ret(none) }
+	; Rotation boundaries must align with epoch boundaries.
+	&if icmp ne i32 &(urem i32 %cfg/epoch, %epoch/period), 0 { &ret(none) }
+	; C(6) contains four independent hashes.
+	&if icmp ne i64 %epoch/entropy/hashes/len, 128 { &ret(none) }
+	~at: i32 = %epoch/slot/value
+	~offset: i64 = 64
+	~result: %ReportRotation = zeroinitializer
+	~result/validators = %epoch/active
+	; Shift time by one period only for a previous-rotation request.
+	&if %prior {
+		; The first rotation since genesis has no predecessor.
+		&if icmp ult i32 ~at, %epoch/period { &ret(none) }
+		~at = sub i32 ~at, %epoch/period
+		; Only a crossing changes the validator population and entropy.
+		&if icmp ne i32 &(udiv i32 ~at, %cfg/epoch), &(udiv i32 %epoch/slot/value, %cfg/epoch) {
+			~offset = 96
+			~result/validators = %epoch/previous
+		}
+	}
+	; The selected population determines both the shuffle and the modulus.
+	&if !@config.validators(%cfg, ~result/validators/len) { &ret(none) }
+	%seed = &try @slice.sub(%epoch/entropy/hashes, ~offset, 32)
+	~result/cores = &try @slice.sub(%slots, 0, ~result/validators/len)
+	%shift = udiv i32 &(urem i32 ~at, %cfg/epoch), %epoch/period
+	@shuffle(%seed, &(zext i32 %shift to i64), ~result/cores)
+	&ret ~result
+}
