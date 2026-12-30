@@ -1,0 +1,86 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId, %CoreIndex }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put }
+&import <rx-stf:isauthorized> { %AuthScratch, @isauthorized.run }
+
+; One minimal item and a two-byte config. The host's own code hash differs
+; from the package reference, which is available starting at slot one.
+define private i1 @authorize(%Bytes %code, i8 %slot, i8 %tag, i64 %gas, %Bytes %expected) {
+	~wire: [267 x i8] = zeroinitializer
+	~wire[168] = %slot
+	~wire[206] = 2
+	~wire[207] = 9
+	~wire[208] = 10
+	~wire[209] = 1
+	~digest: [32 x i8]
+	@blake2b.256(%code, ~digest)
+	~i: i64 = 0
+	; Embed the selected hash in the package.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 4)] = ~digest[~i]
+		~i = add i64 ~i, 1
+	}
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~id: %ServiceId = zeroinitializer
+	~prior: [2 x %StateEntry]
+	&try @state.preimage(~id, ~hash, %code, ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0]/value = 1
+	~history: [5 x i8]
+	&try @state.request(~id, ~hash, &(trunc i64 %code/len to i32), ~times, @slice.from(&addr(~history[0]), 5), ~prior[1])
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 2), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~view, ~id, ~a)
+	~scratch: %AuthScratch = zeroinitializer
+	~pages: [2 x %Page]
+	~scratch/pages = @slice.from(&addr(~pages[0]), 2)
+	~output: [2 x i8]
+	~scratch/output = @slice.from(&addr(~output[0]), 2)
+	~core: %CoreIndex
+	~core/value = 1
+	%bytes = @slice.from<&const i8>(&addr(~wire[0]), 267)
+	%out = &try(success) @isauthorized.run(@config.tiny(), %bytes, ~core, ~view, ~scratch)
+	&try icmp eq i8 %out/result/tag, %tag
+	&try @str.equal(%out/result/output, %expected)
+	; For multistep programs, require a positive consumption within the allowance.
+	&if icmp eq i64 %gas, -1 {
+		&try icmp ugt i64 %out/used, 0
+		&ret icmp ult i64 %out/used, 50000000
+	}
+	&ret icmp eq i64 %out/used, %gas
+}
+
+&test "Is-Authorized resolves the package code at its historical slot and returns a fixed core" {
+	; jump_ind r0 returns the unmodified input interval.
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	&try @authorize(~code, 0, 5, 0, &s"")
+	&try @authorize(~code, 1, 0, 22, &s"\01\00")
+	&try @authorize(&s"bad", 1, 2, 0, &s"")
+	~big: [196609 x i8] = zeroinitializer
+	&try @authorize(&(@slice.from<&const i8>(&addr(~big[0]), 196609)), 1, 6, 0, &s"")
+}
+
+&test "Is-Authorized distinguishes trap, unsupported call and an unaffordable fetch" {
+	; trap at entry.
+	&try @authorize(&s"\00\00\00\00\00\00\00\00\00\00\00\00\05\00\00\00\00\00\01\00\01", 1, 2, 2, &s"")
+	; ecalli 3 is unknown here. Continue with WHAT as an unreadable pointer.
+	&try @authorize(&s"\00\00\00\00\00\00\00\00\00\00\00\00\08\00\00\00\00\00\04\0A\03\32\00\05", 1, 0, -1, &s"")
+	; Select the full package with a maximum requested length.
+	&try @authorize(&s"\00\00\00\00\00\00\00\00\00\00\00\00\0F\00\00\00\00\00\0A\33\09\FF\33\0A\07\0A\02\32\00\49\01", 1, 1, 50000000, &s"")
+	; Fetch config into the first writable page and return the copied bytes.
+	&try @authorize(&s"\00\00\00\00\00\00\00\01\00\00\00\00\21\00\00\00\00\00\1A\33\07\00\00\02\33\08\00\33\09\02\33\0A\08\0A\02\33\07\00\00\02\33\08\02\32\00\21\49\21\01", 1, 0, -1, &s"\09\0A")
+}
