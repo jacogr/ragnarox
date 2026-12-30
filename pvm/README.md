@@ -1136,6 +1136,32 @@ means the balance is now zero and the callback must return OutOfGas.
 the two guest result domains as 64-bit words. Neither uses interpreter
 exit numbering. See the [callback tests](../tests/pvm/calls.xlls).
 
+For grow_heap (1), initialize `%Heap` with `@heap.init(image)` from
+`<rx-pvm:heap>` once per standard sparse invocation. Keep the writable
+data pages contiguous and let only `@heap.grow(heap, gas, regs, ram)`
+extend them. Appendix B Ω♊ returns the exclusive page end in r7 and
+charges 275 plus 121 per added page. Requests below the current end
+or above the zone-rounded limit only query the end. A missing reply
+means local backing is insufficient or unsupported. Stop the invocation
+with a local resource error. See the [heap tests](../tests/pvm/heap.xlls).
+
+For fetch (2), `@fetch.call(f, gas, regs, ram)` from `<rx-pvm:fetch>`
+implements Appendix B ΩY. Supply an immutable `%Fetch` for the same
+environment. All views must outlive the invocation and be disjoint
+from guest memory. Supply encoded parameters for every environment,
+entropy and counted inputs with individual tagged entries for Accumulate,
+and the encoded package, raw configuration and token, encoded context,
+counted summaries, individual summaries and raw payloads for both
+package environments. Refine also supplies the item index, authorization
+trace and per-item extrinsic and import rows. Unused fields may be zero.
+
+Selectors and indices in r10–r12 retain their full width. The selector
+price uses the requested length in r9 before clipping to the source
+at offset r8. A missing value returns NONE. A present value returns
+its full length, even when zero. Only the copied span at r7 must be
+writable. A failed copy preserves r7 and guest bytes. See the
+[fetch tests](../tests/pvm/fetch.xlls).
+
 ## Standard initialization
 
 `@standard.decode(container, args)` in `<rx-pvm:standard>` checks the

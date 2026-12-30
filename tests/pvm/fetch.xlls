@@ -1,0 +1,109 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, &Access::Write, &Access::Read }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &Environment::IsAuthorized, &Environment::Refine, &Environment::Accumulate }
+&import <rx-pvm:fetch> { %Fetch, @fetch.call }
+
+&test "fetch charges requested bytes and publishes only a writable clipped interval" {
+	~ramPages: [2 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~ramPages[0]), 2))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Read)
+	~f: %Fetch = zeroinitializer
+	~f/env = &Environment::Accumulate
+	~f/inputs = &s"abc"
+	~regs: [13 x i64] = zeroinitializer
+	~regs[7] = 69631
+	~regs[8] = 1
+	~regs[9] = 1025
+	~regs[10] = 14
+	~gas: i64 = 687
+	&try icmp eq i8 &(@fetch.call(~f, ~gas, ~regs, ~ram)), &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~regs[7], 69631
+	~gas = 688
+	&try icmp eq i8 &(@fetch.call(~f, ~gas, ~regs, ~ram)), &Reply::Panic
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~regs[7], 69631
+	&try icmp eq i8 ~ramPages[0]/bytes[4095], 0
+	&try @memory.map(~ram, 69632, &Access::Write)
+	~gas = 688
+	&try icmp eq i8 &(@fetch.call(~f, ~gas, ~regs, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~regs[7], 3
+	&try icmp eq i8 ~ramPages[0]/bytes[4095], 98
+	&try icmp eq i8 ~ramPages[1]/bytes[0], 99
+	&try icmp eq i8 ~ramPages[1]/bytes[1], 0
+	~regs[7] = -1
+	~regs[8] = -1
+	~gas = 688
+	&try icmp eq i8 &(@fetch.call(~f, ~gas, ~regs, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~regs[7], 3
+}
+
+; Zero-byte queries need no valid destination, even with an out-of-range index.
+define private i1 @query(&const %Fetch ~f, i64 %s, i64 %a, i64 %b, i64 %cost, i64 %length) {
+	~ram: %Memory = zeroinitializer
+	~regs: [13 x i64] = zeroinitializer
+	~regs[7] = -2
+	~regs[10] = %s
+	~regs[11] = %a
+	~regs[12] = %b
+	~gas: i64 = %cost
+	&try icmp eq i8 &(@fetch.call(~f, ~gas, ~regs, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&ret icmp eq i64 ~regs[7], %length
+}
+
+&test "fetch distinguishes missing selectors from empty values in all three contexts" {
+	~f: %Fetch = zeroinitializer
+	~f/env = &Environment::IsAuthorized
+	~f/parameters = &s"p"
+	~f/package = &s"pp"
+	~f/config = &s"cfg"
+	~f/context = &s"abcd"
+	~f/summaries = &s"abcde"
+	~item: %Bytes = &s"summary"
+	~payload: %Bytes = &s"some data"
+	~f/items = @slice.from<&const %Bytes>(&addr(~item), 1)
+	~f/payloads = @slice.from<&const %Bytes>(&addr(~payload), 1)
+	&try @query(~f, 0, 0, 0, 390, 1)
+	&try @query(~f, 1, 0, 0, 103, -1)
+	&try @query(~f, 7, 0, 0, 85, 2)
+	&try @query(~f, 8, 0, 0, 84, 3)
+	&try @query(~f, 9, 0, 0, 88, 0)
+	&try @query(~f, 10, 0, 0, 111, 4)
+	&try @query(~f, 11, 0, 0, 317, 5)
+	&try @query(~f, 12, 0, 0, 250, 7)
+	&try @query(~f, 13, 0, 0, 95, 9)
+	&try @query(~f, 13, -1, 0, 95, -1)
+	&try @query(~f, 14, 0, 0, 287, -1)
+	~f/env = &Environment::Refine
+	~f/trace = &s"auth"
+	~f/entropy = &s"other"
+	~rows: [2 x %Slice(&const %Bytes)] = zeroinitializer
+	~rows[1] = ~f/items
+	~f/extrinsics = @slice.from<&const %Slice(&const %Bytes)>(&addr(~rows[0]), 2)
+	~imports: %Slice(&const %Bytes) = ~f/payloads
+	~f/imports = @slice.from<&const %Slice(&const %Bytes)>(&addr(~imports), 1)
+	~f/index = 1
+	&try @query(~f, 1, 0, 0, 103, 32)
+	&try @query(~f, 2, 0, 0, 80, 4)
+	&try @query(~f, 3, 1, 0, 85, 7)
+	&try @query(~f, 3, 1, 1, 85, -1)
+	&try @query(~f, 4, 0, -1, 85, 7)
+	&try @query(~f, 5, 0, 0, 171, 9)
+	&try @query(~f, 6, 0, 0, 171, -1)
+	~f/index = 0
+	&try @query(~f, 6, 0, -1, 171, 9)
+	~f/env = &Environment::Accumulate
+	~f/entries = ~f/items
+	&try @query(~f, 1, 0, 0, 103, 5)
+	&try @query(~f, 2, 0, 0, 80, -1)
+	&try @query(~f, 7, 0, 0, 85, -1)
+	&try @query(~f, 15, 0, 0, 355, 7)
+	&try @query(~f, 15, 1, 0, 355, -1)
+	&try @query(~f, -1, 0, 0, 80, -1)
+}

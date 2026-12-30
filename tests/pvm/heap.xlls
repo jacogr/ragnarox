@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-pvm:standard> { %Image }
+&import <rx-pvm:memory> { %Memory, %Page, @memory.init, @memory.map, @memory.load, @memory.store, &Access::Write }
+&import <rx-pvm:machine> { &Reason::Continue }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::OutOfGas }
+&import <rx-pvm:heap> { %Heap, @heap.init, @heap.grow }
+
+&test "grow_heap charges for new pages only and preserves old contents" {
+	~image: %Image = zeroinitializer
+	~image/rwBase = 196608
+	~image/rwSize = 4096
+	~image/stackSize = 69632
+	~heap: %Heap = @heap.init(~image)
+	&try icmp eq i64 ~heap/end, 49
+	&try icmp eq i64 ~heap/limit, 1044400
+	~pages: [3 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 3))
+	&try @memory.map(~ram, 196608, &Access::Write)
+	~pages[0]/bytes[0] = 81
+	~regs: [13 x i64] = zeroinitializer
+	~regs[7] = 51
+	~gas: i64 = 516
+	%short = &try @heap.grow(~heap, ~gas, ~regs, ~ram)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~heap/end, 49
+	&try icmp eq i64 ~ram/used, 1
+	&try icmp eq i64 ~regs[7], 51
+	~gas = 517
+	%paid = &try @heap.grow(~heap, ~gas, ~regs, ~ram)
+	&try icmp eq i8 %paid, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~heap/end, 51
+	&try icmp eq i64 ~ram/used, 3
+	&try icmp eq i8 ~pages[0]/bytes[0], 81
+	~word: i64 = -1
+	%read = &try @memory.load(~ram, 204796, 8, ~word)
+	&try icmp eq i8 %read/reason, &Reason::Continue
+	&try icmp eq i64 ~word, 0
+	%write = &try @memory.store(~ram, 204796, 8, 77)
+	&try icmp eq i8 %write/reason, &Reason::Continue
+	~gas = 550
+	~regs[7] = -1
+	%large = &try @heap.grow(~heap, ~gas, ~regs, ~ram)
+	&try icmp eq i8 %large, &Reply::Continue
+	&try icmp eq i64 ~regs[7], 51
+	~regs[7] = 0
+	%query = &try @heap.grow(~heap, ~gas, ~regs, ~ram)
+	&try icmp eq i8 %query, &Reply::Continue
+	&try icmp eq i64 ~regs[7], 51
+	&try icmp eq i64 ~gas, 0
+}
+
+&test "last heap page is reachable and local refusal does not publish a prefix" {
+	~heap: %Heap = zeroinitializer
+	~heap/end = 1044430
+	~heap/limit = 1044432
+	~pages: [2 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	~regs: [13 x i64] = zeroinitializer
+	~regs[7] = 1044432
+	~gas: i64 = 517
+	&try(none) @heap.grow(~heap, ~gas, ~regs, ~ram)
+	&try icmp eq i64 ~gas, 517
+	&try icmp eq i64 ~ram/used, 0
+	&try icmp eq i64 ~heap/end, 1044430
+	~ram = @memory.init(@slice.from(&addr(~pages[0]), 2))
+	%paid = &try @heap.grow(~heap, ~gas, ~regs, ~ram)
+	&try icmp eq i8 %paid, &Reply::Continue
+	&try icmp eq i64 ~pages[1]/base, 4277989376
+	&try icmp eq i64 ~regs[7], 1044432
+}
