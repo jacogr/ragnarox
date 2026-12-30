@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Offline work-report computation
 
+See [segment proofs](PROOFS.md) for proof verification and page retrieval.
+
 ## Resolving import manifests
 
 Use `@imports.resolve(package, lookup, slots)` from `<rx-work:imports>`

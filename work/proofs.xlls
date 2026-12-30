@@ -1,0 +1,67 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, imported segments
+; and their root-to-leaf justifications in eq:makebundle.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-merkle:node> { %MerkleDigest }
+&import <rx-merkle:constant> { @constant.leaf, @constant.verify }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment }
+
+%SegmentEvidence = &struct { data: %Bytes, path: %Bytes }
+
+; Verify one manifest occurrence. The bundle carries the path length
+; but no count of exported segments in the source package.
+define private i1 @proofs.check(%SegmentKey %key, %SegmentEvidence %e) {
+	&try icmp eq i64 %key/root/bytes/len, 32
+	&try icmp eq i64 %e/data/len, 4104
+	&try icmp eq i64 &(urem i64 %e/path/len, 32), 0
+	%depth = udiv i64 %e/path/len, 32
+	&try icmp ule i64 %depth, 12
+	%index = zext i16 %key/index to i64
+	&try icmp ult i64 %index, 3072
+	%width = shl i64 1, %depth
+	&try icmp ult i64 %index, %width
+	~path: [12 x %MerkleDigest]
+	; A singleton tree has no sibling bytes and may use a null path.
+	&if icmp ne i64 %depth, 0 {
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~path[0]), ptr %e/path/data, i64 %e/path/len, i1 false)
+	}
+	~root: %MerkleDigest
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~root[0]), ptr %key/root/bytes/data, i64 32, i1 false)
+	~buf: [4108 x i8]
+	%work = @slice.from(&addr(~buf[0]), 4108)
+	~leaf: %MerkleDigest
+	&try @constant.leaf(%e/data, @blake2b.256, %work, ~leaf)
+	%page = @slice.from<&const %MerkleDigest>(&addr(~leaf), 1)
+	%trace = @slice.from<&const %MerkleDigest>(&addr(~path[0]), %depth)
+	&ret @constant.verify(%page, %width, 0, %index, %trace, @blake2b.256, %work, ~root)
+}
+
+; Check every occurrence before publishing any resolved segment descriptors.
+define ?%Slice(&const %VerifiedSegment) @proofs.verify(%Slice(&const %SegmentKey) %keys,
+		%Slice(&const %SegmentEvidence) %evidence, %Slice(%VerifiedSegment) %slots) {
+	; Require exactly one proof per resolved key, including repeated references.
+	&if icmp ne i64 %keys/len, %evidence/len { &ret(none) }
+	; No valid package imports more than 3072 segments.
+	&if icmp ugt i64 %keys/len, 3072 { &ret(none) }
+	; Check output capacity before hashing any payload.
+	&if icmp ugt i64 %keys/len, %slots/len { &ret(none) }
+	~i: i64 = 0
+	; Bind each root and index to the bytes at the same manifest position.
+	&while icmp ult i64 ~i, %keys/len {
+		; An invalid justification rejects the entire set.
+		&if !@proofs.check(%keys/data[~i], %evidence/data[~i]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Successful descriptors borrow the resolved roots and segment payloads.
+	&while icmp ult i64 ~i, %keys/len {
+		%slots/data[~i]/key = %keys/data[~i]
+		%slots/data[~i]/data = %evidence/data[~i]/data
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const %VerifiedSegment>(%slots/data, %keys/len)
+}

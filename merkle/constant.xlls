@@ -109,15 +109,9 @@ define i1 @constant.root(%Slice(&const %Bytes) %items, %HashFn %hash, %Slice(i8)
 	&ret @constant.reduce(%items, ~empty, 0, @constant.width(%items/len), %hash, %work, ~out)
 }
 
-; Emit top-down sibling hashes down to the requested page boundary.
-define ?i64 @constant.trace(%Slice(&const %Bytes) %items, i64 %exponent, i64 %index,
-		%HashFn %hash, %Slice(i8) %work, %Slice(%MerkleDigest) %path) {
-	%width = @constant.width(%items/len)
-	%span = @constant.span(%width, %exponent)
-	; Reject a trace that would navigate only into the padding.
-	&if !@constant.valid(%items/len, %span, %index) { &ret(none) }
-	%target = mul i64 %index, %span
-	~empty: %Slice(&const %MerkleDigest) = zeroinitializer
+; Trace the same binary splits over either raw leaves or a hashed page.
+define private ?i64 @constant.siblings(%Slice(&const %Bytes) %items, %Slice(&const %MerkleDigest) %page,
+		i64 %width, i64 %span, i64 %target, %HashFn %hash, %Slice(i8) %work, %Slice(%MerkleDigest) %path) {
 	~start: i64 = 0
 	~size: i64 = %width
 	~depth: i64 = 0
@@ -130,11 +124,40 @@ define ?i64 @constant.trace(%Slice(&const %Bytes) %items, i64 %exponent, i64 %in
 		%left = icmp ult i64 %target, %mid
 		%other = select i1 %left, i64 %mid, i64 ~start
 		; Stop if the opposite subtree exceeds the available work space.
-		&if !@constant.reduce(%items, ~empty, %other, ~size, %hash, %work, %path/data[~depth]) { &ret(none) }
+		&if !@constant.reduce(%items, %page, %other, ~size, %hash, %work, %path/data[~depth]) { &ret(none) }
 		~start = select i1 %left, i64 ~start, i64 %mid
 		~depth = add i64 ~depth, 1
 	}
 	&ret ~depth
+}
+
+; Emit top-down sibling hashes down to the requested page boundary.
+define ?i64 @constant.trace(%Slice(&const %Bytes) %items, i64 %exponent, i64 %index,
+		%HashFn %hash, %Slice(i8) %work, %Slice(%MerkleDigest) %path) {
+	%width = @constant.width(%items/len)
+	%span = @constant.span(%width, %exponent)
+	; Reject a trace that would navigate only into the padding.
+	&if !@constant.valid(%items/len, %span, %index) { &ret(none) }
+	%target = mul i64 %index, %span
+	~empty: %Slice(&const %MerkleDigest) = zeroinitializer
+	&ret &try @constant.siblings(%items, ~empty, %width, %span, %target, %hash, %work, %path)
+}
+
+; Expand a page trace with the lower siblings for one global leaf index.
+; Even a short last page occupies its original span in the complete tree.
+define ?i64 @constant.within(%Slice(&const %MerkleDigest) %page, i64 %count, i64 %exponent, i64 %index,
+		%HashFn %hash, %Slice(i8) %work, %Slice(%MerkleDigest) %path) {
+	; Bound the power-of-two rounding as in page verification.
+	&if icmp ugt i64 %count, u0x8000000000000000 { &ret(none) }
+	; Require a real leaf before computing its containing page.
+	&if icmp uge i64 %index, %count { &ret(none) }
+	%span = @constant.span(@constant.width(%count), %exponent)
+	%offset = urem i64 %index, %span
+	%start = sub i64 %index, %offset
+	; Padding must remain implicit even for the final partial page.
+	&if icmp ne i64 %page/len, &(@constant.take(%count, %span, %start)) { &ret(none) }
+	~empty: %Slice(&const %Bytes) = zeroinitializer
+	&ret &try @constant.siblings(~empty, %page, %span, 1, %offset, %hash, %work, %path)
 }
 
 ; Match the real page size and exact trace length before rebuilding the root.
