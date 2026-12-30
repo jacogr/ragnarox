@@ -64,6 +64,7 @@ def exercise(fn, n, data):
     @ExternalJudge
     def sign(index, key_ptr, msg_ptr, length, dst):
         """Share the caller's guard across the two admitted sibling views."""
+        # Python exceptions cannot propagate safely through the native callback.
         try:
             key = c.string_at(key_ptr, 32)
             msg = c.string_at(msg_ptr, length)
@@ -77,6 +78,7 @@ def exercise(fn, n, data):
                 return False
             c.memmove(dst, signature, 64)
             return True
+        # Preserve unexpected failures separately from expected guard refusals.
         except Exception as error:
             errors.append(error)
             return False

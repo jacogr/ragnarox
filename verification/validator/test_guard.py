@@ -27,10 +27,12 @@ class GuardTest(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             pending = executor.submit(guard.sign, key, yes, provider)
+            # Keep the first request in flight until both concurrent checks finish.
             try:
                 self.assertTrue(started.wait(10))
                 self.assertIsNone(guard.sign(key, no, self.fail))
                 self.assertIsNone(guard.sign(key, yes, self.fail))
+            # An assertion failure must also unblock the provider before pool shutdown.
             finally:
                 release.set()
             signed = pending.result()

@@ -30,6 +30,8 @@ class PublicFixture(unittest.TestCase):
         self.assertEqual(ed25519(1, b"single", first=6), (keys[-32:], signatures[-64:]))
         self.assertEqual(ed25519(1, b"last", first=1022)[0], ed25519(1023, b"last")[0][-32:])
         # An empty range at the end is valid but must never wrap around.
+        self.assertEqual(ed25519(0, b"", first=1023), (b"", b""))
+        # A nonempty request must start within the validator set.
         for first in (-1, 1023, True, 0.0):
             with self.assertRaises(ValueError):
                 ed25519(1, b"", first=first)
