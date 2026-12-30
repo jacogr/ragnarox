@@ -46,3 +46,5 @@ See [Statistics](STATISTICS.md) for C(13) activity accounting.
 See [Preimages](PREIMAGES.md) for admission and integration.
 
 See [Assurances](ASSURANCES.md) for available reports and assignment expiry.
+
+See [Signed block transitions](TRANSITION.md) for prior state and ancestry.
