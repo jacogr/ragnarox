@@ -17,6 +17,9 @@
 &import <rx-assurance:column> { %CustodyRow, @column.target, @column.same, @column.start,
 	@column.audit, @column.row, @column.complete }
 
+&import <rx-assurance:retention> { %Obligation, %CustodyClock, @custody.advance, @custody.start,
+	@custody.attach, @custody.split, @custody.holds, @custody.audit, @custody.audited, @custody.row, @custody.release }
+
 ; Build one column from the last real validator of each population.
 define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %count) {
 	~input: [265 x i8] = zeroinitializer
@@ -125,6 +128,116 @@ define private i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v
 		~rows[%at] = xor i8 ~rows[%at], 1
 	}
 	&try @column.complete(~col)
+	~fork: [32 x i8] = zeroinitializer
+	~fork[31] = 1
+	%one = @slice.from<&const i8>(&addr(~fork[0]), 32)
+	%two = ~keys[%owner]/ed/bytes
+	%three = ~keys[0]/ed/bytes
+	~obligations: [2 x %Obligation]
+	~store = @custody.start(~col, &(@slice.from(&addr(~obligations[0]), 2)))
+	~clock: %CustodyClock = zeroinitializer
+	&try @custody.advance(~clock, 100)
+	; A partial delivery cannot establish custody even with available slots.
+	~store/column/received = false
+	&try !@custody.attach(~store, ~t, %one, ~clock)
+	~store/column/received = true
+	&try !@custody.attach(~store, ~other, %one, ~clock)
+	&try !@custody.holds(~store, ~t, %one, ~clock)
+	&try(none) @custody.audit(~store)
+	~late: %CustodyClock = zeroinitializer
+	&try @custody.advance(~late, -1)
+	&try !@custody.attach(~store, ~t, %one, ~late)
+	&try icmp eq i64 ~store/count, 0
+	&try @custody.attach(~store, ~t, %one, ~clock)
+	&try @custody.holds(~store, ~t, %one, ~clock)
+	&try !@custody.holds(~store, ~other, %one, ~clock)
+	&try !@custody.holds(~store, ~t, %two, ~clock)
+	&try @custody.advance(~clock, 200)
+	&try @custody.attach(~store, ~t, %one, ~clock)
+	&try icmp eq i64 ~store/until, 2419300
+	; A split needs both child slots before releasing the common parent.
+	~branches: [3 x %Obligation]
+	~forkedStore = @custody.start(~col, &(@slice.from(&addr(~branches[0]), 3)))
+	&try @custody.attach(~forkedStore, ~t, %one, ~clock)
+	&try @custody.advance(~clock, 201)
+	&try !@custody.split(~store, %one, %two, %three, ~clock)
+	&try @custody.holds(~store, ~t, %one, ~clock)
+	&try icmp eq i64 ~store/count, 1
+	&try icmp eq i64 ~store/until, 2419300
+	&try !@custody.split(~forkedStore, %one, %two, %two, ~clock)
+	&try @custody.split(~forkedStore, %one, %two, %three, ~clock)
+	&try icmp eq i64 ~forkedStore/until, 2419401
+	&try !@custody.holds(~forkedStore, ~t, %one, ~clock)
+	&try @custody.advance(~clock, 202)
+	&try @custody.attach(~forkedStore, ~t, %two, ~clock)
+	&try icmp eq i64 ~forkedStore/until, 2419401
+	&try @custody.audited(~forkedStore, %two)
+	; Late completion of the old head cannot release its remaining sibling.
+	&try @custody.audited(~forkedStore, %one)
+	&try @custody.audited(~forkedStore, %two)
+	@custody.release(~forkedStore, ~clock)
+	&try @custody.holds(~forkedStore, ~t, %three, ~clock)
+	&try icmp eq i64 ~forkedStore/open, 1
+	&try @custody.attach(~store, ~t, %two, ~clock)
+	&try icmp eq i64 ~store/until, 2419402
+	&try !@custody.attach(~store, ~t, %three, ~clock)
+	&try !@custody.audited(~store, %three)
+	&try @custody.audited(~store, %one)
+	&try @custody.audited(~store, %one)
+	&try !@custody.holds(~store, ~t, %one, ~clock)
+	&try @custody.holds(~store, ~t, %two, ~clock)
+	&try icmp eq i64 ~store/open, 1
+	&try @custody.advance(~clock, 2419401)
+	&try !@custody.advance(~clock, 100)
+	&try icmp eq i64 ~clock/last, 2419401
+	@custody.release(~store, ~clock)
+	; Recheck the retained data at request time, including after attachment.
+	%end = sub i64 ~dist/layout/auditBytes, 1
+	~audit[%end] = xor i8 ~audit[%end], 1
+	&try(none) @custody.audit(~store)
+	&try !@custody.holds(~store, ~t, %two, ~clock)
+	~audit[%end] = xor i8 ~audit[%end], 1
+	%live = &try(success) @custody.audit(~store)
+	&try icmp eq i64 %live/chunk/index, %owner
+	&try(none) @custody.row(~store, ~t/rows, ~clock)
+	; The entire page remains retrievable through the last second.
+	&if icmp ne i64 %count, 0 {
+		%lastByte = sub i64 ~dist/layout/segmentBytes, 1
+		~rows[%lastByte] = xor i8 ~rows[%lastByte], 1
+		&try(none) @custody.row(~store, 2, ~clock)
+		&try !@custody.holds(~store, ~t, %two, ~clock)
+		~rows[%lastByte] = xor i8 ~rows[%lastByte], 1
+		%served = &try(success) @custody.row(~store, 2, ~clock)
+		&try icmp eq i64 %served/chunk/index, %owner
+		; Finish the audits first on Tiny and expire the exports first on Full.
+		&if icmp eq i64 %v, 6 {
+			&try @custody.audited(~store, %two)
+			@custody.release(~store, ~clock)
+			&try(none) @custody.audit(~store)
+			%still = &try(success) @custody.row(~store, 0, ~clock)
+			&try icmp eq i64 %still/chunk/index, %owner
+		}
+	}
+	&try @custody.advance(~clock, 2419402)
+	&try(none) @custody.row(~store, 0, ~clock)
+	@custody.release(~store, ~clock)
+	&try icmp eq i64 ~store/column/rows/len, 0
+	; An empty column still holds its audit bytes after the nominal deadline.
+	&if icmp eq i64 %count, 0 {
+		&try @custody.holds(~store, ~t, %two, ~clock)
+	; Expired rows prevent a new claim even before the audit completes.
+	} &else {
+		&try !@custody.holds(~store, ~t, %two, ~clock)
+	}
+	; Export expiry cannot discharge an open audit.
+	&if icmp ne i64 ~store/open, 0 {
+		%pending = &try(success) @custody.audit(~store)
+		&try icmp eq i64 %pending/chunk/index, %owner
+		&try @custody.audited(~store, %two)
+		@custody.release(~store, ~clock)
+	}
+	&try(none) @custody.audit(~store)
+	&try !@custody.attach(~store, ~t, %one, ~clock)
 	%pos = sub i64 ~dist/layout/auditBytes, 1
 	~audit[%pos] = xor i8 ~audit[%pos], 1
 	&try !@column.complete(~col)
