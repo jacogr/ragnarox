@@ -1,0 +1,235 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-work:imports> { %VerifiedSegment, %SegmentKey }
+&import <rx-types:item> { %WorkItem }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-erasure:shards> { %IndexedChunk, @erasure.originals }
+&import <rx-work:proofs> { %SegmentEvidence }
+&import <rx-work:distribution> { %Distribution, %ShardPair, %AuditProof, %AuditShard, @distribution.audit }
+&import <rx-work:recovery> { %RecoverySpace }
+&import <rx-work:offline> { %OfflineSpace, %OfflineContext, @offline.produce, @offline.replay }
+
+%Buffers = &struct {
+	items: [2 x %WorkItem], keys: [1 x %SegmentKey], entries: [1 x %VerifiedSegment],
+	extrinsics: [1 x %Bytes], evidence: [1 x %SegmentEvidence], data: [1 x %Bytes],
+	pages: [2 x %Page], output: [36 x i8], args: [36 x i8], variable: [74 x i8],
+	guest: [1 x %Segment], exports: [1 x %Segment], padded: [4788 x i8],
+	audit: [14322 x i8], rows: [24552 x i8], views: [2 x %Bytes],
+	pairs: [1023 x %ShardPair], leaves: [1023 x %Bytes], report: [1024 x i8]
+}
+
+; Separate execution and distribution storage for each participant.
+define private void @space(&ref %OfflineSpace ~s, &ref %Buffers ~b) {
+	~s/bundle/items = @slice.from(&addr(~b/items[0]), 2)
+	~s/bundle/keys = @slice.from(&addr(~b/keys[0]), 1)
+	~s/bundle/verified = @slice.from(&addr(~b/entries[0]), 1)
+	~s/bundle/extrinsics = @slice.from(&addr(~b/extrinsics[0]), 1)
+	~s/bundle/evidence = @slice.from(&addr(~b/evidence[0]), 1)
+	~s/work/keys = @slice.from(&addr(~b/keys[0]), 1)
+	~s/work/data = @slice.from(&addr(~b/data[0]), 1)
+	~s/work/auth/pages = @slice.from(&addr(~b/pages[0]), 2)
+	~s/work/auth/output = @slice.from(&addr(~b/output[0]), 36)
+	~s/work/refine/args = @slice.from(&addr(~b/args[0]), 36)
+	~s/work/refine/segments = @slice.from(&addr(~b/guest[0]), 1)
+	~s/outputs/variable = @slice.from(&addr(~b/variable[0]), 74)
+	~s/outputs/segments = @slice.from(&addr(~b/exports[0]), 1)
+	~s/distribution/padded = @slice.from(&addr(~b/padded[0]), 4788)
+	~s/distribution/audit = @slice.from(&addr(~b/audit[0]), 14322)
+	~s/distribution/segments = @slice.from(&addr(~b/rows[0]), 24552)
+	~s/distribution/views = @slice.from(&addr(~b/views[0]), 2)
+	~s/distribution/pairs = @slice.from(&addr(~b/pairs[0]), 1023)
+	~s/distribution/leaves = @slice.from(&addr(~b/leaves[0]), 1023)
+	~s/report = @slice.from(&addr(~b/report[0]), 1024)
+	~s/work/refine/pages = ~s/work/auth/pages
+	~s/work/refine/output = ~s/work/auth/output
+	&ret
+}
+
+; Capture a transport field without retaining any borrowed producer bytes.
+define private ?%Bytes @capture(&ref %Writer ~w, %Bytes %src) {
+	%start = ~w/pos
+	; Bound the entire field before deriving its destination.
+	&if !@bytes.write.fixed(~w, %src/len, %src) { &ret(none) }
+	&ret @slice.from<&const i8>(&addr(~w/bytes/data[%start]), %src/len)
+}
+
+&test "independent replay recovers two work items from parity shards and rejects mutations" {
+	; The guest returns its argument interval unchanged.
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	~wire: [392 x i8] = zeroinitializer
+	~wire[168] = 1
+	~wire[207] = 2
+	; First item imports tagged segment 0. The second has one extrinsic.
+	~wire[244] = 22
+	~wire[263] = 1
+	~wire[297] = 128
+	~lookup: [64 x i8] = zeroinitializer
+	; Independent BLAKE2b-256 of the leaf prefix and one zero segment.
+	~root: %Bytes = &s"\6a\14\fc\52\0e\43\0c\55\de\98\31\61\52\0c\af\8a\9c\57\95\7b\d3\a9\3a\cb\bc\ca\2d\03\a8\5e\42\bd"
+	~wire[355] = 1
+	~wire[388] = 3
+	~digest: [32 x i8]
+	@blake2b.256(~code, ~digest)
+	~external: [1 x %Bytes]
+	~external[0] = &s"abc"
+	~hashBytes: [32 x i8]
+	@blake2b.256(~external[0], ~hashBytes)
+	~i: i64 = 0
+	; Install the authorizer and first guest, segment root and extrinsic hash.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 4)] = ~digest[~i]
+		~wire[&(add i64 ~i, 212)] = ~digest[~i]
+		~lookup[&(add i64 ~i, 32)] = ~root/data[~i]
+		~wire[&(add i64 ~i, 264)] = ~digest[~i]
+		~lookup[~i] = ~digest[~i]
+		~wire[&(add i64 ~i, 356)] = ~hashBytes[~i]
+		~i = add i64 ~i, 1
+	}
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~id: %ServiceId = zeroinitializer
+	~prior: [4 x %StateEntry]
+	&try @state.preimage(~id, ~hash, ~code, ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0]/value = 1
+	~history: [5 x i8]
+	&try @state.request(~id, ~hash, &(trunc i64 ~code/len to i32), ~times, @slice.from(&addr(~history[0]), 5), ~prior[1])
+	; Export the arguments, store the returned index at RW base, return that byte.
+	~exporter: %Bytes = &s"\00\00\00\00\00\00\00\01\00\00\00\00\17\00\00\00\00\00\11\0A\08\3B\07\00\00\02\33\07\00\00\02\33\08\01\32\00\85\90\00"
+	~second: [32 x i8]
+	@blake2b.256(~exporter, ~second)
+	~other: %Hash
+	~other/bytes = @slice.from<&const i8>(&addr(~second[0]), 32)
+	~later: [5 x i8]
+	&try @state.preimage(~id, ~other, ~exporter, ~prior[2])
+	&try @state.request(~id, ~other, &(trunc i64 ~exporter/len to i32), ~times, @slice.from(&addr(~later[0]), 5), ~prior[3])
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 4), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~view, ~id, ~a)
+	~wire[335] = 136
+	~wire[336] = 19
+	~wire[351] = 1
+	~i = 0
+	; Refine item one with the exporting guest.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 303)] = ~second[~i]
+		~i = add i64 ~i, 1
+	}
+	~ctx: %OfflineContext = zeroinitializer
+	~ctx/core/value = 1
+	~ctx/config = @config.tiny()
+	~ctx/validators = 6
+	; Run the full validator set separately on master.
+	&cfg(define = "work_full") {
+		~ctx/config = @config.full()
+		~ctx/validators = 1023
+	}
+	%d = &try @erasure.originals(~ctx/validators)
+	~ctx/lookup = @slice.from<&const i8>(&addr(~lookup[0]), 64)
+	~field: %ErasureField
+	@erasure.init(~field)
+	~producer: %OfflineSpace = zeroinitializer
+	~client: %OfflineSpace = zeroinitializer
+	~aBuffers: %Buffers
+	~bBuffers: %Buffers
+	@space(~producer, ~aBuffers)
+	@space(~client, ~bBuffers)
+	~payload: [4104 x i8] = zeroinitializer
+	~evidence: [1 x %SegmentEvidence] = zeroinitializer
+	~evidence[0]/data = @slice.from<&const i8>(&addr(~payload[0]), 4104)
+	~bundle: [4788 x i8]
+	%package = @slice.from<&const i8>(&addr(~wire[0]), 392)
+	%xt = @slice.from<&const %Bytes>(&addr(~external[0]), 1)
+	%proofs = @slice.from<&const %SegmentEvidence>(&addr(~evidence[0]), 1)
+	%dst = @slice.from(&addr(~bundle[0]), 4788)
+	~recovery: %RecoverySpace
+	~chunks: [342 x %IndexedChunk]
+	~padded: [4788 x i8]
+	~recovery/chunks = @slice.from(&addr(~chunks[0]), %d)
+	~recovery/padded = @slice.from(&addr(~padded[0]), 4788)
+	~path: %AuditProof
+	~nodes: [3420 x %Bytes]
+	~transport: [196608 x i8]
+	~shards: [342 x %AuditShard]
+	~round: i64 = 0
+	; Repeat with an out-of-gas first item and a successful second item.
+	&while icmp ult i64 ~round, 2 {
+		%made = &try @offline.produce(~ctx, ~field, ~view, %package, %xt, %proofs, %dst, ~producer)
+		~distribution: %Distribution = %made/distribution
+		~w: %Writer = @writer.from(&(@slice.from(&addr(~transport[0]), 196608)))
+		%received = &try @capture(~w, %made/wire)
+		~i = 0
+		; Send only parity columns and their commitment paths.
+		&while icmp ult i64 ~i, %d {
+			%column = &try @distribution.audit(~distribution, &(add i64 ~i, %d), ~path)
+			~shards[~i]/chunk/index = %column/chunk/index
+			~shards[~i]/chunk/data = &try @capture(~w, %column/chunk/data)
+			~shards[~i]/segments = &try @capture(~w, %column/segments)
+			%base = mul i64 ~i, 10
+			~j: i64 = 0
+			; Copy raw siblings as well as internal digests before reusing path.
+			&while icmp ult i64 ~j, %column/path/len {
+				~nodes[&(add i64 %base, ~j)] = &try @capture(~w, %column/path/data[~j])
+				~j = add i64 ~j, 1
+			}
+			~shards[~i]/path = @slice.from<&const %Bytes>(&addr(~nodes[%base]), ~j)
+			~i = add i64 ~i, 1
+		}
+		; Destroy all producer scratch, proofs and the original bundle.
+		%end = getelementptr %Buffers, ptr null, i64 1
+		%size = ptrtoint ptr %end to i64
+		call void @llvm.memset.p0.i64(ptr &addr(~aBuffers), i8 0, i64 %size, i1 false)
+		~producer = zeroinitializer
+		~path = zeroinitializer
+		call void @llvm.memset.p0.i64(ptr &addr(~bundle[0]), i8 0, i64 4788, i1 false)
+		%columns = @slice.from<&const %AuditShard>(&addr(~shards[0]), %d)
+		&try @offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		&try icmp eq i8 ~client/outputs/digests[0]/result/tag, &(trunc i64 ~round to i8)
+		&try icmp eq i8 ~client/outputs/digests[1]/result/tag, 0
+		&try icmp eq i64 ~client/outputs/exported, 1
+		; The recovered package still requires the correct historical service state.
+		~empty: %Services = zeroinitializer
+		&try !@offline.replay(~ctx, ~field, ~empty, %received, %columns, ~recovery, ~client)
+		; Reject a different assignment and any trailing report byte.
+		~ctx/core/value = 0
+		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		~ctx/core/value = 1
+		%extended = @slice.from<&const i8>(%received/data, &(add i64 %received/len, 1))
+		&try !@offline.replay(~ctx, ~field, ~view, %extended, %columns, ~recovery, ~client)
+		; A changed digest statistic remains structurally valid but must fail comparison.
+		~last: i64 = sub i64 %received/len, 2
+		~transport[~last] = xor i8 ~transport[~last], 1
+		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		~transport[~last] = xor i8 ~transport[~last], 1
+		; Corrupt the first byte of the first chunk without changing its index.
+		~transport[%received/len] = xor i8 ~transport[%received/len], 1
+		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		~transport[%received/len] = xor i8 ~transport[%received/len], 1
+		&try @offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		~shards[0]/chunk/index = add i64 %d, 1
+		&try !@offline.replay(~ctx, ~field, ~view, %received, %columns, ~recovery, ~client)
+		@space(~producer, ~aBuffers)
+		~wire[244] = 21
+		~round = add i64 ~round, 1
+	}
+	; Refuse a segment that no longer matches the imported root.
+	~payload[0] = 1
+	&try(none) @offline.produce(~ctx, ~field, ~view, %package, %xt, %proofs, %dst, ~producer)
+}

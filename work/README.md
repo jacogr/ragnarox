@@ -72,3 +72,49 @@ The authorizer hash streams the code hash and configuration directly.
 The returned bytes borrow this buffer. Discard its contents on failure.
 
 See [work-package availability](AVAILABILITY.md) for distribution and commitments.
+
+## Producing and replaying reports offline
+
+Use `<rx-work:offline>` with a historical service view and an erasure field
+initialized by `@erasure.init`. Supply the profile, expected core, validator
+count and independently established lookup in `%OfflineContext`. The caller
+selects the state appropriate to the package's lookup anchor and verifies
+the correspondence between package hashes and segment roots.
+
+1. Call `@offline.produce` with canonical package bytes, flattened extrinsics,
+   segment evidence, a writable bundle buffer and a fresh `%OfflineSpace`.
+   The returned `wire` holds the canonical report. Its `distribution` serves
+   authenticated columns through `@distribution.audit`.
+2. Transfer the report and exactly `@erasure.originals(validators)` distinct
+   audit shards. Preserve each index, chunk, segment commitment and ordered
+   proof path including raw siblings. The producer's views borrow storage,
+   so copy the bytes before reusing that storage.
+3. Give `@offline.replay` the expected context, initialized field, historical
+   state, received report and shards, recovery storage and a separate
+   `%OfflineSpace`. It authenticates and recovers the bundle, verifies the
+   manifests and proofs, executes both guest stages, rebuilds availability
+   and compares every report byte. No producer execution data is required.
+
+Size the bundle, guest and output buffers as described above and the
+distribution and recovery buffers using [the layout](AVAILABILITY.md).
+Keep the received bytes, recovery buffer, execution storage and rebuilt
+report disjoint. A short workspace also causes failure. Discard partial
+outputs and retry with sufficient capacity before drawing conclusions
+about the received data.
+
+The [offline test](../tests/work/offline.xlls) runs two items with a tagged
+import, an extrinsic and an export. It repeats with the first guest out
+of gas, erases the producer workspace and uses parity shards alone.
+After setup, run Tiny (3 of 6 validators) from the repository root.
+
+```sh
+tools/native-xllc test tests/work/offline.xlls -O0
+tools/native-xllc test tests/work/offline.xlls -O3
+```
+
+On master, run Full (342 of 1023 validators) separately.
+
+```sh
+tools/native-xllc test tests/work/offline.xlls -Dwork_full -O0
+tools/native-xllc test tests/work/offline.xlls -Dwork_full -O3
+```
