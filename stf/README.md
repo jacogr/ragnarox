@@ -16,6 +16,8 @@ Repeat with `-O3`. The repository checks run both levels.
 See [Service accounts](ACCOUNTS.md) for footprint and funding and
 [Reports](REPORTS.md) for guarantor assignments.
 
+See [Accumulation](ACCUMULATION.md) for report eligibility and ready queues.
+
 ## Authorization
 
 Call `@authorization.apply(config, slot, prior, queues, guarantees, slots, storage)`

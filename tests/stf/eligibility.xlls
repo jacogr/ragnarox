@@ -1,0 +1,123 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:statework> { %Ready, %ReadySlot }
+&import <rx-stf:queue> { %QueueState, %QueueSpace, @queue.plan }
+
+&test "immediate prefix precedes all cyclic waves including newly satisfied dependencies" {
+	~keys: [10 x [32 x i8]] = zeroinitializer
+	~reports: [10 x %WorkReport] = zeroinitializer
+	~i: i64 = 0
+	; Use the first byte as the report identity and as the hash ordering.
+	&while icmp ult i64 ~i, 10 {
+		~keys[~i][0] = trunc i64 ~i to i8
+		~reports[~i]/availability/package/bytes = @slice.from<&const i8>(&addr(~keys[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	~rows: [12 x %ReadySlot] = zeroinitializer
+	~sets: [12 x %Bytes] = zeroinitializer
+	~old: [6 x %Ready] = zeroinitializer
+	~prior: %QueueState
+	~prior/ready = @slice.from(&addr(~rows[0]), 12)
+	~prior/history = @slice.from(&addr(~sets[0]), 12)
+	~sets[0] = ~reports[9]/availability/package/bytes
+	; Start at row 10. Report 2 must wait until the entire first wave ends.
+	~rows[10] = @slice.from(&addr(~old[0]), 2)
+	~old[0]/report = ~reports[1]
+	~old[0]/dependencies = ~reports[0]/availability/package/bytes
+	~old[1]/report = ~reports[2]
+	~old[1]/dependencies = ~reports[1]/availability/package/bytes
+	~rows[1] = @slice.from(&addr(~old[2]), 4)
+	~old[2]/report = ~reports[3]
+	; Reports 4 and 5 form an unresolved cycle.
+	~old[3]/report = ~reports[4]
+	~old[3]/dependencies = ~reports[5]/availability/package/bytes
+	~old[4]/report = ~reports[5]
+	~old[4]/dependencies = ~reports[4]/availability/package/bytes
+	; An immediate package masks its older queue entry.
+	~old[5]/report = ~reports[0]
+	~fresh: [4 x %WorkReport]
+	~fresh[0] = ~reports[6]
+	~fresh[0]/context/prerequisites = ~reports[9]/availability/package/bytes
+	~fresh[1] = ~reports[0]
+	~fresh[2] = ~reports[7]
+	~fresh[2]/context/prerequisites = ~reports[2]/availability/package/bytes
+	~pairs: [128 x i8] = zeroinitializer
+	~pairs[0] = 1
+	~pairs[64] = 2
+	~fresh[2]/lookup = @slice.from<&const i8>(&addr(~pairs[0]), 128)
+	~fresh[3] = ~reports[9]
+	~fresh[3]/context/prerequisites = ~reports[8]/availability/package/bytes
+	%incoming = @slice.from(&addr(~fresh[0]), 4)
+	~slot: %TimeSlot = zeroinitializer
+	~slot/value = 22
+	~out: [6 x %WorkReport]
+	~queued: [2 x %Ready]
+	~deps: [64 x i8]
+	~counts: [8 x i64]
+	~space: %QueueSpace
+	~space/reports = @slice.from(&addr(~out[0]), 6)
+	~space/queued = @slice.from(&addr(~queued[0]), 2)
+	~space/dependencies = @slice.from(&addr(~deps[0]), 64)
+	~space/missing = @slice.from(&addr(~counts[0]), 8)
+	%plan = &try @queue.plan(@config.tiny(), ~slot, ~prior, %incoming, ~space)
+	&try icmp eq i64 %plan/eligible/len, 6
+	&try icmp eq i8 ~out[0]/availability/package/bytes/data[0], 0
+	&try icmp eq i8 ~out[1]/availability/package/bytes/data[0], 1
+	&try icmp eq i8 ~out[2]/availability/package/bytes/data[0], 3
+	&try icmp eq i8 ~out[3]/availability/package/bytes/data[0], 6
+	&try icmp eq i8 ~out[4]/availability/package/bytes/data[0], 2
+	&try icmp eq i8 ~out[5]/availability/package/bytes/data[0], 7
+	&try icmp eq i64 %plan/queued/len, 2
+	&try icmp eq i64 ~queued[0]/dependencies/len, 0
+	&try icmp eq i64 ~queued[1]/dependencies/len, 64
+	&try icmp eq i8 ~deps[0], 1
+	&try icmp eq i8 ~deps[32], 2
+	&try icmp eq i64 ~old[0]/dependencies/len, 32
+	~space/reports/len = 5
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, %incoming, ~space)
+	~space/reports/len = 6
+	~space/missing/len = 7
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, %incoming, ~space)
+	~space/missing/len = 8
+	~space/dependencies/len = 63
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, %incoming, ~space)
+}
+
+&test "empty waves need no workspace and malformed state cannot satisfy a report" {
+	~slot: %TimeSlot = zeroinitializer
+	~space: %QueueSpace = zeroinitializer
+	~rows: [12 x %ReadySlot] = zeroinitializer
+	~sets: [12 x %Bytes] = zeroinitializer
+	~prior: %QueueState
+	~prior/ready = @slice.from(&addr(~rows[0]), 12)
+	~prior/history = @slice.from(&addr(~sets[0]), 12)
+	%empty = &try @queue.plan(@config.tiny(), ~slot, ~prior, ~space/reports, ~space)
+	&try icmp eq i64 %empty/eligible/len, 0
+	&try icmp eq i64 %empty/queued/len, 0
+	~prior/ready/len = 11
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, ~space/reports, ~space)
+	~prior/ready/len = 12
+	~prior/history/len = 11
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, ~space/reports, ~space)
+	~prior/history/len = 12
+	~sets[11] = &s"partial"
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, ~space/reports, ~space)
+	~sets[11] = zeroinitializer
+	~pending: %Ready = zeroinitializer
+	~pending/report/availability/package/bytes = &s"01234567890123456789012345678901"
+	~rows[0] = @slice.from(&addr(~pending), 1)
+	~out: %WorkReport
+	~count: i64 = 0
+	~space/missing = @slice.from(&addr(~count), 1)
+	~space/reports = @slice.from(&addr(~out), 1)
+	%none = @slice.from(&addr(~out), 0)
+	%plan = &try @queue.plan(@config.tiny(), ~slot, ~prior, %none, ~space)
+	&try icmp eq i64 %plan/eligible/len, 1
+	~pending/dependencies = &s"partial"
+	&try(none) @queue.plan(@config.tiny(), ~slot, ~prior, %none, ~space)
+}

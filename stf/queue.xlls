@@ -1,0 +1,247 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, History and Queuing.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:config> { %Config }
+&import <rx-types:context> { @hash.less, @hashes.ordered, @pairs.ordered }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:statework> { %Ready, %ReadySlot }
+
+%QueueState = &struct { ready: %Slice(%ReadySlot), history: %Slice(%Bytes) }
+%QueuePlan = &struct { eligible: %Slice(%WorkReport), queued: %ReadySlot, slot: %TimeSlot }
+%QueueSpace = &struct { reports: %Slice(%WorkReport), queued: %ReadySlot, dependencies: %Slice(i8), missing: %Slice(i64) }
+
+; Search a canonical packed hash set without materializing its members.
+define private i1 @contains(%Bytes %set, %Hash %key) {
+	~lo: i64 = 0
+	~hi: i64 = udiv i64 %set/len, 32
+	; Each probe discards at least one whole hash.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = lshr i64 &(add i64 ~lo, ~hi), 1
+		%at = mul i64 %mid, 32
+		~other: %Hash
+		~other/bytes = @slice.from<&const i8>(&addr(%set/data[%at]), 32)
+		; Equality decides membership before narrowing the interval.
+		&if @str.equal(~other/bytes, %key/bytes) { &ret true }
+		; A lesser midpoint excludes the entire lower half.
+		&if @hash.less(~other, %key) {
+			~lo = add i64 %mid, 1
+		; Otherwise only strictly earlier entries can match.
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret false
+}
+
+; History is a sequence of sets with no ordering across slots.
+define private i1 @known(%Slice(%Bytes) %history, %Hash %key) {
+	~i: i64 = 0
+	; Any single hit suffices for the union.
+	&while icmp ult i64 ~i, %history/len {
+		; Retain the oldest set through this block's eligibility decision.
+		&if @contains(%history/data[~i], %key) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; D and E. Merge the sorted prerequisites with the lookup keys, discarding
+; segment roots, repeated keys and already accumulated dependencies.
+define private ?%Bytes @dependencies(%Slice(%Bytes) %history, %Bytes %left, %Bytes %pairs, &ref %Writer ~out) {
+	%start = ~out/pos
+	~i: i64 = 0
+	~j: i64 = 0
+	; Both input extents and their order were checked by the partition.
+	&while or i1 &(icmp ult i64 ~i, %left/len), &(icmp ult i64 ~j, %pairs/len) {
+		~key: %Hash
+		; When the prerequisites run out only lookup keys remain.
+		&if icmp eq i64 ~i, %left/len {
+			~key/bytes = @slice.from<&const i8>(&addr(%pairs/data[~j]), 32)
+			~j = add i64 ~j, 64
+		; Otherwise start with the next prerequisite.
+		} &else {
+			~key/bytes = @slice.from<&const i8>(&addr(%left/data[~i]), 32)
+			~i = add i64 ~i, 32
+			; A lookup key can precede or duplicate this prerequisite.
+			&if icmp ult i64 ~j, %pairs/len {
+				~other: %Hash
+				~other/bytes = @slice.from<&const i8>(&addr(%pairs/data[~j]), 32)
+				; Keep the prerequisite pending when the lookup key comes first.
+				&if @hash.less(~other, ~key) {
+					~i = sub i64 ~i, 32
+					~key = ~other
+					~j = add i64 ~j, 64
+				; Consume a shared key only once.
+				} &else {
+					; Equal keys advance both inputs.
+					&if @str.equal(~key/bytes, ~other/bytes) { ~j = add i64 ~j, 64 }
+				}
+			}
+		}
+		; Filter before writing so fulfilled dependencies need no storage.
+		&if !@known(%history, ~key) {
+			; Capacity failure cannot truncate the dependency set.
+			&if !@bytes.write.fixed(~out, 32, ~key/bytes) { &ret(none) }
+		}
+	}
+	%len = sub i64 ~out/pos, %start
+	%bytes = @slice.from<&const i8>(~out/bytes/data, ~out/pos)
+	&ret &try @slice.sub(%bytes, %start, %len)
+}
+
+; Immediate reports retain input order. Even a fully satisfied queued
+; report must wait behind the old queues in the first eligible wave.
+define private i1 @partition(%Slice(%WorkReport) %incoming, %Slice(%Bytes) %history,
+		%QueueSpace %space, &ref %QueuePlan ~plan) {
+	~w: %Writer = @writer.from(%space/dependencies)
+	~i: i64 = 0
+	; Classify using original dependency fields before trimming history.
+	&while icmp ult i64 ~i, %incoming/len {
+		%r = %incoming/data[~i]
+		%left = %r/context/prerequisites
+		%pairs = %r/lookup
+		&try icmp eq i64 %r/availability/package/bytes/len, 32
+		&try @hashes.ordered(%left)
+		&try @pairs.ordered(%pairs)
+		%size = add i64 &(udiv i64 %left/len, 32), &(udiv i64 %pairs/len, 64)
+		&try icmp ule i64 %size, 8
+		; Immediate reports form the first fixed prefix.
+		&if icmp eq i64 %size, 0 {
+			&try icmp ult i64 ~plan/eligible/len, %space/reports/len
+			~plan/eligible/data[~plan/eligible/len] = %r
+			~plan/eligible/len = add i64 ~plan/eligible/len, 1
+		; A dependent report already in history is removed by E.
+		} &else {
+			; Retain only packages still waiting to accumulate.
+			&if !@known(%history, %r/availability/package) {
+				&try icmp ult i64 ~plan/queued/len, %space/queued/len
+				%deps = &try(success) @dependencies(%history, %left, %pairs, ~w)
+				~plan/queued/data[~plan/queued/len]/report = %r
+				~plan/queued/data[~plan/queued/len]/dependencies = %deps
+				~plan/queued/len = add i64 ~plan/queued/len, 1
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Each wave contributes a set of package hashes, even for repeated inputs.
+define private i1 @released(%Slice(%WorkReport) %wave, %Bytes %key) {
+	~i: i64 = 0
+	; An exact package match removes a dependency once.
+	&while icmp ult i64 ~i, %wave/len {
+		; Compare package hashes, never the segment roots.
+		&if @str.equal(%wave/data[~i]/availability/package/bytes, %key) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; E followed by one level of Q. A sentinel of -1 means the report
+; was already emitted or removed. Each other counter tracks unmet keys.
+define private i1 @wave(%QueueState %prior, %QueueSpace %space, i64 %start,
+		%Slice(%WorkReport) %previous, i1 %first, &ref %QueuePlan ~plan) {
+	~row: i64 = %start
+	~index: i64 = 0
+	~n: i64 = 0
+	; The new deferred row comes after one full cyclic pass of the old rows.
+	&while icmp ule i64 ~n, %prior/ready/len {
+		~entries: %ReadySlot = ~plan/queued
+		; Earlier iterations visit prior rows beginning at slot mod epoch.
+		&if icmp ult i64 ~n, %prior/ready/len {
+			~entries = %prior/ready/data[~row]
+			~row = urem i64 &(add i64 ~row, 1), %prior/ready/len
+		}
+		~j: i64 = 0
+		; Stable row order decides order within every release wave.
+		&while icmp ult i64 ~j, ~entries/len {
+			&try icmp ult i64 ~index, %space/missing/len
+			%entry = ~entries/data[~j]
+			%key = %entry/report/availability/package/bytes
+			%deps = %entry/dependencies
+			; Validate once before computing initial counters.
+			&if %first {
+				&try icmp eq i64 %key/len, 32
+				&try @hashes.ordered(%deps)
+				%space/missing/data[~index] = udiv i64 %deps/len, 32
+			}
+			~left: i64 = %space/missing/data[~index]
+			; Only active entries can be removed or newly satisfied.
+			&if icmp ne i64 ~left, -1 {
+				; E removes the whole report when its package was emitted.
+				&if @released(%previous, %key) {
+					~left = -1
+				; Each dependency appears in at most one preceding wave.
+				} &else {
+					~pos: i64 = 0
+					; Reduce the outstanding count without mutating retained bytes.
+					&while icmp ult i64 ~pos, %deps/len {
+						%dep = @slice.from<&const i8>(&addr(%deps/data[~pos]), 32)
+						; Only the completed wave may unlock another report.
+						&if @released(%previous, %dep) { ~left = sub i64 ~left, 1 }
+						~pos = add i64 ~pos, 32
+					}
+					; Publish this level after the fixed preceding prefix.
+					&if icmp eq i64 ~left, 0 {
+						&try icmp ult i64 ~plan/eligible/len, %space/reports/len
+						~plan/eligible/data[~plan/eligible/len] = %entry/report
+						~plan/eligible/len = add i64 ~plan/eligible/len, 1
+						~left = -1
+					}
+				}
+				%space/missing/data[~index] = ~left
+			}
+			~index = add i64 ~index, 1
+			~j = add i64 ~j, 1
+		}
+		~n = add i64 ~n, 1
+	}
+	&ret true
+}
+
+; Keep eligibility independent of the number later admitted by the gas budget.
+define ?%QueuePlan @queue.plan(%Config %cfg, %TimeSlot %slot, %QueueState %prior,
+		%Slice(%WorkReport) %incoming, %QueueSpace %space) {
+	%epoch = zext i32 %cfg/epoch to i64
+	; The epoch determines both the cyclic start and the history width.
+	&if icmp eq i64 %epoch, 0 { &ret(none) }
+	; Require every prior queue row, including empty ones.
+	&if icmp ne i64 %prior/ready/len, %epoch { &ret(none) }
+	; The history may not be shortened by skipped slots.
+	&if icmp ne i64 %prior/history/len, %epoch { &ret(none) }
+	~i: i64 = 0
+	; Binary search requires strict order in each history set.
+	&while icmp ult i64 ~i, %epoch {
+		; Malformed history cannot establish a dependency.
+		&if !@hashes.ordered(%prior/history/data[~i]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~plan: %QueuePlan = zeroinitializer
+	~plan/slot = %slot
+	~plan/eligible/data = %space/reports/data
+	~plan/queued/data = %space/queued/data
+	; Materialize the immediate prefix and the history-trimmed new queue.
+	&if !@partition(%incoming, %prior/history, %space, ~plan) { &ret(none) }
+	%start = urem i64 &(zext i32 %slot/value to i64), %epoch
+	~begin: i64 = 0
+	~first: i1 = true
+	; A productive wave strictly reduces the number of active reports.
+	&while true {
+		%end = ~plan/eligible/len
+		%previous = &try @slice.sub(~plan/eligible, ~begin, &(sub i64 %end, ~begin))
+		; A failed pass cannot return a truncated plan.
+		&if !@wave(%prior, %space, %start, %previous, ~first, ~plan) { &ret(none) }
+		; Cycles and unknown dependencies remain deferred when progress stops.
+		&if icmp eq i64 ~plan/eligible/len, %end { &break }
+		~first = false
+		~begin = %end
+	}
+	&ret ~plan
+}
