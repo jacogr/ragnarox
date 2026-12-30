@@ -11,10 +11,11 @@ _PROVIDER = r"""
 const { createPrivateKey, createPublicKey, sign } = require("node:crypto");
 const message = require("node:fs").readFileSync(0);
 const count = Number(process.argv[1]);
+const first = Number(process.argv[2]);
 const keys = [];
 const signatures = [];
 // Follow the Tiny and Full index convention in verification/audit.
-for (let i = 0; i < count; ++i) {
+for (let i = first; i < first + count; ++i) {
     const seed = Buffer.alloc(32, i + 1);
     // Preserve the six Tiny keys and extend the set without wrapping a byte.
     if (i >= 6) {
@@ -34,13 +35,13 @@ process.stdout.write(Buffer.concat([...keys, ...signatures]));
 """
 
 
-def ed25519(count, message):
-    """Return packed 32-byte public keys and 64-byte signatures in index order."""
+def ed25519(count, message, *, first=0):
+    """Return packed 32-byte public keys and 64-byte signatures starting at first."""
     # Permit prefixes for single-signer and threshold fixtures.
-    if type(count) is not int or not 0 <= count <= 1023:
+    if type(first) is not int or type(count) is not int or not 0 <= first <= first + count <= 1023:
         raise ValueError("expected 0 to 1023 public fixture keys")
     data = subprocess.run(
-        ["node", "-e", _PROVIDER, str(count)], input=message, stdout=subprocess.PIPE, check=True
+        ["node", "-e", _PROVIDER, str(count), str(first)], input=message, stdout=subprocess.PIPE, check=True
     ).stdout
     # Reject truncated output before exposing either span.
     if len(data) != count * 96:
