@@ -1,0 +1,137 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-pvm:calls> {
+	&HostCode::NONE, &HostCode::WHAT, &HostCode::OOB, &HostCode::WHO, &HostCode::FULL,
+	&HostCode::CORE, &HostCode::CASH, &HostCode::LOW, &HostCode::HUH, &HostCode::OK,
+	&InnerCode::HALT, &InnerCode::PANIC, &InnerCode::FAULT, &InnerCode::HOST, &InnerCode::OOG,
+	%Environment, &Environment::IsAuthorized, &Environment::Refine, &Environment::Accumulate,
+	@calls.common, @calls.charge, @calls.memory
+}
+&import <rx-pvm:interpreter> { %Prepared, @prepared.init }
+&import <rx-pvm:host> { %Reply, @host.run, @host.prepared, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:machine> { %Machine, @machine.init, &Reason::Halt, &Reason::OutOfGas }
+&import <rx-pvm:memory> { %Memory }
+&import <rx-pvm:program> { @program.validate }
+
+&test "Appendix B host and inner result words use separate numbering" {
+	&try icmp eq i64 &HostCode::NONE, -1
+	&try icmp eq i64 &HostCode::WHAT, -2
+	&try icmp eq i64 &HostCode::OOB, -3
+	&try icmp eq i64 &HostCode::WHO, -4
+	&try icmp eq i64 &HostCode::FULL, -5
+	&try icmp eq i64 &HostCode::CORE, -6
+	&try icmp eq i64 &HostCode::CASH, -7
+	&try icmp eq i64 &HostCode::LOW, -8
+	&try icmp eq i64 &HostCode::HUH, -9
+	&try icmp eq i64 &HostCode::OK, 0
+	&try icmp eq i64 &InnerCode::HALT, 0
+	&try icmp eq i64 &InnerCode::PANIC, 1
+	&try icmp eq i64 &InnerCode::FAULT, 2
+	&try icmp eq i64 &InnerCode::HOST, 3
+	&try icmp eq i64 &InnerCode::OOG, 4
+}
+
+&test "charge rounds each memory term before summing and never wraps" {
+	&try icmp eq i128 &(@calls.memory(248, 0)), 0
+	&try icmp eq i128 &(@calls.memory(248, 1)), 1
+	&try icmp eq i128 &(@calls.memory(248, 1024)), 248
+	&try icmp eq i128 &(@calls.memory(248, 1025)), 249
+	~gas: i64 = -1
+	&try !@calls.charge(~gas, @calls.memory(3358, -1))
+	&try icmp eq i64 ~gas, 0
+	&try @calls.charge(~gas, 0)
+}
+
+; Distinguish delegation from a terminal or continuing unknown-call reply.
+define private i1 @route(%Environment %env, i64 %n, i1 %known) {
+	~gas: i64 = 1000
+	~regs: [13 x i64] = zeroinitializer
+	~regs[7] = 123
+	; Only unknown calls here may charge or overwrite r7.
+	&if %reply = @calls.common(%env, %n, ~gas, ~regs) {
+		&try !%known
+		&try icmp eq i8 %reply, &Reply::Continue
+		&try icmp eq i64 ~gas, 0
+		&ret icmp eq i64 ~regs[7], -2
+	}
+	&try %known
+	&try icmp eq i64 ~gas, 1000
+	&ret icmp eq i64 ~regs[7], 123
+}
+
+&test "invocation-specific dispatch uses the full call identifier" {
+	~n: i64 = 1
+	; Exhaust every defined non-gas identifier and the next unused one.
+	&while icmp ule i64 ~n, 30 {
+		%general = icmp ule i64 ~n, 2
+		%inner = and i1 &(icmp uge i64 ~n, 7), &(icmp ule i64 ~n, 15)
+		&try @route(&Environment::IsAuthorized, ~n, %general)
+		&try @route(&Environment::Refine, ~n, &(or i1 %general, %inner))
+		&try @route(&Environment::Accumulate, ~n, &(and i1 &(xor i1 %inner, true), &(icmp ne i64 ~n, 30)))
+		~n = add i64 ~n, 1
+	}
+	&try @route(&Environment::Accumulate, 4294967296, false)
+	&try @route(&Environment::Refine, -1, false)
+}
+
+&test "unpaid gas preserves r7 but an unpaid unknown call writes WHAT" {
+	~regs: [13 x i64] = zeroinitializer
+	~regs[7] = 81
+	~gas: i64 = 47
+	%short = &try @calls.common(&Environment::Refine, 0, ~gas, ~regs)
+	&try icmp eq i8 %short, &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~regs[7], 81
+	~gas = 999
+	%bad = &try @calls.common(&Environment::IsAuthorized, 3, ~gas, ~regs)
+	&try icmp eq i8 %bad, &Reply::OutOfGas
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i64 ~regs[7], -2
+	~gas = -1
+	%large = &try @calls.common(&Environment::Accumulate, 0, ~gas, ~regs)
+	&try icmp eq i8 %large, &Reply::Continue
+	&try icmp eq i64 ~gas, -49
+	&try icmp eq i64 ~regs[7], -49
+	~i: i64 = 0
+	; No other register is an output.
+	&while icmp ult i64 ~i, 13 {
+		; Exclude the tested result word.
+		&if icmp ne i64 ~i, 7 { &try icmp eq i64 ~regs[~i], 0 }
+		~i = add i64 ~i, 1
+	}
+}
+
+@calls.owner = private global %Prepared zeroinitializer
+
+; These programs only use gas or the invocation-specific unknown branch.
+define private void @callback(i64 %n, &ref i64 ~gas, &ref [13 x i64] ~regs,
+		&ref %Memory ~ram, &ref %Environment ~env, &ref %Reply ~reply) {
+	~reply = &Reply::Panic
+	; Fail the fixture on any unexpected delegation.
+	&if %result = @calls.common(~env, %n, ~gas, ~regs) { ~reply = %result }
+	&ret
+}
+
+&test "unknown then gas resumes one prepaid block and stops at the unpaid call" {
+	; Is-Authorized rejects lookup. The block costs 101 before the two host debits.
+	%program = &try @program.validate(&s"\00\00\06\0A\03\0A\00\32\00\15")
+	~env: %Environment = &Environment::IsAuthorized
+	~ram: %Memory = zeroinitializer
+	~m: %Machine = @machine.init(0, 1149)
+	~m/regs[0] = 4294901760
+	%exit = @host.run(%program, ~m, ~ram, @callback, ~env)
+	&try icmp eq i8 %exit/reason, &Reason::Halt
+	&try icmp eq i64 %exit/gas, 0
+	&try icmp eq i64 ~m/regs[7], 0
+	~owner: ptr(%Prepared) = @calls.owner
+	@prepared.init(~owner[0], %program)
+	~m = @machine.init(0, 1148)
+	~m/regs[0] = 4294901760
+	%short = @host.prepared(~owner[0], ~m, ~ram, @callback, ~env)
+	&try icmp eq i8 %short/reason, &Reason::OutOfGas
+	&try icmp eq i64 %short/gas, 0
+	&try icmp eq i64 %short/pc, 2
+	&try icmp eq i1 %short/charged, true
+	&try icmp eq i64 ~m/regs[7], -2
+}

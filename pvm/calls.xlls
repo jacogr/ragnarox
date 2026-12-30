@@ -1,0 +1,69 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B. These are guest words, distinct from interpreter exits.
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::OutOfGas }
+
+%HostCode = &enum i64 {
+	OK = 0, HUH = 18446744073709551607, LOW, CASH, CORE, FULL, WHO, OOB, WHAT, NONE
+}
+%InnerCode = &enum i64 { HALT, PANIC, FAULT, HOST, OOG }
+%Environment = &enum i8 { IsAuthorized, Refine, Accumulate }
+
+; The identifiers follow the General, Accumulate and Refine host function tables.
+%Call = &enum i64 {
+	Gas, GrowHeap, Fetch, Lookup, Read, Write, Info, HistoricalLookup, Export,
+	Compile, Machine, Peek, Poke, Pages, Invoke, Expunge, Bless, Assign, Designate,
+	Checkpoint, New, Upgrade, Transfer, Eject, Query, Solicit, Forget, Yield, Provide, Supervisor
+}
+
+; Equation fnmemgas. Widen before multiplying and round each term separately.
+define i128 @calls.memory(i64 %rate, i64 %length) {
+	%product = mul i128 &(zext i64 %rate to i128), &(zext i64 %length to i128)
+	&ret lshr i128 &(add i128 %product, 1023), 10
+}
+
+; Host Functions preamble. Never truncate a cost before comparing with the balance.
+define i1 @calls.charge(&ref i64 ~gas, i128 %cost) {
+	; An insufficient balance is consumed in full, without borrowing from the caller.
+	&if icmp ult i128 &(zext i64 ~gas to i128), %cost {
+		~gas = 0
+		&ret false
+	}
+	~gas = sub i64 ~gas, &(trunc i128 %cost to i64)
+	&ret true
+}
+
+; The three F mutators share 0..2. Compare the full ecalli detail before delegation.
+define private i1 @available(%Environment %env, i64 %n) {
+	; Is-Authorized has only the general functions.
+	&if icmp ule i64 %n, &Call::Fetch { &ret true }
+	; Refine adds historical lookup through expunge.
+	&if icmp eq i8 %env, &Environment::Refine {
+		&ret and i1 &(icmp uge i64 %n, &Call::HistoricalLookup), &(icmp ule i64 %n, &Call::Expunge)
+	}
+	; Accumulate adds lookup through info, then bless through supervisor.
+	&if icmp eq i8 %env, &Environment::Accumulate {
+		%later = and i1 &(icmp uge i64 %n, &Call::Bless), &(icmp ule i64 %n, &Call::Supervisor)
+		&ret or i1 &(icmp ule i64 %n, &Call::Info), %later
+	}
+	&ret false
+}
+
+; A missing reply delegates an available call without modifying gas or registers.
+define ?%Reply @calls.common(%Environment %env, i64 %n, &ref i64 ~gas, &ref [13 x i64] ~regs) {
+	; Omega_G reports the balance after paying its own cost.
+	&if icmp eq i64 %n, &Call::Gas {
+		; Unpaid general calls preserve every register.
+		&if !@calls.charge(~gas, 48) { &ret &Reply::OutOfGas }
+		~regs[7] = ~gas
+		&ret &Reply::Continue
+	}
+	; The selected invocation owns the remaining recognized operations.
+	&if @available(%env, %n) { &ret(none) }
+	; The unknown branch of each F writes WHAT even on exhaustion.
+	~regs[7] = add i64 &HostCode::WHAT, 0
+	; An unknown call costs 1000 in every invocation.
+	&if !@calls.charge(~gas, 1000) { &ret &Reply::OutOfGas }
+	&ret &Reply::Continue
+}
