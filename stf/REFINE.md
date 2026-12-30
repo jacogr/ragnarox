@@ -55,3 +55,27 @@ next candidate. Compile reuses gaps and compacts only when the free
 space is fragmented. Machines reference handles through compaction.
 Do not retain internal program views across calls. Borrowed historical
 programs never occupy or move with the code arena.
+
+## Inner memory and execution
+
+Calls 11 and 12 exchange bytes between outer and inner sparse RAM.
+The complete outer interval is checked before machine presence and
+the inner interval. Outer permission failures panic. Inner failures
+return OOB without a partial copy. Empty transfers require no pages.
+
+Call 13 checks the entire page range before applying a change. Mode
+zero frees pages, modes one and two clear contents and set read or
+write access, and modes three and four preserve bytes and require
+previously mapped pages. The sparse pool reuses freed slots,
+rebuilding its index when necessary. Size each pool for the peak
+number of simultaneously accessible pages. Capacity failure leaves
+the page map unchanged.
+
+Call 14 exchanges a little-endian gas word and thirteen register words
+through a writable 112-byte record at r8. The base charge is 968.
+Reserve the inner gas even for a missing machine. Only a completed
+run refunds its remainder. RAM, PC and the block charge flag persist.
+HOST advances over the instruction and returns the host index in r8.
+FAULT returns the page address and keeps the PC for retry. HALT,
+PANIC and OOG leave r8 unchanged. All five are ordinary returns to
+the outer guest.

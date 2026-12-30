@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 Appendix B, invoke.
+&import <lib:slice> { @slice.from, %Bytes, %Slice }
+&import <lib:reader> { @reader.from, %Reader }
+&import <lib:writer> { @writer.from, %Writer }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-pvm:memory> { %Memory, @memory.capture, @memory.write }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> {
+	&HostCode::WHO, &InnerCode::HALT, &InnerCode::HOST, &InnerCode::FAULT,
+	&InnerCode::PANIC, &InnerCode::OOG, @calls.charge
+}
+&import <rx-pvm:machine> { %Machine, &Reason::Host, &Reason::Fault, &Reason::OutOfGas, &Reason::Panic }
+&import <rx-pvm:program> { @program.skip }
+&import <rx-pvm:interpreter> { @interpreter.run }
+&import <rx-stf:innermodules> { %Inner, @inner.live }
+&import <rx-stf:innerpages> { @inner.permits }
+
+; Gas and thirteen register words form a single little-endian exchange record.
+define private i1 @record.read(%Bytes %bytes, &ref %Machine ~m) {
+	~reader: %Reader = @reader.from(%bytes)
+	~m/gas = &try(success) @fixed.read(~reader, 8)
+	~i: i64 = 0
+	; Every register has the same width, including the return address.
+	&while icmp ult i64 ~i, 13 {
+		~m/regs[~i] = &try(success) @fixed.read(~reader, 8)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Commit the entire record after the inner machine stops.
+define private i1 @record.write(%Slice(i8) %space, &const %Machine ~m) {
+	~writer: %Writer = @writer.from(%space)
+	&try @fixed.write(~writer, 8, ~m/gas)
+	~i: i64 = 0
+	; Write back even the registers of a faulted machine.
+	&while icmp ult i64 ~i, 13 {
+		&try @fixed.write(~writer, 8, ~m/regs[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Reserve the requested gas before resolving the machine. Only a run refunds gas.
+define %Reply @host.invoke(&ref %Inner ~s, &ref i64 ~gas, &ref [13 x i64] ~r, &ref %Memory ~ram) {
+	; An invalid exchange record requests no inner gas.
+	&if !@calls.charge(~gas, 968) { &ret &Reply::OutOfGas }
+	%offset = add i64 ~r[8], 0
+	; Both the input and the eventual output require writable memory.
+	&if !@inner.permits(~ram, %offset, 112, true) { &ret &Reply::Panic }
+	~buf: [112 x i8]
+	%space = @slice.from(&addr(~buf[0]), 112)
+	%bytes = @slice.from<&const i8>(&addr(~buf[0]), 112)
+	~m: %Machine = zeroinitializer
+	; The checked range and exact buffer leave no partial capture.
+	&if %n = @memory.capture(~ram, %offset, 112, %space) {
+		; Decode all fourteen words.
+		&if !@record.read(%bytes, ~m) { unreachable }
+	; No other memory backend participates.
+	} &else { unreachable }
+	; A split debit handles requests up to the largest register value.
+	&if !@calls.charge(~gas, &(zext i64 ~m/gas to i128)) { &ret &Reply::OutOfGas }
+	%id = add i64 ~r[7], 0
+	; Missing machines forfeit the reserved gas.
+	&if !@inner.live(~s, %id) {
+		~r[7] = add i64 &HostCode::WHO, 0
+		&ret &Reply::Continue
+	}
+	%handle = add i64 ~s/machines/data[%id]/handle, 0
+	%program = ~s/modules/data[%handle]/program
+	~m/pc = ~s/machines/data[%id]/pc
+	~m/charged = ~s/machines/data[%id]/charged
+	%exit = @interpreter.run(%program, ~m, ~s/machines/data[%id]/ram)
+	~s/machines/data[%id]/charged = %exit/charged
+	~s/machines/data[%id]/pc = %exit/pc
+	~gas = add i64 ~gas, %exit/gas
+	; Both writes are infallible after preflight. Inner RAM is disjoint.
+	&if !@record.write(%space, ~m) { unreachable }
+	; Publish the refund and registers at the original address.
+	&if !@memory.write(~ram, %offset, %bytes) { unreachable }
+	; Resume after the host instruction only for a host suspension.
+	&if icmp eq i8 %exit/reason, &Reason::Host {
+		; An executing instruction always has a valid skip.
+		&if %skip = @program.skip(%program, %exit/pc) {
+			~s/machines/data[%id]/pc = add i64 %exit/pc, &(add i64 %skip, 1)
+		; A bad PC cannot yield a host suspension.
+		} &else { unreachable }
+		~r[7] = add i64 &InnerCode::HOST, 0
+		~r[8] = %exit/detail
+	; Faults retain the instruction for retry.
+	} &else &if icmp eq i8 %exit/reason, &Reason::Fault {
+		~r[7] = add i64 &InnerCode::FAULT, 0
+		~r[8] = %exit/detail
+	; All remaining outcomes preserve the outer exchange address.
+	} &else &if icmp eq i8 %exit/reason, &Reason::OutOfGas {
+		~r[7] = add i64 &InnerCode::OOG, 0
+	; Invalid instructions panic.
+	} &else &if icmp eq i8 %exit/reason, &Reason::Panic {
+		~r[7] = add i64 &InnerCode::PANIC, 0
+	; The remaining terminal result is regular halt.
+	} &else {
+		~r[7] = add i64 &InnerCode::HALT, 0
+	}
+	&ret &Reply::Continue
+}

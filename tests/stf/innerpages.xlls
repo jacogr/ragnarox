@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, @memory.write, &Access::Write }
+&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:calls> { &HostCode::OOB, &HostCode::WHO, &HostCode::HUH, &HostCode::OK }
+&import <rx-stf:innermodules> { %Instance, %Inner }
+&import <rx-stf:innerpages> { @host.pages, @host.exchange, @inner.permits }
+
+&test "pages checks all mappings before changing access and clears bytes on reallocation" {
+	~p: [2 x %Page]
+	~m: [1 x %Instance] = zeroinitializer
+	~m[0]/present = true
+	~m[0]/ram = @memory.init(@slice.from(&addr(~p[0]), 2))
+	~s: %Inner = zeroinitializer
+	~s/machines = @slice.from(&addr(~m[0]), 1)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 16
+	~r[9] = 1
+	~r[10] = 2
+	~gas: i64 = 396
+	%allocated = &try @host.pages(~s, ~gas, ~r)
+	&try icmp eq i8 %allocated, &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try @memory.write(~m[0]/ram, 65536, &s"a")
+	~r[9] = 2
+	~r[10] = 3
+	~gas = 188
+	%bad = &try @host.pages(~s, ~gas, ~r)
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+	&try @memory.write(~m[0]/ram, 65536, &s"b")
+	~r[7] = 0
+	~r[9] = 1
+	~gas = 159
+	%read = &try @host.pages(~s, ~gas, ~r)
+	&try !@memory.write(~m[0]/ram, 65536, &s"c")
+	&try icmp eq i8 ~p[0]/bytes[0], 98
+	~r[10] = 0
+	~gas = 330
+	%freed = &try @host.pages(~s, ~gas, ~r)
+	~r[10] = 2
+	~gas = 396
+	%again = &try @host.pages(~s, ~gas, ~r)
+	&try icmp eq i64 ~m[0]/ram/used, 1
+	&try icmp eq i8 ~p[0]/bytes[0], 0
+	; Three pages exceed the pool, so the existing byte must survive.
+	~p[0]/bytes[0] = 42
+	~r[9] = 3
+	~gas = 638
+	&try(failure = &HostError::Resources) @host.pages(~s, ~gas, ~r)
+	&try icmp eq i8 ~p[0]/bytes[0], 42
+	&try icmp eq i64 ~m[0]/ram/used, 1
+	~r[9] = 1
+	~r[8] = 1048575
+	~gas = 396
+	%last = &try @host.pages(~s, ~gas, ~r)
+	&try icmp eq i64 ~r[7], &HostCode::HUH
+}
+
+&test "peek and poke check both sides of page crossings before copying" {
+	~p: [2 x %Page]
+	~q: [2 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~q[0]), 2))
+	~m: [1 x %Instance] = zeroinitializer
+	~m[0]/ram = @memory.init(@slice.from(&addr(~p[0]), 2))
+	~s: %Inner = zeroinitializer
+	~s/machines = @slice.from(&addr(~m[0]), 1)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 69631
+	~r[9] = 69631
+	~r[10] = 2
+	~gas: i64 = 377
+	&try icmp eq i8 &(@host.exchange(~s, true, ~gas, ~r, ~ram)), &Reply::OutOfGas
+	~gas = 378
+	&try icmp eq i8 &(@host.exchange(~s, true, ~gas, ~r, ~ram)), &Reply::Panic
+	&try @memory.map(~ram, 65536, &Access::Write)
+	&try @memory.map(~ram, 69632, &Access::Write)
+	&try @memory.write(~ram, 69631, &s"ab")
+	~gas = 298
+	&try icmp eq i8 &(@host.exchange(~s, false, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::WHO
+	~r[7] = 0
+	~m[0]/present = true
+	&try @memory.map(~m[0]/ram, 65536, &Access::Write)
+	~gas = 298
+	&try icmp eq i8 &(@host.exchange(~s, false, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::OOB
+	&try icmp eq i8 ~p[0]/bytes[4095], 0
+	&try @memory.map(~m[0]/ram, 69632, &Access::Write)
+	~r[7] = 0
+	~gas = 676
+	&try icmp eq i8 &(@host.exchange(~s, false, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~r[7], &HostCode::OK
+	~r[8] = 65536
+	&try icmp eq i8 &(@host.exchange(~s, true, ~gas, ~r, ~ram)), &Reply::Continue
+	&try icmp eq i64 ~gas, 0
+	&try icmp eq i8 ~q[0]/bytes[0], 97
+	&try icmp eq i8 ~q[0]/bytes[1], 98
+}
+
+&test "freeing the first sparse page makes room for a different key without losing read-only bytes" {
+	~p: [2 x %Page]
+	~m: [1 x %Instance] = zeroinitializer
+	~m[0]/present = true
+	~m[0]/ram = @memory.init(@slice.from(&addr(~p[0]), 2))
+	~s: %Inner = zeroinitializer
+	~s/machines = @slice.from(&addr(~m[0]), 1)
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 16
+	~r[9] = 2
+	~r[10] = 2
+	~gas: i64 = 517
+	%init = &try @host.pages(~s, ~gas, ~r)
+	&try icmp eq i8 %init, &Reply::Continue
+	~p[0]/bytes[0] = 21
+	~p[1]/bytes[0] = 43
+	~r[8] = 17
+	~r[9] = 1
+	~r[10] = 3
+	~gas = 159
+	%read = &try @host.pages(~s, ~gas, ~r)
+	&try @inner.permits(~m[0]/ram, 65536, 8192, false)
+	~r[8] = 16
+	~r[10] = 0
+	~gas = 330
+	%free = &try @host.pages(~s, ~gas, ~r)
+	~r[8] = 18
+	~r[10] = 2
+	~gas = 396
+	%new = &try @host.pages(~s, ~gas, ~r)
+	&try icmp eq i8 %new, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&try !@inner.permits(~m[0]/ram, 65536, 1, false)
+	&try @inner.permits(~m[0]/ram, 69632, 1, false)
+	&try !@inner.permits(~m[0]/ram, 69632, 1, true)
+	&try @inner.permits(~m[0]/ram, 73728, 1, true)
+	&try icmp eq i8 ~p[0]/bytes[0], 43
+	&try icmp eq i8 ~p[1]/bytes[0], 0
+}
