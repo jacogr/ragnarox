@@ -108,8 +108,15 @@ requires the pinned runtime and refuses symlink traversal. It uses
 SQLite's default rollback journal on a fresh database, full synchronous
 writes and fullfsync where supported. Read transactions use query-only
 mode. Write transactions use `BEGIN IMMEDIATE`. Lock contention is an
-explicit failure. The table `rx` stores binary keys and values. Keys
-are unique. An explicit rollback discards the entire transaction.
+explicit failure. The adapter owns the entire database. It accepts exactly one schema
+object, `CREATE TABLE rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT`.
+Open acquires a writer lock for creation and exact schema validation.
+Incompatible tables, other objects and triggers cause rollback. The
+adapter never migrates an existing database or adopts another schema.
+Keep other clients from changing the schema after open. Strict columns
+require binary keys and values. Insert-only writes explicitly ignore
+key conflicts and require one inserted row for success. An explicit
+rollback discards the entire transaction.
 
 After `make storage-sqlite`, run
 `python3 -B verification/storage/transactions.py`. This compiles the
