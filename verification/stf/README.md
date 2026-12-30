@@ -236,9 +236,10 @@ Only impossible vote counts can reject at the codec boundary.
 Only `progress_invalidates_avail_assignments-1` in each profile has
 occupied positions. All 2 tiny and 341 full prior assignments have
 zero erasure shards and empty guarantee credentials. The bridge
-requires strict C(10) rejection and independently checks the fixture
-layout before using that path. The Python adapter fixes every dummy
-field except the package hash and position, including the output bytes,
+supplies 341 digest slots for at most 341 one-digest reports. It requires
+strict C(10) rejection, then checks each original report separately
+with the strict report decoder and room for all 16 possible digests.
+The Python adapter fixes every dummy field except the package hash and position, including the output bytes,
 service, gas and both timestamps. The native adapter frames the original
 wire spans, hashes the report alone with Blake2b-256 and calls the
 same `@disputes.cancels` decision as production. No bytes are repaired
