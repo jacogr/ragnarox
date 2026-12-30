@@ -141,3 +141,33 @@ post-judgment offender bytes, prior C(4), C(6), C(7), C(8), C(9), C(11),
 ceiling, 32 KiB of scratch and a separate output buffer (16 KiB suffices).
 It returns the byte count on success. C(4), C(6), C(8), C(9) and C(11)
 each have a four-byte little-endian length followed by the chapter bytes.
+
+## Isolated verification
+
+Use the same pinned checkout and linked setup as above. On merged
+master run the following command separately from ordinary tests.
+
+```sh
+python3 -B verification/stf/safrolecases.py /path/to/jam-test-vectors
+```
+
+The runner authenticates each profile's complete manifest of binary
+and JSON files. It separately verifies the 590,320-byte SRS with SHA-256
+`1d7d27e4f5f3c6190989bea58803180d3e19f725a57069392a405ac78b233c7d`.
+It re-encodes each JSON pair and checks every binary byte, including the
+fixture error code. Only the original input and prior-state prefix enters
+the native adapter. Successful results must match both marker options and
+the entire posterior state. The Gray Paper specifies rejection without
+assigning the fixture's error codes. A protocol rejection must preserve
+the destination and the fixture must preserve its prior state. Decode
+and serialization failures fail the runner.
+
+| Profile | Cases | Accepted | Rejected | Tickets in accepted batches |
+| --- | ---: | ---: | ---: | ---: |
+| Tiny | 25 | 17 | 8 | 16 |
+| Full | 29 | 20 | 9 | 22 |
+
+These cases supply the entropy output and post-judgment offenders.
+The archived slot doubles as the ceiling. Neither a signed header nor
+independent wall-clock evidence is available. The ticket counts exclude
+rejected batches, even when some proofs were verified before rejection.

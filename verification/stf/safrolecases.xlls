@@ -1,0 +1,132 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated fixture order follows stf/safrole/safrole.asn at 3044cc3.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.fixed, @bytes.write.fixed }
+&import <rx-codecs:discriminator> { @bool.read, @bool.write, @tag.read }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-types:primitive> { @slot.read, @slot.write }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Ticket, @ticket.read, @ticket.write }
+&import <rx-types:submissions> { @submissions.read }
+&import <rx-types:statesafrole> {
+	@state.validators.read, @state.validators.write, @state.entropy.read, @state.entropy.write
+}
+&import <rx-stf:safrole> { %SafroleState, %SafroleWork, @safrole.isolated }
+&import <rx-stf:safroleschedule> { %Schedule }
+
+; Reproduce the two optional marker payloads independently of the expected output.
+define private i1 @markers(&ref %Writer ~w, %Schedule %schedule) {
+	%epoch = icmp ne i64 %schedule/epoch/keys/len, 0
+	&try @bool.write(~w, %epoch)
+	; Count pairs only when a new epoch begins.
+	&if %epoch {
+		&try @bytes.write.fixed(~w, 32, %schedule/epoch/entropy/bytes)
+		&try @bytes.write.fixed(~w, 32, %schedule/epoch/tickets/bytes)
+		&try @natural.write(~w, &(udiv i64 %schedule/epoch/keys/len, 64))
+		&try @bytes.write.fixed(~w, %schedule/epoch/keys/len, %schedule/epoch/keys)
+	}
+	&try @bool.write(~w, &(icmp ne i64 %schedule/winners/len, 0))
+	&ret @bytes.write.fixed(~w, %schedule/winners/len, %schedule/winners)
+}
+
+; Serialize the supplied and computed validator sequences in fixture order.
+define private i1 @keys(&ref %Writer ~w, %Config %cfg, %Slice(%ValidatorKey) %items, %Slice(i8) %tmp) {
+	&ret @state.validators.write(~w, %cfg, @slice.from<&const %ValidatorKey>(%items/data, %items/len), %tmp)
+}
+
+; Write all state fields, including unchanged staging keys and supplied offenders.
+define private i1 @state(&ref %Writer ~w, %Config %cfg, %SafroleState %s, %Slice(%ValidatorKey) %staging,
+		%Bytes %offenders, %Slice(i8) %tmp) {
+	&try @slot.write(~w, %s/slot)
+	&try @state.entropy.write(~w, %s/entropy)
+	&try @keys(~w, %cfg, %s/previous, %tmp)
+	&try @keys(~w, %cfg, %s/active, %tmp)
+	&try @keys(~w, %cfg, %s/contest/pending, %tmp)
+	&try @keys(~w, %cfg, %staging, %tmp)
+	&try @natural.write(~w, %s/contest/accumulator/len)
+	~i: i64 = 0
+	; Tickets carry their entry byte after the identifier.
+	&while icmp ult i64 ~i, %s/contest/accumulator/len {
+		&try @ticket.write(~w, %s/contest/accumulator/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&try @bool.write(~w, %s/contest/fallback)
+	&try @bytes.write.fixed(~w, %s/contest/sealers/len, %s/contest/sealers)
+	&try @bytes.write.fixed(~w, 144, %s/contest/root)
+	&try @natural.write(~w, &(udiv i64 %offenders/len, 32))
+	&ret @bytes.write.fixed(~w, %offenders/len, %offenders)
+}
+
+; The caller supplies input and prior state only. Decode failures are harness errors.
+define private ?i64 @compute(%Config %cfg, %Bytes %src, %Slice(i8) %stage, %Slice(i8) %tmp) {
+	~r: %Reader = @reader.from(%src)
+	%slot = &try @slot.read(~r)
+	%entropy = &try @bytes.read.fixed(~r, 32)
+	%xt = &try @submissions.read(~r, %cfg)
+	~s: %SafroleState = zeroinitializer
+	~s/slot = &try @slot.read(~r)
+	~s/entropy = &try @state.entropy.read(~r)
+	~previous: [1023 x %ValidatorKey]
+	~active: [1023 x %ValidatorKey]
+	~pending: [1023 x %ValidatorKey]
+	~staging: [1023 x %ValidatorKey]
+	~s/previous = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 1023))
+	~s/active = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~active[0]), 1023))
+	~s/contest/pending = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~pending[0]), 1023))
+	%staged = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~staging[0]), 1023))
+	%epoch = zext i32 %cfg/epoch to i64
+	%n = &try @tag.read(~r, %epoch)
+	~tickets: [600 x %Ticket]
+	~s/contest/accumulator = @slice.from(&addr(~tickets[0]), %n)
+	~i: i64 = 0
+	; The two supported profiles fit the fixed ticket array.
+	&while icmp ult i64 ~i, %n {
+		~tickets[~i] = &try @ticket.read(~r)
+		~i = add i64 ~i, 1
+	}
+	~s/contest/fallback = &try @bool.read(~r)
+	%width = select i1 ~s/contest/fallback, i64 32, i64 33
+	~s/contest/sealers = &try @bytes.read.fixed(~r, &(mul i64 %epoch, %width))
+	~s/contest/root = &try @bytes.read.fixed(~r, 144)
+	%count = &try @natural.read(~r)
+	; Avoid overflow before scaling the count.
+	&if icmp ugt i64 %count, &(udiv i64 %src/len, 32) { &ret(none) }
+	%offenders = &try @bytes.read.fixed(~r, &(mul i64 %count, 32))
+	; The verifier must never receive the expected state.
+	&if icmp ne i64 ~r/pos, %src/len { &ret(none) }
+	~work: %SafroleWork
+	; An archived slot supplies a ceiling only for replay.
+	&if %result = @safrole.isolated(%cfg, ~s, %staged, %offenders, %slot, %slot, %xt, %entropy, ~work) {
+		~w: %Writer = @writer.from(%stage)
+		; Both marker options precede the post-state.
+		&if !@markers(~w, %result/schedule) { &ret(none) }
+		; Serialization failure must never satisfy a rejection case.
+		&if !@state(~w, %cfg, %result/state, %staged, %offenders, %tmp) { &ret(none) }
+		&ret ~w/pos
+	}
+	&ret -1
+}
+
+; The host owns cap bytes of output and two disjoint cap-sized work regions.
+define i64 @rx_safrole_cases(i1 %full, ptr(&const %Bytes) %src, ptr(i8) %dst, ptr(i8) %work, i64 %cap) {
+	~cfg: %Config = @config.tiny()
+	; The fixture inventory determines the profile.
+	&if %full { ~cfg = @config.full() }
+	%stage = @slice.from(%work, %cap)
+	%tmp = @slice.from(&addr(%work[%cap]), %cap)
+	; Only a complete successful transition can publish any bytes.
+	&if %n = @compute(~cfg, %src[0], %stage, %tmp) {
+		; Protocol rejection leaves the destination unchanged.
+		&if icmp slt i64 %n, 0 { &ret %n }
+		~dst: %Writer = @writer.from(@slice.from(%dst, %cap))
+		; Treat short output as a harness failure.
+		&if !@bytes.write.fixed(~dst, %n, @slice.from<&const i8>(%work, %n)) { &ret -2 }
+		&ret %n
+	}
+	&ret -2
+}
