@@ -4,47 +4,72 @@
 ; TweetNaCl.js 1.0.3 extended Edwards arithmetic for public verification.
 ; See README.md and UNLICENSE for source and representation details.
 &import <lib:slice> { %Bytes }
-&import <rx-crypto:ed25519field> { %Field, @fe.decode, @fe.add, @fe.sub, @fe.mul, @fe.equal, @fe.odd }
+&import <rx-crypto:ed25519field> { %Field, @fe.decode, @fe.add, @fe.sub, @fe.mul, @fe.square, @fe.equal, @fe.odd }
 
 %Point = &struct { x: %Field, y: %Field, z: %Field, t: %Field }
 
-; Raise a field element to 2^252 - 3 for square root recovery.
-define private %Field @pow2523(&const %Field ~input) {
+; Adapted from curve25519-dalek 4.1.3, src/field.rs, pow22501 and pow_p58.
+; Copyright (c) 2016-2021 isis agora lovecruft
+; Copyright (c) 2016-2019 Henry de Valence
+; See LICENSE-dalek for the BSD-3-Clause notices.
+
+; Raise a field element to 2^k by repeated squaring.
+define private %Field @squareN(&const %Field ~input, i64 %k) {
 	~v: %Field = ~input
-	~bit: i64 = 251
-	; Start with the implicit leading one.
-	&while icmp ne i64 ~bit, 0 {
-		~bit = sub i64 ~bit, 1
-		~v = @fe.mul(~v, ~v)
-		; Only bit one is zero.
-		&if icmp ne i64 ~bit, 1 { ~v = @fe.mul(~v, ~input) }
+	~i: i64 = 0
+	; Each product restores the field multiplication bound.
+	&while icmp ult i64 ~i, %k {
+		~v = @fe.square(~v)
+		~i = add i64 ~i, 1
 	}
 	&ret ~v
+}
+
+; Raise x to 2^252 - 3 for square root recovery.
+define private %Field @pow2523(&const %Field ~input) {
+	~x2: %Field = @fe.square(~input)
+	~x8: %Field = @squareN(~x2, 2)
+	~x9: %Field = @fe.mul(~input, ~x8)
+	~x11: %Field = @fe.mul(~x2, ~x9)
+	~x22: %Field = @fe.square(~x11)
+	; Each pN below represents x^(2^N - 1).
+	~p5: %Field = @fe.mul(~x9, ~x22)
+	~v: %Field = @squareN(~p5, 5)
+	~p10: %Field = @fe.mul(~v, ~p5)
+	~v = @squareN(~p10, 10)
+	~p20: %Field = @fe.mul(~v, ~p10)
+	~v = @squareN(~p20, 20)
+	~p40: %Field = @fe.mul(~v, ~p20)
+	~v = @squareN(~p40, 10)
+	~p50: %Field = @fe.mul(~v, ~p10)
+	~v = @squareN(~p50, 50)
+	~p100: %Field = @fe.mul(~v, ~p50)
+	~v = @squareN(~p100, 100)
+	~p200: %Field = @fe.mul(~v, ~p100)
+	~v = @squareN(~p200, 50)
+	~p250: %Field = @fe.mul(~v, ~p50)
+	; 4 * (2^250 - 1) + 1 = 2^252 - 3.
+	~v = @squareN(~p250, 2)
+	&ret @fe.mul(~input, ~v)
 }
 
 ; Recover the negative point from its original ZIP-215 encoding.
 define ?%Point @point.negative(%Bytes %in) {
 	~d: %Field = [
-		i64 u0x78a3, i64 u0x1359, i64 u0x4dca, i64 u0x75eb,
-		i64 u0xd8ab, i64 u0x4141, i64 u0x0a4d, i64 u0x0070,
-		i64 u0xe898, i64 u0x7779, i64 u0x4079, i64 u0x8cc7,
-		i64 u0xfe73, i64 u0x2b6f, i64 u0x6cee, i64 u0x5203
+		i64 929955233495203, i64 466365720129213, i64 1662059464998953, i64 2033849074728123, i64 1442794654840575
 	]
 	~sqrt: %Field = [
-		i64 u0xa0b0, i64 u0x4a0e, i64 u0x1b27, i64 u0xc4ee,
-		i64 u0xe478, i64 u0xad2f, i64 u0x1806, i64 u0x2f43,
-		i64 u0xd7a7, i64 u0x3dfb, i64 u0x0099, i64 u0x2b4d,
-		i64 u0xdf0b, i64 u0x4fc1, i64 u0x2480, i64 u0x2b83
+		i64 1718705420411056, i64 234908883556509, i64 2233514472574048, i64 2117202627021982, i64 765476049583133
 	]
 	~r: %Point = zeroinitializer
 	~r/z[0] = 1
 	~r/y = &try @fe.decode(%in)
-	~yy: %Field = @fe.mul(~r/y, ~r/y)
+	~yy: %Field = @fe.square(~r/y)
 	~num: %Field = @fe.sub(~yy, ~r/z)
 	~den: %Field = @fe.mul(~yy, ~d)
 	~den = @fe.add(~r/z, ~den)
-	~den2: %Field = @fe.mul(~den, ~den)
-	~den4: %Field = @fe.mul(~den2, ~den2)
+	~den2: %Field = @fe.square(~den)
+	~den4: %Field = @fe.square(~den2)
 	~den6: %Field = @fe.mul(~den4, ~den2)
 	~t: %Field = @fe.mul(~den6, ~num)
 	~t = @fe.mul(~t, ~den)
@@ -53,12 +78,12 @@ define ?%Point @point.negative(%Bytes %in) {
 	~t = @fe.mul(~t, ~den)
 	~t = @fe.mul(~t, ~den)
 	~r/x = @fe.mul(~t, ~den)
-	~check: %Field = @fe.mul(~r/x, ~r/x)
+	~check: %Field = @fe.square(~r/x)
 	~check = @fe.mul(~check, ~den)
 	; If the square has the opposite sign, try the other factor.
 	&if !@fe.equal(~check, ~num) {
 		~r/x = @fe.mul(~r/x, ~sqrt)
-		~check = @fe.mul(~r/x, ~r/x)
+		~check = @fe.square(~r/x)
 		~check = @fe.mul(~check, ~den)
 		; A point exists only if x² times the denominator equals the numerator.
 		&if !@fe.equal(~check, ~num) { &ret(none) }
@@ -76,10 +101,7 @@ define ?%Point @point.negative(%Bytes %in) {
 ; Add extended points including the equal-point case.
 define %Point @point.add(&const %Point ~p, &const %Point ~q) {
 	~twod: %Field = [
-		i64 u0xf159, i64 u0x26b2, i64 u0x9b94, i64 u0xebd6,
-		i64 u0xb156, i64 u0x8283, i64 u0x149a, i64 u0x00e0,
-		i64 u0xd130, i64 u0xeef3, i64 u0x80f2, i64 u0x198e,
-		i64 u0xfce7, i64 u0x56df, i64 u0xd9dc, i64 u0x2406
+		i64 1859910466990425, i64 932731440258426, i64 1072319116312658, i64 1815898335770999, i64 633789495995903
 	]
 	~a: %Field = @fe.sub(~p/y, ~p/x)
 	~t: %Field = @fe.sub(~q/y, ~q/x)
@@ -106,16 +128,10 @@ define %Point @point.add(&const %Point ~p, &const %Point ~q) {
 ; The standard base point has Z = 1 and T = XY.
 define %Point @point.base() {
 	~x: %Field = [
-		i64 u0xd51a, i64 u0x8f25, i64 u0x2d60, i64 u0xc956,
-		i64 u0xa7b2, i64 u0x9525, i64 u0xc760, i64 u0x692c,
-		i64 u0xdc5c, i64 u0xfdd6, i64 u0xe231, i64 u0xc0a4,
-		i64 u0x53fe, i64 u0xcd6e, i64 u0x36d3, i64 u0x2169
+		i64 1738742601995546, i64 1146398526822698, i64 2070867633025821, i64 562264141797630, i64 587772402128613
 	]
 	~y: %Field = [
-		i64 u0x6658, i64 u0x6666, i64 u0x6666, i64 u0x6666,
-		i64 u0x6666, i64 u0x6666, i64 u0x6666, i64 u0x6666,
-		i64 u0x6666, i64 u0x6666, i64 u0x6666, i64 u0x6666,
-		i64 u0x6666, i64 u0x6666, i64 u0x6666, i64 u0x6666
+		i64 1801439850948184, i64 1351079888211148, i64 450359962737049, i64 900719925474099, i64 1801439850948198
 	]
 	~r: %Point = zeroinitializer
 	~r/x = ~x

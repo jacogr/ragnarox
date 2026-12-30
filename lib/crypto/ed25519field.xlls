@@ -1,27 +1,31 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; Public verification arithmetic from TweetNaCl.js 1.0.3, nacl.js.
-; See README.md and UNLICENSE for source, notices and representation bounds.
+; FieldElement51 adapted from curve25519-dalek 4.1.3, src/backend/serial/u64/field.rs.
+; Copyright (c) 2016-2021 isis lovecruft
+; Copyright (c) 2016-2019 Henry de Valence
+; See LICENSE-dalek (BSD-3-Clause) and README.md for notices and bounds.
 &import <lib:slice> { %Bytes }
+&import <lib:endian> { @load.le64 }
 
-%Field = &alias [16 x i64]
+%Field = &alias [5 x i64]
 
-; Decode the little-endian y coordinate without testing canonicality.
+; Read the low 255 bits directly, allowing unreduced y and unaligned input.
 define ?%Field @fe.decode(%Bytes %in) {
-	; The last bit carries the sign of x.
+	; Require 32 bytes before loading through the last byte at offset 31.
 	&if icmp ne i64 %in/len, 32 { &ret(none) }
 	~y: %Field
-	~i: i64 = 0
-	; Form each limb from a pair of bytes, allowing unaligned input.
-	&while icmp ult i64 ~i, 16 {
-		%j = mul i64 ~i, 2
-		%lo = zext i8 %in/data[%j] to i64
-		%hi = zext i8 %in/data[&(add i64 %j, 1)] to i64
-		~y[~i] = or i64 %lo, &(shl i64 %hi, 8)
-		~i = add i64 ~i, 1
-	}
-	~y[15] = and i64 ~y[15], 32767
+	%w0 = @load.le64(&addr(%in/data[0]))
+	~y[0] = and i64 %w0, 2251799813685247
+	%w1 = @load.le64(&addr(%in/data[6]))
+	~y[1] = and i64 &(lshr i64 %w1, 3), 2251799813685247
+	%w2 = @load.le64(&addr(%in/data[12]))
+	~y[2] = and i64 &(lshr i64 %w2, 6), 2251799813685247
+	%w3 = @load.le64(&addr(%in/data[19]))
+	~y[3] = and i64 &(lshr i64 %w3, 1), 2251799813685247
+	%w4 = @load.le64(&addr(%in/data[24]))
+	~y[4] = and i64 &(lshr i64 %w4, 12), 2251799813685247
+
 	&ret ~y
 }
 
@@ -29,93 +33,150 @@ define ?%Field @fe.decode(%Bytes %in) {
 define %Field @fe.add(&const %Field ~a, &const %Field ~b) {
 	~out: %Field
 	~i: i64 = 0
-	; Keep signed headroom for point formulas.
-	&while icmp ult i64 ~i, 16 {
+	; Keep headroom for point formulas.
+	&while icmp ult i64 ~i, 5 {
 		~out[~i] = add i64 ~a[~i], ~b[~i]
 		~i = add i64 ~i, 1
 	}
 	&ret ~out
 }
 
-; Subtraction may leave negative limbs.
+; Carry independent limbs in parallel. The top carry wraps by 2^255 = 19 mod p.
+define private %Field @fe.reduce(&const %Field ~a) {
+	~out: %Field
+	%wrap = mul i64 &(lshr i64 ~a[4], 51), 19
+	~out[0] = add i64 &(and i64 ~a[0], 2251799813685247), %wrap
+	~i: i64 = 1
+	; Each incoming carry uses the original digit below it.
+	&while icmp ult i64 ~i, 5 {
+		%carry = lshr i64 ~a[&(sub i64 ~i, 1)], 51
+		~out[~i] = add i64 &(and i64 ~a[~i], 2251799813685247), %carry
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Add 16p before subtracting to accommodate any 54-bit subtrahend.
 define %Field @fe.sub(&const %Field ~a, &const %Field ~b) {
-	~out: %Field
-	~i: i64 = 0
-	; Defer borrows just like carries.
-	&while icmp ult i64 ~i, 16 {
-		~out[~i] = sub i64 ~a[~i], ~b[~i]
+	~t: %Field
+	~t[0] = sub i64 &(add i64 ~a[0], 36028797018963664), ~b[0]
+	~i: i64 = 1
+	; All upper digits of p equal 2^51 - 1.
+	&while icmp ult i64 ~i, 5 {
+		~t[~i] = sub i64 &(add i64 ~a[~i], 36028797018963952), ~b[~i]
 		~i = add i64 ~i, 1
 	}
-	&ret ~out
+	&ret @fe.reduce(~t)
 }
 
-; Arithmetic shift gives floor division even for a negative limb.
-define private void @fe.carry(&ref %Field ~x) {
-	~c: i64 = 0
-	~i: i64 = 0
-	; Propagate low to high, then fold 2^256 back as 38.
-	&while icmp ult i64 ~i, 16 {
-		%v = add i64 ~x[~i], ~c
-		~x[~i] = and i64 %v, 65535
-		~c = ashr i64 %v, 16
-		~i = add i64 ~i, 1
-	}
-	~x[0] = add i64 ~x[0], &(mul i64 ~c, 38)
-	ret void
+; Widen before multiplying to retain the full product.
+define private i128 @fe.wide(i64 %a, i64 %b) {
+	&ret mul i128 &(zext i64 %a to i128), &(zext i64 %b to i128)
 }
 
-; Multiply two signed radix-65536 expansions modulo 2^255 - 19.
+; Fold degrees five through eight directly into the five coefficients.
 define %Field @fe.mul(&const %Field ~a, &const %Field ~b) {
-	~t: [31 x i64] = zeroinitializer
-	~i: i64 = 0
-	; Convolve the sixteen rows before propagating any carries.
-	&while icmp ult i64 ~i, 16 {
-		~j: i64 = 0
-		; Equal powers of the radix share one coefficient.
-		&while icmp ult i64 ~j, 16 {
-			%k = add i64 ~i, ~j
-			~t[%k] = add i64 ~t[%k], &(mul i64 ~a[~i], ~b[~j])
-			~j = add i64 ~j, 1
-		}
-		~i = add i64 ~i, 1
-	}
+	%b1x19 = mul i64 ~b[1], 19
+	%b2x19 = mul i64 ~b[2], 19
+	%b3x19 = mul i64 ~b[3], 19
+	%b4x19 = mul i64 ~b[4], 19
+
+	%c0_0 = @fe.wide(~a[0], ~b[0])
+	%c0_1 = add i128 %c0_0, &(@fe.wide(~a[4], %b1x19))
+	%c0_2 = add i128 %c0_1, &(@fe.wide(~a[3], %b2x19))
+	%c0_3 = add i128 %c0_2, &(@fe.wide(~a[2], %b3x19))
+	%c0_4 = add i128 %c0_3, &(@fe.wide(~a[1], %b4x19))
+
+	%c1_0 = @fe.wide(~a[1], ~b[0])
+	%c1_1 = add i128 %c1_0, &(@fe.wide(~a[0], ~b[1]))
+	%c1_2 = add i128 %c1_1, &(@fe.wide(~a[4], %b2x19))
+	%c1_3 = add i128 %c1_2, &(@fe.wide(~a[3], %b3x19))
+	%c1_4 = add i128 %c1_3, &(@fe.wide(~a[2], %b4x19))
+
+	%c2_0 = @fe.wide(~a[2], ~b[0])
+	%c2_1 = add i128 %c2_0, &(@fe.wide(~a[1], ~b[1]))
+	%c2_2 = add i128 %c2_1, &(@fe.wide(~a[0], ~b[2]))
+	%c2_3 = add i128 %c2_2, &(@fe.wide(~a[4], %b3x19))
+	%c2_4 = add i128 %c2_3, &(@fe.wide(~a[3], %b4x19))
+
+	%c3_0 = @fe.wide(~a[3], ~b[0])
+	%c3_1 = add i128 %c3_0, &(@fe.wide(~a[2], ~b[1]))
+	%c3_2 = add i128 %c3_1, &(@fe.wide(~a[1], ~b[2]))
+	%c3_3 = add i128 %c3_2, &(@fe.wide(~a[0], ~b[3]))
+	%c3_4 = add i128 %c3_3, &(@fe.wide(~a[4], %b4x19))
+
+	%c4_0 = @fe.wide(~a[4], ~b[0])
+	%c4_1 = add i128 %c4_0, &(@fe.wide(~a[3], ~b[1]))
+	%c4_2 = add i128 %c4_1, &(@fe.wide(~a[2], ~b[2]))
+	%c4_3 = add i128 %c4_2, &(@fe.wide(~a[1], ~b[3]))
+	%c4_4 = add i128 %c4_3, &(@fe.wide(~a[0], ~b[4]))
+
+	&ret @fe.fold(%c0_4, %c1_4, %c2_4, %c3_4, %c4_4)
+}
+
+; One iteration of FieldElement51::pow2k from curve25519-dalek 4.1.3.
+; Each pair of off-diagonal products contributes twice.
+define %Field @fe.square(&const %Field ~a) {
+	%a3x19 = mul i64 ~a[3], 19
+	%a4x19 = mul i64 ~a[4], 19
+
+	%p0 = add i128 &(@fe.wide(~a[1], %a4x19)), &(@fe.wide(~a[2], %a3x19))
+	%c0 = add i128 &(@fe.wide(~a[0], ~a[0])), &(shl i128 %p0, 1)
+	%p1 = add i128 &(@fe.wide(~a[0], ~a[1])), &(@fe.wide(~a[2], %a4x19))
+	%c1 = add i128 &(@fe.wide(~a[3], %a3x19)), &(shl i128 %p1, 1)
+	%p2 = add i128 &(@fe.wide(~a[0], ~a[2])), &(@fe.wide(~a[4], %a3x19))
+	%c2 = add i128 &(@fe.wide(~a[1], ~a[1])), &(shl i128 %p2, 1)
+	%p3 = add i128 &(@fe.wide(~a[0], ~a[3])), &(@fe.wide(~a[1], ~a[2]))
+	%c3 = add i128 &(@fe.wide(~a[4], %a4x19)), &(shl i128 %p3, 1)
+	%p4 = add i128 &(@fe.wide(~a[0], ~a[4])), &(@fe.wide(~a[1], ~a[3]))
+	%c4 = add i128 &(@fe.wide(~a[2], ~a[2])), &(shl i128 %p4, 1)
+	&ret @fe.fold(%c0, %c1, %c2, %c3, %c4)
+}
+
+; Products and squares have identical coefficient bounds and carry schedules.
+define private %Field @fe.fold(i128 %v0, i128 %v1, i128 %v2, i128 %v3, i128 %v4) {
+	; Each carry fits in an unsigned 64-bit word.
 	~out: %Field
-	~i = 0
-	; Only degrees zero through fourteen have high partners.
-	&while icmp ult i64 ~i, 15 {
-		~out[~i] = add i64 ~t[~i], &(mul i64 ~t[&(add i64 ~i, 16)], 38)
-		~i = add i64 ~i, 1
-	}
-	~out[15] = ~t[15]
-	@fe.carry(~out)
-	@fe.carry(~out)
+	~out[0] = and i64 &(trunc i128 %v0 to i64), 2251799813685247
+	%carry0 = trunc i128 &(lshr i128 %v0, 51) to i64
+	%c1 = add i128 %v1, &(zext i64 %carry0 to i128)
+	~out[1] = and i64 &(trunc i128 %c1 to i64), 2251799813685247
+	%carry1 = trunc i128 &(lshr i128 %c1, 51) to i64
+	%c2 = add i128 %v2, &(zext i64 %carry1 to i128)
+	~out[2] = and i64 &(trunc i128 %c2 to i64), 2251799813685247
+	%carry2 = trunc i128 &(lshr i128 %c2, 51) to i64
+	%c3 = add i128 %v3, &(zext i64 %carry2 to i128)
+	~out[3] = and i64 &(trunc i128 %c3 to i64), 2251799813685247
+	%carry3 = trunc i128 &(lshr i128 %c3, 51) to i64
+	%c4 = add i128 %v4, &(zext i64 %carry3 to i128)
+	~out[4] = and i64 &(trunc i128 %c4 to i64), 2251799813685247
+	%carry4 = trunc i128 &(lshr i128 %c4, 51) to i64
+
+	; Fold the final carry and leave a small excess in limb one.
+	%low = add i64 ~out[0], &(mul i64 %carry4, 19)
+	~out[0] = and i64 %low, 2251799813685247
+	~out[1] = add i64 ~out[1], &(lshr i64 %low, 51)
 	&ret ~out
 }
 
-; Reduce into [0,p) as in pack25519, keeping the result in limbs.
+; After weak reduction h < 2p. The carry of h + 19 indicates h >= p.
 define private %Field @fe.normalize(&const %Field ~a) {
-	~t: %Field = ~a
-	@fe.carry(~t)
-	@fe.carry(~t)
-	@fe.carry(~t)
-	~round: i64 = 0
-	; A 256-bit value needs at most two subtractions.
-	&while icmp ult i64 ~round, 2 {
-		~m: %Field
-		~m[0] = sub i64 ~t[0], 65517
-		~i: i64 = 1
-		; Negative differences borrow one unit from the next limb.
-		&while icmp ult i64 ~i, 16 {
-			%prev = sub i64 ~i, 1
-			%borrow = ashr i64 ~m[%prev], 16
-			~m[%prev] = and i64 ~m[%prev], 65535
-			%p = select i1 &(icmp eq i64 ~i, 15), i64 32767, i64 65535
-			~m[~i] = add i64 &(sub i64 ~t[~i], %p), %borrow
-			~i = add i64 ~i, 1
-		}
-		; Public inputs permit a branch when the subtraction succeeds.
-		&if icmp sge i64 ~m[15], 0 { ~t = ~m }
-		~round = add i64 ~round, 1
+	~t: %Field = @fe.reduce(~a)
+	~q: i64 = 19
+	~i: i64 = 0
+	; Compute the quotient without modifying the digits.
+	&while icmp ult i64 ~i, 5 {
+		~q = lshr i64 &(add i64 ~t[~i], ~q), 51
+		~i = add i64 ~i, 1
+	}
+	~carry: i64 = mul i64 ~q, 19
+	~i = 0
+	; Keep the low 255 bits of h + 19q.
+	&while icmp ult i64 ~i, 5 {
+		%v = add i64 ~t[~i], ~carry
+		~t[~i] = and i64 %v, 2251799813685247
+		~carry = lshr i64 %v, 51
+		~i = add i64 ~i, 1
 	}
 	&ret ~t
 }
@@ -125,8 +186,8 @@ define i1 @fe.equal(&const %Field ~a, &const %Field ~b) {
 	~x: %Field = @fe.normalize(~a)
 	~y: %Field = @fe.normalize(~b)
 	~i: i64 = 0
-	; All sixteen limbs must match.
-	&while icmp ult i64 ~i, 16 {
+	; All five limbs must match.
+	&while icmp ult i64 ~i, 5 {
 		; Stop at the first mismatch.
 		&if icmp ne i64 ~x[~i], ~y[~i] { &ret false }
 		~i = add i64 ~i, 1

@@ -2,6 +2,8 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { @slice.from }
+&import <rx-crypto:ed25519field> { %Field, @fe.mul, @fe.equal }
+&import <rx-crypto:ed25519window> { @point.joint }
 &import <rx-crypto:ed25519point> { %Point, @point.base, @point.negative, @point.scale, @point.add, @point.clears }
 
 &test "opposite standard base points cancel and scalar two matches doubling" {
@@ -65,4 +67,84 @@
 	%bytes = @slice.from<&const i8>(&addr(~buf[0]), 32)
 	~torsion: %Point = &try @point.negative(%bytes)
 	&try @point.clears(~torsion)
+}
+
+&test "joint multiplication handles both high bits and all four bit pairs" {
+	~s: [32 x i8] = zeroinitializer
+	~h: [32 x i8] = zeroinitializer
+	~base: %Point = @point.base()
+	~a: %Point = @point.add(~base, ~base)
+	~sum: %Point = @point.joint(~a, ~s, ~h)
+	&try @point.clears(~sum)
+	; With a = 2B, s = 2^255 + 5 and h = 2^255 + 3, expect (3*2^255 + 11)B.
+	~s[31] = 128
+	~h[31] = 128
+	~s[0] = 5
+	~h[0] = 3
+	~sum = @point.joint(~a, ~s, ~h)
+	~buf: [32 x i8]
+	~buf[0] = 88
+	~i: i64 = 1
+	; Decode the opposite base point for the independent ladder check.
+	&while icmp ult i64 ~i, 32 {
+		~buf[~i] = 102
+		~i = add i64 ~i, 1
+	}
+	~neg: %Point = &try @point.negative(@slice.from<&const i8>(&addr(~buf[0]), 32))
+	~twice: %Point = @point.add(~neg, ~neg)
+	~sb: %Point = @point.scale(~neg, ~s)
+	~ha: %Point = @point.scale(~twice, ~h)
+	~opposite: %Point = @point.add(~sb, ~ha)
+	~diff: %Point = @point.add(~sum, ~opposite)
+	&try @point.clears(~diff)
+}
+
+&test "window digits retain the final carry and select both ends of each table" {
+	~base: %Point = @point.base()
+	~a: %Point = @point.add(~base, ~base)
+	~s: [32 x i8] = zeroinitializer
+	~h: [32 x i8] = zeroinitializer
+	~i: i64 = 0
+	; All ones recode to 2^256 - 1 in either width.
+	&while icmp ult i64 ~i, 32 {
+		~s[~i] = 255
+		~h[~i] = 255
+		~i = add i64 ~i, 1
+	}
+	~sum: %Point = @point.joint(~a, ~s, ~h)
+	~one: %Point = @point.add(~base, ~a)
+	~sum = @point.add(~sum, ~one)
+	~high: [32 x i8] = zeroinitializer
+	~high[31] = 128
+	~half: %Point = @point.scale(~one, ~high)
+	~expected: %Point = @point.add(~half, ~half)
+	&try @same.point(~sum, ~expected)
+	; The low digits are -127 and -15. Higher digits are +127 and +15.
+	~s = zeroinitializer
+	~h = zeroinitializer
+	~s[0] = 129
+	~s[1] = 126
+	~h[0] = 209
+	~h[1] = 1
+	~sum = @point.joint(~a, ~s, ~h)
+	~sb: %Point = @point.scale(~base, ~s)
+	~ha: %Point = @point.scale(~a, ~h)
+	~expected = @point.add(~sb, ~ha)
+	&try @same.point(~sum, ~expected)
+}
+
+; Compare projective coordinates without clearing any small-order difference.
+define private i1 @same.point(&const %Point ~a, &const %Point ~b) {
+	~zero: %Field = zeroinitializer
+	; The candidate needs a nonzero denominator for affine comparison.
+	&if @fe.equal(~a/z, ~zero) { &ret false }
+	; The reference point needs a valid denominator too.
+	&if @fe.equal(~b/z, ~zero) { &ret false }
+	~ax: %Field = @fe.mul(~a/x, ~b/z)
+	~bx: %Field = @fe.mul(~b/x, ~a/z)
+	; Reject unequal x coordinates before comparing y.
+	&if !@fe.equal(~ax, ~bx) { &ret false }
+	~ay: %Field = @fe.mul(~a/y, ~b/z)
+	~by: %Field = @fe.mul(~b/y, ~a/z)
+	&ret @fe.equal(~ay, ~by)
 }
