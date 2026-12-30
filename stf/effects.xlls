@@ -1,0 +1,104 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, accpar, accseq and finalstateaccumulation.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot, %Hash }
+&import <rx-types:context> { @hash.less }
+&import <rx-types:stateoutput> { %AccOutput }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-stf:services> { %Services, @services.provide }
+&import <rx-stf:control> { %RoundEffects }
+&import <rx-stf:schedule> { %RoundReply }
+
+; The log is a set of service/hash pairs across all rounds.
+%EffectSpace = &struct { used: %Slice(i64), created: %Slice(%Transfer), log: %Slice(%AccOutput), count: i64 }
+
+; Insert one retained output in unsigned ID and hash order. The hash borrows
+; invocation scratch that remains live until serialization and commitment.
+define private i1 @emit(&ref %EffectSpace ~space, %ServiceId %id, %Bytes %bytes) {
+	&try icmp eq i64 %bytes/len, 32
+	~hash: %Hash
+	~hash/bytes = %bytes
+	~at: i64 = ~space/count
+	; Search from the end since each round is already service ordered.
+	&while icmp ne i64 ~at, 0 {
+		%prev = sub i64 ~at, 1
+		%row = ~space/log/data[%prev]
+		; Smaller services precede this output.
+		&if icmp ult i32 %row/service/value, %id/value { &break }
+		; A service may produce different hashes in successive rounds.
+		&if icmp eq i32 %row/service/value, %id/value {
+			; The same pair is retained only once by set union.
+			&if @str.equal(%row/hash/bytes, %bytes) { &ret true }
+			; Order same-service outputs by the complete digest.
+			&if @hash.less(%row/hash, ~hash) { &break }
+		}
+		~at = %prev
+	}
+	&try icmp ult i64 ~space/count, ~space/log/len
+	~i: i64 = ~space/count
+	; Preserve already recorded pairs during insertion.
+	&while icmp ugt i64 ~i, ~at {
+		%from = sub i64 ~i, 1
+		~space/log/data[~i] = ~space/log/data[%from]
+		~i = %from
+	}
+	~space/log/data[~at]/service = %id
+	~space/log/data[~at]/hash = ~hash
+	~space/count = add i64 ~space/count, 1
+	&ret true
+}
+
+; Apply provisions only after merging accounts. N(o) keeps gas and
+; provisions even for suppressed invocations. The workspace is disposable.
+define ?%RoundReply @parallel.effects(&ref %Services ~merged, %TimeSlot %slot,
+		%RoundEffects %rows, &ref %EffectSpace ~space) {
+	; Align modified flags with the corresponding invocation results.
+	&if icmp ne i64 %rows/effects/len, %rows/results/len { &ret(none) }
+	; Require space for every gas value, including zero.
+	&if icmp ugt i64 %rows/effects/len, ~space/used/len { &ret(none) }
+	; Do not trust a caller-supplied log extent.
+	&if icmp ugt i64 ~space/count, ~space/log/len { &ret(none) }
+	~trial: %Services = ~merged
+	~n: i64 = 0
+	~i: i64 = 0
+	; Process jobs in scheduler order and preserve each transfer sequence.
+	&while icmp ult i64 ~i, %rows/results/len {
+		%job = %rows/effects/data[~i]
+		%result = %rows/results/data[~i]
+		~space/used/data[~i] = %result/used
+		~j: i64 = 0
+		; A dropped request or ejected service makes a provision ineligible.
+		&while icmp ult i64 ~j, %result/provisions/len {
+			%p = %result/provisions/data[~j]
+			%eligible = &try @services.provide(~trial, %p/service, %p/data, %slot)
+			~j = add i64 ~j, 1
+		}
+		; Only surviving effects contribute outputs and new transfers.
+		&if !%job/suppressed {
+			; An omitted yield contributes no pair.
+			&if icmp ne i64 %result/yield/len, 0 {
+				; Reject a truncated hash or exhausted log capacity.
+				&if !@emit(~space, %job/id, %result/yield) { &ret(none) }
+			}
+			~j = 0
+			; Keep transfer memos borrowed from the original invocation.
+			&while icmp ult i64 ~j, %result/transfers/len {
+				; Never lose an outgoing transfer on exhaustion.
+				&if icmp uge i64 ~n, ~space/created/len { &ret(none) }
+				~space/created/data[~n] = %result/transfers/data[~j]
+				~n = add i64 ~n, 1
+				~j = add i64 ~j, 1
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~reply: %RoundReply
+	~reply/used = @slice.from<&const i64>(~space/used/data, ~i)
+	~reply/created = @slice.from<&const %Transfer>(~space/created/data, ~n)
+	~reply/ok = true
+	~merged = ~trial
+	&ret ~reply
+}

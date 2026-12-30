@@ -1,0 +1,98 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %TimeSlot, %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:stateoutput> { %AccOutput }
+&import <rx-types:accinput> { %Transfer }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.create, @services.preimage }
+&import <rx-stf:accstate> { %AccResult, %Provision }
+&import <rx-stf:conflicts> { %ServiceEffect }
+&import <rx-stf:control> { %RoundEffects }
+&import <rx-stf:effects> { %EffectSpace, @parallel.effects }
+
+&test "suppression preserves gas and eligible provisions but no transfers or yields" {
+	~view: %Services = zeroinitializer
+	~changes: [4 x %ServiceChange]
+	~buf: [114 x i8]
+	~view/changes = @slice.from(&addr(~changes[0]), 4)
+	~view/arena = @slice.from(&addr(~buf[0]), 114)
+	~id: %ServiceId = zeroinitializer
+	~a: %ServiceAccount = zeroinitializer
+	~digest: [32 x i8]
+	@blake2b.256(&s"abc", ~digest)
+	~a/code/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~a/items = 2
+	~a/octets = 84
+	~a/balance = 204
+	&try @services.create(~view, ~id, ~a, 3)
+	~slot: %TimeSlot = zeroinitializer
+	~raw: [2 x %AccResult] = zeroinitializer
+	~jobs: [2 x %ServiceEffect] = zeroinitializer
+	~jobs[0]/suppressed = true
+	~jobs[1]/id/value = 1
+	~provisions: [3 x %Provision] = zeroinitializer
+	~provisions[0]/data = &s"abc"
+	~provisions[1]/data = &s"def"
+	~provisions[2]/service/value = 42
+	~provisions[2]/data = &s"abc"
+	~raw[0]/provisions = @slice.from<&const %Provision>(&addr(~provisions[0]), 3)
+	~raw[0]/used = 42
+	~raw[0]/yield = ~a/code/bytes
+	~raw[1]/used = 5
+	~transfers: [2 x %Transfer] = zeroinitializer
+	~transfers[1]/amount = 17
+	~raw[0]/transfers = @slice.from<&const %Transfer>(&addr(~transfers[0]), 1)
+	~raw[1]/transfers = @slice.from<&const %Transfer>(&addr(~transfers[1]), 1)
+	~rows: %RoundEffects
+	~rows/effects = @slice.from(&addr(~jobs[0]), 2)
+	~rows/results = @slice.from(&addr(~raw[0]), 2)
+	~space: %EffectSpace = zeroinitializer
+	~out: %Transfer
+	~used: [2 x i64]
+	~space/used = @slice.from(&addr(~used[0]), 2)
+	&try(none) @parallel.effects(~view, ~slot, ~rows, ~space)
+	&try icmp eq i64 ~view/count, 2
+	~space/created = @slice.from(&addr(~out), 1)
+	%reply = &try @parallel.effects(~view, ~slot, ~rows, ~space)
+	&try %reply/ok
+	&try icmp eq i64 %reply/created/len, 1
+	&try icmp eq i64 ~out/amount, 17
+	&try icmp eq i64 ~used[0], 42
+	&try icmp eq i64 ~used[1], 5
+	&try icmp eq i64 ~space/count, 0
+	%blob = &try @services.preimage(~view, ~id, ~a/code)
+	&try %blob/present
+}
+
+&test "output union sorts numeric services and distinct same-service hashes" {
+	~view: %Services = zeroinitializer
+	~slot: %TimeSlot = zeroinitializer
+	~job: %ServiceEffect = zeroinitializer
+	~result: %AccResult = zeroinitializer
+	~rows: %RoundEffects
+	~rows/effects = @slice.from(&addr(~job), 1)
+	~rows/results = @slice.from(&addr(~result), 1)
+	~space: %EffectSpace = zeroinitializer
+	~used: i64 = 0
+	~outputs: [3 x %AccOutput]
+	~space/used = @slice.from(&addr(~used), 1)
+	~space/log = @slice.from(&addr(~outputs[0]), 3)
+	~job/id/value = 256
+	~result/yield = &s"20000000000000000000000000000000"
+	%first = &try @parallel.effects(~view, ~slot, ~rows, ~space)
+	~job/id/value = 1
+	%second = &try @parallel.effects(~view, ~slot, ~rows, ~space)
+	~result/yield = &s"10000000000000000000000000000000"
+	%third = &try @parallel.effects(~view, ~slot, ~rows, ~space)
+	%duplicate = &try @parallel.effects(~view, ~slot, ~rows, ~space)
+	&try icmp eq i64 ~space/count, 3
+	&try icmp eq i32 ~outputs[0]/service/value, 1
+	&try icmp eq i8 ~outputs[0]/hash/bytes/data[0], 49
+	&try icmp eq i8 ~outputs[1]/hash/bytes/data[0], 50
+	&try icmp eq i32 ~outputs[2]/service/value, 256
+	~result/yield = &s"short"
+	&try(none) @parallel.effects(~view, ~slot, ~rows, ~space)
+}

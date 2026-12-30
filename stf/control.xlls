@@ -1,0 +1,77 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, accpar, X and R.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %ServiceId, @service.write }
+&import <rx-types:config> { %Config }
+&import <rx-stf:accstate> { %AccControl, %AccResult }
+&import <rx-stf:conflicts> { %ServiceEffect }
+&import <rx-stf:servicepolicy> { @privileges.assigner }
+
+; Effects and invocation results use the same service order.
+%RoundEffects = &struct { effects: %Slice(%ServiceEffect), results: %Slice(%AccResult) }
+
+; A suppressed or absent invocation leaves its control fields at round input.
+define private %AccControl @control.of(%AccControl %prior, %RoundEffects %rows, %ServiceId %id) {
+	~i: i64 = 0
+	; Use the service's original authority even if a role changed hands.
+	&while icmp ult i64 ~i, %rows/effects/len {
+		%row = %rows/effects/data[~i]
+		; Only a surviving invocation contributes proposed changes.
+		&if and i1 &(icmp eq i32 %row/id/value, %id/value), &(xor i1 %row/suppressed, true) {
+			&ret %rows/results/data[~i]/control
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret %prior
+}
+
+; An actual manager override takes precedence over a transfer by the holder.
+define private %ServiceId @choose(%ServiceId %old, %ServiceId %manager, %ServiceId %holder) {
+	; Writing the old value leaves the holder's own choice effective.
+	&if icmp eq i32 %manager/value, %old/value { &ret %holder }
+	&ret %manager
+}
+
+; Build the assigner list and authorization queues independently. Staging
+; keys and the always-accumulate dictionary borrow the selected results.
+define ?%AccControl @parallel.control(%Config %cfg, %AccControl %prior, %RoundEffects %rows,
+		%Slice(i8) %assigners, %Slice(i8) %queues) {
+	; Align flags with raw results before using a service index.
+	&if icmp ne i64 %rows/effects/len, %rows/results/len { &ret(none) }
+	%p = %prior/privileges
+	%manager = @control.of(%prior, %rows, %p/manager)
+	%delegator = @control.of(%prior, %rows, %p/delegator)
+	%registrar = @control.of(%prior, %rows, %p/registrar)
+	~next: %AccControl = %manager
+	~next/staging = %delegator/staging
+	~next/privileges/delegator = @choose(%p/delegator, %manager/privileges/delegator, %delegator/privileges/delegator)
+	~next/privileges/registrar = @choose(%p/registrar, %manager/privileges/registrar, %registrar/privileges/registrar)
+	~ids: %Writer = @writer.from(%assigners)
+	~out: %Writer = @writer.from(%queues)
+	%width = mul i64 &(zext i32 %cfg/cores to i64), 2560
+	~core: i32 = 0
+	; Every queue comes from its previous assigner, independently of R.
+	&while icmp ult i32 ~core, %cfg/cores {
+		%old = &try @privileges.assigner(%cfg, %p, ~core)
+		%holder = @control.of(%prior, %rows, %old)
+		%a = &try @privileges.assigner(%cfg, %manager/privileges, ~core)
+		%b = &try @privileges.assigner(%cfg, %holder/privileges, ~core)
+		%id = @choose(%old, %a, %b)
+		; Avoid publishing partial core assignments on short buffers.
+		&if !@service.write(~ids, %id) { &ret(none) }
+		; Every selected queue source must contain exactly the configured cores.
+		&if icmp ne i64 %holder/queues/hashes/len, %width { &ret(none) }
+		%start = mul i64 &(zext i32 ~core to i64), 2560
+		%row = &try @slice.sub(%holder/queues/hashes, %start, 2560)
+		; Copy the full 80-hash queue without shifting it.
+		&if !@bytes.write.fixed(~out, 2560, %row) { &ret(none) }
+		~core = add i32 ~core, 1
+	}
+	~next/privileges/assigners = @slice.from<&const i8>(%assigners/data, ~ids/pos)
+	~next/queues/hashes = @slice.from<&const i8>(%queues/data, ~out/pos)
+	&ret ~next
+}
