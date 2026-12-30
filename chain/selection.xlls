@@ -1,0 +1,171 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 best_chain.tex and auditing.tex. One complete snapshot
+; of accepted fork history and its independently verified observations.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.validators }
+&import <rx-audit:view> { %Observations }
+&import <rx-audit:status> { %Perspective, @audit.status, @audit.report }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.target, @chain.ancestor }
+
+%ChainAudit = &struct { view: %Observations, local: %Perspective }
+%ChainRank = &struct { audited: i1, viable: i1, forbidden: i1 }
+%SelectionSpace = &struct { ranks: %Slice(%ChainRank), bans: %Slice(%Bytes), ties: %Slice(i64) }
+%Selection = &struct { conflict: i1, score: i64, best: %Slice(i64) }
+
+; Search the list of report digests which individually reached the threshold.
+define private i1 @chain.contains(%Slice(%Bytes) %bans, %Bytes %digest) {
+	~i: i64 = 0
+	; No vote counts from different views enter this comparison.
+	&while icmp ult i64 ~i, %bans/len {
+		; Compare full report identities even across different availability slots.
+		&if @str.equal(%bans/data[~i], %digest) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Each retained observation log comes from audit.open and concerns one
+; exact accepted header. A later vote can change the outcome on every call.
+define private i1 @chain.assess(&const %Chain ~chain, i64 %index, &const %ChainAudit ~audit,
+		%SelectionSpace %space, &ref i64 ~count) {
+	%target = &try(success) @chain.target(~chain, %index)
+	&try @str.equal(%target/hash, @slice.from<&const i8>(&addr(~audit/view/block/hash[0]), 32))
+	&try icmp eq i32 ~chain/entries/data[%index]/slot, ~audit/view/block/slot
+	%v = ~audit/view/block/validators/len
+	&try @config.validators(~chain/config, %v)
+	%cores = udiv i64 %v, 3
+	&try icmp eq i64 ~audit/view/block/reports/len, %cores
+	%status = &try(success) @audit.status(~audit/view, ~audit/local)
+	%space/ranks/data[%index]/audited = %status/audited
+	~i: i64 = 0
+	; Do not infer actual accumulation from the perspective's local flags.
+	&while icmp ult i64 ~i, %cores {
+		; A hole has no corresponding report hash or electorate.
+		&if ~audit/view/block/reports/data[~i]/present {
+			%result = &try(success) @audit.report(~audit/view, ~audit/local, ~i)
+			; The inclusive one-third test uses this single prior validator set.
+			&if icmp uge i64 %result/negative, %cores {
+				%hash = @slice.from<&const i8>(&addr(~audit/view/block/reports/data[~i]/hash[0]), 32)
+				; The same report can be available in multiple accepted blocks.
+				&if !@chain.contains(@slice.from(%space/bans/data, ~count), %hash) {
+					&try icmp ult i64 ~count, %space/bans/len
+					%space/bans/data[~count] = %hash
+					~count = add i64 ~count, 1
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Apply bans at the actual accumulation point and inherit them down a path.
+define private i1 @chain.disregard(%Bytes %reports, %Slice(%Bytes) %bans) {
+	~at: i64 = 0
+	; Entry admission established a whole number of 32-byte report hashes.
+	&while icmp ult i64 ~at, %reports/len {
+		%hash = @slice.from<&const i8>(&addr(%reports/data[~at]), 32)
+		; A single bad accumulation disqualifies this branch.
+		&if @chain.contains(%bans, %hash) { &ret true }
+		~at = add i64 ~at, 32
+	}
+	&ret false
+}
+
+; Return every maximal eligible index in insertion order. The optional
+; strict policy also requires each unfinalized ancestor to be audited.
+define ?%Selection @chain.select(&const %Chain ~chain, %Slice(%ChainAudit) %audits, i1 %strict,
+		%SelectionSpace %space) {
+	; Entry zero is trusted genesis and never consumes an audit view.
+	&if icmp uge i64 ~chain/finalized, ~chain/count { &ret(none) }
+	; Require a complete snapshot even for branches outside the current anchor.
+	&if icmp ne i64 %audits/len, &(sub i64 ~chain/count, 1) { &ret(none) }
+	; Each entry needs its own parent summary and potential tie slot.
+	&if icmp ult i64 %space/ranks/len, ~chain/count { &ret(none) }
+	; Preflight the worst case, including a fallback-only chain.
+	&if icmp ult i64 %space/ties/len, ~chain/count { &ret(none) }
+	~count: i64 = 0
+	~i: i64 = 1
+	; Gather all evidence before testing even the first accumulation.
+	&while icmp ult i64 ~i, ~chain/count {
+		%at = sub i64 ~i, 1
+		; Header mismatch, partial evidence and inadequate scratch fail closed.
+		&if !@chain.assess(~chain, ~i, %audits/data[%at], %space, ~count) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	%bans = @slice.from(%space/bans/data, ~count)
+	~out: %Selection = zeroinitializer
+	~used: i64 = 0
+	%space/ranks/data[0] = zeroinitializer
+	~i = 0
+	; Parent-first order propagates both exclusions without walking back
+	; through every branch for every candidate.
+	&while icmp ult i64 ~i, ~chain/count {
+		%node = ~chain/entries/data[~i]
+		%parent = %space/ranks/data[%node/parent]
+		%bad = or i1 %parent/forbidden, &(@chain.disregard(%node/accumulated, %bans))
+		%space/ranks/data[~i]/forbidden = %bad
+		%anchor = icmp eq i64 ~i, ~chain/finalized
+		; A contradictory finalized accumulation cannot be silently reverted.
+		&if and i1 %anchor, %bad {
+			~out/conflict = true
+			&ret ~out
+		}
+		%clear = xor i1 &(or i1 %bad, %node/equivocation), true
+		%path = or i1 %anchor, &(and i1 %parent/viable, %clear)
+		%audited = or i1 %anchor, %space/ranks/data[~i]/audited
+		%eligible = and i1 %path, %audited
+		%space/ranks/data[~i]/viable = select i1 %strict, i1 %eligible, i1 %path
+		; Count tickets through the candidate itself, including skipped slots.
+		&if and i1 %eligible, &(icmp uge i64 %node/tickets, ~out/score) {
+			; A strictly better score supersedes every previous tie.
+			&if icmp ugt i64 %node/tickets, ~out/score {
+				~out/score = %node/tickets
+				~used = 0
+			}
+			%space/ties/data[~used] = ~i
+			~used = add i64 ~used, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	~out/best = &try @slice.sub(%space/ties, 0, ~used)
+	&ret ~out
+}
+
+; Optional local tie policy. Later slots win only among equal ticket
+; scores. Eligible candidates cannot share a slot after equivocation checks.
+define ?i64 @chain.latest(&const %Chain ~chain, %Selection %selection) {
+	; A finalized contradiction is not an implicit vote for the anchor.
+	&if %selection/conflict { &ret(none) }
+	; Require at least one candidate from a successful selection.
+	&if icmp eq i64 %selection/best/len, 0 { &ret(none) }
+	~best = %selection/best/data[0]
+	~i: i64 = 0
+	; Use this selection only before any change in chain or audit evidence.
+	&while icmp ult i64 ~i, %selection/best/len {
+		%at = %selection/best/data[~i]
+		; Do not index invalid caller-supplied storage.
+		&if icmp uge i64 %at, ~chain/count { &ret(none) }
+		; The selected set has already passed the protocol comparison.
+		&if icmp ugt i32 ~chain/entries/data[%at]/slot, ~chain/entries/data[~best]/slot {
+			~best = %at
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~best
+}
+
+; Apply an independently verified finalization. Verify the complete
+; target and descent locally. This helper does not validate GRANDPA votes.
+define i1 @chain.advance(&ref %Chain ~chain, i64 %index, %ChainTarget %verified) {
+	&try @chain.ancestor(~chain, ~chain/finalized, %index)
+	%target = &try(success) @chain.target(~chain, %index)
+	&try @str.equal(%target/hash, %verified/hash)
+	&try @str.equal(%target/header, %verified/header)
+	&try @str.equal(%target/root, %verified/root)
+	~chain/finalized = %index
+	&ret true
+}
