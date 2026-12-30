@@ -1,0 +1,57 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 reporting_assurance.tex, Transitioning for Reports.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <rx-types:config> { %Config }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:statework> { %Assignment }
+&import <rx-stf:reportrotation> { %ReportEpoch }
+&import <rx-stf:reportcredentials> { @reports.credentials }
+&import <rx-stf:reportcontext> { %ReportContext, @reports.context }
+
+%ReportResult = &struct { assignments: %Slice(%Assignment), reporters: %Slice(%Ed25519Key) }
+
+; Both output arrays must be disjoint from scratch and all input storage.
+; Failure can consume disposable scratch but never commits either output.
+define ?%ReportResult @reports.apply(%Config %cfg, %ReportEpoch %epoch, %Bytes %offenders,
+		%ReportContext %state, %Slice(%Assignment) %vacancies, %Slice(%Guarantee) %items,
+		%Slice(i8) %scratch, %ReportResult %slots) {
+	~keys: [1023 x %Ed25519Key]
+	%set = &try @reports.credentials(%cfg, %epoch, %offenders, %items, %scratch, @slice.from(&addr(~keys[0]), 1023))
+	; Context checks depend on well-formed reports and ordered active cores.
+	&if !@reports.context(%cfg, %epoch/slot, %state, %vacancies, %items) { &ret(none) }
+	~result: %ReportResult
+	~result/assignments = &try @slice.sub(%slots/assignments, 0, %vacancies/len)
+	~result/reporters = &try @slice.sub(%slots/reporters, 0, %set/len)
+	~i: i64 = udiv i64 %epoch/active/len, 3
+	; Post-assurance assignments cannot extend into inactive core positions.
+	&while icmp ult i64 ~i, %vacancies/len {
+		; An occupied inactive position indicates a malformed intermediate state.
+		&if %vacancies/data[~i]/present { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Preserve every untouched post-assurance position.
+	&while icmp ult i64 ~i, %vacancies/len {
+		~result/assignments/data[~i] = %vacancies/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Registration uses the header slot even for previous-rotation signatures.
+	&while icmp ult i64 ~i, %items/len {
+		%core = %items/data[~i]/report/core/value
+		~result/assignments/data[%core]/present = true
+		~result/assignments/data[%core]/timestamp = %epoch/slot
+		~result/assignments/data[%core]/guarantee = %items/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; All key bytes borrow validator storage, independent of temporary arrays.
+	&while icmp ult i64 ~i, %set/len {
+		~result/reporters/data[~i] = ~keys[~i]
+		~i = add i64 ~i, 1
+	}
+	&ret ~result
+}
