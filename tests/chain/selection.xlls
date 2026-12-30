@@ -1,0 +1,187 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:status> { %ReadyTranche }
+&import <rx-chain:history> { %Chain, %ChainEntry, %ChainTarget, @chain.target }
+&import <rx-chain:selection> {
+	%ChainRank, %ChainAudit, %SelectionSpace, @chain.select, @chain.latest, @chain.advance
+}
+
+&test "inclusive ticket counts, tied forks, late evidence and finality conflicts" {
+	; Model accepted entries and already authenticated views. Branches
+	; 0-1-2-3 and 0-4-5 have ticket counts 0-1-1-2 and 0-1-1.
+	~entries: [6 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.full()
+	~chain/count = 6
+	~chain/entries = @slice.from(&addr(~entries[0]), 6)
+	~keys: [9 x %ValidatorKey] = zeroinitializer
+	~reports: [5 x [3 x %Candidate]] = zeroinitializer
+	~audits: [5 x %ChainAudit] = zeroinitializer
+	~ranks: [6 x %ChainRank]
+	~ties: [6 x i64]
+	~bans: [1 x %Bytes]
+	~space: %SelectionSpace
+	~space/ranks = @slice.from(&addr(~ranks[0]), 6)
+	~space/ties = @slice.from(&addr(~ties[0]), 6)
+	~space/bans = @slice.from(&addr(~bans[0]), 1)
+	%logs = @slice.from(&addr(~audits[0]), 5)
+	~i: i64 = 0
+	; Entries are stored in parent order, one perspective per signed header.
+	&while icmp ult i64 ~i, 5 {
+		%n = add i64 ~i, 1
+		~entries[%n]/slot = trunc i64 %n to i32
+		~entries[%n]/hash[0] = trunc i64 %n to i8
+		~entries[%n]/root = @slice.from<&const i8>(&addr(~entries[%n]/hash[0]), 32)
+		~entries[%n]/header = ~entries[%n]/root
+		~entries[%n]/parent = ~i
+		~entries[%n]/tickets = 1
+		~audits[~i]/view/block/slot = ~entries[%n]/slot
+		~audits[~i]/view/block/hash = ~entries[%n]/hash
+		~audits[~i]/view/block/validators = @slice.from(&addr(~keys[0]), 6)
+		~audits[~i]/view/block/reports = @slice.from(&addr(~reports[~i][0]), 2)
+		~audits[~i]/local/header = ~entries[%n]/root
+		~audits[~i]/local/now = 30
+		~i = add i64 ~i, 1
+	}
+	~entries[4]/parent = 0
+	~entries[3]/tickets = 2
+	~entries[1]/ticketed = true
+	~entries[3]/ticketed = true
+	~entries[4]/ticketed = true
+	%original = &try @chain.select(~chain, %logs, false, ~space)
+	&try icmp eq i64 %original/score, 2
+	&try icmp eq i64 %original/best/len, 1
+	&try icmp eq i64 %original/best/data[0], 3
+	; In a separate same-slot snapshot neither branch can use the conflicting
+	; pair or its descendants. Genesis is a legitimate zero-score candidate.
+	~entries[4]/slot = 1
+	~audits[3]/view/block/slot = 1
+	~entries[1]/equivocation = true
+	~entries[4]/equivocation = true
+	%both = &try @chain.select(~chain, %logs, false, ~space)
+	&try icmp eq i64 %both/best/len, 1
+	&try icmp eq i64 %both/best/data[0], 0
+	; Equivocation exclusion above a verified anchor excludes only unfinalized slots.
+	~anchored: %Chain = ~chain
+	%first = &try @chain.target(~chain, 1)
+	&try @chain.advance(~anchored, 1, %first)
+	%fixed = &try @chain.select(~anchored, %logs, false, ~space)
+	&try icmp eq i64 %fixed/best/data[0], 3
+	~entries[4]/slot = 4
+	~audits[3]/view/block/slot = 4
+	~entries[1]/equivocation = false
+	~entries[4]/equivocation = false
+	; Partial evidence, a foreign view and insufficient scratch cannot rank.
+	&try(none) @chain.select(~chain, @slice.from(&addr(~audits[0]), 4), false, ~space)
+	~audits[1]/view/block/hash[0] = 4
+	&try(none) @chain.select(~chain, %logs, false, ~space)
+	~audits[1]/view/block/hash[0] = 2
+	~space/ties/len = 5
+	&try(none) @chain.select(~chain, %logs, false, ~space)
+	~space/ties/len = 6
+	; An outstanding duty on the highest scorer rolls back to all ties.
+	~reports[2][1]/present = true
+	%tied = &try @chain.select(~chain, %logs, false, ~space)
+	&try icmp eq i64 %tied/score, 1
+	&try icmp eq i64 %tied/best/len, 4
+	%latest = &try @chain.latest(~chain, %tied)
+	&try icmp eq i64 %latest, 5
+	~ready: [1 x %ReadyTranche] = zeroinitializer
+	~audits[2]/local/ready = @slice.from(&addr(~ready[0]), 1)
+	; The GP tests the candidate. A conservative voter can also require
+	; every unfinalized ancestor to satisfy its own audit obligations.
+	~reports[0][1]/present = true
+	~reports[0][1]/hash[0] = 42
+	%literal = &try @chain.select(~chain, %logs, false, ~space)
+	&try icmp eq i64 %literal/score, 2
+	%conservative = &try @chain.select(~chain, %logs, true, ~space)
+	&try icmp eq i64 %conservative/best/len, 2
+	&try icmp eq i64 %conservative/best/data[0], 4
+	; One negative out of six and two out of nine in a different fork do
+	; not establish a threshold. The report actually accumulates at 2.
+	~entries[2]/accumulated = @slice.from<&const i8>(&addr(~reports[0][1]/hash[0]), 32)
+	~reports[3][1] = ~reports[0][1]
+	~audits[3]/view/block/validators/len = 9
+	~audits[3]/view/block/reports/len = 3
+	~votes: [3 x %Vote] = zeroinitializer
+	~i = 0
+	; Supply a distinct verified negative per validator index.
+	&while icmp ult i64 ~i, 3 {
+		~votes[~i]/core = 1
+		~votes[~i]/validator = ~i
+		~i = add i64 ~i, 1
+	}
+	~audits[0]/view/votes = @slice.from(&addr(~votes[0]), 2)
+	~audits[0]/view/voted = 1
+	~audits[3]/view/votes = @slice.from(&addr(~votes[1]), 2)
+	~audits[3]/view/voted = 2
+	%partial = &try @chain.select(~chain, %logs, false, ~space)
+	&try icmp eq i64 %partial/score, 2
+	~audits[0]/view/voted = 2
+	~space/bans/len = 0
+	&try(none) @chain.select(~chain, %logs, false, ~space)
+	~space/bans/len = 1
+	%rollback = &try @chain.select(~chain, %logs, false, ~space)
+	&try !~ranks[1]/forbidden
+	&try ~ranks[2]/forbidden
+	&try ~ranks[3]/forbidden
+	&try !~ranks[4]/forbidden
+	&try icmp eq i64 %rollback/best/len, 1
+	&try icmp eq i64 %rollback/best/data[0], 5
+	; A trusted finality proof binds both the header and the posterior root.
+	%target = &try @chain.target(~chain, 1)
+	~wrong: %ChainTarget = %target
+	~wrong/root = ~entries[2]/root
+	&try !@chain.advance(~chain, 1, ~wrong)
+	~wrong = %target
+	~wrong/hash = ~entries[2]/root
+	&try !@chain.advance(~chain, 1, ~wrong)
+	~wrong = %target
+	~wrong/header = ~entries[2]/header
+	&try !@chain.advance(~chain, 1, ~wrong)
+	&try @chain.advance(~chain, 1, %target)
+	%other = &try @chain.target(~chain, 5)
+	&try !@chain.advance(~chain, 5, %other)
+	; Neither voting policy may invent an audit for the finalized anchor.
+	; Its descendants contain a forbidden accumulation and the other branch
+	; does not descend from it, so there is no candidate and no conflict.
+	~i = 0
+	; Both the literal GP rule and the conservative rule preserve the path.
+	&while icmp ult i64 ~i, 2 {
+		%strict = icmp eq i64 ~i, 1
+		%atAnchor = &try @chain.select(~chain, %logs, %strict, ~space)
+		&try !%atAnchor/conflict
+		&try !~ranks[1]/audited
+		&try ~ranks[1]/viable
+		&try icmp eq i64 %atAnchor/best/len, 0
+		&try(none) @chain.latest(~chain, %atAnchor)
+		&try icmp eq i64 ~chain/finalized, 1
+		; An observer missing the second vote has no ban. The same
+		; unaudited anchor must allow its audited descendants to compete.
+		~audits[0]/view/voted = 1
+		%reachable = &try @chain.select(~chain, %logs, %strict, ~space)
+		&try !~ranks[1]/audited
+		&try !%reachable/conflict
+		&try icmp eq i64 %reachable/best/len, 1
+		&try icmp eq i64 %reachable/best/data[0], 3
+		~audits[0]/view/voted = 2
+		~i = add i64 ~i, 1
+	}
+	; A second observer finalized the accumulation before the last vote
+	; arrived. Late evidence must preserve the anchor and withhold a head.
+	~audits[0]/view/voted = 1
+	%final = &try @chain.target(~chain, 2)
+	&try @chain.advance(~chain, 2, %final)
+	~audits[0]/view/voted = 2
+	%conflict = &try @chain.select(~chain, %logs, false, ~space)
+	&try %conflict/conflict
+	&try(none) @chain.latest(~chain, %conflict)
+	&try !@chain.advance(~chain, 1, %target)
+	&try icmp eq i64 ~chain/finalized, 2
+}

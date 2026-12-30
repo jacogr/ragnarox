@@ -39,3 +39,54 @@ parents differ. Keep this evidence when the selected head changes.
 
 Run `tools/native-xllc test tests/chain/history.xlls -O0` and repeat at
 `-O3` for ancestry, duplicates, competing headers and capacity handling.
+
+## Best head and vote targets
+
+Use `@chain.select` from `<rx-chain:selection>` with one complete
+`%ChainAudit` for every accepted entry after genesis, in insertion order.
+Each view must originate from [audit opening](../audit/README.md) with
+the prior electorate of that exact transition. Admit votes and
+announcements through the verified observation interfaces only. Keep the
+observations and local readiness current even for forks outside the
+finalized subtree. The caller retains all evidence and reruns selection
+on each change, including late votes. A missing log or mismatched view
+leaves selection unavailable. An empty set of newly available reports
+still requires an opened view.
+
+Provide separate scratch slices of ranks and tie indices with room for
+the entire history, plus one borrowed byte descriptor per distinct report
+that reaches the negative threshold. Discard all scratch after failure.
+A successful selection borrows its tie indices until the next use of the
+workspace. Keep selection, local tie policy and target extraction within
+one immutable snapshot.
+
+* A single verified view must reach the [Auditing](../vendor/graypaper/text/auditing.tex)
+  threshold of at least one third negative. Votes from different views
+  never add together. A report digest at that threshold disqualifies
+  branches where that report was actually accumulated, starting at its
+  accumulation block. Availability alone cannot establish that fact.
+* The finalized anchor must be an inclusive ancestor. Both sides of any
+  observed unfinalized same-slot conflict and their descendants are
+  ineligible. A later conflicting header cannot displace finality.
+* With `strict = false`, the GP audit condition applies to the candidate.
+  With `strict = true`, a conservative local voter additionally requires
+  every unfinalized ancestor to be audited. Only genesis is intrinsically
+  audited. An unaudited finalized anchor cannot itself be selected, but
+  audited descendants remain reachable. If no head qualifies, the best
+  set is empty and `@chain.latest` returns absence. A finalized accumulation
+  conflicting with verified evidence separately sets `conflict = true`
+  and withholds all candidates.
+* The result lists **all** maximum-score entries, including fallback
+  descendants tied with ancestors. `@chain.latest` is an optional local
+  preference for the latest slot among those ties. `@chain.target`
+  supplies its signed header, header hash and exact posterior root. The
+  hash borrows the entry array.
+
+Use `@chain.advance` only with an independently verified finalization.
+It checks the three target fields and descent from the old anchor. It
+does not authenticate GRANDPA proofs or implement local voting. Recompute
+selection immediately after changing the anchor. Preserve it and stop
+voting on a finality conflict.
+
+Run `tools/native-xllc test tests/chain/selection.xlls -O0` and repeat at
+`-O3` for fork policy, equivocations, evidence changes and finalization.
