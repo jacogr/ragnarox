@@ -38,8 +38,10 @@ def cpu_identity():
     if platform.system() == "Linux":
         allowed = {"model name", "CPU implementer", "CPU architecture", "CPU variant",
                    "CPU part", "CPU revision", "vendor_id", "cpu family", "model", "stepping"}
+        # Prefer kernel identifiers when the host exposes procfs.
         try:
             records = Path("/proc/cpuinfo").read_text()
+        # Restricted containers can still report a model through lscpu.
         except OSError:
             records = ""
         # Preserve each distinct value on hosts with heterogeneous CPUs.
@@ -51,8 +53,10 @@ def cpu_identity():
                 fields[key].append(value)
         # Some ARM hosts name the core only in the util-linux model description.
         if "model name" not in fields:
+            # Ask util-linux to identify cores missing a kernel model name.
             try:
                 description = capture("lscpu")
+            # Minimal hosts may lack lscpu. Keep kernel fields or fall back to architecture.
             except (OSError, subprocess.CalledProcessError):
                 description = ""
             # Only the model label supplements the kernel fields.
