@@ -1,0 +1,102 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:statekey> { @state.key.service }
+&import <rx-types:staterecord> { %StateEntry, %RequestTimes, @state.request, @state.preimage }
+&import <rx-stf:preimages> { @preimages.valid, @preimages.apply, @preimages.ordered }
+
+&test "strict pair order and exact count and aggregate byte limits" {
+	~data: [131073 x i8] = zeroinitializer
+	~items: [257 x %Preimage] = zeroinitializer
+	~i: i64 = 0
+	; Share one immutable backing allocation across distinct service IDs.
+	&while icmp ult i64 ~i, 257 {
+		~items[~i]/service/value = trunc i64 ~i to i32
+		~items[~i]/data = @slice.from<&const i8>(&addr(~data[0]), 131072)
+		~i = add i64 ~i, 1
+	}
+	%limit = @slice.from(&addr(~items[0]), 256)
+	&try @preimages.ordered(%limit)
+	~items[255]/data/len = 131073
+	&try !@preimages.ordered(%limit)
+	~items[255]/data/len = 0
+	&try !@preimages.ordered(@slice.from(&addr(~items[0]), 257))
+	~items[0]/service/value = 1
+	~items[0]/data = &s"a"
+	~items[1]/data = &s"ab"
+	&try @preimages.ordered(%limit)
+	~items[1]/data = &s"a"
+	&try !@preimages.ordered(%limit)
+	~items[1]/data = &s""
+	&try !@preimages.ordered(%limit)
+	~items[0]/service/value = 2
+	&try !@preimages.ordered(%limit)
+}
+
+&test "prior admission is atomic and post-transfer eligibility is per request" {
+	~items: [2 x %Preimage] = zeroinitializer
+	~items[0]/service/value = 1
+	~items[0]/data = &s""
+	~items[1]/service/value = 2
+	~items[1]/data = &s"abc"
+	%batch = @slice.from(&addr(~items[0]), 2)
+	~rows: [5 x %StateEntry] = zeroinitializer
+	@state.key.service(255, ~items[0]/service, ~rows[0]/key)
+	@state.key.service(255, ~items[1]/service, ~rows[1]/key)
+	~times: %RequestTimes = zeroinitializer
+	~empty: [1 x i8]
+	%space = @slice.from(&addr(~empty[0]), 1)
+	; Independent hashlib BLAKE2b-256 digests for the empty string and abc.
+	~a: %Hash = zeroinitializer
+	~a/bytes = &s"\0E\57\51\C0\26\E5\43\B2\E8\AB\2E\B0\60\99\DA\A1\D1\E5\DF\47\77\8F\77\87\FA\AB\45\CD\F1\2F\E3\A8"
+	~b: %Hash = zeroinitializer
+	~b/bytes = &s"\BD\DD\81\3C\63\42\39\72\31\71\EF\3F\EE\98\57\9B\94\96\4E\3B\B1\CB\3E\42\72\62\C8\C0\68\D5\23\19"
+	&try @state.request(~items[0]/service, ~a, 0, ~times, %space, ~rows[2])
+	&try @state.request(~items[1]/service, ~b, 4, ~times, %space, ~rows[3])
+	%prior = @slice.from<&const %StateEntry>(&addr(~rows[0]), 4)
+	&try !@preimages.valid(%prior, %batch)
+	&try @state.request(~items[1]/service, ~b, 3, ~times, %space, ~rows[3])
+	&try @preimages.valid(%prior, %batch)
+	&try @state.preimage(~items[0]/service, ~a, &s"", ~rows[4])
+	&try !@preimages.valid(@slice.from<&const %StateEntry>(&addr(~rows[0]), 5), %batch)
+	~slot: %TimeSlot = zeroinitializer
+	~slot/value = 16909060
+	~time: [5 x i8] = zeroinitializer
+	%stamp = @slice.from(&addr(~time[0]), 5)
+	~out: [6 x %StateEntry] = zeroinitializer
+	%storage = @slice.from(&addr(~out[0]), 6)
+	%missing = @slice.from<&const %StateEntry>(&addr(~rows[0]), 3)
+	&try(none) @preimages.apply(%missing, %prior, %batch, ~slot, %storage, %stamp)
+	&try icmp eq i8 ~time[0], 0
+	&try(none) @preimages.apply(%prior, %prior, %batch, ~slot, %storage, @slice.from(&addr(~time[0]), 4))
+	&try(none) @preimages.apply(%prior, %prior, %batch, ~slot, @slice.from(&addr(~out[0]), 5), %stamp)
+	%both = &try @preimages.apply(%prior, %prior, %batch, ~slot, %storage, %stamp)
+	&try icmp eq i64 %both/len, 6
+	&try @str.equal(~out[2]/value, &s"\01\04\03\02\01")
+	&try @str.equal(~out[3]/value, ~out[2]/value)
+	&try icmp eq i64 ~out[4]/value/len, 0
+	&try @str.equal(~out[5]/value, &s"abc")
+	&try @str.equal(~rows[2]/value, &s"\00")
+	; The second request disappeared during transfers.
+	%one = &try @preimages.apply(%prior, %missing, %batch, ~slot, %storage, %stamp)
+	&try icmp eq i64 %one/len, 4
+	&try icmp eq i64 ~out[3]/value/len, 0
+	; Delete service one while leaving its stale request in this projection.
+	%deleted = @slice.from<&const %StateEntry>(&addr(~rows[1]), 3)
+	%other = &try @preimages.apply(%prior, %deleted, %batch, ~slot, %storage, %stamp)
+	&try icmp eq i64 %other/len, 4
+	&try @str.equal(~out[3]/value, &s"abc")
+	; A newly supplied request keeps its original slot and present empty blob.
+	~post: [5 x %StateEntry] = ~rows
+	~post[2]/value = &s"\01\07\00\00\00"
+	%changed = @slice.from<&const %StateEntry>(&addr(~post[0]), 5)
+	&try !@preimages.valid(%changed, %batch)
+	%result = &try @preimages.apply(%prior, %changed, %batch, ~slot, %storage, %stamp)
+	&try icmp eq i64 %result/len, 6
+	&try @str.equal(~out[2]/value, ~post[2]/value)
+	&try @str.equal(~out[5]/value, &s"abc")
+}

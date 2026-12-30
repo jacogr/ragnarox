@@ -1,0 +1,128 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, preimage integration.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:submissions> { %Preimage, @preimage.less }
+&import <rx-types:statekey> { %StateKey, @state.key.service }
+&import <rx-types:staterecord> { %StateEntry, %RequestTimes, @state.lookup, @state.preimage, @state.request }
+
+; Check typed callers against the same count, byte budget and order as the wire.
+define i1 @preimages.ordered(%Slice(%Preimage) %items) {
+	&try icmp ule i64 %items/len, 256
+	~left: i64 = 33554432
+	~i: i64 = 0
+	; Charge only the supplied bytes before examining each pair.
+	&while icmp ult i64 ~i, %items/len {
+		&try icmp ule i64 %items/data[~i]/data/len, ~left
+		~left = sub i64 ~left, %items/data[~i]/data/len
+		; Strict lexicographic order also excludes exact duplicates.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try @preimage.less(%items/data[%prev], %items/data[~i])
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Build the two service records for this digest and exact byte length.
+define private i1 @records(%Preimage %item, %TimeSlot %slot, %Slice(i8) %time,
+		&ref %StateEntry ~blob, &ref %StateEntry ~request) {
+	~digest: [32 x i8]
+	@blake2b.256(%item/data, ~digest)
+	~hash: %Hash = zeroinitializer
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0] = %slot
+	&try @state.preimage(%item/service, ~hash, %item/data, ~blob)
+	%length = trunc i64 %item/data/len to i32
+	&ret @state.request(%item/service, ~hash, %length, ~times, %time, ~request)
+}
+
+; Return the pending request position only for an existing service.
+define private ?i64 @pending(%Slice(&const %StateEntry) %rows, %Preimage %item,
+		&const %StateEntry ~blob, &const %StateEntry ~request) {
+	~account: %StateKey
+	@state.key.service(255, %item/service, ~account)
+	%service = &try @state.lookup(%rows, ~account)
+	; Even a present empty blob is already supplied.
+	&if %existing = @state.lookup(%rows, ~blob/key) { &ret(none) }
+	%key = @slice.from<&const i8>(&addr(~request/key[0]), 31)
+	~i: i64 = 0
+	; Request history must be the one-byte encoding of the empty sequence.
+	&while icmp ult i64 ~i, %rows/len {
+		%candidate = @slice.from<&const i8>(&addr(%rows/data[~i]/key[0]), 31)
+		; A matching key includes the request length discriminator.
+		&if @str.equal(%candidate, %key) {
+			; Other histories and missing values do not qualify.
+			&if !@str.equal(%rows/data[~i]/value, &s"\00") { &ret(none) }
+			&ret ~i
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Reject the entire extrinsic if any prior request is unavailable.
+define i1 @preimages.valid(%Slice(&const %StateEntry) %prior, %Slice(%Preimage) %items) {
+	&try @preimages.ordered(%items)
+	~i: i64 = 0
+	~time: [5 x i8]
+	~slot: %TimeSlot = zeroinitializer
+	~blob: %StateEntry
+	~request: %StateEntry
+	; No post-transfer change can make an unsolicited submission admissible.
+	&while icmp ult i64 ~i, %items/len {
+		&try @records(%items/data[~i], ~slot, @slice.from(&addr(~time[0]), 5), ~blob, ~request)
+		; Every submitted pair needs a distinct pending request in the prior.
+		&if %pos = @pending(%prior, %items/data[~i], ~blob, ~request) {
+			~i = add i64 ~i, 1
+		; One unavailable pair invalidates the batch.
+		} &else { &ret false }
+	}
+	&ret true
+}
+
+; Validate before copying, then integrate only requests still pending after transfers.
+define ?%Slice(%StateEntry) @preimages.apply(%Slice(&const %StateEntry) %prior,
+		%Slice(&const %StateEntry) %transferred, %Slice(%Preimage) %items, %TimeSlot %slot,
+		%Slice(%StateEntry) %storage, %Slice(i8) %time) {
+	; Invalid extrinsics leave both caller buffers untouched.
+	&if !@preimages.valid(%prior, %items) { &ret(none) }
+	; All eligible requests share one immutable encoded singleton.
+	&if icmp ne i64 %items/len, 0 {
+		; Five bytes encode the count and little-endian slot.
+		&if icmp ult i64 %time/len, 5 { &ret(none) }
+	}
+	; Retain the complete post-transfer map, including opaque records.
+	&if icmp ult i64 %storage/len, %transferred/len { &ret(none) }
+	~n: i64 = 0
+	; Copy descriptors only, preserving every borrowed value.
+	&while icmp ult i64 ~n, %transferred/len {
+		%storage/data[~n] = %transferred/data[~n]
+		~n = add i64 ~n, 1
+	}
+	~i: i64 = 0
+	; Dropped services and changed requests have no effect on other pairs.
+	&while icmp ult i64 ~i, %items/len {
+		~blob: %StateEntry
+		~request: %StateEntry
+		; Both records must be constructed before publication.
+		&if !@records(%items/data[~i], %slot, %time, ~blob, ~request) { &ret(none) }
+		; Update the original request position and append its newly available blob.
+		&if %pos = @pending(%transferred, %items/data[~i], ~blob, ~request) {
+			; Only still-eligible items consume an additional entry.
+			&if icmp uge i64 ~n, %storage/len { &ret(none) }
+			%storage/data[%pos] = ~request
+			%storage/data[~n] = ~blob
+			~n = add i64 ~n, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret &try @slice.sub(%storage, 0, ~n)
+}
