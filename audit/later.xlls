@@ -1,0 +1,51 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex eq:latertranches.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:endian> { @load.le16 }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-crypto:bandersnatch> { @bander.thin }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:initial> { %AuditChallenge, @audit.challenge }
+&import <rx-audit:threshold> { @audit.selected }
+
+; Request a separate proof for each report and later tranche. The context
+; appends the canonical report hash and tranche to the initial context.
+define ?%AuditChallenge @audit.later(&const %AuditBlock ~block, i64 %validator, i64 %core,
+		i64 %tranche, &ref [74 x i8] ~data) {
+	; Tranche zero has a different proof and no report suffix.
+	&if icmp eq i64 %tranche, 0 { &ret(none) }
+	; A single appended octet cannot represent larger tranche numbers.
+	&if icmp ugt i64 %tranche, 255 { &ret(none) }
+	; Only a present report can supply a digest.
+	&if icmp uge i64 %core, ~block/reports/len { &ret(none) }
+	; A hole never enters a later tranche.
+	&if !~block/reports/data[%core]/present { &ret(none) }
+	~prefix: [41 x i8]
+	%first = &try @audit.challenge(~block, %validator, ~prefix)
+	~w: %Writer = @writer.from(@slice.from(&addr(~data[0]), 74))
+	; Preserve the initial domain and header entropy byte for byte.
+	&if !@bytes.write.fixed(~w, 41, %first/context) { &ret(none) }
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+	; The proof is report specific even when other reports have equal no-show counts.
+	&if !@bytes.write.fixed(~w, 32, %hash) { &ret(none) }
+	; The range check above prevents truncation.
+	&if !@writer.byte(~w, &(trunc i64 %tranche to i8)) { &ret(none) }
+	~out: %AuditChallenge = zeroinitializer
+	~out/key = %first/key
+	~out/context = @slice.from<&const i8>(&addr(~data[0]), 74)
+	&ret ~out
+}
+
+; Separate an invalid proof from a verified draw that did not select us.
+define ?i1 @audit.draw.later(&const %AuditBlock ~block, i64 %validator, i64 %core,
+		i64 %tranche, %Bytes %proof, i64 %missing) {
+	~data: [74 x i8]
+	%request = &try @audit.later(~block, %validator, %core, %tranche, ~data)
+	~output: [32 x i8]
+	; Do not use any output bytes on failure.
+	&if !@bander.thin(%request/key, %request/context, %request/message, %proof, ~output) { &ret(none) }
+	&ret @audit.selected(~block/validators/len, %missing, &(@load.le16(&addr(~output[0]))))
+}

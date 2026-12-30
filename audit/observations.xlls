@@ -1,0 +1,206 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex, A_n and J. Keep a distinct view per block.
+&import <lib:slice> { %Bytes, %Slice }
+&import <rx-audit:view> { %Observations }
+&import <rx-audit:announce> { %Announcement, @announce.signed, @audit.tranche }
+&import <rx-audit:first> { @announce.initial }
+&import <rx-audit:later> { @audit.draw.later }
+
+; Union verified signed sets by validator and tranche. A later subset
+; cannot withdraw a commitment. Empty signed sets are still observations.
+define private i1 @record(&ref %Observations ~view, &const %Announcement ~claim) {
+	~i: i64 = 0
+	; Expand an existing set before checking capacity for new signers.
+	&while icmp ult i64 ~i, ~view/announced {
+		%who = icmp eq i64 ~view/announcements/data[~i]/validator, ~claim/validator
+		%when = icmp eq i64 ~view/announcements/data[~i]/tranche, ~claim/tranche
+		; Additional signed reports can arrive after a previous announcement.
+		&if and i1 %who, %when {
+			~core: i64 = 0
+			; The full set was authenticated before changing any membership.
+			&while icmp ult i64 ~core, ~view/block/reports/len {
+				%old = ~view/announcements/data[~i]/cores/has[~core]
+				~view/announcements/data[~i]/cores/has[~core] = or i1 %old, ~claim/cores/has[~core]
+				~core = add i64 ~core, 1
+			}
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp ult i64 ~view/announced, ~view/announcements/len
+	~view/announcements/data[~view/announced] = ~claim
+	~view/announced = add i64 ~view/announced, 1
+	&ret true
+}
+
+; Never infer an initial duty from an unauthenticated list of cores.
+define i1 @observations.initial(&ref %Observations ~view, i64 %now, i64 %validator, %Bytes %proof, %Bytes %signature) {
+	~claim = &try(success) @announce.initial(~view/block, %now, %validator, %proof, %signature)
+	&ret @record(~view, ~claim)
+}
+
+; Report-specific evidence. An empty proof claims a verified negative
+; judgment. Otherwise witnesses names the prior signed validators.
+%Reason = &struct { core: i64, witnesses: %Slice(&const i16), proof: %Bytes }
+%Triggers = &struct { signed: i64, missing: i64, negative: i1, committed: i1 }
+
+; Derive no-shows by identity. Neither duplicate signatures nor a positive
+; from an unrelated validator can reduce another validator's obligation.
+define ?%Triggers @observations.triggers(&const %Observations ~view, i64 %validator, i64 %core, i64 %tranche) {
+	; The initial draw has no previous tranche.
+	&if icmp eq i64 %tranche, 0 { &ret(none) }
+	; Require a prior validator and a live candidate.
+	&if icmp uge i64 %validator, ~view/block/validators/len { &ret(none) }
+	; Keep the temporary voter table within the supported profile.
+	&if icmp ugt i64 ~view/block/validators/len, 1023 { &ret(none) }
+	; Bound the core before inspecting its presence.
+	&if icmp uge i64 %core, ~view/block/reports/len { &ret(none) }
+	; There is no selection requirement on a hole.
+	&if !~view/block/reports/data[%core]/present { &ret(none) }
+	~out: %Triggers = zeroinitializer
+	~positive: [1023 x i1] = zeroinitializer
+	~i: i64 = 0
+	; Any verified negative forces a duty under the prose before eq:announcement.
+	&while icmp ult i64 ~i, ~view/voted {
+		%vote = ~view/votes/data[~i]
+		; Other reports have independent judgment sets.
+		&if icmp eq i64 %core, %vote/core {
+			; The formula subtracts only positive judgments.
+			&if %vote/valid {
+				~positive[%vote/validator] = true
+			; A conflicting positive never erases a negative.
+			} &else {
+				~out/negative = true
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	%prev = sub i64 %tranche, 1
+	~i = 0
+	; Each validator occupies at most one record in each tranche.
+	&while icmp ult i64 ~i, ~view/announced {
+		; Ignore signed sets that did not contain this report.
+		&if ~view/announcements/data[~i]/cores/has[%core] {
+			%who = ~view/announcements/data[~i]/validator
+			%when = ~view/announcements/data[~i]/tranche
+			; A previously published duty remains binding after any late evidence.
+			&if icmp eq i64 %who, %validator { ~out/committed = true }
+			; Only the immediately preceding tranche supplies witnesses.
+			&if icmp eq i64 %when, %prev {
+				~out/signed = add i64 ~out/signed, 1
+				; Recompute the local view when delayed votes arrive.
+				&if !~positive[%who] { ~out/missing = add i64 ~out/missing, 1 }
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Resolve the supplied witness identities against the authenticated log.
+; Local evidence excludes known positives. Remote evidence can predate them.
+define private i1 @witnesses(&const %Observations ~view, i64 %core, i64 %previous,
+		%Slice(&const i16) %indices, i1 %local) {
+	~eligible: [1023 x i1] = zeroinitializer
+	~i: i64 = 0
+	; Every eligible position names an admitted signed announcement.
+	&while icmp ult i64 ~i, ~view/announced {
+		; Other tranches cannot support the asserted no-show.
+		&if icmp eq i64 ~view/announcements/data[~i]/tranche, %previous {
+			%who = ~view/announcements/data[~i]/validator
+			~eligible[%who] = ~view/announcements/data[~i]/cores/has[%core]
+		}
+		~i = add i64 ~i, 1
+	}
+	; A local proposal must match the current set, including late arrivals.
+	&if %local {
+		~i = 0
+		; Only a positive for this particular report covers an announcement.
+		&while icmp ult i64 ~i, ~view/voted {
+			%vote = ~view/votes/data[~i]
+			; The other sign remains evidence of a separate mandatory duty.
+			&if and i1 %vote/valid, &(icmp eq i64 %vote/core, %core) {
+				~eligible[%vote/validator] = false
+			}
+			~i = add i64 ~i, 1
+		}
+	}
+	~i = 0
+	; Consume identities so a repeated witness fails in any input order.
+	&while icmp ult i64 ~i, %indices/len {
+		%index = zext i16 %indices/data[~i] to i64
+		&try icmp ult i64 %index, ~view/block/validators/len
+		&try ~eligible[%index]
+		~eligible[%index] = false
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; For local selection use current no-shows. For received announcements
+; validate the claimed subset against authenticated earlier statements.
+; GP does not specify evidence of absence. A late positive in our view
+; cannot disprove the sender's earlier observation.
+define private ?%Announcement @derive(&const %Observations ~view, i64 %now, i64 %validator,
+		i64 %tranche, %Slice(%Reason) %reasons, i1 %local) {
+	%current = &try @audit.tranche(~view/block/slot, %now)
+	; Reject future announcements while allowing delayed evidence.
+	&if icmp ugt i64 %tranche, %current { &ret(none) }
+	; The serialized tranche is one octet.
+	&if icmp ugt i64 %tranche, 255 { &ret(none) }
+	; A later announcement must add evidence for at least one core.
+	&if icmp eq i64 %reasons/len, 0 { &ret(none) }
+	~claim: %Announcement = zeroinitializer
+	~claim/validator = %validator
+	~claim/tranche = %tranche
+	~i: i64 = 0
+	; Verify every reason before publishing any part of the claimed set.
+	&while icmp ult i64 ~i, %reasons/len {
+		%r = %reasons/data[~i]
+		%t = &try @observations.triggers(~view, %validator, %r/core, %tranche)
+		; A set has one reason per member, in any input order.
+		&if ~claim/cores/has[%r/core] { &ret(none) }
+		; Negative judgments are independently authenticated at ingestion.
+		&if icmp eq i64 %r/proof/len, 0 {
+			; This route cannot claim unsigned no-shows.
+			&if icmp ne i64 %r/witnesses/len, 0 { &ret(none) }
+			; The prose requires every validator to act without a new draw.
+			&if !%t/negative { &ret(none) }
+		; The threshold route requires one distinct signed witness per no-show.
+		} &else {
+			; The claimed subset cannot exceed the known prior announcements.
+			&if icmp ugt i64 %r/witnesses/len, %t/signed { &ret(none) }
+			; Recheck the live number before requesting a local signature.
+			&if %local {
+				; A changed local observation requires a new decision.
+				&if icmp ne i64 %r/witnesses/len, %t/missing { &ret(none) }
+			}
+			%prev = sub i64 %tranche, 1
+			; Each witness must identify an authenticated prior commitment.
+			&if !@witnesses(~view, %r/core, %prev, %r/witnesses, %local) { &ret(none) }
+			%selected = &try @audit.draw.later(~view/block, %validator, %r/core, %tranche, %r/proof, %r/witnesses/len)
+			; A valid proof can still be above the strict threshold.
+			&if !%selected { &ret(none) }
+		}
+		~claim/cores/has[%r/core] = true
+		~i = add i64 ~i, 1
+	}
+	&ret ~claim
+}
+
+; Construct one local addition from the current view before external signing.
+define ?%Announcement @observations.propose(&const %Observations ~view, i64 %now, i64 %validator,
+		i64 %tranche, %Slice(%Reason) %reasons) {
+	&ret &try @derive(~view, %now, %validator, %tranche, %reasons, true)
+}
+
+; Verify a complete signed addition before updating membership, even for
+; a response to our own proposal that was delayed by the signing provider.
+define i1 @observations.later(&ref %Observations ~view, i64 %now, i64 %validator,
+		i64 %tranche, %Slice(%Reason) %reasons, %Bytes %signature) {
+	~claim = &try(success) @derive(~view, %now, %validator, %tranche, %reasons, false)
+	&try @announce.signed(~view/block, ~claim, %signature)
+	&ret @record(~view, ~claim)
+}

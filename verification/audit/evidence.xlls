@@ -1,0 +1,120 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Linked two-report case with independently signed prior announcements.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:view> { @observations.start, @observations.vote }
+&import <rx-audit:announce> { %Announcement }
+&import <rx-audit:observations> { %Reason, @observations.initial,
+	@observations.triggers, @observations.propose, @observations.later }
+
+; The Python caller supplies six validators, two report identities and
+; signatures for the precise claim sets at the eight-second boundary.
+define i1 @rx_evidence(ptr(&const %Bytes) %args) {
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~q: [2 x %Candidate] = zeroinitializer
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~keys[0]), 6)
+	~block/reports = @slice.from(&addr(~q[0]), 2)
+	~block/slot = 6
+	~block/hash[0] = 9
+	~q[0]/present = true
+	~q[1]/present = true
+	~q[1]/hash[0] = 1
+	~i: i64 = 0
+	; Keys are registered in prior index order for both signing systems.
+	&while icmp ult i64 ~i, 6 {
+		%offset = mul i64 ~i, 32
+		~keys[~i]/bander/bytes = &try(success) @slice.sub(%args[0], %offset, 32)
+		~keys[~i]/ed/bytes = &try(success) @slice.sub(%args[1], %offset, 32)
+		~i = add i64 ~i, 1
+	}
+	~claims: [4 x %Announcement]
+	~votes: [3 x %Vote]
+	~view = @observations.start(~block, &(@slice.from(&addr(~claims[0]), 4)), &(@slice.from(&addr(~votes[0]), 3)))
+	~i = 0
+	; Three signed commitments provide enough no-shows for every 16-bit draw.
+	&while icmp ult i64 ~i, 3 {
+		%proof = &try(success) @slice.sub(%args[2], &(mul i64 ~i, 96), 96)
+		%sig = &try(success) @slice.sub(%args[3], &(mul i64 ~i, 64), 64)
+		&try @observations.initial(~view, 36, ~i, %proof, %sig)
+		&try @observations.initial(~view, 43, ~i, %proof, %sig)
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~view/announced, 3
+	~ids: [3 x i16] = zeroinitializer
+	~ids[1] = 1
+	~ids[2] = 2
+	~items: [2 x %Reason] = zeroinitializer
+	~items[0]/core = 1
+	~items[0]/witnesses = @slice.from<&const i16>(&addr(~ids[0]), 3)
+	~items[0]/proof = %args[4]
+	%both = @slice.from(&addr(~items[0]), 2)
+	%one = @slice.from(&addr(~items[0]), 1)
+	%negative = @slice.from(&addr(~items[1]), 1)
+	&try(none) @observations.propose(~view, 43, 3, 1, %one)
+	&try(none) @observations.propose(~view, 44, 3, 1, %both)
+	~ids[2] = 1
+	&try(none) @observations.propose(~view, 44, 3, 1, %one)
+	~ids[2] = 4
+	&try(none) @observations.propose(~view, 44, 3, 1, %one)
+	~ids[2] = 2
+	; For validator three the independently generated word is 26775.
+	; One witness misses and two select under the exact Tiny comparison.
+	~separate: [4 x %Announcement]
+	~probe = ~view
+	~probe/announcements = @slice.from(&addr(~separate[0]), 4)
+	~i = 0
+	; Replay the authenticated prefix without sharing mutable commitment storage.
+	&while icmp ult i64 ~i, 3 {
+		~separate[~i] = ~claims[~i]
+		~i = add i64 ~i, 1
+	}
+	~items[0]/witnesses/len = 1
+	&try !@observations.later(~probe, 44, 3, 1, %one, %args[10])
+	~items[0]/witnesses/len = 2
+	&try @observations.later(~probe, 44, 3, 1, %one, %args[10])
+	~items[0]/witnesses/len = 3
+	~vote: %Vote = zeroinitializer
+	~vote/validator = 4
+	~vote/signature = %args[5]
+	&try @observations.vote(~view, ~vote)
+	&try @observations.vote(~view, ~vote)
+	&try icmp eq i64 ~view/voted, 1
+	~proposed = &try(success) @observations.propose(~view, 44, 3, 1, %both)
+	&try ~proposed/cores/has[0]
+	&try ~proposed/cores/has[1]
+	; A negative-only duty needs its own signed statement.
+	&try !@observations.later(~view, 44, 3, 1, %negative, %args[7])
+	&try @observations.later(~view, 44, 3, 1, %negative, %args[6])
+	; A positive arrives while the mixed announcement is in flight.
+	~vote/validator = 1
+	~vote/valid = true
+	~vote/core = 1
+	~vote/signature = %args[8]
+	&try @observations.vote(~view, ~vote)
+	%before = &try(success) @observations.triggers(~view, 3, 1, 1)
+	&try icmp eq i64 %before/missing, 2
+	&try !%before/committed
+	&try(none) @observations.propose(~view, 44, 3, 1, %both)
+	; The prior signed evidence remains valid for a delayed statement.
+	&try @observations.later(~view, 52, 3, 1, %both, %args[7])
+	&try @observations.later(~view, 52, 3, 1, %negative, %args[6])
+	&try icmp eq i64 ~view/announced, 4
+	%after = &try(success) @observations.triggers(~view, 3, 1, 2)
+	&try %after/committed
+	&try icmp eq i64 %after/missing, 1
+	&try !@observations.later(~view, 52, 4, 1, %both, %args[7])
+	; The opposite sign is separate evidence, even from the same judge.
+	~vote/validator = 4
+	~vote/core = 0
+	~vote/signature = %args[9]
+	&try @observations.vote(~view, ~vote)
+	&try icmp eq i64 ~view/voted, 3
+	%conflict = &try(success) @observations.triggers(~view, 3, 0, 2)
+	&ret %conflict/negative
+}
