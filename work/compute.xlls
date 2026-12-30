@@ -1,0 +1,100 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, computereport.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %CoreIndex }
+&import <rx-types:config> { %Config }
+&import <rx-types:package> { %WorkPackage }
+&import <rx-pvm:fetchpackage> { @fetch.package }
+&import <rx-stf:services> { %Services }
+&import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
+&import <rx-stf:isauthorized> { %AuthScratch, @isauthorized.run }
+&import <rx-stf:refine> { %RefineScratch, %RefineRequest, @refine.run }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment, @imports.resolve }
+&import <rx-work:digests> { %WorkOutputs, @outputs.begin, @outputs.append }
+
+%WorkRequest = &struct {
+	config: %Config, core: %CoreIndex, wire: %Bytes, lookup: %Bytes,
+	imports: %Slice(&const %VerifiedSegment), extrinsics: %Slice(&const %Bytes)
+}
+%WorkScratch = &struct {
+	auth: %AuthScratch, refine: %RefineScratch, keys: %Slice(%SegmentKey), data: %Slice(%Bytes),
+	imports: [16 x %Slice(&const %Bytes)], extrinsics: [16 x %Slice(&const %Bytes)]
+}
+%Computation = &struct { package: %WorkPackage, gas: i64, trace: %Bytes }
+
+; Bind verified occurrences to the exact manifest, preserving repeated keys.
+define private i1 @work.bind(%WorkPackage %pkg, &const %WorkRequest ~req, &ref %WorkScratch ~s) {
+	%keys = &try(success) @imports.resolve(%pkg, ~req/lookup, ~s/keys)
+	&try icmp eq i64 %keys/len, ~req/imports/len
+	~i: i64 = 0
+	; Refine receives only the data descriptors after checking each binding.
+	&while icmp ult i64 ~i, %keys/len {
+		%entry = ~req/imports/data[~i]
+		&try icmp eq i16 %entry/key/index, %keys/data[~i]/index
+		&try @str.equal(%entry/key/root/bytes, %keys/data[~i]/root/bytes)
+		&try icmp eq i64 %entry/data/len, 4104
+		~s/data/data[~i] = %entry/data
+		~i = add i64 ~i, 1
+	}
+	%data = @slice.from<&const %Bytes>(~s/data/data, %keys/len)
+	~a: i64 = 0
+	~b: i64 = 0
+	~i = 0
+	; Reconstruct item boundaries from the decoded manifests. Refine checks
+	; every extrinsic's size and hash before entering any guest.
+	&while icmp ult i64 ~i, %pkg/items/len {
+		%item = %pkg/items/data[~i]
+		%m = udiv i64 %item/imports/len, 34
+		%n = udiv i64 %item/extrinsics/len, 36
+		~s/imports[~i] = &try(success) @slice.sub(%data, ~a, %m)
+		~s/extrinsics[~i] = &try(success) @slice.sub(~req/extrinsics, ~b, %n)
+		~a = add i64 ~a, %m
+		~b = add i64 ~b, %n
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~b, ~req/extrinsics/len
+}
+
+; Authorize once, then refine in manifest order. Discard all outputs on
+; failure. Successful results borrow package bytes, auth scratch and out.
+define !(%HostError)%Computation @work.compute(&const %WorkRequest ~req, &const %Services ~view,
+		&ref %WorkScratch ~s, &ref %WorkOutputs ~out) {
+	%auth = &try @isauthorized.run(~req/config, ~req/wire, ~req/core, ~view, ~s/auth)
+	; A failed authorization has no report.
+	&if icmp ne i8 %auth/result/tag, 0 { &ret(failure) &HostError::State }
+	; Oversized authorization also prevents report construction.
+	&if icmp ugt i64 %auth/result/output/len, 49152 { &ret(failure) &HostError::State }
+	; Preserve the trace independently of subsequent invocations.
+	&if !@outputs.begin(~out, %auth/result/output) { &ret(failure) &HostError::Resources }
+	%input = &try(&HostError::State) @fetch.package(~req/config, ~req/wire, ~s/auth/package)
+	%pkg = %input/package
+	; Require one descriptor per supplied verified occurrence.
+	&if icmp ugt i64 ~req/imports/len, ~s/keys/len { &ret(failure) &HostError::Resources }
+	; Data descriptors need their own caller storage.
+	&if icmp ugt i64 ~req/imports/len, ~s/data/len { &ret(failure) &HostError::Resources }
+	; Reject missing, trailing or reordered dependencies before refinement.
+	&if !@work.bind(%pkg, ~req, ~s) { &ret(failure) &HostError::State }
+	~result: %Computation
+	~result/package = %pkg
+	~result/gas = %auth/used
+	~result/trace = @slice.from<&const i8>(~out/variable/data, ~out/bytes)
+	~call: %RefineRequest = zeroinitializer
+	~call/config = ~req/config
+	~call/core = ~req/core
+	~call/wire = ~req/wire
+	~call/trace = ~result/trace
+	~call/imports = @slice.from<&const %Slice(&const %Bytes)>(&addr(~s/imports[0]), %pkg/items/len)
+	~call/extrinsics = @slice.from<&const %Slice(&const %Bytes)>(&addr(~s/extrinsics[0]), %pkg/items/len)
+	; Guest failures still consume a digest and their declared export span.
+	&while icmp ult i64 ~out/count, %pkg/items/len {
+		~call/index = ~out/count
+		~call/offset = ~out/exported
+		%run = &try @refine.run(~call, ~view, ~s/refine)
+		; Distinguish caller capacity from a guest's bad export count.
+		&if !@outputs.append(~out, %pkg/items/data[~call/index], %run) { &ret(failure) &HostError::Resources }
+	}
+	&ret ~result
+}

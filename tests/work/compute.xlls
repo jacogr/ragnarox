@@ -1,0 +1,159 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-stf:hostread> { &HostError::State, &HostError::Resources }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %Hash, %ServiceId, %CoreIndex }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %RequestTimes, %StateEntry, @state.preimage, @state.request }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.init, @services.put }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-work:compute> { %WorkRequest, %WorkScratch, @work.compute }
+&import <rx-work:digests> { %WorkOutputs }
+&import <rx-work:imports> { %VerifiedSegment, %SegmentKey }
+
+&test "authorize once and refine two manifest rows with one reusable output buffer" {
+	; The guest returns its argument interval unchanged.
+	~code: %Bytes = &s"\00\00\00\00\00\00\00\00\00\00\00\00\06\00\00\00\00\00\02\32\00\01"
+	~wire: [392 x i8] = zeroinitializer
+	~wire[168] = 1
+	~wire[207] = 2
+	; First item imports direct segment 7. The second has one extrinsic.
+	~wire[244] = 22
+	~wire[263] = 1
+	~wire[264] = 19
+	~wire[296] = 7
+	~wire[335] = 22
+	~wire[355] = 1
+	~wire[388] = 3
+	~digest: [32 x i8]
+	@blake2b.256(~code, ~digest)
+	~external: [1 x %Bytes]
+	~external[0] = &s"abc"
+	~hashBytes: [32 x i8]
+	@blake2b.256(~external[0], ~hashBytes)
+	~i: i64 = 0
+	; Install one historical guest in all three positions.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 4)] = ~digest[~i]
+		~wire[&(add i64 ~i, 212)] = ~digest[~i]
+		~wire[&(add i64 ~i, 303)] = ~digest[~i]
+		~wire[&(add i64 ~i, 356)] = ~hashBytes[~i]
+		~i = add i64 ~i, 1
+	}
+	~hash: %Hash
+	~hash/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~id: %ServiceId = zeroinitializer
+	~prior: [4 x %StateEntry]
+	&try @state.preimage(~id, ~hash, ~code, ~prior[0])
+	~times: %RequestTimes = zeroinitializer
+	~times/count = 1
+	~times/slots[0]/value = 1
+	~history: [5 x i8]
+	&try @state.request(~id, ~hash, &(trunc i64 ~code/len to i32), ~times, @slice.from(&addr(~history[0]), 5), ~prior[1])
+	; Export the arguments, store the returned index at RW base, return that byte.
+	~exporter: %Bytes = &s"\00\00\00\00\00\00\00\01\00\00\00\00\17\00\00\00\00\00\11\0A\08\3B\07\00\00\02\33\07\00\00\02\33\08\01\32\00\85\90\00"
+	~second: [32 x i8]
+	@blake2b.256(~exporter, ~second)
+	~other: %Hash
+	~other/bytes = @slice.from<&const i8>(&addr(~second[0]), 32)
+	~later: [5 x i8]
+	&try @state.preimage(~id, ~other, ~exporter, ~prior[2])
+	&try @state.request(~id, ~other, &(trunc i64 ~exporter/len to i32), ~times, @slice.from(&addr(~later[0]), 5), ~prior[3])
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~view: %Services = @services.init(@slice.from<&const %StateEntry>(&addr(~prior[0]), 4), @slice.from(&addr(~log[0]), 1), @slice.from(&addr(~buf[0]), 105))
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	&try @services.put(~view, ~id, ~a)
+	~s: %WorkScratch = zeroinitializer
+	~pages: [2 x %Page]
+	~s/auth/pages = @slice.from(&addr(~pages[0]), 2)
+	~s/refine/pages = ~s/auth/pages
+	~output: [36 x i8]
+	~args: [36 x i8]
+	~s/auth/output = @slice.from(&addr(~output[0]), 36)
+	~s/refine/output = ~s/auth/output
+	~s/refine/args = @slice.from(&addr(~args[0]), 36)
+	~keys: [1 x %SegmentKey]
+	~data: [1 x %Bytes]
+	~s/keys = @slice.from(&addr(~keys[0]), 1)
+	~s/data = @slice.from(&addr(~data[0]), 1)
+	~entry: [1 x %VerifiedSegment]
+	~segment: [4104 x i8] = zeroinitializer
+	~entry[0]/key/root/bytes = @slice.from<&const i8>(&addr(~wire[264]), 32)
+	~entry[0]/key/index = 7
+	~entry[0]/data = @slice.from<&const i8>(&addr(~segment[0]), 4104)
+	~req: %WorkRequest = zeroinitializer
+	~req/config = @config.tiny()
+	~req/core/value = 1
+	~req/wire = @slice.from<&const i8>(&addr(~wire[0]), 392)
+	~req/imports = @slice.from<&const %VerifiedSegment>(&addr(~entry[0]), 1)
+	~req/extrinsics = @slice.from<&const %Bytes>(&addr(~external[0]), 1)
+	~out: %WorkOutputs = zeroinitializer
+	~storage: [74 x i8]
+	~out/variable = @slice.from(&addr(~storage[0]), 74)
+	%result = &try @work.compute(~req, ~view, ~s, ~out)
+	&try icmp eq i64 %result/gas, 22
+	&try @str.equal(%result/trace, &s"\01\00")
+	&try icmp eq i64 ~out/count, 2
+	&try icmp eq i64 ~out/bytes, 74
+	&try icmp eq i64 ~out/digests[0]/imports, 1
+	&try icmp eq i64 ~out/digests[1]/size, 3
+	&try icmp eq i8 ~out/digests[0]/result/output/data[1], 0
+	&try icmp eq i8 ~out/digests[1]/result/output/data[1], 1
+	; Retry with one item out of gas and the other still succeeding.
+	~wire[244] = 21
+	%retry = &try @work.compute(~req, ~view, ~s, ~out)
+	&try icmp eq i64 ~out/bytes, 38
+	&try icmp eq i8 ~out/digests[0]/result/tag, 1
+	&try icmp eq i8 ~out/digests[1]/result/tag, 0
+	; An out-of-gas first item still reserves two exports before the second guest.
+	~wire[260] = 2
+	~wire[351] = 1
+	~wire[335] = 136
+	~wire[336] = 19
+	~i = 0
+	; Switch only the second item to the exporting guest.
+	&while icmp ult i64 ~i, 32 {
+		~wire[&(add i64 ~i, 303)] = ~second[~i]
+		~i = add i64 ~i, 1
+	}
+	~guest: [1 x %Segment]
+	~exports: [3 x %Segment]
+	~exports[0]/bytes[0] = 42
+	~s/refine/segments = @slice.from(&addr(~guest[0]), 1)
+	~out/segments = @slice.from(&addr(~exports[0]), 3)
+	%third = &try @work.compute(~req, ~view, ~s, ~out)
+	&try icmp eq i64 ~out/exported, 3
+	&try icmp eq i8 ~exports[0]/bytes[0], 0
+	&try icmp eq i8 ~out/digests[1]/result/tag, 0
+	&try icmp eq i64 ~out/digests[1]/result/output/len, 1
+	&try icmp eq i8 ~out/digests[1]/result/output/data[0], 2
+	&try icmp eq i8 ~exports[2]/bytes[1], 1
+	; Distinguish missing workspace from malformed dependencies.
+	~s/keys/len = 0
+	&try(failure = &HostError::Resources) @work.compute(~req, ~view, ~s, ~out)
+	~s/keys/len = 1
+	~req/imports/len = 0
+	&try(failure = &HostError::State) @work.compute(~req, ~view, ~s, ~out)
+	~req/imports/len = 1
+	~entry[0]/data/len = 4103
+	&try(failure = &HostError::State) @work.compute(~req, ~view, ~s, ~out)
+	~entry[0]/data/len = 4104
+	~entry[0]/key/root/bytes = ~other/bytes
+	&try(failure = &HostError::State) @work.compute(~req, ~view, ~s, ~out)
+	~entry[0]/key/root/bytes = @slice.from<&const i8>(&addr(~wire[264]), 32)
+	~entry[0]/key/index = 8
+	&try(failure = &HostError::State) @work.compute(~req, ~view, ~s, ~out)
+	~entry[0]/key/index = 7
+	~external[0] = &s"abd"
+	&try(failure = &HostError::State) @work.compute(~req, ~view, ~s, ~out)
+	~external[0] = &s"abc"
+	~wire[4] = xor i8 ~wire[4], 1
+	&try(failure = &HostError::State) @work.compute(~req, ~view, ~s, ~out)
+}
