@@ -13,6 +13,10 @@ check-debug: setup
 	XLLC="$(XLLC)" tools/native-xllc test tests -O0
 
 check-release: setup
+	# Check each STF bridge in its own import scope without fetching vectors.
+	for bridge in verification/stf/*.xlls; do \
+		XLLC="$(XLLC)" tools/native-xllc check "$$bridge" || exit 1; \
+	done
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
 
 # Run the independent interpreter comparison separately from PR checks.
