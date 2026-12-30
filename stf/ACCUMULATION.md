@@ -75,3 +75,24 @@ result. No prior row is mutated.
 
 Run `tools/native-xllc test tests/stf/queue.xlls -O0` and repeat at
 `-O3` for [posterior cases](../tests/stf/queue.xlls).
+
+## Gas reservation
+
+[The budget functions](budget.xlls) implement the gas terms in
+`eq:finalstateaccumulation` and `eq:accseq`.
+
+* `@budget.initial(config, free)` takes the larger of the profile block
+  floor and the per-core report ceiling times the core count plus the
+  sum of the initial C(12) always-accumulate allocations.
+* `@budget.prefix(gas, reserved, reports)` takes the largest whole
+  prefix whose digest limits fit after reserving **all** pending
+  transfer gas and free allocations. Zero-limit reports can fit even
+  with no remaining gas. The first over-budget report ends the prefix.
+* `@budget.remaining(gas, created, used)` subtracts actual consumption
+  and adds the gas of newly created transfers only. Deferred existing
+  transfers remain reserved in the next round.
+
+All amounts are unsigned 64-bit gas. Invalid reservations, excessive
+consumption and unrepresentable totals return `none`.
+Run `tools/native-xllc test tests/stf/budget.xlls -O0` and repeat at
+`-O3` for [budget cases](../tests/stf/budget.xlls).

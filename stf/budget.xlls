@@ -1,0 +1,67 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accumulation.tex, finalstateaccumulation and accseq.
+&import <lib:slice> { %Slice }
+&import <rx-types:config> { %Config }
+&import <rx-types:statecontrol> { %AlwaysAcc }
+&import <rx-types:report> { %WorkReport }
+
+; Reject an out-of-domain gas result only after evaluating the whole sum.
+define private ?i64 @narrow(i128 %value) {
+	; A gas amount must fit a single unsigned word.
+	&if icmp ne i128 &(lshr i128 %value, 64), 0 { &ret(none) }
+	&ret trunc i128 %value to i64
+}
+
+; The free allocations are added to the per-core floor before taking max.
+define ?i64 @budget.initial(%Config %cfg, %Slice(%AlwaysAcc) %free) {
+	%reports = mul i128 &(zext i64 %cfg/reportAccGas to i128), &(zext i32 %cfg/cores to i128)
+	~total: i64 = &try @narrow(%reports)
+	~i: i64 = 0
+	; Every privileged allocation applies to the first round only.
+	&while icmp ult i64 ~i, %free/len {
+		%gas = %free/data[~i]/gas
+		; An overflowing floor cannot be represented as a block budget.
+		&if icmp ugt i64 %gas, &(sub i64 -1, ~total) { &ret(none) }
+		~total = add i64 ~total, %gas
+		~i = add i64 ~i, 1
+	}
+	; The selected profile supplies the independent block floor.
+	&if icmp ult i64 ~total, %cfg/blockAccGas { &ret %cfg/blockAccGas }
+	&ret ~total
+}
+
+; Select whole reports in order after reserving all pending transfers and
+; free allocations. Zero-limit reports remain eligible at an exact fit.
+define ?i64 @budget.prefix(i64 %gas, i64 %reserved, %Slice(%WorkReport) %reports) {
+	; An impossible reservation has no valid prefix, even the empty one.
+	&if icmp ugt i64 %reserved, %gas { &ret(none) }
+	~left: i64 = sub i64 %gas, %reserved
+	~i: i64 = 0
+	; The first report that does not fit ends this round.
+	&while icmp ult i64 ~i, %reports/len {
+		%digests = %reports/data[~i]/digests
+		~j: i64 = 0
+		; Reserve each digest before allowing any part of the report.
+		&while icmp ult i64 ~j, %digests/len {
+			%limit = %digests/data[~j]/limit
+			; Never skip a large report in favor of a later small one.
+			&if icmp ugt i64 %limit, ~left { &ret ~i }
+			~left = sub i64 ~left, %limit
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~i
+}
+
+; New transfers carry their own gas into the next round. Existing
+; deferrals remain reserved there and must not be added a second time.
+define ?i64 @budget.remaining(i64 %gas, i64 %created, i64 %used) {
+	; Actual consumption is bounded by the current round's allocation.
+	&if icmp ugt i64 %used, %gas { &ret(none) }
+	%left = sub i64 %gas, %used
+	%sum = add i128 &(zext i64 %left to i128), &(zext i64 %created to i128)
+	&ret &try @narrow(%sum)
+}

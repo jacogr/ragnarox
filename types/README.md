@@ -48,7 +48,7 @@ Choose the profile explicitly. The fields below are unsigned 32-bit counts.
 | [Full, Gray Paper v0.8.1 definitions](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/definitions.tex#L261-L272) | 341 | 600 | 16 |
 | [Tiny, v0.8.1 fixture parameters](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/README.md#tiny) | 2 | 12 | 3 |
 
-The remaining three fields are unsigned 64-bit gas ceilings per incoming
+The next three fields are unsigned 64-bit gas ceilings per incoming
 work report. Use the constructors above when building a profile. Code
 that constructs a raw `%Config` must initialize these appended fields.
 
@@ -64,6 +64,14 @@ rejects 50,000,001. `high_work_report_gas` accepts a report with 10,000,000
 and `too_high_work_report_gas` rejects one with 10,000,029. The tiny
 20,000,000 block budget covers two cores. These fixture parameters are
 separate from the full Gray Paper constants.
+
+The appended `blockAccGas` (unsigned 64-bit gas) and `expungePeriod`
+(unsigned 32-bit slots) must also be initialized in raw configurations.
+The full profile uses 16,450,000,000 gas and 19,200 slots. The
+[pinned tiny profile](https://github.com/jam-conformance/jam-test-vectors/blob/3044cc34256adc5fad4699935d04c24a41e7e5cd/README.md)
+uses 20,000,000 gas and 32 slots. These fields supply the block gas floor
+for §12 and the strict expiration delay for Appendix B `forget`.
+The raw configuration layout changes. Wire encodings remain unchanged.
 
 Both profiles apply [v0.8.1 Safrole](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L299-L319).
 The [validator count rule](https://github.com/gavofyork/graypaper/blob/v0.8.1/text/safrole.tex#L94-L102)
