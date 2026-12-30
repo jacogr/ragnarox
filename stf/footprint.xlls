@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accounts.tex, eq:deposits. These pure projections
+; charge dictionary entries, independently of how the state is stored.
+&import <rx-types:stateaccount> { %ServiceAccount }
+
+%Footprint = &struct { items: i32, octets: i64 }
+
+; A present empty key/value pair still occupies one dictionary entry.
+define ?%Footprint @footprint.storage(i64 %key, i64 %value) {
+	; Check the key against definitions.tex bloblength before summing.
+	&if icmp ugt i64 %key, 4294967295 { &ret(none) }
+	; The value is a separate blob with its own length bound.
+	&if icmp ugt i64 %value, 4294967295 { &ret(none) }
+	~cost: %Footprint
+	~cost/items = 1
+	~cost/octets = add i64 34, &(add i64 %key, %value)
+	&ret ~cost
+}
+
+; Charge both records on solicitation, even before the preimage arrives.
+define ?%Footprint @footprint.request(i64 %length) {
+	; The two largest blob lengths are reserved state-key prefixes.
+	&if icmp uge i64 %length, 4294967294 { &ret(none) }
+	~cost: %Footprint
+	~cost/items = 2
+	~cost/octets = add i64 81, %length
+	&ret ~cost
+}
+
+; Project a replacement without mutating state. A missing side costs zero.
+define ?%ServiceAccount @account.replace(%ServiceAccount %account, %Footprint %old, %Footprint %new) {
+	; Removing more than the trusted totals indicates inconsistent inputs.
+	&if icmp ult i32 %account/items, %old/items { &ret(none) }
+	; A valid item count alone cannot cover an oversized removal.
+	&if icmp ult i64 %account/octets, %old/octets { &ret(none) }
+	%items = sub i32 %account/items, %old/items
+	%octets = sub i64 %account/octets, %old/octets
+	; Check capacity after removal so an equal replacement always fits.
+	&if icmp ugt i32 %new/items, &(sub i32 -1, %items) { &ret(none) }
+	; The serialized octet total has its own wider limit.
+	&if icmp ugt i64 %new/octets, &(sub i64 -1, %octets) { &ret(none) }
+	~next: %ServiceAccount = %account
+	~next/items = add i32 %items, %new/items
+	~next/octets = add i64 %octets, %new/octets
+	&ret ~next
+}
+
+; Both profiles share the base, item and octet prices 100, 10 and 1.
+; Keep the gross cost wide until the gratis offset has been applied.
+define private i128 @threshold(%ServiceAccount %account) {
+	%items = mul i128 10, &(zext i32 %account/items to i128)
+	%gross = add i128 &(add i128 %items, 100), &(zext i64 %account/octets to i128)
+	%credit = zext i64 %account/gratis to i128
+	; Excess credit cannot create a negative minimum.
+	&if icmp uge i128 %credit, %gross { &ret 0 }
+	&ret sub i128 %gross, %credit
+}
+
+; Only a representable minimum can be encoded in the eight-byte info field.
+define ?i64 @account.minimum(%ServiceAccount %account) {
+	%minimum = @threshold(%account)
+	; Reject a nonzero high word instead of truncating the threshold.
+	&if icmp ne i128 &(lshr i128 %minimum, 64), 0 { &ret(none) }
+	&ret trunc i128 %minimum to i64
+}
+
+; Protected funds contribute to storage coverage without becoming spendable.
+define i1 @account.funded(%ServiceAccount %account) {
+	%total = add i128 &(zext i64 %account/balance to i128), &(zext i64 %account/supervisorBalance to i128)
+	&ret icmp uge i128 %total, &(@threshold(%account))
+}
