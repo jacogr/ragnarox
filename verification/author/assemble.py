@@ -72,6 +72,7 @@ def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False)
         raise ValueError("changed signing message")
     # Reject damaged identity, state slot, provider proofs and seal separately.
     if negatives:
+        # Probe each field at its earliest rejection phase so a later check cannot mask a missed validation.
         for i, phase in [(0, 0), (1, 0), (3, 0), (10, 0), (12, 1), (13, 2), (14, 3)]:
             changed = fields.copy()
             value = fields[i]
