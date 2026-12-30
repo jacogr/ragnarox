@@ -1,0 +1,163 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Optional SQLite 3.55.0 adapter. See sqlite3.h in the generated build.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-storage:backend> { %Store, %Fetch }
+
+declare i32 @sqlite3_libversion_number()
+declare i32 @sqlite3_open_v2(ptr(&const i8), ptr(ptr), i32, ptr)
+declare i32 @sqlite3_close(ptr)
+declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
+declare i32 @sqlite3_prepare_v2(ptr, ptr(&const i8), i32, ptr(ptr), ptr)
+declare i32 @sqlite3_bind_blob64(ptr, i32, ptr(&const i8), i64, ptr)
+declare i32 @sqlite3_step(ptr)
+declare i32 @sqlite3_finalize(ptr)
+declare i32 @sqlite3_column_bytes(ptr, i32)
+declare ptr(&const i8) @sqlite3_column_blob(ptr, i32)
+declare i32 @sqlite3_column_type(ptr, i32)
+declare i32 @sqlite3_get_autocommit(ptr)
+declare i32 @sqlite3_changes(ptr)
+
+; Only fixed NUL-terminated statements are passed to sqlite3_exec.
+define private i1 @sql.exec(ptr %db, %Bytes %sql) {
+	%rc = call i32 @sqlite3_exec(ptr %db, ptr %sql/data, ptr null, ptr null, ptr null)
+	&ret icmp eq i32 %rc, 0
+}
+
+; Acquire the writer lock before the first read in a modifying transaction.
+define private i1 @sql.begin(ptr %db, i1 %write) {
+	; Never join someone else's transaction.
+	&if icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0 { &ret false }
+	; Readers need only a stable snapshot.
+	&if !%write { &ret @sql.exec(%db, &s"PRAGMA query_only=ON; BEGIN\00") }
+	&ret @sql.exec(%db, &s"PRAGMA query_only=OFF; BEGIN IMMEDIATE\00")
+}
+
+; Abort explicitly on any commit error that leaves a transaction active.
+define private i1 @sql.end(ptr %db, i1 %commit) {
+	; Some I/O errors can roll back a transaction automatically.
+	&if icmp ne i32 &(@sqlite3_get_autocommit(%db)), 0 { &ret false }
+	; On caller refusal, discard all staged writes.
+	&if !%commit { &ret @sql.exec(%db, &s"ROLLBACK\00") }
+	; A successful commit is the only success path for publication.
+	&if @sql.exec(%db, &s"COMMIT\00") { &ret true }
+	; A busy writer may still need an explicit rollback.
+	&if icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0 {
+		%dropped = @sql.exec(%db, &s"ROLLBACK\00")
+	}
+	&ret false
+}
+
+; The caller holds all bound byte slices through finalization (SQLITE_STATIC).
+define private i1 @sql.bind(ptr %stmt, i32 %index, %Bytes %bytes) {
+	; Empty values use a non-null address to distinguish an empty BLOB from NULL.
+	&if icmp eq i64 %bytes/len, 0 {
+		~empty: %Bytes = &s"\00"
+		&ret icmp eq i32 &(@sqlite3_bind_blob64(%stmt, %index, ~empty/data, 0, null)), 0
+	}
+	&ret icmp eq i32 &(@sqlite3_bind_blob64(%stmt, %index, %bytes/data, %bytes/len, null)), 0
+}
+
+; Copy the BLOB before sqlite3_step or sqlite3_finalize invalidates it.
+define private i1 @sql.fetch(ptr %stmt, %Bytes %key, %Slice(i8) %dst, &ref %Fetch ~out) {
+	&try @sql.bind(%stmt, 1, %key)
+	%rc = @sqlite3_step(%stmt)
+	; SQLITE_DONE is the only proof of absence.
+	&if icmp eq i32 %rc, 101 { &ret true }
+	&try icmp eq i32 %rc, 100
+	&try icmp eq i32 &(@sqlite3_column_type(%stmt, 0)), 4
+	%src = @sqlite3_column_blob(%stmt, 0)
+	%n = zext i32 &(@sqlite3_column_bytes(%stmt, 0)) to i64
+	&try icmp ule i64 %n, %dst/len
+	; SQLite can return a null pointer for an empty BLOB.
+	&if icmp ne i64 %n, 0 {
+		&try icmp ne ptr %src, null
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst/data, ptr %src, i64 %n, i1 false)
+	}
+	&try icmp eq i32 &(@sqlite3_step(%stmt)), 101
+	~out/found = true
+	~out/value = @slice.from<&const i8>(%dst/data, %n)
+	&ret true
+}
+
+; Finalize on every path after successful preparation.
+define private i1 @sql.read(ptr %db, %Bytes %key, %Slice(i8) %dst, &ref %Fetch ~out) {
+	&try icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0
+	~stmt: ptr = null
+	~sql: %Bytes = &s"SELECT v FROM rx WHERE k=?1"
+	&try icmp eq i32 &(@sqlite3_prepare_v2(%db, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0
+	%ok = @sql.fetch(~stmt, %key, %dst, ~out)
+	&try icmp eq i32 &(@sqlite3_finalize(~stmt)), 0
+	&ret %ok
+}
+
+; Bind a single binary key-value pair with no string interpolation.
+define private i1 @sql.put(ptr %stmt, %Bytes %key, %Bytes %value) {
+	&try @sql.bind(%stmt, 1, %key)
+	&try @sql.bind(%stmt, 2, %value)
+	&ret icmp eq i32 &(@sqlite3_step(%stmt)), 101
+}
+
+; Refuse writes outside a transaction, including after automatic rollback.
+define private i1 @sql.write(ptr %db, %Bytes %key, %Bytes %value, i1 %replace) {
+	&try icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0
+	~stmt: ptr = null
+	~sql: %Bytes = &s"INSERT INTO rx(k,v) VALUES(?1,?2)"
+	; Changing a mutable pointer is distinct from reserving an immutable identity.
+	&if %replace { ~sql = &s"INSERT INTO rx(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v" }
+	&try icmp eq i32 &(@sqlite3_prepare_v2(%db, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0
+	%ok = @sql.put(~stmt, %key, %value)
+	&try icmp eq i32 &(@sqlite3_finalize(~stmt)), 0
+	&try %ok
+	&ret icmp eq i32 &(@sqlite3_changes(%db)), 1
+}
+
+; Pass an absolute local path with exactly one terminal NUL byte.
+define ?%Store @sqlite.open(%Bytes %path) {
+	; Check the linked runtime before opening a file.
+	&if icmp ne i32 &(@sqlite3_libversion_number()), 3055000 { &ret(none) }
+	; Exclude empty paths and the filesystem root.
+	&if icmp ult i64 %path/len, 3 { &ret(none) }
+	; Require an ordinary absolute Unix path.
+	&if icmp ne i8 %path/data[0], 47 { &ret(none) }
+	%last = sub i64 %path/len, 1
+	; SQLite expects a terminated C string.
+	&if icmp ne i8 %path/data[%last], 0 { &ret(none) }
+	~i: i64 = 1
+	; A hidden suffix must never alias a different database path.
+	&while icmp ult i64 ~i, %last {
+		; Only the final byte may terminate the name.
+		&if icmp eq i8 %path/data[~i], 0 { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~db: ptr = null
+	; READWRITE | CREATE | FULLMUTEX | PRIVATECACHE | NOFOLLOW.
+	%rc = @sqlite3_open_v2(%path/data, &addr(~db), u0x01050006, null)
+	; Even a failed open can return an allocated connection handle.
+	&if icmp ne i32 %rc, 0 {
+		%closed = @sqlite3_close(~db)
+		&ret(none)
+	}
+	; Keep the schema independent of the stored protocol data.
+	&if !@sql.exec(~db, &s"PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; CREATE TABLE IF NOT EXISTS rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID\00") {
+		%failed = @sqlite3_close(~db)
+		&ret(none)
+	}
+	~s: %Store
+	~s/ctx = ~db
+	~s/begin = @sql.begin
+	~s/read = @sql.read
+	~s/write = @sql.write
+	~s/end = @sql.end
+	&ret ~s
+}
+
+; Close only after finishing outstanding work. Invalidate all handle copies.
+define i1 @sqlite.close(&ref %Store ~store) {
+	&try icmp ne ptr ~store/ctx, null
+	&try icmp eq i32 &(@sqlite3_close(~store/ctx)), 0
+	~store = zeroinitializer
+	&ret true
+}

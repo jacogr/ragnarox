@@ -81,3 +81,43 @@ targets x86-64-v3 on x86-64 and Armv8.2-A with SHA3 on Linux ARM64,
 both with generic tuning. Darwin ARM64 uses compiler defaults. Host
 generators use the upstream build defaults. Dynamic extension loading is
 disabled. Keep the upstream defaults for threading and durability.
+
+## Transactions
+
+[Backend](backend.xlls) is the native storage boundary. `%Store` owns
+one opaque context and begin, read, write and finish callbacks. A
+caller must exclusively lease the handle until it finishes a transaction.
+Use separate handles for concurrent work. Always call
+`@store.finish(store, success)` after a successful begin. Supply false
+on **any** failed operation. A false finish result denotes an aborted
+or uncertain transaction. Reopen and check the durable result before
+taking any dependent action. Do not retry a signing request on that basis.
+
+`@store.read` copies into a disjoint caller buffer. A present result
+with `found` clear means absent. A present empty value is distinct.
+An absent result is an error, including short storage. Use
+`@store.write` with `replace` clear for insert-only keys. The backend
+borrows keys and values only during the call. Keep all transaction
+buffers live for their respective calls.
+
+[SQLite](sqlite.xlls) takes an absolute local path with one final NUL byte.
+Use a private local database per chain on a filesystem supporting
+SQLite locking and sync. Close the handle once with `@sqlite.close` and
+discard its copies. The adapter opens in private-cache, full-mutex mode,
+requires the pinned runtime and refuses symlink traversal. It uses
+SQLite's default rollback journal on a fresh database, full synchronous
+writes and fullfsync where supported. Read transactions use query-only
+mode. Write transactions use `BEGIN IMMEDIATE`. Lock contention is an
+explicit failure. The table `rx` stores binary keys and values. Keys
+are unique. An explicit rollback discards the entire transaction.
+
+After `make storage-sqlite`, run
+`python3 -B verification/storage/transactions.py`. This compiles the
+native adapter and uses a temporary database per optimization level.
+Checks include two competing writers, a reader blocking commit, rollback
+after a duplicate insert, read-only refusal, binary values, insufficient
+space and reopen.
+
+The independent [Verify storage](../.github/workflows/verify-storage.yml)
+workflow runs these checks on Linux x86-64 and ARM64 after each push to
+master. Pull request checks and ordinary setup omit this optional build.

@@ -1,0 +1,61 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Test the native transaction facade independently of block admission.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+
+; All writers contend on the same file. A rejection rolls back earlier rows.
+define i1 @rx_transactions(ptr(&const i8) %file, i64 %length) {
+	%path = @slice.from<&const i8>(%file, %length)
+	&try(none) @sqlite.open(&s"relative\00")
+	&try(none) @sqlite.open(&s"/tmp\00suffix\00")
+	&try(none) @sqlite.open(@slice.from<&const i8>(%file, &(sub i64 %length, 1)))
+	~a = &try(success) @sqlite.open(%path)
+	~b = &try(success) @sqlite.open(%path)
+	~buf: [4 x i8]
+	%space = @slice.from(&addr(~buf[0]), 4)
+	&try !@store.write(~a, &s"a", &s"lost", false)
+	&try @store.begin(~a, true)
+	&try !@store.begin(~b, true)
+	&try !@store.begin(~a, false)
+	&try @store.write(~a, &s"a", &s"data", false)
+	&try @store.write(~a, &s"z", zeroinitializer, false)
+	&try @store.finish(~a, true)
+	&try @store.begin(~b, false)
+	%read = &try(success) @store.read(~b, &s"a", %space)
+	&try %read/found
+	&try @str.equal(%read/value, &s"data")
+	&try(none) @store.read(~b, &s"a", zeroinitializer)
+	%empty = &try(success) @store.read(~b, &s"z", zeroinitializer)
+	&try %empty/found
+	&try icmp eq i64 %empty/value/len, 0
+	; A live reader prevents a rollback-journal writer from committing.
+	&try @store.begin(~a, true)
+	&try @store.write(~a, &s"blocked", &s"x", true)
+	&try !@store.finish(~a, true)
+	&try !@store.write(~b, &s"c", &s"x", true)
+	&try !@store.finish(~b, false)
+	&try @store.begin(~b, true)
+	&try @store.write(~b, &s"c", &s"x", false)
+	&try !@store.write(~b, &s"a", &s"dup", false)
+	&try !@store.finish(~b, false)
+	&try @store.begin(~a, true)
+	&try @store.write(~a, &s"a", &s"next", true)
+	&try @store.finish(~a, true)
+	&try @sqlite.close(~a)
+	&try @sqlite.close(~b)
+	~again = &try(success) @sqlite.open(%path)
+	&try @store.begin(~again, false)
+	%refused = &try(success) @store.read(~again, &s"blocked", %space)
+	&try !%refused/found
+	%missing = &try(success) @store.read(~again, &s"c", %space)
+	&try !%missing/found
+	%updated = &try(success) @store.read(~again, &s"a", %space)
+	&try %updated/found
+	&try @str.equal(%updated/value, &s"next")
+	&try @store.finish(~again, true)
+	&ret @sqlite.close(~again)
+}
