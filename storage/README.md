@@ -45,3 +45,39 @@ output on failure. Decoded slices borrow the input and state slots.
 
 Run `tools/native-xllc test tests/storage/record.xlls -O0` and repeat
 at `-O3` for Tiny and Full structural round trips and damaged records.
+
+## Optional SQLite build
+
+Use `make storage-sqlite` to initialize just the SQLite dependency and
+produce `build/storage/sqlite3.o`. The storage adapter links this host
+object explicitly. Protocol tests and normal setup do not need SQLite.
+
+The gitlink pins the [official Git mirror](https://github.com/sqlite/sqlite)
+at `65ceee7c97b1ec3db2c2e76a78f3c254abc1d473`, release
+`version-3.55.0`. The build verifies the Fossil source ID and SHA3-256
+of the generated C amalgamation against the
+[upstream release entry](https://sqlite.org/releaselog/3_55_0.html).
+When updating the pin, update both identifiers in
+[the setup helper](../tools/storage_sqlite.py) from the corresponding
+release. Check the source checkout and repeat generation in clean build
+directories before reviewing the change.
+
+The submodule defaults to `update = none` and shallow initialization.
+For a missing or empty directory the helper invokes
+`git submodule update --init --checkout --depth 1 -- vendor/sqlite`.
+It refuses other revisions, branches, modified sources and untracked
+files. Preserve local changes before preparing a clean detached checkout.
+Keep the initialized checkout at the pinned revision across invocations.
+
+Requirements include Python 3, Git, a POSIX shell, make, a host C
+compiler named `cc` and network access for the initial fetch. Build
+products stay under `build/storage/`. The upstream configure script
+runs out of tree with `--disable-tcl --disable-shared`. It can build the
+included Jim Tcl interpreter for source generation. The helper builds
+`sqlite3.c` and `sqlite3.h`, verifies the release and compiles with
+`-O3 -fPIC -DSQLITE_OMIT_LOAD_EXTENSION` and the
+[shared native flags](../verification/native_target.py). The object
+targets x86-64-v3 on x86-64 and Armv8.2-A with SHA3 on Linux ARM64,
+both with generic tuning. Darwin ARM64 uses compiler defaults. Host
+generators use the upstream build defaults. Dynamic extension loading is
+disabled. Keep the upstream defaults for threading and durability.
