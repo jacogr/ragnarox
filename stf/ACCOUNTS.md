@@ -115,3 +115,36 @@ or recover logical keys from hashed records.
 
 Run `tools/native-xllc test tests/stf/services.xlls -O0` and repeat at
 `-O3` for [journal and dictionary cases](../tests/stf/services.xlls).
+
+## Availability and authority
+
+[Service policy](servicepolicy.xlls) imports the same journal. Use
+`<rx-stf:servicepolicy>` for the following reads and predicates.
+
+* `@services.available(history, slot)` implements `eq:historicallookup`.
+  Empty histories are unavailable. A single opening includes its slot.
+  The second marker closes the first interval exclusively, and the third
+  opens a second interval inclusively.
+* `@services.historical(view, id, hash, slot)` uses the request for the
+  actual stored length. `@services.code(view, id)` instead resolves the
+  account code hash directly under §9 Code and Gas. Both return optional
+  `%DataRead`. A missing service gives absent code. Callers validate
+  program format in the invocation layer.
+* `@services.supervisor(view, target)` implements `eq:effectivesupervisor`.
+  Call on an existing target. A missing designated supervisor or a
+  different creation slot returns the target itself. A missing target
+  or malformed account returns `none`. For ordinary writes permit the
+  target or this effective supervisor. Changing the supervisor or
+  spending protected funds requires the effective supervisor.
+* `@privileges.assigner(config, privileges, core)` returns the decoded
+  service ID or `none` for an invalid index or packed extent.
+  `@privileges.bless(config, caller, prior, proposed)` evaluates the
+  [Appendix B](../vendor/graypaper/text/pvm_invocations.tex) permission
+  predicate for two decoded, canonical privilege sets. Only the prior
+  manager may change the manager or always-accumulate dictionary.
+  Delegator, registrar and each core owner may transfer the roles they
+  hold. Invocation code handles sentinels, duplicate entries and register
+  ranges. Concurrent changes are resolved during accumulation.
+
+Run `tools/native-xllc test tests/stf/servicepolicy.xlls -O0` and repeat
+at `-O3` for [policy cases](../tests/stf/servicepolicy.xlls).

@@ -1,0 +1,127 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-hash:blake2b> { @blake2b.256 }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:statecontrol> { %Privileges, %AlwaysAcc }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %StateEntry, %RequestTimes, @state.preimage, @state.request }
+&import <rx-stf:services> { %Services, %ServiceChange, @services.put, @services.delete }
+&import <rx-stf:servicepolicy> {
+	@services.supervisor, @services.historical, @services.available, @services.code, @privileges.assigner, @privileges.bless
+}
+
+&test "service code and historical availability use different predicates" {
+	~view: %Services = zeroinitializer
+	~log: [1 x %ServiceChange]
+	~buf: [105 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 1)
+	~view/arena = @slice.from(&addr(~buf[0]), 105)
+	~entries: [2 x %StateEntry]
+	~digest: [32 x i8]
+	@blake2b.256(&s"abc", ~digest)
+	~account: %ServiceAccount = zeroinitializer
+	~account/code/bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~account/items = 2
+	~account/octets = 84
+	~id: %ServiceId = zeroinitializer
+	~times: %RequestTimes = zeroinitializer
+	~slot: %TimeSlot = zeroinitializer
+	&try !@services.available(~times, ~slot)
+	~times/count = 1
+	~times/slots[0]/value = 4
+	~slot/value = 3
+	&try !@services.available(~times, ~slot)
+	~slot/value = 4
+	&try @services.available(~times, ~slot)
+	~times/count = 2
+	~times/slots[1]/value = 9
+	~slot/value = 8
+	&try @services.available(~times, ~slot)
+	~slot/value = 9
+	&try !@services.available(~times, ~slot)
+	~times/count = 3
+	~times/slots[2]/value = 12
+	~wire: [13 x i8]
+	&try @state.preimage(~id, ~account/code, &s"abc", ~entries[0])
+	&try @state.request(~id, ~account/code, 3, ~times, @slice.from(&addr(~wire[0]), 13), ~entries[1])
+	~view/prior = @slice.from<&const %StateEntry>(&addr(~entries[0]), 2)
+	&try @services.put(~view, ~id, ~account)
+	%closed = &try @services.historical(~view, ~id, ~account/code, ~slot)
+	&try icmp eq i1 %closed/present, false
+	%code = &try @services.code(~view, ~id)
+	&try %code/present
+	&try icmp eq i64 %code/value/len, 3
+	~slot/value = 12
+	%again = &try @services.historical(~view, ~id, ~account/code, ~slot)
+	&try %again/present
+	~slot/value = 4
+	&try @services.available(~times, ~slot)
+}
+
+&test "reusing a designated supervisor ID cannot restore its authority" {
+	~view: %Services = zeroinitializer
+	~log: [4 x %ServiceChange]
+	~buf: [315 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 4)
+	~view/arena = @slice.from(&addr(~buf[0]), 315)
+	~id: %ServiceId = zeroinitializer
+	~account: %ServiceAccount = zeroinitializer
+	~account/code/bytes = &s"01234567890123456789012345678901"
+	~account/supervisor/value = 42
+	~account/supervisorCreated/value = 10
+	&try(none) @services.supervisor(~view, ~id)
+	&try @services.put(~view, ~id, ~account)
+	%missing = &try @services.supervisor(~view, ~id)
+	&try icmp eq i32 %missing/value, 0
+	~account/created/value = 10
+	&try @services.put(~view, ~account/supervisor, ~account)
+	%valid = &try @services.supervisor(~view, ~id)
+	&try icmp eq i32 %valid/value, 42
+	&try @services.delete(~view, ~account/supervisor)
+	%deleted = &try @services.supervisor(~view, ~id)
+	&try icmp eq i32 %deleted/value, 0
+	~account/created/value = 11
+	&try @services.put(~view, ~account/supervisor, ~account)
+	%reused = &try @services.supervisor(~view, ~id)
+	&try icmp eq i32 %reused/value, 0
+}
+
+&test "a role holder can transfer owned roles without manager authority" {
+	%cfg = @config.tiny()
+	~old: %Privileges = zeroinitializer
+	~before: [8 x i8] = zeroinitializer
+	~before[0] = 8
+	~before[4] = 7
+	~before[5] = 1
+	~old/assigners = @slice.from<&const i8>(&addr(~before[0]), 8)
+	~old/delegator/value = 8
+	~old/registrar/value = 9
+	~fixed: [2 x %AlwaysAcc] = zeroinitializer
+	~old/always = @slice.from(&addr(~fixed[0]), 1)
+	%owner = &try @privileges.assigner(%cfg, ~old, 1)
+	&try icmp eq i32 %owner/value, 263
+	&try(none) @privileges.assigner(%cfg, ~old, 2)
+	~new: %Privileges = ~old
+	~after: [8 x i8] = ~before
+	~after[0] = 1
+	~new/assigners = @slice.from<&const i8>(&addr(~after[0]), 8)
+	~new/delegator/value = 1
+	&try @privileges.bless(%cfg, ~old/delegator, ~old, ~new)
+	~after[4] = 2
+	&try !@privileges.bless(%cfg, ~old/delegator, ~old, ~new)
+	~after[4] = 7
+	~new/registrar/value = 1
+	&try !@privileges.bless(%cfg, ~old/delegator, ~old, ~new)
+	~new = ~old
+	~new/registrar/value = 1
+	&try @privileges.bless(%cfg, ~old/registrar, ~old, ~new)
+	~new/always = @slice.from(&addr(~fixed[1]), 1)
+	~fixed[1]/gas = 1
+	&try !@privileges.bless(%cfg, ~old/registrar, ~old, ~new)
+	&try @privileges.bless(%cfg, ~old/manager, ~old, ~new)
+	~new/assigners/len = 7
+	&try !@privileges.bless(%cfg, ~old/manager, ~old, ~new)
+}

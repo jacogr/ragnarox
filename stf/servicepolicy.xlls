@@ -1,0 +1,114 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 accounts.tex. Resolve reads and authority against the
+; caller's selected journal prefix without granting any mutation rights.
+&import <lib:slice> { @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:primitive> { %ServiceId, %Hash, %TimeSlot, @service.read }
+&import <rx-types:config> { %Config }
+&import <rx-types:statecontrol> { %Privileges }
+&import <rx-types:staterecord> { %RequestTimes }
+&import <rx-stf:services> { %Services, %DataRead, @services.account, @services.preimage, @services.request }
+
+; Equation historicallookup includes each opening slot and excludes closure.
+define i1 @services.available(%RequestTimes %history, %TimeSlot %slot) {
+	~times: %RequestTimes = %history
+	&try icmp ule i64 %history/count, 3
+	&try icmp ne i64 %history/count, 0
+	; Reopened data remains available from its third marker.
+	&if icmp eq i64 %history/count, 3 {
+		; Test this interval independently of the earlier window.
+		&if icmp uge i32 %slot/value, ~times/slots[2]/value { &ret true }
+	}
+	&try icmp uge i32 %slot/value, ~times/slots[0]/value
+	; A single opening marker has no closing bound.
+	&if icmp eq i64 %history/count, 1 { &ret true }
+	&ret icmp ult i32 %slot/value, ~times/slots[1]/value
+}
+
+; Resolve the request by the actual preimage length, even for an empty blob.
+define ?%DataRead @services.historical(&const %Services ~view, %ServiceId %id, %Hash %hash, %TimeSlot %slot) {
+	%blob = &try @services.preimage(~view, %id, %hash)
+	; An absent blob cannot be historically available.
+	&if !%blob/present { &ret %blob }
+	%history = &try @services.request(~view, %id, %hash, &(trunc i64 %blob/value/len to i32))
+	; Hide the payload outside its availability windows.
+	&if !@services.available(%history/value, %slot) {
+		~absent: %DataRead = zeroinitializer
+		&ret ~absent
+	}
+	&ret %blob
+}
+
+; Account code uses the stored preimage directly, without a historical filter.
+define ?%DataRead @services.code(&const %Services ~view, %ServiceId %id) {
+	%account = &try @services.account(~view, %id)
+	; The caller can distinguish a missing service with a separate account read.
+	&if !%account/present {
+		~absent: %DataRead = zeroinitializer
+		&ret ~absent
+	}
+	&ret &try @services.preimage(~view, %id, %account/value/code)
+}
+
+; Equation effectivesupervisor ranges over existing targets only.
+define ?%ServiceId @services.supervisor(&const %Services ~view, %ServiceId %target) {
+	%subject = &try @services.account(~view, %target)
+	; There is no authority to resolve for a missing target.
+	&if !%subject/present { &ret(none) }
+	%id = %subject/value/supervisor
+	%designated = &try @services.account(~view, %id)
+	; Removal restores supervision to the target.
+	&if !%designated/present { &ret %target }
+	; A recreated service cannot inherit the prior occupant's authority.
+	&if icmp ne i32 %designated/value/created/value, %subject/value/supervisorCreated/value { &ret %target }
+	&ret %id
+}
+
+; Recover the owner of one core from the packed privilege chapter.
+define ?%ServiceId @privileges.assigner(%Config %cfg, %Privileges %p, i32 %core) {
+	; Reject a bad core before calculating its byte position.
+	&if icmp uge i32 %core, %cfg/cores { &ret(none) }
+	%width = mul i64 &(zext i32 %cfg/cores to i64), 4
+	; The entire packed sequence must match the selected profile.
+	&if icmp ne i64 %p/assigners/len, %width { &ret(none) }
+	%offset = mul i64 &(zext i32 %core to i64), 4
+	%bytes = &try @slice.sub(%p/assigners, %offset, 4)
+	~r: %Reader = @reader.from(%bytes)
+	&ret &try @service.read(~r)
+}
+
+; A non-manager may retain a role or transfer one they already hold.
+define private i1 @owned(%ServiceId %caller, %ServiceId %old, %ServiceId %next) {
+	&ret or i1 &(icmp eq i32 %old/value, %next/value), &(icmp eq i32 %caller/value, %old/value)
+}
+
+; Appendix B bless permission predicate on canonical prior and proposed values.
+define i1 @privileges.bless(%Config %cfg, %ServiceId %caller, %Privileges %old, %Privileges %next) {
+	%width = mul i64 &(zext i32 %cfg/cores to i64), 4
+	&try icmp eq i64 %old/assigners/len, %width
+	&try icmp eq i64 %next/assigners/len, %width
+	; The manager may alter every role and the always-accumulate dictionary.
+	&if icmp eq i32 %caller/value, %old/manager/value { &ret true }
+	&try icmp eq i32 %old/manager/value, %next/manager/value
+	&try @owned(%caller, %old/delegator, %next/delegator)
+	&try @owned(%caller, %old/registrar, %next/registrar)
+	&try icmp eq i64 %old/always/len, %next/always/len
+	~i: i64 = 0
+	; Canonical service order makes dictionary equality pairwise.
+	&while icmp ult i64 ~i, %old/always/len {
+		&try icmp eq i32 %old/always/data[~i]/service/value, %next/always/data[~i]/service/value
+		&try icmp eq i64 %old/always/data[~i]/gas, %next/always/data[~i]/gas
+		~i = add i64 ~i, 1
+	}
+	~core: i32 = 0
+	; Each assigner may pass on only their own cores.
+	&while icmp ult i32 ~core, %cfg/cores {
+		%before = &try(success) @privileges.assigner(%cfg, %old, ~core)
+		%after = &try(success) @privileges.assigner(%cfg, %next, ~core)
+		&try @owned(%caller, %before, %after)
+		~core = add i32 ~core, 1
+	}
+	&ret true
+}
