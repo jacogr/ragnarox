@@ -10,6 +10,10 @@
 &import <rx-crypto:ed25519point> { %Point, @point.add }
 &import <rx-crypto:ed25519base> { @base.coordinate }
 
+&cfg(define = "ed25519_vector") {
+	&import <rx-crypto:ed25519vector> { %Quad, @pack4, @unpack4, @mixed4, @double4 }
+}
+
 %Digits = &alias [257 x i8]
 %Niels = &struct { plus: %Field, minus: %Field, z: %Field, t2d: %Field }
 %Completed = &struct { x: %Field, y: %Field, z: %Field, t: %Field }
@@ -137,6 +141,20 @@ define private i64 @odd.index(i8 %digit) {
 	&ret lshr i64 %abs, 1
 }
 
+&cfg(define = "ed25519_vector") {
+; Convert a public signed digit to the vector backend's cached form.
+define private %Quad @cached4(&const %Niels ~q, i1 %negative) {
+	~zz: %Field = @fe.add(~q/z, ~q/z)
+	; Negative digits exchange the first two coordinates and negate the last one.
+	&if %negative {
+		~zero: %Field = zeroinitializer
+		~t: %Field = @fe.sub(~zero, ~q/t2d)
+		&ret @pack4(~q/plus, ~q/minus, ~zz, ~t)
+	}
+	&ret @pack4(~q/minus, ~q/plus, ~zz, ~q/t2d)
+}
+}
+
 ; Compute [s]B + [h]A for the already negated public key A.
 define %Point @point.joint(&const %Point ~a, &const [32 x i8] ~s, &const [32 x i8] ~h) {
 	~sd: %Digits = @naf(~s, 8)
@@ -152,9 +170,6 @@ define %Point @point.joint(&const %Point ~a, &const [32 x i8] ~s, &const [32 x i
 		~table[~i] = @niels(~odd)
 		~i = add i64 ~i, 1
 	}
-	~p: %Projective = zeroinitializer
-	~p/y[0] = 1
-	~p/z[0] = 1
 	~i = 256
 	; Skip leading zeros but always process digit zero for the identity case.
 	&while icmp ne i64 ~i, 0 {
@@ -162,32 +177,68 @@ define %Point @point.joint(&const %Point ~a, &const [32 x i8] ~s, &const [32 x i
 		&if icmp ne i8 &(or i8 ~sd[~i], ~hd[~i]), 0 { &break }
 		~i = sub i64 ~i, 1
 	}
-	~r: %Completed
-	; Share one doubling per position between the two digit streams.
-	&while true {
-		~r = @double(~p)
-		%hbit = ~hd[~i]
-		; Variable-base digits index the eight projective entries.
-		&if icmp ne i8 %hbit, 0 {
-			~v: %Point = @extend(~r)
-			%j = @odd.index(%hbit)
-			~r = @mixed(~v, ~table[%j], &(icmp slt i8 %hbit, 0), false)
+	&cfg(define = "ed25519_vector") {
+		~acc: %Quad = zeroinitializer
+		~acc[0] = <i32 0, i32 1, i32 1, i32 0>
+		; Both scalar streams share a packed extended accumulator.
+		&while true {
+			~acc = @double4(~acc)
+			%hbit = ~hd[~i]
+			; The temporary table uses projective Niels coordinates.
+			&if icmp ne i8 %hbit, 0 {
+				%j = @odd.index(%hbit)
+				~v: %Quad = @cached4(~table[%j], &(icmp slt i8 %hbit, 0))
+				~acc = @mixed4(~acc, ~v)
+			}
+			%sbit = ~sd[~i]
+			; Fixed odd multiples have implicit affine Z = 1.
+			&if icmp ne i8 %sbit, 0 {
+				%k = mul i64 &(@odd.index(%sbit)), 3
+				~b: %Niels = zeroinitializer
+				~b/z[0] = 1
+				~b/plus = @base.coordinate(%k)
+				~b/minus = @base.coordinate(&(add i64 %k, 1))
+				~b/t2d = @base.coordinate(&(add i64 %k, 2))
+				~u: %Quad = @cached4(~b, &(icmp slt i8 %sbit, 0))
+				~acc = @mixed4(~acc, ~u)
+			}
+			; Finish both signed digits before returning to scalar coordinates.
+			&if icmp eq i64 ~i, 0 { &break }
+			~i = sub i64 ~i, 1
 		}
-		%sbit = ~sd[~i]
-		; Base digits index the 64 affine entries, three fields each.
-		&if icmp ne i8 %sbit, 0 {
-			~u: %Point = @extend(~r)
-			%k = mul i64 &(@odd.index(%sbit)), 3
-			~b: %Niels = zeroinitializer
-			~b/plus = @base.coordinate(%k)
-			~b/minus = @base.coordinate(&(add i64 %k, 1))
-			~b/t2d = @base.coordinate(&(add i64 %k, 2))
-			~r = @mixed(~u, ~b, &(icmp slt i8 %sbit, 0), true)
-		}
-		; The last result goes directly to extended coordinates.
-		&if icmp eq i64 ~i, 0 { &break }
-		~p = @ed25519.window.project(~r)
-		~i = sub i64 ~i, 1
+		&ret @unpack4(~acc)
 	}
-	&ret @extend(~r)
+	&cfg(define != "ed25519_vector") {
+		~p: %Projective = zeroinitializer
+		~p/y[0] = 1
+		~p/z[0] = 1
+		~r: %Completed
+		; Share one doubling per position between the two digit streams.
+		&while true {
+			~r = @double(~p)
+			%hbit = ~hd[~i]
+			; Variable-base digits index the eight projective entries.
+			&if icmp ne i8 %hbit, 0 {
+				~v: %Point = @extend(~r)
+				%j = @odd.index(%hbit)
+				~r = @mixed(~v, ~table[%j], &(icmp slt i8 %hbit, 0), false)
+			}
+			%sbit = ~sd[~i]
+			; Base digits index the 64 affine entries, three fields each.
+			&if icmp ne i8 %sbit, 0 {
+				~u: %Point = @extend(~r)
+				%k = mul i64 &(@odd.index(%sbit)), 3
+				~b: %Niels = zeroinitializer
+				~b/plus = @base.coordinate(%k)
+				~b/minus = @base.coordinate(&(add i64 %k, 1))
+				~b/t2d = @base.coordinate(&(add i64 %k, 2))
+				~r = @mixed(~u, ~b, &(icmp slt i8 %sbit, 0), true)
+			}
+			; The last result goes directly to extended coordinates.
+			&if icmp eq i64 ~i, 0 { &break }
+			~p = @ed25519.window.project(~r)
+			~i = sub i64 ~i, 1
+		}
+		&ret @extend(~r)
+	}
 }
