@@ -17,7 +17,7 @@ sys.path.insert(0, str(HERE.parent / "trie"))
 import sweep
 import verify
 
-CHAPTERS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16)
+CHAPTERS = tuple(range(1, 17))
 
 
 def native(out):

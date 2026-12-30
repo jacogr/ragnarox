@@ -1,0 +1,90 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:statework> {
+	%Assignment, %Ready, %ReadySlot, @state.assignments.read, @state.assignments.write,
+	@state.ready.read, @state.ready.write
+}
+
+&test "availability assignments retain two timestamps and optional core positions" {
+	; One present guarantee with a 393-byte report followed by one absent core.
+	~data: [536 x i8] = zeroinitializer
+	~data[0] = 1
+	~data[69] = 6
+	~data[310] = 1
+	~data[311] = 7
+	~data[394] = 42
+	~data[398] = 2
+	~data[465] = 1
+	~data[531] = 43
+	~slots: [2 x %Assignment]
+	~digest: %WorkDigest
+	%space = @slice.from(&addr(~slots[0]), 2)
+	%pool = @slice.from(&addr(~digest), 1)
+	%tiny = @config.tiny()
+	%wire = @slice.from<&const i8>(&addr(~data[0]), 536)
+	~r: %Reader = @reader.from(%wire)
+	~data[535] = 2
+	&try(none) @state.assignments.read(~r, %tiny, %space, %pool)
+	&try icmp eq i64 ~r/pos, 0
+	~data[535] = 0
+	%items = &try @state.assignments.read(~r, %tiny, %space, %pool)
+	&try icmp eq i64 ~r/pos, 536
+	&try icmp eq i32 ~slots[0]/guarantee/slot/value, 42
+	&try icmp eq i32 ~slots[0]/timestamp/value, 43
+	&try !~slots[1]/present
+	~out: [536 x i8] = zeroinitializer
+	~stage: [536 x i8]
+	%src = @slice.from<&const %Assignment>(%items/data, %items/len)
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~out[0]), 536)))
+	&try !@state.assignments.write(~w, %tiny, %src, @slice.from(&addr(~stage[0]), 535))
+	&try icmp eq i64 ~w/pos, 0
+	&try icmp eq i8 ~out[0], 0
+	&try @state.assignments.write(~w, %tiny, %src, @slice.from(&addr(~stage[0]), 536))
+	&try @str.equal(@slice.from<&const i8>(&addr(~out[0]), 536), %wire)
+}
+
+&test "ready reports partition records and digest slots across the epoch" {
+	; Slots zero and eleven each carry one report. Only the first has dependencies.
+	~data: [832 x i8] = zeroinitializer
+	~data[0] = 1
+	~data[69] = 6
+	~data[310] = 1
+	~data[311] = 7
+	~data[394] = 1
+	~data[426] = 99
+	~data[437] = 1
+	~data[506] = 6
+	~data[747] = 1
+	~data[748] = 8
+	~slots: [12 x %ReadySlot]
+	~rows: [2 x %Ready]
+	~digests: [2 x %WorkDigest]
+	%space = @slice.from(&addr(~slots[0]), 12)
+	%records = @slice.from(&addr(~rows[0]), 2)
+	%pool = @slice.from(&addr(~digests[0]), 2)
+	%tiny = @config.tiny()
+	%wire = @slice.from<&const i8>(&addr(~data[0]), 832)
+	~r: %Reader = @reader.from(%wire)
+	&try(none) @state.ready.read(~r, %tiny, %space, %records, @slice.from(&addr(~digests[0]), 1))
+	&try(none) @state.ready.read(~r, %tiny, %space, @slice.from(&addr(~rows[0]), 1), %pool)
+	&try icmp eq i64 ~r/pos, 0
+	%items = &try @state.ready.read(~r, %tiny, %space, %records, %pool)
+	&try icmp eq i64 ~r/pos, 832
+	&try icmp eq i64 ~slots[1]/len, 0
+	&try icmp eq i8 ~rows[0]/dependencies/data[31], 99
+	&try icmp eq i32 ~slots[0]/data[0]/report/digests/data[0]/service/value, 7
+	&try icmp eq i32 ~slots[11]/data[0]/report/digests/data[0]/service/value, 8
+	~stage: [832 x i8]
+	~out: [832 x i8] = zeroinitializer
+	~w: %Writer = @writer.from(&(@slice.from(&addr(~out[0]), 832)))
+	%src = @slice.from<&const %ReadySlot>(%items/data, %items/len)
+	&try @state.ready.write(~w, %tiny, %src, @slice.from(&addr(~stage[0]), 832))
+	&try @str.equal(@slice.from<&const i8>(&addr(~out[0]), 832), %wire)
+}

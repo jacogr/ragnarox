@@ -18,6 +18,33 @@
 %Credential = &struct { validator: i64, signature: %Ed25519Signature }
 %Guarantee = &struct { report: %WorkReport, slot: %TimeSlot, count: i64, credentials: [3 x %Credential] }
 
+; Decode one guarantee for either a core assignment or a block sequence.
+define ?%Guarantee @guarantee.wire.read(&ref %Reader ~r, %Config %config, %Slice(%WorkDigest) %digests) {
+	~trial: %Reader = ~r
+	~g: %Guarantee = zeroinitializer
+	~g/report = &try @report.wire.read(~trial, %config, %digests)
+	~g/slot = &try @slot.read(~trial)
+	~g/count = &try @tag.read(~trial, 3)
+	; A guarantee needs credentials from at least two validators.
+	&if icmp ult i64 ~g/count, 2 { &ret(none) }
+	~j: i64 = 0
+	; Only the first count entries in the fixed storage are live.
+	&while icmp ult i64 ~j, ~g/count {
+		%index = &try @fixed.read(~trial, 2)
+		; Skip comparison for the first credential.
+		&if icmp ne i64 ~j, 0 {
+			%prior = sub i64 ~j, 1
+			; Prevent duplicate and descending signers.
+			&if icmp ule i64 %index, ~g/credentials[%prior]/validator { &ret(none) }
+		}
+		~g/credentials[~j]/validator = %index
+		~g/credentials[~j]/signature = &try @ed.signature.read(~trial)
+		~j = add i64 ~j, 1
+	}
+	~r = ~trial
+	&ret ~g
+}
+
 ; Structural block decoding preserves the report wire form. Admission requires
 ; a separate checked report and validator assignment checks.
 define ?%Slice(%Guarantee) @guarantees.wire.read(&ref %Reader ~r, %Config %config, %Slice(%Guarantee) %slots, %Slice(%WorkDigest) %digests) {
@@ -29,32 +56,13 @@ define ?%Slice(%Guarantee) @guarantees.wire.read(&ref %Reader ~r, %Config %confi
 	; Each report borrows the next portion of the common digest pool.
 	&while icmp ult i64 ~i, %count {
 		%rest = &try @slice.sub(%digests, ~used, &(sub i64 %digests/len, ~used))
-		~g: %Guarantee = zeroinitializer
-		~g/report = &try @report.wire.read(~trial, %config, %rest)
+		~g: %Guarantee = &try @guarantee.wire.read(~trial, %config, %rest)
 		~used = add i64 ~used, ~g/report/digests/len
 		; Only later reports have a preceding core.
 		&if icmp ne i64 ~i, 0 {
 			%prev = sub i64 ~i, 1
 			; Core order is strict even in the structural codec.
 			&if icmp ule i64 ~g/report/core/value, %items/data[%prev]/report/core/value { &ret(none) }
-		}
-		~g/slot = &try @slot.read(~trial)
-		~g/count = &try @tag.read(~trial, 3)
-		; A credential needs at least two validators.
-		&if icmp ult i64 ~g/count, 2 { &ret(none) }
-		~j: i64 = 0
-		; Only the first count entries in the fixed storage are live.
-		&while icmp ult i64 ~j, ~g/count {
-			%index = &try @fixed.read(~trial, 2)
-			; Skip comparison for the first credential.
-			&if icmp ne i64 ~j, 0 {
-				%prior = sub i64 ~j, 1
-				; Prevent duplicate and descending signers.
-				&if icmp ule i64 %index, ~g/credentials[%prior]/validator { &ret(none) }
-			}
-			~g/credentials[~j]/validator = %index
-			~g/credentials[~j]/signature = &try @ed.signature.read(~trial)
-			~j = add i64 ~j, 1
 		}
 		%items/data[~i] = ~g
 		~i = add i64 ~i, 1
@@ -63,35 +71,41 @@ define ?%Slice(%Guarantee) @guarantees.wire.read(&ref %Reader ~r, %Config %confi
 	&ret %items
 }
 
+; Emit one guarantee into a disposable stage, without any outer count.
+define i1 @guarantee.wire.stage(&ref %Writer ~stage, %Config %config, &const %Guarantee ~g) {
+	&try icmp uge i64 ~g/count, 2
+	&try icmp ule i64 ~g/count, 3
+	&try @report.wire.stage(~stage, %config, ~g/report)
+	&try @slot.write(~stage, ~g/slot)
+	&try @tag.write(~stage, 3, ~g/count)
+	~j: i64 = 0
+	; Preserve the original signer order after checking strictness.
+	&while icmp ult i64 ~j, ~g/count {
+		; The first validator has no predecessor.
+		&if icmp ne i64 ~j, 0 {
+			%prior = sub i64 ~j, 1
+			&try icmp ugt i64 ~g/credentials[~j]/validator, ~g/credentials[%prior]/validator
+		}
+		&try @fixed.write(~stage, 2, ~g/credentials[~j]/validator)
+		&try @ed.signature.write(~stage, ~g/credentials[~j]/signature)
+		~j = add i64 ~j, 1
+	}
+	&ret true
+}
+
 ; Emit to disposable staging storage in report, slot and credential order.
 define i1 @guarantees.wire.stage(&ref %Writer ~stage, %Config %config, %Slice(%Guarantee) %items) {
 	&try @tag.write(~stage, &(zext i32 %config/cores to i64), %items/len)
 	~i: i64 = 0
-	; Bound both counts before indexing caller storage.
+	; Keep the outer core ordering check separate from credential order.
 	&while icmp ult i64 ~i, %items/len {
 		~g: %Guarantee = %items/data[~i]
-		&try icmp uge i64 ~g/count, 2
-		&try icmp ule i64 ~g/count, 3
 		; Each guarantee must be on a higher core than its predecessor.
 		&if icmp ne i64 ~i, 0 {
 			%prev = sub i64 ~i, 1
 			&try icmp ugt i64 ~g/report/core/value, %items/data[%prev]/report/core/value
 		}
-		&try @report.wire.stage(~stage, %config, ~g/report)
-		&try @slot.write(~stage, ~g/slot)
-		&try @tag.write(~stage, 3, ~g/count)
-		~j: i64 = 0
-		; Preserve the original signer order after checking strictness.
-		&while icmp ult i64 ~j, ~g/count {
-			; The first validator has no predecessor.
-			&if icmp ne i64 ~j, 0 {
-				%prior = sub i64 ~j, 1
-				&try icmp ugt i64 ~g/credentials[~j]/validator, ~g/credentials[%prior]/validator
-			}
-			&try @fixed.write(~stage, 2, ~g/credentials[~j]/validator)
-			&try @ed.signature.write(~stage, ~g/credentials[~j]/signature)
-			~j = add i64 ~j, 1
-		}
+		&try @guarantee.wire.stage(~stage, %config, ~g)
 		~i = add i64 ~i, 1
 	}
 	&ret true

@@ -226,3 +226,29 @@ and gas totals use canonical general naturals in the order specified by
 
 Give `@state.activity.write(writer, config, value, scratch)` disjoint
 scratch for the entire encoding. On failure only scratch can change.
+
+## Assignments and ready reports
+
+Use `<rx-types:statework>` for C(10) and C(14). These codecs handle
+structural wire data. They do not execute reports or decide whether
+the state transition is valid.
+
+- `@state.assignments.read(reader, config, slots, digests)` takes one
+  `%Assignment` slot per core. Each position starts with a presence
+  byte. Occupied positions carry a complete guarantee, including its
+  slot and credentials, followed by a separate assignment timestamp.
+  `@guarantee.wire.read` and `@guarantee.wire.stage` in
+  `<rx-types:guarantee>` handle a single guarantee. Discard a failed
+  stage. Core ordering across a block remains a sequence check.
+- `@state.ready.read(reader, config, slots, records, digests)` takes one
+  `%ReadySlot` per epoch position and one `%Ready` per report across all
+  positions. Each position starts with its report count. Each report
+  precedes a counted set of strictly increasing dependency hashes.
+
+Both readers use one `%WorkDigest` slot per result across all reports.
+Keep the input bytes and all disjoint caller buffers live and unchanged
+while using the returned views. Failure preserves the reader cursor and
+can alter the buffers. The corresponding `@state.assignments.write` and
+`@state.ready.write` take a writer, configuration, populated slice and
+disjoint scratch for the complete chapter. A failed write can change
+scratch only.
