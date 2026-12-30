@@ -67,7 +67,8 @@ Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The [wire types](../types/README.md)
 use `-I rx-types=types` and the PVM uses `-I rx-pvm=pvm`. Both depend on
 the codecs. The [hash functions](../lib/hash/README.md) use `-I rx-hash=lib/hash`
-independently of these modules. [Merkle trees](../merkle/README.md) use
+independently of these modules. The [Ed25519 arithmetic](../lib/crypto/README.md)
+uses `-I rx-crypto=lib/crypto`. [Merkle trees](../merkle/README.md) use
 `-I rx-merkle=merkle` and take a hash function as an argument.
 The [state trie](../trie/README.md) uses `-I rx-trie=trie` and Blake2b-256
 from `rx-hash`. These modules use xllc-lib through
