@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 guaranteeing.tex and reporting_assurance.tex, guarantorsig.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %Hash, %TimeSlot, %CoreIndex }
+&import <rx-types:config> { %Config }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-stf:reportrotation> { %ReportEpoch, @reports.rotation, @reports.previous }
+&import <rx-stf:reportcontext> { %ReportContext }
+&import <rx-stf:safrolekeys> { @safrole.filter, @safrole.null }
+
+; The caller authenticates the snapshot. A request pins both fork and slot.
+%GuaranteeHead = &struct {
+	hash: %Hash, config: %Config, epoch: %ReportEpoch, offenders: %Bytes, context: %ReportContext
+}
+%GuaranteeDuty = &struct {
+	head: %Hash, slot: %TimeSlot, signed: %TimeSlot, core: %CoreIndex, validator: i64
+}
+%Guarantor = &struct { index: i64, key: %Ed25519Key }
+%Guarantors = &struct { members: [3 x %Guarantor], count: i64, shards: i64 }
+
+; Select the assigned keys in validator order. Return absence for an
+; ineligible local signer or a core that cannot form a two-signature quorum.
+define ?%Guarantors @guarantee.assigned(&const %GuaranteeHead ~head, %GuaranteeDuty %duty) {
+	; A reorganization can replace the head without changing its slot.
+	&if icmp ne i64 ~head/hash/bytes/len, 32 { &ret(none) }
+	; Require the exact head named by the caller.
+	&if !@str.equal(~head/hash/bytes, %duty/head/bytes) { &ret(none) }
+	; A slot change also invalidates a prepared request.
+	&if icmp ne i32 ~head/epoch/slot/value, %duty/slot/value { &ret(none) }
+	%tiny = icmp eq i32 ~head/config/cores, 2
+	%period = select i1 %tiny, i32 4, i32 10
+	; Use the same profile rotation as the block transition.
+	&if icmp ne i32 ~head/epoch/period, %period { &ret(none) }
+	%old = &try @reports.previous(~head/epoch, %duty/signed)
+	%core = %duty/core/value
+	%active = ~head/epoch/active/len
+	; A previous assignment cannot revive an inactive core.
+	&if icmp uge i64 %core, &(udiv i64 %active, 3) { &ret(none) }
+	; Only present head vacancies are considered, without predicting assurances.
+	&if icmp ne i64 ~head/context/prior/len, &(zext i32 ~head/config/cores to i64) { &ret(none) }
+	~keys: [1023 x %ValidatorKey]
+	%space = @slice.from(&addr(~keys[0]), 1023)
+	; Reports validates the active population even for earlier signatures.
+	&if %old {
+		%current = &try @safrole.filter(~head/config, ~head/epoch/active, ~head/offenders, %space)
+	}
+	~cores: [1023 x i16]
+	%rotation = &try @reports.rotation(~head/config, ~head/epoch, %old, &(@slice.from(&addr(~cores[0]), 1023)))
+	%filtered = &try @safrole.filter(~head/config, %rotation/validators, ~head/offenders, %space)
+	; The validated active population bounds this core by the configured count.
+	&if ~head/context/prior/data[%core]/present { &ret(none) }
+	%null = @safrole.null()
+	~team: %Guarantors = zeroinitializer
+	~team/shards = %active
+	~local: i1 = false
+	~i: i64 = 0
+	; Keep original validator indices across filtering and epoch resizing.
+	&while icmp ult i64 ~i, %filtered/len {
+		%key = %filtered/data[~i]/ed
+		%assigned = icmp eq i64 &(zext i16 ~cores[~i] to i64), %core
+		%blocked = @str.equal(%key/bytes, %null/ed/bytes)
+		; Each core occurs exactly three times in a Reports rotation.
+		&if and i1 %assigned, &(xor i1 %blocked, true) {
+			~team/members[~team/count]/index = ~i
+			~team/members[~team/count]/key = %key
+			~team/count = add i64 ~team/count, 1
+			~local = or i1 ~local, &(icmp eq i64 ~i, %duty/validator)
+		}
+		~i = add i64 ~i, 1
+	}
+	; Reject a filtered, out-of-range or differently assigned local validator.
+	&if !~local { &ret(none) }
+	; This producer targets includable guarantees.
+	&if icmp ult i64 ~team/count, 2 { &ret(none) }
+	&ret ~team
+}
