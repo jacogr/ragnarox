@@ -1,6 +1,8 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-stf:accstate> { %AccState, %AccScratch, @acc.checkpoint, @acc.finish }
+&import <rx-stf:acchost> { @acc.host }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <rx-types:primitive> { %ServiceId }
 &import <rx-types:config> { @config.tiny }
@@ -8,7 +10,7 @@
 &import <rx-types:stateauth> { %AuthQueues }
 &import <rx-pvm:memory> { %Page, %Memory, @memory.init, @memory.map, &Access::Write }
 &import <rx-pvm:calls> { &HostCode::CORE, &HostCode::WHO, &HostCode::HUH }
-&import <rx-pvm:host> { &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
+&import <rx-pvm:host> { %Reply, &Reply::Continue, &Reply::Panic, &Reply::OutOfGas }
 &import <rx-stf:hostread> { &HostError::Resources }
 &import <rx-stf:hostroles> { %ControlBytes, @host.assign, @host.designate }
 
@@ -117,4 +119,83 @@
 	&try icmp eq i64 ~arena/used, 2017
 	&try icmp eq i8 ~staging/data[0], 6
 	&try icmp eq i8 ~staging/data[2016], 67
+}
+
+; Assign core zero while retaining authority for the next update.
+define private i1 @repeat.assign(&ref %AccState ~s, &ref %Memory ~ram, i8 %byte) {
+	~ram/pages/data[0]/bytes[0] = %byte
+	~r: [13 x i64] = zeroinitializer
+	~r[8] = 65536
+	~gas: i64 = 1818
+	~reply: %Reply = &Reply::Panic
+	@acc.host(17, ~gas, ~r, ~ram, ~s, ~reply)
+	&try icmp eq i8 ~reply, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&ret icmp eq i8 ~s/current/control/queues/hashes/data[0], %byte
+}
+
+&test "assign reuses two pairs across checkpoints and reloads assigners changed by bless" {
+	~s: %AccState = zeroinitializer
+	~s/config = @config.tiny()
+	~old: [5120 x i8] = zeroinitializer
+	~s/current/control/queues/hashes = @slice.from<&const i8>(&addr(~old[0]), 5120)
+	~s/current/control/privileges/assigners = &s"\00\00\00\00\00\00\00\00"
+	~buf: [10264 x i8]
+	~s/arena/bytes = @slice.from(&addr(~buf[0]), 10264)
+	~pages: [1 x %Page]
+	~ram: %Memory = @memory.init(@slice.from(&addr(~pages[0]), 1))
+	&try @memory.map(~ram, 65536, &Access::Write)
+	~i: i64 = 0
+	; Repeat without checkpointing inside one pair.
+	&while icmp ult i64 ~i, 12 {
+		&try @repeat.assign(~s, ~ram, &(trunc i64 ~i to i8))
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~s/arena/used, 5128
+	~gas: i64 = 103
+	~r: [13 x i64] = zeroinitializer
+	&try icmp eq i8 &(@acc.checkpoint(~s, ~gas, ~r[7])), &Reply::Continue
+	; A short second reservation leaves the protected pair untouched.
+	~s/arena/bytes/len = 10255
+	~r[7] = 0
+	~r[8] = 65536
+	~gas = 1818
+	~pages[0]/bytes[0] = 12
+	&try(failure = &HostError::Resources) @host.assign(~s/config, ~s/id, ~s/current/control/privileges,
+		~s/current/control/queues, ~s/arena, ~gas, ~r, ~ram)
+	&try icmp eq i64 ~s/arena/used, 5128
+	&try icmp eq i8 ~s/current/control/queues/hashes/data[0], 11
+	~s/arena/bytes/len = 10264
+	&try @repeat.assign(~s, ~ram, 12)
+	; Bless changes core one between two updates to core zero.
+	~pages[0]/bytes[0] = 0
+	~pages[0]/bytes[4] = 42
+	~r[7] = -1
+	~r[9] = -1
+	~r[10] = -1
+	~r[11] = -1
+	~gas = 422
+	~reply: %Reply = &Reply::Panic
+	@acc.host(16, ~gas, ~r, ~ram, ~s, ~reply)
+	&try icmp eq i8 ~reply, &Reply::Continue
+	&try icmp eq i64 ~r[7], 0
+	&try @repeat.assign(~s, ~ram, 13)
+	&try icmp eq i8 ~s/current/control/privileges/assigners/data[4], 42
+	&try icmp eq i8 ~s/saved/control/privileges/assigners/data[4], 0
+	&try icmp eq i8 ~s/saved/control/queues/hashes/data[0], 11
+	~i = 14
+	; Double checkpoints must not return a still-protected pair to the writer.
+	&while icmp ult i64 ~i, 20 {
+		~gas = 206
+		&try icmp eq i8 &(@acc.checkpoint(~s, ~gas, ~r[7])), &Reply::Continue
+		&try icmp eq i8 &(@acc.checkpoint(~s, ~gas, ~r[7])), &Reply::Continue
+		&try @repeat.assign(~s, ~ram, &(trunc i64 ~i to i8))
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~s/arena/used, 10264
+	~scratch: %AccScratch = zeroinitializer
+	%out = &try @acc.finish(~s, ~scratch, 0, true, false)
+	&try icmp eq i8 %out/control/queues/hashes/data[0], 18
+	&try icmp eq i8 %out/control/privileges/assigners/data[4], 42
+	&try icmp eq i8 ~old[0], 0
 }

@@ -19,23 +19,38 @@
 }
 &import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
 
-; Each mutation owns a fresh prefix extension. Earlier checkpoint views remain live.
-%ControlBytes = &struct { bytes: %Slice(i8), used: i64 }
+%Assignment = &struct { hashes: %Slice(i8), assigners: %Slice(i8) }
+%ControlBytes = &struct {
+	bytes: %Slice(i8), used: i64, writable: %Assignment, saved: %Assignment
+}
 
-; Keep the cursor tentative while filling a replacement control field.
-define ?%Slice(i8) @control.reserve(&ref %ControlBytes ~arena, i64 %length) {
+; At checkpoint, protect the pair backing the new snapshot. Without an
+; intervening Assign the same pair remains protected, even across Bless.
+define void @control.save(&ref %ControlBytes ~arena, %Bytes %hashes) {
+	; Only Assign changes the queue pointer. A borrowed input never needs a swap.
+	&if icmp eq ptr ~arena/writable/hashes/data, %hashes/data {
+		%previous = ~arena/saved
+		~arena/saved = ~arena/writable
+		~arena/writable = %previous
+	}
+	&ret
+}
+
+; Allocate each half of a private pair at most once per invocation.
+define private ?%Slice(i8) @control.reserve(&ref %ControlBytes ~arena, i64 %length) {
 	%dst = &try @slice.sub(~arena/bytes, ~arena/used, %length)
 	~arena/used = add i64 ~arena/used, %length
 	&ret %dst
 }
 
-; Copy an existing immutable field into a new allocation before editing it.
-define private ?%Slice(i8) @control.clone(&ref %ControlBytes ~arena, %Bytes %src) {
-	%dst = &try @control.reserve(~arena, %src/len)
+; Reuse a live private field or seed it from a disjoint immutable view.
+define private void @control.seed(%Slice(i8) %dst, %Bytes %src) {
+	; The current view already refers to the target between successive writes.
+	&if icmp eq ptr %dst/data, %src/data { &ret }
 	~w: %Writer = @writer.from(%dst)
-	; The destination has exactly the source extent.
-	&if !@bytes.write.fixed(~w, %src/len, %src) { &ret(none) }
-	&ret %dst
+	; Lengths were checked before the first write.
+	&if !@bytes.write.fixed(~w, %src/len, %src) { unreachable }
+	&ret
 }
 
 ; Replace one queue and its assigner without modifying either borrowed input.
@@ -67,17 +82,28 @@ define !(%HostError)%Reply @host.assign(%Config %cfg, %ServiceId %self, &ref %Pr
 	; The caller must provide one complete queue per core.
 	&if icmp ne i64 ~queues/hashes/len, &(mul i64 %cores, 2560) { &ret(failure) &HostError::State }
 	~trial: %ControlBytes = ~arena
-	%hashes = &try(&HostError::Resources) @control.clone(~trial, ~queues/hashes)
-	%assigners = &try(&HostError::Resources) @control.clone(~trial, ~p/assigners)
+	; Both reservations must fit before touching an existing field.
+	&if icmp eq i64 ~trial/writable/hashes/len, 0 {
+		~trial/writable/hashes = &try(&HostError::Resources) @control.reserve(~trial, ~queues/hashes/len)
+		~trial/writable/assigners = &try(&HostError::Resources) @control.reserve(~trial, ~p/assigners/len)
+	}
+	%hashes = ~trial/writable/hashes
+	%assigners = ~trial/writable/assigners
+	; Refuse a changed profile before editing either array.
+	&if icmp ne i64 %hashes/len, ~queues/hashes/len { &ret(failure) &HostError::State }
+	; Bless can replace only the assigners between two Assign calls.
+	&if icmp ne i64 %assigners/len, ~p/assigners/len { &ret(failure) &HostError::State }
+	@control.seed(%hashes, ~queues/hashes)
+	@control.seed(%assigners, ~p/assigners)
 	~q: %Writer = @writer.from(%hashes)
 	~q/pos = mul i64 ~r[7], 2560
 	%new = @slice.from<&const i8>(&addr(~buf[0]), 2560)
 	; Both writes are bounded by the validated core index.
-	&if !@bytes.write.fixed(~q, 2560, %new) { &ret(failure) &HostError::State }
+	&if !@bytes.write.fixed(~q, 2560, %new) { unreachable }
 	~a: %Writer = @writer.from(%assigners)
 	~a/pos = mul i64 ~r[7], 4
 	; Serialize the full 32-bit identifier little-endian.
-	&if !@fixed.write(~a, 4, ~r[9]) { &ret(failure) &HostError::State }
+	&if !@fixed.write(~a, 4, ~r[9]) { unreachable }
 	~p/assigners = @slice.from<&const i8>(%assigners/data, %assigners/len)
 	~queues/hashes = @slice.from<&const i8>(%hashes/data, %hashes/len)
 	~arena = ~trial

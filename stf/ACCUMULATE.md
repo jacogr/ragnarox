@@ -144,8 +144,14 @@ number of complete 336-byte key records. Both input and output staging
 views contain the full C(7) chapter including the natural validator count.
 
 Control results borrow prior backing and caller scratch until reuse.
-The control byte arena retains 2564 bytes per core for each successful
-Assign, a natural count plus 336 bytes per validator for each
+Assign needs 2564 bytes per core for its first private copy of queues
+and assigners. The first successful Assign after a checkpoint that
+retained such a copy needs a second pair. Later checkpoints alternate
+between those two pairs, so even repeated writes across checkpoints
+need at most 5128 bytes per core in total for Assign. A Bless between
+writes replaces the current assigner view independently of queues.
+
+Also reserve a natural count plus 336 bytes per validator for each
 Designate and four bytes per core for each new Bless assigner array.
 Leave room at the end for the next candidate, including 12 bytes per
 proposed dictionary entry.
