@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:primitive> { %ServiceId }
+&import <rx-types:stateaccount> { %ServiceAccount }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-stf:services> {
+	%Services, %ServiceChange, @services.put, @services.account, @services.create,
+	@services.mark, @services.restore, @services.delete, @services.snapshot
+}
+&import <rx-stf:conflicts> { %ServiceEffect, @parallel.accounts }
+
+&test "supervisor effects override self writes independently of invocation order" {
+	~view: %Services = zeroinitializer
+	~log: [4 x %ServiceChange]
+	~buf: [420 x i8]
+	~view/changes = @slice.from(&addr(~log[0]), 4)
+	~view/arena = @slice.from(&addr(~buf[0]), 420)
+	~ids: [2 x %ServiceId] = zeroinitializer
+	~ids[1]/value = 1
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"01234567890123456789012345678901"
+	~a/balance = 300
+	~a/supervisor = ~ids[1]
+	&try @services.put(~view, ~ids[0], ~a)
+	&try @services.put(~view, ~ids[1], ~a)
+	%mark = @services.mark(~view)
+	~rows: [2 x %StateEntry]
+	%base = &try @services.snapshot(~view, @slice.from(&addr(~rows[0]), 2))
+	~branches: [2 x %ServiceEffect] = zeroinitializer
+	~changes: [2 x [2 x %ServiceChange]]
+	~bytes: [2 x [210 x i8]]
+	~i: i64 = 0
+	; Keep both journals live and independent until both selection passes end.
+	&while icmp ult i64 ~i, 2 {
+		~branches[~i]/id = ~ids[~i]
+		~branches[~i]/view/prior = %base
+		~branches[~i]/view/changes = @slice.from(&addr(~changes[~i][0]), 2)
+		~branches[~i]/view/arena = @slice.from(&addr(~bytes[~i][0]), 210)
+		~branches[~i]/modified = @slice.from<&const %ServiceId>(&addr(~ids[0]), &(add i64 ~i, 1))
+		~i = add i64 ~i, 1
+	}
+	~a/supervisor = ~ids[0]
+	~a/balance = 301
+	&try @services.put(~branches[0]/view, ~ids[0], ~a)
+	~a/supervisor = ~ids[1]
+	~a/balance = 302
+	&try @services.put(~branches[1]/view, ~ids[0], ~a)
+	~a/balance = 303
+	&try @services.put(~branches[1]/view, ~ids[1], ~a)
+	%effects = @slice.from(&addr(~branches[0]), 2)
+	&try @parallel.accounts(~view, %effects)
+	&try ~branches[0]/suppressed
+	&try icmp eq i1 ~branches[1]/suppressed, false
+	%child = &try @services.account(~view, ~ids[0])
+	&try icmp eq i64 %child/value/balance, 302
+	%manager = &try @services.account(~view, ~ids[1])
+	&try icmp eq i64 %manager/value/balance, 303
+	&try @services.restore(~view, %mark)
+	~swap: %ServiceEffect = ~branches[0]
+	~branches[0] = ~branches[1]
+	~branches[1] = ~swap
+	&try @parallel.accounts(~view, %effects)
+	&try ~branches[1]/suppressed
+	%again = &try @services.account(~view, ~ids[0])
+	&try icmp eq i64 %again/value/balance, 302
+}
+
+&test "surviving new accounts need no modified ID and rolled-back creations disappear" {
+	~view: %Services = zeroinitializer
+	~changes: [2 x %ServiceChange]
+	~buf: [106 x i8]
+	~view/changes = @slice.from(&addr(~changes[0]), 2)
+	~view/arena = @slice.from(&addr(~buf[0]), 106)
+	~effect: %ServiceEffect = zeroinitializer
+	~log: [5 x %ServiceChange]
+	~bytes: [211 x i8]
+	~effect/view/changes = @slice.from(&addr(~log[0]), 5)
+	~effect/view/arena = @slice.from(&addr(~bytes[0]), 211)
+	~id: %ServiceId = zeroinitializer
+	~id/value = 7
+	~a: %ServiceAccount = zeroinitializer
+	~a/code/bytes = &s"01234567890123456789012345678901"
+	~a/balance = 201
+	~a/items = 2
+	~a/octets = 81
+	%mark = @services.mark(~effect/view)
+	&try @services.create(~effect/view, ~id, ~a, 0)
+	&try @services.restore(~effect/view, %mark)
+	%one = @slice.from(&addr(~effect), 1)
+	&try @parallel.accounts(~view, %one)
+	&try icmp eq i64 ~view/count, 0
+	~a/items = 0
+	~a/octets = 0
+	&try @services.put(~effect/view, ~id, ~a)
+	&try @services.delete(~effect/view, ~id)
+	&try @parallel.accounts(~view, %one)
+	&try icmp eq i64 ~view/count, 0
+	~id/value = 9
+	~a/items = 2
+	~a/octets = 81
+	&try @services.create(~effect/view, ~id, ~a, 0)
+	&try @parallel.accounts(~view, %one)
+	%new = &try @services.account(~view, ~id)
+	&try %new/present
+	&try icmp eq i64 ~view/count, 2
+}
