@@ -39,3 +39,22 @@ leaving their digits zero and the low digit small. A negative wrap
 similarly leaves high digits full and the low digit near 65535.
 The third pass yields a 256-bit representative below 3p. Two conditional
 subtractions produce the unique value below p.
+
+## Extended points
+
+[ed25519point.xlls](ed25519point.xlls) ports pow2523, unpackneg, add,
+scalarmult and the base point from scalarbase. Coordinates are (X,Y,Z,T)
+with x = X/Z, y = Y/Z and XY = ZT. The constants D, D2, I, X and Y
+retain the upstream limbs. Addition takes two immutable points and
+returns a fresh point. Inputs from decoding or multiplication have
+absolute limb values at most 65573. The largest sum or difference
+before a product is 2Z₁Z₂ ± 2dT₁T₂, at most three such limbs after
+the multiplications, within the field bound.
+
+The public scalar bit selects the double and sum directly in place of
+two conditional swaps. Decoding returns the negated point, retaining
+the original bytes separately for the challenge. As in unpackneg, a
+second square-root candidate is needed only if the first fails.
+[ZIP 215](https://zips.z.cash/zip-0215) permits unreduced y and both
+signs for x = 0. Check the cofactored difference with three doublings
+and X = 0, Y = Z, Z ≠ 0, avoiding inversion and re-encoding.
