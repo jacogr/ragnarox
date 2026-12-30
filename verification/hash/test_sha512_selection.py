@@ -65,6 +65,7 @@ class SelectionTests(unittest.TestCase):
         """A root triple suppresses host ISA flags even for same-CPU cross builds."""
         host = dict(OS="Darwin", ARCH="arm64")
         self.assertIn("-Dsha512_arm", self.arguments(command="test", root=self.folder, **host))
+        # Check both a different ISA and the same ISA on a different OS.
         for cpu in ("x86_64", "aarch64"):
             self.source.write_text(f'  target triple = "{cpu}-unknown-linux-gnu"\n')
             self.assertNotIn("-Dsha512_arm", self.arguments(**host))
