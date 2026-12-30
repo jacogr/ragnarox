@@ -10,6 +10,7 @@
 &import <rx-types:digest> { %WorkDigest }
 &import <rx-types:guarantee> { %Guarantee }
 &import <rx-types:report> { @report.read }
+&import <rx-stf:refinedata> { %Segment }
 &import <rx-stf:services> { %Services }
 &import <rx-stf:reportcontext> { %ReportAncestor, @reports.context }
 &import <rx-stf:reportcredentials> { @reports.payload }
@@ -24,7 +25,10 @@
 %HistoricalView = &struct { anchor: %ReportAncestor, services: %Services }
 %Proposal = &struct { wire: %Bytes, extrinsics: %Slice(&const %Bytes), evidence: %Slice(&const %SegmentEvidence) }
 %CandidateSpace = &struct { offline: %OfflineSpace, bundle: %Slice(i8), lookup: [512 x i8], message: [45 x i8] }
-%GuaranteeCandidate = &struct { duty: %GuaranteeDuty, team: %Guarantors, made: %Produced, message: %Bytes }
+%GuaranteeCandidate = &struct {
+	duty: %GuaranteeDuty, team: %Guarantors, made: %Produced, message: %Bytes,
+	package: %Bytes, bundle: %Bytes, exports: %Slice(&const %Segment)
+}
 
 ; Test the same head context as Reports with all fields available before
 ; execution. No projection is serialized or offered to a signer.
@@ -60,7 +64,7 @@ define private i1 @preflight(&const %GuaranteeHead ~head, %GuaranteeDuty %duty, 
 }
 
 ; Recheck the finished canonical report before exposing its signing bytes.
-define i1 @guarantee.includable(&const %GuaranteeHead ~head, %GuaranteeDuty %duty, %Bytes %wire) {
+define private i1 @guarantee.includable(&const %GuaranteeHead ~head, %GuaranteeDuty %duty, %Bytes %wire) {
 	~slots: [16 x %WorkDigest]
 	~r: %Reader = @reader.from(%wire)
 	~g: %Guarantee = zeroinitializer
@@ -92,5 +96,24 @@ define ?%GuaranteeCandidate @guarantee.prepare(&const %GuaranteeHead ~head, %Gua
 	; Use the exact same domain and digest as credential verification.
 	&if !@reports.payload(~out/made/wire, ~s/message) { &ret(none) }
 	~out/message = @slice.from<&const i8>(&addr(~s/message[0]), 45)
+	; Retain the package prefix and exact unpadded data for direct requests.
+	~out/package = @slice.from<&const i8>(~s/bundle/data, %input/wire/len)
+	~out/bundle = @slice.from<&const i8>(~s/bundle/data, ~out/made/distribution/spec/length)
+	~out/exports = @slice.from<&const %Segment>(~s/offline/outputs/segments/data, ~s/offline/outputs/exported)
 	&ret ~out
+}
+
+; Recheck the head, rotation and canonical payload before requesting a
+; signature or accepting any credentials for this locally prepared candidate.
+define ?%Guarantors @guarantee.recheck(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate) {
+	%team = &try @guarantee.assigned(~head, ~candidate/duty)
+	%wire = ~candidate/made/wire
+	; Re-evaluate the head's context using the original report bytes.
+	&if !@guarantee.includable(~head, ~candidate/duty, %wire) { &ret(none) }
+	~message: [45 x i8]
+	; Never sign a message detached from this report.
+	&if !@reports.payload(%wire, ~message) { &ret(none) }
+	; Require the immutable message supplied at preparation.
+	&if !@str.equal(@slice.from<&const i8>(&addr(~message[0]), 45), ~candidate/message) { &ret(none) }
+	&ret %team
 }

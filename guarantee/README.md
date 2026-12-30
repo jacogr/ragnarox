@@ -50,3 +50,38 @@ Use the [offline buffers](../work/README.md) plus a separate writable bundle
 buffer. On absence discard scratch. Missing resources and unsupported
 co-batches also return absence. Rebuild under a new snapshot when the
 pinned head changes.
+
+## Signing and handoff
+
+Keep the prepared candidate, head and all their backing storage immutable
+and disjoint from subsequent destinations. Use only a locally prepared
+candidate. Peer input consists of attestations, never a candidate to sign.
+Rebuild from the proposal when the head changes.
+
+`@guarantee.sign` in `<rx-guarantee:attest>` rechecks assignment, report
+context and payload before invoking the caller's signer. The callback
+receives an opaque context, validator index, exact signing bytes and a
+64-byte signature destination. Return false on refusal. The registered
+Ed25519 public key must verify the returned signature. No key material
+is required by the producer.
+
+`@guarantee.collect` takes two or three attestations including the local
+one. It checks every credential, rejects duplicate indices and writes a
+single canonical guarantee in ascending validator order. Supply disjoint
+wire storage for the report plus five bytes and 66 bytes per signer,
+and one digest slot per work item. Hand the returned wire to the block
+author. The decoded item borrows this wire and the digest slots.
+
+The signature covers `jam_guarantee` and the report digest. The head and
+signing slot are separate session metadata. Comparing these fields prevents
+accidental mixing of sessions but cannot authenticate their provenance.
+The caller supplies the context for peer responses. Block admission uses
+the actual block's Reports checks.
+
+Use `@guarantee.peer` in `<rx-guarantee:handoff>` for another assigned
+guarantor's package. Use `@guarantee.audit` for the validator's audit
+chunk and `@guarantee.chunk` for each export and proof page. These borrow
+the prepared distribution and caller-owned proofs as described in
+[availability](../work/AVAILABILITY.md). The candidate also retains its
+unpadded bundle and ordered export segments for direct requests. Copy
+borrowed data before reusing scratch. No network operations are performed.

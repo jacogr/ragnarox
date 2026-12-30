@@ -1,0 +1,115 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 guaranteeing.tex, external Ed25519 attestations.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:guarantee> { %Credential, %Guarantee, @guarantee.wire.stage, @guarantee.wire.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.read }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %Guarantors }
+&import <rx-guarantee:prepare> { %GuaranteeCandidate, @guarantee.recheck }
+
+%SignatureBytes = &alias [64 x i8]
+%Signer = &alias ptr(i1 (ptr, i64, %Bytes, &ref %SignatureBytes))
+%Attestation = &struct { head: %Hash, slot: %TimeSlot, message: %Bytes, credential: %Credential }
+%SignedGuarantee = &struct { wire: %Bytes, item: %Guarantee }
+
+; Match an assigned, unfiltered index before checking its registered key.
+define private i1 @verified(&const %Guarantors ~team, %Bytes %message, %Credential %item) {
+	~i: i64 = 0
+	; At most three validators have this duty.
+	&while icmp ult i64 ~i, ~team/count {
+		%member = ~team/members[~i]
+		; Other keys cannot authorize this index.
+		&if icmp eq i64 %member/index, %item/validator {
+			&ret @ed25519.verify(%member/key/bytes, %message, %item/signature/bytes)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Keep keys in the external signer. Verify its response before publication.
+define ?%Attestation @guarantee.sign(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate,
+		%Signer %sign, ptr %ctx, &ref %SignatureBytes ~signature) {
+	~team: %Guarantors = &try @guarantee.recheck(~head, ~candidate)
+	%index = ~candidate/duty/validator
+	; An unavailable signer produces no attestation.
+	&if !%sign(%ctx, %index, ~candidate/message, ~signature) { &ret(none) }
+	~out: %Attestation
+	~out/head = ~candidate/duty/head
+	~out/slot = ~candidate/duty/signed
+	~out/message = ~candidate/message
+	~out/credential/validator = %index
+	~out/credential/signature/bytes = @slice.from<&const i8>(&addr(~signature[0]), 64)
+	; The callback cannot substitute a different signer or message.
+	&if !@verified(~team, ~out/message, ~out/credential) { &ret(none) }
+	&ret ~out
+}
+
+; Canonical insertion accepts unordered peer arrivals and rejects repeats.
+define private i1 @insert.credential(&ref %Guarantee ~g, %Credential %item) {
+	~pos: i64 = ~g/count
+	; Shift larger indices right within the three available slots.
+	&while icmp ne i64 ~pos, 0 {
+		%prev = sub i64 ~pos, 1
+		%other = ~g/credentials[%prev]
+		&try icmp ne i64 %other/validator, %item/validator
+		; The predecessor is strictly smaller.
+		&if icmp ult i64 %other/validator, %item/validator { &break }
+		~g/credentials[~pos] = %other
+		~pos = %prev
+	}
+	~g/credentials[~pos] = %item
+	~g/count = add i64 ~g/count, 1
+	&ret true
+}
+
+; Collect two or three credentials including the local one. Return a
+; decoded guarantee borrowing only the caller's wire and digest slots.
+define ?%SignedGuarantee @guarantee.collect(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate,
+		%Slice(&const %Attestation) %votes, %Slice(i8) %dst, %Slice(%WorkDigest) %slots) {
+	; A single credential cannot form a guarantee.
+	&if icmp ult i64 %votes/len, 2 { &ret(none) }
+	; Bound the fixed credential array before insertion.
+	&if icmp ugt i64 %votes/len, 3 { &ret(none) }
+	~team: %Guarantors = &try @guarantee.recheck(~head, ~candidate)
+	~g: %Guarantee = zeroinitializer
+	~g/slot = ~candidate/duty/signed
+	~r: %Reader = @reader.from(~candidate/made/wire)
+	~g/report = &try @report.read(~r, ~head/config, %slots)
+	~local: i1 = false
+	~i: i64 = 0
+	; The protocol message covers only the report. Bind local session
+	; metadata separately before accepting signatures from peers.
+	&while icmp ult i64 ~i, %votes/len {
+		%vote = %votes/data[~i]
+		; A sibling fork can have the same slot.
+		&if !@str.equal(%vote/head/bytes, ~head/hash/bytes) { &ret(none) }
+		; Never silently retime an attestation.
+		&if icmp ne i32 %vote/slot/value, ~g/slot/value { &ret(none) }
+		; Reject a different candidate even with identical assignment metadata.
+		&if !@str.equal(%vote/message, ~candidate/message) { &ret(none) }
+		; Verify local and peer signatures identically.
+		&if !@verified(~team, ~candidate/message, %vote/credential) { &ret(none) }
+		; Count each assigned validator once.
+		&if !@insert.credential(~g, %vote/credential) { &ret(none) }
+		~local = or i1 ~local, &(icmp eq i64 %vote/credential/validator, ~candidate/duty/validator)
+		~i = add i64 ~i, 1
+	}
+	; This producer includes its own commitment.
+	&if !~local { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	; Serialize only after the entire set passes.
+	&if !@guarantee.wire.stage(~w, ~head/config, ~g) { &ret(none) }
+	~out: %SignedGuarantee
+	~out/wire = @slice.from<&const i8>(%dst/data, ~w/pos)
+	~r = @reader.from(~out/wire)
+	~out/item = &try @guarantee.wire.read(~r, ~head/config, %slots)
+	&ret ~out
+}
