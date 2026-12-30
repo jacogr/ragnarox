@@ -4,14 +4,7 @@
 ; Tiny trace inputs for statistics. Assume admitted signed blocks.
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
-&import <lib:writer> { %Writer, @writer.from }
-&import <rx-codecs:bits> { @bits.at }
-&import <rx-hash:blake2b> { @blake2b.256 }
-&import <rx-types:config> { @config.tiny }
 &import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
-&import <rx-types:report> { %WorkReport, @report.wire.stage }
-&import <rx-types:statework> { %Assignment }
-&import <rx-types:dispute> { %Verdict }
 &import <rx-types:block> { %Block }
 
 ; An admitted credential cannot use a key nullified by the offender filter.
@@ -68,69 +61,4 @@ define ?%Slice(%Ed25519Key) @trace.reporters(%Block %block, %Slice(%ValidatorKey
 		~i = add i64 ~i, 1
 	}
 	&ret &try @slice.sub(%slots, 0, ~used)
-}
-
-; A matching admitted verdict survives only when all quorum votes are positive.
-define private i1 @survives(%WorkReport %report, %Slice(%Verdict) %verdicts, %Slice(i8) %scratch) {
-	; Without verdicts the assignment is unchanged at judgment.
-	&if icmp eq i64 %verdicts/len, 0 { &ret true }
-	~w: %Writer = @writer.from(%scratch)
-	&try @report.wire.stage(~w, @config.tiny(), %report)
-	~digest: [32 x i8] = zeroinitializer
-	@blake2b.256(&(@slice.from<&const i8>(%scratch/data, ~w/pos)), ~digest)
-	%hash = @slice.from<&const i8>(&addr(~digest[0]), 32)
-	~i: i64 = 0
-	; Only a verdict naming the exact assigned report affects this core.
-	&while icmp ult i64 ~i, %verdicts/len {
-		; Compare the staged hash before inspecting any vote bytes.
-		&if @str.equal(%hash, %verdicts/data[~i]/target/bytes) {
-			~votes: %Bytes = %verdicts/data[~i]/votes
-			~offset: i64 = 0
-			; Each canonical vote record starts with its verdict bit.
-			&while icmp ult i64 ~offset, ~votes/len {
-				; Bad and wonky verdicts clear the assignment before assurance.
-				&if icmp eq i8 ~votes/data[~offset], 0 { &ret false }
-				~offset = add i64 ~offset, 67
-			}
-		}
-		~i = add i64 ~i, 1
-	}
-	&ret true
-}
-
-; Reconstruct newly available reports from prior assignments and assurance bits.
-define ?%Slice(%WorkReport) @trace.available(%Block %block, %Slice(%Assignment) %assignments,
-		i64 %validators, %Slice(%WorkReport) %slots, %Slice(i8) %scratch) {
-	~count: i64 = 0
-	~core: i64 = 0
-	; Use the prior active set size for the strict two-thirds threshold.
-	&while icmp ult i64 ~core, %assignments/len {
-		~votes: i64 = 0
-		~i: i64 = 0
-		; Count each decoded assurance at most once per core.
-		&while icmp ult i64 ~i, %block/extrinsic/assurances/len {
-			%yes = &try @bits.at(%block/extrinsic/assurances/data[~i]/available, ~core)
-			~votes = add i64 ~votes, &(zext i1 %yes to i64)
-			~i = add i64 ~i, 1
-		}
-		; Even a minority vote requires a surviving assignment.
-		&if icmp ne i64 ~votes, 0 {
-			; An idle core cannot receive an assurance.
-			&if !%assignments/data[~core]/present { &ret(none) }
-			%report = &addr(%assignments/data[~core]/guarantee/report)
-			; The assignment must describe its own core.
-			&if icmp ne i64 %report[0]/core/value, ~core { &ret(none) }
-			; Judgment invalidation precedes the vote threshold.
-			&if !@survives(%report[0], %block/extrinsic/disputes/verdicts, %scratch) { &ret(none) }
-			; Ties do not make a report available.
-			&if icmp ugt i64 &(mul i64 ~votes, 3), &(mul i64 %validators, 2) {
-				; Bound the caller's result slots before copying the report.
-				&if icmp uge i64 ~count, %slots/len { &ret(none) }
-				%slots/data[~count] = %report[0]
-				~count = add i64 ~count, 1
-			}
-		}
-		~core = add i64 ~core, 1
-	}
-	&ret &try @slice.sub(%slots, 0, ~count)
 }

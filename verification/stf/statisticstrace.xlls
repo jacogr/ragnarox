@@ -1,7 +1,7 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; Compute the observable projection of tiny trace C(13) without its target.
+; Compute tiny trace C(5), C(10) and the observable C(13) projection.
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:reader> { %Reader, @reader.from }
 &import <lib:writer> { %Writer, @writer.from }
@@ -22,10 +22,15 @@
 &import <rx-stf:statistics> { %EpochStats, %ValidatorInput, @statistics.validators }
 &import <rx-stf:statisticsservices> { %AccumulationStats, @statistics.services }
 &import <rx-stf:statisticscores> { @statistics.cores }
-&import "statisticsinputs.xlls" { @trace.available, @trace.reporters }
+&import "statisticsinputs.xlls" { @trace.reporters }
+&import "disputetrace.xlls" { @trace.disputes }
+&import "assurancetrace.xlls" { @trace.identities, @trace.overlay }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+&import <rx-stf:assurancecheck> { @assurances.apply }
 
 ; Keep the decoded backing arrays live through final serialization.
-define private ?i64 @compute(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8) %tmp, ptr(i64) %counts) {
+define private ?i64 @compute(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8) %tmp,
+		%Slice(i8) %c5, %Slice(i8) %c10, ptr(i64) %counts) {
 	%cfg = @config.tiny()
 	~images: [256 x %Preimage]
 	~guarantees: [2 x %Guarantee]
@@ -80,10 +85,36 @@ define private ?i64 @compute(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8
 	%prev = &try @state.validators.read(~r, %cfg, @slice.from(&addr(~previous[0]), 6))
 	; Posterior C(9) contains only archived validators.
 	&if icmp ne i64 ~r/pos, %src[6]/len { &ret(none) }
-	~r = @reader.from(%src[7])
+	~corrected: [2 x %Assignment]
+	%judged = @slice.from(&addr(~corrected[0]), 2)
+	%size = &try @trace.disputes(%block, %old, %judged, %tmp, %src[7], %src[4], %src[8], %src[3], %c5)
+	~r = @reader.from(@slice.from<&const i8>(%c5/data, %size))
 	%judgements = &try @state.judgements.read(~r)
-	; Require the complete posterior judgment chapter.
-	&if icmp ne i64 ~r/pos, %src[7]/len { &ret(none) }
+	; Only computed offender keys may influence reporter eligibility.
+	&if icmp ne i64 ~r/pos, %size { &ret(none) }
+	~cleared: [2 x %Assignment]
+	~reports: [2 x %WorkReport]
+	~outputs: %AssuranceOutcome = zeroinitializer
+	~outputs/assignments = @slice.from(&addr(~cleared[0]), 2)
+	~outputs/available = @slice.from(&addr(~reports[0]), 2)
+	%resolved = &try @assurances.apply(%cfg, %block/header/unsigned/slot, %block/header/unsigned/parent,
+		%keys, ~input/active/len, %judged, %block/extrinsic/assurances, ~outputs)
+	%counts[5] = %block/extrinsic/assurances/len
+	%counts[6] = %block/extrinsic/disputes/verdicts/len
+	%counts[7] = 0
+	~i: i64 = 0
+	; Each verdict contains packed 67-byte signed judgments.
+	&while icmp ult i64 ~i, %block/extrinsic/disputes/verdicts/len {
+		%count = udiv i64 %block/extrinsic/disputes/verdicts/data[~i]/votes/len, 67
+		%counts[7] = add i64 %counts[7], %count
+		~i = add i64 ~i, 1
+	}
+	%counts[8] = udiv i64 %block/extrinsic/disputes/culprits/len, 128
+	%counts[9] = udiv i64 %block/extrinsic/disputes/faults/len, 129
+	%counts[10] = %block/extrinsic/guarantees/len
+	%counts[11] = &try @trace.identities(%judged, %resolved, %out, %tmp)
+	%counts[12] = %size
+	%counts[13] = &try @trace.overlay(%block, %resolved/assignments, %c10, %tmp)
 	~signers: [6 x %Ed25519Key]
 	~input/slot = %block/header/unsigned/slot
 	~input/author = %block/header/unsigned/author
@@ -97,8 +128,7 @@ define private ?i64 @compute(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8
 	~space/current = @slice.from(&addr(~next[0]), 6)
 	~space/previous = @slice.from(&addr(~archived[0]), 6)
 	%epochs = &try @statistics.validators(%cfg, ~before, ~input, %block/extrinsic, ~space)
-	~reports: [2 x %WorkReport]
-	%available = &try @trace.available(%block, %old, %keys/len, @slice.from(&addr(~reports[0]), 2), %tmp)
+	%available = %resolved/available
 	~result: %Activity = zeroinitializer
 	~result/current = %epochs/current
 	~result/previous = %epochs/previous
@@ -113,14 +143,16 @@ define private ?i64 @compute(ptr(&const %Bytes) %src, %Slice(i8) %out, %Slice(i8
 	%counts[3] = %block/extrinsic/preimages/len
 	%counts[4] = zext i1 &(icmp ne i32 &(udiv i32 ~input/slot/value, 12), &(udiv i32 ~input/priorSlot/value, 12)) to i64
 	~w: %Writer = @writer.from(%out)
-	; Reuse staging only after the report hashes are consumed.
+	; Reuse staging only after report comparison and overlay serialization.
 	&if !@state.activity.write(~w, %cfg, ~result, %tmp) { &ret(none) }
 	&ret ~w/pos
 }
 
-; Eight borrowed spans, disjoint output and staging, and five diagnostic counts.
-define i64 @rx_trace_stats(ptr(&const %Bytes) %src, ptr(i8) %out, ptr(i8) %tmp, i64 %cap, ptr(i64) %counts) {
+; Nine borrowed spans, four disjoint buffers and fourteen diagnostic words.
+define i64 @rx_trace_stats(ptr(&const %Bytes) %src, ptr(i8) %out, ptr(i8) %tmp,
+		ptr(i8) %c5, ptr(i8) %c10, i64 %cap, ptr(i64) %counts) {
 	; Ignore diagnostic counts unless the entire encoded chapter succeeded.
-	&if %size = @compute(%src, @slice.from(%out, %cap), @slice.from(%tmp, %cap), %counts) { &ret %size }
+	&if %size = @compute(%src, @slice.from(%out, %cap), @slice.from(%tmp, %cap),
+			@slice.from(%c5, %cap), @slice.from(%c10, %cap), %counts) { &ret %size }
 	&ret 0
 }

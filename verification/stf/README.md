@@ -148,8 +148,8 @@ tools/native-xllc test verification/stf/statisticsinputs_test.xlls -O0
 tools/native-xllc test verification/stf/statisticsinputs_test.xlls -O3
 ```
 
-The [input adapter](statisticsinputs.xlls) assumes admitted signed blocks
-and verdicts. It resolves credentials in the current or preceding
+The [input adapter](statisticsinputs.xlls) assumes admitted guarantees.
+It resolves credentials in the current or preceding
 four-slot rotation. Only a rotation crossing a twelve-slot epoch uses
 archived keys. It rejects filtered signers. Signer counts include repeated
 occurrences before membership checks. Each assured prior assignment must
@@ -158,25 +158,46 @@ available reports require votes from strictly more than two thirds of
 the prior validators. Synthetic tests exercise the tie, cleared and
 missing assignments and both rotation cases without trace dependencies.
 
-## Tiny trace statistics
+## Tiny signed judgments, assurances and statistics
 
 ```sh
 python3 -B verification/stf/test_statisticstrace.py
-python3 -B verification/stf/statisticstrace.py /path/to/jam-test-vectors
+python3 -B verification/stf/statisticstrace.py /path/to/jam-test-vectors --level 0
+python3 -B verification/stf/statisticstrace.py /path/to/jam-test-vectors --level 3
 ```
 
-The [statistics runner](statisticstrace.py) reuses the authenticated
-trace traversal above. It supplies the original signed block and prior
-C(13) statistics, C(10) assignments, C(11) slot and C(8) validators.
-It also supplies posterior C(8) active keys, C(9) archived keys and C(5)
-judgments for the offender list. It assumes admitted blocks and verdicts.
-It does not verify signatures, assignments or the validator transition.
+The [runner](statisticstrace.py) uses the authenticated raw block framing
+above. The [native bridge](statisticstrace.xlls) receives the signed block,
+prior C(5), C(8), C(9), C(10), C(11) and C(13), and supplied posterior
+C(8) and C(9) validator sets. The host withholds all three targets.
 
-The [bridge](statisticstrace.xlls) uses the strict tiny block decoder.
-It reserves 256 preimages, two guarantees, 32 digests per report set,
-six assurances, 16 verdicts and 512 prior services. Oversized inputs
+1. [Dispute processing](disputetrace.xlls) checks the header offender
+   marker, constructs C(5) and corrects prior C(10) to ρ†. Only the
+   computed offender set influences reporter eligibility.
+2. [Assurance processing](../../stf/ASSURANCES.md) authenticates every
+   assurance using the prior keys and header parent. It produces ρ‡
+   and ordered reports. [Identity checks](assurancetrace.xlls) compare
+   each complete report with its surviving ρ† entry, require increasing
+   core indices and confirm each position cleared in ρ‡.
+3. The trace supplies admitted incoming guarantees. Install these only
+   on vacant cores in a copy of ρ‡, using the header slot as the
+   registration time. Compare exact final C(10) separately from C(5).
+4. Feed the original available report sequence into statistics. Compare
+   returned core membership independently with the supplied C(13)
+   popularity counters. Six prior validators require at least five votes.
+   Neither intermediate assignment array is supplied by the trace.
+
+Signature counts cover assurances, verdict votes, culprits and faults.
+Signer counts for incoming guarantees are credential occurrences only.
+No guarantee signature, header seal or validator transition is verified.
+The pinned signed blocks contain no verdicts. Only synthetic tests and
+isolated dispute cases exercise the judgment branches.
+
+The bridge reserves 256 preimages, two guarantees, 32 digests per report
+set, six assurances, 16 verdicts and 512 prior services. Oversized inputs
 stop the replay. The 288 output slots cover every submitted service
-and digest even with no overlap.
+and digest even with no overlap. The native scratch and three output
+buffers each hold 1 MiB. The level selects the transition build only.
 
 The direct comparison checks both validator sequences, both core rows
 and the eight provision and refinement counters per service. Missing
@@ -187,22 +208,24 @@ Those keys must have zero observable activity. Their membership cannot be
 verified independently, even if all three accumulation counters are zero.
 
 The separate **mixed root** check carries just these keys and the supplied
-accumulation suffixes into the computed chapter. It retains all other
-posterior chapters. This check does not establish full execution.
+accumulation suffixes into the computed C(13) chapter. Substitute
+C(5), C(10) and the mixed C(13) and retain all other supplied chapters.
+This check does not establish full execution.
 The [preimage checks](../../stf/PREIMAGES.md) use separate
 [isolated](preimages_cases.py) and [trace](preimages.py) commands.
 Their conditional predictions about post-transfer requests do not feed
 statistics. Provision counts use submissions exactly once.
 
-Preflight on merged master `8f64032` matched both validator sequences
-and both core rows at all 1,000 steps. The run counted 80 epoch changes,
-1,977 credentials including 129 archived occurrences, 634 newly available
-reports and 117 submissions. It computed 906 service rows. The 1,000
-mixed roots retained 614 unsupported key memberships and 4,560 supplied
-accumulation fields. All mixed roots matched with zero skips.
-
-The pinned signed blocks contain no verdicts. Only the synthetic tests
-exercise judgment invalidation.
+Preflight on merged master `285fac8` matched all three comparisons and
+1,000 mixed roots at both optimization levels with no skips.
+The [dispute adapter](#signed-dispute-projection) consumes prior state
+and validates the marker. It receives no target chapters. On the pinned
+1,000 tiny steps, expect 80 epoch changes, 1,977 incoming credentials
+including 129 archived occurrences, 634 newly available reports,
+117 submissions and 659 incoming guarantees. The corpus contains 4,128
+assurance signatures and no verdict, culprit or fault signatures. The
+mixed roots retain 614 unsupported service memberships and 4,560 supplied
+accumulation fields alongside 906 computed service rows.
 
 ## Isolated disputes
 
