@@ -70,3 +70,20 @@ is 24 slots on tiny and 14,400 on full. Missing evidence fails even for
 an anchor within the age bound. The ordinary context anchor also requires
 the exact slot, header hash, post-state and accumulation superpeak in
 corrected history.
+
+## Assignment publication
+
+`@reports.apply` combines the credential and contextual checks. Its inputs
+are the posterior epoch view, posterior offender set, prior context,
+post-assurance assignments and ordered incoming guarantees. Supply byte
+scratch as for credentials, one assignment slot per configured core and
+enough reporter slots for the resulting set. Both arrays and scratch must
+be disjoint from one another and from all inputs.
+
+Failure returns absence without changing either result array. Scratch can
+change. Success preserves untouched assignments, installs each complete
+guarantee at its core and records the header slot as its registration
+time. The signing slot in the guarantee stays unchanged. Reporter keys and
+assignment fields borrow the original validator, guarantee, digest and
+prior assignment backing bytes. Retain the backing storage unchanged for
+the lifetime of the result.
