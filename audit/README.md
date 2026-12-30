@@ -248,8 +248,17 @@ and statement live through signing. Pass the signature back through
 signature buffer per vote. Keep all recorded signatures live and
 unchanged for the lifetime of the view.
 
-The local path refuses a known opposite vote and allows same-sign retries.
-The caller serializes signing across concurrent requests and forks.
+The local path checks only the supplied view. It refuses a known opposite
+vote and allows same-sign retries. Before submitting a request to an
+external signer, the caller must serialize and durably reserve the decision
+by registered Ed25519 public key and report digest. This identity spans
+all forks, epochs and tranches, even when a validator changes index. An
+in-flight request or a restart must preserve the reservation. Refuse an
+opposite decision or an unavailable reservation store. A failed or delayed
+response does not establish that the signer never signed. With
+`@judgment.sign`, reserve before calling it or inside the adapter before
+forwarding the request to the signer.
+
 Identify local obligations before requesting evaluation. Unsolicited
 peer votes go through `@observations.vote` and preserve both sides of any
 conflict. A signature binds the report independently of observation time.
