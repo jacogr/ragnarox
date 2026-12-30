@@ -1,0 +1,165 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 judgments.tex. Assemble a single exact-size verdict.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le16 }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-stf:disputes> { %Judges }
+&import <rx-audit:view> { %Observations }
+
+%Ballot = &struct { yes: %Bytes, no: %Bytes }
+%Quorum = &struct { recorded: i1, pending: i1, good: i1, bad: i1, target: %Bytes }
+%QuorumSpace = &struct { ballots: [1023 x %Ballot], verdict: [1 x %Verdict], data: [45761 x i8] }
+
+; C(5) stores complete 32-byte identities without the count prefix.
+define i1 @quorum.contains(%Bytes %set, %Bytes %target) {
+	~at: i64 = 0
+	; Search only full elements of an accepted state view.
+	&while icmp uge i64 &(sub i64 %set/len, ~at), 32 {
+		%item = @slice.from<&const i8>(&addr(%set/data[~at]), 32)
+		; Equality identifies a previously classified report or offender.
+		&if @str.equal(%item, %target) { &ret true }
+		~at = add i64 ~at, 32
+	}
+	&ret false
+}
+
+; The caller supplies the validator epoch of the prior state that voted.
+; At an epoch change this can differ from the signed header's epoch.
+define private i1 @history(%Config %cfg, %Judges %judges, i64 %epoch, %Slice(%ValidatorKey) %keys) {
+	&try icmp ne i32 %cfg/epoch, 0
+	%now = zext i32 &(udiv i32 %judges/slot/value, %cfg/epoch) to i64
+	&try icmp ule i64 %epoch, %now
+	&try icmp ule i64 &(sub i64 %now, %epoch), 1
+	~set = %judges/current
+	; Only the immediately preceding epoch can use previous keys.
+	&if icmp ne i64 %epoch, %now { ~set = %judges/previous }
+	&try icmp eq i64 ~set/len, %keys/len
+	~i: i64 = 0
+	; Even indices omitted from the quorum must map to the same electorate.
+	&while icmp ult i64 ~i, %keys/len {
+		&try icmp eq i64 %keys/data[~i]/ed/bytes/len, 32
+		&try @str.equal(%keys/data[~i]/ed/bytes, ~set/data[~i]/ed/bytes)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Index the complete verified set. Preserve both signs for later evidence.
+define private i1 @index(&const %Observations ~view, i64 %core, &ref %QuorumSpace ~space) {
+	~i: i64 = 0
+	; Reuse a caller-owned table without retaining votes from another report.
+	&while icmp ult i64 ~i, ~view/block/validators/len {
+		~space/ballots[~i] = zeroinitializer
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Admission has already checked signatures and removed identical votes.
+	&while icmp ult i64 ~i, ~view/voted {
+		%vote = ~view/votes/data[~i]
+		; Votes on unrelated reports have independent verdicts.
+		&if icmp eq i64 %vote/core, %core {
+			%who = %vote/validator
+			&try icmp ult i64 %who, ~view/block/validators/len
+			&try icmp eq i64 %vote/signature/len, 64
+			; Never permit another signature to replace an admitted vote.
+			&if %vote/valid {
+				&try icmp eq i64 ~space/ballots[%who]/yes/len, 0
+				~space/ballots[%who]/yes = %vote/signature
+			; Keep the opposite statement even in a conflict.
+			} &else {
+				&try icmp eq i64 ~space/ballots[%who]/no/len, 0
+				~space/ballots[%who]/no = %vote/signature
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Serialize the lowest eligible indices for each requested sign. An
+; equivocator never fills either quota. Its signatures remain in ballots.
+define private i1 @collect(i64 %v, i64 %positive, i64 %negative, &ref %QuorumSpace ~space) {
+	~w: %Writer = @writer.from(@slice.from(&addr(~space/data[0]), 45761))
+	~yes: i64 = %positive
+	~no: i64 = %negative
+	~i: i64 = 0
+	; Output order is numeric validator index, independent of arrival order.
+	&while icmp ult i64 ~i, %v {
+		%item = ~space/ballots[~i]
+		%up = icmp ne i64 %item/yes/len, 0
+		%down = icmp ne i64 %item/no/len, 0
+		%need = select i1 %up, i64 ~yes, i64 ~no
+		; Exclude both missing and contradictory votes before selection.
+		&if and i1 &(xor i1 %up, %down), &(icmp ne i64 %need, 0) {
+			&try @writer.byte(~w, &(zext i1 %up to i8))
+			&try @writer.le16(~w, &(trunc i64 ~i to i16))
+			; Only the selected sign consumes a quota position.
+			&if %up {
+				&try @bytes.write.fixed(~w, 64, %item/yes)
+				~yes = sub i64 ~yes, 1
+			; A negative vote uses the same fixed-width encoding.
+			} &else {
+				&try @bytes.write.fixed(~w, 64, %item/no)
+				~no = sub i64 ~no, 1
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~yes, 0
+	&try icmp eq i64 ~no, 0
+	~space/verdict[0]/votes = @slice.from<&const i8>(&addr(~space/data[0]), ~w/pos)
+	&ret true
+}
+
+; A selected quorum still needs offender evidence and signature verification
+; by the Disputes transition. A recorded target can only yield new evidence.
+define ?%Quorum @quorum.select(%Config %cfg, %Judges %judges, %Judgements %prior,
+		&const %Observations ~view, i64 %core, i64 %epoch, &ref %QuorumSpace ~space) {
+	%v = ~view/block/validators/len
+	; Validate the electorate and capacity before touching the vote table.
+	&if !@config.validators(%cfg, %v) { &ret(none) }
+	; Match both supported profiles' common upper bound.
+	&if icmp ugt i64 %v, 1023 { &ret(none) }
+	; The availability proof must name an actual report.
+	&if icmp uge i64 %core, ~view/block/reports/len { &ret(none) }
+	; A hole has no target hash.
+	&if !~view/block/reports/data[%core]/present { &ret(none) }
+	; Bind the observation epoch before reusing its validator indices.
+	&if !@history(%cfg, %judges, %epoch, ~view/block/validators) { &ret(none) }
+	; Only the requested target contributes to the decision.
+	&if !@index(~view, %core, ~space) { &ret(none) }
+	~out: %Quorum = zeroinitializer
+	~out/target = @slice.from<&const i8>(&addr(~view/block/reports/data[%core]/hash[0]), 32)
+	~out/good = @quorum.contains(%prior/good, ~out/target)
+	~out/bad = @quorum.contains(%prior/bad, ~out/target)
+	%wonky = @quorum.contains(%prior/wonky, ~out/target)
+	; The three prior verdict sets must be disjoint.
+	&if and i1 ~out/good, ~out/bad { &ret(none) }
+	%decided = or i1 ~out/good, ~out/bad
+	; Impossible and definitive judgments cannot coexist.
+	&if and i1 %decided, %wonky { &ret(none) }
+	~out/recorded = or i1 %decided, %wonky
+	; Never repeat a verdict, even if a different quorum is now visible.
+	&if ~out/recorded { &ret ~out }
+	~space/verdict[0]/target/bytes = ~out/target
+	~space/verdict[0]/epoch = %epoch
+	%third = udiv i64 %v, 3
+	%size = add i64 &(mul i64 %third, 2), 1
+	; Check all votes for each possible class before returning pending.
+	~out/good = @collect(%v, %size, 0, ~space)
+	; A good result also requires an eligible negative fault at handoff.
+	&if ~out/good { &ret ~out }
+	~out/bad = @collect(%v, 0, %size, ~space)
+	; A unanimous negative quorum is sufficient for a bad verdict.
+	&if ~out/bad { &ret ~out }
+	; Wonky needs exactly one third positive and one third plus one negative.
+	~out/pending = xor i1 &(@collect(%v, %third, &(add i64 %third, 1), ~space)), true
+	&ret ~out
+}
