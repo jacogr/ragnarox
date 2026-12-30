@@ -227,6 +227,11 @@ and gas totals use canonical general naturals in the order specified by
 Give `@state.activity.write(writer, config, value, scratch)` disjoint
 scratch for the entire encoding. On failure only scratch can change.
 
+Use `@service.stats.stage(writer, rows)` from `<rx-types:stateactivity>`
+to encode just the counted C(13) service table in a disposable writer.
+Supply strictly increasing service indices. A failed stage may have
+written a prefix, so discard that writer and its buffer on failure.
+
 ## Assignments and ready reports
 
 Use `<rx-types:statework>` for C(10) and C(14). These codecs handle

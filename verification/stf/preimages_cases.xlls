@@ -1,0 +1,76 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Fixture-only preimage projection. Decode malformed order without normalizing it.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.read.variable }
+&import <rx-codecs:discriminator> { @tag.read }
+&import <rx-types:primitive> { %TimeSlot, @slot.read, @service.read }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:stateactivity> { %ServiceStats, @service.stats.stage }
+&import <rx-stf:preimages> { @preimages.valid, @preimages.ordered, @preimages.apply }
+&import <rx-stf:statisticsservices> { %AccumulationStats, @statistics.services }
+
+; Match the host descriptor stride before passing borrowed service records.
+define i64 @rx_cases_size() {
+	%next = getelementptr %StateEntry, ptr null, i64 1
+	&ret ptrtoint ptr %next to i64
+}
+
+; Keep wire errors distinct from a well-framed but inadmissible extrinsic.
+define private i1 @project(%Bytes %input, %Slice(%Preimage) %slots, &ref %Extrinsic ~xt, &ref %TimeSlot ~slot) {
+	~r: %Reader = @reader.from(%input)
+	%n = &try(success) @tag.read(~r, 256)
+	~xt/preimages = &try(success) @slice.sub(%slots, 0, %n)
+	~i: i64 = 0
+	~remaining: i64 = 33554432
+	; Bound the projection so an oversized input cannot masquerade as an order error.
+	&while icmp ult i64 ~i, %n {
+		%slots/data[~i]/service = &try(success) @service.read(~r)
+		%slots/data[~i]/data = &try(success) @bytes.read.variable(~r, ~remaining)
+		~remaining = sub i64 ~remaining, %slots/data[~i]/data/len
+		~i = add i64 ~i, 1
+	}
+	~slot = &try(success) @slot.read(~r)
+	&ret @reader.empty(~r)
+}
+
+; Status words identify the fixture outcome, number of rows and statistics length.
+define i1 @rx_cases(ptr(&const %StateEntry) %rows, i64 %count, ptr(&const i8) %data, i64 %length,
+		ptr(%StateEntry) %out, i64 %capacity, ptr(i8) %time, ptr(i8) %stats, i64 %size, ptr(i64) %result) {
+	~items: [256 x %Preimage]
+	~xt: %Extrinsic = zeroinitializer
+	~slot: %TimeSlot = zeroinitializer
+	%input = @slice.from<&const i8>(%data, %length)
+	&try @project(%input, @slice.from(&addr(~items[0]), 256), ~xt, ~slot)
+	%prior = @slice.from<&const %StateEntry>(%rows, %count)
+	%storage = @slice.from(%out, %capacity)
+	%stamp = @slice.from(%time, 5)
+	; The isolated model has no intermediate transfers. Admission uses only the prior.
+	&if !@preimages.valid(%prior, ~xt/preimages) {
+		; Confirm the public integration boundary also rejects this batch.
+		&if %unexpected = @preimages.apply(%prior, %prior, ~xt/preimages, ~slot, %storage, %stamp) { &ret false }
+		%result[0] = 0
+		; The pinned negative cases distinguish ordering from unneeded data.
+		&if !@preimages.ordered(~xt/preimages) { %result[0] = 1 }
+		%result[1] = %count
+		%result[2] = 1
+		&ret true
+	}
+	; Count admitted provisions exactly once using the production activity function.
+	~services: [256 x %ServiceStats]
+	~acc: %Slice(%AccumulationStats) = zeroinitializer
+	%work = @slice.from(&addr(~services[0]), 256)
+	%active = &try(success) @statistics.services(~xt, ~acc, %work)
+	~w: %Writer = @writer.from(&(@slice.from(%stats, %size)))
+	&try @service.stats.stage(~w, %active)
+	%post = &try(success) @preimages.apply(%prior, %prior, ~xt/preimages, ~slot, %storage, %stamp)
+	%result[0] = -1
+	%result[1] = %post/len
+	%result[2] = ~w/pos
+	&ret true
+}
