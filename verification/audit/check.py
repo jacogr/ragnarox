@@ -15,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "verification/crypto"))
 import bander
+sys.path.insert(0, str(ROOT / "verification/validator"))
+from edkeys import ed25519
 from bandercheck import View, views, verify
 
 
@@ -39,6 +41,13 @@ def selected(n, output):
     return 0
 
 
+def announcement(index, header, report):
+    """Sign an independently constructed set with the public test seed."""
+    member = b"\x01\x00" + digest(report) if report else b""
+    keys, signatures = ed25519(index + 1, b"jam_announce\x00" + member + digest(header))
+    return keys[-32:], signatures[-64:]
+
+
 def exercise(fn, n, data, v, index):
     """Bind the block, entropy, validator and proof, including a prior resize."""
     header = data["header"]
@@ -52,11 +61,19 @@ def exercise(fn, n, data, v, index):
     sig, output = proof(index, context)
     count = selected(v, output)
     args = [header, keys, prior, key, bytes(32), bytes(report), digest(header), context, sig]
+    args.extend(announcement(index, header, report if count else None))
     # Check the sparse and empty cases independently.
     if not fn(v, index, views(*args), count):
         raise ValueError(f"rejected valid proof {n}/{v}/{index}")
     empty = args.copy()
     empty[5] = b""
+    empty[9:] = announcement(index, header, None)
+    # A real signature on a different set cannot authorize a subset or an extra core.
+    wrong = args.copy()
+    wrong[9:] = announcement(index, header, None if count else report)
+    # Both signatures are valid for their respective messages.
+    if fn(v, index, views(*wrong), count):
+        raise ValueError("accepted signed set inconsistent with proven duties")
     # An empty set must still reject a wrong signature.
     if not fn(v, index, views(*empty), 0) or fn(v, (index + 1) % v, views(*empty), 0):
         raise ValueError("empty candidate verification mismatch")
@@ -69,7 +86,7 @@ def exercise(fn, n, data, v, index):
         if fn(v, index, views(*changed), count):
             raise ValueError(f"accepted altered header byte {at}")
     # Exercise incorrect prior keys, schedule, identity, context and proof widths.
-    for field in (2, 3, 4, 6, 7, 8):
+    for field in (2, 3, 4, 6, 7, 8, 9, 10):
         changed = args.copy()
         at = 32 * index if field == 2 else 0
         value = args[field]
