@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 auditing.tex, U and the accumulated-chain rule.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-audit:announce> { %AuditSet, @audit.tranche }
+&import <rx-audit:view> { %Observations }
+
+; Include only explicitly established tranches, with complete local duties
+; even before publication. Absence of a row means readiness is unknown.
+%ReadyTranche = &struct { tranche: i64, local: %AuditSet }
+%Perspective = &struct { header: %Bytes, now: i64, validator: i64, ready: %Slice(%ReadyTranche), accumulated: %AuditSet }
+%ReportStatus = &struct {
+	positive: i64, negative: i64, conflicts: i64, mandatory: i1,
+	audited: i1, witnessed: i1, disregard: i1
+}
+%BlockStatus = &struct { audited: i1, witnessed: i1, disregard: i1 }
+
+; Validate the explicit readiness statements once per decision.
+define private i1 @ready(&const %Observations ~view, &const %Perspective ~local) {
+	; Prevent local readiness on another fork from satisfying this block.
+	&try @str.equal(~local/header, &(@slice.from<&const i8>(&addr(~view/block/hash[0]), 32)))
+	&try icmp ult i64 ~local/validator, ~view/block/validators/len
+	%current = &try(success) @audit.tranche(~view/block/slot, ~local/now)
+	~i: i64 = 0
+	; Strict order prevents two conflicting local declarations per tranche.
+	&while icmp ult i64 ~i, ~local/ready/len {
+		%n = ~local/ready/data[~i]/tranche
+		&try icmp ule i64 %n, %current
+		&try icmp ule i64 %n, 255
+		; Compare adjacent tranches after the first row.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try icmp ult i64 ~local/ready/data[%prev]/tranche, %n
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Each sign is counted at most once per registered index by vote admission.
+define private %ReportStatus @decide(&const %Observations ~view, &const %Perspective ~local, i64 %core) {
+	~out: %ReportStatus = zeroinitializer
+	~yes: [1023 x i1] = zeroinitializer
+	~no: [1023 x i1] = zeroinitializer
+	~i: i64 = 0
+	; Accumulate the two judgment sets without canceling either sign.
+	&while icmp ult i64 ~i, ~view/voted {
+		%vote = ~view/votes/data[~i]
+		; A judgment is specific to one available report.
+		&if icmp eq i64 %vote/core, %core {
+			%who = %vote/validator
+			; Track both signs to expose overlap regardless of arrival order.
+			&if %vote/valid {
+				~yes[%who] = true
+				~out/positive = add i64 ~out/positive, 1
+				~out/conflicts = add i64 ~out/conflicts, &(zext i1 ~no[%who] to i64)
+			; A negative requires escalation even in the presence of positives.
+			} &else {
+				~no[%who] = true
+				~out/negative = add i64 ~out/negative, 1
+				~out/conflicts = add i64 ~out/conflicts, &(zext i1 ~yes[%who] to i64)
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	%third = udiv i64 ~view/block/validators/len, 3
+	~out/mandatory = icmp ne i64 ~out/negative, 0
+	; The final paragraph says at least a third for accumulation, whereas
+	; the overview says greater. This signal is independent of verdict quorum.
+	~out/disregard = and i1 ~local/accumulated/has[%core], &(icmp uge i64 ~out/negative, %third)
+	%quorum = icmp ugt i64 ~out/positive, &(mul i64 %third, 2)
+	~out/audited = %quorum
+	~out/witnessed = %quorum
+	; A negative disables only the subset route, regardless of equivocation.
+	&if or i1 ~out/mandatory, %quorum { &ret ~out }
+	~seen: [256 x i1] = zeroinitializer
+	~missing: [256 x i1] = zeroinitializer
+	~i = 0
+	; Include every signed addition, including our own older commitments.
+	&while icmp ult i64 ~i, ~view/announced {
+		; Other reports in the same tranche do not supply a witness.
+		&if ~view/announcements/data[~i]/cores/has[%core] {
+			%n = ~view/announcements/data[~i]/tranche
+			%signer = ~view/announcements/data[~i]/validator
+			~seen[%n] = true
+			; One uncovered duty prevents the subset relation.
+			&if !~yes[%signer] { ~missing[%n] = true }
+		}
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; The GP leaves A_n incomplete. Only explicitly ready tranches are
+	; considered. An unobserved tranche can never authorize finalization.
+	&while icmp ult i64 ~i, ~local/ready/len {
+		%tr = ~local/ready/data[~i]/tranche
+		%ours = ~local/ready/data[~i]/local/has[%core]
+		%pending = and i1 %ours, &(xor i1 ~yes[~local/validator], true)
+		; The literal subset test includes an established empty set.
+		&if !&(or i1 ~missing[%tr], %pending) {
+			~out/audited = true
+			; An optional stricter policy requires a witness on this route.
+			&if or i1 ~seen[%tr], %ours { ~out/witnessed = true }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}
+
+; Query one live report, recomputing from current evidence on each call.
+define ?%ReportStatus @audit.report(&const %Observations ~view, &const %Perspective ~local, i64 %core) {
+	; A hole never has report-level status.
+	&if icmp uge i64 %core, ~view/block/reports/len { &ret(none) }
+	; Require the live assignment established at block opening.
+	&if !~view/block/reports/data[%core]/present { &ret(none) }
+	; Do not treat malformed or future readiness as an empty obligation.
+	&if !@ready(~view, ~local) { &ret(none) }
+	&ret @decide(~view, ~local, %core)
+}
+
+; Finalization requires every available report to be audited. Disregard is
+; a separate signal about the supplied chain's actual accumulations.
+define ?%BlockStatus @audit.status(&const %Observations ~view, &const %Perspective ~local) {
+	; Reject inconsistent local clocks before reading the evidence.
+	&if !@ready(~view, ~local) { &ret(none) }
+	~out: %BlockStatus = zeroinitializer
+	~out/audited = true
+	~out/witnessed = true
+	~i: i64 = 0
+	; An accepted block with no available reports has no outstanding duties.
+	&while icmp ult i64 ~i, ~view/block/reports/len {
+		; Skip cores without a newly available report.
+		&if ~view/block/reports/data[~i]/present {
+			%result = @decide(~view, ~local, ~i)
+			~out/audited = and i1 ~out/audited, %result/audited
+			~out/witnessed = and i1 ~out/witnessed, %result/witnessed
+			~out/disregard = or i1 ~out/disregard, %result/disregard
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~out
+}

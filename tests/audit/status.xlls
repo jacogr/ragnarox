@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:view> { @observations.start }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:status> { %Perspective, %ReadyTranche, @audit.report, @audit.status }
+
+&test "unobserved tranches are distinct from explicitly empty local duties" {
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~q: [2 x %Candidate] = zeroinitializer
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~keys[0]), 6)
+	~block/reports = @slice.from(&addr(~q[0]), 2)
+	~view = @observations.start(~block, zeroinitializer, zeroinitializer)
+	~local: %Perspective = zeroinitializer
+	~local/header = @slice.from<&const i8>(&addr(~block/hash[0]), 32)
+	~block/hash[0] = 1
+	&try(none) @audit.status(~view, ~local)
+	~block/hash[0] = 0
+	%empty = &try @audit.status(~view, ~local)
+	&try %empty/audited
+	&try %empty/witnessed
+	~q[1]/present = true
+	%unknown = &try @audit.status(~view, ~local)
+	&try !%unknown/audited
+	~ready: [2 x %ReadyTranche] = zeroinitializer
+	; An explicitly ready later tranche can have no new duties.
+	~ready[0]/tranche = 1
+	~local/now = 8
+	~local/ready = @slice.from(&addr(~ready[0]), 1)
+	%established = &try @audit.status(~view, ~local)
+	&try %established/audited
+	&try !%established/witnessed
+	~ready[0]/local/has[1] = true
+	%own = &try @audit.status(~view, ~local)
+	&try !%own/audited
+	~ready[1]/tranche = 1
+	~local/ready/len = 2
+	&try(none) @audit.status(~view, ~local)
+	~ready[1]/tranche = 2
+	&try(none) @audit.status(~view, ~local)
+	~local/now = 16
+	%second = &try @audit.report(~view, ~local, 1)
+	&try %second/audited
+	&try !%second/witnessed
+	&try(none) @audit.report(~view, ~local, 0)
+}
+
+&test "strict supermajority and one-third accumulation threshold are independent" {
+	~keys: [1023 x %ValidatorKey] = zeroinitializer
+	~q: [341 x %Candidate] = zeroinitializer
+	~q[340]/present = true
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~keys[0]), 1023)
+	~block/reports = @slice.from(&addr(~q[0]), 341)
+	~votes: [1024 x %Vote] = zeroinitializer
+	~view = @observations.start(~block, zeroinitializer, &(@slice.from(&addr(~votes[0]), 1024)))
+	~local: %Perspective = zeroinitializer
+	~local/header = @slice.from<&const i8>(&addr(~block/hash[0]), 32)
+	~i: i64 = 0
+	; Model an already verified index. Linked tests exercise signature admission.
+	&while icmp ult i64 ~i, 1024 {
+		~votes[~i]/core = 340
+		~votes[~i]/validator = urem i64 ~i, 1023
+		~votes[~i]/valid = icmp uge i64 ~i, 341
+		~i = add i64 ~i, 1
+	}
+	~local/accumulated/has[340] = true
+	~view/voted = 340
+	%below = &try @audit.status(~view, ~local)
+	&try !%below/disregard
+	~view/voted = 341
+	%third = &try @audit.report(~view, ~local, 340)
+	&try %third/disregard
+	&try %third/mandatory
+	&try icmp eq i64 %third/negative, 341
+	~local/accumulated/has[340] = false
+	~view/voted = 1023
+	%two = &try @audit.status(~view, ~local)
+	&try !%two/disregard
+	&try !%two/audited
+	~view/voted = 1024
+	%over = &try @audit.report(~view, ~local, 340)
+	&try %over/audited
+	&try %over/witnessed
+	&try icmp eq i64 %over/conflicts, 1
+	&try icmp eq i64 %over/positive, 683
+}

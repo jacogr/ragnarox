@@ -166,3 +166,40 @@ proof to reevaluate the threshold and announce any new duties.
 
 Run `python3 -B verification/audit/evidence.py` for signed mixed evidence,
 duplicate and late messages, conflicts and individual mutations.
+
+## Block decisions
+
+Use [status.xlls](status.xlls) with an authenticated view and a local
+`%Perspective`. Supply the signed header hash, current JAM seconds,
+prior validator index and actual accumulated core flags for the chain
+under consideration. Only mark an accumulation if the exact report was
+accumulated. The core number alone is insufficient.
+
+[Auditing](../vendor/graypaper/text/auditing.tex) leaves the definition
+of A_n incomplete. Supply one `%ReadyTranche` in strictly increasing order
+for each tranche whose observation window and local duty calculation you
+consider complete, including your own duties before publication. Omit
+unknown tranches. The caller must reevaluate readiness and local duties
+when evidence changes. The model never infers an empty tranche from
+silence. It unions local obligations with the signed duties for each
+ready tranche.
+
+`@audit.report` counts both signs, overlapping voters and mandatory
+escalation. `audited` is the Gray Paper result. More than two thirds
+positive suffices. Otherwise there must be no negative and every known
+duty in at least one ready tranche must have a positive judgment. An
+explicitly established empty set satisfies that subset test. The
+optional `witnessed` policy additionally requires at least one duty on
+this route. The strict quorum route needs no readiness row.
+
+`@audit.status` combines all available reports. An accepted block with
+none is immediately audited. Use `audited` as the audit prerequisite for
+finalization. Neither voting nor chain selection occurs here. The
+independent `disregard` signal follows the final paragraph of Auditing, which requires
+at least one third negative on a report accumulated by that chain. The
+overview instead says greater than one third. This implementation uses
+the explicit inclusive rule for accumulation only.
+
+Run `tools/native-xllc test tests/audit/status.xlls -O0`, repeat at
+`-O3` and rerun `python3 -B verification/audit/evidence.py` to check
+late changes to a previously ready tranche and the accumulation boundary.

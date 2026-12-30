@@ -12,6 +12,8 @@
 &import <rx-audit:observations> { %Reason, @observations.initial,
 	@observations.triggers, @observations.propose, @observations.later }
 
+&import <rx-audit:status> { %Perspective, %ReadyTranche, @audit.status, @audit.report }
+
 ; The Python caller supplies six validators, two report identities and
 ; signatures for the precise claim sets at the eight-second boundary.
 define i1 @rx_evidence(ptr(&const %Bytes) %args) {
@@ -49,18 +51,49 @@ define i1 @rx_evidence(ptr(&const %Bytes) %args) {
 	&try @observations.later(~empty, 44, 3, 1, zeroinitializer, %args[11])
 	&try icmp eq i64 ~empty/announced, 1
 	~claims: [4 x %Announcement]
-	~votes: [3 x %Vote]
-	~view = @observations.start(~block, &(@slice.from(&addr(~claims[0]), 4)), &(@slice.from(&addr(~votes[0]), 3)))
+	~votes: [6 x %Vote]
+	~view = @observations.start(~block, &(@slice.from(&addr(~claims[0]), 4)), &(@slice.from(&addr(~votes[0]), 6)))
+	~ready: [1 x %ReadyTranche] = zeroinitializer
+	~local: %Perspective = zeroinitializer
+	~local/header = @slice.from<&const i8>(&addr(~block/hash[0]), 32)
+	~local/now = 44
+	%alone = &try(success) @audit.status(~empty, ~local)
+	&try !%alone/audited
+	~local/now = 36
+	~local/validator = 0
+	%initial = &try(success) @audit.status(~view, ~local)
+	&try !%initial/audited
+	~local/ready = @slice.from(&addr(~ready[0]), 1)
+	; Tiny assigns both reports to us. Our positive covers the second
+	; report until another authenticated announcement arrives.
+	~ready[0]/local/has[0] = true
+	~ready[0]/local/has[1] = true
+	~own: %Vote = zeroinitializer
+	~own/core = 1
+	~own/valid = true
+	~own/signature = %args[12]
+	~earlyVotes: [1 x %Vote]
+	~earlyClaims: [1 x %Announcement]
+	~early = @observations.start(~block, &(@slice.from(&addr(~earlyClaims[0]), 1)), &(@slice.from(&addr(~earlyVotes[0]), 1)))
+	&try @observations.vote(~early, ~own)
+	%established = &try(success) @audit.report(~early, ~local, 1)
+	&try %established/audited
+	&try %established/witnessed
 	~i = 0
 	; Three signed commitments provide enough no-shows for every 16-bit draw.
 	&while icmp ult i64 ~i, 3 {
 		%proof = &try(success) @slice.sub(%args[2], &(mul i64 ~i, 96), 96)
 		%sig = &try(success) @slice.sub(%args[3], &(mul i64 ~i, 64), 64)
+		; One additional validator changes the previously covered set.
+		&if icmp eq i64 ~i, 1 { &try @observations.initial(~early, 36, ~i, %proof, %sig) }
 		&try @observations.initial(~view, 36, ~i, %proof, %sig)
 		&try @observations.initial(~view, 43, ~i, %proof, %sig)
 		~i = add i64 ~i, 1
 	}
 	&try icmp eq i64 ~view/announced, 3
+	; An authenticated late announcement changes the earlier empty observation.
+	%arrived = &try(success) @audit.report(~early, ~local, 1)
+	&try !%arrived/audited
 	~ids: [3 x i16] = zeroinitializer
 	~ids[1] = 1
 	~ids[2] = 2
@@ -133,5 +166,30 @@ define i1 @rx_evidence(ptr(&const %Bytes) %args) {
 	&try @observations.vote(~view, ~vote)
 	&try icmp eq i64 ~view/voted, 3
 	%conflict = &try(success) @observations.triggers(~view, 3, 0, 2)
-	&ret %conflict/negative
+	&try %conflict/negative
+	~local/now = 52
+	; Two delayed positives complete the observed initial tranche on core one.
+	~vote/core = 1
+	~vote/validator = 0
+	~vote/signature = %args[12]
+	&try @observations.vote(~view, ~vote)
+	%partial = &try(success) @audit.report(~view, ~local, 1)
+	&try !%partial/audited
+	~vote/validator = 2
+	~vote/signature = %args[13]
+	&try @observations.vote(~view, ~vote)
+	%done = &try(success) @audit.report(~view, ~local, 1)
+	&try %done/witnessed
+	&try %done/audited
+	; Exactly two Tiny negatives reach the exclusion threshold on core zero.
+	~vote/valid = false
+	~vote/core = 0
+	~vote/signature = %args[14]
+	&try @observations.vote(~view, ~vote)
+	%beforeAccumulation = &try(success) @audit.status(~view, ~local)
+	&try !%beforeAccumulation/disregard
+	&try !%beforeAccumulation/audited
+	~local/accumulated/has[0] = true
+	%afterAccumulation = &try(success) @audit.status(~view, ~local)
+	&ret %afterAccumulation/disregard
 }
