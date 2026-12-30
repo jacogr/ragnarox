@@ -1,0 +1,136 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-stf:reportrotation> { %ReportEpoch, @reports.rotation, @reports.previous }
+
+&test "guarantees may cover the preceding rotation but never future slots" {
+	~epoch: %ReportEpoch = zeroinitializer
+	~signed: %TimeSlot = zeroinitializer
+	&try(none) @reports.previous(~epoch, ~signed)
+	~epoch/period = 4
+	~epoch/slot/value = 13
+	~signed/value = 14
+	&try(none) @reports.previous(~epoch, ~signed)
+	~signed/value = 12
+	%current = &try @reports.previous(~epoch, ~signed)
+	&try !%current
+	~signed/value = 11
+	%last = &try @reports.previous(~epoch, ~signed)
+	&try %last
+	~signed/value = 8
+	%first = &try @reports.previous(~epoch, ~signed)
+	&try %first
+	~signed/value = 7
+	&try(none) @reports.previous(~epoch, ~signed)
+}
+
+&test "a boundary changes both the shuffle seed and the active core count" {
+	~cfg: %Config = @config.tiny()
+	~cfg/cores = 3
+	~keys: [9 x %ValidatorKey] = zeroinitializer
+	~old: [6 x %ValidatorKey] = zeroinitializer
+	~bytes: [128 x i8] = zeroinitializer
+	~i: i64 = 96
+	; Distinguish the previous entropy from the current all-zero seed.
+	&while icmp ult i64 ~i, 128 {
+		~bytes[~i] = 1
+		~i = add i64 ~i, 1
+	}
+	~epoch: %ReportEpoch = zeroinitializer
+	~epoch/entropy/hashes = @slice.from<&const i8>(&addr(~bytes[0]), 128)
+	~epoch/slot/value = 12
+	~epoch/period = 4
+	~epoch/active = @slice.from(&addr(~keys[0]), 9)
+	~epoch/previous = @slice.from(&addr(~old[0]), 6)
+	~out: [9 x i16]
+	%slots = @slice.from(&addr(~out[0]), 9)
+	%prior = &try @reports.rotation(~cfg, ~epoch, true, %slots)
+	&try icmp eq i64 %prior/validators/len, 6
+	&try icmp eq i64 %prior/cores/len, 6
+	~i = 0
+	; Independent hashlib calculation gives 1 1 1 0 0 0 at slot 11.
+	&while icmp ult i64 ~i, 6 {
+		&try icmp eq i16 ~out[~i], &(zext i1 &(icmp ult i64 ~i, 3) to i16)
+		~i = add i64 ~i, 1
+	}
+	%now = &try @reports.rotation(~cfg, ~epoch, false, %slots)
+	&try icmp eq i64 %now/validators/len, 9
+	&try icmp eq i64 %now/cores/len, 9
+	&try icmp eq i64 &(@weighted(%now/cores)), 62
+	&try icmp eq i16 ~out[5], 2
+	&try icmp eq i16 ~out[6], 1
+	~epoch/slot/value = 19
+	%same = &try @reports.rotation(~cfg, ~epoch, true, %slots)
+	&try icmp eq i64 %same/validators/len, 9
+	&try icmp eq i64 &(@weighted(%same/cores)), 62
+}
+
+; Compare the ordered sequence against independent hashlib results.
+define private i64 @weighted(%Slice(i16) %cores) {
+	~i: i64 = 0
+	~total: i64 = 0
+	; Weight every validator, including the final partial digest.
+	&while icmp ult i64 ~i, %cores/len {
+		%core = zext i16 %cores/data[~i] to i64
+		~i = add i64 ~i, 1
+		~total = add i64 ~total, &(mul i64 %core, ~i)
+	}
+	ret i64 ~total
+}
+
+&test "full rotation preserves three assignments per core" {
+	~keys: [1023 x %ValidatorKey] = zeroinitializer
+	~bytes: [128 x i8] = zeroinitializer
+	~epoch: %ReportEpoch = zeroinitializer
+	~epoch/entropy/hashes = @slice.from<&const i8>(&addr(~bytes[0]), 128)
+	~epoch/slot/value = 599
+	~epoch/period = 10
+	~epoch/active = @slice.from(&addr(~keys[0]), 1023)
+	~out: [1023 x i16]
+	%now = &try @reports.rotation(@config.full(), ~epoch, false, @slice.from(&addr(~out[0]), 1023))
+	&try icmp eq i64 %now/cores/len, 1023
+	&try icmp eq i64 &(@weighted(%now/cores)), 87018989
+	&try icmp eq i16 ~out[0], 93
+	&try icmp eq i16 ~out[1022], 85
+	~counts: [341 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Count every validator against its assigned core.
+	&while icmp ult i64 ~i, 1023 {
+		%core = zext i16 ~out[~i] to i64
+		&try icmp ult i64 %core, 341
+		~counts[%core] = add i64 ~counts[%core], 1
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; No core may lose or gain a validator during replacement.
+	&while icmp ult i64 ~i, 341 {
+		&try icmp eq i64 ~counts[~i], 3
+		~i = add i64 ~i, 1
+	}
+}
+
+&test "unavailable rotations and malformed inputs leave the output alone" {
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~bytes: [128 x i8] = zeroinitializer
+	~epoch: %ReportEpoch = zeroinitializer
+	~epoch/entropy/hashes = @slice.from<&const i8>(&addr(~bytes[0]), 128)
+	~epoch/slot/value = 3
+	~epoch/active = @slice.from(&addr(~keys[0]), 6)
+	~out: [6 x i16]
+	~out[0] = 99
+	%slots = @slice.from(&addr(~out[0]), 6)
+	%cfg = @config.tiny()
+	&try(none) @reports.rotation(%cfg, ~epoch, false, %slots)
+	~epoch/period = 5
+	&try(none) @reports.rotation(%cfg, ~epoch, false, %slots)
+	~epoch/period = 4
+	&try(none) @reports.rotation(%cfg, ~epoch, true, %slots)
+	&try(none) @reports.rotation(%cfg, ~epoch, false, @slice.from(&addr(~out[0]), 5))
+	~epoch/entropy/hashes/len = 127
+	&try(none) @reports.rotation(%cfg, ~epoch, false, %slots)
+	&try icmp eq i16 ~out[0], 99
+}

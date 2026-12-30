@@ -13,6 +13,8 @@ tools/native-xllc test tests/stf -O0
 
 Repeat with `-O3`. The repository checks run both levels.
 
+See [Reports](REPORTS.md) for guarantor assignments.
+
 ## Authorization
 
 Call `@authorization.apply(config, slot, prior, queues, guarantees, slots, storage)`
