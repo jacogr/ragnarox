@@ -49,5 +49,9 @@ local buffers may cause Resources if a valid allocation cannot fit.
 
 Call 15 can remove either a module or a machine. Existing machines
 keep their program after module removal. Its handle becomes reusable
-when the last machine releases it. Copied code storage remains
-reserved until the invocation ends.
+when the last machine releases it. Copied code space becomes reusable
+at the same point. Supply enough space for all live copies plus the
+next candidate. Compile reuses gaps and compacts only when the free
+space is fragmented. Machines reference handles through compaction.
+Do not retain internal program views across calls. Borrowed historical
+programs never occupy or move with the code arena.

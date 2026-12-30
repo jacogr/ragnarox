@@ -2,6 +2,8 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Gray Paper v0.8.1 Appendix B, compile, machine and expunge.
+&import <llvm:memory> { @llvm.memmove.p0.p0.i64 }
+&import <rx-pvm:frame> { @frame.decode }
 &import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
 &import <rx-types:primitive> { %Hash }
 &import <rx-stf:hostread> { %HostError, &HostError::State, &HostError::Resources }
@@ -15,10 +17,11 @@
 &import <rx-stf:refinedata> { %Historical, @historical.find }
 
 ; Keep a validated program live while any machine still references its handle.
-%Module = &struct { present: i1, references: i64, program: %Program }
+%Module = &struct { present: i1, references: i64, start: i64, size: i64, program: %Program }
 %Instance = &struct { present: i1, handle: i64, pc: i64, charged: i1, ram: %Memory }
 %Inner = &struct {
-	modules: %Slice(%Module), machines: %Slice(%Instance), code: %Slice(i8), used: i64
+	modules: %Slice(%Module), machines: %Slice(%Instance), code: %Slice(i8), used: i64,
+	order: [128 x i64], count: i64
 }
 
 ; Each caller-owned machine slot supplies a disjoint page pool.
@@ -36,6 +39,7 @@ define %Inner @inner.init(%Slice(%Module) %modules, %Slice(%Instance) %machines,
 	&while icmp ult i64 ~i, ~s/modules/len {
 		~s/modules/data[~i]/present = false
 		~s/modules/data[~i]/references = 0
+		~s/modules/data[~i]/size = 0
 		~i = add i64 ~i, 1
 	}
 	~i = 0
@@ -66,6 +70,95 @@ define private i64 @module.free(&const %Inner ~s) {
 		~i = add i64 ~i, 1
 	}
 	&ret ~i
+}
+
+%CodeGap = &struct { start: i64, index: i64 }
+
+; Move live copies toward lower addresses only when no single gap fits.
+; Machines hold handles, so only the owning module needs fresh frame views.
+define private void @code.compact(&ref %Inner ~s) {
+	~at: i64 = 0
+	~i: i64 = 0
+	; Address order ensures no move can overwrite an unprocessed blob.
+	&while icmp ult i64 ~i, ~s/count {
+		%id = add i64 ~s/order[~i], 0
+		%from = add i64 ~s/modules/data[%id]/start, 0
+		%size = add i64 ~s/modules/data[%id]/size, 0
+		; Retain the already packed prefix without moving or decoding it.
+		&if icmp ne i64 ~at, %from {
+			call void @llvm.memmove.p0.p0.i64(ptr &addr(~s/code/data[~at]), ptr &addr(~s/code/data[%from]), i64 %size, i1 false)
+			%bytes = @slice.from<&const i8>(&addr(~s/code/data[~at]), %size)
+			; The validated bytes are unchanged. Only the borrowed addresses move.
+			&if %frame = @frame.decode(%bytes) {
+				~s/modules/data[%id]/program/frame = %frame
+				~s/modules/data[%id]/start = ~at
+			; Every tracked extent originated from a valid raw program.
+			} &else { unreachable }
+		}
+		~at = add i64 ~at, %size
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; The caller has already checked total free capacity. Prefer the first
+; sufficiently large gap, independently of the visible handle order.
+define private %CodeGap @code.gap(&ref %Inner ~s, i64 %size) {
+	~gap: %CodeGap = zeroinitializer
+	; Historical programs never enter the address index.
+	&while icmp ult i64 ~gap/index, ~s/count {
+		%id = add i64 ~s/order[~gap/index], 0
+		%next = add i64 ~s/modules/data[%id]/start, 0
+		; An exact fit is usable without disturbing any live program.
+		&if icmp uge i64 &(sub i64 %next, ~gap/start), %size { &ret ~gap }
+		~gap/start = add i64 %next, ~s/modules/data[%id]/size
+		~gap/index = add i64 ~gap/index, 1
+	}
+	; Consolidate fragmented free space before appending.
+	&if icmp ult i64 &(sub i64 ~s/code/len, ~gap/start), %size {
+		@code.compact(~s)
+		~gap/start = ~s/used
+	}
+	&ret ~gap
+}
+
+; Publish storage only once the copied program has passed validation.
+define private void @code.keep(&ref %Inner ~s, %CodeGap %gap, i64 %id, i64 %size) {
+	~i: i64 = ~s/count
+	; A successful module install guarantees a free index slot.
+	&while icmp ugt i64 ~i, %gap/index {
+		~s/order[~i] = ~s/order[&(sub i64 ~i, 1)]
+		~i = sub i64 ~i, 1
+	}
+	~s/order[~i] = %id
+	~s/count = add i64 ~s/count, 1
+	~s/modules/data[%id]/start = %gap/start
+	~s/modules/data[%id]/size = %size
+	~s/used = add i64 ~s/used, %size
+	&ret
+}
+
+; Neither namespace may still hold the program when its space is reused.
+define private void @code.release(&ref %Inner ~s, i64 %id) {
+	; A published module can still create machines.
+	&if ~s/modules/data[%id]/present { &ret }
+	; A retired module can still run through existing machines.
+	&if icmp ne i64 ~s/modules/data[%id]/references, 0 { &ret }
+	%size = add i64 ~s/modules/data[%id]/size, 0
+	; Borrowed historical bytes consume no space in the arena.
+	&if icmp eq i64 %size, 0 { &ret }
+	~i: i64 = 0
+	; Every nonempty owned extent has exactly one entry in the address index.
+	&while icmp ne i64 ~s/order[~i], %id { ~i = add i64 ~i, 1 }
+	~s/count = sub i64 ~s/count, 1
+	; Only shift handles. Leave live programs in place.
+	&while icmp ult i64 ~i, ~s/count {
+		~s/order[~i] = ~s/order[&(add i64 ~i, 1)]
+		~i = add i64 ~i, 1
+	}
+	~s/modules/data[%id]/size = 0
+	~s/used = sub i64 ~s/used, %size
+	&ret
 }
 
 ; Validate the complete raw program before publishing a handle.
@@ -102,14 +195,20 @@ define !(%HostError)%Reply @host.compile(&ref %Inner ~s, &const %Historical ~h,
 	; In-memory programs must survive later guest writes.
 	&if %memory {
 		%room = sub i64 ~s/code/len, ~s/used
-		%dst = &try(&HostError::Resources) @slice.sub(~s/code, ~s/used, %room)
+		; A zero-capacity capture still gives unreadable guest input precedence.
+		&if icmp ugt i64 ~r[9], %room {
+			%unreadable = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], ~r[9], zeroinitializer)
+			&ret &Reply::Panic
+		}
+		%gap = @code.gap(~s, ~r[9])
+		%dst = &try(&HostError::Resources) @slice.sub(~s/code, %gap/start, ~r[9])
 		%n = &try(&HostError::Resources) @memory.capture(~ram, ~r[8], ~r[9], %dst)
 		; An inaccessible program panics before validation.
 		&if icmp ne i64 %n, ~r[9] { &ret &Reply::Panic }
 		%bytes = @slice.from<&const i8>(%dst/data, %n)
 		%reply = &try @module.install(~s, %id, %bytes, ~r[7])
 		; Reserve immutable backing only for validated programs.
-		&if icmp eq i64 ~r[7], %id { ~s/used = add i64 ~s/used, %n }
+		&if icmp eq i64 ~r[7], %id { @code.keep(~s, %gap, %id, %n) }
 		&ret %reply
 	}
 	; Historical mode takes a hash and service selector.
@@ -187,6 +286,7 @@ define %Reply @host.expunge(&ref %Inner ~s, &ref i64 ~gas, &ref [13 x i64] ~r) {
 			%handle = add i64 ~s/machines/data[%id]/handle, 0
 			~s/modules/data[%handle]/references = sub i64 ~s/modules/data[%handle]/references, 1
 			~s/machines/data[%id]/present = false
+			@code.release(~s, %handle)
 			~r[7] = ~s/machines/data[%id]/pc
 			&ret &Reply::Continue
 		}
@@ -197,6 +297,7 @@ define %Reply @host.expunge(&ref %Inner ~s, &ref i64 ~gas, &ref [13 x i64] ~r) {
 			; Already expunged modules return WHO.
 			&if ~s/modules/data[%id]/present {
 				~s/modules/data[%id]/present = false
+				@code.release(~s, %id)
 				~r[7] = add i64 &HostCode::OK, 0
 				&ret &Reply::Continue
 			}
