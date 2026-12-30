@@ -267,3 +267,35 @@ and key custody are external.
 
 Run `tools/native-xllc test tests/audit/judgment.xlls -O0` and repeat at
 `-O3` for signed responses, retries, conflicts and refusal cases.
+
+## Dispute handoff
+
+Call `@audit.dispute` in [dispute.xlls](dispute.xlls) with the same history
+as quorum selection and separate caller-owned `%DisputeSpace`. Supply the
+original accepted guarantee and the signing rotation's validator sequence
+in `%GuaranteeHistory`. Use a zero count when no culprit evidence is
+available. Provide enough report scratch for its canonical encoding. The
+guarantee and credential eligibility come from Reports admission.
+
+A failed call indicates inconsistent evidence or insufficient storage.
+Discard workspace on failure. When `ready` is clear, `recorded` separates
+existing classifications with no new evidence from pending cases.
+A fresh good verdict needs an eligible negative fault. A bad verdict
+can proceed without culprits. Wonky has neither fault nor culprit records.
+A recorded good or bad target can still produce evidence without another
+verdict. Eligible dissent includes conflicting statements where applicable.
+
+The result includes one verified `%Disputes` candidate and the corresponding
+offender marker. Each list has distinct Ed25519 keys in ascending byte
+order, excluding prior offenders. Keep at most the first sixteen fault
+keys. Previously omitted keys can be supplied again after admission.
+A key in both lists occurs twice in the header marker. Keep all source
+views and storage live and disjoint. The caller chooses an eligible chain,
+including avoiding a chain that already accumulated a nonpositive target.
+
+`@disputes.verify` authenticates each ready candidate before return.
+Apply it to the same prior state with `@disputes.apply` to validate the
+marker and update C(5) and assignments. Run
+`python3 -B verification/audit/disputes.py` for Tiny signed cases at
+both levels including marker ordering, prior offenders, supplementary
+evidence, altered signatures and assignment removal.

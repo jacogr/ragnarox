@@ -1,0 +1,139 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Linked evidence handoff with independent Ed25519 signatures.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-types:report> { @report.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-stf:disputes> { %Judges, @disputes.apply }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:view> { @observations.start, @observations.vote }
+&import <rx-audit:dispute> { %DisputeSpace, %GuaranteeHistory, @audit.dispute }
+
+; Classify six votes in reverse arrival order and compare the marker
+; against independent key sorting before applying the resulting extrinsic.
+define i1 @rx_dispute(ptr(&const %Bytes) %args, i64 %yes, i1 %known) {
+	%cfg = @config.tiny()
+	~r: %Reader = @reader.from(%args[0])
+	~digests: [1 x %WorkDigest]
+	~history: %GuaranteeHistory = zeroinitializer
+	~history/source/report = &try(success) @report.read(~r, %cfg, &(@slice.from(&addr(~digests[0]), 1)))
+	&try icmp eq i64 ~r/pos, %args[0]/len
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~q: [2 x %Candidate] = zeroinitializer
+	~q[1]/present = true
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~keys[0]), 6)
+	~block/reports = @slice.from(&addr(~q[0]), 2)
+	~history/signers = ~block/validators
+	~history/source/count = 3
+	~i: i64 = 0
+	; Use a separately hashed target and bind the actual report again in production.
+	&try icmp eq i64 %args[1]/len, 32
+	; Copy exactly one target into candidate storage.
+	&while icmp ult i64 ~i, 32 {
+		~q[1]/hash[~i] = %args[1]/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Three original guarantees and six judgment keys.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i]/ed/bytes = &try(success) @slice.sub(%args[2], &(mul i64 ~i, 32), 32)
+		; Key zero also supplies a positive fault for the bad case.
+		&if icmp ult i64 ~i, 3 {
+			~history/source/credentials[~i]/validator = ~i
+			~history/source/credentials[~i]/signature/bytes = &try(success) @slice.sub(%args[3], &(mul i64 ~i, 64), 64)
+		}
+		~i = add i64 ~i, 1
+	}
+	~judges: %Judges = zeroinitializer
+	~judges/slot/value = 12
+	~judges/previous = ~block/validators
+	~current: [6 x %ValidatorKey]
+	~i = 0
+	; Reverse every active key position so a wrong epoch cannot verify.
+	&while icmp ult i64 ~i, 6 {
+		~current[~i] = ~keys[&(sub i64 5, ~i)]
+		~i = add i64 ~i, 1
+	}
+	~judges/current = @slice.from(&addr(~current[0]), 6)
+	~prior: %Judgements = zeroinitializer
+	~prior/offenders = %args[6]
+	%good = icmp eq i64 %yes, 5
+	%bad = icmp eq i64 %yes, 1
+	; Exercise the evidence-only route on an already classified target.
+	&if %known {
+		; Prior good decisions permit only negative faults.
+		&if %good { ~prior/good = %args[1] }
+		; Prior bad decisions permit culprits and positive faults.
+		&if %bad { ~prior/bad = %args[1] }
+	}
+	~votes: [6 x %Vote]
+	~view = @observations.start(~block, zeroinitializer, &(@slice.from(&addr(~votes[0]), 6)))
+	~i = 6
+	; Duplicate signed votes cannot fill the quorum twice.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		~vote: %Vote
+		~vote/core = 1
+		~vote/validator = ~i
+		~vote/valid = icmp ult i64 ~i, %yes
+		~vote/signature = &try(success) @slice.sub(%args[4], &(mul i64 ~i, 64), 64)
+		&try @observations.vote(~view, ~vote)
+		&try @observations.vote(~view, ~vote)
+	}
+	~space: %DisputeSpace
+	~buf: [393 x i8]
+	~space/report = @slice.from(&addr(~buf[0]), 393)
+	; The current electorate cannot stand in for the previous one.
+	&try(none) @audit.dispute(%cfg, ~judges, ~prior, ~view, 1, 1, ~history, ~space)
+	; A bad verdict is possible without credentials. A supplied guarantee
+	; must identify the exact report before its signers can be accused.
+	&if %bad {
+		~history/source/count = 0
+		%alone = &try(success) @audit.dispute(%cfg, ~judges, ~prior, ~view, 1, 0, ~history, ~space)
+		&try %alone/ready
+		&try icmp eq i64 %alone/extrinsic/culprits/len, 0
+		~history/source/count = 3
+		~history/source/report/gas = 1
+		&try(none) @audit.dispute(%cfg, ~judges, ~prior, ~view, 1, 0, ~history, ~space)
+		~history/source/report/gas = 0
+		~space/report/len = 392
+		&try(none) @audit.dispute(%cfg, ~judges, ~prior, ~view, 1, 0, ~history, ~space)
+		~space/report/len = 393
+	}
+	; Without an eligible negative fault the good decision stays pending.
+	&if %good {
+		~punished = ~prior
+		~punished/offenders = ~keys[5]/ed/bytes
+		%held = &try(success) @audit.dispute(%cfg, ~judges, ~punished, ~view, 1, 0, ~history, ~space)
+		&try !%held/ready
+		&try icmp eq i1 %held/recorded, %known
+	}
+	%p = &try(success) @audit.dispute(%cfg, ~judges, ~prior, ~view, 1, 0, ~history, ~space)
+	&try icmp eq i1 %p/recorded, %known
+	&try %p/ready
+	&try icmp eq i64 %p/extrinsic/verdicts/len, &(select i1 %known, i64 0, i64 1)
+	&try @str.equal(%p/marker, %args[5])
+	~before: [2 x %Assignment] = zeroinitializer
+	~before[1]/present = true
+	~before[1]/guarantee = ~history/source
+	~after: [2 x %Assignment]
+	~storage: [512 x i8]
+	%result = &try(success) @disputes.apply(%cfg, ~judges, ~prior, %p/extrinsic, %p/marker,
+		&(@slice.from(&addr(~before[0]), 2)), &(@slice.from(&addr(~after[0]), 2)),
+		&(@slice.from(&addr(~storage[0]), 512)), ~space/report)
+	; Only a new nonpositive decision removes the assignment.
+	&try icmp eq i1 %result/assignments/data[1]/present, &(or i1 %good, %known)
+	%repeat = &try(success) @audit.dispute(%cfg, ~judges, %result/sets, ~view, 1, 0, ~history, ~space)
+	&try %repeat/recorded
+	&ret xor i1 %repeat/ready, true
+}

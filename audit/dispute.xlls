@@ -1,0 +1,194 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 judgments.tex. Single-report Disputes handoff.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %Hash }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:context> { @hash.less }
+&import <rx-types:statecontrol> { %Judgements }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:report> { @report.stage }
+&import <rx-types:dispute> { %Disputes }
+&import <rx-stf:disputes> { %Judges, @disputes.verify }
+&import <rx-audit:view> { %Observations }
+&import <rx-audit:quorum> { %Quorum, %QuorumSpace, @quorum.select, @quorum.contains }
+
+%Offense = &struct { key: %Hash, signature: %Bytes }
+%Offenses = &struct { count: i64, list: [16 x %Offense] }
+%GuaranteeHistory = &struct { source: %Guarantee, signers: %Slice(%ValidatorKey) }
+%DisputeSpace = &struct {
+	quorum: %QuorumSpace, report: %Slice(i8),
+	culprits: [384 x i8], faults: [2064 x i8], marker: [608 x i8]
+}
+%DisputeProposal = &struct { recorded: i1, ready: i1, extrinsic: %Disputes, marker: %Bytes }
+
+; Culprit keys may come from either currently admissible validator list.
+define private i1 @registered(%Slice(%ValidatorKey) %set, %Bytes %key) {
+	~i: i64 = 0
+	; Search the named keys rather than reinterpreting a historical index.
+	&while icmp ult i64 ~i, %set/len {
+		; One matching registration suffices.
+		&if @str.equal(%set/data[~i]/ed/bytes, %key) { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Keep the smallest sixteen eligible keys in each independent list.
+; A later evidence-only call can submit any remainder after admission.
+define private void @insert(&ref %Offenses ~set, %Bytes %key, %Bytes %signature) {
+	~row: %Offense
+	~row/key/bytes = %key
+	~row/signature = %signature
+	~at: i64 = 0
+	; Find the lower bound without displacing any entry on a duplicate.
+	&while icmp ult i64 ~at, ~set/count {
+		; The same key can appear at most once per list.
+		&if @str.equal(~set/list[~at]/key/bytes, %key) { ret void }
+		; Stop at the first key larger than the new key.
+		&if @hash.less(~row/key, ~set/list[~at]/key) { &break }
+		~at = add i64 ~at, 1
+	}
+	; A full list may already contain sixteen smaller keys.
+	&if icmp eq i64 ~at, 16 { ret void }
+	; Grow only while capacity remains, otherwise discard the largest.
+	&if icmp ult i64 ~set/count, 16 { ~set/count = add i64 ~set/count, 1 }
+	~end: i64 = sub i64 ~set/count, 1
+	; Backward copies preserve the suffix through insertion.
+	&while icmp ugt i64 ~end, ~at {
+		%before = sub i64 ~end, 1
+		~set/list[~end] = ~set/list[%before]
+		~end = %before
+	}
+	~set/list[~at] = ~row
+	ret void
+}
+
+; The caller supplies the original accepted guarantee and signing rotation.
+; A zero count explicitly requests no culprit evidence.
+define private i1 @culprits(%Config %cfg, %Judges %judges, %Bytes %offenders, %Bytes %target,
+		&const %GuaranteeHistory ~history, %Slice(i8) %scratch, &ref %Offenses ~set) {
+	; No minimum culprit count applies to a new bad verdict.
+	&if icmp eq i64 ~history/source/count, 0 { &ret true }
+	&try icmp uge i64 ~history/source/count, 2
+	&try icmp ule i64 ~history/source/count, 3
+	&try @config.validators(%cfg, ~history/signers/len)
+	~w: %Writer = @writer.from(%scratch)
+	&try @report.stage(~w, %cfg, ~history/source/report)
+	~hash: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(%scratch/data, ~w/pos), ~hash)
+	&try @str.equal(%target, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+	~i: i64 = 0
+	; Resolve each credential under its historical signing set.
+	&while icmp ult i64 ~i, ~history/source/count {
+		%cred = ~history/source/credentials[~i]
+		&try icmp ult i64 %cred/validator, ~history/signers/len
+		; Credential indices in an accepted guarantee strictly increase.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try icmp ult i64 ~history/source/credentials[%prev]/validator, %cred/validator
+		}
+		%key = ~history/signers/data[%cred/validator]/ed/bytes
+		&try icmp eq i64 %key/len, 32
+		&try icmp eq i64 %cred/signature/bytes/len, 64
+		; Previously punished or aged-out signers cannot be submitted.
+		&if !@quorum.contains(%offenders, %key) {
+			%current = @registered(%judges/current, %key)
+			%previous = @registered(%judges/previous, %key)
+			; The signature itself is checked by @disputes.verify.
+			&if or i1 %current, %previous { @insert(~set, %key, %cred/signature/bytes) }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; A negative vote faults a good report. A positive vote faults a bad one.
+define private void @faults(%Slice(%ValidatorKey) %keys, %Bytes %offenders,
+		&const %QuorumSpace ~space, i1 %bad, &ref %Offenses ~set) {
+	~i: i64 = 0
+	; Preserve dissenting evidence even if the signer also equivocated.
+	&while icmp ult i64 ~i, %keys/len {
+		%key = %keys/data[~i]/ed/bytes
+		~sig = ~space/ballots[~i]/no
+		; Choose the opposite sign of the definitive decision.
+		&if %bad { ~sig = ~space/ballots[~i]/yes }
+		; Only a present signed dissent identifies a fault.
+		&if icmp ne i64 ~sig/len, 0 {
+			; C(5) excludes prior offenders from both lists independently.
+			&if !@quorum.contains(%offenders, %key) { @insert(~set, %key, ~sig) }
+		}
+		~i = add i64 ~i, 1
+	}
+	ret void
+}
+
+; Serialize the ordered records and append named keys in header order.
+define private i1 @emit(&const %Offenses ~set, %Bytes %target, i1 %fault, i1 %bad,
+		&ref %Writer ~records, &ref %Writer ~marker) {
+	~i: i64 = 0
+	; The header retains cross-list repeats.
+	&while icmp ult i64 ~i, ~set/count {
+		&try @bytes.write.fixed(~records, 32, %target)
+		; Only faults include the judgment sign.
+		&if %fault { &try @writer.byte(~records, &(zext i1 %bad to i8)) }
+		%key = ~set/list[~i]/key/bytes
+		&try @bytes.write.fixed(~records, 32, %key)
+		&try @bytes.write.fixed(~records, 64, ~set/list[~i]/signature)
+		&try @bytes.write.fixed(~marker, 32, %key)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Return none for inconsistent inputs or storage failure. A present result
+; can be pending, already recorded, or ready with an authenticated extrinsic.
+define ?%DisputeProposal @audit.dispute(%Config %cfg, %Judges %judges, %Judgements %prior,
+		&const %Observations ~view, i64 %core, i64 %epoch, &const %GuaranteeHistory ~history,
+		&ref %DisputeSpace ~space) {
+	%q = &try @quorum.select(%cfg, %judges, %prior, ~view, %core, %epoch, ~space/quorum)
+	~out: %DisputeProposal = zeroinitializer
+	~out/recorded = %q/recorded
+	; A partial vote set is not a verdict.
+	&if %q/pending { &ret ~out }
+	~accused: %Offenses = zeroinitializer
+	~dissent: %Offenses = zeroinitializer
+	; Only a bad classification supports culprit evidence.
+	&if %q/bad {
+		; Require the original target even when prior keys have been punished.
+		&if !@culprits(%cfg, %judges, %prior/offenders, %q/target, ~history, ~space/report, ~accused) { &ret(none) }
+	}
+	; Wonky judgments have neither faults nor culprits.
+	&if or i1 %q/good, %q/bad {
+		@faults(~view/block/validators, %prior/offenders, ~space/quorum, %q/bad, ~dissent)
+	}
+	; No verdict replay. Preserve a distinct recorded status on empty evidence.
+	&if %q/recorded {
+		; A prior classification still permits new eligible faults or culprits.
+		&if icmp eq i64 &(add i64 ~accused/count, ~dissent/count), 0 { &ret ~out }
+	; Submit exactly one fresh verdict.
+	} &else {
+		; Good verdicts require an eligible negative fault for this same report.
+		&if and i1 %q/good, &(icmp eq i64 ~dissent/count, 0) { &ret ~out }
+		~out/extrinsic/verdicts = @slice.from(&addr(~space/quorum/verdict[0]), 1)
+	}
+	~c: %Writer = @writer.from(@slice.from(&addr(~space/culprits[0]), 384))
+	~f: %Writer = @writer.from(@slice.from(&addr(~space/faults[0]), 2064))
+	~m: %Writer = @writer.from(@slice.from(&addr(~space/marker[0]), 608))
+	; Stage in header order, never publishing a partial list.
+	&if !@emit(~accused, %q/target, false, %q/bad, ~c, ~m) { &ret(none) }
+	; The fault list follows independently in its own key order.
+	&if !@emit(~dissent, %q/target, true, %q/bad, ~f, ~m) { &ret(none) }
+	~out/extrinsic/culprits = @slice.from<&const i8>(&addr(~space/culprits[0]), ~c/pos)
+	~out/extrinsic/faults = @slice.from<&const i8>(&addr(~space/faults[0]), ~f/pos)
+	~out/marker = @slice.from<&const i8>(&addr(~space/marker[0]), ~m/pos)
+	%verified = &try @disputes.verify(%cfg, %judges, %prior, ~out/extrinsic)
+	~out/ready = true
+	&ret ~out
+}
