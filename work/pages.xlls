@@ -1,0 +1,97 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 work_packages_and_reports.tex, eq:pagedproofs.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.take }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-merkle:node> { %MerkleDigest }
+&import <rx-merkle:constant> { @constant.leaf, @constant.page, @constant.trace, @constant.verify, @constant.within }
+&import <rx-work:imports> { %SegmentKey }
+&import <rx-work:proofs> { %SegmentEvidence }
+
+; Produce one segment containing the upper trace, real leaves and zero tail.
+define i1 @pages.encode(%Slice(&const %Bytes) %items, i64 %page, &ref [4104 x i8] ~out) {
+	&try icmp ule i64 %items/len, 3072
+	~i: i64 = 0
+	; Every leaf must be a complete exported segment, even on other pages.
+	&while icmp ult i64 ~i, %items/len {
+		&try icmp eq i64 %items/data[~i]/len, 4104
+		~i = add i64 ~i, 1
+	}
+	~buf: [4108 x i8]
+	%work = @slice.from(&addr(~buf[0]), 4108)
+	~trace: [6 x %MerkleDigest]
+	~leaves: [64 x %MerkleDigest]
+	%d = &try(success) @constant.trace(%items, 6, %page, @blake2b.256, %work, &(@slice.from(&addr(~trace[0]), 6)))
+	%n = &try(success) @constant.page(%items, 6, %page, @blake2b.256, %work, &(@slice.from(&addr(~leaves[0]), 64)))
+	; Both bounded sequence counts have a single-byte natural encoding.
+	call void @llvm.memset.p0.i64(ptr &addr(~out[0]), i8 0, i64 4104, i1 false)
+	~out[0] = trunc i64 %d to i8
+	%bytes = mul i64 %d, 32
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out[1]), ptr &addr(~trace[0]), i64 %bytes, i1 false)
+	%pos = add i64 %bytes, 1
+	~out[%pos] = trunc i64 %n to i8
+	%start = add i64 %pos, 1
+	%len = mul i64 %n, 32
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out[%start]), ptr &addr(~leaves[0]), i64 %len, i1 false)
+	&ret true
+}
+
+; Recover a complete individual justification using the source report's
+; segment count and root. Keep the segment and destination live on success.
+define ?%SegmentEvidence @pages.justify(i64 %count, %SegmentKey %key, %Bytes %data,
+		%Bytes %page, &ref [12 x %MerkleDigest] ~out) {
+	; Bound the path and leaf arrays before decoding any counts.
+	&if icmp ugt i64 %count, 3072 { &ret(none) }
+	%index = zext i16 %key/index to i64
+	; Padded leaves cannot be imported.
+	&if icmp uge i64 %index, %count { &ret(none) }
+	; Require the exact committed root and both complete segments.
+	&if icmp ne i64 %key/root/bytes/len, 32 { &ret(none) }
+	; Reject short or extended segment data before hashing.
+	&if icmp ne i64 %data/len, 4104 { &ret(none) }
+	; The proof segment has fixed extent including padding.
+	&if icmp ne i64 %page/len, 4104 { &ret(none) }
+	~r: %Reader = @reader.from(%page)
+	%d = zext i8 &(&try @reader.byte(~r)) to i64
+	; With 48 pages the upper path has at most six hashes.
+	&if icmp ugt i64 %d, 6 { &ret(none) }
+	%path = &try @reader.take(~r, &(mul i64 %d, 32))
+	%n = zext i8 &(&try @reader.byte(~r)) to i64
+	; Real leaves alone are serialized in the page.
+	&if icmp ugt i64 %n, 64 { &ret(none) }
+	%raw = &try @reader.take(~r, &(mul i64 %n, 32))
+	; A proof segment has a unique all-zero suffix.
+	&while icmp ult i64 ~r/pos, %page/len {
+		; Reject hidden bytes outside both counted sequences.
+		&if icmp ne i8 %page/data[~r/pos], 0 { &ret(none) }
+		~r/pos = add i64 ~r/pos, 1
+	}
+	~root: %MerkleDigest
+	~pageHashes: [64 x %MerkleDigest]
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~root[0]), ptr %key/root/bytes/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out[0]), ptr %path/data, i64 %path/len, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~pageHashes[0]), ptr %raw/data, i64 %raw/len, i1 false)
+	~buf: [4108 x i8]
+	%work = @slice.from(&addr(~buf[0]), 4108)
+	%hashes = @slice.from<&const %MerkleDigest>(&addr(~pageHashes[0]), %n)
+	%upper = @slice.from<&const %MerkleDigest>(&addr(~out[0]), %d)
+	; Authenticate both sequence lengths and the complete page before indexing.
+	&if !@constant.verify(%hashes, %count, 6, &(udiv i64 %index, 64), %upper, @blake2b.256, %work, ~root) { &ret(none) }
+	~leaf: %MerkleDigest
+	; Bind the supplied segment to its exact position on the verified page.
+	&if !@constant.leaf(%data, @blake2b.256, %work, ~leaf) { &ret(none) }
+	%at = urem i64 %index, 64
+	%expected = @slice.from<&const i8>(&addr(~pageHashes[%at][0]), 32)
+	; A proof for another segment on this page is insufficient.
+	&if !@str.equal(@slice.from<&const i8>(&addr(~leaf[0]), 32), %expected) { &ret(none) }
+	%lower = @slice.from(&addr(~out[%d]), 6)
+	%extra = &try @constant.within(%hashes, %count, 6, %index, @blake2b.256, %work, %lower)
+	~result: %SegmentEvidence
+	~result/data = %data
+	~result/path = @slice.from<&const i8>(&addr(~out[0][0]), &(mul i64 &(add i64 %d, %extra), 32))
+	&ret ~result
+}

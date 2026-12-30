@@ -69,6 +69,11 @@ plus the largest input size, whichever is greater.
 - `@constant.page(items, x, index, hash, work, out)` hashes the real
   items of page `index`, starting at item `index * 2^x`. It returns
   the number of digests written. The final page excludes padding.
+- `@constant.within(page, count, x, index, hash, work, path)` returns
+  the number of lower siblings written in top-down order beneath a
+  page. Pass the global leaf index, total item count and only the real
+  leaf hashes in its page. The function checks the exact page length
+  and includes implicit padding. Authenticate the page separately.
 - `@constant.trace(items, x, index, hash, work, path)` writes the
   top-down sibling hashes. It returns the number of levels above the
   page, `max(0, ceil(log2(count)) - x)`. With `x = 0` this is a single
