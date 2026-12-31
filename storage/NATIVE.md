@@ -388,3 +388,15 @@ directory containing records.json, then run
 Repeat with level 0 and use `--full` for the generated Full cases. The
 probe retries with short buffers, rejects a second copy, checks the
 SQLite file digest and recovers every signed snapshot by path.
+
+## Derived fork indexes
+
+After checking a catalog, transfer its version pin into `@fork.open`.
+Supply separate slot, parent and scratch arrays. Only scratch can be
+reused immediately. Stable radix passes preserve admission order among
+ties. Use `@fork.find` with a slot or the parent's position from the same
+generation. Genesis has no incoming edge. A childless parent yields an
+empty range and an invalid parent fails. The borrowed positions include
+retired versions so the caller still checks block and state availability
+individually. Release `versions` with `@version.release` to invalidate
+the entire view. Rebuild both permutations on recovery.
