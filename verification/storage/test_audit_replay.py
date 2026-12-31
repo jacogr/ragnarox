@@ -111,13 +111,22 @@ class AuditReplay(unittest.TestCase):
         parent = bytes(32)
         selected = audit.TRACE.pack(1, 46, 5, audit.TARGET, parent, audit.TARGET, audit.ROOT)
         args = parent, [40, 41, 42, 43, 45], {"revision": 65}
-        self.assertEqual(audit.observed(selected, *args, 45, 59)["first_observed_selection"], 46)
-        with self.assertRaisesRegex(ValueError, "early selection"):
-            audit.observed(selected, *args, None, 59)
+        journal = [(2, parent), (59, audit.TARGET)]
+        self.assertEqual(audit.observed(selected, *args, 45, journal)["first_observed_selection"], 46)
+        earlier = bytes([1]) * 32
+        initial = audit.TRACE.pack(0, 35, 0, parent, earlier, audit.TARGET, audit.ROOT)
+        timeline = [(17, earlier), (44, parent), (59, audit.TARGET)]
+        observed = audit.observed(initial + selected, *args, 45, timeline)
+        self.assertEqual(observed["first_observed_selection"], 46)
+        self.assertIsNone(observed["first_observed_final"])
         with self.assertRaisesRegex(ValueError, "trace finality"):
-            audit.observed(selected, *args, 45, 46)
+            audit.observed(initial, *args, 45, journal)
+        with self.assertRaisesRegex(ValueError, "early selection"):
+            audit.observed(selected, *args, None, journal)
+        with self.assertRaisesRegex(ValueError, "trace finality"):
+            audit.observed(selected, *args, 45, [(46, audit.TARGET)])
         with self.assertRaisesRegex(ValueError, "trace evidence"):
-            audit.observed(selected, parent, [], {"revision": 65}, 45, 59)
+            audit.observed(selected, parent, [], {"revision": 65}, 45, journal)
 
 
 # Keep the fixture helpers importable without executing the suite.

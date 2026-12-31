@@ -166,20 +166,25 @@ def tally(seen):
                 quorum_revision=sorted(yes.values())[4] if len(yes) >= 5 else None)
 
 
-def observed(trace, parent, revisions, summary, quorum, final):
+def observed(trace, parent, revisions, summary, quorum, journal):
     """Correlate the optional diagnostic samples with the durable log."""
     require(trace and len(trace) % TRACE.size == 0, "trace length")
     timestamp = revision = 0
     previous = None
+    cursor = 0
+    durable = None
     selected = finalized = None
     # Samples can omit intermediate revisions. Only report observed transitions.
     for stamp, rev, count, best, last, target, root in TRACE.iter_unpack(trace):
         require((target, root) == (TARGET, ROOT) and stamp >= timestamp, "trace identity")
         require(0 < rev <= summary["revision"] and rev >= revision, "trace order")
         require(sum(n <= rev for n in revisions) == count, "trace evidence")
-        require(best in (parent, TARGET) and last in (parent, TARGET), "trace heads")
-        require((last == TARGET) == (final is not None and rev >= final), "trace finality")
-        require(last == parent or best == TARGET, "trace ancestry")
+        # A returning validator can retain an earlier final ancestor than its parent.
+        while cursor < len(journal) and journal[cursor][0] <= rev:
+            durable = journal[cursor][1]
+            cursor += 1
+        require(last == durable, "trace finality")
+        require(best in (parent, TARGET) and (last != TARGET or best == TARGET), "trace ancestry")
         require(rev != revision or previous == (best, last), "conflicting trace revision")
         require(selected is None or best == TARGET, "regressed selection")
         # A sample of the last revision must match the archived heads.
@@ -206,10 +211,10 @@ def replay(rows, summary, level, trace=None):
     status = tally(seen)
     quorum = status["quorum_revision"]
     parent = bytes.fromhex(summary["history"][TARGET.hex()]["parent"])
-    journal = {int.from_bytes(k[4:], "little") for k in rows if k.startswith(b"RXGJ") and len(k) == 12}
-    require(not journal.intersection(revisions), "shared finality and evidence revision")
-    decisions = [int.from_bytes(k[4:], "little") for k, v in rows.items()
-                 if k.startswith(b"RXGJ") and len(k) == 12 and v[132:164] == TARGET and v[196] >= 2]
+    journal = sorted((int.from_bytes(k[4:], "little"), v[132:164]) for k, v in rows.items()
+                     if k.startswith(b"RXGJ") and len(k) == 12)
+    require(not set(revisions).intersection(rev for rev, _ in journal), "shared finality and evidence revision")
+    decisions = [rev for rev, target in journal if target == TARGET]
     final = min(decisions, default=None)
     require((summary["finalized"] == TARGET.hex()) == (final is not None), "finality journal")
     require(final is None or (quorum is not None and final > quorum + 1), "early finality")
@@ -217,7 +222,7 @@ def replay(rows, summary, level, trace=None):
     samples = dict(first_observed_selection=None, first_observed_final=None)
     # A durable endpoint alone does not date the original best-head change.
     if trace is not None:
-        samples = observed(trace, parent, revisions, summary, quorum, final)
+        samples = observed(trace, parent, revisions, summary, quorum, journal)
     return dict(owner=owner, revision=revision, best=summary["best"], finalized=summary["finalized"],
                 final_revision=final, signing=signing, **status, **samples)
 
