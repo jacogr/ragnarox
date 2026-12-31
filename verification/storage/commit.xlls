@@ -1,0 +1,39 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Expose the transaction boundaries separately so an independent reader
+; can hold a real shared lock across the writer's first commit attempt.
+&import <lib:slice> { @slice.from }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.finish }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.reopen, @sqlite.close }
+
+; Keep the exact writer connection available for tracing and fault injection.
+define ptr @rx_begin(ptr(&const i8) %file, i64 %length, &ref %Store ~store) {
+	%path = @slice.from<&const i8>(%file, %length)
+	; Reserve a single immutable key in the writer's transaction.
+	&if ~db = @sqlite.open(%path) {
+		~store = ~db
+		; Do not expose a handle until the write has succeeded.
+		&if @store.begin(~store, true) {
+			; The single write must never run again during contention.
+			&if @store.write(~store, &s"key", &s"value", false) { &ret ~store/ctx }
+		}
+	}
+	&ret null
+}
+
+; Commit only the staged transaction.
+define i1 @rx_commit(&const %Store ~store) {
+	&ret @store.finish(~store, true)
+}
+
+; Close after success, rollback or a failed rollback.
+define i1 @rx_close(&ref %Store ~store) {
+	&ret @sqlite.close(~store)
+}
+
+; Confirm that another writer can reopen the exact archive.
+define i1 @rx_reopen(ptr(&const i8) %file, i64 %length) {
+	~store = &try(success) @sqlite.reopen(@slice.from<&const i8>(%file, %length))
+	&ret @sqlite.close(~store)
+}

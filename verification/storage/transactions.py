@@ -15,6 +15,7 @@ from verify import build_library
 import race
 import ballots
 import legacy
+import commit
 
 
 def native(out, source, level):
@@ -185,6 +186,11 @@ def custody():
 def main():
     """Exercise native contention, rollback, binary values and reopen."""
     exercise("transactions.xlls", "rx_transactions")
+    # Use a fresh pinned library for every commit fault matrix.
+    for level in ("-O0", "-O3"):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build/storage") as directory:
+            out = Path(directory)
+            commit.exercise(native(out, "commit.xlls", level), out)
     exercise("history.xlls", "rx_history")
     exercise("progress.xlls", "rx_progress")
     custody()

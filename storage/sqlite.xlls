@@ -2,6 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Optional SQLite 3.55.0 adapter. See sqlite3.h in the generated build.
+&import <time.h> { %Timespec, &CLOCK_MONOTONIC, @clock_gettime }
 &import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-storage:backend> { %Store, %StoreFetch }
@@ -18,6 +19,8 @@ declare i32 @sqlite3_column_bytes(ptr, i32)
 declare ptr(&const i8) @sqlite3_column_blob(ptr, i32)
 declare i32 @sqlite3_column_type(ptr, i32)
 declare i32 @sqlite3_get_autocommit(ptr)
+declare i32 @sqlite3_extended_errcode(ptr)
+declare i32 @sqlite3_sleep(i32)
 declare i32 @sqlite3_changes(ptr)
 
 ; Only fixed NUL-terminated statements are passed to sqlite3_exec.
@@ -35,6 +38,43 @@ define private i1 @sql.begin(ptr %db, i1 %write) {
 	&ret @sql.exec(%db, &s"PRAGMA query_only=OFF; BEGIN IMMEDIATE\00")
 }
 
+; Read a monotonic deadline only after a busy commit. The interval starts
+; after the first failed attempt and excludes normal disk synchronization.
+define private ?i64 @sql.clock() {
+	~stamp: %Timespec
+	; Clock failure must shorten the retry path.
+	&if icmp ne i32 &(@clock_gettime(&CLOCK_MONOTONIC, &addr(~stamp))), 0 { &ret(none) }
+	&ret add i64 &(mul i64 ~stamp/tv_sec, 1000000000), ~stamp/tv_nsec
+}
+
+; Retry only the same uncommitted transaction after ordinary SQLITE_BUSY.
+; No statement body or caller operation is replayed. A busy snapshot,
+; automatic rollback or other error goes directly to failure handling.
+define private i1 @sql.commit(ptr %db) {
+	~start: i64 = 0
+	~attempts: i32 = 0
+	; Bound both elapsed retry time and the number of sleeps.
+	&while true {
+		%rc = @sqlite3_exec(%db, &z"COMMIT", null, null, null)
+		; Confirm success without inspecting stale error state.
+		&if icmp eq i32 %rc, 0 { &ret true }
+		&try icmp eq i32 %rc, 5
+		&try icmp eq i32 &(@sqlite3_extended_errcode(%db)), 5
+		&try icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0
+		&try icmp ult i32 ~attempts, 32
+		%before = &try(success) @sql.clock()
+		; Start the budget only once, on the first ordinary BUSY.
+		&if icmp eq i32 ~attempts, 0 { ~start = %before }
+		&try icmp ult i64 &(sub i64 %before, ~start), 32000000
+		~attempts = add i32 ~attempts, 1
+		%waited = @sqlite3_sleep(1)
+		%now = &try(success) @sql.clock()
+		&try icmp ult i64 &(sub i64 %now, ~start), 32000000
+		&try icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0
+	}
+	&ret false
+}
+
 ; Abort explicitly on any commit error that leaves a transaction active.
 define private i1 @sql.end(ptr %db, i1 %commit) {
 	; Some I/O errors can roll back a transaction automatically.
@@ -42,7 +82,7 @@ define private i1 @sql.end(ptr %db, i1 %commit) {
 	; On caller refusal, discard all staged writes.
 	&if !%commit { &ret @sql.exec(%db, &s"ROLLBACK\00") }
 	; A successful commit is the only success path for publication.
-	&if @sql.exec(%db, &s"COMMIT\00") { &ret true }
+	&if @sql.commit(%db) { &ret true }
 	; A busy writer may still need an explicit rollback.
 	&if icmp eq i32 &(@sqlite3_get_autocommit(%db)), 0 {
 		%dropped = @sql.exec(%db, &s"ROLLBACK\00")
