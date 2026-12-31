@@ -1,0 +1,49 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Transport-independent pull operations for the optional loopback client.
+&import <lib:slice> { %Bytes, %Slice }
+
+%NetIdentity = &struct { key: [32 x i8], certificate: %Bytes }
+%NetConfig = &struct {
+	port: i64, own: %NetIdentity, pkcs8: %Bytes, peers: %Slice(&const %NetIdentity), protocols: %Slice(&const %Bytes)
+}
+%Endpoint = &struct { owner: ptr }
+%NetOp = &enum i64 {
+	Port, Pump, Accept, Dial, Link, Open, Incoming, Stream, Send, Receive, Sent, Finish, Reset, Stop, Close
+}
+%NetStatus = &enum i64 {
+	Error, Pending, Ready, Connected, Stream, Data, Fin, Reset, Stopped, Closed, Acknowledged
+}
+%NetCommand = &struct { op: %NetOp, handle: i64, arg: i64, input: %Bytes, output: %Slice(i8) }
+%NetEvent = &struct { status: %NetStatus, value: i64, initiator: i64, peer: [32 x i8] }
+
+declare ptr @rx_net_bind(ptr(&const %NetConfig))
+declare i8 @rx_net_call(ptr, ptr(&const %NetCommand), ptr(%NetEvent))
+declare void @rx_net_shutdown(ptr(ptr))
+
+; Bind once per zero-initialized owner. Configuration views are borrowed
+; only during this call. Never copy a live owner or share it across threads.
+define i1 @transport.bind(&ref %Endpoint ~endpoint, &const %NetConfig ~config) {
+	&try icmp eq ptr ~endpoint/owner, null
+	~endpoint/owner = @rx_net_bind(&addr(~config))
+	&ret icmp ne ptr ~endpoint/owner, null
+}
+
+; All reads and writes complete synchronously against caller buffers.
+; A pending event transfers no bytes and preserves the same operation.
+define ?%NetEvent @transport.call(&ref %Endpoint ~endpoint, &const %NetCommand ~command) {
+	; A shutdown invalidates the whole endpoint.
+	&if icmp eq ptr ~endpoint/owner, null { &ret(none) }
+	~event: %NetEvent
+	%ok = @rx_net_call(~endpoint/owner, &addr(~command), &addr(~event))
+	; Ignore every event field on failure.
+	&if icmp ne i8 %ok, 1 { &ret(none) }
+	&ret ~event
+}
+
+; The adapter clears the original slot as part of shutdown.
+define void @transport.shutdown(&ref %Endpoint ~endpoint) {
+	@rx_net_shutdown(&addr(~endpoint/owner))
+	&ret
+}
