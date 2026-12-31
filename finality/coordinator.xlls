@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Single writer for one local signing key. Defer all revision-changing
+; operations until recording or timing out the outstanding request.
+&import <lib:slice> { %Bytes, %Slice }
+&import <rx-chain:history> { %Chain }
+&import <rx-chain:selection> { %ChainAudit }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-finality:authority> { %Authority }
+&import <rx-finality:vote> { %SignedVote }
+&import <rx-finality:admission> { @admission.vote, @admission.valid }
+&import <rx-finality:gate> { @gate.enqueue, @gate.front, @gate.consume }
+&import <rx-finality:session> { %SessionSpace, @session.open, @session.view }
+&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.completed }
+
+%VotingInputs = &struct {
+	heads: %Heads, history: %Slice(%Authority), changes: %Slice(i1), audits: %Slice(%ChainAudit),
+	proposal: %SignedVote, elapsed: i64, bound: i64, prevote: i64
+}
+
+; Recover the exact active selector and recompute safety after every
+; intake drain. The previous estimate can change after late messages.
+define ?%VotingSnapshot @voting.snapshot(&const %Chain ~chain, &const %Store ~s, %VotingInputs %input, i64 %voter,
+		i8 %phase, &ref %SessionSpace ~session, &ref %SigningSpace ~sign) {
+	%active = &try @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~session)
+	~out: %VotingSnapshot = zeroinitializer
+	; Bind local evidence and phase checks to this exact voter.
+	&if icmp uge i64 %voter, %active/context/set/keys/len { &ret(none) }
+	~out/voter = %voter
+	~out/phase = %phase
+	~out/context = %active/context
+	~out/heads = %active/heads
+	~out/audits = %input/audits
+	~out/proposal = %input/proposal
+	~out/state/round = %active/round
+	~out/state/elapsed = %input/elapsed
+	~out/state/bound = %input/bound
+	; The first round has an implicit predecessor.
+	&if icmp ugt i64 %active/round, 1 {
+		~out/state/previous = &try @session.view(~chain, ~s, %active, &(sub i64 %active/round, 1), ~session)
+	}
+	; Rebuild this round last so both voter descriptors remain available.
+	~out/state/current = &try @session.view(~chain, ~s, %active, %active/round, ~session)
+	%prior = ~session/work/votes/voters/data[%voter]
+	%done = ~session/work/commits/voters/data[%voter]
+	~out/state/precommitted = icmp ne i64 %done/first, -1
+	; Refuse to sign again when the log already contains this key's vote.
+	~out/state/prevoted = icmp ne i64 %prior/first, -1
+	; A recorded but suppressed prevote alone cannot enable precommit.
+	&if icmp eq i8 %phase, 2 {
+		~out/state/prevoted = false
+		; Require the exact retained singleton and durable local completion.
+		&if icmp eq i64 %prior/block, %input/prevote {
+			~out/state/prevoted = @signing.completed(~chain, ~s, %active/context, %active/round, %voter, 1, %input/prevote, ~sign)
+		}
+	}
+	&ret ~out
+}
+
+; Admit only scoped headers while waiting. Missing headers remain with
+; the caller for retrieval. A full queue applies backpressure to intake.
+define i1 @voting.queue(&const %Chain ~chain, %VotingSnapshot %snapshot, %Bytes %wire, &ref %SigningSession ~local) {
+	&try ~local/gate/waiting
+	&try @admission.valid(~chain, %snapshot/context, %wire)
+	&ret @gate.enqueue(~local/gate, %wire)
+}
+
+; Commit one queued ballot at the supplied fresh revision. Keep it on
+; failure. A successful write can change the revision for the next item.
+define i1 @voting.drain(&const %Chain ~chain, &const %Store ~s, %VotingInputs %input, &ref %SigningSession ~local,
+		&ref %SessionSpace ~space) {
+	%front = &try(success) @gate.front(~local/gate)
+	%active = &try(success) @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space)
+	&try icmp eq i64 %active/context/set/id, ~local/set
+	&try @admission.vote(~chain, ~s, %input/heads, %active/context, %front, ~space/ballots)
+	&ret @gate.consume(~local/gate)
+}

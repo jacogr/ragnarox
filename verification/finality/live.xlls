@@ -1,0 +1,269 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Structural fork after block admission with exact Tiny active key chapters.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:votes> { %ActiveRound }
+&import <rx-storage:progress> { %ProgressSpace, @storage.progress, &ProgressKind::Start }
+&import <rx-storage:ballots> { %BallotHash }
+&import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept, @chain.target, @chain.find }
+&import <rx-chain:selection> { %ChainAudit, %ChainRank }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.context, @authority.append, @authority.digest }
+&import <rx-finality:session> { %SessionSpace, @session.open, @session.view }
+&import <rx-finality:coordinator> { %VotingInputs, @voting.snapshot, @voting.queue, @voting.drain }
+&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.reserve, @signing.record,
+	@signing.release, @signing.completed }
+&import <rx-finality:admission> { @admission.vote }
+&import <rx-finality:vote> { %SignedVote, @finality.encode }
+&import <rx-finality:support> { %VoteWeight }
+&import <rx-finality:tally> { %VotePair }
+
+
+%Live = &struct {
+	db: %Store, chain: %Chain, entries: [5 x %ChainEntry], sets: [5 x %Authority], flags: [5 x i1],
+	keys: [5 x [6 x %Ed25519Key]], validators: [6 x %ValidatorKey],
+	logs: [4 x %ChainAudit], reports: [4 x [2 x %Candidate]], ranks: [5 x %ChainRank], ties: [5 x i64],
+	heads: %HeadsSpace, buffers: [3200 x i8], progress: [4096 x i8], row: [512 x i8],
+	aux: [512 x i8], wire: [512 x i8], data: [12288 x i8], hashes: [24 x %BallotHash],
+	votes: [24 x %SignedVote], pairs: [12 x %VotePair], weights: [10 x %VoteWeight],
+	store: %SessionSpace, sign: %SigningSpace, snapshot: %VotingSnapshot, local: %SigningSession,
+	queue: [8 x %Bytes], intake: [4096 x i8], message: [512 x i8], voteRow: [256 x i8]
+}
+
+; Size all working memory for this native build.
+define i64 @rx_live_size() {
+	&ret &sizeof(%Live)
+}
+
+; Assign disjoint persistent buffers. Sequential calls share temporary bytes.
+define private void @live.buffers(&ref %Live ~f) {
+	~f/heads/best = @slice.from(&addr(~f/buffers[0]), 400)
+	~f/heads/finalized = @slice.from(&addr(~f/buffers[400]), 400)
+	~f/store/progress/heads/best = @slice.from(&addr(~f/buffers[800]), 400)
+	~f/store/progress/heads/finalized = @slice.from(&addr(~f/buffers[1200]), 400)
+	~f/store/progress/row = @slice.from(&addr(~f/progress[0]), 4096)
+	~f/store/ballots/heads/best = @slice.from(&addr(~f/buffers[1600]), 400)
+	~f/store/ballots/heads/finalized = @slice.from(&addr(~f/buffers[2000]), 400)
+	~f/store/ballots/messages/votes = @slice.from(&addr(~f/votes[0]), 12)
+	~f/store/ballots/messages/commits = @slice.from(&addr(~f/votes[12]), 12)
+	~f/store/ballots/hashes = @slice.from(&addr(~f/hashes[0]), 24)
+	~f/store/ballots/bytes = @slice.from(&addr(~f/data[0]), 12288)
+	~f/store/ballots/row = @slice.from(&addr(~f/row[0]), 512)
+	~f/store/scratch = @slice.from(&addr(~f/aux[0]), 512)
+	~f/store/work/votes/voters = @slice.from(&addr(~f/pairs[0]), 6)
+	~f/store/work/commits/voters = @slice.from(&addr(~f/pairs[6]), 6)
+	~f/store/work/votes/weights = @slice.from(&addr(~f/weights[0]), 5)
+	~f/store/work/commits/weights = @slice.from(&addr(~f/weights[5]), 5)
+	~f/store/work/votes/scratch = ~f/store/scratch
+	~f/store/work/commits/scratch = ~f/store/scratch
+	~f/sign/store/heads/best = @slice.from(&addr(~f/buffers[2400]), 400)
+	~f/sign/store/heads/finalized = @slice.from(&addr(~f/buffers[2800]), 400)
+	~f/sign/store/row = @slice.from(&addr(~f/voteRow[0]), 256)
+	~f/sign/selection/ranks = @slice.from(&addr(~f/ranks[0]), 5)
+	~f/sign/selection/ties = @slice.from(&addr(~f/ties[0]), 5)
+	~f/sign/message = @slice.from(&addr(~f/message[0]), 512)
+	~f/sign/scratch = ~f/store/scratch
+	~f/local/gate/items = @slice.from(&addr(~f/queue[0]), 8)
+	~f/local/gate/data = @slice.from(&addr(~f/intake[0]), 4096)
+	~f/snapshot/audits = @slice.from(&addr(~f/logs[0]), 4)
+	&ret
+}
+
+; Populate each signed header and posterior map from independent fields.
+define private i1 @live.fork(&ref %Live ~f, ptr(&const %Bytes) %fields) {
+	%cfg = @config.tiny()
+	~entry: %Entry
+	~order: i64
+	~space: %StoreSpace
+	~space/map/entries = @slice.from(&addr(~entry), 1)
+	~space/map/order = @slice.from(&addr(~order), 1)
+	~space/raw = ~f/store/progress/row
+	~space/link = ~f/store/ballots/row
+	~assignment: %AuthoritySpace
+	~assignment/map = ~space/map
+	~assignment/validators = @slice.from(&addr(~f/validators[0]), 6)
+	~i: i64 = 0
+	; Blocks 1 and 2 are siblings. Block 3 changes keys and 4 extends it.
+	&while icmp ult i64 ~i, 5 {
+		%at = mul i64 ~i, 3
+		~b: %StoredBlock = zeroinitializer
+		~b/wire = %fields[%at]
+		&try icmp uge i64 ~b/wire/len, 297
+		%header = @slice.from<&const i8>(~b/wire/data, 297)
+		%root = %fields[&(add i64 %at, 1)]
+		~row: %StateEntry = zeroinitializer
+		~row/key[0] = 8
+		~row/value = %fields[&(add i64 %at, 2)]
+		~b/state = @slice.from<&const %StateEntry>(&addr(~row), 1)
+		~b/parent = @slice.from<&const i8>(~b/wire/data, 32)
+		~b/slot/value = trunc i64 ~i to i32
+		; Initialize at the supplied trusted genesis only.
+		&if icmp eq i64 ~i, 0 {
+			~f/chain = &try(success) @chain.start(%cfg, %header, %root, @slice.from(&addr(~f/entries[0]), 5))
+		; Build complete audit views at every later slot.
+		} &else {
+			~b/sealer = &s"0123456789abcdefghijklmnopqrstuv"
+			~block: %AcceptedBlock = zeroinitializer
+			~block/header = %header
+			~block/root = %root
+			~block/sealer = ~b/sealer
+			%position = &try(success) @chain.accept(~f/chain, ~block)
+			&try icmp eq i64 %position, ~i
+			%j = sub i64 ~i, 1
+			~f/logs[%j]/view/block/slot = ~b/slot/value
+			~f/logs[%j]/view/block/hash = ~f/entries[~i]/hash
+			~f/logs[%j]/view/block/validators = @slice.from(&addr(~f/validators[0]), 6)
+			~f/logs[%j]/view/block/reports = @slice.from(&addr(~f/reports[%j][0]), 2)
+			~f/logs[%j]/local/header = @slice.from<&const i8>(&addr(~f/entries[~i]/hash[0]), 32)
+			~f/logs[%j]/local/now = 30
+		}
+		~b/target = &try(success) @chain.target(~f/chain, ~i)
+		&try @storage.import(%cfg, ~f/db, ~b, ~space)
+		~assignment/keys = @slice.from(&addr(~f/keys[~i][0]), 6)
+		&try @authority.append(~f/chain, ~i, ~b/target, ~b/state, ~assignment,
+			&(@slice.from(&addr(~f/sets[0]), 5)), &(@slice.from(&addr(~f/flags[0]), 5)))
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Supply the complete local observations for the current heads.
+define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
+	~input: %VotingInputs = zeroinitializer
+	~input/heads = ~f/snapshot/heads
+	~input/history = @slice.from(&addr(~f/sets[0]), 5)
+	~input/changes = @slice.from(&addr(~f/flags[0]), 5)
+	~input/audits = ~f/snapshot/audits
+	~input/elapsed = 40
+	~input/bound = 10
+	~input/prevote = %prior
+	&ret ~input
+}
+
+; Reconstruct the active session against current storage and retained ballots.
+define private i1 @live.refresh(&ref %Live ~f) {
+	%h = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
+	~f/chain/finalized = &try(success) @chain.find(~f/chain, %h/finalized/hash)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %h, &(@slice.from(&addr(~f/sets[0]), 5)),
+		&(@slice.from(&addr(~f/flags[0]), 5)), ~f/store)
+	~f/snapshot/heads = %h
+	~f/snapshot/context = %session/context
+	~f/snapshot/state = zeroinitializer
+	~f/snapshot/state/round = %session/round
+	~f/snapshot/state/elapsed = 40
+	~f/snapshot/state/bound = 10
+	~f/snapshot/state/current = &try(success) @session.view(~f/chain, ~f/db, %session, %session/round, ~f/store)
+	; Recalculate the previous estimate even after process restart.
+	&if icmp ugt i64 %session/round, 1 {
+		~f/snapshot/state/previous = &try(success) @session.view(~f/chain, ~f/db, %session,
+			&(sub i64 %session/round, 1), ~f/store)
+	}
+	&ret true
+}
+
+; On reopen, duplicate imports must match without changing revision.
+define i1 @rx_live_open(&ref %Live ~f, ptr(&const i8) %file, i64 %length, ptr(&const %Bytes) %fields, i1 %start) {
+	~f = zeroinitializer
+	@live.buffers(~f)
+	~f/db = &try(success) @sqlite.open(&(@slice.from<&const i8>(%file, %length)))
+	&try @live.fork(~f, %fields)
+	; Seed only once. Recovery must use the existing selector and journal.
+	&if %start {
+		%cfg = @config.tiny()
+		%old = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
+		~choice = %old
+		~choice/eligible = true
+		~choice/best = &try(success) @chain.target(~f/chain, 4)
+		&try @storage.select(%cfg, ~f/db, %old, ~choice, ~f/store/progress/heads)
+		%ready = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
+		%context = &try(success) @authority.context(~f/chain, &(@slice.from(&addr(~f/sets[0]), 5)), &(@slice.from(&addr(~f/flags[0]), 5)))
+		~id: [32 x i8]
+		&try @authority.digest(~f/chain, %context, ~f/store/scratch, ~id)
+		~active: %ActiveRound = zeroinitializer
+		~active/genesis = %context/set/genesis
+		~active/round = 1
+		~active/authority = @slice.from<&const i8>(&addr(~id[0]), 32)
+		&try @storage.progress(%cfg, ~f/db, %ready, %ready, ~active, &ProgressKind::Start, zeroinitializer, ~f/store/progress)
+	}
+	&ret @live.refresh(~f)
+}
+
+; Closing drops all volatile signing and message state.
+define i1 @rx_live_close(&ref %Live ~f) {
+	&ret @sqlite.close(~f/db)
+}
+
+; Deliver now or queue until the active signing callback finishes.
+define i1 @rx_live_vote(&ref %Live ~f, ptr(&const i8) %input, i64 %length) {
+	%wire = @slice.from<&const i8>(%input, %length)
+	; Keep the exact acquisition revision until the callback or timeout.
+	&if ~f/local/gate/waiting { &ret @voting.queue(~f/chain, ~f/snapshot, %wire, ~f/local) }
+	&try @live.refresh(~f)
+	&ret @admission.vote(~f/chain, ~f/db, ~f/snapshot/heads, ~f/snapshot/context, %wire, ~f/store/ballots)
+}
+
+; The independent signer checks the exact request against its own bytes.
+define i64 @rx_live_begin(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior, &ref %Bytes ~out) {
+	; A setup problem is never a successful refusal.
+	&if !@live.refresh(~f) { &ret -1 }
+	%input = @live.inputs(~f, %prior)
+	; Recalculate under the active signing identity.
+	&if %view = @voting.snapshot(~f/chain, ~f/db, %input, %voter, %phase, ~f/store, ~f/sign) {
+		~f/snapshot = %view
+	; Refuse a missing or inconsistent snapshot.
+	} &else { &ret -1 }
+	; Only an acquired vote yields a request.
+	&if %request = @signing.reserve(~f/chain, ~f/db, ~f/snapshot, %voter, %phase, 10, 5, ~f/local, ~f/sign) {
+		~out = %request/message
+		&ret %request/token
+	}
+	&ret 0
+}
+
+; Record or time out without publishing.
+define i1 @rx_live_record(&ref %Live ~f, i64 %token, i64 %now, ptr(&const i8) %input, i64 %length) {
+	%response = @slice.from<&const i8>(%input, %length)
+	&ret @signing.record(~f/chain, ~f/db, ~f/snapshot, %token, %now, %response, ~f/local, ~f/sign)
+}
+
+; Drain queued valid inputs, reconstruct both phases and check publication.
+define i64 @rx_live_release(&ref %Live ~f, i64 %prior, &ref %Bytes ~out) {
+	; Preserve every queued statement through its durable admission.
+	&while icmp ne i64 ~f/local/gate/queued, 0 {
+		; A pending request must block release.
+		&if ~f/local/gate/waiting { &ret 0 }
+		; Every distinct ballot invalidates the preceding revision.
+		&if !@live.refresh(~f) { &ret -1 }
+		%input = @live.inputs(~f, %prior)
+		; A failed admission leaves the item available for retry.
+		&if !@voting.drain(~f/chain, ~f/db, %input, ~f/local, ~f/store) { &ret -1 }
+	}
+	; Refresh after the final queued revision.
+	&if !@live.refresh(~f) { &ret -1 }
+	%fresh = @live.inputs(~f, %prior)
+	; The completed step must still be safe to publish.
+	&if %view = @voting.snapshot(~f/chain, ~f/db, %fresh, ~f/local/voter, ~f/local/phase, ~f/store, ~f/sign) {
+		~f/snapshot = %view
+	; Setup errors must never satisfy suppression assertions.
+	} &else { &ret -1 }
+	; Authenticate and return the complete released wire.
+	&if %item = @signing.release(~f/chain, ~f/db, ~f/snapshot, ~f/local, ~f/sign) {
+		; Output is disjoint from the borrowed reservation bytes.
+		&if %wire = @finality.encode(~f/chain/config, ~f/snapshot/context/set, %item, @slice.from(&addr(~f/wire[0]), 512)) {
+			~out = %wire
+			&ret 1
+		}
+		&ret -1
+	}
+	&ret 0
+}

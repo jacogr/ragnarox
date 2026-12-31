@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Bounded single-writer queue for an external signing interval.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+
+%SigningGate = &struct {
+	waiting: i1, started: i64, timeout: i64, consumed: i64, queued: i64, used: i64,
+	items: %Slice(%Bytes), data: %Slice(i8)
+}
+
+; Require the preceding drain to finish before accepting another request.
+define i1 @gate.open(&ref %SigningGate ~gate, i64 %now, i64 %timeout) {
+	&try !~gate/waiting
+	&try icmp eq i64 ~gate/queued, 0
+	&try icmp ne i64 %timeout, 0
+	~gate/started = %now
+	~gate/timeout = %timeout
+	~gate/waiting = true
+	&ret true
+}
+
+; The caller backpressures intake on refusal. Copy into bounded owned
+; storage so a network buffer can be reused after successful submission.
+define i1 @gate.enqueue(&ref %SigningGate ~gate, %Bytes %wire) {
+	&try ~gate/waiting
+	&try icmp ne i64 %wire/len, 0
+	&try icmp ult i64 ~gate/queued, ~gate/items/len
+	&try icmp ule i64 ~gate/used, ~gate/data/len
+	&try icmp ule i64 %wire/len, &(sub i64 ~gate/data/len, ~gate/used)
+	~w = @writer.from(~gate/data)
+	~w/pos = ~gate/used
+	&try @bytes.write.fixed(~w, %wire/len, %wire)
+	~gate/items/data[~gate/queued] = @slice.from<&const i8>(&addr(~gate/data/data[~gate/used]), %wire/len)
+	~gate/used = ~w/pos
+	~gate/queued = add i64 ~gate/queued, 1
+	&ret true
+}
+
+; Close the signing window exactly once. Even a late or lost response
+; releases the queue. The reservation remains pending after a timeout.
+define i1 @gate.close(&ref %SigningGate ~gate, i64 %now) {
+	&try ~gate/waiting
+	~gate/waiting = false
+	&try icmp uge i64 %now, ~gate/started
+	&ret icmp ult i64 &(sub i64 %now, ~gate/started), ~gate/timeout
+}
+
+; Never remove a message until admission or definitive rejection.
+define ?%Bytes @gate.front(&const %SigningGate ~gate) {
+	; Revision-changing admission waits for signing to end.
+	&if ~gate/waiting { &ret(none) }
+	; Require a queued descriptor in caller storage.
+	&if icmp uge i64 ~gate/consumed, ~gate/queued { &ret(none) }
+	; Protect the descriptor access even on a malformed public value.
+	&if icmp ugt i64 ~gate/queued, ~gate/items/len { &ret(none) }
+	&ret ~gate/items/data[~gate/consumed]
+}
+
+; A failed database write leaves the same statement at the front for retry.
+define i1 @gate.consume(&ref %SigningGate ~gate) {
+	%front = &try(success) @gate.front(~gate)
+	~gate/consumed = add i64 ~gate/consumed, 1
+	; Only a complete drain resets the borrowed buffers.
+	&if icmp eq i64 ~gate/consumed, ~gate/queued {
+		~gate/consumed = 0
+		~gate/queued = 0
+		~gate/used = 0
+	}
+	&ret true
+}
