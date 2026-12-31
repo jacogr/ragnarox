@@ -1,0 +1,95 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; GRANDPA sections 2 and 3.1. Use the fixed electorate and strict quorum
+; even when fewer positions can actually cast a vote.
+&import <lib:slice> { %Slice, @slice.sub }
+&import <rx-chain:history> { %Chain }
+&import <rx-types:config> { @config.validators }
+&import <rx-finality:vote> { @voter.threshold }
+
+; Direct counts exclude equivocations, duplicates and unresolved targets.
+%VoteWeight = &struct { direct: i64, support: i64, possible: i64 }
+%Participation = &struct { positions: i64, enabled: i64, equivocations: i64, unresolved: i64 }
+%PhaseSupport = &struct {
+	quorum: i64, cast: i64, unsafe: i1, ghost: i64, unseenChild: i64, weights: %Slice(%VoteWeight)
+}
+
+; Extend observed support by unseen voters and as many contrary voters as
+; can still equivocate within the remaining Byzantine budget.
+define private i64 @possible(i64 %support, i64 %cast, i64 %remaining, i64 %free) {
+	%contrary = sub i64 %cast, %support
+	%extra = select i1 &(icmp ult i64 %contrary, %remaining), i64 %contrary, i64 %remaining
+	&ret add i64 &(add i64 %support, %free), %extra
+}
+
+; Populate support on every accepted ancestor from a disjoint per-voter
+; partition. A negative ghost means there is no certified target.
+define ?%PhaseSupport @finality.support(&const %Chain ~chain, %Participation %p, %Slice(%VoteWeight) %slots) {
+	%n = %p/positions
+	; Bound all count arithmetic by the profile before combining weights.
+	&if !@config.validators(~chain/config, %n) { &ret(none) }
+	; Disabled positions are never future votes.
+	&if icmp ugt i64 %p/enabled, %n { &ret(none) }
+	; Equivocators occupy distinct enabled positions.
+	&if icmp ugt i64 %p/equivocations, %p/enabled { &ret(none) }
+	%available = sub i64 %p/enabled, %p/equivocations
+	; An unresolved singleton is still one enabled position.
+	&if icmp ugt i64 %p/unresolved, %available { &ret(none) }
+	; Every accepted chain starts at a single genesis.
+	&if icmp eq i64 ~chain/count, 0 { &ret(none) }
+	; Never follow parent indices beyond supplied storage.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	~out: %PhaseSupport = zeroinitializer
+	~out/weights = &try @slice.sub(%slots, 0, ~chain/count)
+	~out/quorum = @voter.threshold(%n)
+	~out/ghost = -1
+	%faults = sub i64 %n, ~out/quorum
+	~left: i64 = sub i64 %available, %p/unresolved
+	~i: i64 = 0
+	; Reset derived counts on every evaluation. The caller supplies direct votes.
+	&while icmp ult i64 ~i, ~chain/count {
+		%count = %slots/data[~i]/direct
+		; Each unique voter can contribute at exactly one target.
+		&if icmp ugt i64 %count, ~left { &ret(none) }
+		~left = sub i64 ~left, %count
+		%slots/data[~i]/support = %count
+		%slots/data[~i]/possible = 0
+		~i = add i64 ~i, 1
+	}
+	; Missing ancestry supplies no actual votes. Reserve the full potential
+	; of these positions until their exact targets are resolved.
+	%free = add i64 ~left, %p/unresolved
+	~out/cast = sub i64 %p/enabled, %free
+	; Never manufacture a ghost after the fault assumption has failed.
+	&if icmp ugt i64 %p/equivocations, %faults {
+		~out/unsafe = true
+		~out/weights = zeroinitializer
+		&ret ~out
+	}
+	%remaining = sub i64 %faults, %p/equivocations
+	~out/unseenChild = @possible(%p/equivocations, ~out/cast, %remaining, %free)
+	; Every parent occurs earlier in the accepted prefix. Fold descendants
+	; first, adding an equivocator once at each node after propagation.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		%ordinary = add i64 %slots/data[~i]/support, 0
+		; Genesis has no parent.
+		&if icmp ne i64 ~i, 0 {
+			%parent = ~chain/entries/data[~i]/parent
+			; Require strict decrease even for caller-constructed views.
+			&if icmp uge i64 %parent, ~i { &ret(none) }
+			%slots/data[%parent]/support = add i64 %slots/data[%parent]/support, %ordinary
+		}
+		%weight = add i64 %ordinary, %p/equivocations
+		%slots/data[~i]/support = %weight
+		%slots/data[~i]/possible = @possible(%weight, ~out/cast, %remaining, %free)
+		; The first quorum in reverse order is deepest. Two incomparable
+		; quorums cannot coexist within the fault bound.
+		&if icmp uge i64 %weight, ~out/quorum {
+			; Only the deepest supported block is the GHOST.
+			&if icmp eq i64 ~out/ghost, -1 { ~out/ghost = ~i }
+		}
+	}
+	&ret ~out
+}

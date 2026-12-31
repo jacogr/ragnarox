@@ -1,0 +1,98 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-finality:support> { %VoteWeight, %Participation, @finality.support }
+
+&test "Tiny folds descendants once, accounts for unseen children and bounds equivocation" {
+	; Genesis has children 1 and 2. Child 3 descends from 1.
+	~entries: [4 x %ChainEntry] = zeroinitializer
+	~entries[3]/parent = 1
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 4
+	~chain/entries = @slice.from(&addr(~entries[0]), 4)
+	~votes: [4 x %VoteWeight] = zeroinitializer
+	%slots = @slice.from(&addr(~votes[0]), 4)
+	~p: %Participation = zeroinitializer
+	~p/positions = 6
+	~p/enabled = 6
+	~votes[3]/direct = 4
+	%few = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %few/quorum, 5
+	&try icmp eq i64 %few/ghost, -1
+	&try icmp eq i64 %few/unseenChild, 3
+	&try icmp eq i64 ~votes[2]/possible, 3
+	&try icmp eq i64 ~votes[3]/possible, 6
+	~votes[1]/direct = 1
+	%shared = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %shared/ghost, 1
+	&try icmp eq i64 %shared/cast, 5
+	&try icmp eq i64 ~votes[0]/support, 5
+	&try icmp eq i64 ~votes[3]/support, 4
+	; An equivocation contributes once to every branch with no remaining budget.
+	~p/equivocations = 1
+	%deep = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %deep/ghost, 3
+	&try icmp eq i64 %deep/unseenChild, 1
+	&try icmp eq i64 ~votes[0]/support, 6
+	&try icmp eq i64 ~votes[1]/support, 6
+	&try icmp eq i64 ~votes[2]/support, 1
+	&try icmp eq i64 ~votes[2]/possible, 1
+	&try icmp eq i64 ~votes[3]/possible, 5
+	; Losing the fault assumption withholds the entire result.
+	~votes[1]/direct = 0
+	~p/equivocations = 2
+	%unsafe = &try @finality.support(~chain, ~p, %slots)
+	&try %unsafe/unsafe
+	&try icmp eq i64 %unsafe/ghost, -1
+	&try icmp eq i64 %unsafe/weights/len, 0
+	~p/equivocations = 1
+	~p/unresolved = 1
+	%pending = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %pending/unseenChild, 2
+	&try icmp eq i64 %pending/cast, 5
+	; Invalid partitions or parent cycles must not publish a result.
+	~p/unresolved = 2
+	&try(none) @finality.support(~chain, ~p, %slots)
+	~p/unresolved = 0
+	&try(none) @finality.support(~chain, ~p, @slice.from(&addr(~votes[0]), 3))
+	~entries[1]/parent = 1
+	&try(none) @finality.support(~chain, ~p, %slots)
+}
+
+&test "Full threshold stays 683 even with disabled positions and split branches" {
+	~entries: [3 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.full()
+	~chain/count = 3
+	~chain/entries = @slice.from(&addr(~entries[0]), 3)
+	~votes: [3 x %VoteWeight] = zeroinitializer
+	%slots = @slice.from(&addr(~votes[0]), 3)
+	~p: %Participation = zeroinitializer
+	~p/positions = 1023
+	~p/enabled = 1023
+	~votes[1]/direct = 682
+	~votes[2]/direct = 341
+	%split = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %split/quorum, 683
+	&try icmp eq i64 %split/ghost, 0
+	&try icmp eq i64 ~votes[2]/possible, 681
+	~votes[2]/direct = 0
+	~p/enabled = 682
+	%disabled = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %disabled/ghost, -1
+	&try icmp eq i64 ~votes[1]/possible, 682
+	~p/enabled = 683
+	~votes[1]/direct = 683
+	%exact = &try @finality.support(~chain, ~p, %slots)
+	&try icmp eq i64 %exact/ghost, 1
+	; 341 distinct equivocations exceed the profile fault bound.
+	~p/enabled = 1023
+	~p/equivocations = 341
+	~votes[1]/direct = 682
+	%bad = &try @finality.support(~chain, ~p, %slots)
+	&try %bad/unsafe
+}
