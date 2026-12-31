@@ -396,3 +396,9 @@ path includes the terminal leaf, even when divergent. An empty child adds
 no node. Discard partial path bytes on failure. The reported counts refer
 to traversed nodes, groups and distinct logical trie pages. External value
 reads, directory accesses and OS cache behavior are separate costs.
+
+The same commands reopen the generated buffers with fresh directories.
+Every stored value is read by key. Each label also selects a deterministic
+boundary key for raw path comparison with the reference node map. The
+pinned corpus contributes 149,387 point reads, 492 present paths and 508
+absent paths at each optimization level.
