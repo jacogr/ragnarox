@@ -148,7 +148,9 @@ roots from the body. Keep each occurrence, including repeats.
 The two reply bodies contain the segments in order and one counted
 proof per segment. `@ce148.reply` verifies local evidence before
 publication. `@ce148.read` checks the same keys, payload and paths
-before returning verified imports. Keep both bodies and the supplied
+before returning verified imports. Each result still borrows the
+root bytes from the original key, even though its descriptor is
+copied. Keep that backing storage, both reply bodies and the supplied
 scratch alive with the result. A failed direct fetch can be retried
 using segment shards from assurers.
 
