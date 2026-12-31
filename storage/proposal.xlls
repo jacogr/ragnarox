@@ -1,0 +1,119 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Durable proposal authorization is unique per actual signing key and slot.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le32, @writer.le64 }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:header> { @header.read }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:catalog> { %Catalog }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @heads.read, @heads.match }
+&import <rx-storage:reservation> { %Reservation, &ReservationStatus::Refused, &ReservationStatus::Complete, @reservation.lookup, @reservation.complete }
+
+%ProposalIntent = &struct { signer: %Bytes, slot: %TimeSlot, digest: %Bytes }
+%ProposalSpace = &struct { heads: %HeadsSpace, row: %Slice(i8) }
+
+; Changes of parent, revision, or validator index never create a new key.
+define private i1 @proposal.identity(%ProposalIntent %p, %Heads %expected, &ref [37 x i8] ~key, &ref [104 x i8] ~binding) {
+	~k: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 37))
+	&try @writer.byte(~k, 80)
+	&try @bytes.write.fixed(~k, 32, %p/signer)
+	&try @writer.le32(~k, %p/slot/value)
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~binding[0]), 104))
+	&try @writer.le64(~w, %expected/revision)
+	&try @bytes.write.fixed(~w, 32, %expected/best/hash)
+	&try @bytes.write.fixed(~w, 32, %expected/best/root)
+	&ret @bytes.write.fixed(~w, 32, %p/digest)
+}
+
+; Verify the stored wire belongs to the reserved intent. The author has
+; already verified the signature, canonical extrinsic and signed transition.
+define private i1 @proposal.wire(%Config %cfg, %Heads %expected, %ProposalIntent %p, %Bytes %wire) {
+	~r: %Reader = @reader.from(%wire)
+	%h = &try(success) @header.read(~r, %cfg)
+	&try !@reader.empty(~r)
+	&try icmp eq i32 %h/unsigned/slot/value, %p/slot/value
+	&try @str.equal(%h/unsigned/parent/bytes, %expected/best/hash)
+	&try @str.equal(%h/unsigned/state/bytes, %expected/best/root)
+	&try icmp uge i64 ~r/pos, 96
+	~digest: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(%wire/data, &(sub i64 ~r/pos, 96)), ~digest)
+	&ret @str.equal(%p/digest, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+}
+
+; A historical read can retrieve a completed proposal after the head moved.
+; Acquisition and completion require a current eligible decision.
+define private i1 @proposal.check(%Config %cfg, &const %Store ~s, %Heads %expected, %ProposalIntent %p, i1 %write,
+		%Bytes %signed, &ref %ProposalSpace ~space, &ref %Reservation ~out) {
+	~m: %Catalog
+	~live: %Heads
+	&try @heads.read(%cfg, ~s, ~space/heads, ~m, ~live)
+	~out/status = &ReservationStatus::Refused
+	; Refuse ineligible and stale proposals before any mutation.
+	&if !%expected/eligible { &ret true }
+	; A historical read does not authorize another signature.
+	&if %write {
+		; Compare both targets and the catalog revision in the write transaction.
+		&if !@heads.match(~live, %expected) { &ret true }
+	}
+	~r: %Reader = @reader.from(%expected/best/header)
+	%h = &try(success) @header.read(~r, %cfg)
+	&try @reader.empty(~r)
+	; An author must advance beyond the selected parent.
+	&if icmp ule i32 %p/slot/value, %h/unsigned/slot/value { &ret true }
+	~id: [37 x i8]
+	~intent: [104 x i8]
+	&try @proposal.identity(%p, %expected, ~id, ~intent)
+	%key = @slice.from<&const i8>(&addr(~id[0]), 37)
+	%binding = @slice.from<&const i8>(&addr(~intent[0]), 104)
+	; Completion cannot insert a missing reservation.
+	&if icmp ne i64 %signed/len, 0 {
+		&try %write
+		&try @proposal.wire(%cfg, %expected, %p, %signed)
+		&try @reservation.complete(~s, %key, %binding, %signed, ~space/row)
+		~out/status = &ReservationStatus::Complete
+		&ret true
+	}
+	&try @reservation.lookup(~s, %key, %binding, ~space/row, %write, ~out)
+	; Recheck the signed prefix before returning a cached response.
+	&if icmp ne i64 ~out/signed/len, 0 { &ret @proposal.wire(%cfg, %expected, %p, ~out/signed) }
+	&ret true
+}
+
+; Commit the reservation before exposing Acquired to the caller.
+define ?%Reservation @storage.proposal(%Config %cfg, &const %Store ~s, %Heads %expected, %ProposalIntent %p, &ref %ProposalSpace ~space) {
+	; A lock error cannot confer signing authority.
+	&if !@store.begin(~s, true) { &ret(none) }
+	~out: %Reservation = zeroinitializer
+	%ok = @proposal.check(%cfg, ~s, %expected, %p, true, zeroinitializer, ~space, ~out)
+	; An uncertain commit requires explicit readback.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
+
+; Readback never authorizes signing or fresh publication.
+define ?%Reservation @storage.proposal.read(%Config %cfg, &const %Store ~s, %Heads %expected, %ProposalIntent %p, &ref %ProposalSpace ~space) {
+	; Require a single consistent view of the profile and cached decision.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~out: %Reservation = zeroinitializer
+	%ok = @proposal.check(%cfg, ~s, %expected, %p, false, zeroinitializer, ~space, ~out)
+	; Publish only after a successful read.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
+
+; Pass the complete verified signed block, disjoint from scratch.
+define i1 @storage.proposal.complete(%Config %cfg, &const %Store ~s, %Heads %expected, %ProposalIntent %p, %Bytes %signed, &ref %ProposalSpace ~space) {
+	&try icmp ne i64 %signed/len, 0
+	&try @store.begin(~s, true)
+	~out: %Reservation = zeroinitializer
+	%ok = @proposal.check(%cfg, ~s, %expected, %p, true, %signed, ~space, ~out)
+	%accepted = icmp eq i8 ~out/status, &ReservationStatus::Complete
+	&ret @store.finish(~s, &(and i1 %ok, %accepted))
+}

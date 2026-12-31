@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "verification/trie"))
 from verify import build_library
+import race
 
 
 def native(out, source, level):
@@ -85,6 +86,9 @@ def exercise(source, symbol):
             # Include the single terminating byte supplied by ctypes.
             if not run(path, len(path) + 1):
                 raise ValueError(f"{level} failed {source}")
+            # Reuse the eligible fork left by the history fixture.
+            if symbol == "rx_history":
+                race.compete(image, path)
             print(level, source, "passed")
 
 

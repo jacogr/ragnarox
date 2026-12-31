@@ -233,3 +233,37 @@ is then only a placeholder. Never authorize a proposal while eligibility
 is false, including after a crash between import and selection.
 Immediately after a new import the old best may still be visible with
 eligibility false. Its identity carries no authority until selection.
+
+## Proposal signing
+
+Use one database per chain and route **every** use of a given signing
+key through that database. Never restore an older backup and resume
+signing. A rollback of durable state would lose the refusal history.
+No secret key material enters storage.
+
+After checking eligibility and preparing the unsigned header, pass
+the exact heads, the 32-byte public signing key, slot and BLAKE2b-256
+of the canonical unsigned header to [proposal](proposal.xlls). Keep
+all inputs disjoint from scratch. Supply a separate heads workspace
+and a row buffer of 177 bytes plus the largest signed block. Returned
+signed bytes borrow the row buffer.
+
+Only a fresh `Acquired` permits one external signing operation.
+`Pending` means the previous call may already have signed. Never retry
+it. `Refused` covers an incompatible intent or stale decision. A storage
+failure (none) grants no permission, even on an uncertain commit.
+`@storage.proposal.read` can also return `Absent`. Readback is historical
+and grants no authority to sign or publish.
+
+Verify the resulting signature, canonical block and transition before
+calling `@storage.proposal.complete` with the original inputs and full
+signed block. Completion checks current heads, parent, prior root, slot
+and unsigned digest, and accepts only a byte-identical repeat. A fresh
+`@storage.proposal` can replay a `Complete` response. Recheck release
+conditions and verify the stored response before publication.
+
+The key is ASCII P, public key and little-endian u32 slot. The RXR1
+row repeats the key followed by the little-endian u64 revision, parent
+hash, posterior parent root, unsigned digest, optional signed bytes
+and BLAKE2b-256 checksum. A changed validator index, fork or revision
+cannot reopen a used key and slot.

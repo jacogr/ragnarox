@@ -13,12 +13,25 @@
 &import <rx-storage:time> { @time.advance }
 &import <rx-storage:blocks> { %StoreSpace, @storage.import }
 &import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
-&import <rx-storage:backend> { @store.begin, @store.finish }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
 &import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
 
 &import <rx-storage:recovery> { %HistorySpace, @storage.history }
-&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
+
+&import <rx-storage:proposal> { %ProposalIntent, %ProposalSpace, @storage.proposal, @storage.proposal.read, @storage.proposal.complete }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Refused, &ReservationStatus::Pending, &ReservationStatus::Complete, &ReservationStatus::Absent }
+
+declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
+
+; Simulate losing the commit acknowledgement after durable acquisition.
+define private i1 @lost.reply(ptr %db, i1 %commit) {
+	&try %commit
+	~sql: %Bytes = &s"COMMIT\00"
+	%rc = call i32 @sqlite3_exec(ptr %db, ptr ~sql/data, ptr null, ptr null, ptr null)
+	&ret false
+}
 
 %Fixture = &struct { wire: [305 x i8], hash: [32 x i8], root: [32 x i8], row: %StateEntry, block: %StoredBlock }
 
@@ -190,6 +203,64 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	%restored = &try(success) @storage.heads(%cfg, ~db, ~read)
 	&try !%restored/eligible
 	&try icmp eq i64 %restored/revision, 10
+	; Reserve before the external signing call and retain pending across restart.
+	~p: %ProposalIntent
+	~p/signer = &s"0123456789abcdefghijklmnopqrstuv"
+	~p/slot = ~c/block/slot
+	~unsigned: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(&addr(~c/wire[0]), 201), ~unsigned)
+	~p/digest = @slice.from<&const i8>(&addr(~unsigned[0]), 32)
+	~sign: %ProposalSpace
+	~sign/heads = ~write
+	~sign/row = ~space/raw
+	~choice = %restored
+	~choice/eligible = true
+	~choice/best = ~a/block/target
+	&try @storage.select(%cfg, ~db, %restored, ~choice, ~write)
+	%selected = &try(success) @storage.heads(%cfg, ~db, ~read)
+	%missing = &try(success) @storage.proposal.read(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %missing/status, &ReservationStatus::Absent
+	&try !@storage.proposal.complete(%cfg, ~db, %selected, ~p, ~c/block/wire, ~sign)
+	; An uncertain commit confers no authority, even after retry.
+	~lost = ~db
+	~lost/end = @lost.reply
+	~other = ~p
+	~other/signer = &s"1123456789abcdefghijklmnopqrstuv"
+	&try(none) @storage.proposal(%cfg, ~lost, %selected, ~other, ~sign)
+	%uncertain = &try(success) @storage.proposal(%cfg, ~db, %selected, ~other, ~sign)
+	&try icmp eq i8 %uncertain/status, &ReservationStatus::Pending
+	%new = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %new/status, &ReservationStatus::Acquired
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	%pending = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %pending/status, &ReservationStatus::Pending
+	~unsigned[0] = xor i8 ~unsigned[0], 1
+	%conflict = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %conflict/status, &ReservationStatus::Refused
+	~unsigned[0] = xor i8 ~unsigned[0], 1
+	&try !@storage.proposal.complete(%cfg, ~db, %selected, ~p, ~b/block/wire, ~sign)
+	&try @storage.proposal.complete(%cfg, ~db, %selected, ~p, ~c/block/wire, ~sign)
+	&try @storage.proposal.complete(%cfg, ~db, %selected, ~p, ~c/block/wire, ~sign)
+	~c/wire[296] = 9
+	&try !@storage.proposal.complete(%cfg, ~db, %selected, ~p, ~c/block/wire, ~sign)
+	~c/wire[296] = 0
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	%replay = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %replay/status, &ReservationStatus::Complete
+	&try @str.equal(%replay/signed, ~c/block/wire)
+	~choice = %selected
+	~choice/best = ~c/block/target
+	&try @storage.select(%cfg, ~db, %selected, ~choice, ~write)
+	%stale = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %stale/status, &ReservationStatus::Refused
+	%prior = &try(success) @storage.proposal.read(%cfg, ~db, %selected, ~p, ~sign)
+	&try icmp eq i8 %prior/status, &ReservationStatus::Complete
+	&try @str.equal(%prior/signed, ~c/block/wire)
+	%changed = &try(success) @storage.heads(%cfg, ~db, ~read)
+	%locked = &try(success) @storage.proposal(%cfg, ~db, %changed, ~p, ~sign)
+	&try icmp eq i8 %locked/status, &ReservationStatus::Refused
 	~view: %SnapshotSpace
 	~view/map = ~space/map
 	~view/raw = ~space/raw
@@ -219,4 +290,40 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	&try @str.equal(%left/ancestry/data[0], ~c/block/target/header)
 	&try @str.equal(%left/ancestry/data[1], ~a/block/target/header)
 	&ret @str.equal(%left/ancestry/data[2], ~g/block/target/header)
+}
+%Worker = &struct { db: %Store, read: %HeadsSpace, buffers: [800 x i8], heads: %Heads }
+
+; Size the opaque worker storage for this native build.
+define i64 @rx_worker_size() {
+	&ret &sizeof(%Worker)
+}
+
+; Establish each connection before synchronizing the reservation race.
+define i1 @rx_worker_open(ptr(%Worker) %worker, ptr(&const i8) %file, i64 %length) {
+	%path = @slice.from<&const i8>(%file, %length)
+	%worker[0]/db = &try(success) @sqlite.open(%path)
+	%worker[0]/read/best = @slice.from(&addr(%worker[0]/buffers[0]), 400)
+	%worker[0]/read/finalized = @slice.from(&addr(%worker[0]/buffers[400]), 400)
+	%worker[0]/heads = &try(success) @storage.heads(@config.tiny(), %worker[0]/db, %worker[0]/read)
+	&ret %worker[0]/heads/eligible
+}
+
+; Each child exits without closing its session after the transaction.
+define i8 @rx_attempt(ptr(%Worker) %worker) {
+	%cfg = @config.tiny()
+	~tmp: [800 x i8]
+	~row: [256 x i8]
+	~space: %ProposalSpace
+	~space/heads/best = @slice.from(&addr(~tmp[0]), 400)
+	~space/heads/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~space/row = @slice.from(&addr(~row[0]), 256)
+	~p: %ProposalIntent
+	~p/signer = &s"0123456789abcdefghijklmnopqrstuv"
+	~p/slot/value = 10
+	~p/digest = &s"0123456789abcdefghijklmnopqrstuv"
+	; The role sees an acquisition only after commit.
+	&if %out = @storage.proposal(%cfg, %worker[0]/db, %worker[0]/heads, ~p, ~space) {
+		&ret add i8 %out/status, 0
+	}
+	&ret 255
 }
