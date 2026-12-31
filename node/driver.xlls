@@ -1,6 +1,7 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <unistd.h> { @write }
 &import <lib:slice> { %Bytes, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <lib:hashing/blake2b> { @blake2b.256 }
@@ -9,10 +10,10 @@
 &import <rx-node:genesis> { %Start }
 &import <rx-node:rosters> { @rosters.start, @node.now }
 &import <rx-finality:vote> { @finality.decode }
-&import <rx-network:session> { &NetworkDecision::Defer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-network:session> { &NetworkDecision::Defer, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
 &import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
 &import <rx-node:produce> { @fixture.check }
-&import <rx-node:localchain> { %Branch, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
+&import <rx-node:localchain> { %Branch, @branch.direct, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
 &import <rx-node:loopback> { %Loopback, @loopback.start, @loopback.step, @loopback.stop }
 &import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
 &import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
@@ -37,6 +38,7 @@
 ; identity records produced by verification/network/identities.py.
 
 %Driver = &struct {
+	bundle: %Bytes, auditing: i1,
 	evidence: %EvidenceSession, delayed: [6 x i64], targets: [6 x [32 x i8]], retries: [6 x i64], due: [6 x i64],
 	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
 	grid: %Loopback
@@ -71,6 +73,8 @@ define private i1 @driver.bind(&const %Store ~db, i64 %revision, %Bytes %profile
 
 ; The public test profile opts in by appending an explicit genesis timestamp.
 define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, &const %Store ~db) {
+	; A bundle requires the explicit online audit layout.
+	&if icmp ne i64 ~net/bundle/len, 0 { &try icmp ugt i64 %input/len, 2436 }
 	; A plain RXL1 layout retains listener-only behavior.
 	&if icmp eq i64 %input/len, 2428 { &ret @loopback.start(~net/grid, ~start, %input, null) }
 	&try icmp uge i64 %input/len, 2436
@@ -81,7 +85,9 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 	; An explicit fixture may supply signed extrinsics, never headers or verdicts.
 	&if !@reader.empty(~r) {
 		%profile = &try(success) @reader.take(~r, 4)
-		&try @str.equal(%profile, &s"RXP1")
+		~net/auditing = @str.equal(%profile, &s"RXA1")
+		~net/branch/online = ~net/auditing
+		&try or i1 ~net/auditing, &(@str.equal(%profile, &s"RXP1"))
 		%g = &try(success) @reader.le16(~r)
 		&try icmp ne i16 %g, 0
 		~net/branch/production/guarantee = &try(success) @reader.take(~r, &(zext i16 %g to i64))
@@ -91,6 +97,8 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 		&try @reader.empty(~r)
 		&try @fixture.check(~net/branch/production)
 	}
+	; Only the online audit fixture can serve supplied work.
+	&if icmp ne i64 ~net/bundle/len, 0 { &try ~net/auditing }
 	%layout = &try(success) @slice.sub(%input, 0, 2428)
 	&try @loopback.start(~net/grid, ~start, %layout, &addr(~net/evidence))
 	&try @branch.start(~net/branch, ~db, ~start/index, ~net/grid/chain, ~start/block)
@@ -171,8 +179,92 @@ define private i1 @node.page(&ref %Driver ~net, %NetworkEvent %e) {
 	&ret @trail.page(~net/walk, ~net/grid/chain, %e/body, ~slots, @slice.from(&addr(~net/staging[0]), 262144))
 }
 
+; Match each response to a retained duty and one of its original guarantors.
+define private i1 @node.bundle(&ref %Driver ~net, %NetworkEvent %e) {
+	~i: i64 = 0
+	; An unsolicited request cannot activate a disabled fixture.
+	&if !~net/auditing { &ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject) }
+	; Search only admitted releases.
+	&while icmp ult i64 &(add i64 ~i, 1), ~net/grid/chain/count {
+		; A response cannot replace the requested root.
+		&if icmp ne i64 ~net/branch/reports[~i]/wire/len, 0 {
+			%root = ~net/branch/reports[~i]/root
+			%mask = ~net/branch/reports[~i]/sources
+			; Validate both the original peer and bundle against this local history.
+			&if %e/response {
+				; Use the session-owned request until the response is acknowledged.
+				&if @str.equal(%root, %e/request) {
+					~k: i64 = 0
+					; Resolve the authenticated transport identity in the fixed roster.
+					&while icmp ult i64 ~k, 6 {
+						%bit = shl i8 1, &(trunc i64 ~k to i8)
+						; Require a signer of this guarantee even for a well-formed response.
+						&if and i1 &(icmp ne i8 &(and i8 %bit, %mask), 0), &(@str.equal(~net/grid/keys[~k], %e/peer)) {
+							; Only historical execution can establish local success.
+							&if @branch.direct(~net/branch, ~net/grid/chain, ~i, %root, %e/body) {
+								~net/branch/reports[~i]/valid = true
+								; Record an authenticated remote source only after historical execution.
+								&cfg(define = "node_trace") { %trace = @write(2, %e/peer/data, 32) }
+								&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Accept)
+							}
+						}
+						~k = add i64 ~k, 1
+					}
+				}
+			; Servers independently check membership and the complete request.
+			} &else {
+				%own = shl i8 1, ~net/branch/position
+				; Only an original guarantor can answer for the requested root.
+				&if and i1 &(icmp ne i8 &(and i8 %own, %mask), 0), &(@str.equal(%root, %e/body)) {
+					; A missing input produces no response.
+					&if icmp ne i64 ~net/bundle/len, 0 {
+						; Never serve an unchecked local file.
+						&if @branch.direct(~net/branch, ~net/grid/chain, ~i, %root, ~net/bundle) {
+							; Release the request only after the network retains the complete answer.
+							&if @network.session.answer(~net/grid/session, %e/token, ~net/bundle, zeroinitializer) { &ret true }
+						}
+					}
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject)
+}
+
+; Request only a retained root from an authenticated remote guarantor.
+define private void @node.request(&ref %Driver ~net, i64 %now) {
+	~i: i64 = 0
+	; Skip genesis, which has no release.
+	&while icmp ult i64 &(add i64 ~i, 1), ~net/grid/chain/count {
+		; Skip absent and already reproduced reports.
+		&if and i1 &(icmp ne i64 ~net/branch/reports[~i]/wire/len, 0), &(xor i1 ~net/branch/reports[~i]/valid, true) {
+			; Rate-limit each report independently.
+			&if icmp uge i64 %now, ~net/branch/reports[~i]/retry {
+				~net/branch/reports[~i]/retry = add i64 %now, 1000
+				~k: i64 = 0
+				; Try both sources even when one has no remaining lane.
+				&while icmp ult i64 ~k, 6 {
+					%bit = shl i8 1, &(trunc i64 ~k to i8)
+					%source = icmp ne i8 &(and i8 %bit, ~net/branch/reports[~i]/sources), 0
+					; A remote retrieval cannot target the local process.
+					&if and i1 %source, &(icmp ne i8 &(trunc i64 ~k to i8), ~net/branch/position) {
+						%queued = @network.session.audit(~net/grid/session, ~net/grid/keys[~k], 147, ~net/branch/reports[~i]/root)
+					}
+					~k = add i64 ~k, 1
+				}
+				&ret
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
 ; Transfer complete transport events into caller-owned storage.
 define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
+	; Dispatch direct retrieval separately from block synchronization.
+	&if icmp eq i8 %e/kind, 147 { &ret @node.bundle(~net, %e) }
 	; CE 128 replies carry complete admitted signed blocks.
 	&if icmp eq i8 %e/kind, 128 {
 		; Only durable entries are available to remote readers.
@@ -402,6 +494,8 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 	}
 	; Keep pumping both transports until the post-import evidence pass ends.
 	&if icmp ne i64 ~net/drain, 0 { &ret 0 }
+	; Keep the pending-only profile free of retrieval work.
+	&if ~net/auditing { @node.request(~net, %now) }
 	; Finish the staged suffix before issuing local votes against its prefix.
 	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {
 		%old = add i64 ~net/grid/chain/finalized, 0

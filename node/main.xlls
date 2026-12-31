@@ -174,7 +174,7 @@ define private i1 @node.turns(ptr(%Driver) %net, &const %Store ~db,
 }
 
 ; A ready line means startup checks passed and this process owns the writer.
-define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
+define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, ptr(&const i8) %bundle, %Bytes %observer) {
 	; Initialize embedded verification parameters before opening any listeners.
 	&cfg(define = "node_public_tiny") {
 		&try @public.setup()
@@ -201,6 +201,15 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 	%net = @arena.alloc<%Driver>(~arena, 1)
 	&try icmp ne ptr %net, null
 	call void @llvm.memset.p0.i64(ptr %net, i8 0, i64 &sizeof(%Driver), i1 false)
+	~payload: [266 x i8]
+	; Read the optional bundle only in the public fixture image.
+	&cfg(define = "node_public_tiny") {
+		; Retain the immutable supplied bytes only for this process.
+		&if icmp ne ptr %bundle, null {
+			%net[0]/bundle = &try(success) @configuration(%bundle, @slice.from(&addr(~payload[0]), 266))
+			&try icmp eq i64 %net[0]/bundle/len, 265
+		}
+	}
 	; Restore the signed driver before announcing readiness.
 	&cfg(define = "node_public_tiny") { ~ok = @driver.start(%net[0], ~start, ~input, ~db) }
 	; Start ordinary listeners without an evidence session.
@@ -230,7 +239,7 @@ define private ?%Store @node.store(%Bytes %path, i1 %init) {
 }
 
 ; Lock the directory, leaving SQLite its own file locking protocol.
-define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
+define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, ptr(&const i8) %bundle, %Bytes %observer) {
 	&try icmp eq i32 &(@flock(%fd, &(or i32 &LOCK_EX, &LOCK_NB))), 0
 	%file = @archive(%path, %init)
 	&try icmp sge i32 %file, 0
@@ -240,13 +249,13 @@ define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init,
 	&try icmp eq i32 &(@close(%file)), 0
 	&try ~valid
 	~db = &try(success) @node.store(%path, %init)
-	%ok = @serve(~db, ~start, %init, %overlay, %observer)
+	%ok = @serve(~db, ~start, %init, %overlay, %bundle, %observer)
 	&try @sqlite.close(~db)
 	&ret %ok
 }
 
 ; Hold all borrowed configuration storage until the database has closed.
-define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
+define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, ptr(&const i8) %overlay, ptr(&const i8) %bundle, %Bytes %observer) {
 	~file: [65537 x i8]
 	~rows: %GenesisRows
 	%input = &try(success) @configuration(%name, @slice.from(&addr(~file[0]), 65537))
@@ -257,7 +266,7 @@ define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, p
 	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
 	%fd = call i32 (ptr, i32, ...) @open(ptr %dir, i32 %flags)
 	&try icmp sge i32 %fd, 0
-	%ok = @locked(%fd, %path, ~start, %init, %overlay, %observer)
+	%ok = @locked(%fd, %path, ~start, %init, %overlay, %bundle, %observer)
 	&try icmp eq i32 &(@close(%fd)), 0
 	&ret %ok
 }
@@ -271,7 +280,7 @@ define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
 		&ret @mcp.stdio(@slice.from<&const i8>(%argv[2], &(@strlen(%argv[2]))))
 	}
 	; Retain the single required pair of directory and genesis arguments.
-	&if and i1 &(icmp uge i32 %argc, 4), &(icmp ule i32 %argc, 7) {
+	&if and i1 &(icmp uge i32 %argc, 4), &(icmp ule i32 %argc, 9) {
 		%init = icmp eq i32 &(@strcmp(%argv[1], &z"init")), 0
 		; A rolled-back public test copy must never run under a signing image.
 		&cfg(define = "node_recovery_only") {
@@ -284,6 +293,7 @@ define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
 		; Only a running node accepts listeners.
 		&if or i1 &(and i1 %init, &(icmp eq i32 %argc, 4)), %run {
 			~overlay: ptr(&const i8) = null
+			~bundle: ptr(&const i8) = null
 			~observer: %Bytes = zeroinitializer
 			~next: i32 = 4
 			; The optional overlay precedes the observer flag.
@@ -293,6 +303,18 @@ define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
 				~overlay = %argv[5]
 				~next = 6
 			}
+			; Only an explicit fixture signer may offer a local work bundle.
+			&cfg(define = "node_public_tiny") {
+				; The file is optional for clients fetching from another guarantor.
+				&if icmp uge i32 %argc, 8 {
+					; Require the option before its argument.
+					&if icmp ne i32 &(@strcmp(%argv[6], &z"--bundle")), 0 { &ret 2 }
+					~bundle = %argv[7]
+					~next = 8
+				}
+			}
+			; Prevent ordinary builds from accepting surplus arguments.
+			&if icmp ugt i32 %argc, &(add i32 ~next, 1) { &ret 2 }
 			; The only valid trailing option is the private observer.
 			&if icmp ne i32 ~next, %argc {
 				; Reject unrecognized flags before opening the database.
@@ -300,13 +322,20 @@ define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
 				~observer = @slice.from<&const i8>(%argv[2], &(@strlen(%argv[2])))
 			}
 			; The ready signal is distinct from clean process exit.
-			&if @launch(%argv[2], %argv[3], %init, ~overlay, ~observer) { &ret 0 }
+			&if @launch(%argv[2], %argv[3], %init, ~overlay, ~bundle, ~observer) { &ret 0 }
 			~error: %Bytes = &s"node startup, operation or shutdown failed\0A"
 			%ignored = @write(2, ~error/data, ~error/len)
 			&ret 1
 		}
 	}
-	~usage: %Bytes = &s"usage: ragnarox init DATA_DIR CONFIG | run DATA_DIR CONFIG [--loopback FILE] [--mcp] | mcp DATA_DIR\0A"
+	; Only the public fixture understands local bundle input.
+	&cfg(define = "node_public_tiny") {
+		~usage: %Bytes = &s"usage: ragnarox init DATA_DIR CONFIG | run DATA_DIR CONFIG [--loopback FILE [--bundle FILE]] [--mcp] | mcp DATA_DIR\0A"
+	}
+	; Retain the ordinary listener-only help.
+	&cfg(define != "node_public_tiny") {
+		~usage: %Bytes = &s"usage: ragnarox init DATA_DIR CONFIG | run DATA_DIR CONFIG [--loopback FILE] [--mcp] | mcp DATA_DIR\0A"
+	}
 	%wrote = @write(2, ~usage/data, ~usage/len)
 	&ret 2
 }
