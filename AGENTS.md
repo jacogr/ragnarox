@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -54,8 +54,9 @@ tools/native-xllc test tests/stf/history.xlls -O3
 
 ## Copyright headers
 
+- Apply these notices when creating or editing a project file. Leave unrelated files unchanged.
 - Start xllc source and fixtures with a copyright header
-  `; Copyright (c) 2026 ragnarox contributors` and
+  `; Copyright (c) 2026, 2027 ragnarox contributors` and
   `; SPDX-License-Identifier: MIT OR Apache-2.0`, in that order.
 - Start other checked-in files with the same notices in their own comment syntax.
 - Keep a shebang on the first line when present. Preserve the archived license texts verbatim.
