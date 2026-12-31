@@ -17,8 +17,15 @@ sys.path.insert(0, str(HERE))
 from statisticstrace import Span, key, verify, sweep, traces
 sys.path.insert(0, str(verify.ROOT / "verification/crypto"))
 import bander
+import transitionfacts
 
 CHAPTERS = tuple(key(i) for i in range(1, 17))
+
+
+class Fact(c.Structure):
+    """Borrow one binary span until the native replay arena is released."""
+
+    _fields_ = [("data", c.c_void_p), ("length", c.c_uint64)]
 
 
 class Output(c.Structure):
@@ -29,7 +36,7 @@ class Output(c.Structure):
 
 def native(out: Path, root: Path, level: str, *, full=False):
     """Build the linked STF and root calculator. Only SRS bytes come from root."""
-    imports = ["-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
+    imports = ["-I", "rx-storage=storage", "-I", "rx-stf=stf", "-I", "rx-types=types", "-I", "rx-codecs=codecs",
                "-I", "rx-crypto=lib/crypto", "-I", "rx-merkle=merkle", "-I", "rx-pvm=pvm",
                "-I", "vendor/xllc-bindings/bindings/libc"]
     # Select both the transition constants and matching verification setup.
@@ -46,7 +53,7 @@ def native(out: Path, root: Path, level: str, *, full=False):
     lib.rx_signed.restype = size
     lib.rx_extent.argtypes = [ptr]
     lib.rx_extent.restype = size
-    lib.rx_step.argtypes = [ptr, ptr, ptr, size, size, c.c_uint32, size, size, size, size, ptr, ptr]
+    lib.rx_step.argtypes = [ptr, ptr, ptr, size, size, c.c_uint32, size, size, size, size, ptr, ptr, ptr]
     lib.rx_step.restype = size
     lib.rx_release.argtypes = [ptr]
     lib.rx_release.restype = None
@@ -63,13 +70,14 @@ def native(out: Path, root: Path, level: str, *, full=False):
 
 
 class Engine:
-    """Hold only successfully derived map entries, root and signed ancestors."""
+    """Hold the checked map, root, signed ancestors and transition facts."""
 
     def __init__(self, lib, trie, *, full=False):
         """Start without an authenticated parent."""
         self.lib, self.trie = lib, trie
         self.headers = deque(maxlen=14400 if full else 24)
         self.state, self.root = {}, b""
+        self.sealer, self.accumulated = b"", b""
 
     def commitment(self, state):
         """Rebuild the trie from the complete newly derived dictionary."""
@@ -85,6 +93,7 @@ class Engine:
         """Reset the entire chain and bind its initial map to the supplied header."""
         self.headers.clear()
         self.state, self.root = {}, b""
+        self.sealer, self.accumulated = b"", b""
         # Require immutable backing for every retained input.
         if not isinstance(genesis_header, bytes) or any(
                 not isinstance(k, bytes) or len(k) != 31 or not isinstance(v, bytes)
@@ -123,12 +132,13 @@ class Engine:
         # error and never changes the guest gas, journal or chain head.
         for attempt in range(5):
             phase = c.c_uint64()
+            facts = (Fact * 2)()
             arena = c.c_void_p()
             rows = (Output * (n + 16))()
             # Keep native values alive until every output byte has been copied.
             try:
                 count = self.lib.rx_step(c.byref(arena), src, extra, len(extra), len(self.headers),
-                                         ceiling, n, frames, bulk, size, rows, c.byref(phase))
+                                         ceiling, n, frames, bulk, size, rows, c.byref(phase), facts)
                 # Repeat only for execution or serialization capacity.
                 if not count and phase.value in (5, 6):
                     frames *= 2
@@ -139,6 +149,11 @@ class Engine:
                 # Never copy a failed or out-of-range map.
                 if not 16 <= count <= len(rows):
                     raise ValueError(f"rejected at stage {phase.value}")
+                # Preserve the verified schedule item and executed report identities.
+                if (facts[0].length not in (32, 33) or not facts[0].data or facts[1].length % 32
+                        or (facts[1].length and not facts[1].data)):
+                    raise ValueError("invalid transition facts")
+                sealer, accumulated = (c.string_at(f.data, f.length) for f in facts)
                 candidate = {bytes(r.key): c.string_at(r.data, r.length) for r in rows[:count]}
                 # Every key must have exactly one serialized value.
                 if len(candidate) != count:
@@ -153,6 +168,7 @@ class Engine:
         digest = self.commitment(candidate)
         self.headers.appendleft(block[:length])
         self.state, self.root = candidate, digest
+        self.sealer, self.accumulated = sealer, accumulated
         return candidate.copy(), digest
 
 
@@ -178,7 +194,7 @@ def compare(label, actual, root, expected):
 
 def reject_cases(engine, block, slot):
     """Reject tampering at independent stages without consuming the original block."""
-    before = engine.state.copy(), engine.root, tuple(engine.headers)
+    before = engine.state.copy(), engine.root, tuple(engine.headers), engine.sealer, engine.accumulated
     header = engine.lib.rx_signed(c.byref(Span(block, len(block))), False)
 
     def flip(index):
@@ -197,7 +213,7 @@ def reject_cases(engine, block, slot):
         # Expect rejection and check that the original head is still usable.
         except ValueError:
             # Even a failed proof after staging must leave the chain intact.
-            if (engine.state, engine.root, tuple(engine.headers)) != before:
+            if (engine.state, engine.root, tuple(engine.headers), engine.sealer, engine.accumulated) != before:
                 raise ValueError("published a rejected block")
         # Any accepted mutation invalidates this run.
         else:
@@ -216,6 +232,7 @@ def family_steps(engine, root, family):
     # The genesis commitment must be reproduced before the first block.
     if engine.start(header, entries) != genesis:
         raise ValueError(f"{path} root mismatch")
+    reports = {}
     steps = sweep.FAMILIES[family][0]
     # No later raw-state value or length is passed to the transition.
     for number in range(1, steps + 1):
@@ -241,6 +258,8 @@ def family_steps(engine, root, family):
             raise ValueError(f"{path} {exc}") from exc
         data = json.loads(traces.checked(root, path + ".json", checks[path + ".json"]))
         compare(path, entries, digest, data["post_state"])
+        transitionfacts.observe(reports, block, data["block"]["extrinsic"]["guarantees"])
+        transitionfacts.verify_facts(engine, reports, slot)
         # Both supplied state envelopes are comparison evidence only.
         if traces.frame(raw, data, False)[0] != block or verify.snapshot(data["pre_state"]) != (prior, previous):
             raise ValueError(f"{path} framing mismatch")

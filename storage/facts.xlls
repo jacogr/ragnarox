@@ -1,0 +1,48 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Capture the same sealer and execution prefix used by the accepted STF.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:report> { %WorkReport, @report.stage }
+&import <rx-types:statesafrole> { %Safrole }
+&import <rx-types:primitive> { %TimeSlot }
+
+%Facts = &struct { sealer: %Bytes, accumulated: %Bytes }
+
+; The caller supplies only the prefix actually executed by accumulation.
+define ?%Facts @facts.copy(%Config %cfg, %TimeSlot %slot, %Safrole %contest, %Slice(%WorkReport) %executed,
+		%Slice(i8) %dst, %Slice(i8) %report) {
+	; Safrole selected this slot in the posterior schedule, including rotation.
+	&if icmp eq i32 %cfg/epoch, 0 { &ret(none) }
+	%index = zext i32 &(urem i32 %slot/value, %cfg/epoch) to i64
+	%width = select i1 %contest/fallback, i64 32, i64 33
+	%extent = mul i64 &(zext i32 %cfg/epoch to i64), %width
+	; Reject an incomplete schedule even if the selected entry would still fit.
+	&if icmp ne i64 %contest/sealers/len, %extent { &ret(none) }
+	%item = &try @slice.sub(%contest/sealers, &(mul i64 %index, %width), %width)
+	~w: %Writer = @writer.from(%dst)
+	; The schedule can borrow the prior state. Copy before releasing it.
+	&if !@bytes.write.fixed(~w, %width, %item) { &ret(none) }
+	%count = %executed/len
+	~i: i64 = 0
+	; Preserve execution order, excluding queued or gas-deferred reports.
+	&while icmp ult i64 ~i, %count {
+		~stage: %Writer = @writer.from(%report)
+		; Hash the complete canonical report used by audit judgments.
+		&if !@report.stage(~stage, %cfg, %executed/data[~i]) { &ret(none) }
+		~hash: [32 x i8]
+		@blake2b.256(@slice.from<&const i8>(%report/data, ~stage/pos), ~hash)
+		; Copy each digest before reusing report scratch.
+		&if !@bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~hash[0]), 32))) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~out: %Facts
+	~out/sealer = @slice.from<&const i8>(%dst/data, %width)
+	%bytes = @slice.from<&const i8>(%dst/data, ~w/pos)
+	~out/accumulated = &try @slice.sub(%bytes, %width, &(sub i64 ~w/pos, %width))
+	&ret ~out
+}

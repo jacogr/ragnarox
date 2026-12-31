@@ -351,3 +351,18 @@ to 14,400 headers and sizes the validator, core and epoch arrays for
 Full. Its synthetic chains carry no work. The replay workspace still
 limits the prior backlog to 24 ready entries and 384 queued digests.
 The trace extent helper `@rx_extent` and historical driver remain Tiny only.
+
+### Accepted sealer and execution prefix
+
+A successful `Engine.step` still returns the complete map and root.
+It also preserves `Engine.sealer` and `Engine.accumulated` from the
+[accepted transition](../../storage/transition.xlls) as independent
+byte strings. Genesis clears both. Rejection preserves both.
+
+The [Tiny comparison](transitionfacts.py) checks the selected item
+against posterior C(4). It locates canonical reports in each original
+block using the package prefix and signed credential suffix, then
+matches their digests to the newest C(15) package set. This checks
+membership and multiplicity. C(15) does not retain execution order.
+The [storage test](../../tests/storage/facts.xlls) checks order and
+scratch lifetime separately.

@@ -1,0 +1,67 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport, @report.read }
+&import <rx-types:primitive> { %TimeSlot }
+&import <rx-types:statesafrole> { %Safrole }
+&import <rx-storage:facts> { @facts.copy }
+
+&test "posterior sealers and executed report identities survive staging reuse" {
+	%cfg = @config.tiny()
+	~wires: [2 x [393 x i8]] = zeroinitializer
+	~reports: [2 x %WorkReport] = zeroinitializer
+	~digests: [2 x %WorkDigest]
+	~expected: [2 x [32 x i8]]
+	~i: i64 = 0
+	; Use distinct canonical report encodings to detect order changes.
+	&while icmp ult i64 ~i, 2 {
+		~wires[~i][0] = trunc i64 ~i to i8
+		~wires[~i][68] = 6
+		~wires[~i][273] = 1
+		~wires[~i][309] = 1
+		%wire = @slice.from<&const i8>(&addr(~wires[~i][0]), 393)
+		~r: %Reader = @reader.from(%wire)
+		~reports[~i] = &try @report.read(~r, %cfg, &(@slice.from(&addr(~digests[~i]), 1)))
+		@blake2b.256(%wire, ~expected[~i])
+		~i = add i64 ~i, 1
+	}
+	~executed = @slice.from(&addr(~reports[0]), 2)
+	~slot: %TimeSlot
+	~slot/value = 13
+	~contest: %Safrole = zeroinitializer
+	~schedule: [396 x i8] = zeroinitializer
+	~schedule[65] = 2
+	~contest/sealers = @slice.from<&const i8>(&addr(~schedule[0]), 396)
+	~raw: [97 x i8]
+	~stage: [393 x i8]
+	%dst = @slice.from(&addr(~raw[0]), 97)
+	%work = @slice.from(&addr(~stage[0]), 393)
+	%facts = &try @facts.copy(%cfg, ~slot, ~contest, ~executed, %dst, %work)
+	~schedule[65] = 0
+	~stage = zeroinitializer
+	&try icmp eq i64 %facts/sealer/len, 33
+	&try icmp eq i8 %facts/sealer/data[32], 2
+	&try icmp eq i64 %facts/accumulated/len, 64
+	&try @str.equal(%facts/accumulated, &(@slice.from<&const i8>(&addr(~expected[0][0]), 64)))
+	&try(none) @facts.copy(%cfg, ~slot, ~contest, ~executed, %dst, zeroinitializer)
+	&try(none) @facts.copy(%cfg, ~slot, ~contest, ~executed, @slice.from(&addr(~raw[0]), 96), %work)
+	~executed/len = 0
+	~slot/value = 12
+	~contest/fallback = true
+	~schedule[0] = 42
+	~contest/sealers = @slice.from<&const i8>(&addr(~schedule[0]), 384)
+	; Even the first slot requires an intact schedule.
+	~contest/sealers/len = 383
+	&try(none) @facts.copy(%cfg, ~slot, ~contest, ~executed, %dst, zeroinitializer)
+	~contest/sealers/len = 384
+	%empty = &try @facts.copy(%cfg, ~slot, ~contest, ~executed, %dst, zeroinitializer)
+	&try icmp eq i64 %empty/sealer/len, 32
+	&try icmp eq i8 %empty/sealer/data[0], 42
+	&try icmp eq i64 %empty/accumulated/len, 0
+}
