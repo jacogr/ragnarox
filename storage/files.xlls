@@ -1,0 +1,156 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local POSIX files only. The caller supplies a trusted parent descriptor
+; and a single NUL-terminated child name. Never follow a final symlink.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <fcntl.h> { &O_DIRECTORY, &O_NOFOLLOW, &O_CLOEXEC, &O_CREAT, &O_EXCL, &O_RDWR, &O_NONBLOCK }
+&import <unistd.h> { @close, @lseek }
+&import <rx-storage:fileio> { @file.read, @file.write, @file.sync }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes }
+
+&import <fcntl.h> { @openat }
+&import <sys/file.h> { @flock, &LOCK_EX, &LOCK_NB }
+&import <sys/stat.h> { @mkdirat }
+
+%Files = &struct { dir: i32, lock: i32, log: i32, live: i1 }
+
+; Accept exactly one component, including its terminating zero.
+define private i1 @files.name(%Bytes %name) {
+	&try icmp uge i64 %name/len, 2
+	%last = sub i64 %name/len, 1
+	&try icmp eq i8 %name/data[%last], 0
+	&try !@str.equal(%name, &s".\00")
+	&try !@str.equal(%name, &s"..\00")
+	~i: i64 = 0
+	; Refuse embedded NUL or a path separator before touching the namespace.
+	&while icmp ult i64 ~i, %last {
+		&try icmp ne i8 %name/data[~i], 0
+		&try icmp ne i8 %name/data[~i], 47
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Exclusively create a private regular file or require an existing entry.
+define i32 @files.member(i32 %dir, ptr(&const i8) %name, i1 %create) {
+	%base = or i32 &O_CLOEXEC, &O_NOFOLLOW
+	%flags = or i32 %base, &(or i32 &O_RDWR, &O_NONBLOCK)
+	; New files may never replace an existing member.
+	&if %create {
+		%options = or i32 %flags, &(or i32 &O_CREAT, &O_EXCL)
+		&ret call i32 (i32, ptr, i32, ...) @openat(i32 %dir, ptr %name, i32 %options, i32 384)
+	}
+	%fd = call i32 (i32, ptr, i32, ...) @openat(i32 %dir, ptr %name, i32 %flags)
+	; Reject a missing file before checking its current position.
+	&if icmp slt i32 %fd, 0 { &ret -1 }
+	; Require seekable members even for the lock and empty initial log.
+	&if icmp ne i64 &(@lseek(%fd, 0, 1)), 0 {
+		@close(%fd)
+		&ret -1
+	}
+	&ret %fd
+}
+
+; Release all owned descriptors once, dropping the stable lock last.
+define i1 @files.close(&ref %Files ~files) {
+	&try ~files/live
+	~files/live = false
+	%log = @close(~files/log)
+	%dir = @close(~files/dir)
+	%lock = @close(~files/lock)
+	&ret icmp eq i32 &(or i32 %lock, &(or i32 %dir, %log)), 0
+}
+
+; Never lock the replaceable tip inode. Contention fails without waiting.
+define private i1 @files.acquire(i32 %parent, %Bytes %name, i1 %create, &ref %Files ~files) {
+	&try @files.name(%name)
+	; Only explicit creation can allocate the new directory.
+	&if %create {
+		&cfg(os = "darwin") {
+			%rc = call i32 @mkdirat(i32 %parent, ptr %name/data, i16 zeroext 448)
+			&try icmp eq i32 %rc, 0
+		}
+		&cfg(os = "linux") {
+			&try icmp eq i32 &(@mkdirat(%parent, %name/data, 448)), 0
+		}
+	}
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%dir = call i32 (i32, ptr, i32, ...) @openat(i32 %parent, ptr %name/data, i32 %flags)
+	&try icmp sge i32 %dir, 0
+	%lock = @files.member(%dir, &z"lock", %create)
+	; A missing lock is damage on reopen.
+	&if icmp slt i32 %lock, 0 {
+		@close(%dir)
+		&ret false
+	}
+	; LOCK_EX | LOCK_NB is shared by the supported hosts.
+	&if icmp ne i32 &(@flock(%lock, &(or i32 &LOCK_EX, &LOCK_NB))), 0 {
+		@close(%lock)
+		@close(%dir)
+		&ret false
+	}
+	%log = @files.member(%dir, &z"log", %create)
+	; Refuse a missing log even for a generation-zero tip.
+	&if icmp slt i32 %log, 0 {
+		@close(%lock)
+		@close(%dir)
+		&ret false
+	}
+	~files/dir = %dir
+	~files/lock = %lock
+	~files/log = %log
+	~files/live = true
+	&ret true
+}
+
+; Finish initialization under lock before acknowledging creation.
+define private i1 @files.initialize(i32 %parent, &const %Files ~files, &const %StoreID ~id) {
+	~tip: %Tip
+	&try @tip.initial(~id, ~tip)
+	&try @file.sync(~files/lock)
+	&try @file.sync(~files/log)
+	%fd = @files.member(~files/dir, &z"tip", true)
+	&try icmp sge i32 %fd, 0
+	%ok = @file.write(%fd, &(@tip.bytes(~tip)))
+	%synced = @file.sync(%fd)
+	%closed = @close(%fd)
+	&try %ok
+	&try %synced
+	&try icmp eq i32 %closed, 0
+	&try @file.sync(~files/dir)
+	&ret @file.sync(%parent)
+}
+
+; Leave any incomplete creation for operator inspection.
+define i1 @files.create(i32 %parent, %Bytes %name, &const %StoreID ~id) {
+	~files: %Files
+	&try @files.acquire(%parent, %name, true, ~files)
+	%ok = @files.initialize(%parent, ~files, ~id)
+	%closed = @files.close(~files)
+	&ret and i1 %ok, %closed
+}
+
+; Return exclusive descriptors only. The caller must still validate the
+; tip, replay the log and repeat barriers before serving any transaction.
+define i1 @files.acquire_existing(i32 %parent, %Bytes %name, &ref %Files ~out) {
+	&ret @files.acquire(%parent, %name, false, ~out)
+}
+
+; Never admit a short or oversized tip. Close on all paths.
+define i1 @files.tip(&const %Files ~files, &ref %Tip ~out) {
+	&try ~files/live
+	%fd = @files.member(~files/dir, &z"tip", false)
+	&try icmp sge i32 %fd, 0
+	~ok: i1 = false
+	; Check exact length before reading any fields.
+	&if icmp eq i64 &(@lseek(%fd, 0, 2)), 213 {
+		; Read from the beginning only after a successful seek.
+		&if icmp eq i64 &(@lseek(%fd, 0, 0)), 0 {
+			~ok = @file.read(%fd, &(@slice.from<i8>(&addr(~out[0]), 213)))
+		}
+	}
+	%closed = @close(%fd)
+	&ret and i1 ~ok, &(icmp eq i32 %closed, 0)
+}

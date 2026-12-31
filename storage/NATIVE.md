@@ -143,3 +143,14 @@ fences this session regardless of how far publication progressed. No
 callback may reenter the session. Successful mutations retain staging
 space until reopen. Reopen with independently verified bytes and fresh
 scratch to reclaim that space. The adapter alone provides no disk barrier.
+
+## Local file ownership probe
+
+Run `python3 -B verification/storage/files.py --level 3` and repeat at
+level 0. The optional host probe uses private scratch below build,
+explicit creation beneath an open parent descriptor, stable nonblocking
+exclusive locks, and real synchronization of files and directories.
+Darwin additionally requires F_FULLFSYNC. A host that refuses a barrier
+cannot pass this probe. Check contention across tip replacement, missing
+files, invalid lengths and symlinks before adding a publication path.
+The private directory and its parent must be controlled by the owner.

@@ -1,0 +1,61 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local file primitives for the experimental native store.
+&import <lib:slice> { %Bytes, %Slice }
+&import <unistd.h> { @read, @write, @fsync }
+&import <errno.h> { @errno_location, &EINTR }
+&cfg(os = "darwin") {
+	&import <fcntl.h> { @fcntl, &F_FULLFSYNC }
+}
+
+; A late error fails the whole operation, even after positive progress.
+define i1 @file.write(i32 %fd, %Bytes %src) {
+	~at: i64 = 0
+	; Repeat short writes until every byte has been accepted.
+	&while icmp ult i64 ~at, %src/len {
+		%left = sub i64 %src/len, ~at
+		%n = @write(%fd, &addr(%src/data[~at]), %left)
+		; Only an interruption before progress can retry the same bytes.
+		&if icmp slt i64 %n, 0 {
+			%slot = @errno_location()
+			&try icmp eq i32 %slot[0], &EINTR
+		; Reject a zero write instead of spinning.
+		} &else {
+			&try icmp ne i64 %n, 0
+			~at = add i64 ~at, %n
+		}
+	}
+	&ret true
+}
+
+; An early EOF cannot stand for missing committed bytes.
+define i1 @file.read(i32 %fd, %Slice(i8) %dst) {
+	~at: i64 = 0
+	; Consume a bounded, previously measured extent.
+	&while icmp ult i64 ~at, %dst/len {
+		%left = sub i64 %dst/len, ~at
+		%n = @read(%fd, &addr(%dst/data[~at]), %left)
+		; Do not retry permanent input failures.
+		&if icmp slt i64 %n, 0 {
+			%slot = @errno_location()
+			&try icmp eq i32 %slot[0], &EINTR
+		; Positive short reads advance only by the returned length.
+		} &else {
+			&try icmp ne i64 %n, 0
+			~at = add i64 ~at, %n
+		}
+	}
+	&ret true
+}
+
+; Flush both the filesystem and device caches. Never weaken a failed barrier.
+define i1 @file.sync(i32 %fd) {
+	&try icmp eq i32 &(@fsync(%fd)), 0
+	&cfg(os = "darwin") {
+		; Darwin F_FULLFSYNC requests a device flush after filesystem sync.
+		%rc = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 &F_FULLFSYNC)
+		&try icmp eq i32 %rc, 0
+	}
+	&ret true
+}

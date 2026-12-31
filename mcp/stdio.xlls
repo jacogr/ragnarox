@@ -1,0 +1,131 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Built-in stdio transport for the running node. One pending chunk in each
+; direction bounds memory independently of the client's consumption rate.
+&import <sys/socket.h> { @recv }
+&import <fcntl.h> { @fcntl, &F_GETFD }
+&import <unistd.h> { @read, @write, @close }
+&import <poll.h> { %Pollfd, %Nfds, @poll, &POLLIN, &POLLOUT, &POLLERR, &POLLHUP, &POLLNVAL }
+&import <lib:slice> { %Bytes }
+&import <rx-mcp:local> { %LocalPath, @local.path, @local.connect, @local.send, @local.retry }
+
+%RelayChunk = &struct { data: [4096 x i8], used: i64, pos: i64 }
+
+; Keep a partial write in place until the destination drains it.
+define private i1 @relay.flush(i32 %fd, &ref %RelayChunk ~chunk, i1 %socket) {
+	%n = sub i64 ~chunk/used, ~chunk/pos
+	%data = &addr(~chunk/data[~chunk/pos])
+	~sent: i64
+	; The local socket needs per-host broken-pipe handling.
+	&if %socket {
+		~sent = @local.send(%fd, %data, %n)
+	; Stdout contains only bytes supplied by the node.
+	} &else {
+		~sent = @write(%fd, %data, %n)
+	}
+	; Retry transient errors without losing the unsent suffix.
+	&if icmp slt i64 ~sent, 0 { &ret @local.retry() }
+	&try icmp ne i64 ~sent, 0
+	~chunk/pos = add i64 ~chunk/pos, ~sent
+	; Reuse the chunk only after all bytes have been written.
+	&if icmp eq i64 ~chunk/pos, ~chunk/used {
+		~chunk/pos = 0
+		~chunk/used = 0
+	}
+	&ret true
+}
+
+; Block only in the separate client invocation, never in the validator.
+define private i32 @relay.run(i32 %fd) {
+	~input: %RelayChunk = zeroinitializer
+	~output: %RelayChunk = zeroinitializer
+	~fds: [3 x %Pollfd] = zeroinitializer
+	~count: %Nfds = 3
+	~hung: i1 = false
+	%terminal = or i16 &POLLERR, &(or i16 &POLLHUP, &POLLNVAL)
+	; Suspend a source whenever its destination still has outstanding bytes.
+	&while true {
+		~fds[0]/fd = select i1 &(icmp eq i64 ~input/used, 0), i32 0, i32 -1
+		~fds[0]/events = &POLLIN
+		~fds[1]/fd = select i1 &(icmp ne i64 ~output/used, 0), i32 1, i32 -1
+		~fds[1]/events = &POLLOUT
+		~fds[2]/fd = select i1 ~hung, i32 -1, i32 %fd
+		~fds[2]/events = select i1 &(icmp eq i64 ~output/used, 0), i16 &POLLIN, i16 0
+		; Ask for writability only while forwarding an input chunk.
+		&if icmp ne i64 ~input/used, 0 { ~fds[2]/events = or i16 ~fds[2]/events, &POLLOUT }
+		%ready = @poll(&addr(~fds[0]), ~count, -1)
+		; Interrupted polls leave both cursors unchanged.
+		&if icmp slt i32 %ready, 0 {
+			; A signal interruption leaves no readiness information.
+			&if @local.retry() { &continue }
+			&ret 1
+		}
+		; EOF on stdin cancels the connection and any outstanding work.
+		&if icmp ne i16 ~fds[0]/revents, 0 {
+			%n = @read(0, &addr(~input/data[0]), 4096)
+			; Treat normal client shutdown as success.
+			&if icmp eq i64 %n, 0 { &ret 0 }
+			; Never store a negative count in the unsigned cursor.
+			&if icmp slt i64 %n, 0 {
+				; Retry a transient read on the next poll.
+				&if @local.retry() { &continue }
+				&ret 1
+			}
+			~input/used = %n
+		}
+		; Prioritize draining replies to unblock the node writer.
+		&if icmp ne i16 ~fds[1]/revents, 0 {
+			; Stop relaying if the client no longer accepts output.
+			&if !@relay.flush(1, ~output, false) { &ret 1 }
+			; Resume a hung-up socket only when any final bytes can fit.
+			&if icmp eq i64 ~output/used, 0 { ~hung = false }
+		}
+		; Forward at most one chunk of client data per poll.
+		&if icmp ne i16 &(and i16 ~fds[2]/revents, &POLLOUT), 0 {
+			; Exit on a permanent socket failure.
+			&if !@relay.flush(%fd, ~input, true) { &ret 1 }
+		}
+		; Drain bytes accompanying hangup before terminating the relay.
+		&if icmp ne i16 &(and i16 ~fds[2]/revents, &(or i16 &POLLIN, %terminal)), 0 {
+			; Never overwrite output waiting for the client.
+			&if icmp ne i64 ~output/used, 0 {
+				~hung = true
+				&continue
+			}
+			%received = @recv(%fd, &addr(~output/data[0]), 4096, 0)
+			; Server shutdown ends this client session.
+			&if icmp eq i64 %received, 0 { &ret 0 }
+			; A readiness race may leave no bytes for this turn.
+			&if icmp slt i64 %received, 0 {
+				; Recheck socket readiness after a transient failure.
+				&if @local.retry() { &continue }
+				&ret 1
+			}
+			~output/used = %received
+		}
+	}
+	&ret 1
+}
+
+; The sole executable enters here for ragnarox mcp DATA_DIR.
+define i32 @mcp.stdio(%Bytes %dir) {
+	; A missing standard descriptor could be reused by the socket and feed
+	; response bytes back into the request stream. Probe both before connect.
+	%input = call i32 (i32, i32, ...) @fcntl(i32 0, i32 &F_GETFD)
+	&if icmp slt i32 %input, 0 { &ret 1 }
+	%output = call i32 (i32, i32, ...) @fcntl(i32 1, i32 &F_GETFD)
+	; Refuse a missing output even when input is usable.
+	&if icmp slt i32 %output, 0 { &ret 1 }
+	~path: %LocalPath
+	; Refuse an unsafe or overlong directory before opening a descriptor.
+	&if !@local.path(%dir, ~path) { &ret 1 }
+	; Close the connected socket on every relay exit.
+	&if %fd = @local.connect(~path) {
+		&defer @close(%fd)
+		; Retain the separation check even if a descriptor closed during setup.
+		&if icmp ult i32 %fd, 2 { &ret 1 }
+		&ret @relay.run(%fd)
+	}
+	&ret 1
+}
