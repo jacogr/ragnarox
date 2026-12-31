@@ -6,7 +6,7 @@
 import hashlib
 import unittest
 
-from edkeys import ed25519
+from edkeys import ed25519, ed25519_batch
 
 
 class PublicFixture(unittest.TestCase):
@@ -35,6 +35,21 @@ class PublicFixture(unittest.TestCase):
         for first in (-1, 1023, True, 0.0):
             with self.assertRaises(ValueError):
                 ed25519(1, b"", first=first)
+
+    def test_batch(self):
+        """Check individual binary frames across the Tiny seed boundary."""
+        messages = [b"", b"\0", b"alpha\0omega", bytes(range(256))]
+        keys, signatures = ed25519_batch(messages, first=4)
+        # Compare with independent single-message provider invocations.
+        for i, message in enumerate(messages):
+            pair = keys[32 * i:32 * (i + 1)], signatures[64 * i:64 * (i + 1)]
+            self.assertEqual(pair, ed25519(1, message, first=4 + i))
+        self.assertEqual(ed25519_batch([], first=1023), (b"", b""))
+        self.assertEqual(ed25519_batch([b"last"], first=1022), ed25519(1, b"last", first=1022))
+        with self.assertRaises(ValueError):
+            ed25519_batch(messages, first=1020)
+        with self.assertRaises(TypeError):
+            ed25519_batch(["text"])
 
     def test_bounds(self):
         """Reject impossible prefixes before invoking the provider."""
