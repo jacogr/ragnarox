@@ -1,0 +1,73 @@
+# Copyright (c) 2026, 2027 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Check same-turn reservation time after a signed jump."""
+
+from contextlib import closing
+import ctypes as c
+from pathlib import Path
+import sqlite3
+import struct
+import tempfile
+
+from retained import HERE, ROOT, Voter, bind, build_library, packet, require
+from live import KEYS
+
+
+def build(out, level):
+    """Use the native voter with a fixed clock, disconnected transport and stopped signer."""
+    source = (ROOT / "node/voter.xlls").read_text()
+    # Redirect only the external effects of this isolated voting turn.
+    for module in ("rx-node:public", "rx-network:evidence", "rx-node:rosters"):
+        require(source.count(module) == 1, module)
+        source = source.replace(module, "rx-clock:clock")
+    (out / "voter.xlls").write_text(source)
+    (out / "clock.xlls").write_text((HERE / "clock.xlls").read_text())
+    # The independent structural fixture has its own live coordinator namespace.
+    history = (ROOT / "verification/finality/live.xlls").read_text()
+    (out / "structural.xlls").write_text(history.replace("%Live", "%Structural").replace("@live.", "@structural."))
+    image = build_library(out, HERE / "timing.xlls", ["-I", f"rx-clock={out}"],
+                          level=level, libraries=(ROOT / "build/storage/sqlite3.o",))
+    bind(image)
+    ptr, size = c.c_void_p, c.c_uint64
+    image.rx_clock_size.restype = size
+    image.rx_timing.argtypes = [ptr, ptr, c.c_char_p, size, size, c.c_bool]
+    image.rx_timing.restype = c.c_int64
+    return image
+
+
+def exercise(image, path, sample, direct):
+    """Require both the volatile acquisition result and its exact durable key."""
+    v = Voter(image, path)
+    scratch = (c.c_uint64 * ((image.rx_clock_size() + 7) // 8))()
+    wire = packet(2, True, head=0)
+    result = image.rx_timing(v.obj, scratch, wire, len(wire), sample, direct)
+    v.close()
+    with closing(sqlite3.connect(path)) as db:
+        # Count every local vote reservation across all rounds and phases.
+        votes = [key for key, in db.execute("select k from rx") if len(key) == 50 and key.startswith(b"G")]
+    expected = int(sample == 1400)
+    require(result == len(votes) == expected, (sample, direct, result, votes))
+    # Check the exact key, electorate, round and phase of the reservation.
+    if expected:
+        require(votes == [b"G" + KEYS[64:96] + struct.pack("<QQB", 0, 3, 1)], "wrong reservation")
+
+
+def main():
+    """The ordinary prevote threshold is two 200 ms bounds after the new origin."""
+    # Do not reuse a reservation from another sample or optimization level.
+    for level in ("-O0", "-O3"):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            out = Path(directory)
+            image = build(out, level)
+            # Include the stale sample, the origin and both sides of the threshold.
+            for sample in (999, 1000, 1399, 1400):
+                # The normal tick and direct entry must agree about acquisition.
+                for direct in (False, True):
+                    exercise(image, out / f"{sample}-{direct}", sample, direct)
+            print(level, "same-turn signing clock passed", flush=True)
+
+
+# Imports must not reserve any votes.
+if __name__ == "__main__":
+    main()
