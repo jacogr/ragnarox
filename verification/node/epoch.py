@@ -85,7 +85,19 @@ def exercise(path, level):
     bad = fields.copy()
     bad[3] = bad[3][:166] + bytes([bad[3][166] ^ 1]) + bad[3][167:]
     require(not check(views(*bad)), "accepted damaged epoch marker")
-    print(level, "staging discrepancy and slot-13 policy after slot-12 finality verified")
+    read = image.rx_pending_roster
+    read.argtypes = [c.c_void_p]
+    read.restype = c.c_bool
+    pins = [item[32:64] for item in members]
+    contest = after[key(4)]
+    require(read(views(state[key(8)], contest, *pins)), "valid contest refused")
+    duplicate = contest[:1] + contest[337:673] + contest[337:]
+    unknown = contest[:33] + bytes(32) + contest[65:]
+    destination = contest[:209] + bytes([1]) + contest[210:]
+    # A valid tuple prefix cannot authorize a malformed or unpinned roster.
+    for bad in (duplicate, unknown, destination, contest[:-1], contest + bytes(1)):
+        require(not read(views(state[key(8)], bad, *pins)), "invalid contest accepted")
+    print(level, "pending roster and slot-13 policy after slot-12 finality verified")
 
 
 def main():
