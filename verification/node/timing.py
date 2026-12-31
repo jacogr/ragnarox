@@ -1,7 +1,7 @@
 # Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Check same-turn reservation time after a signed jump."""
+"""Check same-turn reservation time after a signed jump and voter remap."""
 
 from contextlib import closing
 import ctypes as c
@@ -31,26 +31,34 @@ def build(out, level):
     bind(image)
     ptr, size = c.c_void_p, c.c_uint64
     image.rx_clock_size.restype = size
-    image.rx_timing.argtypes = [ptr, ptr, c.c_char_p, size, size, c.c_bool]
+    image.rx_timing.argtypes = [ptr, ptr, c.c_char_p, size, size, size, c.c_bool]
     image.rx_timing.restype = c.c_int64
     return image
 
 
-def exercise(image, path, sample, direct):
+def exercise(image, path, head, sample, direct):
     """Require both the volatile acquisition result and its exact durable key."""
     v = Voter(image, path)
     scratch = (c.c_uint64 * ((image.rx_clock_size() + 7) // 8))()
-    wire = packet(2, True, head=0)
-    result = image.rx_timing(v.obj, scratch, wire, len(wire), sample, direct)
+    wire = packet(2, True, head=head)
+    result = image.rx_timing(v.obj, scratch, wire, len(wire), head, sample, direct)
     v.close()
     with closing(sqlite3.connect(path)) as db:
-        # Count every local vote reservation across all rounds and phases.
-        votes = [key for key, in db.execute("select k from rx") if len(key) == 50 and key.startswith(b"G")]
+        rows = dict(db.execute("select k, v from rx"))
+    # Count every local vote reservation and watermark across all signing keys.
+    votes = [key for key in rows if len(key) == 50 and key.startswith(b"G")]
+    marks = [key for key in rows if len(key) == 33 and key.startswith(b"W")]
     expected = int(sample == 1400)
-    require(result == len(votes) == expected, (sample, direct, result, votes))
-    # Check the exact key, electorate, round and phase of the reservation.
+    require(result == len(votes) == len(marks) == expected, (head, sample, direct, result, votes, marks))
+    # Position changes on handoff, but the original signing key must stay pinned.
     if expected:
-        require(votes == [b"G" + KEYS[64:96] + struct.pack("<QQB", 0, 3, 1)], "wrong reservation")
+        election, number = (1, 1) if head else (0, 3)
+        phase = struct.pack("<QQB", election, number, 1)
+        signer = KEYS[64:96]
+        require(votes == [b"G" + signer + phase] and marks == [b"W" + signer], "wrong signing key or round")
+        vote, mark = rows[votes[0]], rows[marks[0]]
+        require(len(vote) == 182 and vote[:54] == b"RXR1" + votes[0], "expected unsigned reservation")
+        require(len(mark) == 91 and mark[:50] == marks[0] + phase and mark[58] == 0, "wrong watermark")
 
 
 def main():
@@ -60,11 +68,13 @@ def main():
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
             out = Path(directory)
             image = build(out, level)
-            # Include the stale sample, the origin and both sides of the threshold.
-            for sample in (999, 1000, 1399, 1400):
-                # The normal tick and direct entry must agree about acquisition.
-                for direct in (False, True):
-                    exercise(image, out / f"{sample}-{direct}", sample, direct)
+            # Exercise one manifest in set zero and an empty new set after handoff.
+            for head in (0, 3):
+                # Include the stale sample, the origin and both sides of the threshold.
+                for sample in (999, 1000, 1399, 1400):
+                    # The normal tick and direct entry must agree about acquisition.
+                    for direct in (False, True):
+                        exercise(image, out / f"{head}-{sample}-{direct}", head, sample, direct)
             print(level, "same-turn signing clock passed", flush=True)
 
 

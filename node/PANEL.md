@@ -241,11 +241,92 @@ check compares the activation with the signed finality journal, matches
 every local vote reservation to its exact target and rejects repeated
 signing after finality. These records observe application events only.
 
-## Voting clock after catch-up
+## Delayed votes in the fixed Tiny profile
 
-The driver samples monotonic time again after catch-up. Run
-`python3 -B verification/node/timing.py` with the prepared SQLite object.
-The test supplies a fixed round origin and stops at the public signer
-callback. It checks the tick and direct reservation paths with a stale
-sample and offsets of 0, 399 and 400 ms. Only the last sample can reserve
-a prevote in this incomplete round.
+After replay or catch-up the single writer checks retained rounds before
+requesting another signature. Each turn accepts at most one external
+evidence token. A CE241 delivery can change one round. The two lists in
+a CE243 proof share one authenticated round, including when admission
+stops partway through. No transport event can interrupt the synchronous
+reserve, record and release sequence.
+
+Before signing, check a changed earlier round and the predecessor exposed
+by ordinary advancement. A forward pass then visits up to two manifests
+per turn in database key order. Each visit uses fresh heads. Stop on a
+handoff, discard the previous cache and queues, then remap voting positions
+by pinned key. Unknown keys disable signing. A stale or uncertain result
+blocks signing. An advancing commit refreshes the selected and finalized
+heads before another vote. The live profiles keep their original pins and
+slot limits.
+
+With N initial manifests, T successful nonterminal turns in a stable set
+consume 2T distinct keys while at most N + T are available. Initial coverage
+therefore takes at most N + 1 such service turns including the end check.
+A terminal turn can also admit a local vote after coverage. The bound
+depends on immutable retained keys, serialized delivery and successful
+visits. Catch-up can raise the round ceiling while a pass is running.
+The writer starts a follow-up pass on Extended. Repeated jumps can delay
+signing indefinitely. Coverage gives no elapsed-time or finality guarantee.
+
+CE241 accepts signed prevotes and precommits. A phase-zero primary proposal
+is advisory and cannot trigger CE128 retrieval. Refusing it preserves an
+occupied lane's metadata. Only the original immutable token in the same
+peer session and electorate can reuse the hint. A replacement ballot,
+invalid signature, known target, retry expiry, session reset or authority
+handoff retires the old hint. A known target still requires ordinary
+admission. Run the signed cache and scanner checks separately.
+
+```sh
+python3 -B verification/node/deferred.py
+python3 -B verification/node/forward.py
+python3 -B verification/node/timing.py
+```
+
+The driver samples monotonic time again after catch-up and handoff.
+The timing bridge supplies a fixed round origin and stops at the public
+signer callback. It checks the tick and direct reservation paths with a
+stale sample and offsets of 0, 399 and 400 ms. Only the last sample can
+reserve a prevote in these incomplete rounds.
+
+### Controlled delivery order
+
+Use the prepared public Tiny build from the epoch test above. The first
+command makes a fresh diagnostic source copy. Only this copy holds
+peer 4's round-two precommit on owner 5's evidence lane until its next
+prevote. It also permits one extra slot at 14 after selection and finality
+agree on 11. Slot 13 stays closed. The controller supplies no chain target
+or signature. The temporary image records the heads, round, estimate and
+GHOST at each acquired callback. The verifier matches callbacks to durable
+reservations and checks finality on the child of 11.
+
+```sh
+set -e
+python3 -B verification/node/delayed.py build/delayed-src
+for level in 0 3; do
+  tools/native-xllc build build/delayed-src/main.xlls -I rx-node=build/delayed-src -O$level -Dnode_public_tiny -Dnode_epoch_grid --emit=obj -o build/node-public-tiny.o
+  bash network/transport/build.sh node public-tiny
+  cp build/ragnarox build/delayed$level
+  python3 -B verification/node/delayed.py build/delay-run$level --binary build/delayed$level --level $level
+done
+```
+
+The returning owner stops at +65.5 seconds and reopens at +72.1 seconds.
+Its round-three prevote can target 11 while best is sibling 12 and final
+is 10. The prior estimate constrains the eligible branch. The delayed
+commit publishes best and final 11. No callback occurs while they agree.
+Once 14 is selected, the precommit follows the current GHOST, which can
+still be 11 or can already be 14. These are controlled observations.
+An earlier uninstrumented run retained both signatures on 11 without
+recording the exact callback revisions.
+
+### Earlier load observation
+
+An unpublished alternative deferred external evidence while a recheck
+was busy. Under two concurrent optimized builds the unoptimized run
+ended at finalized slot 9 at +90 seconds. Five owners reached 10 during
+shutdown. The comparison reached 11 at +75.184 seconds. Background work,
+heads at the outage and vote targets differed. Eight round-ten deliveries
+expired before one owner obtained slot 11. Later copies succeeded. None
+expired during a busy recheck. With reduced load both variants delivered
+the same 130 signed wires and finalized 11. These unmatched timings cannot
+establish causality or predict the forward scanner's behavior under load.

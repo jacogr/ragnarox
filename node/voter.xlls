@@ -1,6 +1,11 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:retained> { %ForwardPass, @forward.visit, &ForwardStatus::Stale, &ForwardStatus::Covered,
+	&ForwardStatus::Extended, &ForwardStatus::Handoff, &ForwardStatus::Committed }
+&import <rx-node:deferred> { %DeferredBallots, @deferred.reset }
+&import <rx-finality:delayed> { @delayed.apply }
+&import <lib:str> { @str.equal }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
 &import <rx-storage:progress> { @progress.current, @progress.previous, &ProgressKind::Next, &ProgressKind::Commit, &ProgressKind::Catchup }
@@ -35,8 +40,11 @@
 
 ; Coordinate signed Tiny voting, bounded delivery and verified catch-up.
 
+%RetainedRounds = &struct { set: i64, pass: %ForwardPass, current: i64, dirty: i64, previous: i64, scanning: i1, uncertain: i1 }
+
 %Live = &struct {
-	bans: [128 x %Bytes], attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
+	hints: %DeferredBallots,
+	bans: [128 x %Bytes], peers: [6 x i64], inactive: i1, retained: %RetainedRounds, attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
 	position: i8, prevote: i64, precommit: i64, outgoing: [32 x %TinyBallot], length: [32 x i64], observed: [6 x i64], queues: [6 x %Sending], used: i64, latestSize: i64, latest: [4096 x i8],
 	packetBytes: [4096 x i8],
 	db: %Store, chain: %Chain, sets: [65 x %Authority], flags: [65 x i1],
@@ -250,20 +258,31 @@ define i1 @vote.start(&ref %Live ~f, i64 %now) {
 	&try @decision.start(~f/chain, ~f/db, %input, ~space)
 	~f/first = %now
 	~f/stamp = %now
-	~f/phase = 1
-	&ret @live.refresh(~f)
+	&try @live.refresh(~f)
+	&ret @vote.handoff(~f)
 }
 
 ; Admit a signed ballot before updating the peer progress estimate.
 define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
 	&try icmp eq i8 %kind, 241
 	&try icmp ne i8 ~f/phase, 0
-	&try @vote.admit(~f, %body/data, %body/len)
+	&try !~f/local/gate/waiting
+	&try !~f/local/recorded
+	&try icmp eq i64 ~f/local/gate/queued, 0
+	%before = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %before, @slice.from(&addr(~f/sets[0]), 65),
+		@slice.from(&addr(~f/flags[0]), 65), ~f/journal/session)
 	~hash: [32 x i8]
-	%vote = &try(success) @finality.decode(~f/chain/config, ~f/sets[0]/set, %body, ~hash)
+	%vote = &try(success) @finality.decode(~f/chain/config, %session/context/set, %body, ~hash)
+	; Reconsider a prior ballot even after a failed or uncertain write.
+	&if icmp ult i64 %vote/vote/round, %session/round {
+		&try icmp eq i64 ~f/retained/dirty, 0
+		~f/retained/dirty = %vote/vote/round
+	}
+	&try @admission.vote(~f/chain, ~f/db, %before, %session/context, %body, ~f/journal/session/ballots)
 	; Out-of-order votes cannot move the estimate backwards.
-	&if icmp ugt i64 %vote/vote/round, ~f/observed[%vote/voter] {
-		~f/observed[%vote/voter] = %vote/vote/round
+	&if icmp ugt i64 %vote/vote/round, ~f/observed[~f/peers[%vote/voter]] {
+		~f/observed[~f/peers[%vote/voter]] = %vote/vote/round
 	}
 	&ret true
 }
@@ -391,24 +410,172 @@ define private i1 @vote.send(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %now) 
 	; The public profile has six independent delivery cursors.
 	&while icmp ult i64 ~i, 6 {
 		; Local votes have already been admitted before release.
-		&if icmp ne i64 ~i, ~f/voter { &try @send.peer(~f, ~s, ~i, ~f/queues[~i], %now) }
+		&if icmp ne i64 ~i, &(zext i8 ~f/position to i64) { &try @send.peer(~f, ~s, ~i, ~f/queues[~i], %now) }
 		~i = add i64 ~i, 1
 	}
 	&ret true
 }
 
-; Advance at most one local voting phase on a monotonic timer.
+; Discard all volatile state tied to the old electorate before another send.
+define private i1 @vote.handoff(&ref %Live ~f) {
+	~f/phase = 0
+	~f/inactive = true
+	~f/used = 0
+	~f/latestSize = 0
+	@deferred.reset(~f/hints, ~f/snapshot/context/set)
+	~f/retained = zeroinitializer
+	~f/retained/set = ~f/snapshot/context/set/id
+	~f/retained/current = ~f/snapshot/state/round
+	~f/retained/scanning = true
+	~f/observed = zeroinitializer
+	~f/queues = zeroinitializer
+	~f/prevote = 0
+	~f/precommit = 0
+	~f/attempted = 0
+	~f/local = zeroinitializer
+	@live.buffers(~f)
+	; The fixed test transport supports only permutations of its six known keys.
+	%set = ~f/snapshot/context/set
+	&try icmp ult i8 ~f/position, 6
+	&try icmp eq i64 ~f/sets[0]/set/keys/len, 6
+	; Remain inactive for an unsupported roster size.
+	&if icmp ne i64 %set/keys/len, 6 { &ret true }
+	~used: [6 x i1] = zeroinitializer
+	~i: i64 = 0
+	; Bind voter indices to pinned transport identities before restoring any phase.
+	&while icmp ult i64 ~i, 6 {
+		~peer: i64 = 0
+		; Only a matching key identifies a signer.
+		&while icmp ult i64 ~peer, 6 {
+			; The genesis key identifies a fixed public endpoint.
+			&if @str.equal(%set/keys/data[~i]/bytes, ~f/sets[0]/set/keys/data[~peer]/bytes) { &break }
+			~peer = add i64 ~peer, 1
+		}
+		; Missing or ambiguous identities disable signing and retransmission.
+		&if icmp eq i64 ~peer, 6 { &ret true }
+		; Two positions cannot share a transport identity.
+		&if ~used[~peer] { &ret true }
+		~used[~peer] = true
+		~f/peers[~i] = ~peer
+		; Resolve this owner independently of its old voting position.
+		&if icmp eq i64 ~peer, &(zext i8 ~f/position to i64) { ~f/voter = ~i }
+		~i = add i64 ~i, 1
+	}
+	~f/first = &try(success) @node.now()
+	~f/stamp = ~f/first
+	~f/inactive = false
+	~f/phase = 1
+	&ret true
+}
+
+; Apply only a full, safe decision under the exact authenticated electorate.
+define private i1 @vote.delayed(&ref %Live ~f, i64 %round) {
+	%input = &try(success) @vote.inputs(~f)
+	~space: %DecisionSpace
+	~space/journal = ~f/journal
+	~space/signer = ~f/sign
+
+	%result = &try(success) @delayed.apply(~f/chain, ~f/db, %input, ~f/retained/set, %round,
+		~space, @slice.from(&addr(~f/packetBytes[0]), 4096))
+	; An incomplete round leaves the cursor and phase untouched.
+	&if icmp eq i8 %result, 0 { &ret true }
+	&try @live.refresh(~f)
+
+	; The previous authority's proof cannot be advertised by the new electorate.
+	&if icmp eq i8 %result, 2 { &ret @vote.handoff(~f) }
+	%updated = &try(success) @vote.inputs(~f)
+	&ret @vote.recover.proof(~f, %updated)
+}
+
+; The owner calls once after at most one network delivery and before local signing.
+define i1 @vote.recheck(&ref %Live ~f) {
+	; No callbacks may interleave this serialized service turn.
+	&try !~f/local/gate/waiting
+	&try !~f/local/recorded
+	&try icmp eq i64 ~f/local/gate/queued, 0
+	&try !~f/retained/uncertain
+	; An unsupported authority cannot sign or issue evidence.
+	&if ~f/inactive { &ret true }
+	%set = add i64 ~f/retained/set, 0
+
+	; One CE241 can complete an earlier proof even behind the frontier.
+	&if icmp ne i64 ~f/retained/dirty, 0 {
+		&try @vote.delayed(~f, ~f/retained/dirty)
+		; A handoff replaced all previous state.
+		&if icmp ne i64 ~f/retained/set, %set { &ret true }
+		~f/retained/dirty = 0
+	}
+	; One ordinary Next can expose its predecessor before this turn.
+	&if icmp ne i64 ~f/retained/previous, 0 {
+		&try @vote.delayed(~f, ~f/retained/previous)
+		; Stop on authority replacement.
+		&if icmp ne i64 ~f/retained/set, %set { &ret true }
+		~f/retained/previous = 0
+	}
+	~n: i64 = 0
+	; Future manifests count toward the bound, never stop at a numeric gap.
+	&while and i1 ~f/retained/scanning, &(icmp ult i64 ~n, 2) {
+		~n = add i64 ~n, 1
+
+		; Each slot independently loads the current selector after any admission.
+		%input = &try(success) @vote.inputs(~f)
+		~space: %DecisionSpace
+		~space/journal = ~f/journal
+		~space/signer = ~f/sign
+		%result = &try(success) @forward.visit(~f/chain, ~f/db, %input, ~f/retained/pass,
+			~space, @slice.from(&addr(~f/packetBytes[0]), 4096))
+		; A stale decision cannot release signing.
+		&if icmp eq i8 %result, &ForwardStatus::Stale { &ret false }
+		; A jump can expose previously visited future rounds.
+		%extended = icmp eq i8 %result, &ForwardStatus::Extended
+		&if or i1 %extended, &(icmp eq i8 %result, &ForwardStatus::Covered) {
+			~f/retained/scanning = %extended
+			~f/retained/pass = zeroinitializer
+			&ret true
+		}
+
+		; Stop the old pass immediately on a new authority.
+		&if icmp eq i8 %result, &ForwardStatus::Handoff {
+			&try @live.refresh(~f)
+			&ret @vote.handoff(~f)
+		}
+		; Reload both heads before any later slot sees the commit.
+		&if icmp eq i8 %result, &ForwardStatus::Committed {
+			&try @live.refresh(~f)
+			%updated = &try(success) @vote.inputs(~f)
+			&try @vote.recover.proof(~f, %updated)
+		}
+	}
+	&ret true
+}
+
+; Authorize only ordinary signer checks after all pending work.
+define i1 @vote.ready(&const %Live ~f) {
+	&try !~f/inactive
+	&try !~f/retained/scanning
+	&try !~f/retained/uncertain
+	&try icmp eq i64 ~f/retained/dirty, 0
+	&try icmp eq i64 ~f/retained/previous, 0
+	&try !~f/local/gate/waiting
+	&try !~f/local/recorded
+	&ret icmp eq i64 ~f/local/gate/queued, 0
+}
+
+; Tick with refreshed driver indexes.
 define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %EvidenceSession ~s, i64 %now) {
-	; The bare genesis has no descendant to finalize.
+	; Keep both existing genesis and disabled-signer gates.
 	&if icmp eq i64 ~chain/count, 1 { &ret true }
+	; An inactive signer also has no outbound votes.
+	&if ~f/inactive { &ret true }
 	&try @vote.send(~f, ~s, %now)
+	; Never sign from stale work.
+	&if !@vote.ready(~f) { &ret true }
 	; A regressed sample must not set the reservation clock or next deadline.
 	&if icmp ult i64 %now, ~f/first { &ret true }
-	; Keep sending queued evidence between decision ticks.
+	; Preserve ordinary voting cadence.
 	&if icmp ult i64 %now, ~f/tick { &ret true }
 	~f/tick = add i64 %now, 100
 	~f/stamp = %now
-	; The cursor must have been durably initialized before the first block.
 	&try icmp ne i8 ~f/phase, 0
 	; Drive prevote and precommit through the same reservation gate.
 	&if icmp ule i8 ~f/phase, 2 {
@@ -442,6 +609,8 @@ define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %Evide
 			%base = &try(success) @vote.inputs(~f)
 			; A completed split can advance the cursor without a new anchor.
 			&if @decision.next(~chain, ~f/db, %base, ~steps, ~space) {
+				~f/retained/previous = ~f/retained/current
+				~f/retained/current = add i64 ~f/retained/current, 1
 				~f/phase = 1
 				~f/first = %now
 			}
@@ -450,12 +619,16 @@ define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %Evide
 		&try @vote.proof(~f)
 		&try @decision.apply(~chain, ~f/db, %inputs, ~steps, ~wire, false, ~space)
 		&try @live.refresh(~f)
+		; A changed electorate starts its own voting sequence.
+		&if icmp ne i64 ~f/retained/set, ~f/snapshot/context/set/id { &ret @vote.handoff(~f) }
 		~f/phase = 4
 		&ret true
 	}
 	%fresh = &try(success) @vote.inputs(~f)
 	; Advance only after both local steps and the safety check succeed.
 	&if @decision.next(~chain, ~f/db, %fresh, ~steps, ~space) {
+		~f/retained/previous = ~f/retained/current
+		~f/retained/current = add i64 ~f/retained/current, 1
 		~f/phase = 1
 		~f/first = %now
 
@@ -515,6 +688,8 @@ define private i1 @vote.recover.proof(&ref %Live ~f, %FinalityInputs %input) {
 	~f/latestSize = 0
 	; No earlier round can advance a peer from genesis.
 	&if icmp eq i64 ~f/chain/finalized, 0 { &ret true }
+	; Full replay already checked the outgoing set. Never re-advertise its handoff.
+	&if ~f/flags[~f/chain/finalized] { &ret true }
 	~item = &try(success) @progress.current(~f/chain/config, ~f/db, %input/heads, ~f/journal/session/progress)
 	~free = ~f/journal/alternate
 	~used = ~f/journal/session/progress/row
@@ -558,12 +733,13 @@ define private i1 @vote.recover.proof(&ref %Live ~f, %FinalityInputs %input) {
 define i1 @vote.restore(&ref %Live ~f, &ref %Chain ~chain) {
 	&try @live.refresh(~f)
 	~chain/finalized = ~f/chain/finalized
+
 	%input = &try(success) @vote.inputs(~f)
 	&try @finality.replay(~chain, ~f/db, %input/heads, %input/history, %input/changes, ~f/journal)
+	&try @vote.handoff(~f)
+	; An unsupported roster cannot restore signing or gossip.
+	&if ~f/inactive { &ret true }
 	&try @vote.recover.proof(~f, %input)
-	~f/first = &try(success) @node.now()
-	~f/stamp = ~f/first
-	~f/phase = 1
 	; Rebuild this round last so both phase descriptors refer to this cursor.
 	%round = ~f/snapshot/state/round
 	%session = &try(success) @session.open(~chain, ~f/db, %input/heads, %input/history, %input/changes, ~f/journal/session)
@@ -588,6 +764,10 @@ define i1 @vote.restore(&ref %Live ~f, &ref %Chain ~chain) {
 
 ; Apply only a later complete round and preserve all verified statements.
 define i1 @vote.jump(&ref %Live ~f, &const %Chain ~chain, %Bytes %wire) {
+	&try !~f/inactive
+	&try !~f/local/gate/waiting
+	&try !~f/local/recorded
+	&try icmp eq i64 ~f/local/gate/queued, 0
 	&try @live.refresh(~f)
 	%context = ~f/snapshot/context
 	%proof = &try(success) @proof.catchup(~chain, %context, %wire, ~f/journal/proof)
@@ -598,8 +778,25 @@ define i1 @vote.jump(&ref %Live ~f, &const %Chain ~chain, %Bytes %wire) {
 	~space/journal = ~f/journal
 	~space/signer = ~f/sign
 	~local: %LocalSteps = zeroinitializer
-	&try @decision.apply(~chain, ~f/db, %input, ~local, %wire, true, ~space)
+	; A refusal with a changed revision needs a fresh restore before signing.
+	~f/retained/uncertain = true
+	&if !@decision.apply(~chain, ~f/db, %input, ~local, %wire, true, ~space) {
+		%read = &try(success) @vote.inputs(~f)
+		~f/retained/uncertain = icmp ne i64 %read/heads/revision, %input/heads/revision
+		&ret false
+	}
 	&try @live.refresh(~f)
+	; A jump can finalize the first replacement electorate.
+	&if icmp ne i64 %context/set/id, ~f/snapshot/context/set/id { &ret @vote.handoff(~f) }
+	%new = &try(success) @vote.inputs(~f)
+	&try @vote.recover.proof(~f, %new)
+	~f/retained/uncertain = false
+	~f/retained/current = ~f/snapshot/state/round
+	; A jump exposes skipped rounds without restarting an active frontier.
+	&if !~f/retained/scanning {
+		~f/retained/scanning = true
+		~f/retained/pass = zeroinitializer
+	}
 	~f/phase = 1
 	~f/first = &try(success) @node.now()
 	~f/stamp = ~f/first
