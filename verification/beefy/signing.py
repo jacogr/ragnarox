@@ -77,10 +77,17 @@ class Writer:
             require(self.response is not None, "missing external reply")
             reply = self.response
         index = 3 if cursor else 1
+        wire = (b"RXBI1" + digest(live.HEADERS[0]) + digest(live.HEADERS[index])
+                + live.ROOTS[index] + digest(b"RXBR1" + live.ROSTERS[index]) + MESSAGE
+                + struct.pack("<HH", 1, position) + signature)
         fields = views(key, MESSAGE, signature if reply is None else reply,
-                       digest(live.HEADERS[index]), live.ROOTS[index])
+                       digest(live.HEADERS[index]), live.ROOTS[index], wire)
         result = self.lib.rx_sign(self.v.obj, self.local, mode, cursor, position, fields, token, now)
         require(result == expected, f"{self.path.name} mode {mode} returned {result}, expected {expected}")
+        # A fresh publication must match the same recovered status and binding.
+        if mode == 2:
+            status = self.lib.rx_sign(self.v.obj, self.local, 3, cursor, position, fields, token, now)
+            require(status == expected, f"{self.path.name} publication returned {status}")
         # Contact the public provider exactly once per acquired request.
         if mode == 0 and result > 0:
             provider_key, self.response = external(identity)

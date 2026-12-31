@@ -3,7 +3,17 @@ Copyright (c) 2026 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# BEEFY posterior inputs
+# BEEFY commitments
+
+1. [Replay every finalized import](IMPORTS.md) and check its posterior below.
+2. [Reserve and recover external signatures](SIGNING.md) with the
+   [pinned verifier](../lib/crypto/bls/README.md).
+3. For optional aggregation, [authenticate enrollment](ENROLLMENT.md)
+   and [verify signer coverage](AGGREGATES.md).
+4. [Publish or receive evidence](EVIDENCE.md) using the reverified
+   local association.
+
+## Posterior inputs
 
 `@beefy.posterior` decodes one accepted non-genesis block. Its caller must
 independently establish membership in the reverified finalized segment

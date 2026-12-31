@@ -1,0 +1,115 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Transport-independent local packets. The caller supplies the authorized
+; finalized posterior. Only its 41-byte protocol message is signed.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.le16, @reader.empty }
+&import <lib:writer> { @writer.from, @writer.le16 }
+&import <rx-types:config> { @config.validators }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-crypto:bls> { @bls.verify }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-beefy:enrollment> { @beefy.roster }
+&import <rx-beefy:aggregate> { %GroupContext, %GroupSpace, @beefy.group }
+
+%BeefyEvidence = &struct { aggregate: i1, positions: %Slice(&const i16), signature: %Bytes }
+
+; Local metadata is checked against the selected import in both directions.
+define private i1 @evidence.context(%GroupContext %ctx, &const %BeefyPosterior ~block, &ref [32 x i8] ~roster) {
+	&try icmp eq i64 %ctx/genesis/len, 32
+	&try icmp eq i64 ~block/target/hash/len, 32
+	&try icmp eq i64 ~block/target/root/len, 32
+	&try @config.validators(%ctx/config, ~block/validators/len)
+	&try icmp ule i64 ~block/validators/len, 1023
+	&ret @beefy.roster(~block/validators, ~roster)
+}
+
+; Individual verification has no enrollment requirement. An aggregate
+; always requires the complete configured proof check for this import.
+define private i1 @evidence.check(%GroupContext %ctx, &const %BeefyPosterior ~block,
+		%BeefyEvidence %item, %GroupSpace %space) {
+	; Never infer a different proof kind from a malformed signature.
+	&if %item/aggregate {
+		&ret @beefy.group(%ctx, ~block, %item/positions, %item/signature, %space)
+	}
+	&try icmp eq i64 %item/positions/len, 1
+	%slot = zext i16 %item/positions/data[0] to i64
+	&try icmp ult i64 %slot, ~block/validators/len
+	%message = @slice.from<&const i8>(&addr(~block/message[0]), 41)
+	&ret @bls.verify(~block/validators/data[%slot]/bls/bytes, %message, %item/signature)
+}
+
+; Publish complete verified bytes only after checking destination capacity.
+define i1 @beefy.publish(%GroupContext %ctx, &const %BeefyPosterior ~block,
+		%BeefyEvidence %item, %GroupSpace %space, %Slice(i8) %dst, &ref %Bytes ~wire) {
+	~roster: [32 x i8]
+	&try @evidence.context(%ctx, ~block, ~roster)
+	&try @evidence.check(%ctx, ~block, %item, %space)
+	%n = %item/positions/len
+	%bytes = add i64 &(add i64 176, &(mul i64 %n, 2)), %item/signature/len
+	&try icmp uge i64 %dst/len, %bytes
+	~w = @writer.from(%dst)
+	~magic: %Bytes = &s"RXBI1"
+	; Use a separate discriminator even for an aggregate of one.
+	&if %item/aggregate { ~magic = &s"RXBG1" }
+	&try @bytes.write.fixed(~w, 5, ~magic)
+	&try @bytes.write.fixed(~w, 32, %ctx/genesis)
+	&try @bytes.write.fixed(~w, 32, ~block/target/hash)
+	&try @bytes.write.fixed(~w, 32, ~block/target/root)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~roster[0]), 32)))
+	&try @bytes.write.fixed(~w, 41, &(@slice.from<&const i8>(&addr(~block/message[0]), 41)))
+	&try @writer.le16(~w, &(trunc i64 %n to i16))
+	~i: i64 = 0
+	; Signature verification already required canonical position order.
+	&while icmp ult i64 ~i, %n {
+		&try @writer.le16(~w, %item/positions/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&try @bytes.write.fixed(~w, %item/signature/len, %item/signature)
+	~wire = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret true
+}
+
+; Match the complete local association before exposing verified positions.
+; On success borrow signature bytes from wire and positions from scratch.
+define i1 @beefy.receive(%GroupContext %ctx, &const %BeefyPosterior ~block, %Bytes %wire,
+		%GroupSpace %space, %Slice(i16) %slots, &ref %BeefyEvidence ~result) {
+	~roster: [32 x i8]
+	&try @evidence.context(%ctx, ~block, ~roster)
+	~r = @reader.from(%wire)
+	%magic = &try(success) @reader.take(~r, 5)
+	~item: %BeefyEvidence
+	~item/aggregate = @str.equal(%magic, &s"RXBG1")
+	&try or i1 ~item/aggregate, &(@str.equal(%magic, &s"RXBI1"))
+	%genesis = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%genesis, %ctx/genesis)
+	%hash = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%hash, ~block/target/hash)
+	%root = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%root, ~block/target/root)
+	%set = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%set, &(@slice.from<&const i8>(&addr(~roster[0]), 32)))
+	%message = &try(success) @reader.take(~r, 41)
+	&try @str.equal(%message, &(@slice.from<&const i8>(&addr(~block/message[0]), 41)))
+	%count = &try(success) @reader.le16(~r)
+	%n = zext i16 %count to i64
+	&try icmp ule i64 %n, ~block/validators/len
+	&try icmp ule i64 %n, %slots/len
+	~i: i64 = 0
+	; Keep decoded positions private until complete validation succeeds.
+	&while icmp ult i64 ~i, %n {
+		%position = &try(success) @reader.le16(~r)
+		%slots/data[~i] = %position
+		~i = add i64 ~i, 1
+	}
+	~item/positions = @slice.from<&const i16>(%slots/data, %n)
+	%size = select i1 ~item/aggregate, i64 48, i64 112
+	%sig = &try(success) @reader.take(~r, %size)
+	&try @reader.empty(~r)
+	~item/signature = %sig
+	&try @evidence.check(%ctx, ~block, ~item, %space)
+	~result = ~item
+	&ret true
+}
