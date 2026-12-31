@@ -242,3 +242,48 @@ These counts exclude separate value bytes, indexes, allocation metadata,
 retirement records, durable publication and compaction. The model assumes
 groups can move freely. A layout decision also needs measured read costs,
 write traffic and reclamation with pinned versions.
+
+## SQLite checkpoint comparison
+
+Run this offline benchmark with the same local vectors. Each invocation
+creates a fresh temporary database under `build/` and removes it on exit.
+Allow space for the full-map arm (about 900 MB plus transient files).
+
+```sh
+make setup
+make storage-sqlite
+python3 -B verification/storage/test_checkpoint.py
+python3 -B verification/storage/checkpoint.py build/vectors --stride 1
+python3 -B verification/storage/checkpoint.py build/vectors --stride 8
+python3 -B verification/storage/checkpoint.py build/vectors --stride 32
+python3 -B verification/storage/checkpoint.py build/vectors --stride 128
+```
+
+The first posterior in each family is a complete map. Thereafter every
+Nth posterior is complete for stride N. Other records use the baseline
+change payload. Each record has an eight-byte ordinal key. The pinned
+native SQLite adapter opens, commits one record and closes for each step.
+The workload omits block bodies, fork indexes, signing records, trie pages
+and pruning. It does not measure the complete RXB1 admission path.
+
+The host Python SQLite reader reopens the file read-only and checks each
+payload digest before timed reads. This warms caches. In a fixed shuffled
+order, it reconstructs all 1,000 targets independently and checks each
+root against the pinned fixture using the native -O3 trie. There is no
+cold-cache control. Record the reported reader version and platform when
+comparing runs. Repeat in different orders to check timing variability.
+
+| Output | Interpretation |
+| --- | --- |
+| `payload_bytes`, `file_bytes` | Logical payload sum and closed file length |
+| `process_write_bytes` | Process-attributed writes during the store phase, including fixture processing, or null if unavailable |
+| `replayed_deltas`, `payload_bytes_read` | Total changes replayed and bytes fetched during shuffled reads |
+| `commit_ns` | Median and p95 for open, transaction and close, excluding payload construction |
+| `read_ns`, `read_with_root_ns` | Median and p95 for fetch and Python reconstruction, then inclusive of native root verification |
+| `peak_rss_native_units` | Whole Python process high-water mark including fixture parsing and native libraries, in bytes on Darwin or KiB on Linux |
+
+Process write counters use Darwin `proc_pid_rusage` or Linux
+`/proc/self/io`. They measure OS accounting, which can include journal and
+metadata traffic and varies by filesystem. They cannot establish SSD
+media writes. Compare repeated measurements on the same host before
+choosing candidate intervals for a fork-aware backend.

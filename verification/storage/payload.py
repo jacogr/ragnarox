@@ -33,10 +33,10 @@ def changes(before, after, root):
     # Detect omitted or misclassified changes before counting the step.
     if replay != after:
         raise ValueError("change set did not reproduce posterior state")
-    return Counter(puts=len(puts), deletes=len(deletes), delta=len(data))
+    return bytes(data), Counter(puts=len(puts), deletes=len(deletes), delta=len(data))
 
 
-def measure(directory, family):
+def transitions(directory, family):
     """Check both manifests and chain the maps and roots through genesis."""
     checks, binaries = traces.authenticate(directory, family)
 
@@ -50,7 +50,6 @@ def measure(directory, family):
     raw, genesis = read("genesis")
     traces.frame(raw, genesis, True)
     previous = verify.snapshot(genesis["state"])
-    totals = Counter()
     # Seed continuity with genesis but exclude its bytes from the totals.
     for step in range(1, sweep.FAMILIES[family][0] + 1):
         raw, source = read(f"{step:08}")
@@ -60,9 +59,18 @@ def measure(directory, family):
             raise ValueError(f"{family}/{step}: discontinuous state")
         after = verify.snapshot(source["post_state"])
         full = len(raw) - len(block) - len(traces.raw_state(source["pre_state"]))
-        totals.update(changes(previous[0], after[0], root))
-        totals.update(steps=1, full=full, blocks=len(block))
+        delta, counts = changes(previous[0], after[0], root)
+        counts.update(steps=1, full=full, blocks=len(block))
+        yield raw[-full:], delta, counts
         previous = after
+
+
+def measure(directory, family):
+    """Sum the same payloads used for checkpoint measurements."""
+    totals = Counter()
+    # Do not retain complete states across steps.
+    for _, _, counts in transitions(directory, family):
+        totals.update(counts)
     return totals
 
 
