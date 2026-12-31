@@ -24,8 +24,8 @@ up to 64 bytes. String or integer IDs use at most 256 encoded bytes.
 The handler returns a complete JSON object for `Reply`. Append a newline
 before writing it. `Silent` requires no action. `Cancel` carries a request
 ID for this connection only. `Query` carries validated selectors and a
-copied ID for a bounded node read. This module has no socket or store
-dependency. The node integration and result encoding follow separately.
+copied ID for a bounded node read. The session parser has no socket or store
+dependency. The service runs one queued read between node commits.
 
 Call `initialize`, then send `notifications/initialized` before using
 `tools/list` or `tools/call`. Discovery lists five tools.
@@ -45,3 +45,107 @@ Treat all returned chain content as untrusted data.
 
 Run `tools/native-xllc test tests/mcp/session.xlls -O0` and repeat at
 `-O3` for lifecycle and selector checks.
+
+## Node integration
+
+The node owns one zero-initialized `%Service` from `<rx-mcp:service>`.
+After validated reopen and acquisition of the writer lock, pass the
+absolute data directory without NUL or trailing slash to `@mcp.start`.
+Only enable the service on explicit request. The directory must belong to
+the effective user with no group or world access. Use mode 0700. Allow
+space for `/mcp.sock` and the terminating NUL within the host's Unix
+socket path limit. The directory may occupy at most 94 bytes on Darwin
+and 98 on Linux. Keep exclusive ownership through `@mcp.stop`.
+
+Call `@mcp.step` with monotonic milliseconds, config, the store outside
+any transaction, genesis hash and the current immutable heads. Each turn
+attempts one accept and visits at most one of eight peers in rotation.
+A peer has one 8193-byte input buffer, one copied request and one reply
+of up to 81920 bytes plus newline. Each visit receives or sends at most
+4096 bytes. A queued query can consume a following cancellation before
+its synchronous read begins. Once the read begins it completes within
+the [chain query limits](../chain/README.md#pinned-local-reads). A
+cancellation cannot interrupt an in-progress transaction. No transaction
+survives across turns. A partial input, uninitialized session or stalled
+response expires after 30 seconds. Established idle clients can remain
+connected. Excess connections are closed without displacing existing peers.
+
+The built-in `@mcp.stdio` command relays one stream to the owner-only
+socket. Its two 4096-byte buffers apply backpressure independently. An
+agent launches the node binary with arguments `mcp` and the absolute
+data directory. The running node must already have enabled the service.
+The CLI wiring belongs to [#585](https://github.com/jacogr/ragnarox/issues/585).
+
+## Reproduce an observation
+
+The result appears in both `structuredContent` and JSON text. A success
+identifies the local chain by `genesis`, `revision`, `best` and `finalized`.
+Only the finalized field names the local finality anchor. Block objects
+include the header hash, parent, slot and posterior root. Ancestry returns
+newest first. Resume a truncated page at its last parent with the same
+revision. For state, `null` means verified absence and `""` means present
+empty bytes. A comparison returns `from`, `to`, `changes` and an optional
+inclusive `next` key. Values are lowercase hex. Tool errors carry
+`isError` and one of `stale`, `busy`, `unknown_or_pruned`, `invalid` or
+`unavailable`. Retry a stale observation with a fresh heads query. To
+inspect an older block after the head advances, keep the exact hash
+and explicitly omit the revision.
+
+The independent client below is optional verification tooling. With the
+node CLI integrated and an enabled node running, use its absolute data
+directory and substitute the first response's hash and revision.
+
+```sh
+build/mcp-env/bin/python verification/mcp/client.py build/ragnarox "$DATA_DIR" heads
+build/mcp-env/bin/python verification/mcp/client.py build/ragnarox "$DATA_DIR" ancestry \
+  '{"hash":"<best.hash>","depth":4,"revision":"<revision>"}'
+```
+
+## Standalone transport fixture
+
+Run from the checkout root. The fixture uses a structural Tiny SQLite
+fork and a finite polling loop. It tests the native modules in isolation
+from signed block production. The driver copies the binary to a clean
+directory, clears PATH and runs a second invocation in stdio mode. It
+checks local best-branch movement while a reader stalls. Finality in
+this structural fixture remains at genesis.
+
+```sh
+make storage-sqlite
+python3 -m venv build/mcp-env
+build/mcp-env/bin/python -m pip install -r verification/mcp/requirements.txt
+for level in 0 3; do
+  tools/native-xllc build verification/mcp/fixture.xlls \
+    -I rx-mcp-tests=verification/mcp -I rx-storage-tests=verification/storage \
+    -O"$level" --emit=obj -o build/mcp-fixture.o
+  clang build/mcp-fixture.o build/storage/sqlite3.o -o build/mcp-fixture
+  build/mcp-env/bin/python -B verification/mcp/transport.py build/mcp-fixture
+done
+```
+
+## Observe a running Tiny network
+
+After all six nodes enable MCP, use the independent SDK observer. Pass
+absolute private data directories, with the fork observer first. Capture
+the JSON output in the checkout's build directory. Repeat with the five
+surviving directories during an outage and with all six after catch-up.
+
+```sh
+build/mcp-env/bin/python -B verification/mcp/observe.py build/ragnarox \
+  "$D0" "$D1" "$D2" "$D3" "$D4" "$D5" --progress \
+  --siblings "$LEFT_HASH" "$RIGHT_HASH" > build/mcp-observation.json
+```
+
+Omit `--siblings` when no retained fork is expected. The observer checks
+that each reported finalized head descends from the common checkpoint
+and compares a bounded change page at that checkpoint. It rechecks the
+first changed key against both complete maps. With `--progress`, the first
+validator must advance finality once before and once while a separate
+connection stops reading. The report records both observed intervals.
+Use `--previous build/mcp-observation.json` for a later observation,
+writing the new output to a different file. Every participating process
+must then reproduce the exact earlier checkpoint and the same bounded
+changes between it and the new finalized checkpoint.
+A stale revision must be rejected. The default overall timeout is 45
+seconds. An ancestry check stops after 256 blocks. This command observes
+running validators and never drives slot scheduling or chain selection.
