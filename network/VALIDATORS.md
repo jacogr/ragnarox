@@ -267,6 +267,13 @@ This collection alone establishes neither custody nor availability.
 
 ## CE 145 judgment publication
 
+For a Tiny listener, use `@network.session.audit` with kind 145 and a
+nonempty encoded publication of at most 2048 bytes. Admit it before
+accepting the event. The sender receives its retained publication with an
+empty response only after the remote FIN. Release that receipt separately.
+If the lane closes without a receipt, retry the same journaled statement.
+Use the separate local evidence profile for the CE 240 announcement.
+
 The single [judgment message](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L787-L828)
 contains concatenated rows without a batch prefix. Bound the local
 batch to 1,023 rows of at most 306 bytes each. A positive row uses 103
