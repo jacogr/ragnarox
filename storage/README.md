@@ -200,3 +200,36 @@ depth, reserve one link per returned header. The ancestry starts at
 the selected block and stops at genesis or the requested depth. The
 selected posterior map is the next transition's prior. All views remain
 valid after close until their caller buffers are reused.
+
+## Selection and recovery
+
+[Heads](heads.xlls) reads the best and finalized targets together.
+Supply a `%HeadsSpace` with two disjoint link buffers, each sized for
+the largest retained header plus 96 bytes. Returned headers, roots and
+hashes borrow that workspace. Keep it separate from selection scratch.
+
+Use [recovery](recovery.xlls) to enumerate all retained identities.
+Begin at index zero with the revision from `@storage.heads`. Verify
+genesis against the configured anchor. Read exactly the first result's
+`count` entries at the same revision. Each target borrows the supplied
+`%HistorySpace`, which needs a single link buffer. Read each block with
+`@storage.snapshot` and preserve its required fields before reusing the
+buffers. Rebuild accepted history in insertion order, including siblings
+outside the selected chain. A failed lookup is an error. On a concurrent
+change, restart recovery from fresh heads.
+
+Run chain selection and verify any finality evidence independently.
+Pass the original heads and a copy with the proposed targets and
+eligibility to `@storage.select`. Keep the original revision in both
+arguments and use separate scratch. The transaction compares both
+complete original identities, eligibility and revision. It checks
+that finality only advances and the best descends from the new
+finalized block. A successful selection advances the revision even
+if the targets are unchanged. Re-read before any later decision.
+
+On a conflict or no eligible candidate, set eligibility false and
+supply the existing finalized target for both fields. The best field
+is then only a placeholder. Never authorize a proposal while eligibility
+is false, including after a crash between import and selection.
+Immediately after a new import the old best may still be visible with
+eligibility false. Its identity carries no authority until selection.

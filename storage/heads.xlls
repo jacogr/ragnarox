@@ -1,0 +1,107 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Store a separately validated chain choice against a precise prior revision.
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config }
+&import <rx-chain:history> { %ChainTarget }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read, @catalog.write }
+&import <rx-storage:link> { @link.read }
+
+%Heads = &struct { best: %ChainTarget, finalized: %ChainTarget, eligible: i1, revision: i64 }
+%HeadsSpace = &struct { catalog: %CatalogBytes, best: %Slice(i8), finalized: %Slice(i8) }
+
+; Resolve both identities from the same transactional catalog.
+define i1 @heads.read(%Config %cfg, &const %Store ~s, &ref %HeadsSpace ~space, &ref %Catalog ~m, &ref %Heads ~out) {
+	&try @catalog.read(%cfg, ~s, ~space/catalog, ~m)
+	&try icmp ne i64 ~m/count, 0
+	%best = &try(success) @link.read(%cfg, ~s, ~m/best, ~space/best)
+	%final = &try(success) @link.read(%cfg, ~s, ~m/finalized, ~space/finalized)
+	~out/best = %best/target
+	~out/finalized = %final/target
+	~out/eligible = ~m/eligible
+	~out/revision = ~m/revision
+	&ret true
+}
+
+; All returned targets live in caller-owned buffers.
+define ?%Heads @storage.heads(%Config %cfg, &const %Store ~s, &ref %HeadsSpace ~space) {
+	; Both targets must share a stable snapshot.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~m: %Catalog
+	~out: %Heads
+	%ok = @heads.read(%cfg, ~s, ~space, ~m, ~out)
+	; Roll back on either missing link.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
+
+; Compare the posterior commitment as well as the entire signed identity.
+define private i1 @heads.equal(%ChainTarget %a, %ChainTarget %b) {
+	&try @str.equal(%a/hash, %b/hash)
+	&try @str.equal(%a/root, %b/root)
+	&ret @str.equal(%a/header, %b/header)
+}
+
+; Compare every decision input, including a return to the same parent.
+define i1 @heads.match(%Heads %live, %Heads %expected) {
+	&try icmp eq i64 %live/revision, %expected/revision
+	&try icmp eq i1 %live/eligible, %expected/eligible
+	&try @heads.equal(%live/best, %expected/best)
+	&ret @heads.equal(%live/finalized, %expected/finalized)
+}
+
+; Alternate link buffers so parent references remain valid across each read.
+define private i1 @heads.descends(%Config %cfg, &const %Store ~s, %ChainTarget %from, %ChainTarget %to, %Catalog %m, &ref %HeadsSpace ~space) {
+	~current = &try(success) @link.read(%cfg, ~s, %to/hash, ~space/best)
+	&try @heads.equal(~current/target, %to)
+	~next = ~space/finalized
+	~used = ~space/best
+	~n = %m/count
+	; Refuse a missing parent, regression or walk beyond the retained history.
+	&while icmp ne i64 ~n, 0 {
+		; Equality permits finality to stay unchanged.
+		&if @str.equal(~current/target/hash, %from/hash) { &ret @heads.equal(~current/target, %from) }
+		&try !@str.equal(~current/target/hash, %m/genesis)
+		%parent = &try(success) @link.read(%cfg, ~s, ~current/parent, ~next)
+		&try icmp ult i32 %parent/slot, ~current/slot
+		&try @str.equal(%parent/target/root, ~current/prior)
+		~current = %parent
+		%swap = ~used
+		~used = ~next
+		~next = %swap
+		~n = sub i64 ~n, 1
+	}
+	&ret false
+}
+
+; A ban or contradiction leaves no eligible best and preserves finality.
+define private i1 @heads.apply(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen, &ref %HeadsSpace ~space) {
+	~m: %Catalog
+	~live: %Heads
+	&try @heads.read(%cfg, ~s, ~space, ~m, ~live)
+	&try @heads.match(~live, %expected)
+	&try icmp eq i64 %chosen/revision, %expected/revision
+	; The finalized anchor is a placeholder only while authoring is disabled.
+	&if !%chosen/eligible {
+		&try @heads.equal(%expected/finalized, %chosen/finalized)
+		&try @heads.equal(%chosen/best, %chosen/finalized)
+	; A verified advance must stay on the selected branch.
+	} &else {
+		&try @heads.descends(%cfg, ~s, %expected/finalized, %chosen/finalized, ~m, ~space)
+		&try @heads.descends(%cfg, ~s, %chosen/finalized, %chosen/best, ~m, ~space)
+	}
+	~m/best = %chosen/best/hash
+	~m/finalized = %chosen/finalized/hash
+	~m/eligible = %chosen/eligible
+	&ret @catalog.write(%cfg, ~s, ~m)
+}
+
+; The caller verifies selection and finality evidence before this comparison.
+define i1 @storage.select(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen, &ref %HeadsSpace ~space) {
+	&try @store.begin(~s, true)
+	%ok = @heads.apply(%cfg, ~s, %expected, %chosen, ~space)
+	&ret @store.finish(~s, %ok)
+}
