@@ -76,3 +76,51 @@ define ?%RestoreStatus @retained.restore(&const %Chain ~chain, &const %Store ~s,
 	}
 	&ret &RestoreStatus::Visited
 }
+
+; A forward pass fixes eligibility at its first authenticated round. Its
+; raw key frontier can survive unrelated revisions in the same store.
+%ForwardPass = &struct { set: i64, ceiling: i64, after: i64 }
+%ForwardStatus = &enum i8 { Covered, Visited, Committed, Handoff, Stale, Extended }
+
+; Visit one manifest after replay and signer drain. The writer serializes
+; the entire call and rechecks changes behind the frontier before signing.
+define ?%ForwardStatus @forward.visit(&const %Chain ~chain, &const %Store ~s, %FinalityInputs %input,
+		&ref %ForwardPass ~pass, &ref %DecisionSpace ~space, %Slice(i8) %packet) {
+	%live = &try @storage.heads(~chain/config, ~s, ~space/journal/session/progress/heads)
+	; Only discovery order survives a revision change. Decisions need fresh heads.
+	&if icmp ne i64 %live/revision, %input/heads/revision { &ret &ForwardStatus::Stale }
+	%session = &try @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal/session)
+	~next = ~pass
+	; Start at the set prefix and capture the exclusive numeric ceiling.
+	&if icmp eq i64 ~next/ceiling, 0 {
+		; An uninitialized cursor cannot skip records.
+		&if icmp ne i64 &(or i64 ~next/set, ~next/after), 0 { &ret(none) }
+		~next/set = %session/context/set/id
+		~next/ceiling = %session/round
+	}
+	; Never resume a pass across an electorate replacement.
+	&if icmp ne i64 ~next/set, %session/context/set/id { &ret &ForwardStatus::Stale }
+	; A live same-set cursor can only advance.
+	&if icmp ult i64 %session/round, ~next/ceiling { &ret(none) }
+	%round = &try @retained.seek(~s, ~next/set, ~next/after)
+	; Only raw range exhaustion establishes initial coverage.
+	&if icmp eq i64 %round, 0 {
+		~pass = ~next
+		; Previously visited future rounds may have become eligible.
+		&if icmp ugt i64 %session/round, ~next/ceiling { &ret &ForwardStatus::Extended }
+		&ret &ForwardStatus::Covered
+	}
+	~next/after = %round
+	; A future round can precede an earlier one in little-endian key order.
+	&if icmp uge i64 %round, ~next/ceiling {
+		~pass = ~next
+		&ret &ForwardStatus::Visited
+	}
+	%result = &try @delayed.apply(~chain, ~s, %input, ~next/set, %round, ~space, %packet)
+	~pass = ~next
+	; Either commit ends the current decision snapshot.
+	&if icmp eq i8 %result, 2 { &ret &ForwardStatus::Handoff }
+	; Reload both heads before visiting another manifest.
+	&if icmp eq i8 %result, 1 { &ret &ForwardStatus::Committed }
+	&ret &ForwardStatus::Visited
+}
