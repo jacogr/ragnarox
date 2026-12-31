@@ -149,7 +149,17 @@ async def replay(binary, directory, checkpoint, previous):
         return await changes(client, previous, checkpoint)
 
 
-async def observe(binary, directories, progress=False, sibling=None, previous=None):
+async def retained(binary, directory, genesis, target):
+    """Check one independently supplied archive identity without claiming finality."""
+    async with connect(binary, directory) as client:
+        page = await query(client, "ancestry", {"hash": target, "depth": 2})
+        assert page["genesis"] == genesis and page["blocks"][0]["hash"] == target
+        child, parent = page["blocks"]
+        assert child["parent"] == parent["hash"] and child["slot"] > parent["slot"]
+        return {"block": child, "parent": parent, "changes": await changes(client, parent, child)}
+
+
+async def observe(binary, directories, progress=False, sibling=None, previous=None, target=None):
     """Compare finalized identities before, during and after a stalled reader."""
     assert len(directories) in (5, 6)
     assert len({d.resolve() for d in directories}) == len(directories)
@@ -171,6 +181,12 @@ async def observe(binary, directories, progress=False, sibling=None, previous=No
     assert len({json.dumps(r.get("transition"), sort_keys=True) for r in records}) == 1
     result = {"checkpoint": checkpoint, "initial": initial, "stalledRequests": queued,
               "finality": timing, "observations": records}
+    # A stored sibling or signed archive item may be outside the chosen branch.
+    if target:
+        copies = await asyncio.gather(*(retained(binary, d, current[0]["genesis"], target)
+                                        for d in directories))
+        assert all(copy == copies[0] for copy in copies)
+        result["retained"] = copies[0]
     # A previous transcript binds the outage and rejoin observations together.
     if previous:
         assert previous["initial"][0]["genesis"] == current[0]["genesis"]
@@ -190,9 +206,10 @@ if __name__ == "__main__":
     parser.add_argument("directories", type=Path, nargs="+")
     parser.add_argument("--progress", action="store_true")
     parser.add_argument("--siblings", nargs=2)
+    parser.add_argument("--target", help="retained non-genesis header hash on every node")
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--timeout", type=float, default=45)
     args = parser.parse_args()
     prior = json.loads(args.previous.read_text()) if args.previous else None
-    task = observe(args.binary, args.directories, args.progress, args.siblings, prior)
+    task = observe(args.binary, args.directories, args.progress, args.siblings, prior, args.target)
     print(json.dumps(asyncio.run(asyncio.wait_for(task, args.timeout)), sort_keys=True))

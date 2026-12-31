@@ -136,7 +136,9 @@ build/mcp-env/bin/python -B verification/mcp/observe.py build/ragnarox \
   --siblings "$LEFT_HASH" "$RIGHT_HASH" > build/mcp-observation.json
 ```
 
-Omit `--siblings` when no retained fork is expected. The observer checks
+Omit `--siblings` when no retained fork is expected. Use `--target HASH`
+to compare a retained non-genesis block, its parent and a change page
+across all stores independently of fork choice. The observer checks
 that each reported finalized head descends from the common checkpoint
 and compares a bounded change page at that checkpoint. It rechecks the
 first changed key against both complete maps. With `--progress`, the first
