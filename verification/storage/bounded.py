@@ -16,6 +16,7 @@ from payload import verify
 
 def check(ok):
     """Stop on the first unexpected native result."""
+    # Fail on the first rejected operation.
     if not ok:
         raise ValueError("unexpected bounded reader result")
 
