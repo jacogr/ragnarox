@@ -36,6 +36,7 @@ class CompilerTests(unittest.TestCase):
     def test_machine_args(self):
         """Keep explicit sweeps and the historical default independent of project settings."""
         self.assertEqual(bench_compiler.machine_args([]), ["--no-config"])
+        # Expansion and code generation must agree for every sweep level.
         for isa in (*bench_compiler.LEVELS, bench.ARM_TARGET):
             self.assertEqual(bench_compiler.machine_args(bench_compiler.flags(isa)),
                              [f"--clang-arg=-march={isa}", "--clang-arg=-mtune=generic"])

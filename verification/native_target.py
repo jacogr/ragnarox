@@ -19,6 +19,7 @@ def native_isa(machine, system):
     # Mirror the two Linux groups while keeping Darwin defaults.
     if machine not in ("x86_64", "arm64", "aarch64"):
         raise ValueError(f"unsupported benchmark architecture {machine}")
+    # Only Linux has project machine groups for the benchmark to mirror.
     if system != "Linux":
         return None
     return X86_TARGET if machine == "x86_64" else ARM_TARGET
@@ -44,7 +45,7 @@ def rust_flags(target):
 def targets(machine, system=None):
     """Return Clang and Rust options for the ordinary native benchmarks."""
     isa = native_isa(machine, system or platform.system())
-    # No extra machine options on Darwin ARM64.
+    # Both Darwin architectures retain their compiler defaults.
     if not isa:
         return [], []
     return ["-march=" + isa, "-mtune=generic"], rust_flags(target_info(isa))
