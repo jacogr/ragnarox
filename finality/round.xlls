@@ -1,0 +1,250 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; GRANDPA section 3.1 with the strict observed threshold and common
+; ancestor rule of finality-grandpa 409034d, round.rs.
+&import <lib:slice> { %Slice, %Bytes, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { %Chain, @chain.ancestor, @chain.find, @chain.target }
+&import <rx-finality:vote> { %SignedVote, @voter.threshold }
+&import <rx-finality:tally> { %PhaseSpace, %PhaseTally, @finality.tally }
+&import <rx-finality:proof> { %ProofContext, %ProofSpace, @proof.allowed, @proof.catchup, @proof.commit }
+&import <rx-finality:support> { %PhaseSupport }
+
+%RoundView = &struct {
+	unsafe: i1, ghost: i64, estimate: i64, candidate: i64, completable: i1
+}
+
+; Account for both unseen children and every accepted direct child.
+define private i1 @round.child(&const %Chain ~chain, i64 %parent, %PhaseSupport %commits) {
+	; A future child might still gather unseen votes or fresh equivocations.
+	&if icmp uge i64 %commits/unseenChild, %commits/quorum { &ret true }
+	~i: i64 = add i64 %parent, 1
+	; Descendant support is already propagated through its direct child.
+	&while icmp ult i64 ~i, ~chain/count {
+		; Other branches cannot extend this estimate.
+		&if icmp eq i64 ~chain/entries/data[~i]/parent, %parent {
+			; The entire remaining fault budget may favor this child.
+			&if icmp uge i64 %commits/weights/data[~i]/possible, %commits/quorum { &ret true }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Recompute against fresh, disjoint phase tallies for one round at the
+; same accepted chain prefix. Negative indices denote absent decisions.
+define ?%RoundView @round.evaluate(&const %Chain ~chain, %PhaseSupport %votes, %PhaseSupport %commits) {
+	; Require genesis and bound all subsequent parent walks.
+	&if icmp eq i64 ~chain/count, 0 { &ret(none) }
+	; A malformed prefix cannot supply child or parent indices.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	~view: %RoundView = zeroinitializer
+	~view/ghost = -1
+	~view/estimate = -1
+	~view/candidate = -1
+	; Either phase can invalidate the round's safety assumption.
+	&if or i1 %votes/unsafe, %commits/unsafe {
+		~view/unsafe = true
+		&ret ~view
+	}
+	; Both phases must use one threshold.
+	&if icmp ne i64 %votes/quorum, %commits/quorum { &ret(none) }
+	; A zero denominator is never an electorate.
+	&if icmp eq i64 %votes/quorum, 0 { &ret(none) }
+	; Reject a stale view after importing more blocks.
+	&if icmp ne i64 %votes/weights/len, ~chain/count { &ret(none) }
+	; Do not reuse a precommit tally from another prefix.
+	&if icmp ne i64 %commits/weights/len, ~chain/count { &ret(none) }
+	; An incomplete prevote phase cannot justify a local decision.
+	&if icmp eq i64 %votes/ghost, -1 { &ret ~view }
+	; Only a populated entry can be the prevote GHOST.
+	&if icmp uge i64 %votes/ghost, ~chain/count { &ret(none) }
+	~view/ghost = %votes/ghost
+	; Keep the conservative upper bound while waiting for enough precommits.
+	&if icmp ult i64 %commits/cast, %commits/quorum {
+		~view/estimate = %votes/ghost
+		&ret ~view
+	}
+	~at: i64 = %votes/ghost
+	; The deepest possible and actual precommit quorums may differ.
+	&while true {
+		%w = %commits/weights/data[~at]
+		; Record only the first possible ancestor.
+		&if icmp eq i64 ~view/estimate, -1 {
+			; Include the GHOST itself and genesis.
+			&if icmp uge i64 %w/possible, %commits/quorum { ~view/estimate = ~at }
+		}
+		; The local candidate has a quorum in both phases.
+		&if icmp uge i64 %w/support, %commits/quorum {
+			~view/candidate = ~at
+			&break
+		}
+		; Stop after testing genesis.
+		&if icmp eq i64 ~at, 0 { &break }
+		%parent = ~chain/entries/data[~at]/parent
+		; Fail on any cyclic parent relation.
+		&if icmp uge i64 %parent, ~at { &ret(none) }
+		~at = %parent
+	}
+	; Once the threshold has been observed, at least genesis is supported.
+	&if icmp eq i64 ~view/estimate, -1 { &ret(none) }
+	; A strict ancestor estimate already excludes every descendant of the GHOST.
+	~view/completable = icmp ne i64 ~view/estimate, %votes/ghost
+	; An equal estimate still needs a check of all possible children.
+	&if !~view/completable {
+		~view/completable = xor i1 &(@round.child(~chain, %votes/ghost, %commits)), true
+	}
+	&ret ~view
+}
+
+%RoundSpace = &struct { votes: %PhaseSpace, commits: %PhaseSpace }
+%RoundEvidence = &struct { votes: %PhaseTally, commits: %PhaseTally, offenders: i64, view: %RoundView }
+
+; Include both members of every pair and any additional signed statements
+; in the scope check, even though only two indices are retained per voter.
+define private i1 @round.scoped(&const %Chain ~chain, %ProofContext %context, %Slice(%SignedVote) %items) {
+	~i: i64 = 0
+	; An alternate posterior can prove equivocation only for a known header.
+	&while icmp ult i64 ~i, %items/len {
+		%target = %items/data[~i]/vote/target
+		%at = &try(success) @chain.find(~chain, %target/hash)
+		&try @proof.allowed(~chain, %context, %at)
+		%actual = &try(success) @chain.target(~chain, %at)
+		&try @str.equal(%actual/header, %target/header)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Once the first change has been finalized only its successor set is active.
+define private i1 @round.active(&const %Chain ~chain, %ProofContext %context) {
+	&try @proof.allowed(~chain, %context, ~chain/finalized)
+	; The new set owns its base even when that base changed the electorate.
+	&if icmp eq i64 ~chain/finalized, %context/base { &ret true }
+	&ret xor i1 %context/changes/data[~chain/finalized], true
+}
+
+; Rebuild from immutable signed evidence. Use separate voter and weight
+; arrays for each phase. Neither phase may overwrite the other's evidence.
+define ?%RoundEvidence @round.observe(&const %Chain ~chain, %ProofContext %context, i64 %round,
+		%Slice(%SignedVote) %votes, %Slice(%SignedVote) %commits, %RoundSpace %space) {
+	; Even an empty round must be rooted at an authorized finalized prefix.
+	&if !@round.active(~chain, %context) { &ret(none) }
+	~out: %RoundEvidence = zeroinitializer
+	~out/votes = &try @finality.tally(~chain, %context/set, %round, 1, %votes, %space/votes)
+	~out/commits = &try @finality.tally(~chain, %context/set, %round, 2, %commits, %space/commits)
+	%n = %context/set/keys/len
+	~i: i64 = 0
+	; The same equivocator can appear in both phases.
+	&while icmp ult i64 ~i, %n {
+		%a = icmp ne i64 ~out/votes/voters/data[~i]/second, -1
+		%b = icmp ne i64 ~out/commits/voters/data[~i]/second, -1
+		~out/offenders = add i64 ~out/offenders, &(zext i1 &(or i1 %a, %b) to i64)
+		~i = add i64 ~i, 1
+	}
+	; Retain the signed evidence indices but withhold every round decision.
+	&if icmp ugt i64 ~out/offenders, &(sub i64 %n, &(@voter.threshold(%n))) {
+		~out/view/unsafe = true
+		~out/view/ghost = -1
+		~out/view/estimate = -1
+		~out/view/candidate = -1
+		&ret ~out
+	}
+	; Defer adoption until every singleton has its accepted state.
+	&if icmp ne i64 ~out/votes/counts/unresolved, 0 { &ret(none) }
+	; Precommits require the same exact binding.
+	&if icmp ne i64 ~out/commits/counts/unresolved, 0 { &ret(none) }
+	; Both phases must stay within the authorized set interval.
+	&if !@round.scoped(~chain, %context, %votes) { &ret(none) }
+	; Include dissenting precommits as well as supporting votes.
+	&if !@round.scoped(~chain, %context, %commits) { &ret(none) }
+	~out/view = &try @round.evaluate(~chain, ~out/votes/result, ~out/commits/result)
+	&ret ~out
+}
+
+%RoundMessages = &struct { votes: %Slice(%SignedVote), commits: %Slice(%SignedVote) }
+
+; The decoder fills the beginning of each supplied buffer. Append local
+; descriptors without changing the retained input or the wire.
+define private ?%Slice(%SignedVote) @round.include(%Slice(%SignedVote) %buffer, i64 %used, %Slice(%SignedVote) %local) {
+	; Bound the subtraction before checking the remaining capacity.
+	&if icmp ugt i64 %used, %buffer/len { &ret(none) }
+	; Never truncate signed evidence to make a packet fit.
+	&if icmp ugt i64 %local/len, &(sub i64 %buffer/len, %used) { &ret(none) }
+	~i: i64 = 0
+	; Descriptors borrow immutable signed bytes from the evidence log.
+	&while icmp ult i64 ~i, %local/len {
+		%buffer/data[&(add i64 %used, ~i)] = %local/data[~i]
+		~i = add i64 ~i, 1
+	}
+	%all = &try @slice.sub(%buffer, 0, &(add i64 %used, %local/len))
+	&ret %all
+}
+
+%Catchup = &struct { next: i64, view: %RoundView }
+
+; A fully verified later round may replace the missing local steps. Do
+; not mutate the cursor or the finalized chain while evaluating evidence.
+define ?%Catchup @round.catchup(&const %Chain ~chain, %ProofContext %context, i64 %current,
+		%Bytes %wire, %RoundMessages %local, %ProofSpace %proofSpace, %RoundSpace %space) {
+	%proof = &try @proof.catchup(~chain, %context, %wire, %proofSpace)
+	; Round zero is reserved for the initial anchor.
+	&if icmp eq i64 %current, 0 { &ret(none) }
+	; Reject replay, including replacement of the current in-flight round.
+	&if icmp ule i64 %proof/round, %current { &ret(none) }
+	; The next round must be representable.
+	&if icmp eq i64 %proof/round, -1 { &ret(none) }
+	%observed = &try @round.observe(~chain, %context, %proof/round, %proof/prevotes, %proof/precommits, %space)
+	; A valid proof can still exceed the combined round fault budget.
+	&if %observed/view/unsafe { &ret(none) }
+	; Wait if the estimate can still move to a child.
+	&if !%observed/view/completable { &ret(none) }
+	; Require the precise candidate implied by both signed lists.
+	&if icmp ne i64 %proof/target, %observed/view/candidate { &ret(none) }
+	; A later round never authorizes switching finalized branches.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %proof/target) { &ret(none) }
+	~out: %Catchup
+	~out/next = add i64 %proof/round, 1
+	~out/view = %observed/view
+	; A peer can omit locally known evidence, including one half of a pair.
+	&if icmp ne i64 &(or i64 %local/votes/len, %local/commits/len), 0 {
+		%votes = &try @round.include(%proofSpace/prevotes, %proof/prevotes/len, %local/votes)
+		%commits = &try @round.include(%proofSpace/precommits, %proof/precommits/len, %local/commits)
+		%all = &try @round.observe(~chain, %context, %proof/round, %votes, %commits, %space)
+		; Require the combined evidence to support the same safe decision.
+		&if %all/view/unsafe { &ret(none) }
+		; A locally possible extension also blocks adoption.
+		&if !%all/view/completable { &ret(none) }
+		; Request a fresh proof if the exact candidate changed.
+		&if icmp ne i64 %proof/target, %all/view/candidate { &ret(none) }
+		~out/view = %all/view
+	}
+	&ret ~out
+}
+
+; Both local candidates and received commits need a completed precommit
+; step for that round, or subsequent progression including verified catch-up.
+define i1 @round.past(i64 %current, i1 %precommitted, i64 %round) {
+	&try icmp ne i64 %round, 0
+	; An older round cannot require repeating the step.
+	&if icmp ult i64 %round, %current { &ret true }
+	&try icmp eq i64 %round, %current
+	&ret %precommitted
+}
+
+; Independently authenticate a received justification without local
+; prevotes. Only return a strict advance ready for local safety checks.
+define ?i64 @round.commit(&const %Chain ~chain, %ProofContext %context, i64 %current, i1 %precommitted,
+		%Bytes %wire, %ProofSpace %space) {
+	; A finalized change deactivates the old set.
+	&if !@round.active(~chain, %context) { &ret(none) }
+	%proof = &try @proof.commit(~chain, %context, %wire, %space)
+	; Keep early proofs for reevaluation after progression.
+	&if !@round.past(%current, %precommitted, %proof/round) { &ret(none) }
+	; A duplicate has no effect on the durable revision.
+	&if icmp eq i64 %proof/target, ~chain/finalized { &ret(none) }
+	; Neither delayed proofs nor reordered delivery can roll back finality.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %proof/target) { &ret(none) }
+	&ret %proof/target
+}

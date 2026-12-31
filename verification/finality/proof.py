@@ -78,10 +78,11 @@ def exercise(check, n):
     yes = post[:need]
     votes = pre[:need]
 
-    def expect(wire, count=0, *, catchup=False, base=0, boundary=4, public=keys):
+    def expect(wire, count=0, *, catchup=False, base=0, boundary=4, public=keys,
+               cursor=0, finalized=0, reverse=False, precommitted=False, retained=b""):
         """Require a complete native round trip and independent support count."""
-        fields = views(public, IDS[0], *BLOCKS, wire)
-        got = check(n, base, boundary, catchup, fields)
+        fields = views(public, IDS[0], *BLOCKS, wire, retained)
+        got = check(n, base, boundary, catchup, cursor, finalized, reverse if catchup else precommitted, fields)
         # Native setup and re-encoding failures return minus one.
         if got != count:
             raise ValueError(f"{n} {wire[:5]} {len(wire)} bytes expected {count}, got {got}")
@@ -91,6 +92,9 @@ def exercise(check, n):
     expect(proof(yes, votes), need, catchup=True)
     expect(proof(yes[:-1], votes), catchup=True)
     expect(proof(yes, votes[:-1]), catchup=True)
+    # Adoption requires the deepest common candidate and a later round.
+    jump = proof(yes, votes, head=2)
+    expect(jump, 8, cursor=6, catchup=True)
     # The smaller fixture covers malformed evidence without repeated Full verification.
     if n != 6:
         return
@@ -144,6 +148,46 @@ def exercise(check, n):
     # Reject unsafe evidence even with only five positions and two extra votes.
     expect(proof(yes, sorted([signed(0, 3, 1), votes[0]]) +
                  sorted([signed(1, 3, 1), votes[1]]) + votes[2:]), catchup=True)
+    # A standalone proof needs no prevotes, including after a cursor jump.
+    commit = proof(yes, head=2)
+    expect(commit, cursor=6, precommitted=True)
+    expect(commit, cursor=7)
+    expect(commit, 2, cursor=7, precommitted=True)
+    expect(commit, 2, cursor=8)
+    expect(commit, cursor=8, finalized=2)
+    expect(commit, cursor=8, finalized=3)
+    expect(proof(yes), cursor=8, finalized=2)
+    expect(proof(yes), cursor=8, finalized=1, boundary=1)
+    expect(jump, cursor=7, catchup=True)
+    expect(jump, cursor=8, catchup=True)
+    expect(jump, cursor=6, finalized=3, catchup=True)
+    expect(jump, cursor=6, boundary=1, catchup=True)
+    expect(jump, 8, cursor=6, finalized=1, boundary=2, catchup=True)
+    expect(proof(yes, votes), cursor=6, catchup=True)
+    # A quorum at the parent can still extend to the child.
+    parent = [signed(0, 1, 1)] + votes[1:]
+    expect(proof(yes, parent), cursor=6, catchup=True)
+    # Ordinary target changes between phases do not imply equivocation.
+    lower = [signed(i, 1) for i in range(5)]
+    expect(proof(lower, votes), 8, cursor=6, catchup=True)
+    expect(proof(fork, split, head=2), cursor=6, catchup=True)
+    expect(proof(fork, same, head=2), 8, cursor=6, catchup=True)
+    # Local singletons on a sibling reveal a second offender only on union.
+    incoming = proof(fork, votes, head=2)
+    expect(incoming, 8, cursor=6, catchup=True)
+    for position, expected in ((0, 8), (1, 0)):
+        earlier = votes.copy()
+        earlier[position] = signed(position, 3, 1)
+        local = proof(yes, earlier, head=2)
+        expect(incoming, expected, cursor=6, catchup=True, retained=local)
+    # One offender across both phases is within Tiny's fault budget.
+    for voter, adopted, replay in ((0, 8, 11), (1, 0, 2)):
+        double = sorted([signed(voter, 2, 1, bytes(32)), votes[voter]])
+        prior = votes[:voter] + double + votes[voter + 1:]
+        packet = proof(pair + yes[1:], prior, head=2)
+        expect(packet, need, catchup=True)
+        expect(packet, adopted, cursor=6, catchup=True)
+        expect(packet, replay, cursor=6, catchup=True, reverse=True)
     # Mutations of the domain, set, round, endpoints and signature fail independently.
     for index in (0, 5, 37, 45, 53, 85, 117, 149, 181, 183, 185, 217, len(wire) - 1):
         expect(wire[:index] + bytes([wire[index] ^ 1]) + wire[index + 1:])
@@ -158,7 +202,8 @@ def main():
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
             lib = build_library(Path(directory), HERE / "proof.xlls", imports, level=level)
             check = lib.rx_proof
-            check.argtypes = [c.c_uint64, c.c_uint64, c.c_uint64, c.c_bool, c.POINTER(View)]
+            check.argtypes = [c.c_uint64, c.c_uint64, c.c_uint64, c.c_bool,
+                              c.c_uint64, c.c_uint64, c.c_bool, c.POINTER(View)]
             check.restype = c.c_int64
             # Explicitly test both sides of each profile's threshold.
             for n in (6, 1023):
