@@ -185,3 +185,34 @@ the selected head and immutable intent against the prior trusted anchor.
 A worker exit before directory sync leaves the replacement visible on
 the running host. This does not predict which namespace survives power
 loss. Device caches and media error behavior require separate testing.
+
+## Matched payload comparison
+
+Run `python3 -B verification/storage/matched.py build/vectors --level 3`
+and repeat at level 0 with the pinned SQLite object and vectors used in
+the checkpoint experiment. Two pairs run in alternating order by default,
+one worker process per arm. Each worker creates a fresh store per family,
+commits the exact signed block and full posterior as two immutable
+ordinal-keyed values in one transaction per step, closes, reopens once
+and reads both rows in a deterministic shuffle. Genesis identifies each
+family and is excluded from the payloads. Validate all 1,000 pairs of
+bytes against fixture digests and rebuild each posterior root outside
+timing. Worker failure aborts the run.
+
+This measures the common %Store contract. It excludes signed transition
+execution, RXB1 admission and selection. Both adapters run in one native
+bridge. SQLite uses its existing FULL and fullfsync settings. Native
+publication requires explicit log, tip and directory barriers. These
+are synchronous commit requests with different host implementations.
+No hardware power-loss equivalence is established.
+
+Report nanoseconds for creation, begin through commit, close, reopen and
+each read transaction. Reopen includes native chain verification and
+index reconstruction, while SQLite opens its schema and loads values on
+demand. Native fetch copies from the resident log. No cache eviction is
+attempted. Preallocation and input preparation are outside the timers.
+Peak worker RSS includes allocated buffers, fixture preparation and
+verification. File bytes sum logical member sizes after closing each
+writer. Process write counters span store creation through writer close
+per family and exclude prior fixture staging. These OS counters can be
+affected by delayed writeback. They do not measure device wear.
