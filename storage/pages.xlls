@@ -1,0 +1,144 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Experimental immutable images for the four-level packing model.
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.take }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable }
+&import <rx-trie:node> { %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View }
+&import <rx-storage:group> { %Group, @group.prefix, @group.size, @group.encode }
+
+%PageImage = &struct { pages: %Bytes, values: %Bytes }
+%PageSpace = &struct {
+	groups: %Slice(%Group), order: %Slice(i64), pages: %Slice(i8), values: %Slice(i8)
+}
+%PageBuild = &struct {
+	rows: %Slice(&const %Entry), groups: %Slice(%Group), count: i64,
+	levels: [63 x i64], values: %Writer
+}
+
+; Build each subtree exactly once. Index by a local heap slot and allocate a
+; new group when the current prefix reaches the next four-bit boundary.
+define private i1 @pages.walk(&ref %PageBuild ~b, i64 %lo, i64 %hi, i64 %depth,
+		i64 %parent, i64 %slot, &ref %Identity ~out) {
+	; Empty children need neither a group nor a stored node.
+	&if icmp eq i64 %lo, %hi {
+		~out = zeroinitializer
+		&ret true
+	}
+	~group: i64 = %parent
+	~at: i64 = %slot
+	; Start each aligned prefix at its own root slot.
+	&if icmp eq i64 &(and i64 %depth, 3), 0 {
+		&try icmp ult i64 ~b/count, ~b/groups/len
+		~group = ~b/count
+		~b/count = add i64 ~b/count, 1
+		~at = 1
+		~b/groups/data[~group] = zeroinitializer
+		~b/groups/data[~group]/depth = trunc i64 %depth to i8
+		&try @group.prefix(~b/rows/data[%lo]/key, %depth, ~b/groups/data[~group]/prefix)
+		%level = lshr i64 %depth, 2
+		~b/levels[%level] = add i64 ~b/levels[%level], 1
+	}
+	~node: %Node
+	; Append only external values, in the trie traversal's key order.
+	&if icmp eq i64 &(sub i64 %hi, %lo), 1 {
+		%value = ~b/rows/data[%lo]/value
+		@trie.leaf(~b/rows/data[%lo]/key, %value, ~node)
+		; Inline values are already complete in the leaf.
+		&if icmp ugt i64 %value/len, 32 {
+			%key = @slice.from<&const i8>(&addr(~b/rows/data[%lo]/key[0]), 31)
+			&try @bytes.write.fixed(~b/values, 31, %key)
+			&try @bytes.write.variable(~b/values, -1, %value)
+		}
+	; Both sides of a branch contribute their full identities before masking.
+	} &else {
+		&try icmp ult i64 %depth, 248
+		%byte = lshr i64 %depth, 3
+		%bit = lshr i8 128, &(trunc i64 &(and i64 %depth, 7) to i8)
+		~split: i64 = %lo
+		; Sorted keys put all left children before all right children.
+		&while icmp ult i64 ~split, %hi {
+			; The first set bit terminates the zero partition.
+			&if icmp ne i8 &(and i8 ~b/rows/data[~split]/key[%byte], %bit), 0 { &break }
+			~split = add i64 ~split, 1
+		}
+		%next = add i64 %depth, 1
+		%child = shl i64 ~at, 1
+		~left: %Identity
+		~right: %Identity
+		&try @pages.walk(~b, %lo, ~split, %next, ~group, %child, ~left)
+		&try @pages.walk(~b, ~split, %hi, %next, ~group, &(add i64 %child, 1), ~right)
+		@trie.branch(~left, ~right, ~node)
+	}
+	%flag = shl i16 1, &(trunc i64 ~at to i16)
+	~b/groups/data[~group]/mask = or i16 ~b/groups/data[~group]/mask, %flag
+	~b/groups/data[~group]/nodes[~at] = ~node
+	@trie.identity(~node, ~out)
+	&ret true
+}
+
+; Stable counting sort converts depth-first groups to depth then prefix order.
+define private i1 @pages.order(&ref %PageBuild ~b, %Slice(i64) %order) {
+	&try icmp uge i64 %order/len, ~b/count
+	~start: i64 = 0
+	~i: i64 = 0
+	; Each depth receives a disjoint range, including depth 248.
+	&while icmp ult i64 ~i, 63 {
+		%count = ~b/levels[~i]
+		~b/levels[~i] = ~start
+		~start = add i64 ~start, %count
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Within a level, left-first traversal is already in prefix order.
+	&while icmp ult i64 ~i, ~b/count {
+		%level = lshr i64 &(zext i8 ~b/groups/data[~i]/depth to i64), 2
+		%at = ~b/levels[%level]
+		%order/data[%at] = ~i
+		~b/levels[%level] = add i64 %at, 1
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Supply a live view and disjoint buffers. On failure discard all scratch.
+; The successful image borrows pages and values only, independently of the view.
+define i1 @pages.build(&const %View ~view, %PageSpace %space, &ref %PageImage ~out) {
+	&try ~view/live
+	~b: %PageBuild = zeroinitializer
+	~b/rows = ~view/entries
+	~b/groups = %space/groups
+	~b/values = @writer.from(%space/values)
+	~root: %Identity
+	&try @pages.walk(~b, 0, ~b/rows/len, 0, 0, 1, ~root)
+	%expected = @slice.from<&const i8>(&addr(~view/root[0]), 32)
+	&try @str.equal(%expected, &(@slice.from<&const i8>(&addr(~root[0]), 32)))
+	&try @pages.order(~b, %space/order)
+	~w: %Writer = @writer.from(%space/pages)
+	~free: i64 = 0
+	~i: i64 = 0
+	; Never split a group across two pages.
+	&while icmp ult i64 ~i, ~b/count {
+		%index = %space/order/data[~i]
+		%size = @group.size(~b/groups/data[%index]/mask)
+		; Zero the entire new page so slack cannot expose prior content.
+		&if icmp ugt i64 %size, ~free {
+			%page = &try(success) @writer.take(~w, 4096)
+			call void @llvm.memset.p0.i64(ptr %page/data, i8 0, i64 4096, i1 false)
+			~free = 4096
+		}
+		%offset = sub i64 ~w/pos, ~free
+		%dst = @slice.from(&addr(%space/pages/data[%offset]), %size)
+		%record = &try(success) @group.encode(~b/groups/data[%index], %dst)
+		~free = sub i64 ~free, %record/len
+		~i = add i64 ~i, 1
+	}
+	~out/pages = @slice.from<&const i8>(%space/pages/data, ~w/pos)
+	~out/values = @slice.from<&const i8>(%space/values/data, ~b/values/pos)
+	&ret true
+}
