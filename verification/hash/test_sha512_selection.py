@@ -80,6 +80,20 @@ class SelectionTests(unittest.TestCase):
         for args in (("--target", "aarch64-unknown-linux-gnu"), ("--target=x86_64-unknown-linux-gnu",)):
             self.assertNotIn(flag, self.arguments("-I", "lib=vendor/xllc-lib/lib", *args))
 
+    def test_x86_overrides(self):
+        """Leave explicit machine choices and WebAssembly to the caller."""
+        for flags in (("--clang-arg=-march=x86-64",), ("--clang-arg", "-mtune=generic"),
+                      ("--clang-arg", "--target=wasm32-unknown-unknown"), ("--emit=wasm",)):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.arguments(*flags, PVM_FUSION="0"), ["build", str(self.source), *flags])
+
+    def test_project_roots(self):
+        """Let the compiler handle discovery, explicit overrides and isolation."""
+        for flags in ((), ("-Irx-pvm=pvm",), ("--no-config", "-I", "rx-trie=trie")):
+            with self.subTest(flags=flags):
+                args = self.arguments(*flags, ARCH="arm64", OS="Darwin", PVM_FUSION="0")
+                self.assertEqual(args, ["build", str(self.source), *flags])
+
     def test_source_target(self):
         """A source triple suppresses host flags for the entire invocation."""
         flag = "--clang-arg=-march=x86-64-v3"

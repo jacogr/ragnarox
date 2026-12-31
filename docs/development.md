@@ -22,8 +22,8 @@ This enables the Armv8.2-A baseline including CRC, LSE atomics and RDM,
 plus SHA-1, SHA-256, SHA3 and SHA-512. Selection is static. Binaries
 require a compatible execution host even when built elsewhere.
 An explicit target triple (including one in the source) or forwarded
-machine option such as `--clang-arg=-march=armv8-a` suppresses the Linux
-ARM64 defaults. Pass the same options to source inspection and builds.
+machine option such as `--clang-arg=-march=armv8-a` suppresses the native
+CPU defaults. Pass the same options to source inspection and builds.
 
 The [benchmark target settings](../verification/native_target.py) give
 source-built C shims the same Clang flags. Cargo applies
@@ -31,7 +31,8 @@ source-built C shims the same Clang flags. Cargo applies
 to Rust drivers and dependencies, including PolkaVM, Zebra and the hash
 references. System OpenSSL and libsodium retain their optimized dispatch.
 
-For standalone tests and builds use [tools/native-xllc](../tools/native-xllc) from the root, with
+To reproduce the CPU and fusion settings used by Make, run
+[tools/native-xllc](../tools/native-xllc) from the root, with
 `XLLC=/path/to/xllc` if needed.
 
 `make setup` initializes the Gray Paper, xllc-lib, xllc-bindings and ark-vrf
@@ -41,8 +42,8 @@ compiler without contacting the nightly service, run `make check XLLC=/path/to/x
 
 Use xllc with target feature guards such as
 `&cfg(feature = "__ARM_FEATURE_SHA512")`, command-line defines and
-`align 16` on typed callbacks and local frames. Nightly
-`0.0.261230.1721-807e077` passed both test levels. Setup checks the PVM
+`align 16` on typed callbacks and local frames. Use a nightly with project root
+discovery and `--no-config`. Setup checks the PVM
 and Ed25519 bridges so older compilers that reject the SHA-512 feature
 guard fail before the full test run.
 Make, `tools/native-xllc` and direct xllc invocations default to one
@@ -77,10 +78,24 @@ execution budget. CI publishes one report per architecture on ARM64 and x86-64.
 
 ## Import roots
 
-From the repository root, `tools/native-xllc` supplies the project imports
-for build, test, check, inspect and expand. For example, run
-`tools/native-xllc inspect stf/history.xlls --symbol @history.apply`.
-If you pass any `-I`, provide the complete list for that invocation.
+After setup, xllc discovers [xllc.jsonc](../xllc.jsonc) from the current
+directory or its parents. Run source commands directly from the checkout.
+Source paths are relative to the working directory. Configured imports
+are relative to the configuration file.
+
+```sh
+build/xllc check stf/history.xlls
+build/xllc inspect stf/history.xlls --symbol @history.apply --json
+(cd stf && ../build/xllc check history.xlls)
+```
+
+The JSON inspection output lists the configuration path and the origin of
+each effective root. A named `-I` replaces that mapping and leaves the other
+roots available. Unnamed directories combine. Both layers must exist.
+Use `--no-config` and supply every required `-I` for an isolated build.
+These [xllc rules](https://github.com/jacogr/xllc/blob/master/docs/inputs.md#project-roots)
+also apply through the wrapper. Direct commands use the compiler's target
+defaults unless you pass machine flags explicitly.
 
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The [wire types](../types/README.md)
