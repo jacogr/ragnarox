@@ -305,7 +305,7 @@ def columns(lib, a, b, target):
 # Preserve an identical publication across a remote refusal and a successful retry.
 def publications(lib, a, b, target, kind):
     size, limit = (97, 97) if kind == 141 else (103, 2048)
-    require(not lib.rx_publish(a.owner, target, kind, c.byref(view(bytes(96 if kind == 141 else 0)))), "empty publication")
+    require(not lib.rx_publish(a.owner, target, kind, c.byref(view(bytes(96 if kind == 141 else 0)))), "short publication")
     require(not lib.rx_publish(a.owner, target, kind, c.byref(view(bytes(limit + 1)))), "long publication")
     # The maximum-size synthetic batch also exercises partial transport operations.
     for body, decision in ((bytes(size), REJECT), (bytes(size), ACCEPT), ((bytes(range(256))*8)[:limit], ACCEPT)):
