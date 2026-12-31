@@ -145,8 +145,9 @@ all volatile inboxes or six independently scheduled OS processes.
 
 The [stream profile](STREAMS.md) records the pinned JAMNP-S revision
 and the incompatible messages kept on a separate local listener.
-The mesh uses a fixed public roster and scheduled pairs. It omits
-CE 129 state range proofs, grid forwarding, dynamic previous/current/next
+The [CE 129 exchange](STATE.md#public-loopback-exchange) checks state
+range proofs separately. The mesh uses a fixed public roster and
+scheduled pairs. It omits grid forwarding, dynamic previous/current/next
 membership and dialing, metadata-based discovery and actual builder
 slot reservation. The builder suffix is a negotiation preference.
 The exercise makes no claim of general JAM peer interoperability,
