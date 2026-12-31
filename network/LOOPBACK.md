@@ -141,6 +141,12 @@ a clean restart of the six-peer schedule in a separate process.
 It does not cover abrupt termination during a write, persistence of
 all volatile inboxes or six independently scheduled OS processes.
 
+## Connectivity fixture
+
+The [separate topology exercise](CONNECTIVITY.md#public-loopback-exercise)
+covers epoch changes, grid forwarding, crossed dials, metadata checks
+and guest reservations using synthetic history and public identities.
+
 ## Interoperability limits
 
 The [stream profile](STREAMS.md) records the pinned JAMNP-S revision

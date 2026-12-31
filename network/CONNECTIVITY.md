@@ -53,3 +53,31 @@ a reserved guest slot. A builder may use ordinary space when reserved
 capacity is full. Validator links have independent capacity. Account
 for remaining slots on admission and return them on close. Neither
 guest class changes CE 133 permissions.
+
+## Public loopback exercise
+
+Follow the [loopback setup](LOOPBACK.md) for the adapter and public
+identities. From the repository root run
+
+```sh
+python3 -B verification/network/topology.py "$RX_ADAPTER" "$RX_IDENTITIES"
+```
+
+Six Tiny validators establish all 15 links and open nine UP 0 streams.
+They relay a synthetic child of their initial anchor. Two negative
+cases hold the old grid with either grace or finalization missing.
+With both satisfied, a seventh key joins the union of the three
+rosters. The fixture keeps the original connections, adds six and
+checks a new announcement over all 15 required streams.
+
+Separate pairs exercise opposite-direction dials and retention of
+the preferred connection. A guest with the builder suffix holds the
+only reserved slot while another builder tries to claim it. Python
+checks 144 directed Tiny relations and six Full position examples
+against the xllc decisions at each optimization level.
+
+The schedule, rosters and accepted history are synthetic. Announcement
+bodies exercise structural parsing and routing. The fixture neither
+validates block signatures nor runs consensus. It uses public identity
+pins, fixed listener mappings and simulated elapsed slots. It does
+not discover peers or run a production connection manager.
