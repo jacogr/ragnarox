@@ -288,3 +288,32 @@ Process write counters use Darwin `proc_pid_rusage` or Linux
 metadata traffic and varies by filesystem. They cannot establish SSD
 media writes. Compare repeated measurements on the same host before
 choosing candidate intervals for a fork-aware backend.
+
+## Experimental sparse group codec
+
+[`group.xlls`](group.xlls) exercises the four-level arm of the packing
+model in caller-owned buffers. It has no database identity or durability
+contract. A group is one independently bounded record within a prospective
+page. It occupies 128 to 1,024 bytes.
+
+| Offset | Meaning |
+| ---: | --- |
+| 0 | 31-byte MSB-first group prefix with zero suffix |
+| 31 | Bit depth, a multiple of four from 0 through 248 |
+| 32 | Little-endian 16-bit occupancy mask, bit zero clear and bit one set |
+| 34 | 30 reserved zero bytes |
+| 64 | Exact 64-byte Gray Paper nodes in ascending occupied slot order |
+
+The root has slot 1. Children of slot i have slots 2i and 2i + 1.
+Slots 8 through 15 end the group. A branch there carries its original
+encoded child identities. A leaf retains its complete key and inline
+payload or digest. Only occupied slots contribute bytes. The encoding
+does not depend on host struct padding.
+
+Encoding requires a disjoint destination. Decoding consumes exactly one
+record and preserves the destination on failure. Both check prefix and
+leaf placement, embedded padding, reachability and all branch links
+inside the group. Local validation alone cannot authenticate a subtree.
+Opening a complete version must additionally verify links across groups,
+external values, the expected posterior root and the selected block.
+Neither the header nor four-level grouping is a stable disk format.

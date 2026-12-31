@@ -1,0 +1,184 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Experimental four-level sparse group. Heap slots 1..15 correspond to
+; mask bits 1..15. Slot zero is unused. Only occupied slots are serialized.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <llvm:bit> { @llvm.ctpop.i16 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:endian> { @load.le16, @store.le16 }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.branch, @trie.identity }
+
+%Group = &struct { prefix: %Key, depth: i8, mask: i16, nodes: [16 x %Node] }
+
+; Copy only the significant whole bytes and optional high nibble.
+define i1 @group.prefix(&const %Key ~key, i64 %depth, &ref %Key ~out) {
+	&try icmp ule i64 %depth, 248
+	&try icmp eq i64 &(and i64 %depth, 3), 0
+	~out = zeroinitializer
+	%n = lshr i64 %depth, 3
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out[0]), ptr &addr(~key[0]), i64 %n, i1 false)
+	; Depth 248 has no partial byte.
+	&if icmp ne i64 &(and i64 %depth, 4), 0 {
+		~out[%n] = and i8 ~key[%n], 240
+	}
+	&ret true
+}
+
+; Internal calls supply a heap index in 1..15.
+define private i1 @group.has(i16 %mask, i64 %slot) {
+	%bit = shl i16 1, &(trunc i64 %slot to i16)
+	&ret icmp ne i16 &(and i16 %mask, %bit), 0
+}
+
+; Raw leaves include the complete key even when reached before bit 248.
+define private i1 @group.leaf(&const %Group ~g, i64 %slot) {
+	%tag = ~g/nodes[%slot][0]
+	; Only 0xc0 represents an external digest. Embedded padding must be zero.
+	&if icmp ne i8 %tag, 192 {
+		&try icmp ule i8 %tag, 160
+		~pos: i64 = add i64 32, &(zext i8 &(sub i8 %tag, 128) to i64)
+		; Include the final padding byte when the length is 31.
+		&while icmp ult i64 ~pos, 64 {
+			&try icmp eq i8 ~g/nodes[%slot][~pos], 0
+			~pos = add i64 ~pos, 1
+		}
+	}
+	%depth = zext i8 ~g/depth to i64
+	~key: %Key
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~key[0]), ptr &addr(~g/nodes[%slot][1]), i64 31, i1 false)
+	~prefix: %Key
+	&try @group.prefix(~key, %depth, ~prefix)
+	%expected = @slice.from<&const i8>(&addr(~g/prefix[0]), 31)
+	&try @str.equal(%expected, &(@slice.from<&const i8>(&addr(~prefix[0]), 31)))
+	; A full-length prefix already identifies the sole possible root slot.
+	&if icmp eq i64 %depth, 248 { &ret icmp eq i64 %slot, 1 }
+	%byte = ~key[&(lshr i64 %depth, 3)]
+	%shift = trunc i64 &(sub i64 4, &(and i64 %depth, 4)) to i8
+	%nibble = and i8 &(lshr i8 %byte, %shift), 15
+	~path: i64 = or i64 16, &(zext i8 %nibble to i64)
+	; Remove unused low bits until the leaf's heap level is reached.
+	&while icmp ugt i64 ~path, %slot {
+		~path = lshr i64 ~path, 1
+	}
+	&ret icmp eq i64 ~path, %slot
+}
+
+; Validate within-group topology and exact branch encodings. Children of
+; slots 8..15 and external value bytes require a separate tree-level check.
+define private i1 @group.valid(&const %Group ~g) {
+	&try icmp eq i16 &(and i16 ~g/mask, 3), 2
+	%depth = zext i8 ~g/depth to i64
+	~prefix: %Key
+	&try @group.prefix(~g/prefix, %depth, ~prefix)
+	%given = @slice.from<&const i8>(&addr(~g/prefix[0]), 31)
+	&try @str.equal(%given, &(@slice.from<&const i8>(&addr(~prefix[0]), 31)))
+	~ids: [16 x %Identity] = zeroinitializer
+	~i: i64 = 15
+	; Descending heap order computes children before their parent.
+	&while icmp ne i64 ~i, 0 {
+		; Absent slots contribute zero identities and have no input bytes.
+		&if @group.has(~g/mask, ~i) {
+			; Every occupied child must connect to a branch.
+			&if icmp ne i64 ~i, 1 {
+				%parent = lshr i64 ~i, 1
+				&try @group.has(~g/mask, %parent)
+				&try icmp ult i8 ~g/nodes[%parent][0], 128
+			}
+			; Leaf tags and key positions must agree with the group path.
+			&if icmp uge i8 ~g/nodes[~i][0], 128 {
+				&try @group.leaf(~g, ~i)
+			; A branch must have at least one key bit left.
+			} &else {
+				&try icmp ult i64 %depth, 248
+				; Check all links whose children belong to this group.
+				&if icmp ult i64 ~i, 8 {
+					%left = shl i64 ~i, 1
+					%right = add i64 %left, 1
+					%a = @group.has(~g/mask, %left)
+					%b = @group.has(~g/mask, %right)
+					&try or i1 %a, %b
+					; A singleton must terminate at its parent instead.
+					&if icmp ne i1 %a, %b {
+						%only = select i1 %a, i64 %left, i64 %right
+						&try icmp ult i8 ~g/nodes[%only][0], 128
+					}
+					~node: %Node
+					@trie.branch(~ids[%left], ~ids[%right], ~node)
+					%raw = @slice.from<&const i8>(&addr(~g/nodes[~i][0]), 64)
+					&try @str.equal(%raw, &(@slice.from<&const i8>(&addr(~node[0]), 64)))
+				}
+			}
+			@trie.identity(~g/nodes[~i], ~ids[~i])
+		}
+		~i = sub i64 ~i, 1
+	}
+	&ret true
+}
+
+; One 64-byte header plus a 64-byte node for each occupied slot.
+define private i64 @group.size(i16 %mask) {
+	%count = call i16 @llvm.ctpop.i16(i16 %mask)
+	&ret shl i64 &(add i64 &(zext i16 %count to i64), 1), 6
+}
+
+; Encode into disjoint storage after checking all local invariants.
+define ?%Bytes @group.encode(&const %Group ~g, %Slice(i8) %dst) {
+	%size = @group.size(~g/mask)
+	; Reject a short buffer before writing even the header.
+	&if icmp ugt i64 %size, %dst/len { &ret(none) }
+	; Never emit a structurally invalid group.
+	&if !@group.valid(~g) { &ret(none) }
+	call void @llvm.memcpy.p0.p0.i64(ptr %dst/data, ptr &addr(~g/prefix[0]), i64 31, i1 false)
+	%dst/data[31] = ~g/depth
+	@store.le16(&addr(%dst/data[32]), ~g/mask)
+	~i: i64 = 34
+	; Canonical reserved bytes carry no caller data.
+	&while icmp ult i64 ~i, 64 {
+		%dst/data[~i] = 0
+		~i = add i64 ~i, 1
+	}
+	~pos: i64 = 64
+	~i = 1
+	; Serialize only occupied slots in increasing heap order.
+	&while icmp ult i64 ~i, 16 {
+		; Gaps have no physical bytes.
+		&if @group.has(~g/mask, ~i) {
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(%dst/data[~pos]), ptr &addr(~g/nodes[~i][0]), i64 64, i1 false)
+			~pos = add i64 ~pos, 64
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const i8>(%dst/data, %size)
+}
+
+; Decode exactly one record. Publish only after local validation.
+define i1 @group.decode(%Bytes %src, &ref %Group ~out) {
+	&try icmp uge i64 %src/len, 64
+	~g: %Group = zeroinitializer
+	~g/mask = @load.le16(&addr(%src/data[32]))
+	&try icmp eq i64 %src/len, &(@group.size(~g/mask))
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~g/prefix[0]), ptr %src/data, i64 31, i1 false)
+	~g/depth = %src/data[31]
+	~i: i64 = 34
+	; Reject unknown header extensions.
+	&while icmp ult i64 ~i, 64 {
+		&try icmp eq i8 %src/data[~i], 0
+		~i = add i64 ~i, 1
+	}
+	~i = 1
+	~pos: i64 = 64
+	; The exact popcount above bounds every node copy.
+	&while icmp ult i64 ~i, 16 {
+		; Leave absent slots zeroed.
+		&if @group.has(~g/mask, ~i) {
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~g/nodes[~i][0]), ptr &addr(%src/data[~pos]), i64 64, i1 false)
+			~pos = add i64 ~pos, 64
+		}
+		~i = add i64 ~i, 1
+	}
+	&try @group.valid(~g)
+	~out = ~g
+	&ret true
+}
