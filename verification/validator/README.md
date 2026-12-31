@@ -90,7 +90,9 @@ must persist the reservation before signing and recover it across restarts.
 ## Local assurance
 
 In the positive scenario validator zero obtains its real audit chunk
-and path from the prepared guarantor. This package has no exports.
+and path from the prepared guarantor. Core one assigns shard 3 on Tiny
+and 342 on Full. The first recovery group supplies parity shards in
+both profiles. This package has no exports.
 After verified custody the local request goes to an external public
 test signer. The provider checks the parent, canonical bitmap and
 registered key before signing once. The native adapter verifies the

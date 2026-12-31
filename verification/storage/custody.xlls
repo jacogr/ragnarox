@@ -5,7 +5,7 @@
 &import <lib:slice> { %Bytes, @slice.from }
 &import <rx-types:config> { @config.tiny, @config.full }
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
-&import <rx-assurance:column> { %Column, %CustodyRow, %CustodyTarget, @column.complete }
+&import <rx-assurance:column> { %Column, %CustodyRow, %CustodyTarget, @column.legacy, @column.complete }
 &import <rx-assurance:retention> { %Obligation, %CustodyClock, @custody.holds, @custody.row, @custody.audit }
 &import <rx-assurance-tests:column> { @column.case }
 &import <rx-storage:column> { %ColumnSpace, @archive.pack, @archive.unpack }
@@ -160,4 +160,107 @@ define i1 @rx_custody(ptr(&const i8) %file, i64 %length, i1 %full) {
 	; Run each validator geometry in its own newly created database.
 	&if %full { &ret @column.case(@config.full(), ~field, 1023, 2, %path, @check.column) }
 	&ret @column.case(@config.tiny(), ~field, 6, 2, %path, @check.column)
+}
+
+; Start with both old split holds. The new receipt retains the same validator,
+; assignment, report, ordered keys and one of the old child origins.
+define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %CustodyTarget ~reordered,
+		&const %CustodyTarget ~later, &const %CustodyTarget ~other) {
+	~t = ~col/target
+	~old = @column.legacy(~t)
+	%left = ~t/validators/data[~t/validator]/ed/bytes
+	%right = ~t/validators/data[0]/ed/bytes
+	~data: [32768 x i8]
+	~rows: [3 x %CustodyRow]
+	~paths: [64 x %Bytes]
+	~origins: [5 x %Obligation]
+	~before: [256 x i8]
+	~after: [256 x i8]
+	~s: %CustodySpace
+	~s/data = @slice.from(&addr(~data[0]), 32768)
+	~s/column/rows = @slice.from(&addr(~rows[0]), 3)
+	~s/column/paths = @slice.from(&addr(~paths[0]), 64)
+	~s/obligations = @slice.from(&addr(~origins[0]), 5)
+	~s/before = @slice.from(&addr(~before[0]), 256)
+	~s/after = @slice.from(&addr(~after[0]), 256)
+	~clock: %CustodyClock
+	~clock/last = 102
+	~db = &try(success) @sqlite.open(%path)
+	~change: %CustodyChange = zeroinitializer
+	~change/action = &CustodyAction::Read
+	; No automatic fallback, even with live duties in the original database.
+	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~s)
+	~prior = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
+	&try icmp eq i64 ~prior/open, 2
+	&try icmp eq i64 ~prior/until, 2419301
+	&try !@custody.holds(~prior, ~old, %left, ~clock)
+	&try !@custody.holds(~prior, ~t, %left, ~clock)
+	%audit = &try(success) @custody.audit(~prior)
+	%page = &try(success) @custody.row(~prior, 2, ~clock)
+	&try icmp eq i64 %audit/chunk/index, ~t/validator
+	&try icmp eq i64 %page/chunk/index, ~t/validator
+	; Reject extensions even with an authentic legacy delivery in disjoint storage.
+	~copy = ~s
+	~otherData: [32768 x i8]
+	~otherRows: [3 x %CustodyRow]
+	~otherPaths: [64 x %Bytes]
+	~copy/data = @slice.from(&addr(~otherData[0]), 32768)
+	~copy/column/rows = @slice.from(&addr(~otherRows[0]), 3)
+	~copy/column/paths = @slice.from(&addr(~otherPaths[0]), 64)
+	~change/delivery = ~prior/column
+	~change/origin = %left
+	~change/left = ~t/validators/data[1]/ed/bytes
+	~change/right = ~t/validators/data[2]/ed/bytes
+	~change/action = &CustodyAction::Split
+	&try(none) @storage.custody(~db, ~old, ~change, ~clock, ~copy)
+	~change/action = &CustodyAction::Attach
+	&try(none) @storage.custody(~db, ~old, ~change, ~clock, ~copy)
+	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~copy)
+	; A changed label cannot authenticate a column at the new position.
+	~change/delivery/target = ~t
+	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~copy)
+	~change/delivery = ~col
+	&try(success) @storage.custody(~db, ~t, ~change, ~clock, ~s)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	; Completing the old left audit preserves both its sibling and the new hold.
+	~change/action = &CustodyAction::Audited
+	~remaining = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
+	&try icmp eq i64 ~remaining/open, 1
+	&try icmp eq i64 ~remaining/until, 2419301
+	~clock/last = 2419301
+	~change/action = &CustodyAction::Read
+	~expired = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
+	&try(none) @custody.row(~expired, 2, ~clock)
+	&try(success) @custody.audit(~expired)
+	~live = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~s)
+	&try @custody.holds(~live, ~t, %left, ~clock)
+	%assigned = &try(success) @custody.row(~live, 2, ~clock)
+	&try icmp eq i64 %assigned/chunk/index, ~col/audit/chunk/index
+	&try icmp ne i64 %assigned/chunk/index, ~t/validator
+	~change/action = &CustodyAction::Audited
+	~change/origin = %right
+	~done = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
+	&try(none) @custody.audit(~done)
+	&try @sqlite.close(~db)
+	; Restart at the second deadline. Only the new audit remains.
+	~db = &try(success) @sqlite.open(%path)
+	~change/action = &CustodyAction::Read
+	~clock/last = 2419302
+	~closed = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
+	&try icmp eq i64 ~closed/open, 0
+	~current = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~s)
+	&try(none) @custody.row(~current, 2, ~clock)
+	&try(success) @custody.audit(~current)
+	&ret @sqlite.close(~db)
+}
+
+; Reuse the same distribution and report bytes as the frozen RXC1 files.
+define i1 @rx_legacy(ptr(&const i8) %file, i64 %length, i1 %full) {
+	~field: %ErasureField
+	@erasure.init(~field)
+	%path = @slice.from<&const i8>(%file, %length)
+	; Recover against the original population even if another profile is available.
+	&if %full { &ret @column.case(@config.full(), ~field, 1023, 2, %path, @check.legacy) }
+	&ret @column.case(@config.tiny(), ~field, 6, 2, %path, @check.legacy)
 }

@@ -9,7 +9,7 @@
 &import <lib:str> { @str.equal }
 &import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable, @bytes.read.variable }
 &import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
-&import <rx-assurance:column> { %Column, %CustodyTarget, %CustodyRow, @column.complete, @column.start }
+&import <rx-assurance:column> { %Column, %CustodyTarget, %CustodyRow, @column.complete, @column.start, @column.index }
 
 %ColumnSpace = &struct { rows: %Slice(%CustodyRow), paths: %Slice(%Bytes) }
 
@@ -18,15 +18,24 @@
 define i1 @archive.identity(&const %CustodyTarget ~t, &ref [32 x i8] ~out) {
 	&try icmp ule i64 ~t/validators/len, 1023
 	&try icmp ult i64 ~t/validator, ~t/validators/len
-	~data: [32808 x i8]
-	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~data[0]), 32808))
-	&try @bytes.write.fixed(~w, 4, &s"RXC1")
+	%index = &try(success) @column.index(~t)
+	~data: [32816 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~data[0]), 32816))
+	; Preserve every byte of the original lookup key for retained duties.
+	&if ~t/legacy {
+		&try @bytes.write.fixed(~w, 4, &s"RXC1")
+	; Separate new receipts even when the assigned index did not move.
+	} &else {
+		&try @bytes.write.fixed(~w, 4, &s"RXC2")
+	}
 	&try @writer.le32(~w, ~t/cfg/cores)
 	&try @writer.le32(~w, ~t/cfg/epoch)
 	&try @writer.le32(~w, ~t/slot)
 	&try @writer.le64(~w, ~t/core)
 	&try @writer.le64(~w, ~t/validator)
 	&try @writer.le64(~w, ~t/validators/len)
+	; RXC2 records both the signer and the assigned shard.
+	&if !~t/legacy { &try @writer.le64(~w, %index) }
 	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~t/digest[0]), 32)))
 	~i: i64 = 0
 	; Rotation anywhere in the electorate changes the column identity.
@@ -52,6 +61,7 @@ define private i1 @archive.path(&ref %Writer ~w, %Slice(&const %Bytes) %path) {
 
 ; The outer path, audit digest and row root are common to every row.
 define i1 @archive.pack(&const %Column ~column, %Slice(i8) %dst, &ref %Bytes ~result) {
+	&try !~column/target/legacy
 	&try @column.complete(~column)
 	~id: [32 x i8]
 	&try @archive.identity(~column/target, ~id)
@@ -100,7 +110,8 @@ define i1 @archive.unpack(&const %CustodyTarget ~target, %Bytes %row, %ColumnSpa
 	&try @str.equal(%key, &(@slice.from<&const i8>(&addr(~id[0]), 32)))
 	~out = &try(success) @column.start(~target, %space/rows)
 	~paths = %space/paths
-	~out/audit/chunk/index = ~target/validator
+	%index = &try(success) @column.index(~target)
+	~out/audit/chunk/index = %index
 	~out/audit/chunk/data = &try(success) @bytes.read.variable(~r, -1)
 	~out/audit/segments = &try(success) @reader.take(~r, 32)
 	~out/audit/path = &try(success) @archive.read.path(~r, ~paths)
@@ -110,9 +121,9 @@ define i1 @archive.unpack(&const %CustodyTarget ~target, %Bytes %row, %ColumnSpa
 	@blake2b.256(~out/audit/chunk/data, ~digest)
 	&try @str.equal(%audit, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
 	~i: i64 = 0
-	; Derive row ordinals and validator from the authenticated target.
+	; Derive row ordinals and shard from the authenticated target.
 	&while icmp ult i64 ~i, ~target/rows {
-		~out/rows/data[~i]/shard/chunk/index = ~target/validator
+		~out/rows/data[~i]/shard/chunk/index = %index
 		~out/rows/data[~i]/shard/chunk/data = &try(success) @bytes.read.variable(~r, -1)
 		~out/rows/data[~i]/shard/audit = %audit
 		~out/rows/data[~i]/shard/root = ~out/audit/segments

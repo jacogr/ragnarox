@@ -80,7 +80,12 @@ the actual block's Reports checks.
 
 Use `@guarantee.peer` in `<rx-guarantee:handoff>` for another assigned
 guarantor's package. Use `@guarantee.audit` for the validator's audit
-chunk and `@guarantee.chunk` for each export and proof page. These borrow
+chunk and `@guarantee.chunk` for each export and proof page.
+Pass the authenticated recipient position in the active set at production
+to both calls. The prepared candidate retains the profile and core.
+The calls [derive the shard](../work/AVAILABILITY.md#assigned-shard-coordinates)
+from that original assignment. Keep the signer and the returned chunk
+index separate, including across changes of population. The results borrow
 the prepared distribution and caller-owned proofs as described in
 [availability](../work/AVAILABILITY.md). The candidate also retains its
 unpadded bundle and ordered export segments for direct requests. Copy

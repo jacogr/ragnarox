@@ -14,7 +14,7 @@
 &import <rx-types:keys> { %ValidatorKey }
 &import <rx-types:digest> { %WorkDigest }
 &import <rx-types:report> { @report.read }
-&import <rx-assurance:column> { %CustodyTarget, %Column, %CustodyRow, @column.target, @column.same, @column.start,
+&import <rx-assurance:column> { %CustodyTarget, %Column, %CustodyRow, @column.target, @column.same, @column.index, @column.legacy, @column.start,
 	@column.audit, @column.row, @column.complete }
 
 &import <rx-assurance:retention> { %Obligation, %CustodyClock, @custody.advance, @custody.start,
@@ -81,7 +81,23 @@ define i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %c
 	&try(none) @column.target(%cfg, ~a, 1, %set, 0, %key, %buf)
 	&try(none) @column.target(%cfg, ~a, 0, %set, %owner, %key, %buf)
 	&try(none) @column.target(%cfg, ~a, 1, %set, %owner, %key, zeroinitializer)
+	; Identical coordinates on core zero still need separate receipt identities.
+	~a/guarantee/report/core/value = 0
+	~zeroCore = &try(success) @column.target(%cfg, ~a, 0, %set, %owner, %key, %buf)
+	~prior = @column.legacy(~zeroCore)
+	&try !@column.same(~prior, ~zeroCore)
+	%unchanged = &try(success) @column.index(~zeroCore)
+	&try icmp eq i64 %unchanged, %owner
+	~a/guarantee/report/core/value = 1
 	~t = &try(success) @column.target(%cfg, ~a, 1, %set, %owner, %key, %buf)
+	; The last validator wraps to the shard immediately before the threshold.
+	%index = sub i64 ~dist/layout/originals, 1
+	%assigned = &try(success) @column.index(~t)
+	&try icmp eq i64 %assigned, %index
+	~legacy = @column.legacy(~t)
+	&try !@column.same(~legacy, ~t)
+	%old = &try(success) @column.index(~legacy)
+	&try icmp eq i64 %old, %owner
 	; A stable owner index alone cannot authenticate a changed population.
 	~changed: [1023 x %ValidatorKey]
 	~i = 0
@@ -107,26 +123,37 @@ define i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %c
 	&try !@column.complete(~col)
 	~proof: %AuditProof
 	~wrong: %AuditProof
-	%audit = &try(success) @distribution.audit(~dist, %owner, ~proof)
-	%wrong = &try(success) @distribution.audit(~dist, 0, ~wrong)
+	%endColumn = add i64 %index, 1
+	%auditEnd = mul i64 %endColumn, ~dist/layout/auditWidth
+	%pageEnd = mul i64 &(add i64 &(mul i64 %v, 2), %endColumn), ~dist/layout/segmentWidth
+	%audit = &try(success) @distribution.audit(~dist, %index, ~proof)
+	%wrong = &try(success) @distribution.audit(~dist, %owner, ~wrong)
 	&try !@column.audit(~col, %wrong)
+	; The pre-upgrade proof is authentic only for the historical coordinate.
+	~discard: [3 x %CustodyRow]
+	~frozen = &try(success) @column.start(~legacy, &(@slice.from(&addr(~discard[0]), 3)))
+	&try !@column.audit(~frozen, %wrong)
 	&try @column.audit(~col, %audit)
 	&try @column.audit(~col, %audit)
 	~paths: [3 x %SegmentProof]
 	; The two-export case also requires its page after the export rows.
 	&if icmp ne i64 %count, 0 {
 		&try(none) @column.start(~t, &(@slice.from(&addr(~slots[0]), 2)))
-		%last = &try(success) @distribution.segment(~dist, %owner, 1, ~space/views, ~paths[1])
-		&try !@column.row(~col, 0, %last)
+		%misrouted = &try(success) @distribution.segment(~dist, %owner, 2, ~space/views, ~paths[2])
+		&try !@column.row(~col, 2, %misrouted)
+		&try !@column.row(~frozen, 2, %misrouted)
+		%last = &try(success) @distribution.segment(~dist, %index, 1, ~space/views, ~paths[1])
+		; The two systematic export chunks can be identical. A page has a different path.
+		&try !@column.row(~col, 2, %last)
 		&try @column.row(~col, 1, %last)
 		&try @column.row(~col, 1, %last)
-		%first = &try(success) @distribution.segment(~dist, %owner, 0, ~space/views, ~paths[0])
+		%first = &try(success) @distribution.segment(~dist, %index, 0, ~space/views, ~paths[0])
 		&try @column.row(~col, 0, %first)
 		&try !@column.complete(~col)
-		%page = &try(success) @distribution.segment(~dist, %owner, 2, ~space/views, ~paths[2])
+		%page = &try(success) @distribution.segment(~dist, %index, 2, ~space/views, ~paths[2])
 		&try @column.row(~col, 2, %page)
 		&try @column.complete(~col)
-		%at = sub i64 ~dist/layout/segmentBytes, 1
+		%at = sub i64 %pageEnd, 1
 		~rows[%at] = xor i8 ~rows[%at], 1
 		&try !@column.complete(~col)
 		&try !@column.row(~col, 2, %page)
@@ -250,30 +277,30 @@ define i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %c
 	&try icmp eq i64 ~clock/last, 2419401
 	@custody.release(~store, ~clock)
 	; Recheck the retained data at request time, including after attachment.
-	%end = sub i64 ~dist/layout/auditBytes, 1
+	%end = sub i64 %auditEnd, 1
 	~audit[%end] = xor i8 ~audit[%end], 1
 	&try(none) @custody.audit(~store)
 	&try !@custody.holds(~store, ~t, %two, ~clock)
 	~audit[%end] = xor i8 ~audit[%end], 1
 	%live = &try(success) @custody.audit(~store)
-	&try icmp eq i64 %live/chunk/index, %owner
+	&try icmp eq i64 %live/chunk/index, %index
 	&try(none) @custody.row(~store, ~t/rows, ~clock)
 	; The entire page remains retrievable through the last second.
 	&if icmp ne i64 %count, 0 {
-		%lastByte = sub i64 ~dist/layout/segmentBytes, 1
+		%lastByte = sub i64 %pageEnd, 1
 		~rows[%lastByte] = xor i8 ~rows[%lastByte], 1
 		&try(none) @custody.row(~store, 2, ~clock)
 		&try !@custody.holds(~store, ~t, %two, ~clock)
 		~rows[%lastByte] = xor i8 ~rows[%lastByte], 1
 		%served = &try(success) @custody.row(~store, 2, ~clock)
-		&try icmp eq i64 %served/chunk/index, %owner
+		&try icmp eq i64 %served/chunk/index, %index
 		; Finish the audits first on Tiny and expire the exports first on Full.
 		&if icmp eq i64 %v, 6 {
 			&try @custody.audited(~store, %two)
 			@custody.release(~store, ~clock)
 			&try(none) @custody.audit(~store)
 			%still = &try(success) @custody.row(~store, 0, ~clock)
-			&try icmp eq i64 %still/chunk/index, %owner
+			&try icmp eq i64 %still/chunk/index, %index
 		}
 	}
 	&try @custody.advance(~clock, 2419402)
@@ -294,13 +321,13 @@ define i1 @column.case(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %c
 	; Export expiry cannot discharge an open audit.
 	&if icmp ne i64 ~store/open, 0 {
 		%pending = &try(success) @custody.audit(~store)
-		&try icmp eq i64 %pending/chunk/index, %owner
+		&try icmp eq i64 %pending/chunk/index, %index
 		&try @custody.audited(~store, %two)
 		@custody.release(~store, ~clock)
 	}
 	&try(none) @custody.audit(~store)
 	&try !@custody.attach(~store, ~t, %one, ~clock)
-	%pos = sub i64 ~dist/layout/auditBytes, 1
+	%pos = sub i64 %auditEnd, 1
 	~audit[%pos] = xor i8 ~audit[%pos], 1
 	&try !@column.complete(~col)
 	&ret true

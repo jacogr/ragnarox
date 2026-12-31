@@ -12,6 +12,11 @@ keeps no keys or global state.
 
 ## Verifying delivery
 
+Use current targets for all new receipts. To service a prior RXC1 duty
+use [explicit historical recovery](../storage/README.md#archival-availability).
+These old views remain separate from admission and assurance even on
+cores where the numeric shard index stayed the same.
+
 1. Call `@column.target` with an accepted assignment, its core and the
    active validator sequence used for distribution. Supply the intended
    validator index and registered Ed25519 public key. Provide disjoint
@@ -19,11 +24,16 @@ keeps no keys or global state.
    The target embeds the full report digest and borrows the availability
    specifier and validator sequence. Use `@column.same` on constructed
    targets to check the assignment slot, report, profile, index and
-   complete ordered Ed25519 set.
+   complete ordered Ed25519 set, including the archive version.
+   Use `@column.index(target)` to derive the
+   [assigned shard](../work/AVAILABILITY.md#assigned-shard-coordinates)
+   from the original core, population and validator position. On core one
+   validator zero needs shard 3 on Tiny and 342 on Full. The validator
+   position remains the signer identity.
 2. Call `@column.start` on fresh storage for the target's row count.
    Each export occupies a row. One proof page follows per group of up to
    64 exports. Empty exports need no rows.
-3. Pass the validator's audit chunk to `@column.audit` and each segment
+3. Pass the assigned shard's audit chunk to `@column.audit` and each segment
    or page to `@column.row`. Use the original zero-based row indices.
    Proofs can arrive in any order. Invalid deliveries leave the slot
    unchanged. A valid duplicate preserves the first admitted view.
