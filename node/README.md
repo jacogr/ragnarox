@@ -277,3 +277,22 @@ python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/d
 python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/missing --retrieval missing
 python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/mismatch --retrieval mismatch
 ```
+
+## Tiny finality buffers
+
+The fixed Tiny header fields use 297 bytes including marker flags,
+the offender count and seal. An epoch marker adds two 32-byte hashes,
+one count byte and six 64-byte pairs, or 449 bytes. The winning ticket
+marker adds 12 × 33 bytes. The codec permits 32 offender keys of 32 bytes
+each. Reserving both markers together gives a conservative 2166-byte
+header bound even though the STF emits them separately.
+
+A stored H row adds 96 bytes for the root, record digest and checksum.
+The RXGV1 message adds a 56-byte prefix and the 32-byte posterior root.
+With the signature, the largest encoded ballot fits in 2318 bytes. The
+node keeps eight disjoint head buffers, space for 24 retained ballots
+(two per voter per phase) and eight deferred ballots. The original
+512-byte archive link buffers only read or initialize the 393-byte
+genesis link. Live snapshot and block paths use 4096-byte link space
+or larger. These bounds describe Tiny and do not extend the accepted
+slot range or authorize any new headers.
