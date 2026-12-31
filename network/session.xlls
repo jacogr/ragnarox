@@ -20,7 +20,7 @@
 &import <rx-network:range> { @ce129.request, @ce129.query }
 &import <rx-network:serve> { @ce129.serve }
 &import <rx-network:streams> { @stream.start }
-&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.width, @network.exchange.stage, @network.exchange.page, @network.exchange.column,
+&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.width, @network.exchange.stage, @network.exchange.page, @network.exchange.column, @network.exchange.shard,
 	&NetworkPhase::Idle, &NetworkPhase::Finish, &NetworkPhase::Acknowledge, &NetworkPhase::Opening, &NetworkPhase::Done, &NetworkPhase::Deliver }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny }
@@ -176,8 +176,8 @@ define i1 @network.session.state(&ref %NetworkSession ~s, %Bytes %peer, &const %
 	&ret true
 }
 
-; Request a column (CE 137) or bundle (CE 147), or publish a signed
-; assurance (CE 141) or judgment (CE 145) on the standard profile.
+; Request a column (CE 137), audit shard (CE 138) or bundle (CE 147),
+; or publish a signed assurance (CE 141) or judgment (CE 145).
 ; The owner must retain the admitted assignment until validation or retry.
 define i1 @network.session.audit(&ref %NetworkSession ~s, %Bytes %peer, i8 %kind, %Bytes %body) {
 	; A judgment body is a nonempty bounded batch with no item count.
@@ -188,7 +188,7 @@ define i1 @network.session.audit(&ref %NetworkSession ~s, %Bytes %peer, i8 %kind
 	} &else &if icmp eq i8 %kind, 141 {
 		&try icmp eq i64 %body/len, 97
 	; A column is addressed by its erasure root and assigned index.
-	} &else &if icmp eq i8 %kind, 137 {
+	} &else &if or i1 &(icmp eq i8 %kind, 137), &(icmp eq i8 %kind, 138) {
 		&try icmp eq i64 %body/len, 34
 	; A direct bundle request names only the exact erasure root.
 	} &else {
@@ -236,19 +236,25 @@ define i1 @network.session.column(&ref %NetworkSession ~s, i64 %token, %ColumnRe
 	&ret false
 }
 
-; Copy a checked bundle before releasing the historical assignment.
+; Copy the checked bundle or audit shard and proof before releasing history.
 define i1 @network.session.answer(&ref %NetworkSession ~s, i64 %token, %Bytes %body, %Bytes %proof) {
 	&try icmp ne i64 %token, 0
 	&try icmp ne i64 %body/len, 0
-	&try icmp eq i64 %proof/len, 0
 	~i: i64 = 0
 	; Only a delivered request can authorize a response.
 	&while icmp ult i64 ~i, ~s/manager/count {
 		; Match both the operation and the live connection before staging.
 		&if icmp eq i64 ~s/lanes[~i]/serve/token, %token {
 			&try @network.session.current(~s, ~i, ~s/lanes[~i]/serve)
-			&try icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 147
-			&try @network.exchange.stage(~s/lanes[~i]/serve, ~s/lanes[~i]/reply, %body)
+			; The shard proof must remain a separate second message.
+			&if icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 138 {
+				&try @network.exchange.shard(~s/lanes[~i]/serve, ~s/lanes[~i]/reply, %body, %proof)
+			; Direct retrieval never carries a proof frame.
+			} &else {
+				&try icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 147
+				&try icmp eq i64 %proof/len, 0
+				&try @network.exchange.stage(~s/lanes[~i]/serve, ~s/lanes[~i]/reply, %body)
+			}
 			~s/lanes[~i]/serve/token = 0
 			~s/lanes[~i]/serve/expires = add i64 ~s/manager/now, 5000
 			&ret true
@@ -387,6 +393,7 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 	&if icmp eq i8 ~t/phase, &NetworkPhase::Deliver {
 		%body = @slice.from<&const i8>(&addr(~buffer[0]), ~t/size)
 		%request = @slice.from<&const i8>(&addr(~t/request[0]), ~t/requestSize)
+		%shard = or i1 &(icmp eq i8 ~t/channel/kind, 137), &(icmp eq i8 ~t/channel/kind, 138)
 		; Reuse the token and the checked body across bounded deferrals.
 		&if icmp eq i64 ~t/token, 0 {
 			; State replies require the caller's independent target at apply.
@@ -394,7 +401,7 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 				; Reject malformed requests before asking for a snapshot.
 				&if !~t/channel/opener { &try(success) @ce129.query(%body) }
 			; The owner checks the exact geometry and proof against history.
-			} &else &if icmp eq i8 ~t/channel/kind, 137 {
+			} &else &if %shard {
 				; The bundle shard must be present even for zero exported rows.
 				&if ~t/channel/opener {
 					&try icmp ne i64 %body/len, 0
@@ -430,7 +437,7 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 		~out/kind = ~t/channel/kind
 		~out/response = ~t/channel/opener
 		; Expose only complete column replies, including a zero-length segment frame.
-		&if and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 137) {
+		&if and i1 ~t/channel/opener, %shard {
 			~out/segments = @slice.from<&const i8>(&addr(~t/extra[0]), ~t/extraSize)
 			~out/proof = @slice.from<&const i8>(&addr(~t/trace[0]), ~t/traceSize)
 		}
@@ -480,7 +487,8 @@ define private i1 @network.session.decision(&ref %NetworkTransfer ~t, %NetworkDe
 		&ret true
 	}
 	%plain = or i1 &(icmp eq i8 ~t/channel/kind, 128), &(icmp eq i8 ~t/channel/kind, 147)
-	%response = and i1 ~t/channel/opener, &(or i1 %plain, &(icmp eq i8 ~t/channel/kind, 137))
+	%shard = or i1 &(icmp eq i8 ~t/channel/kind, 137), &(icmp eq i8 ~t/channel/kind, 138)
+	%response = and i1 ~t/channel/opener, &(or i1 %plain, %shard)
 	&try or i1 %response, &(icmp eq i8 %decision, &NetworkDecision::Reject)
 	~t/token = 0
 	~t/phase = &NetworkPhase::Done

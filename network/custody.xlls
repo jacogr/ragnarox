@@ -12,11 +12,12 @@
 &import <rx-storage:backend> { %Store }
 &import <rx-storage:custody> { %CustodyChange, %CustodySpace, @storage.custody, @storage.custody.load, &CustodyAction::Attach }
 &import <rx-network:validator> { @network.validator }
-&import <rx-network:shard> { @shard.request.read }
+&import <rx-network:shard> { %ShardTrace, @shard.request.read }
+&import <rx-network:shardaudit> { %AuditReply, @ce138.reply, @ce138.read }
 &import <rx-network:shardcolumn> { %ColumnReply, %ColumnTrace, @ce137.read, @ce137.reply }
 &import <rx-network:retrieval> { @network.guarantor }
 &import <rx-erasure:field> { %ErasureField }
-&import <rx-work:distribution> { %DistributionSpace, @distribution.build }
+&import <rx-work:distribution> { %AuditShard, %DistributionSpace, @distribution.build }
 
 ; Both peers derive the same target from a verified posterior assignment.
 define ?%CustodyTarget @ce137.target(%Config %cfg, &const %Assignment ~prior, i64 %core,
@@ -69,4 +70,42 @@ define ?i1 @ce137.reopen(&const %Store ~db, &const %CustodyTarget ~target, %Byte
 	&if !@custody.holds(~candidate, ~target, %origin, ~clock) { &ret(none) }
 	~out = ~candidate
 	&ret true
+}
+
+; Derive the responder position from the original validator ordering.
+define ?%CustodyTarget @ce138.target(%Config %cfg, &const %Assignment ~prior, i64 %core,
+		%Slice(%ValidatorKey) %active, %Bytes %owner, %Slice(i8) %scratch) {
+	%index = &try @network.validator(%cfg, %active, %owner)
+	&ret &try @column.target(%cfg, ~prior, %core, %active, %index, %owner, %scratch)
+}
+
+; The caller admits the auditor. Check the request before advancing the
+; archive clock. Serving needs an audit hold, independent of export holds.
+define ?%AuditReply @ce138.serve(&const %Store ~db, &const %CustodyTarget ~target,
+		%Bytes %local, %Bytes %request, &const %CustodyClock ~clock,
+		&ref %CustodySpace ~space, %Slice(i8) %proof) {
+	; A malformed request must not touch the retained column.
+	&if !@shard.request.read(~target, %local, %request) { &ret(none) }
+	~store: %Custody
+	%found = &try @storage.custody.load(~db, ~target, ~clock, ~space, ~store)
+	; An absent column cannot supply either message.
+	&if !%found { &ret(none) }
+	&ret &try @ce138.reply(~target, %local, %request, ~store, %proof)
+}
+
+; Bind a reply to the outstanding request and historical peer. Each
+; accepted shard borrows its own trace and both complete message bodies.
+define ?%AuditShard @ce138.accept(&const %CustodyTarget ~target, %Bytes %peer,
+		%Bytes %request, %AuditReply %reply, %Slice(%AuditShard) %prior, &ref %ShardTrace ~space) {
+	; An unsolicited response cannot advance the recovery threshold.
+	&if !@shard.request.read(~target, %peer, %request) { &ret(none) }
+	%next = &try @ce138.read(~target, %peer, %reply, ~space)
+	~i: i64 = 0
+	; Count each owner once, even across reconnects.
+	&while icmp ult i64 ~i, %prior/len {
+		; Reject a replay before exposing another entry to the caller.
+		&if icmp eq i64 %prior/data[~i]/chunk/index, %next/chunk/index { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret %next
 }

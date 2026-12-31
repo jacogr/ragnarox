@@ -30,7 +30,7 @@ def bridge(path, adapter, level):
     # Carry every token at full width through the borrowed-event ABI.
     for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*9),
                        ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
-                       ("column", [ptr, U, ptr, ptr, ptr]), ("shard", [ptr, ptr, ptr]),
+                       ("column", [ptr, U, ptr, ptr, ptr]), ("shard", [ptr, ptr, c.c_uint8, ptr]), ("piece", [ptr, U, ptr, ptr]),
                        ("publish", [ptr, ptr, c.c_uint8, ptr]), ("bundle", [ptr, ptr, ptr]), ("answer", [ptr, U, ptr]),
                        ("begin", [ptr, U]), ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
                        ("apply", [ptr, U, ptr, U]), ("complete", [ptr]), ("ack", [ptr, U, c.c_uint8])):
@@ -61,6 +61,10 @@ def poll(lib, node, now, budget, common=False):
             if kind.value == 137 and response.value:
                 require(segments.size <= 31808 and proof.size <= 394, "column extent")
                 return event + (c.string_at(segments.data, segments.size), c.string_at(proof.data, proof.size))
+            # The audit response omits segments and includes their root in the proof.
+            if kind.value == 138 and response.value:
+                require(not segments.size and proof.size <= 427, "shard extent")
+                return event + (c.string_at(proof.data, proof.size),)
             require(not segments.size and not proof.size, "unexpected trailing frames")
             return event
         require(kind.value == 0 and 0 < body.size <= 16384, "expected UP 0")
@@ -264,6 +268,7 @@ def pages(lib, nodes):
     publications(lib, a, b, target, 145)
     publications(lib, a, b, target, 141)
     columns(lib, a, b, target)
+    pieces(lib, a, b, target)
     # Withhold the other endpoint until the new request expires.
     require(lib.rx_fetch(a.owner, target), "retry after malformed page")
     require(not poll(lib, a, 5500, 50, True), "unexpected immediate page")
@@ -274,10 +279,10 @@ def pages(lib, nodes):
 # Send opaque frames on real sockets. Check authenticated custody separately.
 def columns(lib, a, b, target):
     request = bytes(range(34))
-    require(not lib.rx_shard(a.owner, target, c.byref(view(request[:-1]))), "short shard request")
+    require(not lib.rx_shard(a.owner, target, 137, c.byref(view(request[:-1]))), "short shard request")
     # Include the no-export shape and independent transport limits.
     for frames in ((bytes(90), b"", b"p"*99), (bytes(262144), b"s"*31808, b"t"*394)):
-        require(lib.rx_shard(a.owner, target, c.byref(view(request))), "column query")
+        require(lib.rx_shard(a.owner, target, 137, c.byref(view(request))), "column query")
         deadline = time.monotonic() + 10
         served = received = False
         # The server must stage every frame before consumption of its token.
@@ -300,6 +305,37 @@ def columns(lib, a, b, target):
                 require(lib.rx_ack(a.owner, response[1], ACCEPT), "column release")
                 received = True
         require(served and received, "column delivery")
+
+
+# Send opaque frames on real sockets. Check authenticated custody separately.
+def pieces(lib, a, b, target):
+    request = bytes(range(34))
+    require(not lib.rx_shard(a.owner, target, 138, c.byref(view(request[:-1]))), "short shard request")
+    # Include the small audit shape and independent transport limits.
+    for frames in ((bytes(90), b"p"*132), (bytes(262144), b"t"*427)):
+        require(lib.rx_shard(a.owner, target, 138, c.byref(view(request))), "audit shard query")
+        deadline = time.monotonic() + 10
+        served = received = False
+        # The server must stage every frame before consumption of its token.
+        while lib.rx_pending_page(a.owner, target):
+            require(time.monotonic() < deadline, "audit shard deadline")
+            incoming = poll(lib, b, 5500, 50, True)
+            # Bind the decision to the expected peer and exact request.
+            if incoming:
+                require(not served and incoming[0] == a.key and incoming[2:] == (138, False, b"", request), "request")
+                token = incoming[1]
+                # Refuse each invalid extent without sending any partial reply.
+                for bad in ((b"", bytes(33)), (b"x", bytes(32)), (b"x", bytes(428))):
+                    require(not lib.rx_piece(b.owner, token, *(c.byref(view(x)) for x in bad)), "audit shard limit")
+                require(lib.rx_piece(b.owner, token, *(c.byref(view(x)) for x in frames)), "audit shard reply")
+                served = True
+            response = poll(lib, a, 5500, 50, True)
+            # Both bodies must remain intact until the caller decides.
+            if response:
+                require(not received and response[0] == b.key and response[2:] == (138, True, request, *frames), "frames")
+                require(lib.rx_ack(a.owner, response[1], ACCEPT), "audit shard release")
+                received = True
+        require(served and received, "audit shard delivery")
 
 
 # Preserve an identical publication across a remote refusal and a successful retry.
@@ -541,7 +577,7 @@ def main():
                 nodes.append(node)
             exercise(lib, nodes)
             pages(lib, nodes)
-            print(level, "UP 0, CE 128, CE 129, CE 137, CE 141, CE 145 and CE 147 sessions passed", flush=True)
+            print(level, "UP 0, CE 128, CE 129, CE 137, CE 138, CE 141, CE 145 and CE 147 sessions passed", flush=True)
 
 
 # Do not open listeners on import.
