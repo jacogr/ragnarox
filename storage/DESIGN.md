@@ -464,3 +464,22 @@ external record bytes and retirement counts. These logical estimates omit
 retirement traffic, indexing and publication. Only the complete images
 are actually written to SQLite. This experiment does not implement a
 durable incremental writer.
+
+### Retained sibling experiment
+
+Run `python3 -B verification/storage/pagesiblings.py build/vectors --level 3`
+and repeat at level 0. Pair each posterior with an alternate single edit
+to its parent at the first changed key (or a deterministic probe if
+unchanged). Alternate between 32 and 33 bytes at the embedding boundary.
+Identities and alternate states are synthetic. No fork validity is implied.
+
+Hold the parent and both children concurrently. Check the probe's exact
+value or absence and raw path, overwrite the released child's backing
+streams and recheck both survivors. Repeat after releasing the parent.
+Alternate the surviving child across steps. Count the two complete images
+and their native directories and handles in `sibling_bytes`, including
+`alternate_bytes`. These sums span independent trials. The peak covers
+one live triple and excludes host allocations and builder scratch. Shared
+bytes count equal complete group records and equal keyed external records
+once per sibling pair. The buffers remain separate, so the overlap is a
+potential saving only. This exercise covers volatile pin lifetime.
