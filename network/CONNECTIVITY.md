@@ -132,3 +132,30 @@ bounded starts, a deliberately stalled listener, crossed dials, peer
 loss, reconnects, stale handles and a change of validator membership.
 It covers link scheduling only. The node remains responsible for
 validating the state that authorizes each roster.
+
+## Idle reconnect exercise
+
+After building the pinned Google QUICHE provider, run the opt-in timer
+check with public Tiny identities.
+
+```sh
+python3 -B verification/network/idle.py build/network/librx_transport.so verification/network/identities.py
+```
+
+[Both roles](transport/engine.inc) offer a 30-second idle timeout.
+The provider disables synthetic keepalives. At the pinned revision
+QUICHE uses the lower nonzero timeout and adjusts the client deadline
+down by one second and the server deadline up by three seconds.
+A peer close can arrive before either local deadline. Pumping a socket
+without exchanging packets does not keep the connection alive.
+
+The test waits at least 35 real seconds per level. It records when
+each manager first loses its original peer handles. It requires a
+complete replacement mesh, all 18 new grid greetings with updated
+leaves and delivery of a new announcement. A synthetic known sibling
+outside the selected path must fail `@network.session.reply`. The
+caller rejects only that request token while a different peer fetches
+the selected child. No link may change during those two requests.
+A quiet startup can therefore overlap the first block with reconnects.
+Refresh snapshots on accepted changes and consume new greetings even
+if no announcement arrived.

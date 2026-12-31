@@ -16,7 +16,6 @@ from manager import Node, driver, settle
 from up import ACCEPT, DEFER, REJECT, bridge, poll
 
 GENESIS = bytes.fromhex("01234567") + bytes(28)
-LOCAL = b"ragnarox-local/1/" + GENESIS.hex().encode()
 
 
 # Retain the full token width while testing the independent local owner.
@@ -45,17 +44,20 @@ class Local(Endpoint):
     """Use the session binder to enforce a single local ALPN before QUIC."""
 
     # Retain exactly one address for the manager and local stream owner.
-    def __init__(self, image, lib, own, peers):
+    def __init__(self, image, lib, own, peers, genesis_hash=GENESIS):
         self.image = image
         self.owner = c.c_void_p()
         self.session = (U*((lib.rx_local_size()+7)//8))()
-        genesis = c.byref(view(GENESIS))
-        # Neither an alternative endpoint nor a fallback list may be admitted.
-        for names in (PROTOCOLS[:1], (LOCAL, PROTOCOLS[0]), (LOCAL[:-1]+b"1",)):
+        genesis = c.byref(view(genesis_hash))
+        name = b"ragnarox-local/1/" + genesis_hash.hex().encode()
+        # Exercise a different valid genesis as well as a malformed digest.
+        other = name[:-1] + (b"1" if name.endswith(b"0") else b"0")
+        # Reject the standard endpoint, a fallback list and either wrong binding.
+        for names in (PROTOCOLS[:1], (name, PROTOCOLS[0]), (other,), (name[:-1] + b"z",)):
             bad = config(own, peers, names)
             require(not lib.rx_local_bind(self.session, c.byref(self.owner), c.byref(bad), genesis), "wrong ALPN")
             require(not self.owner.value, "leaked endpoint")
-        cfg = config(own, peers, (LOCAL,))
+        cfg = config(own, peers, (name,))
         require(lib.rx_local_bind(self.session, c.byref(self.owner), c.byref(cfg), genesis), "local bind")
         self.port = self.ready(PORT)
 
