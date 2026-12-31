@@ -34,6 +34,7 @@ def run(level):
             # A full-mode caller cannot use this session or change its files.
             if lib.rx_light(parent, False, 2) or before != {p.name: p.read_bytes() for p in db.iterdir()}:
                 raise ValueError("mode isolation failed")
+        # Release the parent even on a failed mode check.
         finally:
             os.close(parent)
 
