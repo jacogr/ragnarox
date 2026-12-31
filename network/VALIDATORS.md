@@ -136,3 +136,21 @@ columns use a zero root. Keep the three messages, accepted target,
 `%ColumnTrace` and both slot arrays alive and immutable for the
 returned column. Discard all scratch after failure. Verify completion
 of both stream directions before [attaching custody](../storage/README.md#archival-availability).
+
+## Receiving CE 141
+
+Use one zero-initialized `%AssuranceInbox` per immutable
+`%AssuranceHead`. Assign the head and disjoint, stable `items` and
+`storage` arrays. Allocate one `%Assurance` and one `%AssuranceData`
+per prior position to accept the entire set. A smaller capacity can
+reject a new signer. Rebuild the inbox on any head change.
+
+Call `@inbox.assurance` with the authenticated key and sole body after
+request FIN. It copies verified bits and signature before publishing
+the item. The transport may reuse the message and key immediately.
+An exact duplicate succeeds without incrementing the count. A different
+statement from that position fails and leaves the first in place.
+
+Before authoring, `@inbox.collect` verifies and sorts the retained items
+into disjoint caller slots. The output borrows the inbox storage.
+This collection alone establishes neither custody nor availability.

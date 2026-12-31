@@ -1,0 +1,57 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One CE 141 inbox per immutable parent, prior roster and judged view.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-assurance:collect> { %AssuranceHead, @assurance.collect }
+&import <rx-network:assurance> { @ce141.read }
+
+%AssuranceData = &struct { bitmap: [43 x i8], signature: [64 x i8] }
+%AssuranceInbox = &struct {
+	head: %AssuranceHead, count: i64, storage: %Slice(%AssuranceData), items: %Slice(%Assurance)
+}
+
+; Invoke after the single complete body and request FIN. The transport
+; may immediately reuse both source buffers, including on success.
+define i1 @inbox.assurance(&ref %AssuranceInbox ~inbox, %Bytes %peer, %Bytes %body) {
+	~item = &try(success) @ce141.read(~inbox/head, %peer, %body)
+	%n = ~inbox/count
+	&try icmp ule i64 %n, ~inbox/items/len
+	&try icmp ule i64 %n, ~inbox/storage/len
+	&try icmp ule i64 %n, ~inbox/head/active/len
+	~i: i64 = 0
+	; Preserve the first authenticated statement from each prior position.
+	&while icmp ult i64 ~i, %n {
+		%seen = ~inbox/items/data[~i]
+		; Compare the entire signed payload even when the inbox is full.
+		&if icmp eq i64 %seen/validator, ~item/validator {
+			&try @str.equal(%seen/available/bytes, ~item/available/bytes)
+			&ret @str.equal(%seen/signature/bytes, ~item/signature/bytes)
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp ult i64 %n, ~inbox/items/len
+	&try icmp ult i64 %n, ~inbox/storage/len
+	%width = ~item/available/bytes/len
+	%bits = &addr(~inbox/storage/data[%n]/bitmap[0])
+	%sig = &addr(~inbox/storage/data[%n]/signature[0])
+	~w: %Writer = @writer.from(@slice.from(%bits, 43))
+	&try @bytes.write.fixed(~w, %width, ~item/available/bytes)
+	~w = @writer.from(@slice.from(%sig, 64))
+	&try @bytes.write.fixed(~w, 64, ~item/signature/bytes)
+	~item/available/bytes = @slice.from<&const i8>(%bits, %width)
+	~item/signature/bytes = @slice.from<&const i8>(%sig, 64)
+	~inbox/items/data[%n] = ~item
+	~inbox/count = add i64 %n, 1
+	&ret true
+}
+
+; Authoring uses a disjoint sorted output and repeats batch admission.
+define ?%Slice(%Assurance) @inbox.collect(&const %AssuranceInbox ~inbox, %Slice(%Assurance) %dst) {
+	%items = &try @slice.sub(~inbox/items, 0, ~inbox/count)
+	&ret &try @assurance.collect(~inbox/head, %items, %dst)
+}
