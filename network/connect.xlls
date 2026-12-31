@@ -1,0 +1,90 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local connection policy for authenticated JAMNP-S v1 peers.
+&import <lib:slice> { %Bytes }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.le16 }
+&import <rx-network:peers> { %Relation }
+&import <rx-network:profile> { @profile.builder }
+
+%Destination = &struct { address: %Bytes, port: i16 }
+%PeerLink = &struct { handle: i64, initiated: i1 }
+%Seats = &struct { ordinary: i64, builders: i64 }
+%Seat = &enum i8 { Validator, Builder, Ordinary }
+
+; Interpret only the leading IPv6 address and LE16 port. The remaining
+; validator metadata is opaque. Selection alone never authorizes a dial.
+define ?%Destination @peers.destination(%Bytes %metadata) {
+	; Validator metadata occupies exactly 128 octets.
+	&if icmp ne i64 %metadata/len, 128 { &ret(none) }
+	~r = @reader.from(%metadata)
+	~dst: %Destination
+	~dst/address = &try @reader.take(~r, 16)
+	~dst/port = &try @reader.le16(~r)
+	; Port zero cannot designate a remote listener.
+	&if icmp eq i16 ~dst/port, 0 { &ret(none) }
+	&ret ~dst
+}
+
+; Match the configured public fixture's port and literal ::1 before use.
+define ?i64 @peers.loopback(%Bytes %metadata, i64 %configured) {
+	%dst = &try @peers.destination(%metadata)
+	; An arbitrary IPv6 literal must never be redirected to the local host.
+	&if !@str.equal(%dst/address, &s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\01") { &ret(none) }
+	; Require the listener for this configured peer, including all port bits.
+	&if icmp ne i64 &(zext i16 %dst/port to i64), %configured { &ret(none) }
+	&ret %configured
+}
+
+; Required connectivity covers the union of all three rosters. A caller
+; supplies elapsed monotonic milliseconds since disconnection, never slots.
+define i1 @peers.due(%Relation %r, %PeerLink %link, i1 %dialing, i64 %elapsed) {
+	&try and i1 %r/local, %r/remote
+	&try icmp eq i64 %link/handle, 0
+	&try xor i1 %dialing, true
+	&ret or i1 %r/preferred, &(icmp uge i64 %elapsed, 5000)
+}
+
+; Both handles must belong to this same authenticated pair. Keep an
+; existing preferred connection or upgrade an opposite-direction fallback.
+; Return the loser to close, or zero when the pair was disconnected.
+define ?i64 @peers.install(%Relation %r, &ref %PeerLink ~link, i64 %candidate, i1 %initiated) {
+	; The zero handle denotes absence.
+	&if icmp eq i64 %candidate, 0 { &ret(none) }
+	; Redelivery cannot close an active connection.
+	&if icmp eq i64 %candidate, ~link/handle { &ret(none) }
+	%old = ~link/handle
+	; Prefer the incumbent except when both validators agree on an upgrade.
+	&if icmp ne i64 %old, 0 {
+		%required = and i1 %r/local, %r/remote
+		%upgrade = and i1 &(icmp ne i1 ~link/initiated, %r/preferred), &(icmp eq i1 %initiated, %r/preferred)
+		; Retain the first link on equal preference.
+		&if !&(and i1 %required, %upgrade) { &ret %candidate }
+	}
+	~link/handle = %candidate
+	~link/initiated = %initiated
+	&ret %old
+}
+
+; A delayed close of the loser cannot disconnect its replacement.
+define i1 @peers.retire(&ref %PeerLink ~link, i64 %handle) {
+	&try icmp ne i64 %handle, 0
+	&try icmp eq i64 ~link/handle, %handle
+	~link = zeroinitializer
+	&ret true
+}
+
+; Select from remaining capacity on the standard listener. The caller
+; accounts for each live connection once, including during replacement.
+; A builder preference confers no work-package or voting authority.
+define ?%Seat @peers.seat(%Relation %r, i64 %protocol, %Seats %free) {
+	%builder = &try @profile.builder(false, %protocol)
+	; Required validator links are independent of guest capacity.
+	&if and i1 %r/local, %r/remote { &ret &Seat::Validator }
+	; A builder falls back to ordinary capacity if its reservation is full.
+	&if and i1 %builder, &(icmp ne i64 %free/builders, 0) { &ret &Seat::Builder }
+	; Never spend the last reserved builder slot on an ordinary connection.
+	&if icmp eq i64 %free/ordinary, 0 { &ret(none) }
+	&ret &Seat::Ordinary
+}

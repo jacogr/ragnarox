@@ -33,3 +33,23 @@ for accepted descendants, resolving the peer's hints against local
 history first. A known child covers its ancestors. Each peer still
 requires its own validation of a received block. A hint changes no
 local finality or fork choice.
+
+## Local connection policy
+
+Compare public keys in unsigned lexicographic byte order as in GP
+notation. Flip the preference if the high bits of their last octets
+differ. The preferred side may dial immediately. After a local
+five-second timeout the other side may also dial. Track disconnection
+time monotonically and suppress repeated starts while dialing. For
+crossed links retain the connection opened by the preferred side.
+On an equal preference retain the incumbent. Retire the losing handle
+and any streams belonging to it. Ignore late close events from that
+handle after replacement.
+
+The first 18 bytes of a validator's 128-byte metadata contain IPv6 and
+a little-endian port. Test dialing is restricted to literal ::1 and
+the configured port for the pinned peer. The builder suffix requests
+a reserved guest slot. A builder may use ordinary space when reserved
+capacity is full. Validator links have independent capacity. Account
+for remaining slots on admission and return them on close. Neither
+guest class changes CE 133 permissions.

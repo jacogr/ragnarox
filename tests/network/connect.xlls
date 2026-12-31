@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-network:peers> { %Relation }
+&import <rx-network:connect> { %PeerLink, %Seats, &Seat::Builder, &Seat::Ordinary, &Seat::Validator,
+	@peers.destination, @peers.loopback, @peers.due, @peers.install, @peers.retire, @peers.seat }
+
+; Metadata parsing alone cannot authorize network traffic.
+&test "validator metadata binds a literal address and configured little endian port" {
+	~data: [128 x i8] = zeroinitializer
+	~data[15] = 1
+	~data[18] = 99
+	%meta = @slice.from<&const i8>(&addr(~data[0]), 128)
+	&try(none) @peers.destination(%meta)
+	~data[16] = 1
+	~data[17] = 128
+	&try(none) @peers.destination(@slice.from<&const i8>(&addr(~data[0]), 127))
+	&try(none) @peers.loopback(%meta, 384)
+	%port = &try(success) @peers.loopback(%meta, 32769)
+	&try icmp eq i64 %port, 32769
+	~data[0] = 1
+	%remote = &try(success) @peers.destination(%meta)
+	&try icmp eq i8 %remote/address/data[0], 1
+	&try(none) @peers.loopback(%meta, 32769)
+}
+
+; Both endpoints should converge on the preferred socket in a crossed dial.
+&test "fallback dials wait and stale closes cannot retire a replacement" {
+	~r: %Relation = zeroinitializer
+	~r/local = true
+	~link: %PeerLink = zeroinitializer
+	&try !@peers.due(~r, ~link, false, 5000)
+	~r/remote = true
+	&try !@peers.due(~r, ~link, false, 4999)
+	&try @peers.due(~r, ~link, false, 5000)
+	&try !@peers.due(~r, ~link, true, 5000)
+	&try(none) @peers.install(~r, ~link, 0, true)
+	&try(success = 0) @peers.install(~r, ~link, 1, true)
+	&try !@peers.due(~r, ~link, false, 6000)
+	&try(success = 1) @peers.install(~r, ~link, 2, false)
+	&try !@peers.retire(~link, 1)
+	&try(success = 3) @peers.install(~r, ~link, 3, true)
+	&try(success = 4) @peers.install(~r, ~link, 4, false)
+	&try(none) @peers.install(~r, ~link, 2, true)
+	&try @peers.retire(~link, 2)
+	~r/preferred = true
+	&try @peers.due(~r, ~link, false, 0)
+	&try(success = 0) @peers.install(~r, ~link, 5, true)
+	&try(success = 6) @peers.install(~r, ~link, 6, false)
+	&try icmp eq i64 ~link/handle, 5
+}
+
+; Reservation is an admission preference independent of CE 133 permissions.
+&test "builder reservations spare ordinary and required validator capacity" {
+	~r: %Relation = zeroinitializer
+	~r/local = true
+	~free: %Seats = zeroinitializer
+	~free/builders = 1
+	&try(none) @peers.seat(~r, 0, ~free)
+	%reserved = &try(success) @peers.seat(~r, 1, ~free)
+	&try icmp eq i8 %reserved, &Seat::Builder
+	~free/ordinary = 1
+	~free/builders = 0
+	%fallback = &try(success) @peers.seat(~r, 1, ~free)
+	&try icmp eq i8 %fallback, &Seat::Ordinary
+	~free/ordinary = 0
+	&try(none) @peers.seat(~r, 1, ~free)
+	~r/remote = true
+	%required = &try(success) @peers.seat(~r, 1, ~free)
+	&try icmp eq i8 %required, &Seat::Validator
+	&try(none) @peers.seat(~r, 2, ~free)
+}
