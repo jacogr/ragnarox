@@ -1,0 +1,83 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:catalog> { %Catalog, @catalog.write }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %Publisher, %JournalSession, @journal.session.open }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Complete, &ReservationStatus::Pending, &ReservationStatus::Refused }
+&import <rx-node:auditstore> { %AuditIntent, @auditstore.intent, @auditstore.reserve, @auditstore.commit }
+&import <rx-node:auditlog> { %AuditTail, %AuditJournal, %AuditRow, @auditlog.read }
+
+; Use the resident journal as a transactional fixture with no file I/O.
+define private i1 @publish(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	&ret icmp ne i64 %payload/len, 0
+}
+
+; Isolate the byte-store contract from participant and signature checks.
+&test "audit completion and evidence share one revision and roll back together" {
+	~id: %StoreID = zeroinitializer
+	~head: %Tip
+	&try @tip.initial(~id, ~head)
+	~publisher: %Publisher = zeroinitializer
+	~publisher/commit = @publish
+	~session: %JournalSession
+	~store: %Store
+	~rows: [24 x %JournalRow]
+	~space: [8192 x i8]
+	%index = @slice.from(&addr(~rows[0]), 24)
+	%staging = @slice.from(&addr(~space[0]), 8192)
+	&try @journal.session.open(~id, ~head, &(@tip.bytes(~head)), zeroinitializer, %index, %staging, ~publisher, ~session, ~store)
+	~key: [32 x i8] = zeroinitializer
+	%hash = @slice.from<&const i8>(&addr(~key[0]), 32)
+	~catalog: %Catalog = zeroinitializer
+	~catalog/count = 1
+	~catalog/genesis = %hash
+	~catalog/best = %hash
+	~catalog/finalized = %hash
+	&try @store.begin(~store, true)
+	&try @catalog.write(@config.tiny(), ~store, ~catalog)
+	&try @store.finish(~store, true)
+	~right: %AuditIntent
+	&try @auditstore.intent(~right, %hash, 145, %hash, &s"positive")
+	&try @auditstore.reserve(~store, 1, ~right, true)
+	&try icmp eq i8 ~right/prior/status, &ReservationStatus::Acquired
+	~other: %AuditIntent
+	&try @auditstore.intent(~other, %hash, 145, %hash, &s"negative")
+	&try @auditstore.reserve(~store, 2, ~other, true)
+	&try icmp eq i8 ~other/prior/status, &ReservationStatus::Refused
+	~event: %AuditRow
+	~event/revision = 3
+	~event/seconds = 18
+	~event/peer = %hash
+	~event/kind = 145
+	~event/body = &s"signed"
+	~prior: %AuditTail = zeroinitializer
+	; A stale tail fails after staging the completion.
+	~prior/count = 1
+	&try !@auditstore.commit(~store, 2, %hash, ~prior, ~event, &addr(~right))
+	&try @auditstore.intent(~other, %hash, 145, %hash, &s"positive")
+	&try @auditstore.reserve(~store, 2, ~other, true)
+	&try icmp eq i8 ~other/prior/status, &ReservationStatus::Pending
+	~log: %AuditJournal
+	&try @store.begin(~store, false)
+	&try @auditlog.read(~store, %hash, 2, ~log)
+	&try @store.finish(~store, true)
+	&try icmp eq i64 ~log/tail/count, 0
+	; The original in-flight writer still has its exact response.
+	&try @auditstore.commit(~store, 2, %hash, ~log/tail, ~event, &addr(~right))
+	&try !@auditstore.reserve(~store, 2, ~other, false)
+	&try @auditstore.reserve(~store, 3, ~other, false)
+	&try icmp eq i8 ~other/prior/status, &ReservationStatus::Complete
+	&try @str.equal(~other/prior/signed, ~event/body)
+	&try @store.begin(~store, false)
+	&try @auditlog.read(~store, %hash, 3, ~log)
+	&try @store.finish(~store, true)
+	&try icmp eq i64 ~log/tail/count, 1
+	&try icmp eq i64 ~log/tail/revision, 3
+	&try @str.equal(~log/events[0]/body, ~other/prior/signed)
+}

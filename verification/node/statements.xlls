@@ -1,0 +1,178 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-audit:announce> { %AnnouncementBuffer, %Announcement, @announce.message }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:catalog> { %Catalog, @catalog.write }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %Publisher, %JournalSession, @journal.session.open }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Complete, &ReservationStatus::Pending }
+&import <rx-node:auditstore> { %AuditIntent, @auditstore.intent, @auditstore.reserve }
+&import <rx-node:auditlog> { %AuditRow }
+
+&import <rx-audit:view> { %Observations }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:candidates> { %Candidate }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-audit:vote> { %Vote, @vote.statement }
+&import <rx-network:judgment> { @ce145.write }
+
+&import <rx-node:statements> { %Statements, @statements.open, @statements.admit, @statements.restore }
+
+; Use the resident journal as a transactional fixture with no file I/O.
+define private i1 @publish(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	&ret icmp ne i64 %payload/len, 0
+}
+
+; Open an independent journal for each local role.
+define private i1 @exercise(ptr(&const %Bytes) %fields, i64 %local) {
+	~id: %StoreID = zeroinitializer
+	~head: %Tip
+	&try @tip.initial(~id, ~head)
+	~publisher: %Publisher = zeroinitializer
+	~publisher/commit = @publish
+	~session: %JournalSession
+	~store: %Store
+	~rows: [24 x %JournalRow]
+	~space: [8192 x i8]
+	%index = @slice.from(&addr(~rows[0]), 24)
+	%staging = @slice.from(&addr(~space[0]), 8192)
+	&try @journal.session.open(~id, ~head, &(@tip.bytes(~head)), zeroinitializer, %index, %staging, ~publisher, ~session, ~store)
+	~key: [32 x i8] = zeroinitializer
+	%hash = @slice.from<&const i8>(&addr(~key[0]), 32)
+	~catalog: %Catalog = zeroinitializer
+	~catalog/count = 1
+	~catalog/genesis = %hash
+	~catalog/best = %hash
+	~catalog/finalized = %hash
+	&try @store.begin(~store, true)
+	&try @catalog.write(@config.tiny(), ~store, ~catalog)
+	&try @store.finish(~store, true)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~i: i64 = 0
+	; Assign six independent fixture identities.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i]/ed/bytes = %fields[~i]
+		~i = add i64 ~i, 1
+	}
+	~keys[0]/bander/bytes = %fields[6]
+	~q: [2 x %Candidate] = zeroinitializer
+	~q[1]/present = true
+	~q[1]/hash[0] = 9
+	~block: %AuditBlock = zeroinitializer
+	~block/hash[31] = 7
+	~block/validators = @slice.from(&addr(~keys[0]), 6)
+	~block/reports = @slice.from(&addr(~q[0]), 2)
+
+	~vote: %Vote = zeroinitializer
+	~vote/core = 1
+	~vote/valid = true
+	~vote/signature = %fields[7]
+	~dst: [512 x i8]
+	~w: %Writer = @writer.from(@slice.from(&addr(~dst[0]), 512))
+	~data: [203 x i8] = zeroinitializer
+	~data[4] = 2
+	~data[71] = 1
+	~data[137] = 2
+	%suffix = @slice.from<&const i8>(&addr(~data[0]), 137)
+	&try @ce145.write(~w, ~block, 0, ~vote, %suffix)
+	&try icmp eq i64 ~w/pos, 103
+	~view: %Observations = zeroinitializer
+	~view/block = ~block
+	~view/block/slot = 3
+	~j: %Statements = zeroinitializer
+	&try @statements.open(~j, ~view, ~store, 1, %local, 1, %suffix, 18)
+	&try @statements.restore(~j, ~view, ~store, 1, %local, 1, false)
+	~event: %AuditRow
+	~event/revision = 2
+	~event/seconds = 18
+	~event/peer = ~keys[1]/ed/bytes
+	~event/kind = 145
+	~event/body = @slice.from<&const i8>(&addr(~dst[0]), 103)
+	; A distinct remote signer may be relayed before any duty arrives.
+	&if icmp ne i64 %local, 0 {
+		%accepted = &try(success) @statements.admit(~j, ~view, ~store, 1, 1, %suffix, ~event, null)
+		&try %accepted
+		&try @statements.open(~j, ~view, ~store, 2, %local, 1, %suffix, 18)
+		~event/peer = ~keys[2]/ed/bytes
+		~event/revision = 3
+		%duplicate = &try(success) @statements.admit(~j, ~view, ~store, 2, 1, %suffix, ~event, null)
+		&try %duplicate
+		&try @statements.open(~j, ~view, ~store, 2, %local, 1, %suffix, 18)
+		&try icmp eq i64 ~view/voted, 1
+		&try icmp eq i64 ~view/announced, 0
+		&ret @statements.restore(~j, ~view, ~store, 2, %local, 1, false)
+	}
+	~right: %AuditIntent
+	~msg: [43 x i8]
+	%req = &try(success) @vote.statement(~block, 1, 0, true, ~msg)
+	%report = @slice.from<&const i8>(&addr(~q[1]/hash[0]), 32)
+	&try @auditstore.intent(~right, %req/key, 145, %report, %req/message)
+	&try @auditstore.reserve(~store, 1, ~right, true)
+	&try icmp eq i8 ~right/prior/status, &ReservationStatus::Acquired
+	~event/revision = 3
+	~i = 0
+	; Neither transport identity can bypass the missing local duty.
+	&while icmp ult i64 ~i, 2 {
+		~event/peer = ~keys[~i]/ed/bytes
+		%fresh = &try(success) @statements.admit(~j, ~view, ~store, 2, 1, %suffix, ~event, &addr(~right))
+		&try !%fresh
+		%reuse = &try(success) @statements.admit(~j, ~view, ~store, 2, 1, %suffix, ~event, null)
+		&try !%reuse
+		~i = add i64 ~i, 1
+	}
+	~check = ~right
+	&try @auditstore.reserve(~store, 2, ~check, false)
+	&try icmp eq i8 ~check/prior/status, &ReservationStatus::Pending
+	&try @statements.open(~j, ~view, ~store, 2, 0, 1, %suffix, 18)
+	&try icmp eq i64 ~j/log/tail/count, 0
+	&try @statements.restore(~j, ~view, ~store, 2, 0, 1, false)
+	~claim: %Announcement = zeroinitializer
+	~claim/cores/has[1] = true
+	~buf: %AnnouncementBuffer
+	%duty = &try(success) @announce.message(~block, ~claim, ~buf)
+	~draw: %AuditIntent
+	&try @auditstore.intent(~draw, %duty/key, 240, @slice.from<&const i8>(&addr(~block/hash[0]), 32), %duty/message)
+	&try @auditstore.reserve(~store, 2, ~draw, true)
+	~event/peer = ~keys[0]/ed/bytes
+	~packet = ~event
+	~packet/revision = 4
+	~packet/kind = 240
+	~packet/body = %fields[8]
+	%posted = &try(success) @statements.admit(~j, ~view, ~store, 3, 1, %suffix, ~packet, &addr(~draw))
+	&try %posted
+	&try @statements.open(~j, ~view, ~store, 4, 0, 1, %suffix, 18)
+	~event/revision = 5
+	%issued = &try(success) @statements.admit(~j, ~view, ~store, 4, 1, %suffix, ~event, &addr(~right))
+	&try %issued
+	&try @auditstore.reserve(~store, 5, ~check, false)
+	&try icmp eq i8 ~check/prior/status, &ReservationStatus::Complete
+	&try @statements.open(~j, ~view, ~store, 5, 0, 1, %suffix, 18)
+	&try icmp eq i64 ~j/ownDuty, 0
+	&try icmp eq i64 ~j/ownVote, 1
+	&try @statements.restore(~j, ~view, ~store, 5, 0, 1, true)
+	~view/block/hash[31] = 8
+	&try @statements.open(~j, ~view, ~store, 5, 0, 1, %suffix, 18)
+	~event/revision = 6
+	~i = 0
+	; A completed right on another fork supplies no duty on this one.
+	&while icmp ult i64 ~i, 2 {
+		~event/peer = ~keys[~i]/ed/bytes
+		%early = &try(success) @statements.admit(~j, ~view, ~store, 5, 1, %suffix, ~event, null)
+		&try !%early
+		~i = add i64 ~i, 1
+	}
+	&try @statements.open(~j, ~view, ~store, 5, 0, 1, %suffix, 18)
+	&try icmp eq i64 ~j/log/tail/count, 0
+	&ret @statements.restore(~j, ~view, ~store, 5, 0, 1, true)
+}
+
+; Exercise both local release and independent relay paths.
+define i1 @rx_statements(ptr(&const %Bytes) %fields) {
+	&try @exercise(%fields, 0)
+	&ret @exercise(%fields, 5)
+}

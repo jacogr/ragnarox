@@ -1,0 +1,74 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from, @writer.byte }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read, @catalog.write }
+&import <rx-storage:reservation> { %Reservation, &ReservationStatus::Acquired, @reservation.lookup, @reservation.complete }
+&import <rx-node:auditlog> { %AuditRow, %AuditTail, @auditlog.append }
+
+; The caller holds the buffers for the entire signing attempt.
+%AuditIntent = &struct { key: [69 x i8], binding: [32 x i8], row: [512 x i8], prior: %Reservation }
+
+; Bind the exact GP message to this signing key, operation and immutable scope.
+define i1 @auditstore.intent(&ref %AuditIntent ~claim, %Bytes %local, i8 %kind, %Bytes %scope, %Bytes %message) {
+	~w = @writer.from(@slice.from(&addr(~claim/key[0]), 69))
+	&try @bytes.write.fixed(~w, 4, &s"NAS1")
+	&try @bytes.write.fixed(~w, 32, %local)
+	&try @writer.byte(~w, %kind)
+	&try @bytes.write.fixed(~w, 32, %scope)
+	@blake2b.256(%message, ~claim/binding)
+	&ret true
+}
+
+; Commit a new irreversible signing right before calling the external provider.
+define private i1 @auditstore.check(&const %Store ~db, i64 %revision, &ref %AuditIntent ~claim, i1 %acquire) {
+	~buf: %CatalogBytes
+	~catalog: %Catalog
+	&try @catalog.read(@config.tiny(), ~db, ~buf, ~catalog)
+	&try icmp eq i64 ~catalog/revision, %revision
+	&try @reservation.lookup(~db, @slice.from<&const i8>(&addr(~claim/key[0]), 69),
+		@slice.from<&const i8>(&addr(~claim/binding[0]), 32), @slice.from(&addr(~claim/row[0]), 512), %acquire, ~claim/prior)
+	; Lookup, pending and completed attempts cannot advance the catalog.
+	&if icmp ne i8 ~claim/prior/status, &ReservationStatus::Acquired { &ret true }
+	&ret @catalog.write(@config.tiny(), ~db, ~catalog)
+}
+
+; A failed transaction leaves no reusable callback permission.
+define i1 @auditstore.reserve(&const %Store ~db, i64 %revision, &ref %AuditIntent ~claim, i1 %acquire) {
+	&try @store.begin(~db, %acquire)
+	%ok = @auditstore.check(~db, %revision, ~claim, %acquire)
+	&try @store.finish(~db, %ok)
+	&ret %ok
+}
+
+; A local signature and its first evidence row become visible together.
+define private i1 @auditstore.publish(&const %Store ~db, i64 %revision, %Bytes %hash, &const %AuditTail ~prior,
+		%AuditRow %event, ptr(%AuditIntent) %intent) {
+	~buf: %CatalogBytes
+	~catalog: %Catalog
+	&try @catalog.read(@config.tiny(), ~db, ~buf, ~catalog)
+	&try icmp eq i64 ~catalog/revision, %revision
+	&try icmp eq i64 %event/revision, &(add i64 %revision, 1)
+	; A relayed statement or a verified re-enveloping has no new signing right.
+	&if icmp ne ptr %intent, null {
+		&try icmp eq i8 %intent[0]/prior/status, &ReservationStatus::Acquired
+		&try @reservation.complete(~db, @slice.from<&const i8>(&addr(%intent[0]/key[0]), 69),
+			@slice.from<&const i8>(&addr(%intent[0]/binding[0]), 32), %event/body, @slice.from(&addr(%intent[0]/row[0]), 512))
+	}
+	&try @auditlog.append(~db, %hash, ~prior, %event)
+	&ret @catalog.write(@config.tiny(), ~db, ~catalog)
+}
+
+; Never acknowledge an event before the writer closes successfully.
+define i1 @auditstore.commit(&const %Store ~db, i64 %revision, %Bytes %hash, &const %AuditTail ~prior,
+		%AuditRow %event, ptr(%AuditIntent) %intent) {
+	&try @store.begin(~db, true)
+	%ok = @auditstore.publish(~db, %revision, %hash, ~prior, %event, %intent)
+	&try @store.finish(~db, %ok)
+	&ret %ok
+}
