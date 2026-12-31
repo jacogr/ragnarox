@@ -368,6 +368,48 @@ both duty buffers for 80 plus 33 bytes per origin, and obligation
 slots for the complete history including any new children. The
 returned view borrows the target and workspace.
 
+## Local GRANDPA signing
+
+Use `rx-storage:votes` only after verifying the electorate, local role,
+round decision and candidate on the accepted chain. The backend treats
+keys, commitments and signatures as opaque bytes. The role verifies
+every response against the original message before completion, verifies
+cached signatures again and checks current authorization before release.
+Use a single durable store per signing identity on this chain. Restoring
+an older database or running independent copies can permit double votes.
+
+In the same write transaction as the heads revision, call
+`@votes.activate` with the verified `%ActiveRound`. Roll back the entire
+transaction on failure. Initialize once at set 0 round 1. Advance to
+a higher local round with the same authority or to round 1 of the
+next set with its new commitment. Receipt of newer votes alone does
+not advance the local selector. Use `@votes.current` for exact
+comparison inside a transaction. The authority commitment is
+BLAKE2b-256 over ASCII RXGA1, genesis hash, u64 set, change anchor
+signed header hash and posterior root, u16 validator count and ordered
+Ed25519 public keys. All integers use little endian.
+
+Supply independent heads scratch and a 246-byte row in `%VoteSpace`.
+Keep inputs separate from both. The response borrows the row.
+
+* `@storage.vote` checks the current eligible heads and revision,
+  genesis and active selector before reserving. Only `Acquired`
+  authorizes one signing request. A primary (0) is optional. A prevote
+  (1) must complete before precommit (2). Moving forward closes
+  outstanding earlier replies, even for an overlapping key.
+* `@storage.vote.complete` requires the original acquisition revision
+  and a verified 64-byte signature. Never retry signing on uncertainty.
+  Use `@storage.vote.read` for historical readback of an exact intent
+  even after handoff. Its heads argument grants no authority.
+  An unresolved reservation stays pending.
+* F stores RXGF1, genesis, u64 set and round, and authority. W plus
+  the signing key stores the echoed key including prefix, u64 set
+  and round, phase byte, u64 acquisition revision and completion byte.
+  Both rows end in a 32-byte BLAKE2b-256 checksum. G plus the signing
+  key, u64 set and round and phase byte identifies an RXR1 reservation.
+  Its binding is genesis, authority and BLAKE2b-256 of the entire
+  [RXGV1 message](../finality/README.md), including the posterior root.
+
 ## Reopen replay
 
 Follow the [signed replay setup](../verification/stf/README.md#complete-signed-block-replay)

@@ -21,6 +21,7 @@ def native(out, source, level):
                "work", "erasure", "merkle", "pvm", "guarantee", "lib/crypto")
     imports = [arg for path in modules for arg in ("-I", f"rx-{Path(path).name}={path}")]
     imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    imports.extend(["-I", "rx-storage-tests=verification/storage"])
     imports.extend(["-I", "rx-assurance-tests=tests/assurance"])
     return build_library(out, HERE / source, imports, level=level,
                          libraries=(ROOT / "build/storage/sqlite3.o",))
