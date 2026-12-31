@@ -111,6 +111,28 @@ class Restart(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflict"):
             agreement(nodes)
 
+    def test_shortfall(self):
+        """Detect a dropped prevote separately from a missing local signature."""
+        nodes = [dict(inspect(self.rows), position=i) for i in range(6)]
+        rnd = struct.pack("<QQ", 0, 2)
+        # Each synthetic sender has both completed local phase records.
+        for i, node in enumerate(nodes):
+            # Populate both formal address spaces without constructing new signatures.
+            for phase in (1, 2):
+                key = b"G" + bytes([i]) * 32 + rnd + bytes([phase])
+                node["safety"]["votes"][key.hex()] = ["binding", "response"]
+                # Node five lacks two prevotes. All nodes have only four precommits.
+                for j, receiver in enumerate(nodes):
+                    absent = (phase == 1 and j == 5 and i < 2) or (phase == 2 and i >= 4)
+                    # Add only delivered messages to the receiver index.
+                    if not absent:
+                        name = b"L" + rnd + struct.pack("<HB", i + 6 * (phase - 1), 0)
+                        receiver["safety"]["ballots"][name.hex()] = "message"
+        report = agreement(nodes)
+        self.assertEqual(report["below_threshold"][5], [[2, 1, 4], [2, 2, 4]])
+        self.assertEqual(report["below_threshold"][0], [[2, 2, 4]])
+        self.assertIn([2, 1, 0], report["missing"][5])
+
     def test_votes(self):
         """Verify public signatures, pending completion and irreversible outcomes."""
         key, mark = voting(self.rows, self.anchor, self.signer, self.target)
@@ -122,6 +144,10 @@ class Restart(unittest.TestCase):
             compare(pending, complete)
             with self.assertRaisesRegex(ValueError, "lost signed|response"):
                 compare(complete, pending)
+            missing = dict(self.rows)
+            del missing[mark]
+            with self.assertRaisesRegex(ValueError, "watermark"):
+                inspect(missing, level, True)
             with self.assertRaisesRegex(ValueError, "signature"):
                 inspect({**self.rows, key: seal(unsigned + bytes(64))}, level)
         with self.assertRaisesRegex(ValueError, "watermark"):

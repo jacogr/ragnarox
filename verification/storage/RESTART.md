@@ -41,7 +41,10 @@ an empty voting history. The missing field lists absent peer ballots
 by receiver, each as [round, phase, sender], where phase 1 is prevote
 and phase 2 is precommit. It compares with the senders' completed local
 reservations. Delivery gaps are evidence for investigation and do not
-establish a cause.
+establish a cause. The below_threshold field reports each receiver's
+[round, phase, distinct voters] where fewer than five voted. Five votes
+alone cannot establish support for any particular target. An open round
+can legitimately have a shortfall at the time of capture.
 
 A second snapshot must retain every old block and decision, preserve
 completed responses and keep pending bindings unchanged. A best-head

@@ -179,6 +179,42 @@ def missing(nodes):
     return result
 
 
+def shortfalls(nodes):
+    """Count distinct received voters against the necessary Tiny threshold."""
+    rounds = set()
+    seen = {}
+    # Include active rounds even if every incoming ballot is missing.
+    for node in nodes:
+        safety = node["safety"]
+        cursor = safety["cursor"]
+        # A genesis-only archive has no current vote round.
+        if cursor:
+            rounds.add(cursor[1])
+        # Include rounds known only from a local signed intent.
+        for key in safety["votes"]:
+            rounds.add(int.from_bytes(bytes.fromhex(key)[41:49], "little"))
+        # Group verified L rows by receiver, round and phase.
+        for key in safety["ballots"]:
+            raw = bytes.fromhex(key)
+            rnd = int.from_bytes(raw[9:17], "little")
+            slot = int.from_bytes(raw[17:19], "little")
+            rounds.add(rnd)
+            seen.setdefault((node["position"], rnd, 1 + slot // 6), set()).add(slot % 6)
+    result = {}
+    # Fewer than five distinct voters cannot form a quorum in this fixture.
+    for rnd in sorted(rounds):
+        # Prevotes and precommits must reach the threshold independently.
+        for phase in (1, 2):
+            # Report even an entirely absent phase for a known round.
+            for node in nodes:
+                pos = node["position"]
+                count = len(seen.get((pos, rnd, phase), ()))
+                # Sufficient voter count alone cannot prove ancestry support.
+                if count < 5:
+                    result.setdefault(pos, []).append([rnd, phase, count])
+    return result
+
+
 def agreement(nodes):
     """Check all six public identities at their common hard-finalized target."""
     require(sorted(n["position"] for n in nodes) == list(range(6)), "six distinct positions required")
@@ -198,7 +234,8 @@ def agreement(nodes):
             require(signatures.setdefault(key, value) == value, "cross-node signing conflict")
     return dict(finalized=target, root=roots[target]["root"], slot=roots[target]["slot"],
                 best_slots=[n["history"][n["best"]]["slot"] for n in nodes],
-                checked_signatures=total, unique_votes=len(signatures), missing=missing(nodes))
+                checked_signatures=total, unique_votes=len(signatures), missing=missing(nodes),
+                below_threshold=shortfalls(nodes))
 
 
 def summary(snapshot):
