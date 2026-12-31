@@ -102,3 +102,52 @@ eligibility without moving finality. Verify both stored targets and
 the round again. The restart retains the local accepted wire list and
 audit transcript in the test process. SQLite holds the posteriors,
 heads, signer records and decision journal.
+
+## Complete schedule and cold restart
+
+After the same setup, run the complete fixture with
+
+```sh
+python3 -B verification/network/loopback.py "$RX_ADAPTER" "$RX_IDENTITIES"
+```
+
+This includes synchronization, audit, finality, the competing branch
+and journal replay above. Each node derives all three newly finalized
+targets in order. Even after reaching the tip, it must be able to
+publish the exact share for each earlier target. For every target,
+deliver a corrupted CE 244 share first and require a reset without
+crediting any signer. Collect the six valid shares at peer zero,
+then distribute one CE 245 aggregate to all six peers. Compare the
+complete signer list and bytes at each destination. This uses the
+local test profile and public enrollment only.
+
+After coordinator reopen, compare all 18 individual releases with
+their original bytes. Permit only inspection and release from completed
+records on both restarts, so a new signature cannot mask a missing
+record. Close the parent sockets and writers, then
+start a new Python interpreter at the same build level. It receives
+only directory paths, public configuration and the optimization level.
+Each node reads its own SQLite archive in insertion order. Execute
+all signed wires from configured genesis and compare all 19 records
+and roots in each of the 30 snapshots, including the sibling. Rebuild
+the audit openings and verify the twelve saved signed statements per
+peer. Check the journal, round, best and finalized identities again.
+
+New listeners recover the package from historical custody via CE 138
+and repeat both BEEFY exchanges for every finalized target. The
+saved package and share bytes serve only as comparison data. The
+numbered statement files are a local test transcript. This covers
+a clean restart of the six-peer schedule in a separate process.
+It does not cover abrupt termination during a write, persistence of
+all volatile inboxes or six independently scheduled OS processes.
+
+## Interoperability limits
+
+The [stream profile](STREAMS.md) records the pinned JAMNP-S revision
+and the incompatible messages kept on a separate local listener.
+The mesh uses a fixed public roster and scheduled pairs. It omits
+CE 129 state range proofs, grid forwarding, dynamic previous/current/next
+membership and dialing, metadata-based discovery and actual builder
+slot reservation. The builder suffix is a negotiation preference.
+The exercise makes no claim of general JAM peer interoperability,
+production credential handling or Full-scale network behavior.
