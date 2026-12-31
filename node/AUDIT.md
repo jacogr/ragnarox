@@ -236,7 +236,7 @@ quorum, a pending right or a signature from a different branch cannot
 substitute for that vote. This decision leaves peer service, retransmission
 and incomplete duties active.
 
-Run the following on a **closed** shard panel with the original ports free.
+Run the following on a **closed** shard panel using fresh loopback ports.
 The diagnostic image uses separate flags from the capture image.
 
 ```sh
@@ -268,3 +268,12 @@ diagnostic uses stderr exclusively, separately from the head and shard
 traces. The test compares signed history and preserved records, checks a
 completed restart, repeats interrupted recovery with two then three
 holders on fresh copies, and rejects eight damaged local records.
+
+For the independent finality control, build another probe with
+`-Dnode_duty_pause` as well as `-Dnode_restart_trace` and add
+`--paused PATH_TO_PAUSED_PROBE` to the restart command. The five other
+validators already have the signed release. Owner 5 catches up from its
+slot-one copy, then finalizes with a pending announcement. On the next
+normal restart, peer finality still cannot replace the local judgment.
+The test records each process session separately, requires evaluation
+on both launches and checks every pending-owner row remains unchanged.
