@@ -169,7 +169,7 @@ def transaction(lib, run, parts, full, read):
 def family_run(lib, native, full, directory, records, times):
     """Preserve exactly the same accepted versions in both stores."""
     header = load(directory, 0, records[0])[0]
-    identity = os.urandom(32) + blake2b(header, digest_size=32).digest() + (FULL if full else PROFILE)
+    identity = os.urandom(32) + blake2b(header, digest_size=32).digest() + (FULL if full else PROFILE) + bytes(1)
     # Allow five operations per version and upper bounds for links, maps and framing.
     capacity = sum(sum(sizes) + 2 * sizes[0] + 4096 for sizes, _ in records)
     space = (5 * len(records), capacity)
