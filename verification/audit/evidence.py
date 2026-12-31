@@ -41,7 +41,7 @@ def main():
     """Verify all signed inputs and invalidate each one in isolation."""
     path = bander.build()
     args = evidence()
-    roots = [x for src in ("audit", "stf", "types", "codecs", "lib/crypto")
+    roots = [x for src in ("network", "audit", "stf", "types", "codecs", "lib/crypto")
              for x in ("-I", f"rx-{Path(src).name}={src}")]
     # Compile a separate image for each optimization level.
     for level in ("-O0", "-O3"):

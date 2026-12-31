@@ -1,0 +1,137 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local RXAA1. Standard CE 144 cannot carry the GP v0.8.1 signed set.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-audit:view> { %Observations }
+&import <rx-audit:announce> { @announce.signed }
+&import <rx-audit:first> { @announce.initial }
+&import <rx-audit:observations> { %AuditReason, @observations.initial, @observations.propose, @observations.later }
+
+%AuditPacket = &struct {
+	validator: i64, tranche: i64, initial: %Bytes, reasons: %Slice(%AuditReason), signature: %Bytes
+}
+
+; Authorize a newly signed local addition against the current log. Relays
+; should forward already admitted original bytes, preserving prior evidence.
+define private i1 @packet.check(&const %Observations ~view, i64 %now, &const %AuditPacket ~item) {
+	&try icmp ule i64 ~view/block/reports/len, 341
+	&try icmp ule i64 ~view/block/validators/len, 1023
+	; The initial draw reconstructs all members without per-core reasons.
+	&if icmp eq i64 ~item/tranche, 0 {
+		&try icmp eq i64 ~item/reasons/len, 0
+		&try(success) @announce.initial(~view/block, %now, ~item/validator, ~item/initial, ~item/signature)
+		&ret true
+	}
+	&try icmp eq i64 ~item/initial/len, 0
+	~claim = &try(success) @observations.propose(~view, %now, ~item/validator, ~item/tranche, ~item/reasons)
+	&ret @announce.signed(~view/block, ~claim, ~item/signature)
+}
+
+; Every nonempty witness list accompanies one report-specific draw.
+define private i1 @reason.write(&ref %Writer ~w, %AuditReason %reason) {
+	&try @fixed.write(~w, 2, %reason/core)
+	&try @fixed.write(~w, 2, %reason/witnesses/len)
+	; A negative vote in the authenticated log needs no further proof.
+	&if icmp eq i64 %reason/witnesses/len, 0 { &ret icmp eq i64 %reason/proof/len, 0 }
+	~i: i64 = 0
+	; Serialize indices individually to avoid host endianness and alignment.
+	&while icmp ult i64 ~i, %reason/witnesses/len {
+		&try @fixed.write(~w, 2, &(zext i16 %reason/witnesses/data[~i] to i64))
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~w, 96, %reason/proof)
+}
+
+; Keep the destination disjoint from the evidence and observation arena.
+define ?%Bytes @rxaa.write(&const %Observations ~view, i64 %now, &const %AuditPacket ~item, %Slice(i8) %dst) {
+	; Recheck duties before sending even after a successful signer callback.
+	&if !@packet.check(~view, %now, ~item) { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	; Identify this local version before the fork and signer fields.
+	&if !@bytes.write.fixed(~w, 5, &s"RXAA1") { &ret(none) }
+	%hash = @slice.from<&const i8>(&addr(~view/block/hash[0]), 32)
+	; Match the full signed block identity.
+	&if !@bytes.write.fixed(~w, 32, %hash) { &ret(none) }
+	; Preserve the prior validator index for relays.
+	&if !@fixed.write(~w, 2, ~item/validator) { &ret(none) }
+	; The tranche is a single byte in the signed message.
+	&if !@fixed.write(~w, 1, ~item/tranche) { &ret(none) }
+	; Initial announcements always carry a zero count.
+	&if !@fixed.write(~w, 2, ~item/reasons/len) { &ret(none) }
+	; Only the first draw has a single block-wide proof.
+	&if icmp eq i64 ~item/tranche, 0 {
+		; Require the complete Bandersnatch proof.
+		&if !@bytes.write.fixed(~w, 96, ~item/initial) { &ret(none) }
+	}
+	~i: i64 = 0
+	; Encode all reasons for this particular signature together.
+	&while icmp ult i64 ~i, ~item/reasons/len {
+		; Never release a subset when the arena fills up.
+		&if !@reason.write(~w, ~item/reasons/data[~i]) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	; The final Ed25519 signature covers the GP statement.
+	&if !@bytes.write.fixed(~w, 64, ~item/signature) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Parse into disjoint caller scratch. Commit a verified observation only
+; after stream completion and exact message consumption.
+define i1 @rxaa.accept(&ref %Observations ~view, i64 %now, %Bytes %body,
+		%Slice(%AuditReason) %slots, %Slice(i16) %indices) {
+	&try icmp ule i64 ~view/block/reports/len, 341
+	&try icmp ule i64 ~view/block/validators/len, 1023
+	&try icmp ule i64 %body/len, 731892
+	~r: %Reader = @reader.from(%body)
+	%magic = &try(success) @reader.take(~r, 5)
+	&try @str.equal(%magic, &s"RXAA1")
+	%hash = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%hash, @slice.from<&const i8>(&addr(~view/block/hash[0]), 32))
+	%who = &try(success) @fixed.read(~r, 2)
+	%when = &try(success) @fixed.read(~r, 1)
+	%count = &try(success) @fixed.read(~r, 2)
+	; An initial draw has no separate witness lists or index hints.
+	&if icmp eq i64 %when, 0 {
+		&try icmp eq i64 %count, 0
+		%proof = &try(success) @reader.take(~r, 96)
+		%sig = &try(success) @reader.take(~r, 64)
+		&try @reader.empty(~r)
+		&ret @observations.initial(~view, %now, %who, %proof, %sig)
+	}
+	&try icmp ule i64 %count, ~view/block/reports/len
+	%reasons = &try(success) @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	~used: i64 = 0
+	; No caller-visible log entry changes until all reasons validate.
+	&while icmp ult i64 ~i, %count {
+		~reason: %AuditReason = zeroinitializer
+		~reason/core = &try(success) @fixed.read(~r, 2)
+		%n = &try(success) @fixed.read(~r, 2)
+		&try icmp ule i64 %n, ~view/block/validators/len
+		; Zero selects the prior negative judgment route.
+		&if icmp ne i64 %n, 0 {
+			%ids = &try(success) @slice.sub(%indices, ~used, %n)
+			~j: i64 = 0
+			; The proof verifier resolves distinct indices against the log.
+			&while icmp ult i64 ~j, %n {
+				%id = &try(success) @fixed.read(~r, 2)
+				%ids/data[~j] = trunc i64 %id to i16
+				~j = add i64 ~j, 1
+			}
+			~reason/witnesses = @slice.from<&const i16>(%ids/data, %n)
+			~used = add i64 ~used, %n
+			~reason/proof = &try(success) @reader.take(~r, 96)
+		}
+		%reasons/data[~i] = ~reason
+		~i = add i64 ~i, 1
+	}
+	%signature = &try(success) @reader.take(~r, 64)
+	&try @reader.empty(~r)
+	&ret @observations.later(~view, %now, %who, %when, %reasons, %signature)
+}

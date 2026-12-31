@@ -154,3 +154,72 @@ statement from that position fails and leaves the first in place.
 Before authoring, `@inbox.collect` verifies and sorts the retained items
 into disjoint caller slots. The output borrows the inbox storage.
 This collection alone establishes neither custody nor availability.
+
+## CE 145 judgment publication
+
+The single [judgment message](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L787-L828)
+contains concatenated rows without a batch prefix. Bound the local
+batch to 1,023 rows of at most 306 bytes each. A positive row uses 103
+bytes. A negative adds the exact 137 or 203 bytes after the accepted
+guarantee's work report, including the slot, credential count and
+ordered signatures. Supply disjoint output storage to `@ce145.write`.
+Discard the entire staged message on failure.
+
+Require FIN and a complete successful `@ce145.read` before using
+any row. Parsed rows borrow the frame and remain untrusted. Resolve
+each report independently, fetching missing reports with CE 136.
+Select the supporting suffix with `@ce145.support` from the exact
+guarantee in locally accepted history. Use the epoch of the prior validator
+set from availability history,
+the associated core and the original accepted guarantee suffix for
+`@ce145.verify`. Never derive the expected suffix from the incoming
+judgment. The audit signature authenticates the report hash in the
+valid or invalid domain. Neither epoch nor supporting evidence is
+signed by that auditor.
+
+Keep missing history pending without changing the observation log.
+Forwarding can change the authenticated transport identity. Verify
+the signer at its original position. Pass only verified votes to
+`@observations.vote`. Repeated or conflicting votes and progression
+to a dispute follow the [audit policy](../audit/README.md).
+
+## Local audit additions
+
+Use CE 240 only on the separately negotiated local profile. No
+standard CE 144 stream can carry this version of the GP signed
+statement. One RXAA1 message represents one signed addition. Require
+request FIN and exact consumption before applying it. Authenticate
+and authorize the peer separately from the original auditor.
+
+| Field | Bytes |
+| --- | ---: |
+| ASCII RXAA1 | 5 |
+| Accepted sealed header hash | 32 |
+| Prior validator position, LE16 | 2 |
+| Tranche | 1 |
+| Reason count, LE16 | 2 |
+| Initial proof for tranche zero, otherwise each reason in order | variable |
+| Ed25519 signature on the GP announcement | 64 |
+
+Tranche zero requires zero reasons and one 96-byte Bandersnatch proof.
+Recompute the complete set from the draw. Later tranches carry zero
+to 341 reasons. Each has a LE16 core and LE16 witness count. A zero
+count requires a verified negative judgment in the recipient's log.
+Otherwise supply that many LE16 positions followed by the 96-byte
+report-specific proof. Require distinct authenticated commitments
+from the preceding tranche. The proof and positions support the duty.
+The signature covers the GP statement reconstructed from the entire
+set, including its report digests and header identity. Witness
+positions alone cannot prove absence of a timely vote.
+
+Enforce 731,892 bytes per body at most, with at most 1,023 positions
+per reason. A first-tranche message occupies 202 bytes. Supply a
+disjoint reason array and aligned witness slots to `@rxaa.accept`.
+The parser retains no views into the frame or scratch. Maintain
+one [observation log](../audit/README.md) per block. A missing
+dependency requires local verification before retrying.
+
+Use `@rxaa.write` for newly signed local additions. It rechecks
+selection against the current log. Preserve the original body for
+relaying after independent acceptance. A delayed positive can change
+local selection while an earlier remote addition remains valid.
