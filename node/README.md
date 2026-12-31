@@ -170,3 +170,30 @@ pending child of the selected tip. It requires an unchanged revision,
 matching heads and a unique extension without equivocation or banned
 accumulation. This temporary response path cannot change fork choice or
 authorize a vote. The node loop still rejects updates pending live import.
+
+## Public Tiny signing build
+
+Only the explicit public fixture target links the test signing archive.
+Its keys are deterministic, public and unsuitable for operational use.
+Run these commands from the repository root with the usual build dependencies.
+
+```sh
+make node-public-tiny
+make verify-node-signers
+```
+
+The first command writes `build/ragnarox`. Run `make node` to replace it
+with the ordinary build. The second runs a separate, opt-in link test
+at O0 and O3. It feeds the public genesis validator roster to the linked
+providers in a fresh directory with an empty PATH. It checks all six
+positions, wrong signing indices, a mismatched Ed25519 key and a trailing
+byte. Neither runtime needs a checkout or a signing subprocess.
+
+[The fixture archive](../verification/node/signer/src/lib.rs) uses the
+existing pinned Bandersnatch and BLS libraries. It embeds the Tiny SRS,
+whose digest the verifier checks before use. QUICHE's linked BoringSSL
+supplies TLS and the Ed25519 signing API. JAM Ed25519 verification always
+uses xllc-lib's ZIP 215 checks, including on locally generated signatures.
+BoringSSL verification has different acceptance rules and cannot override
+a consensus rejection. The fixture build initializes these providers.
+Block production and voting are separate integration steps.

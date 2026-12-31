@@ -7,7 +7,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 root="$PWD/build/network"
 target=librx_transport.so
 # The executable and verification library share the pinned Bazel package.
-if [[ ${1:-} == node ]]; then
+if [[ ${1:-} == node || ${1:-} == sign ]]; then
     target=ragnarox
 fi
 git submodule update --init --checkout vendor/quiche
@@ -60,7 +60,26 @@ cp "$src"/{adapter.cc,engine.inc,exports.map,clock_local.h} quiche/rx/
 
 # Stage native objects only for the standalone executable.
 if [[ $target == ragnarox ]]; then
-    cp "$root/../node.o" "$root/../storage/sqlite3.o" quiche/rx/
+    # A standalone verification image must never replace the node executable.
+    output=ragnarox
+    object=node
+    if [[ $1 == sign ]]; then
+        output=sign
+        object=sign
+    # Keep a public fixture object separate from the normal listener build.
+    elif [[ ${2:-} == public-tiny ]]; then
+        object=node-public-tiny
+    fi
+    cp "$root/../$object.o" quiche/rx/node.o
+    cp "$root/../storage/sqlite3.o" quiche/rx/
+    # Only the explicit Tiny fixture target includes signing code.
+    if [[ ${2:-} == public-tiny ]]; then
+        cp "$root/../node-public/release/librx_node_public.a" quiche/rx/
+        echo 'RX_NODE_LIBS = ["rx/librx_node_public.a"]' >> quiche/BUILD.bazel
+    # Regular builds must have no dependency on the signing archive.
+    else
+        echo 'RX_NODE_LIBS = []' >> quiche/BUILD.bazel
+    fi
     cat "$src/node.bazel" >> quiche/BUILD.bazel
 fi
 
@@ -82,9 +101,9 @@ if [[ $target == ragnarox ]]; then
     fi
     # Reject unresolved libraries and shared transport, TLS or SQLite objects.
     if grep -E 'not found|lib(rx_transport|ssl|crypto|sqlite3)[.]' "$root/$target.deps"; then exit 1; fi
-    cp "$image" "$root/../$target.tmp"
-    chmod u+w "$root/../$target.tmp"
-    mv "$root/../$target.tmp" "$root/../$target"
+    cp "$image" "$root/../$output.tmp"
+    chmod u+w "$root/../$output.tmp"
+    mv "$root/../$output.tmp" "$root/../$output"
     exit 0
 fi
 
