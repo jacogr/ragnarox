@@ -1,0 +1,124 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Decode the closed tool set into owned, fixed-width query selectors.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:buffer> { %Buffer, @buffer.reset }
+&import <lib:encoding/hex> { @hex.decode_byte }
+&import <lib:encoding/json_reader> { %JsonToken, &JsonKind::String, @json.reader, @json.value }
+&import <rx-mcp:object> { %Object, @rpc.get, @rpc.object, @rpc.is }
+
+%Tool = &enum i8 { Invalid, Heads, Block, Ancestry, State, Changes }
+%ToolCall = &struct {
+	tool: %Tool, revision: i64, hash: [32 x i8], other: [32 x i8],
+	lo: [31 x i8], hi: [31 x i8], depth: i64
+}
+
+; Parse canonical nonzero decimal integers without wrapping at the u64 edge.
+define private i1 @args.number(%Bytes %src, &ref i64 ~out) {
+	&try icmp ne i64 %src/len, 0
+	&try icmp ule i64 %src/len, 20
+	&try icmp ne i8 %src/data[0], '0'
+	~n: i64 = 0
+	~i: i64 = 0
+	; Bound each multiply and add by the largest remaining prefix.
+	&while icmp ult i64 ~i, %src/len {
+		%d = sub i8 %src/data[~i], '0'
+		&try icmp ule i8 %d, 9
+		%v = zext i8 %d to i64
+		&try icmp ule i64 ~n, &(udiv i64 &(sub i64 -1, %v), 10)
+		~n = add i64 &(mul i64 ~n, 10), %v
+		~i = add i64 ~i, 1
+	}
+	~out = ~n
+	&ret true
+}
+
+; Decode exactly one pair of hex digits for each byte of a hash or key.
+define private i1 @args.hex(%Bytes %src, ptr(i8) %dst, i64 %size) {
+	&try icmp eq i64 %src/len, &(mul i64 %size, 2)
+	~i: i64 = 0
+	; No prefix, separators or missing leading zeros are accepted.
+	&while icmp ult i64 ~i, %size {
+		%at = mul i64 ~i, 2
+		&try @hex.decode_byte(%src/data[%at], %src/data[&(add i64 %at, 1)], %dst[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Consume decoded string bytes before the next value invalidates scratch.
+define private i1 @args.string(%Bytes %src, &ref %Buffer ~scratch, ptr(i8) %dst, i64 %size, &ref i64 ~revision) {
+	~r = @json.reader(%src)
+	~t: %JsonToken
+	&try @json.value(~r, ~scratch, ~t)
+	&try icmp eq i32 ~t/kind, &JsonKind::String
+	; Only a revision uses decimal string encoding.
+	&if icmp eq i64 %size, 0 { &ret @args.number(~t/text, ~revision) }
+	&ret @args.hex(~t/text, %dst, %size)
+}
+
+; Match the tool name before consulting tool-specific fields.
+define private %Tool @args.tool(%Bytes %name) {
+	; Empty selectors are reserved for the heads tool.
+	&if @rpc.is(%name, &s"chain_heads") { &ret &Tool::Heads }
+	; A block query never follows a parent.
+	&if @rpc.is(%name, &s"chain_block") { &ret &Tool::Block }
+	; Ancestry has a separate required depth.
+	&if @rpc.is(%name, &s"chain_ancestry") { &ret &Tool::Ancestry }
+	; State is a single-key lookup.
+	&if @rpc.is(%name, &s"chain_state") { &ret &Tool::State }
+	; Changes always requires two targets and both interval bounds.
+	&if @rpc.is(%name, &s"chain_changes") { &ret &Tool::Changes }
+	&ret &Tool::Invalid
+}
+
+; Require the exact advertised field set, ignoring only outer MCP metadata.
+define private i1 @args.read(%Bytes %params, &ref %Buffer ~scratch, &ref %ToolCall ~call) {
+	~p: %Object
+	&try @rpc.object(%params, ~p)
+	~call/tool = @args.tool(@rpc.get(~p, &s"name"))
+	&try icmp ne i8 ~call/tool, &Tool::Invalid
+	%raw = @rpc.get(~p, &s"arguments")
+	~args: %Object
+	~args/count = 0
+	; Missing arguments are equivalent to an empty object.
+	&if icmp ne i64 %raw/len, 0 { &try @rpc.object(%raw, ~args) }
+	%revision = @rpc.get(~args, &s"revision")
+	~count = ~args/count
+	; Zero is reserved internally for a request without a revision constraint.
+	&if icmp ne i64 %revision/len, 0 {
+		&try @args.string(%revision, ~scratch, null, 0, ~call/revision)
+		~count = sub i64 ~count, 1
+	}
+	; Heads accepts only the optional revision.
+	&if icmp eq i8 ~call/tool, &Tool::Heads { &ret icmp eq i64 ~count, 0 }
+	; Changes has distinct from and to selectors, never an implicit latest.
+	&if icmp eq i8 ~call/tool, &Tool::Changes {
+		&try icmp eq i64 ~count, 4
+		&try @args.string(@rpc.get(~args, &s"from"), ~scratch, &addr(~call/hash[0]), 32, ~call/revision)
+		&try @args.string(@rpc.get(~args, &s"to"), ~scratch, &addr(~call/other[0]), 32, ~call/revision)
+		&try @args.string(@rpc.get(~args, &s"lo"), ~scratch, &addr(~call/lo[0]), 31, ~call/revision)
+		&ret @args.string(@rpc.get(~args, &s"hi"), ~scratch, &addr(~call/hi[0]), 31, ~call/revision)
+	}
+	&try @args.string(@rpc.get(~args, &s"hash"), ~scratch, &addr(~call/hash[0]), 32, ~call/revision)
+	~call/depth = 1
+	; The single-block operation deliberately has no depth argument.
+	&if icmp eq i8 ~call/tool, &Tool::Block { &ret icmp eq i64 ~count, 1 }
+	&try icmp eq i64 ~count, 2
+	; Point reads require exactly one complete key.
+	&if icmp eq i8 ~call/tool, &Tool::State {
+		&ret @args.string(@rpc.get(~args, &s"key"), ~scratch, &addr(~call/lo[0]), 31, ~call/revision)
+	}
+	&try @args.number(@rpc.get(~args, &s"depth"), ~call/depth)
+	&ret icmp ule i64 ~call/depth, 16
+}
+
+; No slices into the incoming frame or JSON scratch escape this call.
+define i1 @mcp.arguments(%Bytes %params, &ref %ToolCall ~call) {
+	~call = zeroinitializer
+	~scratch: %Buffer = zeroinitializer
+	%ok = @args.read(%params, ~scratch, ~call)
+	@buffer.reset(~scratch)
+	&ret %ok
+}
