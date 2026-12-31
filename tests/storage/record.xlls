@@ -12,6 +12,99 @@
 
 &import <rx-storage:extents> { %Extents, @extent.split, @extent.parts, @extent.matches, @extent.join }
 
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-storage:segments> { %SegmentStore, %SegmentSpace, @segment.open, @segment.payload, @segment.key }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %Publisher, %JournalSession, @journal.session.open }
+
+; All physical replacements below are staged and rolled back.
+define private i1 @unexpected.publish(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	&ret false
+}
+
+; Isolate split reads from the ordinary record decoder and journal seals.
+define private i1 @record.segments(%Config %cfg, %Bytes %hash, %Extents %e, %Bytes %record) {
+	~id: %StoreID = zeroinitializer
+	~head: %Tip
+	&try @tip.initial(~id, ~head)
+	~publisher: %Publisher = zeroinitializer
+	~publisher/commit = @unexpected.publish
+	~session: %JournalSession
+	~base: %Store
+	~rows: [12 x %JournalRow]
+	~staging: [4096 x i8]
+	&try @journal.session.open(~id, ~head, &(@tip.bytes(~head)), zeroinitializer,
+		@slice.from(&addr(~rows[0]), 12), @slice.from(&addr(~staging[0]), 4096), ~publisher, ~session, ~base)
+	~metadata: [320 x i8]
+	~wire: [640 x i8]
+	~state: [640 x i8]
+	~raw: [640 x i8]
+	~space: %SegmentSpace = zeroinitializer
+	~space/descriptor = @slice.from(&addr(~metadata[0]), 320)
+	~space/block = @slice.from(&addr(~wire[0]), 640)
+	~space/state = @slice.from(&addr(~state[0]), 640)
+	~handle: %SegmentStore
+	~store = @segment.open(%cfg, ~base, ~space, ~handle)
+	~b: [33 x i8]
+	~b[0] = 66
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~b[1]), ptr %hash/data, i64 32, i1 false)
+	%key = @slice.from<&const i8>(&addr(~b[0]), 33)
+	%dst = @slice.from(&addr(~raw[0]), 640)
+	~k: [34 x i8]
+	%physical = @slice.from<&const i8>(&addr(~k[0]), 34)
+	&try @store.begin(~store, true)
+	&try @store.write(~base, %key, %e/descriptor, false)
+	&try(none) @store.read(~store, %key, %dst)
+	&try @segment.key(%hash, false, ~k)
+	&try @store.write(~base, %physical, %e/block, false)
+	&try(none) @store.read(~store, %key, %dst)
+	&try @segment.key(%hash, true, ~k)
+	&try @store.write(~base, %physical, %e/state, false)
+	&try(none) @store.read(~store, %key, &(@slice.from(&addr(~raw[0]), &(sub i64 %record/len, 1))))
+	~handle/space/state/len = sub i64 %e/state/len, 1
+	&try(none) @store.read(~store, %key, %dst)
+	~handle/space = ~space
+	~handle/space/block/len = sub i64 %e/block/len, 1
+	&try(none) @store.read(~store, %key, %dst)
+	~handle/space = ~space
+	%good = &try(success) @store.read(~store, %key, %dst)
+	&try %good/found
+	&try @str.equal(%good/value, %record)
+	; Flip a byte in each physical copy without changing its length.
+	~state[0] = xor i8 ~state[0], 1
+	&try @store.write(~base, %physical, &(@slice.from<&const i8>(&addr(~state[0]), %e/state/len)), true)
+	&try(none) @store.read(~store, %key, %dst)
+	&try @store.write(~base, %physical, %e/state, true)
+	&try @segment.key(%hash, false, ~k)
+	~wire[0] = xor i8 ~wire[0], 1
+	&try @store.write(~base, %physical, &(@slice.from<&const i8>(&addr(~wire[0]), %e/block/len)), true)
+	&try(none) @store.read(~store, %key, %dst)
+	&try @store.write(~base, %physical, %e/block, true)
+	; A valid standalone payload still requires its own expected digest.
+	~digest: [32 x i8]
+	@blake2b.256(%e/block, ~digest)
+	%expected = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	&try(success) @segment.payload(~base, %hash, false, %expected, %dst)
+	&try(none) @segment.payload(~base, %hash, true, %expected, %dst)
+	; Reseal each independently incorrect descriptor field. The original
+	; payloads are intact, so only the corresponding check can reject it.
+	~offset: i64 = 128
+	&while icmp ugt i64 ~offset, 32 {
+		%at = sub i64 %e/descriptor/len, ~offset
+		%end = sub i64 %e/descriptor/len, 32
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~metadata[0]), ptr %e/descriptor/data, i64 %end, i1 false)
+		~metadata[%at] = xor i8 ~metadata[%at], 1
+		@blake2b.256(@slice.from<&const i8>(&addr(~metadata[0]), %end), ~digest)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~metadata[%end]), ptr &addr(~digest[0]), i64 32, i1 false)
+		&try @store.write(~base, %key, &(@slice.from<&const i8>(&addr(~metadata[0]), %e/descriptor/len)), true)
+		&try(none) @store.read(~store, %key, %dst)
+		~offset = sub i64 ~offset, 32
+	}
+	&try !@store.finish(~store, false)
+	&ret true
+}
+
 ; Structural storage fixture. Signed replay covers transition admission.
 define private i1 @record.case(%Config %cfg, %Config %other) {
 	~wire: [305 x i8] = zeroinitializer
@@ -75,6 +168,7 @@ define private i1 @record.case(%Config %cfg, %Config %other) {
 	&try !@extent.join(~parts, ~b/wire, zeroinitializer, %second, ~joined)
 	&try @extent.join(~parts, ~b/wire, ~extents/state, %second, ~joined)
 	&try @str.equal(~joined, %record)
+	&try @record.segments(%cfg, ~b/target/hash, ~extents, %record)
 	~descriptor[4] = xor i8 ~descriptor[4], 1
 	&try(none) @extent.parts(~extents/descriptor, ~b/target/hash, ~b/target/root)
 	%again = &try(success) @record.encode(%cfg, ~decoded, ~space, %second)

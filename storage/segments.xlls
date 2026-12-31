@@ -39,17 +39,23 @@ define i1 @segment.key(%Bytes %hash, i1 %state, &ref [34 x i8] ~out) {
 	&ret @bytes.write.fixed(~w, 32, %hash)
 }
 
-; Read one available payload against its independently checked digest.
-define ?%Bytes @segment.payload(&const %Store ~base, %Bytes %hash, i1 %state, %Bytes %digest, %Slice(i8) %dst) {
+; Keep raw rows private. Both callers authenticate before returning bytes.
+define private ?%Bytes @segment.fetch(&const %Store ~base, %Bytes %hash, i1 %state, %Slice(i8) %dst) {
 	~k: [34 x i8]
 	; Never look up a truncated hash.
 	&if !@segment.key(%hash, %state, ~k) { &ret(none) }
 	%row = &try @store.read(~base, &(@slice.from<&const i8>(&addr(~k[0]), 34)), %dst)
 	; An unavailable extent cannot satisfy a complete snapshot.
 	&if !%row/found { &ret(none) }
-	; Require the descriptor's exact digest even for an empty value.
-	&if !@extent.matches(%digest, %row/value) { &ret(none) }
 	&ret %row/value
+}
+
+; Read one available payload against its independently checked digest.
+define ?%Bytes @segment.payload(&const %Store ~base, %Bytes %hash, i1 %state, %Bytes %digest, %Slice(i8) %dst) {
+	%value = &try @segment.fetch(~base, %hash, %state, %dst)
+	; Require the descriptor's exact digest even for an empty value.
+	&if !@extent.matches(%digest, %value) { &ret(none) }
+	&ret %value
 }
 
 ; Use a single exclusive transaction and retain failed write state.
@@ -81,8 +87,9 @@ define private i1 @segment.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %St
 	%hash = &try(success) @slice.sub(%key, 1, 32)
 	%root = &try(success) @slice.sub(%row/value, 48, 32)
 	~parts = &try(success) @extent.parts(%row/value, %hash, %root)
-	%wire = &try(success) @segment.payload(~s[0]/base, %hash, false, ~parts/blockDigest, %space/block)
-	%state = &try(success) @segment.payload(~s[0]/base, %hash, true, ~parts/stateDigest, %space/state)
+	; Join verifies both payload digests and the original RXB1 checksum.
+	%wire = &try(success) @segment.fetch(~s[0]/base, %hash, false, %space/block)
+	%state = &try(success) @segment.fetch(~s[0]/base, %hash, true, %space/state)
 	&try @extent.join(~parts, %wire, %state, %dst, ~out/value)
 	~out/found = true
 	&ret true
