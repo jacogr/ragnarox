@@ -1,9 +1,10 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:recover> { %Recovery, @recover.open }
 &import <rx-node:columns> { %Columns, @columns.open, @columns.restore, @columns.release, @columns.body }
 &import <rx-node:report> { %Retained, @retained.open }
-&import <rx-node:execution> { %Execution, @execution.direct }
+&import <rx-node:execution> { %Execution, @execution.evaluate }
 &import <rx-chain:history> { @chain.ancestor }
 &import <rx-node:localduty> { %Duty, @duty.issue, @duty.judge }
 &import <rx-node:statements> { @statements.restore, @statements.open, @statements.admit }
@@ -42,7 +43,7 @@
 ; Retain the exact admitted public Tiny records in stable, process-owned storage.
 
 %Branch = &struct {
-	columns: %Columns, live: %Live, online: i1, journal: i1, traced: i64, reports: [64 x %Retained], execution: %Execution,
+	recovery: %Recovery, columns: %Columns, live: %Live, online: i1, journal: i1, traced: i64, reports: [64 x %Retained], execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
 	records: [65 x [65536 x i8]], wires: [65 x %Bytes], observations: [64 x %ChainAudit],
 	slots: [64 x [2 x %Candidate]], validators: [6 x %ValidatorKey],
@@ -221,6 +222,10 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain, &const %Sn
 			&try @columns.restore(~b/columns, ~b/db, ~b/heads/revision, %seconds)
 		}
 	}
+	; Build the original assurer set from the accepted signed child.
+	&if and i1 ~b/columns/enabled, &(icmp eq i32 %copy/slot/value, 3) {
+		&try @recover.open(~b/recovery, ~b/columns, %copy/wire, ~b/reports[&(sub i64 %index, 1)]/root)
+	}
 	&try @vote.append(~b/live, ~chain, %index, %copy, ~s/map)
 	~b/live/snapshot/audits = @slice.from(&addr(~b/observations[0]), %index)
 	; Select once after replay has checked every stored entry.
@@ -395,14 +400,14 @@ define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 }
 
 ; Resolve the historical service state on this release's own branch.
-define i1 @branch.direct(&ref %Branch ~b, &const %Chain ~chain, i64 %i, %Bytes %request, %Bytes %body) {
+define i1 @branch.evaluate(&ref %Branch ~b, &const %Chain ~chain, i64 %i, %Bytes %request, %Bytes %body) {
 	%at = add i64 %i, 1
 	&try icmp ult i64 %at, ~chain/count
 	%lookup = &try(success) @chain.find(~chain, ~b/reports[%i]/lookup)
 	&try icmp ult i64 %lookup, %at
 	&try @chain.ancestor(~chain, %lookup, %at)
 	~snapshot = &try(success) @branch.parent(~b, ~chain, %lookup)
-	&ret @execution.direct(~b/reports[%i], ~b/observations[%i]/view/block, ~snapshot, %request, %body,
+	&ret @execution.evaluate(~b/reports[%i], ~b/observations[%i]/view/block, ~snapshot, ~b/recovery, %request, %body,
 		~b/production/validation, ~b/execution)
 }
 
@@ -453,6 +458,13 @@ define i1 @branch.issue(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 				&if icmp ne i64 ~b/reports[~i]/evidence/ownVote, -1 { &ret true }
 				&try @duty.judge(~b/reports[~i]/evidence, ~b/observations[~i]/view, ~b/db, ~d, ~b/reports[~i]/result)
 				&try @branch.read.audit(~b, ~i, %seconds)
+				; Timestamp the journaled local response before relay.
+				&cfg(define = "node_shard_trace") {
+					; A pending reservation has no completed release.
+					&if and i1 &(icmp eq i64 ~b/recovery/count, 3), &(icmp ne i64 ~b/reports[~i]/evidence/ownVote, -1) {
+						&try @branch.trace(~b, 145, ~b/validators[5]/ed/bytes)
+					}
+				}
 				&ret @branch.select(~b, ~chain, %seconds)
 			}
 		}
@@ -494,4 +506,27 @@ define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, 
 		~i = add i64 ~i, 1
 	}
 	&ret false
+}
+
+; Emit a diagnostic in the same monotonic clock domain as the head samples.
+&cfg(define = "node_shard_trace") {
+	; The tag occupies the otherwise bounded evidence count.
+	define i1 @branch.trace(&const %Branch ~b, i64 %event, %Bytes %source) {
+		%now = &try(success) @node.now()
+		~buf: [152 x i8] = zeroinitializer
+		~w = @writer.from(@slice.from(&addr(~buf[0]), 152))
+		&try @writer.le64(~w, %now)
+		&try @writer.le64(~w, ~b/heads/revision)
+		&try @writer.le64(~w, %event)
+		&try @bytes.write.fixed(~w, 32, %source)
+		&try @bytes.write.fixed(~w, 32, ~b/reports[2]/root)
+		&try @bytes.write.fixed(~w, 32, ~b/reports[2]/lookup)
+		%count = ~b/recovery/count
+		&try icmp ne i64 %count, 0
+		&try @writer.le64(~w, %count)
+		&try @writer.le64(~w, ~b/recovery/chunks[&(sub i64 %count, 1)]/chunk/index)
+		&try @writer.le64(~w, &(zext i1 ~b/reports[2]/valid to i64))
+		&try @writer.le64(~w, ~b/reports[2]/evidence/ownVote)
+		&ret icmp eq i64 &(@write(2, &addr(~buf[0]), 152)), 152
+	}
 }

@@ -157,3 +157,63 @@ the command with a fresh directory. Only owner 1 uses the second image.
 It acquires the signing right without invoking the signer, stops at +22
 and reopens with the normal public image. Owner 5 stays offline. The
 reservation must remain pending and the release must remain absent.
+
+## Recovery from three distinct assurers
+
+On the public Tiny `RXD1` profile, validator 5 uses CE 138 exclusively.
+The driver rejects a supplied bundle for this owner at startup, skips
+direct requests and rejects inbound CE 147 traffic on that profile.
+The panel tests the startup refusal on a separate closed copy. The file
+exists in the shared test directory. This is a check of the node's input
+and protocol paths, with no operating system isolation claim. The other
+five continue to fetch work over CE 147. Each responder must
+have attested to the released core in the signed child and must still hold
+the assigned column. The receiver checks the peer, original request,
+coordinate and proof before keeping a private copy. A second delivery of
+the same coordinate cannot advance recovery. Three distinct authenticated
+shards allow reconstruction and historical evaluation. A local positive
+judgment still requires successful execution and the recorded duty.
+Selection and finality require their own later votes.
+
+Use a new short directory. The diagnostic flags are for this test alone.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_audit_trace -Dnode_shard_trace --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/shards
+python3 -B verification/node/shardpanel.py build/shards build/public-tiny build/shard611
+```
+
+For the unoptimized run use `-O0` and `--level 0`. The process schedule
+uses the configured test epoch. The controller supplies no messages,
+shards, audit verdicts or voting decisions.
+
+| Seconds | Process change |
+| --- | --- |
+| +10 | Stop 5 before the guarantee and save its closed archive. |
+| +29 | Stop 0, 3 and 4. Start 5 alongside 1 and 2. |
+| +44 | Stop 5 after two receipts, copy the closed partial state and reopen it. |
+| +50 | Start 4. Validator 5 can now reconstruct using 1, 2 and 4. |
+| +59 | Start the two original guarantors, 0 and 3. |
+| +80 | Stop all six and compare every signed history and commitment. |
+
+The opt-in trace tests a changed proof and an immediate duplicate per
+accepted shard. Validator 5 captures two successful receipts before its
+second stop and three after reopening. The maximum accepted justification
+is 427 bytes. Each receipt in `receipts.json` contains the process session,
+monotonic milliseconds, revision, source Ed25519 key, distinct count,
+coordinate, request, chunk and justification. The last three fields are
+hex application bodies with the original frame boundaries preserved.
+This diagnostic records the identity reported by the authenticated
+session. It does not independently capture QUIC traffic.
+
+The verifier saves the diagnostic stream in `5.raw` and retains ordinary
+head samples in `5.err`. A 152-byte diagnostic has little-endian u64
+milliseconds, revision and tag, three 32-byte fields for source, erasure
+root and lookup hash, then u64 distinct count, coordinate, evaluation
+result and local event ordinal. Tag 138 adds the 34-byte request, 90-byte
+chunk, u64 proof length and exact proof. Tags 139 and 145 mark evaluation
+and durable local publication. `shards.json` contains those decoded
+records. `lifecycle.json` brackets each start and readiness in the same
+clock domain. `SHA256SUMS` covers the comparison bundle, input layout,
+epoch, samples, report, receipts and the three closed owner-5 databases.
