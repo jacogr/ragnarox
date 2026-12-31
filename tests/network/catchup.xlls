@@ -1,0 +1,95 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
+
+; Follow two pages in reverse while delivering only parent-first wires.
+&test "CE 128 trail requires exact parent, viable ancestry and committed imports" {
+	~a: [304 x i8] = zeroinitializer
+	~b: [304 x i8] = zeroinitializer
+	~a[96] = 1
+	~b[96] = 2
+	~nodes: [3 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 1
+	~chain/entries = @slice.from(&addr(~nodes[0]), 3)
+	@blake2b.256(@slice.from<&const i8>(&addr(~a[0]), 297), ~nodes[1]/hash)
+	~i: i64 = 0
+	; Form the second block's parent field from the sealed first header.
+	&while icmp ult i64 ~i, 32 {
+		~b[~i] = ~nodes[1]/hash[~i]
+		~i = add i64 ~i, 1
+	}
+	~nodes[2]/parent = 1
+	@blake2b.256(@slice.from<&const i8>(&addr(~b[0]), 297), ~nodes[2]/hash)
+	~buf: [608 x i8]
+	%space = @slice.from(&addr(~buf[0]), 608)
+	%staged = @slice.from<&const i8>(&addr(~buf[0]), 608)
+	%first = @slice.from<&const i8>(&addr(~a[0]), 304)
+	%second = @slice.from<&const i8>(&addr(~b[0]), 304)
+	%target = @slice.from<&const i8>(&addr(~nodes[2]/hash[0]), 32)
+	~t: %Trail = zeroinitializer
+	&try @trail.begin(~t, ~chain, %target)
+	&try !@trail.page(~t, ~chain, %first, zeroinitializer, %space)
+	&try(none) @trail.query(~t)
+	&try @trail.begin(~t, ~chain, %target)
+	&try @trail.page(~t, ~chain, %second, zeroinitializer, %space)
+	&try(none) @trail.block(~t, ~chain, %staged)
+	&try @trail.page(~t, ~chain, %first, zeroinitializer, %space)
+	&try(none) @trail.query(~t)
+	%parent = &try(success) @trail.block(~t, ~chain, %staged)
+	&try icmp eq i8 %parent/data[96], 1
+	&try !@trail.committed(~t, ~chain)
+	~chain/count = 2
+	&try @trail.committed(~t, ~chain)
+	%child = &try(success) @trail.block(~t, ~chain, %staged)
+	&try icmp eq i8 %child/data[96], 2
+	~chain/count = 3
+	&try @trail.committed(~t, ~chain)
+	&try(none) @trail.block(~t, ~chain, %staged)
+}
+
+; A sibling finalized locally can invalidate an otherwise complete page.
+&test "CE 128 traversal rejects stale fork, short storage and changed limits" {
+	~wire: [304 x i8] = zeroinitializer
+	~wire[96] = 1
+	~id: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(&addr(~wire[0]), 297), ~id)
+	%target = @slice.from<&const i8>(&addr(~id[0]), 32)
+	%body = @slice.from<&const i8>(&addr(~wire[0]), 304)
+	~nodes: [2 x %ChainEntry] = zeroinitializer
+	~nodes[1]/hash[0] = 1
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 2
+	~chain/entries = @slice.from(&addr(~nodes[0]), 2)
+	~t: %Trail = zeroinitializer
+	~buf: [304 x i8]
+	%space = @slice.from(&addr(~buf[0]), 304)
+	%staged = @slice.from<&const i8>(&addr(~buf[0]), 304)
+	&try !@trail.begin(~t, ~chain, @slice.from<&const i8>(&addr(~nodes[1]/hash[0]), 32))
+	&try @trail.begin(~t, ~chain, %target)
+	&try !@trail.begin(~t, ~chain, %target)
+	&try !@trail.page(~t, ~chain, %body, zeroinitializer, @slice.from(&addr(~buf[0]), 303))
+	&try(none) @trail.block(~t, ~chain, %staged)
+	&try @trail.begin(~t, ~chain, %target)
+	&try @trail.page(~t, ~chain, %body, zeroinitializer, %space)
+	&try(success) @trail.block(~t, ~chain, %staged)
+	~chain/finalized = 1
+	&try(none) @trail.block(~t, ~chain, %staged)
+	~t = zeroinitializer
+	&try @trail.begin(~t, ~chain, %target)
+	&try !@trail.page(~t, ~chain, %body, zeroinitializer, %space)
+	&try(none) @trail.block(~t, ~chain, %staged)
+	&try @trail.begin(~t, ~chain, %target)
+	~t/count = 63
+	%last = &try(success) @trail.query(~t)
+	&try icmp eq i32 %last/maximum, 1
+	~t/count = 64
+	&try(none) @trail.query(~t)
+}

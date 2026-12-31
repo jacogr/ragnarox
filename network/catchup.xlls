@@ -1,0 +1,112 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Bounded reverse CE 128 traversal. Only a known viable parent makes a
+; suffix eligible for independent signed import in parent-first order.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { @reader.from }
+&import <rx-types:header> { @header.read }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-chain:history> { %Chain, @chain.find, @chain.ancestor }
+&import <rx-network:blocks> { %BlockQuery, @blocks.read }
+
+%TrailEntry = &struct { offset: i64, size: i64, hash: [32 x i8] }
+%Trail = &struct {
+	next: [32 x i8], entries: [64 x %TrailEntry], count: i64, used: i64, ready: i1, active: i1
+}
+
+; The target is a hint, never a trusted anchor. Require an unknown sealed ID.
+define i1 @trail.begin(&ref %Trail ~t, &const %Chain ~chain, %Bytes %target) {
+	&try !~t/active
+	&try icmp eq i64 %target/len, 32
+	&try(none) @chain.find(~chain, %target)
+	~t = zeroinitializer
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~t/next[0]), ptr %target/data, i64 32, i1 false)
+	~t/active = true
+	&ret true
+}
+
+; Bind every subsequent descending page to the exact missing parent.
+define ?%BlockQuery @trail.query(&const %Trail ~t) {
+	; Do not ask for ancestors beyond the first known viable parent.
+	&if !~t/active { &ret(none) }
+	; A ready suffix must be imported or discarded before another request.
+	&if ~t/ready { &ret(none) }
+	; Never permit another page beyond the fixed traversal bound.
+	&if icmp uge i64 ~t/count, 64 { &ret(none) }
+	~q: %BlockQuery
+	~q/start = @slice.from<&const i8>(&addr(~t/next[0]), 32)
+	~q/descending = true
+	%room = sub i64 64, ~t/count
+	%limit = call i64 @llvm.umin.i64(i64 %room, i64 16)
+	~q/maximum = trunc i64 %limit to i32
+	&ret ~q
+}
+
+; Validate the complete page before appending any body. Append to disjoint
+; caller staging and discard it on failure. No received bytes enter history.
+define i1 @trail.page(&ref %Trail ~t, &const %Chain ~chain, %Bytes %body,
+		%BlockSlots %slots, %Slice(i8) %staging) {
+	%q = &try(success) @trail.query(~t)
+	~t/active = false
+	~parts: [16 x %Bytes]
+	%rows = &try(success) @blocks.read(~chain/config, %q, %body, %slots, &(@slice.from(&addr(~parts[0]), 16)))
+	~i: i64 = 0
+	; Stop at the first locally accepted parent even if more rows were supplied.
+	&while icmp ult i64 ~i, %rows/len {
+		%wire = %rows/data[~i]
+		%dst = &try(success) @slice.sub(%staging, ~t/used, %wire/len)
+		~r = @reader.from(%wire)
+		%h = &try(success) @header.read(~r, ~chain/config)
+		~t/entries[~t/count]/offset = ~t/used
+		~t/entries[~t/count]/size = %wire/len
+		~t/entries[~t/count]/hash = ~t/next
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst/data, ptr %wire/data, i64 %wire/len, i1 false)
+		~t/used = add i64 ~t/used, %wire/len
+		~t/count = add i64 ~t/count, 1
+		%parent = %h/unsigned/parent/bytes
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~t/next[0]), ptr %parent/data, i64 32, i1 false)
+		; Never roll back past a locally finalized branch.
+		&if %anchor = @chain.find(~chain, %parent) {
+			&try @chain.ancestor(~chain, ~chain/finalized, %anchor)
+			~t/ready = true
+			~t/active = true
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp ult i64 ~t/count, 64
+	~t/active = true
+	&ret true
+}
+
+; Recheck viability after any asynchronous changes to local finality.
+define ?%Bytes @trail.block(&const %Trail ~t, &const %Chain ~chain, %Bytes %staging) {
+	; A partial ancestry walk cannot deliver even a syntactically valid block.
+	&if !&(and i1 ~t/active, ~t/ready) { &ret(none) }
+	; Do not underflow after completing the suffix.
+	&if icmp eq i64 ~t/count, 0 { &ret(none) }
+	%parent = @slice.from<&const i8>(&addr(~t/next[0]), 32)
+	%anchor = &try @chain.find(~chain, %parent)
+	; A new finality decision can invalidate a previously staged branch.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %anchor) { &ret(none) }
+	%entry = ~t/entries[&(sub i64 ~t/count, 1)]
+	%wire = &try @slice.sub(%staging, %entry/offset, %entry/size)
+	&ret %wire
+}
+
+; Advance only after the caller has durably accepted the signed block.
+define i1 @trail.committed(&ref %Trail ~t, &const %Chain ~chain) {
+	&try ~t/active
+	&try ~t/ready
+	&try icmp ne i64 ~t/count, 0
+	%i = sub i64 ~t/count, 1
+	%hash = @slice.from<&const i8>(&addr(~t/entries[%i]/hash[0]), 32)
+	%accepted = &try(success) @chain.find(~chain, %hash)
+	&try @chain.ancestor(~chain, ~chain/finalized, %accepted)
+	~t/next = ~t/entries[%i]/hash
+	~t/count = %i
+	~t/active = icmp ne i64 %i, 0
+	&ret true
+}

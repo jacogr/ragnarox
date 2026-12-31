@@ -56,3 +56,56 @@ The decoder checks the maximum count, exact consumption and linkage
 through complete sealed header hashes. Process a descending page in
 reverse for import after finding a known parent. Keep the requested
 branch separate from the current head until verification succeeds.
+
+## Bounded parent recovery
+
+Use a zeroed [Trail](catchup.xlls) and disjoint caller-owned byte storage
+for a missing sealed header ID. Keep one walk per node in the local
+fixture. The hint supplies a lookup key only. It never advances finality.
+
+1. Call `@trail.begin` with the selected accepted chain and the unknown
+   target. `@trail.query` returns the next descending query, borrowing
+   the exact missing hash. Copy it with `@network.session.fetch`. Match the
+   responding peer and the echoed request to the current walk.
+2. On a complete response call `@trail.page` with disjoint decode slots
+   and the same staging span each time. It checks the whole page, copies
+   each needed wire and stops at a known viable parent. After success
+   release the event with Accept. An incomplete walk exposes no wires.
+   Ask again only when the previous exchange has retired. The limits are
+   16 blocks per page, 64 retained ancestors and the caller's byte cap.
+3. When `ready` becomes true, `@trail.block` returns a borrowed wire in
+   parent-first order. Check the current parent and finalized branch,
+   verify signatures and execute the STF. Only after durable acceptance
+   call `@trail.committed` against the updated chain. The last commit
+   clears `active`. Any publication uses the committed history.
+4. On timeout, failed validation, loss of a viable parent or cancellation,
+   zero the trail and discard the staging bytes. Keep all previously
+   committed state. Never reuse a retained wire after its storage changes.
+
+The local ancestor cap limits individual fork attempts. For a longer
+linear gap use ascending pages from a known parent and repeat after
+committing each page. The signed importer decides every block.
+
+## Live Tiny exchanges
+
+A session permits one outstanding fetch and one inbound request per
+authenticated peer, including peers outside the announcement grid.
+The request and its response each need one frame and clean FIN. A fetch
+retains its 37-byte query for comparison. The receiver checks the page
+structure and requested ancestry before delivering a response token.
+A response is limited to 256 KiB. Larger blocks need a different local
+resource policy and cannot be imported by this fixture.
+
+Call `@network.session.reply` with an accepted chain, selected tip and
+complete wires indexed by that same chain. It copies the result before
+returning. Reject unknown or unavailable requests. Defer retains a
+token without extending its five-second deadline. A subsequent stream
+can wait in the existing candidate slot while transport delivery of
+the previous reply is acknowledged. Other links keep their own turns.
+Disconnects invalidate outstanding tokens. Retry only after checking
+the selected peer and `@network.session.pending` again.
+
+The [loopback exercise](../verification/network/up.py) checks simultaneous
+requests, consecutive pages, canceled and expired exchanges, unrelated
+parents and progress on another link. Its synthetic wires exercise framing
+and ancestry only. They are never published as signed blocks.
