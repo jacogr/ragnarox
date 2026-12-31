@@ -23,6 +23,12 @@ def exchange(kind, src, dst):
     bad = (request[0][:-1],)
     require(dst.handle(kind, src.local, bad) is None, f"CE {kind} truncated request")
     require(dst.handle(kind, src.local, request * 2) is None, f"CE {kind} extra body")
+    # A same-size signature mutation must fail without changing observations.
+    if kind in (145, 240):
+        before = dst.observations()
+        damaged = (request[0][:-1] + bytes([request[0][-1] ^ 1]),)
+        require(dst.handle(kind, src.local, damaged) is None, f"CE {kind} altered evidence")
+        require(dst.observations() == before, f"CE {kind} mutated log")
     reply = dst.handle(kind, src.local, request)
     require(reply is not None, f"CE {kind} request")
     # Replay the request before receiving the original clean response.
@@ -100,6 +106,18 @@ def exercise(path, level):
         require(apps[5].recovered is None, "early bundle")
         exchange(138, apps[5], apps[i])
     require(apps[5].recovered == data, "wrong bundle")
+    # The five assurers request the direct bundle from a guarantor.
+    for i in range(5):
+        exchange(147, apps[i], apps[3 if i != 3 else 0])
+    # Each signer contributes one claim and one verified judgment.
+    for i in range(6):
+        exchange(240, apps[i], apps[0])
+        exchange(145, apps[i], apps[0])
+        require(len(apps[0].observations()) == 9 + 4 * (i + 1), "duplicate observation")
+        require(apps[0].audited == (i >= 4), "quorum")
+    before = apps[0].observations()
+    apps[0].imported(engine, wire)
+    require(apps[0].observations() == before and apps[0].audited, "lost duplicate head")
     print(level, engine.root.hex(), "six Tiny archives, five assurances, three parity shards")
 
 
