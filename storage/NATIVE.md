@@ -133,7 +133,7 @@ potentially quadratic recovery cost. Keep all indexed bytes immutable.
 
 ## Session adapter
 
-The experimental `@session.open` requires a caller-held exclusive lock
+The experimental `@journal.session.open` requires a caller-held exclusive lock
 and an admitted publisher callback. Pin the verified log, index, session
 and disjoint staging arena until all transactions finish and the adapter
 is discarded. The callback receives the exact previous header, candidate
