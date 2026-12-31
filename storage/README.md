@@ -267,3 +267,32 @@ row repeats the key followed by the little-endian u64 revision, parent
 hash, posterior parent root, unsigned digest, optional signed bytes
 and BLAKE2b-256 checksum. A changed validator index, fork or revision
 cannot reopen a used key and slot.
+
+## Audit inputs and disputes
+
+After admission, pass the accepted block hash, kind, exact evidence
+bytes and trusted receipt time in JAM seconds to `@storage.observe`.
+The caller authenticates evidence, supplies its complete versioned
+encoding (including proofs, signer and context) and serializes decisions
+against this log. Use announcements, judgments, readiness changes,
+disputes and bans for the corresponding `%EvidenceKind` values 0 to 4.
+Include a sequence or decision identity for distinct readiness changes.
+Do not infer readiness from missing observations.
+
+The transaction checks the referenced header and shared clock and
+disables best selection until the caller recomputes it. It retains
+finality. Exact redelivery preserves the first receipt and revision.
+Conflicting judgments and the same statement on separate forks survive.
+At the heads revision, read `@storage.observed` and use
+`@storage.evidence` from zero to that count exclusive. Reauthenticate
+the evidence against the recovered forks in insertion order. Any
+failure requires recovery before selection or signing.
+
+The observation key is E followed by the little-endian u64 ordinal.
+Its value repeats the key followed by little-endian u64 receipt time,
+32-byte block hash, kind byte, nonempty evidence bytes and checksum.
+The lookup key is J followed by BLAKE2b-256 over block hash, kind and
+evidence. The lookup value repeats that key followed by the ordinal
+and checksum. Both checksums use BLAKE2b-256. Supply disjoint link
+and observation buffers (header plus 96, evidence plus 82 bytes).
+Read results borrow the observation buffer.
