@@ -1,0 +1,100 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.target }
+&import <rx-storage:heads> { %Heads }
+&import <rx-node:heads> { @node.finalized }
+
+; Every refusal must leave both indexes as they were before the decision.
+define private i1 @reject(&ref %Chain ~chain, &ref i64 ~best, i64 %anchor, %Heads %heads) {
+	%prior = add i64 ~chain/finalized, 0
+	%cached = add i64 ~best, 0
+	&try !@node.finalized(~chain, ~best, %anchor, %heads)
+	&try icmp eq i64 ~chain/finalized, %prior
+	&ret icmp eq i64 ~best, %cached
+}
+
+; Slots 11 and 12 extend 10 independently. Slot 13 extends only 11.
+define private i1 @siblings(i64 %anchor, i64 %other) {
+	~entries: [4 x %ChainEntry] = zeroinitializer
+	~headers: [4 x [297 x i8]] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 4
+	~chain/entries = @slice.from(&addr(~entries[0]), 4)
+	~entries[0]/slot = 10
+	~entries[%anchor]/slot = 11
+	~entries[%other]/slot = 12
+	~entries[3]/slot = 13
+	~entries[3]/parent = %anchor
+	~i: i64 = 0
+	; Give each admitted entry a distinct structural header and commitment.
+	&while icmp ult i64 ~i, 4 {
+		~headers[~i][96] = trunc i32 ~entries[~i]/slot to i8
+		~entries[~i]/header = @slice.from<&const i8>(&addr(~headers[~i][0]), 297)
+		@blake2b.256(~entries[~i]/header, ~entries[~i]/hash)
+		~entries[~i]/root = @slice.from<&const i8>(&addr(~headers[~i][96]), 32)
+		~i = add i64 ~i, 1
+	}
+	%base = &try(success) @chain.target(~chain, 0)
+	%final = &try(success) @chain.target(~chain, %anchor)
+	%sibling = &try(success) @chain.target(~chain, %other)
+	%child = &try(success) @chain.target(~chain, 3)
+	~best: i64 = %other
+	~heads: %Heads = zeroinitializer
+	~heads/revision = 8
+	~heads/eligible = true
+	~heads/finalized = %final
+	~heads/best = %sibling
+	; Both identities exist, but the selected sibling excludes the anchor.
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/best = %child
+	~heads/best/hash = %base/root
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/best = %child
+	~heads/best/header = %sibling/header
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/best = %child
+	~heads/best/root = %sibling/root
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/best = %child
+	~heads/finalized/root = %sibling/root
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/finalized = %final
+	~heads/finalized/header = %sibling/header
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/finalized = %final
+	~heads/finalized/hash = %sibling/hash
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/finalized = %final
+	~heads/eligible = false
+	&try @reject(~chain, ~best, %anchor, ~heads)
+	~heads/eligible = true
+	; With no eligible extension the next signing turn must see equality.
+	~heads/best = %final
+	&try @node.finalized(~chain, ~best, %anchor, ~heads)
+	&try icmp eq i64 ~chain/finalized, %anchor
+	&try icmp eq i64 ~best, ~chain/finalized
+	; A later round may preserve the anchor and select a deeper eligible head.
+	~heads/best = %child
+	&try @node.finalized(~chain, ~best, %anchor, ~heads)
+	&try icmp eq i64 ~best, 3
+	~heads/finalized = %base
+	&try @reject(~chain, ~best, 0, ~heads)
+	; The same deeper head must survive a direct advance from the base.
+	~chain/finalized = 0
+	~best = %other
+	~heads/finalized = %final
+	&try @node.finalized(~chain, ~best, %anchor, ~heads)
+	&try icmp eq i64 ~chain/finalized, %anchor
+	&ret icmp eq i64 ~best, 3
+}
+
+; The late author admits its own sibling first, unlike its peers.
+&test "finality refresh verifies both heads in either sibling order" {
+	&try @siblings(1, 2)
+	&try @siblings(2, 1)
+}

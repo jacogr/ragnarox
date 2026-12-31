@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <unistd.h> { @write }
@@ -14,6 +14,7 @@
 &import <rx-node:recover> { @recover.request, @recover.accept, @recover.serve }
 &import <rx-node:columns> { @columns.receive, @columns.incoming, @columns.tick }
 &import <rx-node:report> { %Delivery }
+&import <rx-node:heads> { @node.finalized }
 &import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
 &import <rx-node:produce> { @fixture.check }
 ; Shard and audit diagnostics share one monotonic clock.
@@ -75,6 +76,13 @@ define ?i64 @driver.seconds(i64 %epoch) {
 	; Fail on time ranges beyond the u32 slot representation.
 	&if icmp uge i64 %elapsed, 25769803776 { &ret(none) }
 	&ret %elapsed
+}
+
+; Both a local commit and a catch-up can replace the selected branch.
+; Refresh the driver before the next handshake, authoring pass or vote.
+define private i1 @driver.finalized(&ref %Driver ~net) {
+	&try @node.finalized(~net/grid/chain, ~net/branch/best, ~net/branch/live/chain/finalized, ~net/branch/heads)
+	&ret @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65))
 }
 
 ; Bind the fixture clock and extrinsics, leaving transport addresses replaceable.
@@ -655,7 +663,7 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 				; The handoff can update both heads atomically.
 				&if !@branch.heads(~net/branch) { &ret(none) }
 				; Rebuild announcements against the new finalized anchor.
-				&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+				&if !@driver.finalized(~net) { &ret(none) }
 			; An authenticated packet can commit ballots before the decision is eligible.
 			} &else {
 				; Even a refused jump can have advanced the catalog.
@@ -802,15 +810,14 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 	}
 	; Finish the staged suffix before issuing local votes against its prefix.
 	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {
-		%old = add i64 ~net/grid/chain/finalized, 0
 		; Every decision uses the verified in-memory chain.
 		&if !@vote.tick(~net/branch/live, ~net/grid/chain, ~net/branch/best, ~net/evidence, %now) { &ret(none) }
 		; Reacquire the immutable view after any reservation or vote.
 		&if !@branch.heads(~net/branch) { &ret(none) }
 		; An advancing finalized anchor changes the handshake.
-		&if icmp ne i64 ~net/grid/chain/finalized, %old {
+		&if icmp ne i64 ~net/grid/chain/finalized, ~net/branch/live/chain/finalized {
 			; Retain that anchor before dispatching another network event.
-			&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+			&if !@driver.finalized(~net) { &ret(none) }
 		}
 	}
 	%next = call i64 @llvm.umin.i64(i64 %event/deadline, i64 %local/deadline)
