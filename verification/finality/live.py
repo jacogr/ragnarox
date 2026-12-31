@@ -94,6 +94,7 @@ def bind(image):
     for name, result, args in (
         ("open", c.c_bool, [data, size, ptr, c.c_bool]),
         ("build", c.c_bool, [ptr]),
+        ("apply_target", c.c_int64, [c.c_uint8, size, data, size, size]),
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
         ("next", c.c_int64, [size, c.c_uint8, ptr]),
         ("segment", c.c_int64, [size, c.c_uint8, ptr, size]),
@@ -158,9 +159,10 @@ class Voter:
         reply = self.wire[-64:] if valid else bytes(64)
         require(self.lib.rx_live_record(self.obj, self.token, now, reply, 64) == expected, "response")
 
-    def apply(self, mode, wire=b"", expected=True, voter=0):
+    def apply(self, mode, wire=b"", expected=True, voter=0, precommit=3):
         """Apply an ordinary step, standalone commit or catch-up."""
-        require(self.lib.rx_live_apply(self.obj, mode, voter, wire, len(wire)) == int(expected), "application")
+        result = self.lib.rx_live_apply_target(self.obj, mode, voter, wire, len(wire), precommit)
+        require(result == int(expected), "application")
 
     def next_block(self, cursor, index=None, *, fault=0, refused=False):
         """Compare every byte of the message, target and six BLS positions."""
@@ -195,7 +197,7 @@ def target(index):
     return digest(HEADERS[index]) + ROOTS[index]
 
 
-def packet(number=1, jump=False, head=3, pair=False):
+def packet(number=1, jump=False, head=3, pair=False, first=0):
     """Encode independently signed compact evidence in position order."""
     prefix = (b"RXGC1" if jump else b"RXGJ1") + digest(HEADERS[0])
     prefix += struct.pack("<QQ", 0, number) + target(0) + target(head)
@@ -208,7 +210,7 @@ def packet(number=1, jump=False, head=3, pair=False):
             alternate = signed(0, phase, head, number=number, alternate=True)
             prefix += bytes(2) + digest(HEADERS[head]) + bytes(32) + alternate[-64:]
         # Each index signs the same block under its own domain.
-        for index in range(5):
+        for index in range(first, first + 5):
             prefix += struct.pack("<H", index) + target(head) + signed(index, phase, head, number=number)[-64:]
     return prefix
 
@@ -242,6 +244,43 @@ def network(image, directory):
         voters[index].status(3, 1, 1)
     # No writer leaves a connection open.
     for v in voters:
+        v.close()
+
+
+def base_round(image, directory):
+    """Distinguish late support for a child from a completed split round."""
+    # The last precommit either completes a descendant quorum or splits it.
+    for split in (False, True):
+        v = Voter(image, directory / f"base-{split}")
+        v.begin(0)
+        v.record()
+        v.release()
+        # Four votes for block three and one for its parent's sibling.
+        for voter in range(5):
+            v.send(signed(voter, target=2 if voter == 4 else 3))
+        v.begin(0, 2, target=0, prior=3)
+        v.record()
+        v.release()
+        v.send(signed(0, 2, 0))
+        # The four descendant precommits leave a fifth one possible.
+        for voter in range(1, 5):
+            v.send(signed(voter, 2))
+        v = v.reopen()
+        v.begin(0, refused=True)
+        v.begin(0, 2, refused=True)
+        v.apply(1, expected=False, precommit=0)
+        v.status(0, 0, 1)
+        v.send(signed(5, 2, 2 if split else 3))
+        v.send(signed(5))
+        # A completed split advances only the cursor, without a stale proof.
+        if split:
+            v.apply(1, precommit=0)
+        # Five descendant signatures now authorize the actual handoff.
+        else:
+            v.apply(2, packet(first=1), precommit=0)
+        v = v.reopen()
+        v.status(*((0, 0, 2) if split else (3, 1, 1)))
+        v.apply(1, expected=False)
         v.close()
 
 
@@ -541,6 +580,7 @@ def main():
                                   libraries=(ROOT / "build/storage/sqlite3.o",))
             bind(image)
             exercise(image, out)
+            base_round(image, out)
             finalize(image, out)
             network(image, out)
             historical(image, out)
