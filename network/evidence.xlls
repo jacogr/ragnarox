@@ -1,0 +1,367 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local Tiny evidence only. A dedicated listener carries request-only
+; exchanges. The application authenticates the contents before accepting.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-network:profile> { @profile.name }
+&import <rx-network:transport> { %NetConfig, %Endpoint, %NetCommand, @transport.bind, @transport.call,
+	&NetOp::Open, &NetOp::Incoming, &NetOp::Close, &NetOp::Sent, &NetStatus::Pending, &NetStatus::Acknowledged }
+&import <rx-network:manager> { %Manager, @manager.step }
+&import <rx-network:link> { @link.control, @link.stream }
+&import <rx-network:session> { %NetworkEvent, %NetworkDecision, &NetworkDecision::Accept, &NetworkDecision::Reject }
+&import <rx-network:streams> { %Stream, @stream.start, @stream.message, @stream.fin }
+&import <rx-network:channel> { %Channel, @channel.start, @channel.stage,
+	&ChannelStep::Pending, &ChannelStep::Kind, &ChannelStep::Size, &ChannelStep::Message, &ChannelStep::Fin }
+&import <rx-network:io> { @channel.receive, @channel.send, @channel.finish }
+&import <rx-network:framing> { %FrameLimit }
+
+%EvidencePhase = &enum i8 { Idle, Open, Wait, Write, Finish, Read, Deliver, Confirm, Retire }
+%EvidenceFlow = &struct {
+	phase: %EvidencePhase, channel: %Channel, stream: %Stream, limit: %FrameLimit,
+	expires: i64, size: i64, token: i64
+}
+%EvidenceLane = &struct {
+	parent: i64, ticket: i64, accepted: i1, tx: %EvidenceFlow, rx: %EvidenceFlow, wire: [65541 x i8], body: [65536 x i8]
+}
+%EvidenceSession = &struct {
+	manager: %Manager, owner: ptr, lanes: [18 x %EvidenceLane], cursor: i64, turn: i1, serial: i64, issued: i64
+}
+
+; Bind an independent endpoint with exactly one full-genesis local ALPN.
+; Never adopt a previously bound owner or offer standard protocol fallback.
+define i1 @evidence.bind(&ref %EvidenceSession ~s, &ref %Endpoint ~ep, &const %NetConfig ~config, %Bytes %genesis) {
+	&try icmp eq ptr ~s/owner, null
+	&try icmp eq i64 ~config/protocols/len, 1
+	~name: [81 x i8]
+	%local = &try(success) @profile.name(%genesis, true, 0, @slice.from(&addr(~name[0]), 81))
+	&try @str.equal(%local, ~config/protocols/data[0])
+	&try @transport.bind(~ep, ~config)
+	~s/owner = ~ep/owner
+	&ret true
+}
+
+; Match the authenticated parent generation and current roster on every use.
+define private i1 @network.evidence.live(&const %EvidenceSession ~s, i64 %i) {
+	%p = ~s/manager/peers[%i]
+	&try and i1 %p/policy/local, %p/policy/remote
+	&try icmp ne i64 %p/link/handle, 0
+	&ret icmp eq i64 ~s/lanes[%i]/parent, %p/link/handle
+}
+
+; A displaced or disconnected link can never inherit a queued packet.
+define private ?i64 @network.evidence.find(&const %EvidenceSession ~s, %Bytes %peer) {
+	~i: i64 = 0
+	; Search the unique configured identity pins only.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		%key = @slice.from<&const i8>(&addr(~s/manager/peers[~i]/key[0]), 32)
+		; Admit work only after the session observes the active generation.
+		&if and i1 &(@str.equal(%peer, %key)), &(@network.evidence.live(~s, ~i)) { &ret ~i }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Observe the admitted generation without starting a stream. Zero means
+; unavailable. Compare generations only within this endpoint's lifetime.
+define i64 @evidence.generation(&const %EvidenceSession ~s, %Bytes %peer) {
+	; Match both the current roster and the reconciled parent.
+	&if %i = @network.evidence.find(~s, %peer) { &ret ~s/lanes[%i]/parent }
+	&ret i64 0
+}
+
+; Charge one length prefix and one bounded body regardless of fragmentation.
+define private %FrameLimit @network.evidence.limit() {
+	~limit: %FrameLimit
+	~limit/maximum = 65536
+	~limit/messages = 1
+	~limit/bytes = 65540
+	&ret ~limit
+}
+
+; Copy the entire request before returning. Backpressure never overwrites it.
+define i1 @evidence.send(&ref %EvidenceSession ~s, %Bytes %peer, i8 %kind, %Bytes %body) {
+	%i = &try(success) @network.evidence.find(~s, %peer)
+	&try icmp eq i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Idle
+	&try icmp ne i64 %body/len, 0
+	&try icmp ne i64 ~s/issued, 18446744073709551615
+	~next: %EvidenceFlow = zeroinitializer
+	~next/stream = &try(success) @stream.start(true, %kind)
+	~next/channel = @channel.start(0, true, %kind)
+	~limit = @network.evidence.limit()
+	&try @channel.stage(~next/channel, %body, ~limit, @slice.from(&addr(~s/lanes[%i]/wire[0]), 65541))
+	~next/expires = add i64 ~s/manager/now, 5000
+	~next/phase = &EvidencePhase::Open
+	~s/issued = add i64 ~s/issued, 1
+	~s/lanes[%i]/ticket = ~s/issued
+	~s/lanes[%i]/accepted = false
+	~s/lanes[%i]/tx = ~next
+	&ret true
+}
+
+; Capture this immediately after a successful send. A new send supersedes
+; the previous result, including one for another kind on the same link.
+define i64 @evidence.ticket(&const %EvidenceSession ~s, %Bytes %peer) {
+	; A missing generation can never supply an earlier owner's ticket.
+	&if %i = @network.evidence.find(~s, %peer) { &ret ~s/lanes[%i]/ticket }
+	&ret i64 0
+}
+
+; Only an empty response FIN on this exact stream confirms acceptance.
+; Check after retirement and before starting another packet on this peer.
+define i1 @evidence.accepted(&const %EvidenceSession ~s, %Bytes %peer, i64 %ticket) {
+	&try icmp ne i64 %ticket, 0
+	%i = &try(success) @network.evidence.find(~s, %peer)
+	&try icmp eq i64 ~s/lanes[%i]/ticket, %ticket
+	&try icmp eq i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Idle
+	&ret ~s/lanes[%i]/accepted
+}
+
+; Idle means available for another request. It says nothing about validity.
+define i1 @evidence.pending(&const %EvidenceSession ~s, %Bytes %peer) {
+	%i = &try(success) @network.evidence.find(~s, %peer)
+	&ret icmp ne i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Idle
+}
+
+; Retire an unsent or in-flight request on its next turn.
+define i1 @evidence.cancel(&ref %EvidenceSession ~s, %Bytes %peer) {
+	%i = &try(success) @network.evidence.find(~s, %peer)
+	&try icmp ne i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Idle
+	&try icmp ne i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Retire
+	~s/lanes[%i]/tx/phase = &EvidencePhase::Retire
+	&ret true
+}
+
+; Accept schedules an empty response FIN. Deferral preserves the deadline.
+define i1 @evidence.ack(&ref %EvidenceSession ~s, i64 %token, %NetworkDecision %decision) {
+	&try icmp ne i64 %token, 0
+	&try icmp ule i8 %decision, &NetworkDecision::Reject
+	~i: i64 = 0
+	; A token identifies only one complete, unexpired incoming exchange.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		; Recheck admission even after a previous deferral.
+		&if icmp eq i64 ~s/lanes[~i]/rx/token, %token {
+			&try @network.evidence.live(~s, ~i)
+			&try icmp ult i64 ~s/manager/now, ~s/lanes[~i]/rx/expires
+			; Rejection must not send a successful FIN.
+			&if icmp eq i8 %decision, &NetworkDecision::Reject {
+				~s/lanes[~i]/rx/phase = &EvidencePhase::Retire
+			; The application has made its decision and released the body.
+			} &else &if icmp eq i8 %decision, &NetworkDecision::Accept {
+				~s/lanes[~i]/rx/phase = &EvidencePhase::Finish
+			; Leave both token and body available for a later decision.
+			} &else { &ret true }
+			~s/lanes[~i]/rx/token = 0
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Read the kind separately, then exactly one request frame and FIN. An
+; outgoing stream expects only FIN, so its receive quota stays zero.
+define private i1 @network.evidence.read(&ref %EvidenceFlow ~f, &ref [65536 x i8] ~data, &ref %Endpoint ~ep) {
+	%dst = @slice.from(&addr(~data[0]), 65536)
+	%step = &try(success) @channel.receive(~ep, ~f/channel, ~f/limit, %dst)
+	; An incomplete body stays private across turns.
+	&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
+	%request = xor i1 ~f/channel/opener, true
+	; Refuse a standard kind before reading any length.
+	&if icmp eq i8 %step, &ChannelStep::Kind {
+		~f/stream = &try(success) @stream.start(true, ~f/channel/kind)
+		~f/limit = @network.evidence.limit()
+		&ret true
+	}
+	; Evidence packets cannot be empty.
+	&if icmp eq i8 %step, &ChannelStep::Size {
+		~f/size = ~f/channel/input/size
+		&ret icmp ne i64 ~f/size, 0
+	}
+	; A complete body still requires a clean FIN.
+	&if icmp eq i8 %step, &ChannelStep::Message {
+		&ret @stream.message(~f/stream, %request, 0)
+	}
+	&try icmp eq i8 %step, &ChannelStep::Fin
+	&try @stream.fin(~f/stream, %request)
+	~f/phase = select i1 %request, i8 &EvidencePhase::Deliver, i8 &EvidencePhase::Retire
+	&ret true
+}
+
+; Each direction holds at most one handle. Admission waits for the exact
+; pending operation, including when the remote has not opened a stream yet.
+define private i1 @network.evidence.advance(&ref %EvidenceFlow ~f, &ref %Endpoint ~ep, i64 %parent,
+		&const [65541 x i8] ~wire, &ref [65536 x i8] ~data, i64 %now, &ref i64 ~serial, &ref %NetworkEvent ~out) {
+	; Idle incoming reservations have no deadline until an actual stream arrives.
+	&if icmp ne i64 ~f/expires, 0 { &try icmp ult i64 %now, ~f/expires }
+	; Start exactly one pending stream operation.
+	&if icmp eq i8 ~f/phase, &EvidencePhase::Open {
+		%op = select i1 ~f/channel/opener, i64 &NetOp::Open, i64 &NetOp::Incoming
+		~f/channel/handle = &try(success) @link.control(~ep, %op, %parent, 0)
+		~f/phase = &EvidencePhase::Wait
+		&ret true
+	}
+	; Do not consume credit twice on backpressure.
+	&if icmp eq i8 ~f/phase, &EvidencePhase::Wait {
+		; Wait for admission before writing or reading even the first octet.
+		&if %e = @link.stream(~ep, ~f/channel/handle) {
+			; The provider retains the reservation until completion.
+			&if icmp eq i64 %e/status, &NetStatus::Pending { &ret true }
+			; Only a new incoming stream needs its first absolute deadline.
+			&if !~f/channel/opener { ~f/expires = add i64 %now, 5000 }
+			~f/phase = select i1 ~f/channel/opener, i8 &EvidencePhase::Write, i8 &EvidencePhase::Read
+			&ret true
+		}
+		; A failed open is already retired by the provider.
+		~f/channel/handle = 0
+		&ret false
+	}
+	; Keep the unaccepted suffix through partial sends.
+	&if icmp eq i8 ~f/phase, &EvidencePhase::Write {
+		%src = @slice.from<&const i8>(&addr(~wire[0]), 65541)
+		%step = &try(success) @channel.send(~ep, ~f/channel, %src)
+		; A pending write must never authorize FIN.
+		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
+		&try icmp eq i8 %step, &ChannelStep::Message
+		&try @stream.message(~f/stream, true, 0)
+		~f/phase = &EvidencePhase::Finish
+		&ret true
+	}
+	; The receiver only gets here after the application accepts the request.
+	&if icmp eq i8 ~f/phase, &EvidencePhase::Finish {
+		&try @channel.finish(~ep, ~f/channel)
+		&try @stream.fin(~f/stream, ~f/channel/opener)
+		~f/phase = select i1 ~f/channel/opener, i8 &EvidencePhase::Read, i8 &EvidencePhase::Confirm
+		&ret true
+	}
+	; Both directions require FIN on their peer half.
+	&if icmp eq i8 ~f/phase, &EvidencePhase::Read {
+		&ret @network.evidence.read(~f, ~data, ~ep)
+	}
+	; Redelivery returns the original bytes and token without extending time.
+	&if icmp eq i8 ~f/phase, &EvidencePhase::Deliver {
+		; Never recycle a token after counter exhaustion.
+		&if icmp eq i64 ~f/token, 0 {
+			&try icmp ne i64 ~serial, 18446744073709551615
+			~serial = add i64 ~serial, 1
+			~f/token = ~serial
+		}
+		~out/token = ~f/token
+		~out/kind = ~f/channel/kind
+		~out/body = @slice.from<&const i8>(&addr(~data[0]), ~f/size)
+		&ret true
+	}
+	&try icmp eq i8 ~f/phase, &EvidencePhase::Confirm
+	~cmd: %NetCommand = zeroinitializer
+	~cmd/op = &NetOp::Sent
+	~cmd/handle = ~f/channel/handle
+	%delivery = &try(success) @transport.call(~ep, ~cmd)
+	; Do not release the acceptor while its response FIN is still in flight.
+	&if icmp eq i64 %delivery/status, &NetStatus::Pending { &ret true }
+	&try icmp eq i64 %delivery/status, &NetStatus::Acknowledged
+	~f/phase = &EvidencePhase::Retire
+	&ret true
+}
+
+; Retire failures independently of other traffic and release the one handle.
+define private i1 @network.evidence.work(&ref %EvidenceFlow ~f, &ref %Endpoint ~ep, i64 %parent,
+		&const [65541 x i8] ~wire, &ref [65536 x i8] ~data, i64 %now, &ref i64 ~serial, &ref %NetworkEvent ~out) {
+	%prior = ~f/phase
+	%before = ~f/channel
+	; Cancel or finish without another operation on the data direction.
+	&if icmp ne i8 %prior, &EvidencePhase::Retire {
+		; Report partial framing progress so the caller can promptly repoll.
+		&if @network.evidence.advance(~f, ~ep, %parent, ~wire, ~data, %now, ~serial, ~out) {
+			%phase = icmp ne i8 %prior, ~f/phase
+			%send = icmp ne i64 %before/offset, ~f/channel/offset
+			%prefix = icmp ne i64 %before/input/used, ~f/channel/input/used
+			%body = icmp ne i64 %before/input/copied, ~f/channel/input/copied
+			~out/progress = or i1 ~out/progress, &(or i1 &(or i1 %phase, %send), &(or i1 %prefix, %body))
+			&ret true
+		}
+	}
+	; A canceled queued packet may have no transport handle yet.
+	&if icmp ne i64 ~f/channel/handle, 0 {
+		&try(success) @link.control(~ep, &NetOp::Close, ~f/channel/handle, 0)
+	}
+	~f = zeroinitializer
+	~out/progress = true
+	&ret true
+}
+
+; Reconcile one link before using either direction of its streams.
+define private i1 @network.evidence.turn(&ref %EvidenceSession ~s, &ref %Endpoint ~ep, i64 %i, i1 %tx,
+		i64 %now, &ref %NetworkEvent ~out) {
+	%parent = ~s/manager/peers[%i]/link/handle
+	; Closing a parent in the manager invalidated all queued handles and tokens.
+	&if icmp ne i64 ~s/lanes[%i]/parent, %parent {
+		~s/lanes[%i]/parent = %parent
+		~s/lanes[%i]/ticket = 0
+		~s/lanes[%i]/accepted = false
+		~s/lanes[%i]/rx = zeroinitializer
+		~s/lanes[%i]/tx = zeroinitializer
+	}
+	; Never advance traffic on an obsolete or unauthenticated link.
+	&if !@network.evidence.live(~s, %i) { &ret true }
+	; Outgoing capacity is reserved only by explicit application sends.
+	&if %tx {
+		; An empty queue needs no polling.
+		&if icmp eq i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Idle { &ret true }
+		%reading = icmp eq i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Read
+		&try @network.evidence.work(~s/lanes[%i]/tx, ~ep, %parent, ~s/lanes[%i]/wire,
+			~s/lanes[%i]/body, %now, ~s/serial, ~out)
+		; Only a validated response FIN transitions directly from Read to
+		; Retire. Expiry, reset and malformed frames close straight to Idle.
+		&if and i1 %reading, &(icmp eq i8 ~s/lanes[%i]/tx/phase, &EvidencePhase::Retire) {
+			~s/lanes[%i]/accepted = true
+		}
+		&ret true
+	}
+	; One pending incoming reservation supplies backpressure per sender.
+	&if icmp eq i8 ~s/lanes[%i]/rx/phase, &EvidencePhase::Idle {
+		~s/lanes[%i]/rx/phase = &EvidencePhase::Open
+	}
+	&ret @network.evidence.work(~s/lanes[%i]/rx, ~ep, %parent, ~s/lanes[%i]/wire,
+		~s/lanes[%i]/body, %now, ~s/serial, ~out)
+}
+
+; Alternate connection and stream turns. Event views last until the next
+; mutation. The caller pumps this local endpoint independently of UP 0.
+define ?%NetworkEvent @evidence.step(&ref %EvidenceSession ~s, &ref %Endpoint ~ep, i64 %now, i64 %budget) {
+	; A standard endpoint can never replace the bound evidence listener.
+	&if or i1 &(icmp eq ptr ~s/owner, null), &(icmp ne ptr ~s/owner, ~ep/owner) { &ret(none) }
+	%clock = &try @manager.step(~s/manager, ~ep, %now, 0)
+	~out: %NetworkEvent = zeroinitializer
+	~out/deadline = %clock/deadline
+	%round = mul i64 ~s/manager/count, 2
+	%both = mul i64 %round, 2
+	%limit = call i64 @llvm.umin.i64(i64 %budget, i64 %both)
+	~n: i64 = 0
+	; Bound each call to at most one round, preserving the cursor on delivery.
+	&while icmp ult i64 ~n, %limit {
+		~s/turn = xor i1 ~s/turn, true
+		; The manager owns roster changes, reconnects and link retirement.
+		&if ~s/turn {
+			%change = &try @manager.step(~s/manager, ~ep, %now, 1)
+			~out/progress = or i1 ~out/progress, %change/progress
+		; Incoming and outgoing directions advance independently.
+		} &else {
+			%i = urem i64 ~s/cursor, ~s/manager/count
+			%tx = icmp uge i64 ~s/cursor, ~s/manager/count
+			~s/cursor = urem i64 &(add i64 ~s/cursor, 1), %round
+			; A failed handle release signals inconsistent ownership.
+			&if !@network.evidence.turn(~s, ~ep, %i, %tx, %now, ~out) { &ret(none) }
+			; Return one complete packet with the authenticated peer identity.
+			&if icmp ne i64 ~out/token, 0 {
+				~out/peer = @slice.from<&const i8>(&addr(~s/manager/peers[%i]/key[0]), 32)
+				~out/deadline = %now
+				&ret ~out
+			}
+		}
+		~n = add i64 ~n, 1
+	}
+	; Idle callers can sleep until the next bounded pump.
+	&if ~out/progress { ~out/deadline = %now }
+	&ret ~out
+}

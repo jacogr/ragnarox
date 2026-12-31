@@ -197,3 +197,76 @@ python3 -B verification/network/up.py build/network/librx_transport.so verificat
 This checks all 18 directions of the six-validator grid. It uses
 synthetic headers to isolate the stream protocol, including malformed
 input, recovery, deferral, rejection and timeout. It performs no STF.
+
+## Local evidence delivery
+
+The [evidence session](evidence.xlls) uses a separate pinned loopback
+endpoint. Start a zeroed, stable `%EvidenceSession` with
+`@evidence.bind`. Supply exactly the local ALPN for the full selected
+genesis. A standard endpoint, a different genesis or a list offering
+fallback fails. Configure its embedded manager with the same validator
+keys and the local evidence ports. Never copy a live owner.
+
+Before the first pump, call `@manager.step` once per freshly started
+manager with its configured remote count as the budget. This posts all
+accept reservations before any socket consumes initial handshakes. Use
+this order on both endpoints. Advance monotonic time even when idle so
+a client arriving before the remote listener is ready can retry.
+
+* Pump each endpoint separately and call `@evidence.step` with a bounded
+  budget. It alternates link work with incoming and outgoing stream
+  turns. It returns at most one complete request after FIN.
+* `@evidence.generation` returns the reconciled, authenticated link
+  handle or zero for an unavailable peer. A new nonzero value within
+  this endpoint's lifetime lets the caller reschedule current evidence.
+  Never persist this handle or infer the remote round from it.
+* `@evidence.send` copies one nonempty body up to 64 KiB for kinds
+  240 through 245. An unavailable link or occupied slot refuses admission.
+  `@evidence.pending` reports local occupancy only. The caller retains
+  responsibility for retry and for its own safety records.
+* Treat incoming bytes as untrusted. Check the authenticated sender,
+  domain, signatures and application context before acting. Release
+  a token with `@evidence.ack`. Accept sends an empty response FIN,
+  Reject closes the stream, and Defer retains the same bytes and token
+  under the original deadline. Neither FIN nor queue retirement proves
+  that a vote counted or that a block finalized.
+* `@evidence.cancel` schedules outbound retirement. It cannot retract
+  already delivered bytes. Queued work and incoming streams have
+  five-second deadlines. An idle incoming reservation waits for a stream.
+  Connection replacement discards old work. Shut down the dedicated
+  endpoint and discard its session together.
+
+After building the provider, run the opt-in check.
+
+```sh
+python3 -B verification/network/evidence.py build/network/librx_transport.so verification/network/identities.py
+```
+
+The exercise uses public Tiny pins and opaque test packets. It checks
+profile refusal, admission order, retry, cancellation, timeout, link
+loss and concurrent UP 0 traffic. It does not validate consensus.
+
+### Confirming local delivery
+
+Capture `@evidence.ticket` immediately after a successful send. Keep
+the exact signed bytes until the outcome is resolved. Once
+`@evidence.pending` is false, check `@evidence.accepted` with that peer
+and ticket before submitting any other kind to this peer. Only a
+validated empty response FIN on the original authenticated generation
+counts. Cancel, timeout, reset, disconnection and superseded tickets
+cannot satisfy this test. Never compare tickets across session owners.
+
+Accept at the receiver only after durable admission or confirmation of
+an exact durable duplicate. If a target is missing, defer under the
+original deadline while retrieving it. A response can be lost after
+commit. Keep earlier votes deliverable across phase changes, bound
+pending records and attempts, and retry the original bytes without
+signing again. The transport does no automatic retransmission at the
+application level. Durable admission remains a receiver responsibility.
+
+The local exercise models this with two retained packets per directed
+pair and at most two attempts each. It uses separately signed test
+statements and an in-memory admission table. It checks lost receipts,
+late FIN after cancellation, delayed targets, replacement links and
+progress of other peers. Signed consensus and durable replay have
+their own [loopback exercise](LOOPBACK.md).
