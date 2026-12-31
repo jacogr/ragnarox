@@ -1,0 +1,234 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Checked signed replay workspace. No posterior data enters this module.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:memory/arena> { %Arena, @arena.alloc }
+&import <rx-types:primitive> { %ServiceId, %TimeSlot, %Hash }
+&import <rx-types:config> { %Config }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-stf:hostread> { &HostError::Resources }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport }
+&import <rx-types:stateauth> { %AuthPool }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-types:statecontrol> { %AlwaysAcc }
+&import <rx-types:stateactivity> { %CoreStats, %ValidatorStats, %ServiceStats }
+&import <rx-types:statework> { %Assignment, %Ready, %ReadySlot }
+&import <rx-types:stateoutput> { %AccOutput }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:accinput> { %Transfer, %Operand }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:reportcontext> { %ReportAncestor, %ReportAccount }
+&import <rx-stf:budget> { @budget.initial }
+&import <rx-stf:prior> { %Prior, %PriorSpace, @prior.read }
+&import <rx-stf:transition> { %Transition, %TransitionSpace, @transition.apply }
+&import <rx-storage:facts> { %Facts }
+&import <rx-storage:transition> { @storage.facts }
+&import <rx-stf:publish> { @transition.map }
+&import <rx-stf:services> { %ServiceChange }
+&import <rx-stf:accstate> { %AccScratch, %AccResult, %Provision }
+&import <rx-stf:parallel> { %InvocationSpace }
+&import <rx-stf:conflicts> { %ServiceEffect }
+&import <rx-stf:round> { %ServiceJob }
+&import <rx-stf:statisticsservices> { %AccumulationStats }
+
+; Reject allocation failures before constructing a nonempty slice.
+define<T> private ?%Slice(T) @reserve(&ref %Arena ~arena, i64 %count) {
+	%ptr = @arena.alloc<T>(~arena, %count)
+	; All fixed and adaptive reservations have positive capacity.
+	&if icmp eq ptr %ptr, null { &ret(none) }
+	&ret @slice.from<T>(%ptr, %count)
+}
+
+; One invocation owns private journal and memory backing for the schedule.
+define private ?%InvocationSpace @frame.space(&ref %Arena ~a, i64 %n, i64 %bulk, %Slice(%Page) %pages) {
+	~f: %InvocationSpace = zeroinitializer
+	~f/changes = &try @reserve<%ServiceChange>(~a, %n)
+	~f/arena = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/pages = %pages
+	~f/scratch/bytes = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/entries = &try @reserve<%Bytes>(~a, %n)
+	~f/scratch/storage/key = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/storage/value = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/storage/work = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/modified = &try @reserve<%ServiceId>(~a, %n)
+	~f/scratch/transfers = &try @reserve<%Transfer>(~a, %n)
+	~f/scratch/memos = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/provisions = &try @reserve<%Provision>(~a, %n)
+	~f/scratch/blobs = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/control = &try @reserve<i8>(~a, %bulk)
+	~f/scratch/always = &try @reserve<%AlwaysAcc>(~a, %n)
+	~f/scratch/temp = &try @reserve<%AlwaysAcc>(~a, %n)
+	&ret ~f
+}
+
+; Decode only the supplied parent. Returned spans borrow its bytes and arena.
+define ?%Prior @storage.prior(&ref %Arena ~a, %Config %cfg, %Slice(&const %Bytes) %chapters,
+		%Slice(&const %StateEntry) %extra, i64 %n) {
+	%cores = zext i32 %cfg/cores to i64
+	%v = mul i64 %cores, 3
+	%epoch = zext i32 %cfg/epoch to i64
+	%items = mul i64 %cores, 16
+	~p: %PriorSpace
+	~p/pools = &try @reserve<%AuthPool>(~a, %cores)
+	~p/blocks = &try @reserve<%RecentBlock>(~a, 8)
+	~p/peaks = &try @reserve<%Peak>(~a, 64)
+	~p/pending = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/tickets = &try @reserve<%Ticket>(~a, %epoch)
+	~p/staging = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/active = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/previous = &try @reserve<%ValidatorKey>(~a, %v)
+	~p/assignments = &try @reserve<%Assignment>(~a, %cores)
+	~p/assigned = &try @reserve<%WorkDigest>(~a, %items)
+	~p/free = &try @reserve<%AlwaysAcc>(~a, %n)
+	~p/activity/current = &try @reserve<%ValidatorStats>(~a, %v)
+	~p/activity/previous = &try @reserve<%ValidatorStats>(~a, %v)
+	~p/activity/cores = &try @reserve<%CoreStats>(~a, %cores)
+	~p/activity/services = &try @reserve<%ServiceStats>(~a, %n)
+	~p/ready = &try @reserve<%ReadySlot>(~a, %epoch)
+	~p/entries = &try @reserve<%Ready>(~a, 24)
+	~p/queued = &try @reserve<%WorkDigest>(~a, 384)
+	~p/history = &try @reserve<%Bytes>(~a, %epoch)
+	~p/outputs = &try @reserve<%AccOutput>(~a, %n)
+	~p/accounts = &try @reserve<%ReportAccount>(~a, %n)
+	&ret &try @prior.read(%cfg, %chapters, %extra, ~p)
+}
+
+; A signed wire and the exact parent snapshot. All views remain borrowed
+; until the caller copies the returned rows and facts and destroys the arena.
+%Derivation = &struct {
+	chapters: %Slice(&const %Bytes), extra: %Slice(&const %StateEntry), wire: %Bytes,
+	links: %Slice(&const %Bytes), parent: %Hash, root: %Hash, ceiling: %TimeSlot
+}
+
+; These borrowed views are valid through the caller's arena and input lifetime.
+; The prior assignments and freshly available reports feed the audit view.
+%Derived = &struct {
+	count: i64, facts: %Facts, assignments: %Slice(%Assignment), available: %Slice(%WorkReport)
+}
+
+; Capacities are trusted local limits. The phase distinguishes invalid input,
+; resource exhaustion and publication failure for the offline replay driver.
+define ?%Derived @storage.derive(&ref %Arena ~a, %Config %cfg, &const %Derivation ~input,
+		i64 %frames, i64 %bulk, i64 %size, %Slice(%StateEntry) %dst, &ref i64 ~phase) {
+	~phase = 1
+	; Reserve sixteen output rows for the mandatory chapters.
+	&if icmp ule i64 %dst/len, 16 { &ret(none) }
+	%n = sub i64 %dst/len, 16
+	%headers = ~input/links/len
+	%cores = zext i32 %cfg/cores to i64
+	%v = mul i64 %cores, 3
+	%epoch = zext i32 %cfg/epoch to i64
+	%items = mul i64 %cores, 16
+	~slots: %BlockSlots
+	~slots/preimages = &try @reserve<%Preimage>(~a, 256)
+	~slots/guarantees = &try @reserve<%Guarantee>(~a, %cores)
+	~slots/digests = &try @reserve<%WorkDigest>(~a, %items)
+	~slots/assurances = &try @reserve<%Assurance>(~a, %v)
+	~slots/verdicts = &try @reserve<%Verdict>(~a, 16)
+	~phase = 2
+	%prior = &try @storage.prior(~a, %cfg, ~input/chapters, ~input/extra, %n)
+	~phase = 3
+	~s: %TransitionSpace
+	~s/block = ~slots
+	~s/final/acc/execution/effects/count = 0
+	~s/corrected = &try @reserve<%RecentBlock>(~a, 8)
+	~s/links = &try @reserve<%ReportAncestor>(~a, %headers)
+	~s/judged = &try @reserve<%Assignment>(~a, %cores)
+	~s/sets = &try @reserve<i8>(~a, %size)
+	~s/scratch = &try @reserve<i8>(~a, %size)
+	~s/assurances/assignments = &try @reserve<%Assignment>(~a, %cores)
+	~s/assurances/available = &try @reserve<%WorkReport>(~a, %cores)
+	~s/reports/assignments = &try @reserve<%Assignment>(~a, %cores)
+	~s/reports/reporters = &try @reserve<%Ed25519Key>(~a, %v)
+	~s/changes = &try @reserve<%ServiceChange>(~a, %n)
+	~s/arena = &try @reserve<i8>(~a, %size)
+	~s/final/pools = &try @reserve<%AuthPool>(~a, %cores)
+	~s/final/bytes = &try @reserve<i8>(~a, &(mul i64 %cores, 256))
+	~s/final/history/blocks = &try @reserve<%RecentBlock>(~a, 8)
+	~s/final/history/peaks = &try @reserve<%Peak>(~a, 64)
+	~s/final/work/buffer = &try @reserve<i8>(~a, %size)
+	~s/final/work/leaves = &try @reserve<%Bytes>(~a, %n)
+	~s/final/work/order = &try @reserve<i64>(~a, %cores)
+	~s/final/work/pairs = &try @reserve<i8>(~a, &(mul i64 %cores, 64))
+	~s/final/activity/current = &try @reserve<%ValidatorStats>(~a, %v)
+	~s/final/activity/previous = &try @reserve<%ValidatorStats>(~a, %v)
+	~s/final/activity/cores = &try @reserve<%CoreStats>(~a, %cores)
+	~s/final/activity/services = &try @reserve<%ServiceStats>(~a, %n)
+	~s/final/acc/plan/reports = &try @reserve<%WorkReport>(~a, 26)
+	~s/final/acc/plan/queued = &try @reserve<%Ready>(~a, 2)
+	~s/final/acc/plan/dependencies = &try @reserve<i8>(~a, 512)
+	~s/final/acc/plan/missing = &try @reserve<i64>(~a, 26)
+	~s/final/acc/queue/ready = &try @reserve<%ReadySlot>(~a, %epoch)
+	~s/final/acc/queue/entries = &try @reserve<%Ready>(~a, 26)
+	~s/final/acc/queue/history = &try @reserve<%Bytes>(~a, %epoch)
+	~s/final/acc/queue/bytes = &try @reserve<i8>(~a, 8192)
+	~s/final/acc/records = &try @reserve<%StateEntry>(~a, %n)
+	~s/final/acc/time = &try @reserve<i8>(~a, 5)
+	~s/final/acc/execution/frames = &try @reserve<%InvocationSpace>(~a, %frames)
+	~s/final/acc/execution/base = &try @reserve<%StateEntry>(~a, %n)
+	~s/final/acc/execution/rows/effects = &try @reserve<%ServiceEffect>(~a, %frames)
+	~s/final/acc/execution/rows/results = &try @reserve<%AccResult>(~a, %frames)
+	~s/final/acc/execution/control = &try @reserve<i8>(~a, %size)
+	~s/final/acc/execution/effects/used = &try @reserve<i64>(~a, %frames)
+	~s/final/acc/execution/effects/created = &try @reserve<%Transfer>(~a, %n)
+	~s/final/acc/execution/effects/log = &try @reserve<%AccOutput>(~a, %frames)
+	~s/final/acc/execution/schedule/round/jobs = &try @reserve<%ServiceJob>(~a, %frames)
+	~s/final/acc/execution/schedule/round/transfers = &try @reserve<%Transfer>(~a, %n)
+	~s/final/acc/execution/schedule/round/operands = &try @reserve<%Operand>(~a, 416)
+	~s/final/acc/execution/schedule/round/accepted = &try @reserve<%Transfer>(~a, %n)
+	~s/final/acc/execution/schedule/round/deferred = &try @reserve<%Transfer>(~a, %n)
+	~s/final/acc/execution/schedule/pending = &try @reserve<%Transfer>(~a, %n)
+	~s/final/acc/execution/schedule/processed = &try @reserve<%Transfer>(~a, %n)
+	~s/final/acc/execution/schedule/totals = &try @reserve<%AccumulationStats>(~a, %n)
+	~i: i64 = 0
+	; Each of RO, RW and stack has a 24-bit length (4096 pages each).
+	; Add 65535 extra pages and one for the Accumulate argument tuple.
+	; Deferred gas was charged to the sender, so no round can exceed
+	; the initial block budget. Each extra heap page costs at least 121.
+	%gas = &try @budget.initial(%cfg, %prior/control/privileges/always)
+	%limit = add i64 77824, &(udiv i64 %gas, 121)
+	; The 32-bit address space cannot hold more than 2^20 pages.
+	%pool = select i1 &(icmp ult i64 %limit, 1048576), i64 %limit, i64 1048576
+	%pages = &try @reserve<%Page>(~a, %pool)
+	; Each scheduled job must have independent live output storage.
+	&while icmp ult i64 ~i, %frames {
+		~s/final/acc/execution/frames/data[~i] = &try @frame.space(~a, %n, %bulk, %pages)
+		~i = add i64 ~i, 1
+	}
+	~phase = 4
+	~value: %Transition
+	; Only a local storage error can justify a larger execution workspace.
+	&if %state = @transition.apply(%cfg, %prior, ~input/wire, ~input/parent, ~input/root, ~input/ceiling, ~input/links, ~s) {
+		~value = %state
+	; Invalid blocks stop immediately without any output view.
+	} &else %error {
+		; Report storage exhaustion distinctly from admission failure.
+		&if icmp eq i8 %error, &HostError::Resources { ~phase = 6 }
+		&ret(none)
+	}
+	~phase = 5
+	; Copy the selected schedule item and each actually executed report
+	; before publication scratch can overwrite any of the borrowed spans.
+	%capacity = add i64 33, &(mul i64 ~s/final/acc/plan/reports/len, 32)
+	%data = &try @reserve<i8>(~a, %capacity)
+	%report = &try @reserve<i8>(~a, %size)
+	%accepted = &try @storage.facts(%cfg, ~value, ~s, %data, %report)
+	%encoded = &try @reserve<i8>(~a, %size)
+	%out = &try @transition.map(%cfg, ~value, %encoded, ~s/scratch, %dst)
+	~result: %Derived
+	~result/count = %out/len
+	~result/facts = %accepted
+	~result/assignments = %prior/context/prior
+	~result/available = ~value/available
+	~phase = 0
+	&ret ~result
+}

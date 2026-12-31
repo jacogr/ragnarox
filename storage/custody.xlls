@@ -21,7 +21,8 @@
 
 ; Recover archival material before applying any timed serving rules.
 define private i1 @custody.restore(&const %Store ~s, &const %CustodyTarget ~target, %Bytes %id, %Bytes %duties,
-		&const %CustodyChange ~change, &ref %CustodySpace ~space, i64 %now, &ref %Custody ~out) {
+		&const %CustodyChange ~change, &ref %CustodySpace ~space, i64 %now, &ref %Custody ~out,
+		&ref i1 ~absent) {
 	~k: [33 x i8]
 	&try @link.key(67, %id, ~k)
 	%data = @slice.from<&const i8>(&addr(~k[0]), 33)
@@ -44,6 +45,13 @@ define private i1 @custody.restore(&const %Store ~s, &const %CustodyTarget ~targ
 		&try @archive.unpack(~target, %row/value, ~space/column, ~column)
 		~out = @custody.start(~column, ~space/obligations)
 		&ret @duties.unpack(~out, %id, %prior/value, %now)
+	}
+	; A missing duty is safe to report only if its column is absent too.
+	&if icmp eq i8 ~change/action, &CustodyAction::Read {
+		%archive = &try(success) @store.read(~s, %data, ~space/data)
+		&try !%archive/found
+		~absent = true
+		&ret true
 	}
 	; First attachment commits the immutable bytes and obligations together.
 	&try %attach
@@ -71,7 +79,7 @@ define private i1 @custody.change(&ref %Custody ~out, &const %CustodyTarget ~tar
 
 ; Keep the shared clock, column and all fork duties in one transaction.
 define private i1 @custody.update(&const %Store ~s, &const %CustodyTarget ~target, &const %CustodyChange ~change,
-		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out) {
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out, &ref i1 ~absent) {
 	~buf: %CatalogBytes
 	~m: %Catalog
 	&try @catalog.read(~target/cfg, ~s, ~buf, ~m)
@@ -83,7 +91,9 @@ define private i1 @custody.update(&const %Store ~s, &const %CustodyTarget ~targe
 	~k: [33 x i8]
 	&try @link.key(68, %id, ~k)
 	%key = @slice.from<&const i8>(&addr(~k[0]), 33)
-	&try @custody.restore(~s, ~target, %id, %key, ~change, ~space, ~clock/last, ~out)
+	&try @custody.restore(~s, ~target, %id, %key, ~change, ~space, ~clock/last, ~out, ~absent)
+	; No serving projection exists when neither row is present.
+	&if ~absent { &ret true }
 	; Read operations advance time without rewriting duty metadata.
 	&if icmp ne i8 ~change/action, &CustodyAction::Read {
 		&try @custody.change(~out, ~target, ~change, ~clock)
@@ -104,8 +114,30 @@ define ?%Custody @storage.custody(&const %Store ~s, &const %CustodyTarget ~targe
 	; Even a read must persist the time used to authorize serving.
 	&if !@store.begin(~s, true) { &ret(none) }
 	~out: %Custody
-	%ok = @custody.update(~s, ~target, ~change, ~clock, ~space, ~out)
+	~absent: i1 = false
+	%ok = @custody.update(~s, ~target, ~change, ~clock, ~space, ~out, ~absent)
+	; Preserve Read's rollback on a missing assignment.
+	%present = and i1 %ok, &(xor i1 ~absent, true)
 	; Discard every projected view on failed or uncertain publication.
-	&if !@store.finish(~s, %ok) { &ret(none) }
+	&if !@store.finish(~s, %present) { &ret(none) }
 	&ret ~out
+}
+
+; Return false only for a committed double miss. Keep the output disjoint
+; from fresh scratch, which is consumed even on a failed or absent lookup.
+define ?i1 @storage.custody.load(&const %Store ~s, &const %CustodyTarget ~target,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out) {
+	; Even an absent result must persist the authenticated time.
+	&if !@store.begin(~s, true) { &ret(none) }
+	~change: %CustodyChange = zeroinitializer
+	~change/action = &CustodyAction::Read
+	~candidate: %Custody
+	~absent: i1 = false
+	%ok = @custody.update(~s, ~target, ~change, ~clock, ~space, ~candidate, ~absent)
+	; Never publish a view or absence after a failed or uncertain commit.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	; A valid expired or closed archive is still present.
+	&if ~absent { &ret false }
+	~out = ~candidate
+	&ret true
 }

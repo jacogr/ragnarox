@@ -237,3 +237,63 @@ recomputed root, transition fact and signed ancestor outside timing.
 Native space is preallocated from the fixture sizes with headroom for
 metadata and counts toward peak worker memory. The same synchronization
 and cache caveats apply as in the paired payload experiment.
+
+## Runtime boundary
+
+The normal runtime is one native xllc Ragnaröx executable. Storage is
+linked into that executable. Any MCP transport runs inside the executable.
+The Python scripts, compiler, host bridges and crash workers referenced
+here are independent verification tools. No setup or operation of a running
+node depends on those tools. SQLite remains the linked default.
+
+## Retention planning
+
+`@history.plan` consumes one parent-before-child catalog snapshot with
+externally resolved dependency holds and pin counts. Derive a seven-day
+example using `@history.week` with the profile slot duration (100,800
+six-second slots). Block and state windows are independent and archive
+applies separately. A window of zero preserves newer slots, genesis,
+finality and holds. Previously retired payloads require explicit backfill
+when expanding coverage. A required hold on missing data fails closed.
+
+All descendants of the finalized version stay active. Explicit unresolved
+branches also preserve their replay routes through the nearest anchor or
+finalized version. Aggregate external finality, obligation, audit and
+dispute references before planning. Never feed metadata, signing journals
+or custody bytes to this planner. A plan alone cannot authorize physical
+reclamation. Publish retirement under the same generation and pin budget,
+and keep old immutable extents until the last reader releases them.
+
+## Split RXB1 extents
+
+`@extent.split` first admits a complete RXB1 record under the selected
+profile. The two payloads then borrow the exact signed wire (or trusted
+genesis header), and the complete little-endian count and ordered map
+entries. The independent RXE1 descriptor contains the first 76 RXB1
+bytes, length-prefixed sealer and accumulation facts, block digest,
+state digest, original RXB1 checksum and finally a checksum of all
+preceding descriptor bytes including the four-byte RXE1 tag.
+
+Look up the descriptor by signed hash and posterior root before using
+either payload. A surviving payload can be verified without its peer.
+When both survive, `@extent.join` restores the exact original for ordinary
+RXB1 decoding. This codec does not change default persistence or retire
+any live data. The descriptor and ancestry index must remain available
+independently of payload retirement.
+
+## Exact version metadata
+
+`@version.open` constructs a sorted signed-hash permutation over
+caller-pinned authenticated metadata. The caller must first bind the store
+identity and every signed parent to its insertion index. Check genesis,
+prior roots, increasing slots, duplicate hashes and hard-finalized ancestry
+before exposing a generation. Rebuilds need fresh scratch. Construction
+uses insertion sort and queries use binary search. The experimental
+index does not replace the chain query API.
+
+`@version.resolve` requires the full signed hash and posterior root
+and distinguishes unknown hash, root mismatch, explicitly retired
+payload and advertised availability. A retired state can coexist with
+an available block and conversely. An advertised payload still needs
+a checked read. A missing live extent is an error. Releasing the handle
+expires all borrowed metadata, independent of other generations.

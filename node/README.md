@@ -148,3 +148,25 @@ python3 -B verification/node/observer.py build/ragnarox build/public-tiny
 For long checkout paths, pass `--runtime-parent` with a short existing
 directory to the observer check. It creates a private temporary directory
 there and keeps the socket path within the Darwin limit.
+
+## Signed import verification
+
+The shared transition workspace in [derive.xlls](../storage/derive.xlls)
+uses a parent snapshot and signed wire to derive the next map. The node
+checks its trie root and retains the distinction between newly available
+and accumulated reports. The audit inputs borrow the verified prior
+assignment and transition workspace until the caller copies them.
+
+After building the public examples above, run the signed Tiny import check
+outside routine CI. It verifies all three historical roots, rejects a damaged
+seal and future slots, and checks the released core and accumulated report digest.
+
+```sh
+python3 -B verification/node/validate.py
+```
+
+The CE 128 path helper permits an exact descending request for one viable
+pending child of the selected tip. It requires an unchanged revision,
+matching heads and a unique extension without equivocation or banned
+accumulation. This temporary response path cannot change fork choice or
+authorize a vote. The node loop still rejects updates pending live import.

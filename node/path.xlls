@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 128 may serve a pending child without granting it a vote.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { %Chain, @chain.target, @chain.ancestor, @chain.find }
+&import <rx-chain:selection> { %ChainAudit, %ChainRank, %SelectionSpace, @chain.select, @chain.latest }
+&import <rx-storage:heads> { %Heads }
+&import <rx-network:blocks> { @blocks.query }
+
+; The owner supplies a single checked revision and the matching admitted history.
+define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads %heads, i64 %revision, i64 %best, %Bytes %body) {
+	; An unpublished or superseded catalog is not a serving snapshot.
+	&if icmp eq i64 %revision, 0 { &ret(none) }
+	; Compare to the separately captured live revision.
+	&if icmp ne i64 %revision, %heads/revision { &ret(none) }
+	; Never cross the finalized frontier.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %best) { &ret(none) }
+	; The finalized placeholder of a suspended choice cannot serve any path.
+	&if !%heads/eligible { &ret(none) }
+	%tip = &try @chain.target(~chain, %best)
+	%anchor = &try @chain.target(~chain, ~chain/finalized)
+	; Never infer the branch from a stale tip or a matching root alone.
+	&if !@str.equal(%tip/hash, %heads/best/hash) { &ret(none) }
+	; Check the selected posterior too.
+	&if !@str.equal(%tip/root, %heads/best/root) { &ret(none) }
+	; Bind the exact anchor identity.
+	&if !@str.equal(%anchor/hash, %heads/finalized/hash) { &ret(none) }
+	; Reject a substituted anchor commitment.
+	&if !@str.equal(%anchor/root, %heads/finalized/root) { &ret(none) }
+	%q = &try @blocks.query(%body)
+	%start = &try @chain.find(~chain, %q/start)
+	; The selected path is unchanged for every ascending or ordinary request.
+	&if @chain.ancestor(~chain, %start, %best) { &ret %best }
+	; A peer can ask only for a specific pending child, never a competing path.
+	&if !%q/descending { &ret(none) }
+	; Genesis has no signed wire.
+	&if icmp eq i64 %start, 0 { &ret(none) }
+	; Only the next edge may be supplied.
+	&if icmp ne i64 ~chain/entries/data[%start]/parent, %best { &ret(none) }
+	~ranks: [65 x %ChainRank]
+	~ties: [65 x i64]
+	~bans: [128 x %Bytes]
+	~space: %SelectionSpace
+	~space/ranks = @slice.from(&addr(~ranks[0]), 65)
+	~space/ties = @slice.from(&addr(~ties[0]), 65)
+	~space/bans = @slice.from(&addr(~bans[0]), 128)
+	%strict = &try @chain.select(~chain, %audits, true, ~space)
+	%selected = &try @chain.latest(~chain, %strict)
+	; Require the current strict selection, with only the requested audit pending.
+	&if icmp ne i64 %selected, %best { &ret(none) }
+	; An audited child must go through ordinary selection.
+	&if ~ranks[%start]/audited { &ret(none) }
+	; Separate scratch from the owner's selection. Never publish this result.
+	%open = &try @chain.select(~chain, %audits, false, ~space)
+	; Banned finalized history requires operator intervention.
+	&if %open/conflict { &ret(none) }
+	; Require the full parent path to remain viable.
+	&if !~ranks[%start]/viable { &ret(none) }
+	; A banned accumulation can never be served here.
+	&if ~ranks[%start]/forbidden { &ret(none) }
+	; Refuse a competing seal for this slot.
+	&if ~chain/entries/data[%start]/equivocation { &ret(none) }
+	~i: i64 = 1
+	; Two viable children cannot supply a unique extension of the selected tip.
+	&while icmp ult i64 ~i, ~chain/count {
+		%other = icmp ne i64 ~i, %start
+		%child = icmp eq i64 ~chain/entries/data[~i]/parent, %best
+		; Exclude every other viable direct child irrespective of score.
+		&if and i1 %other, &(and i1 %child, ~ranks[~i]/viable) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret %start
+}

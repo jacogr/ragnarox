@@ -1,0 +1,173 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:vote> { %Vote }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.target }
+&import <rx-chain:selection> { %ChainAudit, %ChainRank, %SelectionSpace, @chain.select, @chain.latest }
+&import <rx-storage:heads> { %Heads }
+&import <rx-network:blocks> { %BlockQuery, @blocks.path, @blocks.request, @blocks.reply }
+&import <rx-node:path> { @node.path }
+
+; Model an admitted Tiny history with pending reports on 3, 4 and 5.
+; Only 3 extends strict best 2 directly. Block 5 is on the other fork.
+&test "CE 128 pending child is a temporary descending endpoint only" {
+	~entries: [6 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 6
+	~chain/finalized = 1
+	~chain/entries = @slice.from(&addr(~entries[0]), 6)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~reports: [5 x [2 x %Candidate]] = zeroinitializer
+	~audits: [5 x %ChainAudit] = zeroinitializer
+	~records: [5 x [304 x i8]] = zeroinitializer
+	~wires: [6 x %Bytes] = zeroinitializer
+	~i: i64 = 0
+	; Form linked structural wires and one matching audit view per entry.
+	&while icmp ult i64 ~i, 5 {
+		%n = add i64 ~i, 1
+		%parent = select i1 &(icmp eq i64 %n, 5), i64 1, i64 ~i
+		~entries[%n]/parent = %parent
+		~entries[%n]/slot = trunc i64 %n to i32
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~records[~i][0]), ptr &addr(~entries[%parent]/hash[0]), i64 32, i1 false)
+		~records[~i][96] = trunc i64 %n to i8
+		~entries[%n]/header = @slice.from<&const i8>(&addr(~records[~i][0]), 297)
+		@blake2b.256(~entries[%n]/header, ~entries[%n]/hash)
+		~entries[%n]/root = @slice.from<&const i8>(&addr(~entries[%n]/hash[0]), 32)
+		~wires[%n] = @slice.from<&const i8>(&addr(~records[~i][0]), 304)
+		~audits[~i]/view/block/slot = ~entries[%n]/slot
+		~audits[~i]/view/block/hash = ~entries[%n]/hash
+		~audits[~i]/view/block/validators = @slice.from(&addr(~keys[0]), 6)
+		~audits[~i]/view/block/reports = @slice.from(&addr(~reports[~i][0]), 2)
+		~audits[~i]/local/header = ~entries[%n]/root
+		~audits[~i]/local/now = 30
+		~reports[~i][1]/present = icmp uge i64 %n, 3
+		~reports[~i][1]/hash[0] = trunc i64 %n to i8
+		~i = add i64 ~i, 1
+	}
+	~entries[3]/accumulated = @slice.from<&const i8>(&addr(~reports[2][1]/hash[0]), 32)
+	%logs = @slice.from(&addr(~audits[0]), 5)
+	~heads: %Heads
+	~heads/best = &try(success) @chain.target(~chain, 2)
+	~heads/finalized = &try(success) @chain.target(~chain, 1)
+	~heads/revision = 17
+	~heads/eligible = true
+	~q: %BlockQuery
+	~q/start = ~entries[3]/root
+	~q/descending = true
+	~q/maximum = 2
+	~body: [37 x i8]
+	%dst = @slice.from(&addr(~body[0]), 37)
+	%request = &try(success) @blocks.request(~q, %dst)
+	~path: [2 x i64]
+	%space = @slice.from(&addr(~path[0]), 2)
+	; The network itself has no permission to extend the selected path.
+	&try(none) @blocks.path(~chain, 2, ~q, %space)
+	%tip = &try(success) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+	&try icmp eq i64 %tip, 3
+	~reply: [608 x i8]
+	%buf = @slice.from(&addr(~reply[0]), 608)
+	; Missing durable bytes must fail despite an otherwise eligible child.
+	&try(none) @blocks.reply(~chain, %tip, ~q, @slice.from(&addr(~wires[0]), 3), %space, %buf)
+	%page = &try(success) @blocks.reply(~chain, %tip, ~q, @slice.from(&addr(~wires[0]), 6), %space, %buf)
+	&try icmp eq i64 %page/len, 608
+	&try icmp eq i8 %page/data[96], 3
+	&try icmp eq i8 %page/data[400], 2
+	; Ascending queries still end at 2 and strict selection still votes there.
+	~body[32] = 0
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+	~up = ~q
+	~up/descending = false
+	~up/start = ~heads/best/hash
+	~other: [37 x i8]
+	%ask = &try(success) @blocks.request(~up, @slice.from(&addr(~other[0]), 37))
+	%end = &try(success) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	&try icmp eq i64 %end, 2
+	%empty = &try(success) @blocks.path(~chain, %end, ~up, %space)
+	&try icmp eq i64 %empty/len, 0
+	~ranks: [6 x %ChainRank]
+	~ties: [6 x i64]
+	~bans: [1 x %Bytes]
+	~scratch: %SelectionSpace
+	~scratch/ranks = @slice.from(&addr(~ranks[0]), 6)
+	~scratch/ties = @slice.from(&addr(~ties[0]), 6)
+	~scratch/bans = @slice.from(&addr(~bans[0]), 1)
+	%strict = &try(success) @chain.select(~chain, %logs, true, ~scratch)
+	%best = &try(success) @chain.latest(~chain, %strict)
+	&try icmp eq i64 %best, 2
+	&try !~ranks[3]/audited
+	~body[32] = 1
+	; Unknown hash, non-direct descendant and sibling of best are unavailable.
+	~i = 4
+	&while icmp ule i64 ~i, 5 {
+		~up/start = ~entries[~i]/root
+		~up/descending = true
+		%off = &try(success) @blocks.request(~up, @slice.from(&addr(~other[0]), 37))
+		&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %off)
+		~i = add i64 ~i, 1
+	}
+	~other[31] = xor i8 ~other[31], 1
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	; Catalog and history must name the same revision, tip and anchor.
+	&try(none) @node.path(~chain, %logs, ~heads, 18, 2, %request)
+	~changed = ~heads
+	~changed/best/root = ~entries[1]/root
+	&try(none) @node.path(~chain, %logs, ~changed, 17, 2, %request)
+	~chain/finalized = 2
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+	~chain/finalized = 5
+	~changed = ~heads
+	~changed/finalized = &try(success) @chain.target(~chain, 5)
+	&try(none) @node.path(~chain, %logs, ~changed, 17, 2, %request)
+	~chain/finalized = 1
+	; An ineligible head stores finalized as a placeholder, never a reply tip.
+	~up/start = ~heads/finalized/hash
+	~i = 0
+	; Apply the same snapshot policy in both traversal directions.
+	&while icmp ult i64 ~i, 2 {
+		~up/descending = icmp eq i64 ~i, 1
+		~changed = ~heads
+		~changed/eligible = false
+		~changed/best = ~heads/finalized
+		%anchor = &try(success) @blocks.request(~up, @slice.from(&addr(~other[0]), 37))
+		&try(none) @node.path(~chain, %logs, ~changed, 17, 1, %anchor)
+		; An ordinary ancestor request must still match both durable commitments.
+		&try(success) @node.path(~chain, %logs, ~heads, 17, 2, %anchor)
+		&try(none) @node.path(~chain, %logs, ~heads, 18, 2, %anchor)
+		~changed = ~heads
+		~changed/finalized/hash = ~heads/best/hash
+		&try(none) @node.path(~chain, %logs, ~changed, 17, 2, %anchor)
+		~changed = ~heads
+		~changed/best/root = ~entries[1]/root
+		&try(none) @node.path(~chain, %logs, ~changed, 17, 2, %anchor)
+		~changed = ~heads
+		~changed/finalized/root = ~entries[2]/root
+		&try(none) @node.path(~chain, %logs, ~changed, 17, 2, %anchor)
+		~i = add i64 ~i, 1
+	}
+	; A second viable child or an equivocation removes the exception.
+	~entries[5]/parent = 2
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+	~entries[5]/parent = 1
+	~entries[3]/equivocation = true
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+	; A caller cannot turn the conflicting child into an ordinary selected tip.
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 3, %request)
+	~entries[3]/equivocation = false
+	; Two distinct negatives in this six-validator view ban the accumulation.
+	~votes: [2 x %Vote] = zeroinitializer
+	~votes[0]/core = 1
+	~votes[1]/core = 1
+	~votes[1]/validator = 1
+	~audits[2]/view/votes = @slice.from(&addr(~votes[0]), 2)
+	~audits[2]/view/voted = 1
+	&try(success) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+	~audits[2]/view/voted = 2
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+}

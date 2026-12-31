@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Separate an admitted RXB1 into independently addressable immutable bytes.
+; Retain the compact descriptor even after retiring either payload.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable, @bytes.read.variable }
+&import <rx-types:config> { %Config }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-storage:record> { %MapSpace, @record.decode }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+
+%Extents = &struct { descriptor: %Bytes, block: %Bytes, state: %Bytes }
+%Parts = &struct {
+	prefix: %Bytes, sealer: %Bytes, accumulated: %Bytes,
+	blockDigest: %Bytes, stateDigest: %Bytes, checksum: %Bytes
+}
+
+; Commit to a complete byte span independently of the other payload.
+define private i1 @extent.digest(&ref %Writer ~w, %Bytes %raw) {
+	~digest: [32 x i8]
+	@blake2b.256(%raw, ~digest)
+	&ret @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+}
+
+; The source must pass ordinary profile, signed header and posterior checks.
+; Keep descriptor scratch disjoint from the input and map decoder buffers.
+define i1 @extent.split(%Config %cfg, %Bytes %raw, %Slice(%StateEntry) %slots, %MapSpace %space,
+		%Slice(i8) %dst, &ref %Extents ~out) {
+	%b = &try(success) @record.decode(%cfg, %raw, %slots, %space)
+	~r: %Reader = @reader.from(%raw)
+	%prefix = &try(success) @reader.take(~r, 76)
+	%wire = &try(success) @bytes.read.variable(~r, -1)
+	%sealer = &try(success) @bytes.read.variable(~r, 33)
+	%facts = &try(success) @bytes.read.variable(~r, -1)
+	%end = sub i64 %raw/len, 32
+	&try icmp ule i64 ~r/pos, %end
+	%state = &try(success) @slice.sub(%raw, ~r/pos, &(sub i64 %end, ~r/pos))
+	%checksum = &try(success) @slice.sub(%raw, %end, 32)
+	~w: %Writer = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 4, &s"RXE1")
+	&try @bytes.write.fixed(~w, 76, %prefix)
+	&try @bytes.write.variable(~w, 33, %sealer)
+	&try @bytes.write.variable(~w, -1, %facts)
+	&try @extent.digest(~w, %wire)
+	&try @extent.digest(~w, %state)
+	&try @bytes.write.fixed(~w, 32, %checksum)
+	&try @catalog.seal(~w)
+	~out/descriptor = @slice.from<&const i8>(%dst/data, ~w/pos)
+	~out/block = %b/wire
+	~out/state = %state
+	&ret true
+}
+
+; Resolve the exact signed identity and posterior from the pinned catalog.
+define ?%Parts @extent.parts(%Bytes %descriptor, %Bytes %hash, %Bytes %root) {
+	%payload = &try @catalog.payload(%descriptor)
+	~r: %Reader = @reader.from(%payload)
+	%magic = &try @reader.take(~r, 4)
+	; Reject a different descriptor version.
+	&if !@str.equal(%magic, &s"RXE1") { &ret(none) }
+	~parts: %Parts
+	~parts/prefix = &try @reader.take(~r, 76)
+	%tag = &try @slice.sub(~parts/prefix, 0, 4)
+	; Only RXB1 is reversible through this codec.
+	&if !@str.equal(%tag, &s"RXB1") { &ret(none) }
+	%target = &try @slice.sub(~parts/prefix, 12, 32)
+	%posterior = &try @slice.sub(~parts/prefix, 44, 32)
+	; Siblings sharing a posterior still have different signed targets.
+	&if !@str.equal(%target, %hash) { &ret(none) }
+	; Require the caller's exact state commitment as well.
+	&if !@str.equal(%posterior, %root) { &ret(none) }
+	~parts/sealer = &try @bytes.read.variable(~r, 33)
+	~parts/accumulated = &try @bytes.read.variable(~r, -1)
+	~parts/blockDigest = &try @reader.take(~r, 32)
+	~parts/stateDigest = &try @reader.take(~r, 32)
+	~parts/checksum = &try @reader.take(~r, 32)
+	; Reject unrecognized extensions before returning borrowed fields.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret ~parts
+}
+
+; Check a retained payload without fetching its independently retired peer.
+define i1 @extent.matches(%Bytes %expected, %Bytes %raw) {
+	~digest: [32 x i8]
+	@blake2b.256(%raw, ~digest)
+	&ret @str.equal(%expected, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+}
+
+; Reassemble canonical RXB1 into disjoint scratch for ordinary record.decode.
+define i1 @extent.join(&const %Parts ~parts, %Bytes %wire, %Bytes %state, %Slice(i8) %dst, &ref %Bytes ~out) {
+	&try @extent.matches(~parts/blockDigest, %wire)
+	&try @extent.matches(~parts/stateDigest, %state)
+	~w: %Writer = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 76, ~parts/prefix)
+	&try @bytes.write.variable(~w, -1, %wire)
+	&try @bytes.write.variable(~w, 33, ~parts/sealer)
+	&try @bytes.write.variable(~w, -1, ~parts/accumulated)
+	&try @bytes.write.fixed(~w, %state/len, %state)
+	&try @extent.matches(~parts/checksum, &(@slice.from<&const i8>(%dst/data, ~w/pos)))
+	&try @bytes.write.fixed(~w, 32, ~parts/checksum)
+	~out = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret true
+}

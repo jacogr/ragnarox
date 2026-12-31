@@ -1,0 +1,97 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Validate one signed Tiny transition from a root-checked parent snapshot.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { @reader.from }
+&import <lib:memory/arena> { %Arena }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:header> { @header.read }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-storage:record> { %Snapshot, %StoredBlock, %MapSpace, @record.root }
+&import <rx-storage:derive> { %Derivation, %Derived, @storage.derive }
+&import <rx-trie:root> { %Entry }
+
+%Validation = &struct {
+	derived: %Derived,
+	chapters: [16 x %Bytes], extra: [128 x %StateEntry], rows: [144 x %StateEntry],
+	entries: [144 x %Entry], order: [144 x i64], hash: [32 x i8], root: [32 x i8]
+}
+
+; Only exact C(1)..C(16) keys identify mandatory chapters.
+define private ?i64 @chapter(&const %StateKey ~key) {
+	%id = ~key[0]
+	; Service identifiers can share a leading byte with a chapter.
+	&if icmp ult i8 %id, 1 { &ret(none) }
+	; Additional state records remain opaque.
+	&if icmp ugt i8 %id, 16 { &ret(none) }
+	~expected: %StateKey
+	@state.key.component(%id, ~expected)
+	%want = @slice.from<&const i8>(&addr(~expected[0]), 31)
+	; Compare the entire suffix before assigning the chapter.
+	&if !@str.equal(@slice.from<&const i8>(&addr(~key[0]), 31), %want) { &ret(none) }
+	&ret sub i64 &(zext i8 %id to i64), 1
+}
+
+; The snapshot decoder has checked key uniqueness and canonical ordering.
+define i1 @node.inputs(&const %Snapshot ~snapshot, &ref %Validation ~v, &ref %Derivation ~input) {
+	%state = ~snapshot/block/state
+	~extra: i64 = 0
+	~i: i64 = 0
+	; Preserve service record order while separating the sixteen chapters.
+	&while icmp ult i64 ~i, %state/len {
+		; Decode each chapter only once the complete set is available.
+		&if %index = @chapter(%state/data[~i]/key) {
+			~v/chapters[%index] = %state/data[~i]/value
+		; Service records share the parent snapshot's lifetime.
+		} &else {
+			&try icmp ult i64 ~extra, 128
+			~v/extra[~extra] = %state/data[~i]
+			~extra = add i64 ~extra, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 %state/len, &(add i64 ~extra, 16)
+	~input/chapters = @slice.from<&const %Bytes>(&addr(~v/chapters[0]), 16)
+	~input/extra = @slice.from<&const %StateEntry>(&addr(~v/extra[0]), ~extra)
+	~input/links = ~snapshot/ancestry
+	~input/parent/bytes = ~snapshot/block/target/hash
+	~input/root/bytes = ~snapshot/block/target/root
+	&ret true
+}
+
+; Keep the wire, snapshot, workspace and arena alive through import.
+define ?%StoredBlock @node.validate(&const %Snapshot ~parent, %Bytes %wire, i32 %slot,
+		&ref %Validation ~v, &ref %Arena ~arena, &ref i64 ~phase) {
+	~phase = 0
+	%cfg = @config.tiny()
+	~r = @reader.from(%wire)
+	%header = &try @header.read(~r, %cfg)
+	~input: %Derivation
+	; A missing chapter is a local snapshot failure.
+	&if !@node.inputs(~parent, ~v, ~input) { &ret(none) }
+	~input/wire = %wire
+	~input/ceiling/value = %slot
+	%rows = @slice.from(&addr(~v/rows[0]), 144)
+	~v/derived = &try @storage.derive(~arena, %cfg, ~input, 8, 262144, 1048576, %rows, ~phase)
+	~block: %StoredBlock
+	~block/wire = %wire
+	~block/target/header = @slice.from<&const i8>(%wire/data, ~r/pos)
+	@blake2b.256(~block/target/header, ~v/hash)
+	~block/target/hash = @slice.from<&const i8>(&addr(~v/hash[0]), 32)
+	~block/parent = %header/unsigned/parent/bytes
+	~block/slot = %header/unsigned/slot
+	~block/sealer = ~v/derived/facts/sealer
+	~block/accumulated = ~v/derived/facts/accumulated
+	~block/state = @slice.from<&const %StateEntry>(&addr(~v/rows[0]), ~v/derived/count)
+	~map: %MapSpace
+	~map/entries = @slice.from(&addr(~v/entries[0]), 144)
+	~map/order = @slice.from(&addr(~v/order[0]), 144)
+	; A derived root must cover every serialized state entry.
+	&if !@record.root(~block/state, ~map, ~v/root) { &ret(none) }
+	~block/target/root = @slice.from<&const i8>(&addr(~v/root[0]), 32)
+	&ret ~block
+}
