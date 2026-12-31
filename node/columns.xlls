@@ -1,0 +1,380 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-node:received> { %Received, @received.open, @received.admit }
+&import <rx-codecs:bits> { %Bits }
+&import <rx-stf:assurancecheck> { @assurances.message }
+&import <lib:writer> { @writer.from }
+&import <rx-node:public> { @public.ed }
+&import <rx-node:auditstore> { %AuditIntent, @auditstore.intent, @auditstore.reserve }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read, @catalog.write }
+&import <rx-storage:reservation> { @reservation.complete, &ReservationStatus::Absent, &ReservationStatus::Acquired, &ReservationStatus::Pending, &ReservationStatus::Complete }
+&import <rx-network:assurance> { @ce141.write, @ce141.read }
+&import <rx-assurance:issue> { %Assurer, %AssuranceSpace, @assurance.request, @assurance.accept }
+&import <rx-types:block> { %Extrinsic, %BlockSlots, @block.wire.decode, @extrinsic.wire.write }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { @reader.from, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:statework> { %Assignment, @state.assignments.read }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-network:inbox> { %AssuranceData, %AssuranceInbox, @inbox.assurance, @inbox.collect }
+&import <rx-assurance:column> { %CustodyTarget, @column.target }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, %Obligation }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-work:distribution> { %DistributionSpace, %ShardPair }
+&import <rx-network:shard> { @shard.request.write, @shard.request.read }
+&import <rx-network:shardcolumn> { %ColumnReply, %ColumnTrace, @ce137.read }
+&import <rx-network:custody> { @ce137.target, @ce137.distribute, @ce137.attach, @ce137.reopen }
+&import <rx-network:session> { %NetworkSession, %NetworkEvent, @network.session.audit, @network.session.generation, @network.session.column }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:custody> { %CustodySpace }
+&import <rx-storage:record> { %Snapshot, %StoredBlock }
+&import <rx-storage:derive> { %Derivation }
+&import <rx-node:validate> { %Validation, @node.inputs }
+
+%Columns = &struct {
+	received: %Received, enabled: i1, bound: i1, index: i64, inbox: %AssuranceInbox, active: [6 x %ValidatorKey],
+	assigned: [2 x %Assignment], items: [1 x %WorkDigest], data: [6 x %AssuranceData], entries: [6 x %Assurance],
+	target: %CustodyTarget, clock: %CustodyClock, retry: i64, checked: i1, held: i1,
+	record: [4096 x i8], paths: [10 x %Bytes], obligations: [2 x %Obligation], before: [256 x i8], after: [256 x i8],
+	issued: i1, emitted: %Bytes, signed: [97 x i8], sent: [6 x i64], confirmed: [6 x i1], due: [6 x i64], body: [512 x i8]
+}
+
+; Borrow only slices of the admitted stable raw block.
+define i1 @columns.open(&ref %Columns ~s, &const %Store ~db, &const %StoredBlock ~block, &ref %Validation ~v, i8 %position) {
+	&try !~s/bound
+	~view: %Snapshot = zeroinitializer
+	~view/block = ~block
+	~input: %Derivation
+	&try @node.inputs(~view, ~v, ~input)
+	~s/inbox/head/cfg = @config.tiny()
+	~s/inbox/head/parent/bytes = ~block/target/hash
+	~r = @reader.from(~input/chapters/data[7])
+	~s/inbox/head/active = &try(success) @state.validators.read(~r, @config.tiny(), @slice.from(&addr(~s/active[0]), 6))
+	&try @reader.empty(~r)
+	~r = @reader.from(~input/chapters/data[9])
+	~s/inbox/head/judged = &try(success) @state.assignments.read(~r, @config.tiny(), @slice.from(&addr(~s/assigned[0]), 2),
+		@slice.from(&addr(~s/items[0]), 1))
+	&try @reader.empty(~r)
+	&try !~s/assigned[0]/present
+	&try ~s/assigned[1]/present
+	&try icmp eq i32 ~s/assigned[1]/timestamp/value, 2
+	&try icmp eq i64 ~s/assigned[1]/guarantee/report/availability/segments, 0
+	~s/inbox/items = @slice.from(&addr(~s/entries[0]), 6)
+	~s/inbox/storage = @slice.from(&addr(~s/data[0]), 6)
+	~s/index = zext i8 %position to i64
+	&try icmp ult i64 ~s/index, 6
+	~scratch: [512 x i8]
+	~s/target = &try(success) @column.target(@config.tiny(), ~s/assigned[1], 1, ~s/inbox/head/active, ~s/index,
+		~s/active[~s/index]/ed/bytes, @slice.from(&addr(~scratch[0]), 512))
+	&try @received.open(~db, ~s/inbox, ~s/index, ~s/received)
+	~s/bound = true
+	&ret true
+}
+
+; All reopened column views borrow the owner's buffers.
+define private %CustodySpace @columns.space(&ref %Columns ~s) {
+	~space: %CustodySpace = zeroinitializer
+	~space/column/paths = @slice.from(&addr(~s/paths[0]), 10)
+	~space/obligations = @slice.from(&addr(~s/obligations[0]), 2)
+	~space/data = @slice.from(&addr(~s/record[0]), 4096)
+	~space/before = @slice.from(&addr(~s/before[0]), 256)
+	~space/after = @slice.from(&addr(~s/after[0]), 256)
+	&ret ~space
+}
+
+; Each peer requests its own column from an original guarantor.
+define private i1 @columns.transfer(&ref %Columns ~s, &const %Store ~db, &ref %NetworkSession ~net, %NetworkEvent %e, %Bytes %bundle, i64 %seconds, &ref i1 ~failed) {
+	&try ~s/bound
+	~s/clock/last = %seconds
+	%local = ~s/active[~s/index]/ed/bytes
+	~scratch: [512 x i8]
+	; Authenticate both the server and the proof before committing custody.
+	&if %e/response {
+		&try !~s/held
+		~t = &try(success) @ce137.target(@config.tiny(), ~s/assigned[1], 1, ~s/inbox/head/active, ~s/inbox/head/active,
+			%local, %e/peer, @slice.from(&addr(~scratch[0]), 512))
+		~reply: %ColumnReply
+		~reply/bundle = %e/body
+		~reply/segments = %e/segments
+		~reply/justification = %e/proof
+		~trace: %ColumnTrace = zeroinitializer
+		~space = @columns.space(~s)
+		&try @shard.request.read(~t, %local, %e/request)
+		&try(success) @ce137.read(~t, %local, ~reply, ~trace)
+		~trace = zeroinitializer
+		~failed = true
+		&try @ce137.attach(~db, ~t, ~s/inbox/head/parent/bytes, %e/request, ~reply, ~s/clock, ~trace, ~space)
+		~failed = false
+		~s/held = true
+		&ret true
+	}
+	&try icmp ne i64 %bundle/len, 0
+	~target = &try(success) @ce137.target(@config.tiny(), ~s/assigned[1], 1, ~s/inbox/head/active, ~s/inbox/head/active,
+		%e/peer, %local, @slice.from(&addr(~scratch[0]), 512))
+	~field: %ErasureField
+	@erasure.init(~field)
+	~dist: %DistributionSpace = zeroinitializer
+	~padded: [684 x i8]
+	~audit: [2046 x i8]
+	~pairs: [6 x %ShardPair]
+	~leaves: [6 x %Bytes]
+	~dist/padded = @slice.from(&addr(~padded[0]), 684)
+	~dist/audit = @slice.from(&addr(~audit[0]), 2046)
+	~dist/pairs = @slice.from(&addr(~pairs[0]), 6)
+	~dist/leaves = @slice.from(&addr(~leaves[0]), 6)
+	~proof: [512 x i8]
+	%result = &try(success) @ce137.distribute(~target, %e/peer, %e/body, %bundle, %bundle, ~field, ~dist, @slice.from(&addr(~proof[0]), 512))
+	&ret @network.session.column(~net, %e/token, %result)
+}
+
+; Never acknowledge an uncertain custody write or continue from stale memory.
+define ?i1 @columns.receive(&ref %Columns ~s, &const %Store ~db, &ref %NetworkSession ~net, %NetworkEvent %e, %Bytes %bundle, i64 %seconds) {
+	~failed: i1 = false
+	%ok = @columns.transfer(~s, ~db, ~net, %e, %bundle, %seconds, ~failed)
+	; Invalid packets are rejected before reaching the storage layer.
+	&if ~failed { &ret(none) }
+	&ret %ok
+}
+
+; Recover the local inbox solely from an existing signing right and the retained column.
+define i1 @columns.restore(&ref %Columns ~s, &const %Store ~db, i64 %revision, i64 %seconds) {
+	%origin = ~s/inbox/head/parent/bytes
+	%key = ~s/active[~s/index]/ed/bytes
+	~bits: %Bits
+	~bits/len = 2
+	~bits/bytes = &s"\02"
+	~message: [45 x i8]
+	&try @assurances.message(~s/inbox/head/cfg, ~s/inbox/head/parent, ~bits, ~message)
+	~claim: %AuditIntent
+	&try @auditstore.intent(~claim, %key, 141, %origin, @slice.from<&const i8>(&addr(~message[0]), 45))
+	&try @auditstore.reserve(~db, %revision, ~claim, false)
+	; An imported release alone does not establish a signing right or custody.
+	&if icmp eq i8 ~claim/prior/status, &ReservationStatus::Absent { &ret true }
+	~s/clock/last = %seconds
+	~space = @columns.space(~s)
+	~store: %Custody
+	%held = &try(success) @ce137.reopen(~db, ~s/target, %origin, ~s/clock, ~space, ~store)
+	&try %held
+	~s/checked = true
+	~s/held = true
+	~s/issued = true
+	; An interrupted signer has no publication to replay.
+	&if icmp eq i8 ~claim/prior/status, &ReservationStatus::Pending { &ret true }
+	&try icmp eq i8 ~claim/prior/status, &ReservationStatus::Complete
+	%item = &try(success) @ce141.read(~s/inbox/head, %key, ~claim/prior/signed)
+	&try @str.equal(%item/available/bytes, ~bits/bytes)
+	~s/emitted = &try(success) @ce141.write(~s/inbox/head, %key, %item, @slice.from(&addr(~s/signed[0]), 97))
+	&ret @inbox.assurance(~s/inbox, %key, ~s/emitted)
+}
+
+; Only a committed double miss allows a new column request.
+define i1 @columns.tick(&ref %Columns ~s, &const %Store ~db, &ref %NetworkSession ~net, i64 %now, i64 %seconds, i64 %revision) {
+	; Stop availability work once the release slot begins.
+	&if icmp uge i64 %seconds, 18 { &ret true }
+	; Until the parent arrives there is no custody target.
+	&if !~s/bound { &ret true }
+	~s/clock/last = %seconds
+	; A restart must reopen the prior obligation before retrying.
+	&if !~s/checked {
+		~space = @columns.space(~s)
+		~store: %Custody
+		~s/held = &try(success) @ce137.reopen(~db, ~s/target, ~s/inbox/head/parent/bytes, ~s/clock, ~space, ~store)
+		~s/checked = true
+	}
+	; Both the local and remote guarantors need a proven column.
+	&if ~s/held {
+		; Only a signing image can originate an assurance.
+		&cfg(define != "node_recovery_only") {
+			; Attempt this reservation only once per process.
+			&if !~s/issued { &try @columns.issue(~s, ~db, %revision) }
+		}
+		; A pending reservation has no output.
+		&if icmp eq i64 ~s/emitted/len, 0 { &ret true }
+		~k: i64 = 0
+		; Send the durable statement to every other peer.
+		&while icmp ult i64 ~k, 6 {
+			%peer = ~s/active[~k]/ed/bytes
+			%link = @network.session.generation(~net, %peer)
+			%again = and i1 &(xor i1 ~s/confirmed[~k], true), &(icmp uge i64 %now, ~s/due[~k])
+			%need = or i1 %again, &(icmp ne i64 %link, ~s/sent[~k])
+			; One pending delivery per authenticated peer.
+			&if and i1 %need, &(icmp ne i64 %link, 0) {
+				; Busy sessions remain eligible.
+				&if @network.session.audit(~net, %peer, 141, ~s/emitted) {
+					~s/sent[~k] = %link
+					~s/due[~k] = add i64 %now, 300
+					~s/confirmed[~k] = false
+				}
+			}
+			~k = add i64 ~k, 1
+		}
+		&ret true
+	}
+	; Retry only after the previous bounded fetch interval.
+	&if icmp ult i64 %now, ~s/retry { &ret true }
+	~s/retry = add i64 %now, 300
+	~request: [34 x i8]
+	%query = &try(success) @shard.request.write(~s/target, ~s/active[~s/index]/ed/bytes, @slice.from(&addr(~request[0]), 34))
+	~i: i64 = 0
+	; Try all remote original guarantors.
+	&while icmp ult i64 ~i, ~s/assigned[1]/guarantee/count {
+		%at = ~s/assigned[1]/guarantee/credentials[~i]/validator
+		&try icmp ult i64 %at, 6
+		; Avoid local delivery shortcuts.
+		&if icmp ne i64 %at, ~s/index {
+			%queued = @network.session.audit(~net, ~s/active[%at]/ed/bytes, 137, %query)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Complete a reserved assurance before allowing any local or remote use.
+define private i1 @columns.finish(&const %Store ~db, i64 %revision, &ref %AuditIntent ~claim, %Bytes %body) {
+	~buf: %CatalogBytes
+	~catalog: %Catalog
+	&try @catalog.read(@config.tiny(), ~db, ~buf, ~catalog)
+	&try icmp eq i64 ~catalog/revision, %revision
+	&try @reservation.complete(~db, @slice.from<&const i8>(&addr(~claim/key[0]), 69),
+		@slice.from<&const i8>(&addr(~claim/binding[0]), 32), %body, @slice.from(&addr(~claim/row[0]), 512))
+	&ret @catalog.write(@config.tiny(), ~db, ~catalog)
+}
+
+; Reopen the confirmed column before deriving either the bitmap or the signature.
+define private i1 @columns.issue(&ref %Columns ~s, &const %Store ~db, i64 %revision) {
+	%origin = ~s/inbox/head/parent/bytes
+	%key = ~s/active[~s/index]/ed/bytes
+	~buf = @columns.space(~s)
+	~store: %Custody
+	%found = &try(success) @ce137.reopen(~db, ~s/target, %origin, ~s/clock, ~buf, ~store)
+	&try %found
+	~origins: [2 x %Bytes] = zeroinitializer
+	~origins[1] = %origin
+	~local: %Assurer
+	~local/validator = ~s/index
+	~local/key = %key
+	~local/origins = @slice.from(&addr(~origins[0]), 2)
+	~local/stores = @slice.from(&addr(~store), 1)
+	~scratch: [512 x i8]
+	~space: %AssuranceSpace
+	~space/scratch = @slice.from(&addr(~scratch[0]), 512)
+	%request = &try(success) @assurance.request(~s/inbox/head, ~local, ~s/clock, ~space)
+	&try icmp eq i8 ~space/bitmap[0], 2
+	~claim: %AuditIntent
+	&try @auditstore.intent(~claim, %key, 141, %origin, %request/message)
+	&try @auditstore.reserve(~db, %revision, ~claim, true)
+	~s/issued = true
+	; An interrupted attempt can never authorize a second callback.
+	&if icmp eq i8 ~claim/prior/status, &ReservationStatus::Pending { &ret true }
+	~sig: [64 x i8]
+	~signature: %Bytes
+	; A restart must verify the saved response against this assignment.
+	&if icmp eq i8 ~claim/prior/status, &ReservationStatus::Complete {
+		%old = &try(success) @ce141.read(~s/inbox/head, %key, ~claim/prior/signed)
+		~signature = %old/signature/bytes
+	; Only a fresh acquisition can reach the signer.
+	} &else {
+		&try icmp eq i8 ~claim/prior/status, &ReservationStatus::Acquired
+		; Exercise the persisted right before the first callback only in a diagnostic image.
+		&cfg(define = "node_assurance_pause") {
+			; The remaining four active owners cannot publish a five-assurance release.
+			&if icmp eq i64 ~s/index, 1 { &ret true }
+		}
+		&try @public.ed(&(trunc i64 ~s/index to i8), %key, %request/message, ~sig)
+		~signature = @slice.from<&const i8>(&addr(~sig[0]), 64)
+	}
+	~verified: %AssuranceSpace
+	~second: [512 x i8]
+	~verified/scratch = @slice.from(&addr(~second[0]), 512)
+	%item = &try(success) @assurance.accept(~s/inbox/head, ~local, ~s/clock, %request, ~signature, ~verified)
+	%body = &try(success) @ce141.write(~s/inbox/head, %key, %item, @slice.from(&addr(~s/signed[0]), 97))
+	; Commit the entire checked response before local admission.
+	&if icmp eq i8 ~claim/prior/status, &ReservationStatus::Acquired {
+		&try @store.begin(~db, true)
+		%ok = @columns.finish(~db, &(add i64 %revision, 1), ~claim, %body)
+		&try @store.finish(~db, %ok)
+		&try %ok
+	}
+	~s/emitted = %body
+	&ret @inbox.assurance(~s/inbox, %key, %body)
+}
+
+; A release can carry our signature only if this owner durably completed it.
+define i1 @columns.release(&const %Columns ~s, %Bytes %wire) {
+	&try ~s/bound
+	~items: [6 x %Assurance]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/assurances = @slice.from(&addr(~items[0]), 6)
+	%block = &try(success) @block.wire.decode(%wire, @config.tiny(), ~slots)
+	&try @str.equal(%block/header/unsigned/parent/bytes, ~s/inbox/head/parent/bytes)
+	%batch = %block/extrinsic/assurances
+	&try icmp eq i64 %batch/len, 5
+	~i: i64 = 0
+	; Block validation has already authenticated the sorted, distinct positions.
+	&while icmp ult i64 ~i, %batch/len {
+		%item = %batch/data[~i]
+		&try icmp eq i8 %item/available/bytes/data[0], 2
+		; Compare the exact CE 141 response even on a non-authoring signer.
+		&if icmp eq i64 %item/validator, ~s/index {
+			~data: [97 x i8]
+			%peer = ~s/active[~s/index]/ed/bytes
+			%body = &try(success) @ce141.write(~s/inbox/head, %peer, %item, @slice.from(&addr(~data[0]), 97))
+			&try @str.equal(~s/emitted, %body)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Gather five independent assurances in canonical order.
+define ?%Bytes @columns.body(&ref %Columns ~s) {
+	~items: [6 x %Assurance]
+	~xt: %Extrinsic = zeroinitializer
+	~xt/assurances = &try @inbox.collect(~s/inbox, @slice.from(&addr(~items[0]), 6))
+	; No unsigned placeholders can enter the release.
+	&if icmp ne i64 ~xt/assurances/len, 5 { &ret(none) }
+	~scratch: [512 x i8]
+	~w = @writer.from(@slice.from(&addr(~s/body[0]), 512))
+	; Stage in disjoint storage before publishing the complete body.
+	&if !@extrinsic.wire.write(~w, @config.tiny(), ~xt, @slice.from(&addr(~scratch[0]), 512)) { &ret(none) }
+	&ret @slice.from<&const i8>(&addr(~s/body[0]), ~w/pos)
+}
+
+; A remote assurance belongs to the authenticated connection and exact admitted parent.
+define private i1 @columns.receipt(&ref %Columns ~s, &const %NetworkSession ~net, %NetworkEvent %e) {
+	&try ~s/bound
+	; Only a matching receipt can retire a publication.
+	&if %e/response {
+		&try icmp eq i64 %e/body/len, 0
+		&try @str.equal(%e/request, ~s/emitted)
+		%link = @network.session.generation(~net, %e/peer)
+		&try icmp ne i64 %link, 0
+		~i: i64 = 0
+		; Recover the recipient position from the original roster.
+		&while icmp ult i64 ~i, 6 {
+			; Never retire work on another connection.
+			&if @str.equal(%e/peer, ~s/active[~i]/ed/bytes) {
+				&try icmp eq i64 ~s/sent[~i], %link
+				~s/confirmed[~i] = true
+				&ret true
+			}
+			~i = add i64 ~i, 1
+		}
+		&ret false
+	}
+	&ret false
+}
+
+; Commit each direct admission before acknowledging its immutable transport token.
+define ?i1 @columns.incoming(&ref %Columns ~s, &const %Store ~db, &const %NetworkSession ~net, %NetworkEvent %e) {
+	; A matching parent is required before decoding any assurance.
+	&if !~s/bound { &ret false }
+	; A response confirms receipt without creating evidence.
+	&if %e/response { &ret @columns.receipt(~s, ~net, %e) }
+	&ret &try @received.admit(~db, ~s/inbox, ~s/index, ~s/received, %e/peer, %e/body)
+}

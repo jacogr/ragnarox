@@ -1,6 +1,7 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:columns> { %Columns, @columns.open, @columns.restore, @columns.release, @columns.body }
 &import <rx-node:report> { %Retained, @retained.open }
 &import <rx-node:execution> { %Execution, @execution.direct }
 &import <rx-chain:history> { @chain.ancestor }
@@ -41,7 +42,7 @@
 ; Retain the exact admitted public Tiny records in stable, process-owned storage.
 
 %Branch = &struct {
-	live: %Live, online: i1, journal: i1, traced: i64, reports: [64 x %Retained], execution: %Execution,
+	columns: %Columns, live: %Live, online: i1, journal: i1, traced: i64, reports: [64 x %Retained], execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
 	records: [65 x [65536 x i8]], wires: [65 x %Bytes], observations: [64 x %ChainAudit],
 	slots: [64 x [2 x %Candidate]], validators: [6 x %ValidatorKey],
@@ -174,6 +175,20 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain, &const %Sn
 	%i = add i64 ~chain/count, 0
 	&try icmp ult i64 %i, 65
 	&try @branch.audit(~b, ~snapshot, ~block, &(sub i64 %i, 1), ~arena)
+	; Reconcile local signatures before import or replay, independently of authorship.
+	&if and i1 ~b/columns/enabled, &(icmp eq i32 ~block/slot/value, 3) {
+		&try @columns.release(~b/columns, ~block/wire)
+		~header = @reader.from(~block/target/header)
+		%h = &try(success) @header.read(~header, ~chain/config)
+		; Remote imports authenticate the block without inventing direct receipts.
+		&if icmp eq i64 %h/unsigned/author, ~b/columns/index {
+			%expected = &try(success) @columns.body(~b/columns)
+			%offset = ~block/target/header/len
+			&try icmp eq i64 ~block/wire/len, &(add i64 %offset, %expected/len)
+			%body = &try(success) @slice.sub(~block/wire, %offset, %expected/len)
+			&try @str.equal(%expected, %body)
+		}
+	}
 	~s: %StoreSpace
 	~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
 	~s/map/order = @slice.from(&addr(~b/order[0]), 144)
@@ -196,6 +211,16 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain, &const %Sn
 	%index = &try(success) @chain.accept(~chain, ~accepted)
 	&try icmp eq i64 %index, %i
 	~b/wires[%index] = %copy/wire
+	; Bind the exact admitted slot-two assignment to its retained bytes.
+	&if and i1 ~b/columns/enabled, &(icmp eq i32 %copy/slot/value, 2) {
+		~stable = %copy
+		&try @columns.open(~b/columns, ~b/db, ~stable, ~b/production/validation, ~b/position)
+		; Restore signing rights before replaying a locally assembled release.
+		&if ~b/replaying {
+			&try @branch.heads(~b)
+			&try @columns.restore(~b/columns, ~b/db, ~b/heads/revision, %seconds)
+		}
+	}
 	&try @vote.append(~b/live, ~chain, %index, %copy, ~s/map)
 	~b/live/snapshot/audits = @slice.from(&addr(~b/observations[0]), %index)
 	; Select once after replay has checked every stored entry.
@@ -244,6 +269,12 @@ define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 	&if and i1 &(icmp ne i64 ~b/production/guarantee/len, 0), &(icmp ugt i32 %slot, 3) { &ret true }
 	; A completed or skipped slot never triggers a second signing attempt.
 	&if icmp ule i32 %slot, ~b/last { &ret true }
+	; An author must collect verified assurances before assembling slot three.
+	&if and i1 ~b/columns/enabled, &(icmp eq i32 %slot, 3) {
+		; Wait for quorum only while the slot remains open.
+		&if icmp ult i64 ~b/columns/inbox/count, 5 { &ret true }
+		~b/production/assurances = &try(success) @columns.body(~b/columns)
+	}
 	~b/last = %slot
 	~parent = &try(success) @branch.parent(~b, ~chain, ~b/best)
 	~arena: %Arena = zeroinitializer
@@ -268,6 +299,15 @@ define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i6
 	&if ~block = @node.validate(~parent, %wire, %slot, ~b/production/validation, ~arena, ~phase) {
 		; Only the first fallback epoch has a fixed validator assignment.
 		&if icmp uge i32 ~block/slot/value, 12 { &ret false }
+		; The custody panel binds a single immutable assignment before accepting its release.
+		&if ~b/columns/enabled {
+			; The signed three-slot scenario has exactly one block per slot.
+			&if icmp ugt i32 ~block/slot/value, 3 { &ret false }
+			; The import path and replay both require a contiguous parent chain.
+			&if icmp ne i64 &(zext i32 ~block/slot/value to i64), ~chain/count { &ret false }
+			; A sibling cannot replace the retained assignment.
+			&if icmp ne i64 &(add i64 %index, 1), ~chain/count { &ret false }
+		}
 		; A rejected commit may have taken effect and requires a full reopen.
 		&if !@branch.accept(~b, ~chain, ~parent, ~block, %seconds, ~arena) { &ret(none) }
 		&ret true

@@ -1,0 +1,174 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from, @writer.le16, @writer.le64, @writer.byte }
+&import <lib:reader> { @reader.from, @reader.take, @reader.le64, @reader.byte, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read, @catalog.write, @catalog.seal, @catalog.payload }
+&import <rx-network:inbox> { %AssuranceInbox, @inbox.assurance }
+&import <rx-network:assurance> { @ce141.read }
+
+; Only directly authenticated remote publishers occupy durable receipt positions.
+%Received = &struct { mask: i8, revision: i64 }
+
+; Use an independent namespace for the exact parent summary.
+define private i1 @received.key(%Bytes %hash, i64 %index, &ref [38 x i8] ~data) {
+	~w = @writer.from(@slice.from(&addr(~data[0]), 38))
+	; A summary contains no validator suffix.
+	&if icmp eq i64 %index, -1 {
+		&try @bytes.write.fixed(~w, 4, &s"NCM1")
+		&ret @bytes.write.fixed(~w, 32, %hash)
+	}
+	&try @bytes.write.fixed(~w, 4, &s"NCI1")
+	&try @bytes.write.fixed(~w, 32, %hash)
+	&ret @writer.le16(~w, &(trunc i64 %index to i16))
+}
+
+; Absence represents an empty remote set and requires every slot to be absent.
+define private i1 @received.summary(&const %Store ~db, %Bytes %hash, &ref %Received ~out) {
+	~data: [38 x i8]
+	&try @received.key(%hash, -1, ~data)
+	%key = @slice.from<&const i8>(&addr(~data[0]), 36)
+	~buf: [81 x i8]
+	%read = &try(success) @store.read(~db, %key, @slice.from(&addr(~buf[0]), 81))
+	~out = zeroinitializer
+	; No receipt has arrived for this parent.
+	&if !%read/found { &ret true }
+	%payload = &try(success) @catalog.payload(%read/value)
+	~r = @reader.from(%payload)
+	%tag = &try(success) @reader.take(~r, 4)
+	&try @str.equal(%tag, &s"RXM1")
+	%stored = &try(success) @reader.take(~r, 36)
+	&try @str.equal(%key, %stored)
+	~out/mask = &try(success) @reader.byte(~r)
+	&try icmp ne i8 ~out/mask, 0
+	&try icmp ult i8 ~out/mask, 64
+	~out/revision = &try(success) @reader.le64(~r)
+	&ret @reader.empty(~r)
+}
+
+; Recover the exact direct evidence, irrespective of any later imported assurance batch.
+define private i1 @received.read(&const %Store ~db, &ref %AssuranceInbox ~inbox, i64 %local, &ref %Received ~out) {
+	%hash = ~inbox/head/parent/bytes
+	&try icmp eq i64 ~inbox/head/active/len, 6
+	&try icmp ult i64 %local, 6
+	~catalog: %Catalog
+	~space: %CatalogBytes
+	&try @catalog.read(~inbox/head/cfg, ~db, ~space, ~catalog)
+	&try @received.summary(~db, %hash, ~out)
+	&try icmp ule i64 ~out/revision, ~catalog/revision
+	~latest: i64 = 0
+	~seen: [6 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Check all six positions for missing or unindexed rows.
+	&while icmp ult i64 ~i, 6 {
+		~data: [38 x i8]
+		&try @received.key(%hash, ~i, ~data)
+		%key = @slice.from<&const i8>(&addr(~data[0]), 38)
+		~buf: [211 x i8]
+		%read = &try(success) @store.read(~db, %key, @slice.from(&addr(~buf[0]), 211))
+		%bit = shl i8 1, &(trunc i64 ~i to i8)
+		&try icmp eq i1 %read/found, &(icmp ne i8 &(and i8 ~out/mask, %bit), 0)
+		; Decode and authenticate the row before adding it to the owned inbox.
+		&if %read/found {
+			&try icmp ne i64 ~i, %local
+			%payload = &try(success) @catalog.payload(%read/value)
+			~r = @reader.from(%payload)
+			%tag = &try(success) @reader.take(~r, 4)
+			&try @str.equal(%tag, &s"RXI1")
+			%stored = &try(success) @reader.take(~r, 38)
+			&try @str.equal(%key, %stored)
+			%rev = &try(success) @reader.le64(~r)
+			&try icmp ugt i64 %rev, 1
+			~j: i64 = 0
+			; Distinct remote admissions each own a separate catalog revision.
+			&while icmp ult i64 ~j, ~i {
+				&try icmp ne i64 %rev, ~seen[~j]
+				~j = add i64 ~j, 1
+			}
+			~seen[~i] = %rev
+			~latest = select i1 &(icmp ugt i64 %rev, ~latest), i64 %rev, i64 ~latest
+			%peer = &try(success) @reader.take(~r, 32)
+			&try @str.equal(%peer, ~inbox/head/active/data[~i]/ed/bytes)
+			%body = &try(success) @reader.take(~r, 97)
+			&try @reader.empty(~r)
+			&try @inbox.assurance(~inbox, %peer, %body)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~latest, ~out/revision
+}
+
+; All published slices borrow inbox memory after the transaction ends.
+define i1 @received.open(&const %Store ~db, &ref %AssuranceInbox ~inbox, i64 %local, &ref %Received ~out) {
+	&try @store.begin(~db, false)
+	%ok = @received.read(~db, ~inbox, %local, ~out)
+	&try @store.finish(~db, %ok)
+	&ret %ok
+}
+
+; Insert the immutable row and update its summary under one catalog revision.
+define private i1 @received.write(&const %Store ~db, &const %AssuranceInbox ~inbox,
+		&ref %Received ~state, i64 %index, %Bytes %peer, %Bytes %body) {
+	~catalog: %Catalog
+	~space: %CatalogBytes
+	&try @catalog.read(~inbox/head/cfg, ~db, ~space, ~catalog)
+	%hash = ~inbox/head/parent/bytes
+	~old: %Received
+	&try @received.summary(~db, %hash, ~old)
+	&try icmp eq i8 ~old/mask, ~state/mask
+	&try icmp eq i64 ~old/revision, ~state/revision
+	~state/revision = add i64 ~catalog/revision, 1
+	~state/mask = or i8 ~old/mask, &(shl i8 1, &(trunc i64 %index to i8))
+	~data: [38 x i8]
+	&try @received.key(%hash, %index, ~data)
+	%key = @slice.from<&const i8>(&addr(~data[0]), 38)
+	~buf: [211 x i8]
+	~w = @writer.from(@slice.from(&addr(~buf[0]), 211))
+	&try @bytes.write.fixed(~w, 4, &s"RXI1")
+	&try @bytes.write.fixed(~w, 38, %key)
+	&try @writer.le64(~w, ~state/revision)
+	&try @bytes.write.fixed(~w, 32, %peer)
+	&try @bytes.write.fixed(~w, 97, %body)
+	&try @catalog.seal(~w)
+	&try @store.write(~db, %key, @slice.from<&const i8>(&addr(~buf[0]), ~w/pos), false)
+	&try @received.key(%hash, -1, ~data)
+	%summary = @slice.from<&const i8>(&addr(~data[0]), 36)
+	~w = @writer.from(@slice.from(&addr(~buf[0]), 211))
+	&try @bytes.write.fixed(~w, 4, &s"RXM1")
+	&try @bytes.write.fixed(~w, 36, %summary)
+	&try @writer.byte(~w, ~state/mask)
+	&try @writer.le64(~w, ~state/revision)
+	&try @catalog.seal(~w)
+	&try @store.write(~db, %summary, @slice.from<&const i8>(&addr(~buf[0]), ~w/pos), &(icmp ne i8 ~old/mask, 0))
+	&ret @catalog.write(~inbox/head/cfg, ~db, ~catalog)
+}
+
+; Invalid or conflicting remote messages never enter a transaction.
+define ?i1 @received.admit(&const %Store ~db, &ref %AssuranceInbox ~inbox, i64 %local,
+		&ref %Received ~state, %Bytes %peer, %Bytes %body) {
+	; Binding the transport identity is part of CE 141 authentication.
+	&if %item = @ce141.read(~inbox/head, %peer, %body) {
+		; Local admissions are reconstructed exclusively from completed signing rights.
+		&if icmp eq i64 %item/validator, %local { &ret false }
+		%bit = shl i8 1, &(trunc i64 %item/validator to i8)
+		; The inbox compares the entire signed payload on duplicates.
+		&if icmp ne i8 &(and i8 ~state/mask, %bit), 0 { &ret @inbox.assurance(~inbox, %peer, %body) }
+		~next = ~state
+		; Any storage failure must stop the owner before acknowledging delivery.
+		&if !@store.begin(~db, true) { &ret(none) }
+		%ok = @received.write(~db, ~inbox, ~next, %item/validator, %peer, %body)
+		; Discard the provisional summary unless both mutations are durable.
+		&if !@store.finish(~db, %ok) { &ret(none) }
+		; A failed write is distinct from an invalid packet.
+		&if !%ok { &ret(none) }
+		; Authentication was checked above with this same immutable snapshot.
+		&if !@inbox.assurance(~inbox, %peer, %body) { &ret(none) }
+		~state = ~next
+		&ret true
+	}
+	&ret false
+}

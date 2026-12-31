@@ -8,7 +8,8 @@
 &import <signal.h> { @signal, &SIGINT, &SIGTERM }
 &import <sys/file.h> { @flock, &LOCK_EX, &LOCK_NB }
 &import <time.h> { %Timespec, @nanosleep }
-&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { @reader.from, @reader.le64, @reader.take }
+&import <lib:slice> { @slice.sub, %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <lib:writer> { @writer.from }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
@@ -17,7 +18,7 @@
 &import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
 ; Only the public fixture build can initialize the signing driver.
 &cfg(define = "node_public_tiny") {
-	&import <rx-node:driver> { %Driver, @driver.start, @driver.step, @driver.stop }
+	&import <rx-node:driver> { %Driver, @driver.seconds, @driver.start, @driver.step, @driver.stop }
 }
 ; Keep the ordinary executable limited to the listener state.
 &cfg(define != "node_public_tiny") {
@@ -28,7 +29,7 @@
 &cfg(define = "node_public_tiny") {
 	&import <rx-node:public> { @public.setup }
 }
-&import <rx-node:archive> { @node.initialize, @node.recover }
+&import <rx-node:archive> { @node.initialize, @node.recover.at }
 
 &import <rx-mcp:service> { %Service, @mcp.start, @mcp.step, @mcp.stop }
 &import <rx-mcp:stdio> { @mcp.stdio }
@@ -190,7 +191,23 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 	~live: i1 = false
 	; An explicit clock selects signed recovery in the fixture image.
 	&cfg(define = "node_public_tiny") { ~live = icmp uge i64 ~input/len, 2436 }
-	&try @node.recover(~db, ~start, ~live)
+	~ceiling: i64 = 0
+	; Only a timestamped custody fixture can have nonzero persisted time.
+	&cfg(define = "node_public_tiny") {
+		; Read the epoch and profile without changing the persistent clock.
+		&if icmp uge i64 ~input/len, 2440 {
+			%meta = &try(success) @slice.sub(~input, 2428, 12)
+			~reader = @reader.from(%meta)
+			%epoch = &try(success) @reader.le64(~reader)
+			%tag = &try(success) @reader.take(~reader, 4)
+			; The driver validates the entire immutable layout before readiness.
+			&if @str.equal(%tag, &s"RXD1") {
+				&try icmp sgt i64 %epoch, 0
+				~ceiling = &try(success) @driver.seconds(%epoch)
+			}
+		}
+	}
+	&try @node.recover.at(~db, ~start, ~live, ~ceiling)
 	; Initialization is a one-shot operation.
 	&if %init { &ret true }
 	; An omitted loopback file leaves both listeners disabled.

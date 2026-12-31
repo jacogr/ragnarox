@@ -11,6 +11,7 @@
 &import <rx-node:rosters> { @rosters.start, @node.now }
 &import <rx-finality:vote> { @finality.decode }
 &import <rx-network:session> { &NetworkDecision::Defer, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-node:columns> { @columns.receive, @columns.incoming, @columns.tick }
 &import <rx-node:report> { %Delivery }
 &import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
 &import <rx-node:produce> { @fixture.check }
@@ -46,7 +47,7 @@
 }
 
 ; Translate wall time to a slot clock only for the explicit public fixture.
-define private ?i64 @driver.seconds(i64 %epoch) {
+define ?i64 @driver.seconds(i64 %epoch) {
 	%unix = @time(null)
 	; A failed clock must never authorize a future slot.
 	&if icmp slt i64 %unix, 0 { &ret(none) }
@@ -86,7 +87,8 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 	; An explicit fixture may supply signed extrinsics, never headers or verdicts.
 	&if !@reader.empty(~r) {
 		%profile = &try(success) @reader.take(~r, 4)
-		~net/journal = @str.equal(%profile, &s"RXJ1")
+		~net/branch/columns/enabled = @str.equal(%profile, &s"RXD1")
+		~net/journal = or i1 ~net/branch/columns/enabled, &(@str.equal(%profile, &s"RXJ1"))
 		~net/auditing = or i1 ~net/journal, &(@str.equal(%profile, &s"RXA1"))
 		~net/branch/online = ~net/auditing
 		~net/branch/journal = ~net/journal
@@ -95,7 +97,7 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 		&try icmp ne i16 %g, 0
 		~net/branch/production/guarantee = &try(success) @reader.take(~r, &(zext i16 %g to i64))
 		%a = &try(success) @reader.le16(~r)
-		&try icmp ne i16 %a, 0
+		&try icmp eq i1 &(icmp eq i16 %a, 0), ~net/branch/columns/enabled
 		~net/branch/production/assurances = &try(success) @reader.take(~r, &(zext i16 %a to i64))
 		&try @reader.empty(~r)
 		&try @fixture.check(~net/branch/production)
@@ -266,6 +268,22 @@ define private void @node.request(&ref %Driver ~net, i64 %now) {
 
 ; Transfer complete transport events into caller-owned storage.
 define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
+	; Admit each assurance against the retained assignment.
+	&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 %e/kind, 141) {
+		%admitted = &try(success) @columns.incoming(~net/branch/columns, ~net/branch/db, ~net/grid/session, %e)
+		&try @branch.heads(~net/branch)
+		%ack141 = select i1 %admitted, i8 &NetworkDecision::Accept, i8 &NetworkDecision::Reject
+		&ret @network.session.ack(~net/grid/session, %e/token, %ack141)
+	}
+	; A column is retained only after local proof verification.
+	&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 %e/kind, 137) {
+		%time = &try(success) @driver.seconds(~net/epoch)
+		%ok = &try(success) @columns.receive(~net/branch/columns, ~net/branch/db, ~net/grid/session, %e, ~net/bundle, %time)
+		; An accepted outgoing reply owns the request until the session retires.
+		&if and i1 %ok, &(xor i1 %e/response, true) { &ret true }
+		%decision = select i1 %ok, i8 &NetworkDecision::Accept, i8 &NetworkDecision::Reject
+		&ret @network.session.ack(~net/grid/session, %e/token, %decision)
+	}
 	; CE 145 requests are authenticated one-way publications.
 	&if and i1 ~net/journal, &(icmp eq i8 %e/kind, 145) {
 		%jam = &try(success) @driver.seconds(~net/epoch)
@@ -534,6 +552,17 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 	}
 	; Keep pumping both transports until the post-import evidence pass ends.
 	&if icmp ne i64 ~net/drain, 0 { &ret 0 }
+	; Resolve an admitted guarantee before local assurance production.
+	&if and i1 ~net/branch/columns/enabled, &(icmp ult i64 %seconds, 18) {
+		%issued = ~net/branch/columns/issued
+		; Check the admitted assignment before reservation or send.
+		&if !@columns.tick(~net/branch/columns, ~net/branch/db, ~net/grid/session, %now, %seconds, ~net/branch/heads/revision) { &ret(none) }
+		; Only a new signing attempt can advance this catalog.
+		&if icmp ne i1 %issued, ~net/branch/columns/issued {
+			; Reload after the reservation even if the signer was interrupted.
+			&if !@branch.heads(~net/branch) { &ret(none) }
+		}
+	}
 	; Keep the pending-only profile free of retrieval work.
 	&if ~net/auditing {
 		@node.request(~net, %now)
