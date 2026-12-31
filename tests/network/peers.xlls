@@ -1,0 +1,128 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:peers> { %Rosters, @peers.transition, @peers.preferred, @peers.relation, @peers.forward, %Relation }
+
+; An accepted block at the right slot on a sibling fork is insufficient.
+&test "new membership waits for both finalization and elapsed grace" {
+	~entries: [4 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entries[0]), 4)
+	~chain/count = 4
+	~entries[1]/slot = 12
+	~entries[2]/slot = 12
+	~entries[3]/slot = 13
+	~entries[3]/parent = 1
+	&try !@peers.transition(~chain, 0, 1, 13, 1)
+	~chain/finalized = 1
+	&try !@peers.transition(~chain, 0, 1, 12, 1)
+	&try @peers.transition(~chain, 0, 1, 13, 1)
+	~chain/finalized = 3
+	&try @peers.transition(~chain, 0, 1, 13, 1)
+	&try !@peers.transition(~chain, 0, 1, 13, 2)
+	&try !@peers.transition(~chain, 1, 1, 13, 1)
+	&try !@peers.transition(~chain, 0, 1, 24, 1)
+	&try !@peers.transition(~chain, 0, 2, 25, 1)
+	~chain/config = @config.full()
+	~entries[1]/slot = 605
+	~entries[2]/slot = 607
+	~entries[3]/slot = 614
+	&try !@peers.transition(~chain, 0, 1, 619, 1)
+	&try @peers.transition(~chain, 0, 1, 620, 1)
+	~chain/config/epoch = 0
+	&try !@peers.transition(~chain, 0, 1, 620, 1)
+}
+
+; Position zero is a validator. Opposite high bits reverse the preference.
+&test "preferred initiator uses unsigned key order and both final high bits" {
+	~a: [32 x i8] = zeroinitializer
+	~b: [32 x i8] = zeroinitializer
+	%left = @slice.from<&const i8>(&addr(~a[0]), 32)
+	%right = @slice.from<&const i8>(&addr(~b[0]), 32)
+	&try(none) @peers.preferred(%left, %right)
+	~a[0] = 127
+	~b[0] = 128
+	&try(none) @peers.preferred(%left, zeroinitializer)
+	%forward = &try(success) @peers.preferred(%left, %right)
+	&try %forward
+	~a[31] = 128
+	%flipped = &try(success) @peers.preferred(%left, %right)
+	&try xor i1 %flipped, true
+	%reverse = &try(success) @peers.preferred(%right, %left)
+	&try %reverse
+	~b[31] = 255
+	%both = &try(success) @peers.preferred(%left, %right)
+	&try %both
+}
+
+; Populate three Tiny epochs with disjoint Ed25519 byte fixtures.
+&test "UP zero uses every grid, cross-epoch matching positions and outsiders" {
+	~keys: [19 x [32 x i8]] = zeroinitializer
+	~v: [19 x %ValidatorKey] = zeroinitializer
+	~i: i64 = 0
+	; No actual signatures are needed to check the topology.
+	&while icmp ult i64 ~i, 19 {
+		~keys[~i][0] = trunc i64 &(add i64 ~i, 1) to i8
+		~v[~i]/ed/bytes = @slice.from<&const i8>(&addr(~keys[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	~sets: %Rosters
+	~sets[0] = @slice.from<&const %ValidatorKey>(&addr(~v[0]), 6)
+	~sets[1] = @slice.from<&const %ValidatorKey>(&addr(~v[6]), 6)
+	~sets[2] = @slice.from<&const %ValidatorKey>(&addr(~v[12]), 6)
+	%cfg = @config.tiny()
+	%a = ~v[0]/ed/bytes
+	%row = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[1]/ed/bytes)
+	&try %row/announce
+	%column = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[4]/ed/bytes)
+	&try %column/announce
+	%other = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[3]/ed/bytes)
+	&try and i1 %other/local, %other/remote
+	&try xor i1 %other/announce, true
+	%cross = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[12]/ed/bytes)
+	&try %cross/announce
+	%miss = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[7]/ed/bytes)
+	&try xor i1 %miss/announce, true
+	%guest = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[18]/ed/bytes)
+	&try %guest/announce
+	&try xor i1 %guest/remote, true
+	; A key can move between epochs and establish a new adjacency.
+	~v[8] = ~v[0]
+	%move = &try(success) @peers.relation(%cfg, ~sets, %a, ~v[9]/ed/bytes)
+	&try %move/announce
+	~v[7] = ~v[0]
+	&try(none) @peers.relation(%cfg, ~sets, %a, ~v[9]/ed/bytes)
+	~v[7]/ed/bytes = zeroinitializer
+	&try(none) @peers.relation(%cfg, ~sets, %a, ~v[9]/ed/bytes)
+}
+
+; A sibling hint says nothing about a new accepted branch.
+&test "grid announcements follow finality and authenticated peer knowledge" {
+	~entries: [5 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/entries = @slice.from(&addr(~entries[0]), 5)
+	~chain/count = 5
+	~chain/finalized = 1
+	~entries[2]/parent = 1
+	~entries[3]/parent = 2
+	~entries[4]/parent = 1
+	~r: %Relation = zeroinitializer
+	&try !@peers.forward(~r, ~chain, 2, zeroinitializer)
+	~r/announce = true
+	&try @peers.forward(~r, ~chain, 2, zeroinitializer)
+	&try !@peers.forward(~r, ~chain, 1, zeroinitializer)
+	~peer: i64 = 3
+	%known = @slice.from<&const i64>(&addr(~peer), 1)
+	&try !@peers.forward(~r, ~chain, 2, %known)
+	&try !@peers.forward(~r, ~chain, 3, %known)
+	&try @peers.forward(~r, ~chain, 4, %known)
+	~chain/finalized = 2
+	&try !@peers.forward(~r, ~chain, 4, %known)
+	~peer = 99
+	&try @peers.forward(~r, ~chain, 3, %known)
+}

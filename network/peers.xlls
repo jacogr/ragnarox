@@ -1,0 +1,147 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S v1 required connectivity and UP 0 grid. Use the actual ordered
+; previous, current and next validator sets from the selected state.
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-chain:history> { %Chain, @chain.ancestor }
+
+%Rosters = &alias [3 x %Slice(&const %ValidatorKey)]
+%Relation = &struct { local: i1, remote: i1, preferred: i1, announce: i1 }
+
+; Apply a new roster and its UP 0 grid together only after grace and a
+; finalized block from that epoch. The caller pins the epoch's state.
+define i1 @peers.transition(&const %Chain ~chain, i32 %current, i32 %next, i32 %now, i64 %block) {
+	%period = ~chain/config/epoch
+	&try icmp ne i32 %period, 0
+	&try icmp ugt i32 %next, %current
+	&try icmp eq i32 &(udiv i32 %now, %period), %next
+	&try @chain.ancestor(~chain, %block, ~chain/finalized)
+	%slot = ~chain/entries/data[%block]/slot
+	&try icmp ule i32 %slot, %now
+	&try icmp eq i32 &(udiv i32 %slot, %period), %next
+	%grace = udiv i32 %period, 30
+	%minimum = select i1 &(icmp eq i32 %grace, 0), i32 1, i32 %grace
+	&ret icmp uge i32 &(urem i32 %now, %period), %minimum
+}
+
+; Compare the raw key sequences lexicographically per GP notation.tex.
+; The two high bits in the XOR are from the final octet of each key.
+define ?i1 @peers.preferred(%Bytes %a, %Bytes %b) {
+	; Both identities must be complete before inspecting any bytes.
+	&if icmp ne i64 %a/len, 32 { &ret(none) }
+	; Require the remote key too.
+	&if icmp ne i64 %b/len, 32 { &ret(none) }
+	%flip = icmp uge i8 &(xor i8 %a/data[31], %b/data[31]), 128
+	~i: i64 = 0
+	; Equal keys identify the same endpoint, never a dial target.
+	&while icmp ult i64 ~i, 32 {
+		; Compare at the first differing unsigned byte.
+		&if icmp ne i8 %a/data[~i], %b/data[~i] {
+			&ret xor i1 %flip, &(icmp ult i8 %a/data[~i], %b/data[~i])
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; A different set size can produce a different width in each epoch.
+define private i1 @neighbors(i64 %a, i64 %b, i64 %n) {
+	~width: i64 = 1
+	; Configured counts are at most 1023, so multiplication is bounded.
+	&while true {
+		%next = add i64 ~width, 1
+		; Stop at floor(sqrt(V)), including a partially filled last row.
+		&if icmp ugt i64 &(mul i64 %next, %next), %n { &break }
+		~width = %next
+	}
+	%row = icmp eq i64 &(udiv i64 %a, ~width), &(udiv i64 %b, ~width)
+	%column = icmp eq i64 &(urem i64 %a, ~width), &(urem i64 %b, ~width)
+	&ret or i1 %row, %column
+}
+
+; One-based positions distinguish absence from index zero. Reject ambiguous
+; occurrences within an epoch while allowing identical keys across epochs.
+define ?%Relation @peers.relation(%Config %cfg, &const %Rosters ~sets, %Bytes %a, %Bytes %b) {
+	~r: %Relation = zeroinitializer
+	~r/preferred = &try @peers.preferred(%a, %b)
+	~x: [3 x i64] = zeroinitializer
+	~y: [3 x i64] = zeroinitializer
+	~e: i64 = 0
+	; Search all sets even when one already establishes adjacency.
+	&while icmp ult i64 ~e, 3 {
+		%set = ~sets[~e]
+		; Bound roster work independently of transport claims.
+		&if icmp ugt i64 %set/len, 1023 { &ret(none) }
+		; The configured core count also bounds each historical population.
+		&if !@config.validators(%cfg, %set/len) { &ret(none) }
+		~i: i64 = 0
+		; Preserve original position numbers through population changes.
+		&while icmp ult i64 ~i, %set/len {
+			%key = %set/data[~i]/ed/bytes
+			; Never infer outsider status from a truncated roster.
+			&if icmp ne i64 %key/len, 32 { &ret(none) }
+			; Record this endpoint's position for both grid rules.
+			&if @str.equal(%a, %key) {
+				; Refuse an ambiguous local position.
+				&if icmp ne i64 ~x[~e], 0 { &ret(none) }
+				~x[~e] = add i64 ~i, 1
+				~r/local = true
+			}
+			; Match the other authenticated endpoint independently.
+			&if @str.equal(%b, %key) {
+				; Refuse an ambiguous remote position.
+				&if icmp ne i64 ~y[~e], 0 { &ret(none) }
+				~y[~e] = add i64 ~i, 1
+				~r/remote = true
+			}
+			~i = add i64 ~i, 1
+		}
+		; Within one epoch test shared row or column on zero-based indices.
+		&if and i1 &(icmp ne i64 ~x[~e], 0), &(icmp ne i64 ~y[~e], 0) {
+			%local = sub i64 ~x[~e], 1
+			%remote = sub i64 ~y[~e], 1
+			~r/announce = or i1 ~r/announce, &(@neighbors(%local, %remote, %set/len))
+		}
+		~e = add i64 ~e, 1
+	}
+	; Every connected nonvalidator participates in UP 0.
+	&if !&(and i1 ~r/local, ~r/remote) {
+		~r/announce = true
+		&ret ~r
+	}
+	~e = 0
+	; Across epochs only identical positions imply adjacency.
+	&while icmp ult i64 ~e, 3 {
+		~j: i64 = 0
+		; Distinct keys cannot share a position within the same set.
+		&while icmp ult i64 ~j, 3 {
+			%present = icmp ne i64 ~x[~e], 0
+			; Either direction across a pair of epochs is sufficient.
+			&if and i1 %present, &(icmp eq i64 ~x[~e], ~y[~j]) { ~r/announce = true }
+			~j = add i64 ~j, 1
+		}
+		~e = add i64 ~e, 1
+	}
+	&ret ~r
+}
+
+; The initiator opens UP 0. Both sides then announce accepted descendants.
+; Known indices must come from matching the remote's hints to local history.
+define i1 @peers.forward(%Relation %r, &const %Chain ~chain, i64 %index,
+		%Slice(&const i64) %known) {
+	&try %r/announce
+	&try icmp ne i64 %index, ~chain/finalized
+	&try @chain.ancestor(~chain, ~chain/finalized, %index)
+	~i: i64 = 0
+	; An announcement of this block or a descendant covers the block.
+	&while icmp ult i64 ~i, %known/len {
+		; Unresolved hints cannot suppress propagation.
+		&if @chain.ancestor(~chain, %index, %known/data[~i]) { &ret false }
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
