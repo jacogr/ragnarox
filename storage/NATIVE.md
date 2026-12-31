@@ -487,3 +487,14 @@ The two timers cover different work. One measures grouped endpoint
 paths including the repeated start and end for a singleton. The other
 measures the flat producer plus verifier, including value encoding and
 commitment checks. Neither includes opening the view or network I/O.
+
+## Node startup archive check
+
+After building the [native Tiny node](../node/README.md) and its public
+test inputs, run `python3 -B verification/storage/nodecopy.py
+build/ragnarox build/public-tiny --level 3` and repeat at level 0.
+The executable initializes a fresh SQLite archive under an empty PATH.
+The offline probe holds the node directory lock, reopens the existing
+archive, checks its public binding and runs the same node recovery code
+on the reopened native candidate. A different position with the same
+genesis must fail on both sides. The node continues to use SQLite.
