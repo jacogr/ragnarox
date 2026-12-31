@@ -1,0 +1,52 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { @writer.from, @writer.take }
+&import <lib:encoding/hex> { @hex.byte_lower }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+
+; A listener advertises the two standard names in order or just the local
+; name on a separate socket. An outbound connection chooses one index.
+define ?i64 @profile.index(i1 %local, i1 %builder) {
+	; Builder is a standard slot preference only.
+	&if and i1 %local, %builder { &ret(none) }
+	&ret zext i1 %builder to i64
+}
+
+; Resolve the selected index against the immutable list used at bind.
+define ?i1 @profile.builder(i1 %local, i64 %index) {
+	; A local socket never negotiates a standard protocol.
+	&if icmp ugt i64 %index, &(select i1 %local, i64 0, i64 1) { &ret(none) }
+	&ret icmp eq i64 %index, 1
+}
+
+; Encode into disjoint caller storage. The genesis hash is in wire order.
+define ?%Bytes @profile.name(%Bytes %genesis, i1 %local, i64 %index, %Slice(i8) %dst) {
+	%builder = &try @profile.builder(%local, %index)
+	; Reject a truncated hash even when using only its first eight nibbles.
+	&if icmp ne i64 %genesis/len, 32 { &ret(none) }
+	~prefix: %Bytes = &s"jamnp-s/1/"
+	; The local profile identifies the full genesis hash.
+	&if %local { ~prefix = &s"ragnarox-local/1/" }
+	%length = select i1 %local, i64 64, i64 8
+	%need = add i64 &(add i64 ~prefix/len, %length), &(select i1 %builder, i64 8, i64 0)
+	; Preflight every byte before changing output.
+	&if icmp ult i64 %dst/len, %need { &ret(none) }
+	~w = @writer.from(%dst)
+	; Copy the protocol and version verbatim.
+	&if !@bytes.write.fixed(~w, ~prefix/len, ~prefix) { &ret(none) }
+	%hex = &try @writer.take(~w, %length)
+	~i: i64 = 0
+	; Two ASCII digits per hash byte, high nibble first.
+	&while icmp ult i64 ~i, %length {
+		@hex.byte_lower(&addr(%hex/data[~i]), %genesis/data[&(lshr i64 ~i, 1)])
+		~i = add i64 ~i, 2
+	}
+	; Both ordinary and builder connections can carry work submissions.
+	&if %builder {
+		; Only the second standard name includes this suffix.
+		&if !@bytes.write.fixed(~w, 8, &s"/builder") { &ret(none) }
+	}
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
