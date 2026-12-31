@@ -68,6 +68,9 @@ def run(level):
                 member.symlink_to(saved)
                 check(lib.rx_probe, False)
                 member.unlink()
+                os.mkfifo(member)
+                check(lib.rx_probe, False)
+                member.unlink()
                 saved.rename(member)
             check(lib.rx_probe, True)
         # Release the parent even when a namespace probe fails.
