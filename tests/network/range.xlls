@@ -1,0 +1,87 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-trie:root> { %Entry }
+&import <rx-network:range> { %StateQuery, @ce129.query, @ce129.request, @ce129.fits, @ce129.pairs }
+
+; Hand-built offsets exercise both 31-byte keys and the little-endian maximum.
+&test "CE 129 copies inclusive bounds and rejects malformed requests" {
+	~wire: [99 x i8] = zeroinitializer
+	~wire[31] = 9
+	~wire[62] = 127
+	~wire[93] = 128
+	~wire[94] = 1
+	~wire[97] = 128
+	%body = @slice.from<&const i8>(&addr(~wire[0]), 98)
+	~q = &try(success) @ce129.query(%body)
+	~wire[31] = 0
+	~wire[62] = 129
+	&try(none) @ce129.query(%body)
+	&try(none) @ce129.request(~q, @slice.from(&addr(~wire[0]), 97))
+	%copy = &try(success) @ce129.request(~q, @slice.from(&addr(~wire[0]), 99))
+	&try icmp eq i64 %copy/len, 98
+	&try icmp eq i8 ~wire[31], 9
+	&try icmp eq i8 ~wire[62], 127
+	&try icmp eq i8 ~wire[93], 128
+	&try icmp eq i32 ~q/maximum, 2147483649
+	&try(none) @ce129.query(@slice.from<&const i8>(&addr(~wire[0]), 97))
+	&try(none) @ce129.query(@slice.from<&const i8>(&addr(~wire[0]), 99))
+	~wire[62] = 128
+	&try(success) @ce129.query(%body)
+}
+
+; The payload has an empty value and a one-byte value without outer counts.
+&test "CE 129 enforces pair order, both bounds and the two frame lengths" {
+	~buf: [65 x i8] = zeroinitializer
+	~buf[30] = 2
+	~buf[62] = 4
+	~buf[63] = 1
+	~buf[64] = 99
+	~q: %StateQuery = zeroinitializer
+	~q/lo[30] = 2
+	~q/hi[30] = 4
+	~q/maximum = 137
+	~nodes: [64 x i8] = zeroinitializer
+	%proof = @slice.from<&const i8>(&addr(~nodes[0]), 64)
+	~space: [2 x %Entry]
+	%rows = @slice.from(&addr(~space[0]), 2)
+	%body = @slice.from<&const i8>(&addr(~buf[0]), 65)
+	%page = &try(success) @ce129.pairs(~q, %proof, %body, %rows)
+	&try icmp eq i64 %page/len, 2
+	&try icmp eq i64 %page/data[0]/value/len, 0
+	&try icmp eq i8 %page/data[1]/value/data[0], 99
+	&try(none) @ce129.pairs(~q, %proof, %body, @slice.from(&addr(~space[0]), 1))
+	&try(none) @ce129.pairs(~q, %proof, @slice.from<&const i8>(&addr(~buf[0]), 64), %rows)
+	~q/maximum = 136
+	&try(none) @ce129.pairs(~q, %proof, %body, %rows)
+	~q/maximum = 137
+	~buf[62] = 5
+	&try(none) @ce129.pairs(~q, %proof, %body, %rows)
+	~buf[62] = 2
+	&try(none) @ce129.pairs(~q, %proof, %body, %rows)
+	~buf[30] = 3
+	&try(none) @ce129.pairs(~q, %proof, %body, %rows)
+	~buf[30] = 1
+	&try(none) @ce129.pairs(~q, %proof, %body, %rows)
+}
+
+; An empty value is a real pair. An empty body cannot use the exception.
+&test "CE 129 applies the single-pair exception only within hard caps" {
+	~q: %StateQuery = zeroinitializer
+	~row: %Entry
+	%rows = @slice.from(&addr(~row), 1)
+	~buf: [33 x i8] = zeroinitializer
+	%one = @slice.from<&const i8>(&addr(~buf[0]), 32)
+	&try(success) @ce129.pairs(~q, zeroinitializer, %one, %rows)
+	~buf[31] = 128
+	&try(none) @ce129.pairs(~q, zeroinitializer, @slice.from<&const i8>(&addr(~buf[0]), 33), %rows)
+	~q/maximum = 7
+	&try(none) @ce129.pairs(~q, zeroinitializer, zeroinitializer, %rows)
+	~q/maximum = 8
+	&try(success) @ce129.pairs(~q, zeroinitializer, zeroinitializer, %rows)
+	&try @ce129.fits(0, 31808, 4294967295, 1)
+	&try xor i1 &(@ce129.fits(0, 31872, 32, 1)), true
+	&try xor i1 &(@ce129.fits(0, 63, 32, 1)), true
+	&try xor i1 &(@ce129.fits(0, 64, 4294967296, 1)), true
+}

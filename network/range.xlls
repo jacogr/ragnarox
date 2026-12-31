@@ -1,0 +1,101 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S v1 CE 129. These are message bodies after framing. Parsing a page
+; does not establish its root, completeness or eligibility for state import.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { @reader.from, @reader.take, @reader.le32, @reader.empty }
+&import <lib:writer> { @writer.from, @writer.le32 }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.read.variable }
+&import <rx-storage:view> { @view.less }
+&import <rx-trie:node> { %Key, %Identity }
+&import <rx-trie:root> { %Entry }
+
+%StateQuery = &struct { hash: %Identity, lo: %Key, hi: %Key, maximum: i32 }
+
+; Copy the fixed fields so the request buffer can be reused for a reply.
+define ?%StateQuery @ce129.query(%Bytes %body) {
+	; Neither key includes a 32nd byte.
+	&if icmp ne i64 %body/len, 98 { &ret(none) }
+	~q: %StateQuery
+	~r = @reader.from(%body)
+	%hash = &try @reader.take(~r, 32)
+	%lo = &try @reader.take(~r, 31)
+	%hi = &try @reader.take(~r, 31)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~q/hash[0]), ptr %hash/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~q/lo[0]), ptr %lo/data, i64 31, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~q/hi[0]), ptr %hi/data, i64 31, i1 false)
+	; Equal endpoints request one key, whether present or absent.
+	&if @view.less(~q/hi, ~q/lo) { &ret(none) }
+	~q/maximum = &try @reader.le32(~r)
+	&ret ~q
+}
+
+; Emit one fixed-width query into disjoint storage.
+define ?%Bytes @ce129.request(&const %StateQuery ~q, %Slice(i8) %dst) {
+	; Never put a reversed interval on the wire.
+	&if @view.less(~q/hi, ~q/lo) { &ret(none) }
+	; Reserve the whole message before writing the header hash.
+	&if icmp ult i64 %dst/len, 98 { &ret(none) }
+	~w = @writer.from(%dst)
+	; All fixed fields are emitted without length prefixes.
+	&if !@bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~q/hash[0]), 32)) { &ret(none) }
+	; Emit the inclusive lower bound first.
+	&if !@bytes.write.fixed(~w, 31, @slice.from<&const i8>(&addr(~q/lo[0]), 31)) { &ret(none) }
+	; The upper bound is also inclusive.
+	&if !@bytes.write.fixed(~w, 31, @slice.from<&const i8>(&addr(~q/hi[0]), 31)) { &ret(none) }
+	; The maximum is an unsigned byte budget.
+	&if !@writer.le32(~w, ~q/maximum) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Limit both bodies before any budget addition or pair scan.
+define private i1 @ce129.lengths(i64 %proof, i64 %body) {
+	; Two paths of at most 249 nodes share at least the root when nonempty.
+	&try icmp ule i64 %proof, 31808
+	&try icmp eq i64 &(urem i64 %proof, 64), 0
+	&ret icmp ule i64 %body, 4294967295
+}
+
+; Both LE32 frame lengths count. Only a single actual pair may exceed the
+; requested maximum. The caller still enforces local frame and storage caps.
+define i1 @ce129.fits(i32 %maximum, i64 %proof, i64 %body, i64 %count) {
+	&try @ce129.lengths(%proof, %body)
+	%total = add i64 &(add i64 %proof, %body), 8
+	&ret or i1 &(icmp eq i64 %count, 1), &(icmp ule i64 %total, &(zext i32 %maximum to i64))
+}
+
+; Decode sorted pairs from the second body. The caller supplies disjoint
+; scratch, discarded on failure. Values borrow the input through verification.
+define ?%Slice(&const %Entry) @ce129.pairs(&const %StateQuery ~q, %Bytes %proof,
+		%Bytes %body, %Slice(%Entry) %rows) {
+	; A locally constructed query must satisfy the wire invariant too.
+	&if @view.less(~q/hi, ~q/lo) { &ret(none) }
+	; Check framing and absolute bounds before scanning even one pair.
+	&if !@ce129.lengths(%proof/len, %body/len) { &ret(none) }
+	~r = @reader.from(%body)
+	~n: i64 = 0
+	; No outer count is present. Every iteration consumes at least 32 bytes.
+	&while !@reader.empty(~r) {
+		; An untrusted count cannot extend the caller's row storage.
+		&if icmp uge i64 ~n, %rows/len { &ret(none) }
+		%key = &try @reader.take(~r, 31)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%rows/data[~n]/key[0]), ptr %key/data, i64 31, i1 false)
+		; Reject keys below the start including a differing final byte.
+		&if @view.less(%rows/data[~n]/key, ~q/lo) { &ret(none) }
+		; Reject keys above the requested end.
+		&if @view.less(~q/hi, %rows/data[~n]/key) { &ret(none) }
+		; Strict order also rules out duplicate keys with different values.
+		&if icmp ne i64 ~n, 0 {
+			%prev = sub i64 ~n, 1
+			; The previous key must be strictly smaller.
+			&if !@view.less(%rows/data[%prev]/key, %rows/data[~n]/key) { &ret(none) }
+		}
+		%rows/data[~n]/value = &try @bytes.read.variable(~r, %body/len)
+		~n = add i64 ~n, 1
+	}
+	; Decide the exception only after decoding the actual pair count.
+	&if !@ce129.fits(~q/maximum, %proof/len, %body/len, ~n) { &ret(none) }
+	&ret @slice.from<&const %Entry>(%rows/data, ~n)
+}
