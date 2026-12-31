@@ -17,8 +17,10 @@ import race
 
 def native(out, source, level):
     """Reuse the normal xllc and Clang flags with the pinned object."""
-    modules = ("storage", "chain", "types", "codecs")
-    imports = [arg for path in modules for arg in ("-I", f"rx-{path}={path}")]
+    modules = ("storage", "chain", "types", "codecs", "assurance", "audit", "stf",
+               "work", "erasure", "merkle", "pvm", "guarantee", "lib/crypto")
+    imports = [arg for path in modules for arg in ("-I", f"rx-{Path(path).name}={path}")]
+    imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
     return build_library(out, HERE / source, imports, level=level,
                          libraries=(ROOT / "build/storage/sqlite3.o",))
 
