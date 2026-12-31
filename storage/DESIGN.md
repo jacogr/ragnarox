@@ -382,3 +382,17 @@ the destination and any other live index. Failure preserves the output
 descriptor but invalidates scratch. On success keep both buffers and
 both directories immutable until `@index.release`. Neither the builder
 nor its working storage is needed for opening.
+
+## Indexed point and path reads
+
+[`@index.get` and `@index.path`](pageread.xlls) require a live checked
+index. Both return a presence bit independent of the value length. A
+missing slot, missing boundary child or divergent leaf proves absence.
+A released index fails. Values borrow the authenticated page or external
+stream until release.
+
+For paths, supply disjoint storage for up to 249 raw nodes. A successful
+path includes the terminal leaf, even when divergent. An empty child adds
+no node. Discard partial path bytes on failure. The reported counts refer
+to traversed nodes, groups and distinct logical trie pages. External value
+reads, directory accesses and OS cache behavior are separate costs.

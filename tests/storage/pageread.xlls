@@ -1,0 +1,102 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity, %Key, %Node }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-storage:path> { @view.path }
+&import <rx-storage:group> { %Group }
+&import <rx-storage:pages> { %PageImage, %PageSpace, @pages.build }
+&import <rx-storage:pageindex> { %PageIndex, %PageLink, @index.open, @index.release }
+&import <rx-storage:pageread> { @index.get, @index.path }
+
+&test "checked reads distinguish missing keys from present empty values across pages" {
+	~rows: [3 x %Entry] = zeroinitializer
+	~rows[1]/key[30] = 1
+	~rows[1]/value = &s"0123456789abcdefghijklmnopqrstuvw"
+	~rows[2]/key[0] = 255
+	~rows[2]/value = &s"0123456789abcdefghijklmnopqrstuv"
+	~groups: [64 x %Group]
+	~indices: [64 x i64]
+	~pages: [24576 x i8]
+	~values: [65 x i8]
+	~space: %PageSpace
+	~space/groups = @slice.from(&addr(~groups[0]), 64)
+	~space/order = @slice.from(&addr(~indices[0]), 64)
+	~space/pages = @slice.from(&addr(~pages[0]), 24576)
+	~space/values = @slice.from(&addr(~values[0]), 65)
+	%entries = @slice.from<&const %Entry>(&addr(~rows[0]), 3)
+	~hash: %Identity = zeroinitializer
+	~root: %Identity
+	&try @trie.root(%entries, ~space/order, ~root)
+	~view: %View
+	&try @view.open(~hash, ~root, %entries, ~space/order, ~view)
+	~image: %PageImage
+	&try @pages.build(~view, ~space, ~image)
+	~links: [64 x %PageLink]
+	~external: %Entry
+	~index: %PageIndex
+	%dir = @slice.from(&addr(~links[0]), 64)
+	%long = @slice.from(&addr(~external), 1)
+	&try @index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	%empty = &try(success) @index.get(~index, ~rows[0]/key)
+	&try %empty/found
+	&try icmp eq i64 %empty/value/len, 0
+	%embedded = &try(success) @index.get(~index, ~rows[2]/key)
+	&try %embedded/found
+	&try @str.equal(%embedded/value, ~rows[2]/value)
+	&try icmp eq i64 %embedded/nodes, 2
+	~expected: [249 x %Node]
+	~actual: [249 x %Node]
+	%full = @slice.from(&addr(~actual[0]), 249)
+	%short = @slice.from(&addr(~actual[0]), 248)
+	&try(none) @index.path(~index, ~rows[1]/key, %short)
+	%hit = &try(success) @index.path(~index, ~rows[1]/key, %full)
+	&try %hit/found
+	&try @str.equal(%hit/value, ~rows[1]/value)
+	&try icmp eq i64 %hit/nodes, 249
+	&try icmp eq i64 %hit/groups, 63
+	&try icmp eq i64 %hit/pages, 6
+	%count = &try(success) @view.path(~view, ~rows[1]/key, &(@slice.from(&addr(~expected[0]), 249)))
+	&try icmp eq i64 %count, %hit/nodes
+	~i: i64 = 0
+	; Compare every raw node against the independent full-map traversal.
+	&while icmp ult i64 ~i, %count {
+		%a = @slice.from<&const i8>(&addr(~expected[~i][0]), 64)
+		%b = @slice.from<&const i8>(&addr(~actual[~i][0]), 64)
+		&try @str.equal(%a, %b)
+		~i = add i64 ~i, 1
+	}
+	@view.release(~view)
+	~gap: %Key = zeroinitializer
+	~gap[0] = 16
+	%boundary = &try(success) @index.path(~index, ~gap, %full)
+	&try !%boundary/found
+	&try icmp eq i64 %boundary/nodes, 4
+	~gap[0] = 64
+	%inside = &try(success) @index.get(~index, ~gap)
+	&try !%inside/found
+	&try icmp eq i64 %inside/nodes, 2
+	~gap[0] = 128
+	%divergent = &try(success) @index.path(~index, ~gap, %full)
+	&try !%divergent/found
+	&try icmp eq i64 %divergent/nodes, 2
+	&try icmp eq i8 ~actual[1][1], 255
+	@index.release(~index)
+	&try(none) @index.get(~index, ~gap)
+	&try(none) @index.path(~index, ~gap, %full)
+}
+
+&test "empty checked index returns a complete zero-node path" {
+	~zero: %Identity = zeroinitializer
+	~index: %PageIndex
+	&try @index.open(~zero, ~zero, zeroinitializer, zeroinitializer, zeroinitializer, ~index)
+	~key: %Key = zeroinitializer
+	%miss = &try(success) @index.path(~index, ~key, zeroinitializer)
+	&try !%miss/found
+	&try icmp eq i64 %miss/nodes, 0
+	&try icmp eq i64 %miss/pages, 0
+	@index.release(~index)
+}

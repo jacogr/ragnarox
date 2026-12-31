@@ -1,0 +1,107 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Read only immutable images already validated by @index.open.
+&import <llvm:bit> { @llvm.ctpop.i16 }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:endian> { @load.le16 }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Node }
+&import <rx-storage:pageindex> { %PageIndex, @index.external }
+
+%PageRead = &struct { found: i1, value: %Bytes, nodes: i64, groups: i64, pages: i64 }
+
+; Rank among lower occupied bits. The caller supplies one set bit.
+define private i64 @page.rank(i16 %mask, i16 %flag) {
+	%lower = and i16 %mask, &(sub i16 %flag, 1)
+	%count = call i16 @llvm.ctpop.i16(i16 %lower)
+	&ret zext i16 %count to i64
+}
+
+; On an authenticated path a missing slot, absent child or divergent leaf
+; proves absence. Errors, including a released pin, have no result.
+define private ?%PageRead @page.walk(&const %PageIndex ~index, &const %Key ~key,
+		i1 %copy, %Slice(%Node) %path) {
+	; Never project a borrowed field after release.
+	&if !~index/live { &ret(none) }
+	~read: %PageRead = zeroinitializer
+	; An empty root has no node encoding.
+	&if icmp eq i64 ~index/groups/len, 0 { &ret ~read }
+	~at: i64 = 0
+	~last: i64 = -1
+	~slot: i64 = 1
+	; A 248-bit key visits at most 248 branches followed by a leaf.
+	&while icmp ule i64 ~read/nodes, 248 {
+		%link = ~index/groups/data[~at]
+		; Each transition to slot one enters a strictly later group.
+		&if icmp eq i64 ~slot, 1 {
+			~read/groups = add i64 ~read/groups, 1
+			; Breadth-first packing gives monotonically increasing page numbers.
+			&if icmp ne i64 ~last, %link/page {
+				~read/pages = add i64 ~read/pages, 1
+				~last = %link/page
+			}
+		}
+		%mask = @load.le16(&addr(%link/raw/data[32]))
+		%flag = shl i16 1, &(trunc i64 ~slot to i16)
+		; The parent branch contains the zero identity on this side.
+		&if icmp eq i16 &(and i16 %mask, %flag), 0 { &ret ~read }
+		%rank = @page.rank(%mask, %flag)
+		%offset = shl i64 &(add i64 %rank, 1), 6
+		%node = &try @slice.sub(%link/raw, %offset, 64)
+		%depth = ~read/nodes
+		; Point reads require no caller path buffer.
+		&if %copy {
+			; Never return an incomplete proof as a successful path.
+			&if icmp uge i64 %depth, %path/len { &ret(none) }
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(%path/data[%depth][0]), ptr %node/data, i64 64, i1 false)
+		}
+		~read/nodes = add i64 %depth, 1
+		%tag = %node/data[0]
+		; Leaf keys are complete and must match beyond the traversed prefix.
+		&if icmp uge i8 %tag, 128 {
+			%actual = @slice.from<&const i8>(&addr(%node/data[1]), 31)
+			%wanted = @slice.from<&const i8>(&addr(~key[0]), 31)
+			; A divergent terminal leaf belongs in the path but has no result value.
+			&if !@str.equal(%actual, %wanted) { &ret ~read }
+			~read/found = true
+			; Long values borrow their bytes from the separate checked stream.
+			&if icmp eq i8 %tag, 192 {
+				~read/value = &try @index.external(~index/values, ~key)
+			; A zero-length embedded value is still a successful hit.
+			} &else {
+				%size = zext i8 &(sub i8 %tag, 128) to i64
+				~read/value = &try @slice.sub(%node, 32, %size)
+			}
+			&ret ~read
+		}
+		; A branch cannot consume a bit beyond the last key byte.
+		&if icmp eq i64 %depth, 248 { &ret(none) }
+		%shift = sub i8 7, &(trunc i64 &(and i64 %depth, 7) to i8)
+		%byte = ~key[&(lshr i64 %depth, 3)]
+		%bit = and i8 &(lshr i8 %byte, %shift), 1
+		~slot = or i64 &(shl i64 ~slot, 1), &(zext i8 %bit to i64)
+		; A fifth heap level starts the next aligned group.
+		&if icmp uge i64 ~slot, 16 {
+			%nibble = trunc i64 &(sub i64 ~slot, 16) to i16
+			%child = shl i16 1, %nibble
+			; No child group was claimed for this prefix at open.
+			&if icmp eq i16 &(and i16 %link/children, %child), 0 { &ret ~read }
+			~at = add i64 %link/first, &(@page.rank(%link/children, %child))
+			~slot = 1
+		}
+	}
+	&ret(none)
+}
+
+; Borrow any returned value until index release.
+define ?%PageRead @index.get(&const %PageIndex ~index, &const %Key ~key) {
+	&ret &try @page.walk(~index, ~key, false, zeroinitializer)
+}
+
+; Copy raw nodes root first. Keep path disjoint from the index, both streams,
+; the directories and the key. Discard its contents on failure.
+define ?%PageRead @index.path(&const %PageIndex ~index, &const %Key ~key, %Slice(%Node) %path) {
+	&ret &try @page.walk(~index, ~key, true, %path)
+}
