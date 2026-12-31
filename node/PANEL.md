@@ -98,3 +98,44 @@ The O0 scheduled fork finalized
 with posterior root
 `6d82369cc4ded1f160efc2f2edc1750c32a3fca25bc450036ff62ae57d21e733`.
 The losing proposal was a separate signed child of genesis.
+
+## Cold peers
+
+Start with fresh public test directories. All six owners start, validator
+5 stops at 16 seconds and the other five run until 92 seconds. No process
+remains online. Restart the same directories twice for 22 seconds with
+fresh ports and the original epoch. Both starts require best and finality
+at slot 11, identical proposal and vote reservations, unchanged signing
+watermarks and preservation of every ballot and decision prefix. No
+controller supplies a proof or a chain target.
+
+```sh
+python3 -B verification/node/cold.py build/ragnarox build/absence --live build/ragnarox build/public-tiny
+```
+
+The owner verifies the cursor history before reconstructing a proof.
+It skips cursor-only links and reopens the two signed ballot lists for
+a local compact commit. A received catch-up link already contains both
+lists. Before retaining either form, the owner verifies the electorate,
+round, signed target and completeness against its finalized branch.
+After signed imports, the evidence lane gets one 200 ms voting interval
+to deliver a deferred proof before the next signing decision.
+
+A separate diagnostic combines closed donors from the ordinary outage
+test with its earlier stopped copy. The donors may remember signatures
+that this older copy lacks. **Never resume signing from this copy.**
+The following dedicated image accepts the diagnostic `recover` command
+and omits the proposal and vote signing paths. A normal node rejects
+that command. Only the diagnostic image may run this mixed-age test.
+Use the output of the ordinary outage scenario as `build/panel`.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_recovery_only --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/proof-only
+make node-public-tiny
+python3 -B verification/node/cold.py build/proof-only build/mixed --outage build/panel
+```
+
+The diagnostic checks convergence after 25 seconds and another 22-second
+restart. It cannot restore missing local signing authority.
