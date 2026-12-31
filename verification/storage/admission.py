@@ -92,6 +92,7 @@ def prepare(out, vectors, level, full):
             families[family] = capture.records
     # Verify both manifests and all rejection cases for each Tiny family.
     else:
+        # Authenticate and replay all eight pinned Tiny families.
         for family in sweep.FAMILIES:
             capture = Capture(engine, out / family)
             count = replay.family_steps(capture, vectors, family)

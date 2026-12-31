@@ -88,6 +88,7 @@ def opened(lib, native, create, directory, identity, records, times, *, space=No
         # Never strand the native lock or SQLite connection.
         try:
             yield run
+        # Check delayed close failures before discarding the handle.
         finally:
             start = perf_counter_ns()
             closed = lib.rx_close(run)
@@ -95,6 +96,7 @@ def opened(lib, native, create, directory, identity, records, times, *, space=No
             # Do not silently drop delayed failures.
             if not closed:
                 raise RuntimeError("close failed")
+    # Release the parent even if opening the store failed.
     finally:
         os.close(parent)
 
