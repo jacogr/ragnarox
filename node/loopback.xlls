@@ -24,6 +24,90 @@
 	ports: [12 x i64], peers: [5 x %NetIdentity], standard: %Endpoint, local: %Endpoint
 }
 
+; Only the crossed-dial diagnostic may block startup on the test controller.
+&cfg(define = "node_cross") {
+	&import <unistd.h> { @read }
+	&import <errno.h> { @errno_location, &EINTR }
+	&import <poll.h> { %Pollfd, %Nfds, @poll, &POLLIN }
+	&import <rx-network:manager> { @manager.step }
+	&import <rx-network:session> { %NetworkEvent, @network.session.generation, @network.session.fetch }
+	&import <rx-network:blocks> { %BlockQuery, @blocks.query }
+
+	; Read one explicit command without interpreting any supplied network data.
+	define private i1 @cross.command(i8 %expected) {
+		~byte: i8
+		&try icmp eq i64 &(@read(0, &addr(~byte), 1)), 1
+		&ret icmp eq i8 ~byte, %expected
+	}
+
+	; Validator zero and one are each other's first pin. Put their ordinary
+	; management turns behind a real-time barrier before the first pump.
+	define private i1 @cross.start(&ref %Loopback ~net, i64 %index) {
+		&try icmp ult i64 %index, 2
+		&try icmp eq i64 &(@write(1, &z"B", 1)), 1
+		&try @cross.command(1)
+		%now = &try(success) @node.now()
+		&try icmp uge i64 %now, &(add i64 ~net/session/manager/now, 5000)
+		~turns: i64 = 0
+		; One round visits each accept, established link and outbound slot.
+		&while icmp ult i64 ~turns, &(mul i64 ~net/session/manager/count, 3) {
+			%change = &try(success) @manager.step(~net/session/manager, ~net/standard, %now, 1)
+			&try icmp eq i64 %change/handle, 0
+			~turns = add i64 ~turns, 1
+		}
+		&try icmp ne i64 ~net/session/manager/peers[0]/dial, 0
+		&try icmp eq i64 &(@write(1, &addr(~net/session/manager/peers[0]/dial), 8)), 8
+		&ret @cross.command(2)
+	}
+
+	; Wait for the controller to see both winning greetings and the losing
+	; close. Send a one-block query on the existing parent without importing.
+	define private i1 @cross.probe(&ref %Loopback ~net) {
+		~fd: %Pollfd = zeroinitializer
+		~fd/events = &POLLIN
+		~count: %Nfds = 1
+		%ready = @poll(&addr(~fd), ~count, 0)
+		; Let the main loop observe a stop signal that interrupted the poll.
+		&if icmp slt i32 %ready, 0 {
+			%error = @errno_location()
+			&ret icmp eq i32 %error[], &EINTR
+		}
+		; Keep servicing the normal event loop until the probe command arrives.
+		&if icmp eq i32 %ready, 0 { &ret true }
+		&try icmp eq i32 %ready, 1
+		&try @cross.command(3)
+		~q: %BlockQuery
+		~q/start = @slice.from<&const i8>(&addr(~net/entries[0]/hash[0]), 32)
+		~q/descending = true
+		~q/maximum = 1
+		%key = @slice.from<&const i8>(&addr(~net/session/manager/peers[0]/key[0]), 32)
+		&ret @network.session.fetch(~net/session, %key, ~q)
+	}
+
+	; Identify the authenticated peer, generation and direction of each
+	; greeting or exact probe, before normal acknowledgement or rejection.
+	define private i1 @cross.event(&const %Loopback ~net, %NetworkEvent %e) {
+		%key = @slice.from<&const i8>(&addr(~net/session/manager/peers[0]/key[0]), 32)
+		&try @str.equal(%key, %e/peer)
+		~record: [2 x i64]
+		~record[1] = @network.session.generation(~net/session, %key)
+		&try icmp ne i64 ~record[1], 0
+		; Normal listeners reject the request after recording its verified arrival.
+		&if !%e/hello {
+			&try icmp eq i8 %e/kind, 128
+			&try xor i1 %e/response, true
+			%q = &try(success) @blocks.query(%e/body)
+			&try %q/descending
+			&try icmp eq i32 %q/maximum, 1
+			&try @str.equal(%q/start, @slice.from<&const i8>(&addr(~net/entries[0]/hash[0]), 32))
+		}
+		%kind = select i1 %e/hello, i64 1, i64 3
+		~record[0] = add i64 %kind, &(zext i1 ~net/session/manager/peers[0]/link/initiated to i64)
+		&try icmp eq i64 &(@write(1, &addr(~record[0]), 16)), 16
+		&ret icmp eq i64 &(@write(1, %e/peer/data, 32)), 32
+	}
+}
+
 ; Reject ephemeral and duplicate ports across both profiles before binding.
 define private i1 @ports(%Bytes %input, &ref %Loopback ~net) {
 	~i: i64 = 0
@@ -118,6 +202,8 @@ define i1 @loopback.start(&ref %Loopback ~net, &const %Start ~start, %Bytes %inp
 	&try @rosters.start(~net/session/manager, ~start, ~net/keys, ~net/ports, 0)
 	~net/chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header, ~start/block/target/root, @slice.from(&addr(~net/entries[0]), 65))
 	&try @network.session.snapshot(~net/session, ~net/chain, @slice.from(&addr(~net/marks[0]), 65))
+	; Hold the unpumped standard listener only in the two-process test.
+	&cfg(define = "node_cross") { &try @cross.start(~net, %index) }
 	&ret @bind.profile(%evidence, ~net/local, ~config, %hash, true, ~net/ports[&(add i64 %index, 6)])
 }
 
@@ -126,9 +212,13 @@ define ?i64 @loopback.step(&ref %Loopback ~net) {
 	&try @link.control(~net/standard, &NetOp::Pump, 0, 0)
 	&try @link.control(~net/local, &NetOp::Pump, 0, 0)
 	%now = &try @node.now()
+	; Check for a post-close delivery request without stopping the pumps.
+	&cfg(define = "node_cross") { &if !@cross.probe(~net) { &ret(none) } }
 	%event = &try @network.session.step(~net/session, ~net/standard, %now, 0, 60)
 	; A greeting is a hint only. Reject updates until block import is available.
 	&if icmp ne i64 %event/token, 0 {
+		; Observe the retained connection before retiring the borrowed event.
+		&cfg(define = "node_cross") { &if !@cross.event(~net, %event) { &ret(none) } }
 		%decision = select i1 %event/hello, i8 &NetworkDecision::Accept, i8 &NetworkDecision::Reject
 		; Test builds report authenticated greetings without retaining event views.
 		&cfg(define = "node_trace") {
