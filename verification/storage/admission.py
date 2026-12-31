@@ -118,9 +118,9 @@ def load(directory, index, record):
     return parts
 
 
-def bridge(out, level):
+def bridge(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Extend the paired payload bridge with RXB1 import and snapshot calls."""
-    lib = library(out, level, Path(__file__).with_suffix(".xlls"))
+    lib = library(out, level, source)
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_admit.argtypes = [ptr, c.c_bool, ptr, ptr, size, ptr, ptr, ptr, size, ptr, size]
     lib.rx_snapshot.argtypes = lib.rx_admit.argtypes + [ptr, size, ptr]

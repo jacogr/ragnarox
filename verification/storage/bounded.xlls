@@ -1,0 +1,63 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Real publication plus one separately pinned read-only handle.
+&include "publication.xlls"
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.finish }
+&import <rx-storage:bounded> { %Bounded, %Location, @bounded.open, @bounded.close }
+&import <rx-storage:files> { %Files, @files.acquire_existing, @files.close }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial }
+
+%Probe = &struct { pin: %Bounded, db: %Store, rows: [8 x %Location], keys: [128 x i8] }
+
+; Let the host allocate disjoint probes without depending on the layout.
+define i64 @rx_probe_size() {
+	%end = getelementptr %Probe, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; All transaction scratch expires before the first host read.
+define i1 @rx_pin(ptr(%Probe) %p, i32 %parent, i64 %count, i64 %bytes, i64 %capacity) {
+	&try icmp ule i64 %count, 8
+	&try icmp ule i64 %bytes, 128
+	&try icmp ule i64 %capacity, 512
+	~scratch: [512 x i8]
+	~id: %StoreID = zeroinitializer
+	~floor: %Tip
+	&try @tip.initial(~id, ~floor)
+	~files: %Files
+	&try @files.acquire_existing(%parent, &s"db\00", ~files)
+	%rows = @slice.from(&addr(%p[0]/rows[0]), %count)
+	%keys = @slice.from<i8>(&addr(%p[0]/keys[0]), %bytes)
+	%space = @slice.from<i8>(&addr(~scratch[0]), %capacity)
+	%ok = @bounded.open(~files, ~id, ~floor, %rows, %keys, %space, %p[0]/pin, %p[0]/db)
+	%closed = @files.close(~files)
+	; Release the independent reader if dropping the admission lock fails.
+	&if and i1 %ok, &(xor i1 %closed, true) { @bounded.close(%p[0]/pin) }
+	&ret and i1 %ok, %closed
+}
+
+; Check a single head value through the retained descriptor.
+define i1 @rx_lookup(ptr(%Probe) %p, ptr(&const i8) %value, i64 %n) {
+	~buf: [256 x i8]
+	&try !@store.begin(%p[0]/db, true)
+	&try @store.begin(%p[0]/db, false)
+	~ok: i1 = false
+	; An I/O error cannot be treated as an empty result.
+	&if %row = @store.read(%p[0]/db, &s"head", &(@slice.from<i8>(&addr(~buf[0]), 256))) {
+		~ok = and i1 %row/found, &(@str.equal(%row/value, &(@slice.from<&const i8>(%value, %n))))
+	}
+	&ret @store.finish(%p[0]/db, ~ok)
+}
+
+; Distinguish an I/O fence from an ordinary mismatch.
+define i1 @rx_fenced(ptr(%Probe) %p) {
+	&ret %p[0]/pin/fenced
+}
+
+; Expire the pin independently of the current writer.
+define i1 @rx_drop(ptr(%Probe) %p) {
+	&ret @bounded.close(%p[0]/pin)
+}

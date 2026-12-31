@@ -1,0 +1,189 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Read-only historical generation with copied keys and on-demand values.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.take, @reader.le64, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <unistd.h> { @lseek, @close }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:backend> { %Store, %StoreFetch }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.next, @tip.bytes, @tip.end, @tip.generation }
+&import <rx-storage:files> { %Files, @files.tip, @files.member }
+&import <rx-storage:fileio> { @file.read, @file.sync }
+
+%Location = &struct { key: %Bytes, digest: %Identity, offset: i64, size: i64 }
+%Bounded = &struct {
+	fd: i32, head: %Tip, live: i1, active: i1, fenced: i1,
+	index: %Slice(%Location), count: i64, keys: %Writer
+}
+
+; Match the resident baseline's reverse operation order.
+define private i64 @bounded.find(&const %Bounded ~pin, %Bytes %key) {
+	~at: i64 = ~pin/count
+	; An upsert shadows every preceding operation on the same key.
+	&while icmp ne i64 ~at, 0 {
+		~at = sub i64 ~at, 1
+		; Compare complete keys even for empty values.
+		&if @str.equal(~pin/index/data[~at]/key, %key) { &ret ~at }
+	}
+	&ret ~pin/count
+}
+
+; Copy keys before the transaction buffer is reused. Remember value offsets
+; in the exact verified file and hash each value for subsequent admission.
+define private i1 @bounded.index(&ref %Bounded ~pin, %Bytes %payload, i64 %start) {
+	~r: %Reader = @reader.from(%payload)
+	; Each operation must fit entirely inside this verified payload.
+	&while !@reader.empty(~r) {
+		&try icmp ult i64 ~pin/count, ~pin/index/len
+		%tag = &try(success) @reader.byte(~r)
+		&try icmp ule i8 %tag, 1
+		%length = &try(success) @reader.le64(~r)
+		%key = &try(success) @reader.take(~r, %length)
+		; Recheck immutable-insert conflicts across generation boundaries.
+		&if icmp eq i8 %tag, 0 { &try icmp eq i64 &(@bounded.find(~pin, %key)), ~pin/count }
+		%size = &try(success) @reader.le64(~r)
+		%offset = add i64 %start, ~r/pos
+		%value = &try(success) @reader.take(~r, %size)
+		%at = ~pin/keys/pos
+		&try @bytes.write.fixed(~pin/keys, %length, %key)
+		%bytes = @slice.from<&const i8>(~pin/keys/bytes/data, ~pin/keys/pos)
+		~pin/index/data[~pin/count]/key = &try(success) @slice.sub(%bytes, %at, %length)
+		~pin/index/data[~pin/count]/offset = %offset
+		~pin/index/data[~pin/count]/size = %size
+		@blake2b.256(%value, ~pin/index/data[~pin/count]/digest)
+		~pin/count = add i64 ~pin/count, 1
+	}
+	&ret true
+}
+
+; Replay sequentially under the admission lock, retaining no payload views.
+define private i1 @bounded.replay(&ref %Bounded ~pin, &const %StoreID ~id, &const %Tip ~floor,
+		&const %Tip ~tip, %Slice(i8) %scratch) {
+	%limit = @tip.end(~tip)
+	&try icmp ule i64 %limit, 9223372036854775807
+	&try @tip.initial(~id, ~pin/head)
+	%minimum = @tip.generation(~floor)
+	; Verify every predecessor, transaction digest and mutation.
+	&while true {
+		; A matching generation also requires an identical trusted header.
+		&if icmp eq i64 &(@tip.generation(~pin/head)), %minimum {
+			&try @str.equal(&(@tip.bytes(~pin/head)), &(@tip.bytes(~floor)))
+		}
+		%at = @tip.end(~pin/head)
+		; Never probe an unpublished suffix.
+		&if icmp eq i64 %at, %limit { &break }
+		&try icmp ugt i64 &(sub i64 %limit, %at), 213
+		~header: %Tip
+		&try @file.read(~pin/fd, &(@slice.from<i8>(&addr(~header[0]), 213)))
+		%start = add i64 %at, 213
+		%end = @tip.end(~header)
+		&try icmp ugt i64 %end, %start
+		&try icmp ule i64 %end, %limit
+		%dst = &try(success) @slice.sub(%scratch, 0, &(sub i64 %end, %start))
+		&try @file.read(~pin/fd, %dst)
+		%payload = @slice.from<&const i8>(%dst/data, %dst/len)
+		~next: %Tip
+		&try @tip.next(~id, ~pin/head, %payload, ~next)
+		&try @str.equal(&(@tip.bytes(~header)), &(@tip.bytes(~next)))
+		&try @bounded.index(~pin, %payload, %start)
+		~pin/head = ~next
+	}
+	&try icmp uge i64 &(@tip.generation(~pin/head)), %minimum
+	&ret @str.equal(&(@tip.bytes(~pin/head)), &(@tip.bytes(~tip)))
+}
+
+; One reader per pinned file position. Writers use a separate descriptor.
+define private i1 @bounded.begin(ptr %ctx, i1 %write) {
+	~s: ptr(%Bounded) = getelementptr %Bounded, ptr %ctx, i64 0
+	&try !%write
+	&try ~s[0]/live
+	&try !~s[0]/active
+	&try !~s[0]/fenced
+	~s[0]/active = true
+	&ret true
+}
+
+; A missing or damaged advertised value fences all subsequent operations.
+define private i1 @bounded.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~s: ptr(%Bounded) = getelementptr %Bounded, ptr %ctx, i64 0
+	&try ~s[0]/active
+	&try !~s[0]/fenced
+	%at = @bounded.find(~s[0], %key)
+	~out = zeroinitializer
+	; Only an index miss establishes absence.
+	&if icmp eq i64 %at, ~s[0]/count { &ret true }
+	%offset = ~s[0]/index/data[%at]/offset
+	%size = ~s[0]/index/data[%at]/size
+	%space = &try(success) @slice.sub(%dst, 0, %size)
+	~s[0]/fenced = true
+	&try icmp eq i64 &(@lseek(~s[0]/fd, %offset, 0)), %offset
+	&try @file.read(~s[0]/fd, %space)
+	%bytes = @slice.from<&const i8>(%space/data, %size)
+	~actual: %Identity
+	@blake2b.256(%bytes, ~actual)
+	%expected = @slice.from<&const i8>(&addr(~s[0]/index/data[%at]/digest[0]), 32)
+	&try @str.equal(%expected, &(@slice.from<&const i8>(&addr(~actual[0]), 32)))
+	~s[0]/fenced = false
+	~out/found = true
+	~out/value = %bytes
+	&ret true
+}
+
+; No mutation is possible through this adapter.
+define private i1 @bounded.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	&ret false
+}
+
+; End a read even when the caller rejects its results.
+define private i1 @bounded.end(ptr %ctx, i1 %success) {
+	~s: ptr(%Bounded) = getelementptr %Bounded, ptr %ctx, i64 0
+	&try ~s[0]/active
+	~s[0]/active = false
+	&try !~s[0]/fenced
+	&ret %success
+}
+
+; Supply fresh disjoint key and index buffers through close. Transaction
+; scratch expires on return. The pinned descriptor survives lock release.
+define i1 @bounded.open(&const %Files ~files, &const %StoreID ~id, &const %Tip ~floor,
+		%Slice(%Location) %index, %Slice(i8) %keys, %Slice(i8) %scratch,
+		&ref %Bounded ~pin, &ref %Store ~store) {
+	~tip: %Tip
+	&try @files.tip(~files, ~tip)
+	~candidate: %Bounded = zeroinitializer
+	~candidate/index = %index
+	~candidate/keys = @writer.from(%keys)
+	~candidate/fd = @files.member(~files/dir, &z"log", false)
+	&try icmp sge i32 ~candidate/fd, 0
+	~ok: i1 = @bounded.replay(~candidate, ~id, ~floor, ~tip, %scratch)
+	; Repeat both barriers before admitting a previously uncertain commit.
+	&if ~ok { ~ok = @file.sync(~candidate/fd) }
+	; Require the current namespace to be stable too.
+	&if ~ok { ~ok = @file.sync(~files/dir) }
+	; Always drop failed candidates without disturbing any earlier pin.
+	&if !~ok {
+		@close(~candidate/fd)
+		&ret false
+	}
+	~candidate/live = true
+	~pin = ~candidate
+	~store/ctx = bitcast ptr &addr(~pin) to ptr
+	~store/begin = @bounded.begin
+	~store/read = @bounded.read
+	~store/write = @bounded.write
+	~store/end = @bounded.end
+	&ret true
+}
+
+; Close only after finishing any active transaction.
+define i1 @bounded.close(&ref %Bounded ~pin) {
+	&try ~pin/live
+	&try !~pin/active
+	~pin/live = false
+	&ret icmp eq i32 &(@close(~pin/fd)), 0
+}
