@@ -1,0 +1,286 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:reader> { @reader.from }
+&import <lib:memory/arena> { %Arena, @arena.destroy }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:header> { @header.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-chain:history> { %Chain, %AcceptedBlock, @chain.target, @chain.accept, @chain.find }
+&import <rx-chain:selection> { %ChainAudit, %ChainRank, %SelectionSpace, @chain.select, @chain.latest }
+&import <rx-storage:record> { %Snapshot, %StoredBlock, @record.decode, @record.encode }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:derive> { %Derivation, @storage.prior }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-trie:root> { %Entry }
+&import <rx-audit:initial> { %AuditInput, %AuditSpace, @audit.open }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:view> { @observations.start }
+&import <rx-node:produce> { %Production, @node.produce }
+&import <rx-node:validate> { @node.inputs, @node.validate }
+&import <rx-node:rosters> { @node.now }
+&import <rx-node:voter> { %Live, @live.buffers, @vote.append, @vote.start, @vote.restore }
+
+; Retain the exact admitted public Tiny records in stable, process-owned storage.
+
+%Branch = &struct {
+	live: %Live,
+	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
+	records: [65 x [65536 x i8]], wires: [65 x %Bytes], observations: [64 x %ChainAudit],
+	slots: [64 x [2 x %Candidate]], validators: [6 x %ValidatorKey],
+	bestBuf: [4096 x i8], finalBuf: [4096 x i8], parent: [65536 x i8], links: [98304 x i8],
+	headers: [24 x %Bytes], rows: [144 x %StateEntry], entries: [144 x %Entry], order: [144 x i64],
+	replaying: i1, original: %Bytes, saved: [65536 x i8], production: %Production, audit: %AuditSpace, last: i32
+}
+
+; All query buffers belong to the process.
+define i1 @branch.heads(&ref %Branch ~b) {
+	~b/read/best = @slice.from(&addr(~b/bestBuf[0]), 4096)
+	~b/read/finalized = @slice.from(&addr(~b/finalBuf[0]), 4096)
+	~b/heads = &try(success) @storage.heads(@config.tiny(), ~b/db, ~b/read)
+	&ret true
+}
+
+; Read the complete selected parent before signing or validating another block.
+define private ?%Snapshot @branch.parent(&ref %Branch ~b, &const %Chain ~chain, i64 %index) {
+	%target = &try @chain.target(~chain, %index)
+	~s: %SnapshotSpace
+	~s/raw = @slice.from(&addr(~b/parent[0]), 65536)
+	~s/slots = @slice.from(&addr(~b/rows[0]), 144)
+	~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
+	~s/map/order = @slice.from(&addr(~b/order[0]), 144)
+	~s/headers = @slice.from(&addr(~b/headers[0]), 24)
+	~s/links = @slice.from(&addr(~b/links[0]), 98304)
+	&ret &try @storage.snapshot(~chain/config, ~b/db, %target/hash, %target/root, 24, ~s)
+}
+
+; Limit the first public harness to the initial fallback epoch and track newly available reports independently.
+define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &const %StoredBlock ~block,
+		i64 %i, &ref %Arena ~arena) {
+	&try icmp ult i32 ~block/slot/value, 12
+	~input: %Derivation
+	&try @node.inputs(~snapshot, ~b/production/validation, ~input)
+	%cfg = @config.tiny()
+	%prior = &try(success) @storage.prior(~arena, %cfg, ~input/chapters, ~input/extra, 128)
+	~r = @reader.from(~block/target/header)
+	~open: %AuditInput
+	~open/header = &try(success) @header.read(~r, %cfg)
+	~open/seed = &try(success) @slice.sub(%prior/entropy/hashes, 96, 32)
+	~open/sealer = ~block/sealer
+	~open/prior = @slice.from(&addr(~b/validators[0]), 6)
+	~open/posterior = ~open/prior
+	~open/assignments = ~b/production/validation/derived/assignments
+	~open/available = ~b/production/validation/derived/available
+	~b/audit/slots = @slice.from(&addr(~b/slots[%i][0]), 2)
+	~b/audit/scratch = @slice.from(&addr(~b/production/scratch[0]), 131072)
+	~audit = &try(success) @audit.open(%cfg, ~open, ~b/audit)
+	~b/observations[%i] = zeroinitializer
+	~b/observations[%i]/view = @observations.start(~audit, zeroinitializer, zeroinitializer)
+	~b/observations[%i]/local/header = @slice.from<&const i8>(&addr(~b/observations[%i]/view/block/hash[0]), 32)
+	~b/observations[%i]/local/validator = zext i8 ~b/position to i64
+	&ret true
+}
+
+; Recompute the best head against every authenticated branch.
+define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
+	~ranks: [65 x %ChainRank]
+	~ties: [65 x i64]
+	~bans: [128 x %Bytes]
+	~s: %SelectionSpace
+	~s/ranks = @slice.from(&addr(~ranks[0]), 65)
+	~s/ties = @slice.from(&addr(~ties[0]), 65)
+	~s/bans = @slice.from(&addr(~bans[0]), 128)
+	%count = sub i64 ~chain/count, 1
+	~i: i64 = 0
+	; Audit perspectives use one clock for the entire decision.
+	&while icmp ult i64 ~i, %count {
+		~b/observations[~i]/local/now = %seconds
+		~i = add i64 ~i, 1
+	}
+	%selection = &try(success) @chain.select(~chain, @slice.from(&addr(~b/observations[0]), %count), true, ~s)
+	%best = &try(success) @chain.latest(~chain, %selection)
+	&try @branch.heads(~b)
+	; Leave an unchanged durable head at its original revision.
+	&if ~b/heads/eligible {
+		%target = &try(success) @chain.target(~chain, %best)
+		; Check the posterior root before reusing a matching best hash.
+		&if @str.equal(%target/hash, ~b/heads/best/hash) {
+			&try @str.equal(%target/root, ~b/heads/best/root)
+			~b/best = %best
+			&ret true
+		}
+	}
+	~choice = ~b/heads
+	~choice/best = &try(success) @chain.target(~chain, %best)
+	~choice/eligible = true
+	~space: %HeadsSpace
+	~space/best = @slice.from(&addr(~b/links[0]), 4096)
+	~space/finalized = @slice.from(&addr(~b/links[4096]), 4096)
+	&try @storage.select(~chain/config, ~b/db, ~b/heads, ~choice, ~space)
+	~b/best = %best
+	&ret @branch.heads(~b)
+}
+
+; Commit canonical rows before publishing the new in-memory entry.
+define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain, &const %Snapshot ~snapshot,
+		&const %StoredBlock ~block, i64 %seconds, &ref %Arena ~arena) {
+	%i = add i64 ~chain/count, 0
+	&try icmp ult i64 %i, 65
+	&try @branch.audit(~b, ~snapshot, ~block, &(sub i64 %i, 1), ~arena)
+	~s: %StoreSpace
+	~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
+	~s/map/order = @slice.from(&addr(~b/order[0]), 144)
+	~s/link = @slice.from(&addr(~b/links[0]), 4096)
+	~s/raw = @slice.from(&addr(~b/records[%i][0]), 65536)
+	%raw = &try(success) @record.encode(~chain/config, ~block, ~s/map, ~s/raw)
+	; Compare the entire original record before accepting replayed facts.
+	&if ~b/replaying {
+		&try @str.equal(%raw, ~b/original)
+	; Only newly accepted entries can extend the durable catalog.
+	} &else {
+		&try @storage.import(~chain/config, ~b/db, ~block, ~s)
+	}
+	%copy = &try(success) @record.decode(~chain/config, %raw, @slice.from(&addr(~b/rows[0]), 144), ~s/map)
+	~accepted: %AcceptedBlock
+	~accepted/header = %copy/target/header
+	~accepted/root = %copy/target/root
+	~accepted/sealer = %copy/sealer
+	~accepted/accumulated = %copy/accumulated
+	%index = &try(success) @chain.accept(~chain, ~accepted)
+	&try icmp eq i64 %index, %i
+	~b/wires[%index] = %copy/wire
+	&try @vote.append(~b/live, ~chain, %index, %copy, ~s/map)
+	~b/live/snapshot/audits = @slice.from(&addr(~b/observations[0]), %index)
+	; Select once after replay has checked every stored entry.
+	&if ~b/replaying { &ret true }
+	&ret @branch.select(~b, ~chain, %seconds)
+}
+
+; Bind an immutable genesis roster to the configured public identity.
+define i1 @branch.start(&ref %Branch ~b, &const %Store ~db, i8 %index, &const %Chain ~chain, &const %StoredBlock ~genesis) {
+	~b/db = ~db
+	~b/live/db = ~db
+	~b/live/position = %index
+	~b/live/voter = zext i8 %index to i64
+	@live.buffers(~b/live)
+	~gen: %StoreSpace
+	~gen/map/entries = @slice.from(&addr(~b/entries[0]), 144)
+	~gen/map/order = @slice.from(&addr(~b/order[0]), 144)
+	&try @vote.append(~b/live, ~chain, 0, ~genesis, ~gen/map)
+	~b/position = %index
+	&try @branch.heads(~b)
+	~snapshot: %Snapshot = zeroinitializer
+	~snapshot/block = ~genesis
+	~input: %Derivation
+	&try @node.inputs(~snapshot, ~b/production/validation, ~input)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%prior = &try(success) @storage.prior(~arena, ~chain/config, ~input/chapters, ~input/extra, 128)
+	&try icmp eq i64 %prior/active/len, 6
+	~i: i64 = 0
+	; Retain the validator records independently of the snapshot buffer.
+	&while icmp ult i64 ~i, 6 {
+		~b/validators[~i] = %prior/active/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~b/bander = ~b/validators[&(zext i8 %index to i64)]/bander/bytes
+	&ret true
+}
+
+; Offer the local key once for each elapsed fallback slot.
+define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
+	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
+	; Stay in the initial epoch for public Tiny.
+	&if icmp uge i32 %slot, 12 { &ret true }
+	; The pending-only report case ends with the assurance release.
+	&if and i1 &(icmp ne i64 ~b/production/guarantee/len, 0), &(icmp ugt i32 %slot, 3) { &ret true }
+	; A completed or skipped slot never triggers a second signing attempt.
+	&if icmp ule i32 %slot, ~b/last { &ret true }
+	~b/last = %slot
+	~parent = &try(success) @branch.parent(~b, ~chain, ~b/best)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	; The selected schedule alone determines whether this key can author.
+	&if ~block = @node.produce(~b/db, ~b/heads, ~parent, ~b/position, ~b/bander, %seconds, ~b/production, ~arena) {
+		&ret @branch.accept(~b, ~chain, ~parent, ~block, %seconds, ~arena)
+	}
+	&ret true
+}
+
+; Always use the current local ceiling to validate a remote candidate.
+define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i64 %index, i64 %seconds) {
+	~parent = &try @branch.parent(~b, ~chain, %index)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	~phase: i64 = 0
+	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
+	; Refuse unsupported epochs and over-capacity imports without touching storage.
+	&if icmp uge i64 ~chain/count, 65 { &ret false }
+	; A bad candidate ends this walk. Local failures after admission stop the owner.
+	&if ~block = @node.validate(~parent, %wire, %slot, ~b/production/validation, ~arena, ~phase) {
+		; Only the first fallback epoch has a fixed validator assignment.
+		&if icmp uge i32 ~block/slot/value, 12 { &ret false }
+		; A rejected commit may have taken effect and requires a full reopen.
+		&if !@branch.accept(~b, ~chain, ~parent, ~block, %seconds, ~arena) { &ret(none) }
+		&ret true
+	}
+	&ret false
+}
+
+; Verify the entire signed history at the captured revision, in acceptance order.
+define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
+	~link: [4096 x i8]
+	~index: %HistorySpace
+	~index/link = @slice.from(&addr(~link[0]), 4096)
+	%cfg = ~chain/config
+	%rev = ~b/heads/revision
+	%first = &try(success) @storage.history(%cfg, ~b/db, %rev, 0, ~index)
+	&try icmp ule i64 %first/count, 65
+	; Create the cursor before any signed work. Later revisions require replay.
+	&if icmp eq i64 %rev, 1 {
+		&try icmp eq i64 %first/count, 1
+		&try ~b/heads/eligible
+		%now = &try(success) @node.now()
+		&try @vote.start(~b/live, %now)
+		&ret @branch.heads(~b)
+	}
+	~b/replaying = true
+	; Every parent must already be in the local verified chain.
+	&while icmp ult i64 ~chain/count, %first/count {
+		%i = add i64 ~chain/count, 0
+		%item = &try(success) @storage.history(%cfg, ~b/db, %rev, %i, ~index)
+		~s: %SnapshotSpace
+		~s/raw = @slice.from(&addr(~b/records[%i][0]), 65536)
+		~s/slots = @slice.from(&addr(~b/rows[0]), 144)
+		~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
+		~s/map/order = @slice.from(&addr(~b/order[0]), 144)
+		~s/headers = @slice.from(&addr(~b/headers[0]), 24)
+		~s/links = @slice.from(&addr(~b/links[0]), 98304)
+		~view = &try(success) @storage.snapshot(%cfg, ~b/db, %item/target/hash, %item/target/root, 24, ~s)
+		~b/original = &try(success) @record.encode(%cfg, ~view/block, ~s/map, @slice.from(&addr(~b/saved[0]), 65536))
+		%copy = &try(success) @record.decode(%cfg, ~b/original, ~s/slots, ~s/map)
+		~r = @reader.from(%copy/target/header)
+		%header = &try(success) @header.read(~r, %cfg)
+		%parent = &try(success) @chain.find(~chain, %header/unsigned/parent/bytes)
+		%ok = &try(success) @branch.receive(~b, ~chain, %copy/wire, %parent, %seconds)
+		&try %ok
+	}
+	~b/replaying = false
+	&try @vote.restore(~b/live, ~chain)
+	; A later imported sibling can have a lower slot than the previous entry.
+	~i: i64 = 0
+	; Do not retry authoring any already observed slot.
+	&while icmp ult i64 ~i, ~chain/count {
+		%slot = ~chain/entries/data[~i]/slot
+		; Retain the greatest observed slot independently of fork choice.
+		&if icmp ugt i32 %slot, ~b/last { ~b/last = %slot }
+		~i = add i64 ~i, 1
+	}
+	&ret @branch.select(~b, ~chain, %seconds)
+}
