@@ -125,6 +125,20 @@ an exhausted packed reader and clean completion before publishing.
 
 ## CE 138 audit shard
 
+For each authenticated responder derive `@ce138.target` from the same
+historical assignment. Use kind 138 with `@network.session.audit`. After
+admitting the requesting peer, use `@ce138.serve` to reopen custody and
+stage both frames with `@network.session.answer`. Serving depends on an
+open custody obligation, independently of the export retention deadline.
+Tiny restricts its listeners to configured peers. The protocol also allows
+non-validator recovery. A shard request alone proves no audit assignment.
+
+Copy both complete bodies before releasing a session event. Keep these
+bytes and a separate trace for each accepted position through recovery.
+Pass the original request and earlier accepted shards to `@ce138.accept`.
+It rejects duplicate coordinates. Recover with `@recovery.bundle` only
+at threshold, then repeat the same historical evaluation as for CE 147.
+
 After a single request and its FIN, the responder sends exactly two
 [JAMNP-S bodies](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L557-L582)
 and finishes. Require the exact audit width from `@distribution.layout`
