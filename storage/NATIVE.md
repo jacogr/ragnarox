@@ -297,3 +297,41 @@ payload and advertised availability. A retired state can coexist with
 an available block and conversely. An advertised payload still needs
 a checked read. A missing live extent is an error. Releasing the handle
 expires all borrowed metadata, independent of other generations.
+
+## Bounded read-only replay
+
+`@bounded.open` reconstructs one verified generation under the same
+admission lock using a caller-bounded operation index, copied key bytes
+and one transaction scratch buffer. It rechecks every header, operation
+and payload before admitting the pin. The scratch buffer expires on
+return. The descriptor, keys and index remain live through close.
+A reader uses its own file position and rechecks the digest of each
+requested value after copying it from disk. Read damage fences the pin.
+
+Run `python3 -B verification/storage/bounded.py --level 3` and repeat
+at level 0. Check independent old and new pins, short scratch, corruption
+after admission and rejection after close. The descriptor remains safe
+when the writer appends and removes only unpublished tails. Physical
+compaction or in-place reclamation requires independent pin coordination.
+This experiment still uses a full resident writer and linear reverse
+key search. Index cost grows with retained operations.
+
+## Matched reader comparison
+
+Run `python3 -B verification/storage/reopen.py build/vectors --level 3`
+and repeat at level 0. Use the same signed replay prerequisites as
+admission.py. Write one native RXB1 log per Tiny family, then alternate
+two reader pairs in fresh processes. All readers verify the same log,
+read the same shuffled versions including genesis, and immediately
+repeat the order. The first-pass total plus open covers verified replay
+and one complete snapshot sweep. Steady timings cover only the second
+sweep. No cache invalidation or simulated cold boot.
+
+Report peak per-family retained buffers separately from the transient
+transaction scratch, which is overwritten and dropped after bounded
+admission. Allocated bytes include full reserved capacities. Retained
+bytes use the initialized operation count and actual key lengths or full
+log size. Both include native handles. Worker RSS additionally includes
+host objects, fixture checks, compiler bridge loading and snapshot
+scratch. Input preparation, allocation and independent result checks
+are outside native timers. Both modes use the same full-map writer.
