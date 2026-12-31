@@ -36,18 +36,18 @@ def seed_archive(image, path, sql):
     image.sqlite3_exec.argtypes = [c.c_void_p, c.c_char_p, c.c_void_p, c.c_void_p, c.c_void_p]
     image.sqlite3_close.argtypes = [c.c_void_p]
     db = c.c_void_p()
-    # Do not mistake a setup failure for an expected refusal.
-    if image.sqlite3_open(path, c.byref(db)):
-        raise ValueError(f"cannot open fixture {path}")
-    # Execute the entire schema and data script before the adapter opens it.
+    # SQLite can return a live handle even when opening the file fails.
     try:
+        # Do not mistake a setup failure for an expected refusal.
+        if image.sqlite3_open(path, c.byref(db)):
+            raise ValueError(f"cannot open fixture {path}")
         # A failed insert must not pass as an empty range.
         if image.sqlite3_exec(db, sql.encode(), None, None, None):
             raise ValueError(f"cannot populate fixture {path}")
     # Always release the independent connection.
     finally:
         # Close before testing the adapter and comparing file contents.
-        if image.sqlite3_close(db):
+        if db and image.sqlite3_close(db):
             raise ValueError(f"cannot close fixture {path}")
 
 
