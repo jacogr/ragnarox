@@ -223,3 +223,34 @@ Use `@rxaa.write` for newly signed local additions. It rechecks
 selection against the current log. Preserve the original body for
 relaying after independent acceptance. A delayed positive can change
 local selection while an earlier remote addition remains valid.
+
+## Signed report branch
+
+Prepare the [signed replay inputs](../storage/README.md) under
+`build/conformance`, then build the optional storage and
+[public BEEFY example](../lib/crypto/bls/README.md).
+
+```sh
+make storage-sqlite
+CARGO_TARGET_DIR="$PWD/build/bls" cargo build --release --locked --manifest-path lib/crypto/bls/Cargo.toml --example public
+python3 -B verification/network/reportbranch.py --profile tiny
+python3 -B verification/network/reportbranch.py --profile full
+```
+
+These public identities are for local testing only. Configure the
+genesis header with the commitment to all 19 records, including a
+service with its preimage and lookup history. The fallback schedule
+uses authors one through three. Slot one establishes an anchor.
+Slot two uses the imported chapters and the three service records
+to execute one package without imports or exports on core one.
+Two members of the actual rotation sign the resulting report.
+Slot three includes a quorum of ordered assurance extrinsics.
+Standalone replay supplies public test signatures locally. A node
+can instead pass the admitted extrinsic rows to `next_block`.
+
+At each optimization level the driver checks the full trie with a
+second implementation, reopens SQLite at genesis and each slot,
+and resumes from the restored map and headers. It compares the
+executed report identity with the signed guarantee. This exercise
+covers one configured branch. Peer delivery and custody require
+the separate loopback driver.
