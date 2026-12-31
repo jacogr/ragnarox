@@ -127,11 +127,14 @@ an exhausted packed reader and clean completion before publishing.
 
 For each authenticated responder derive `@ce138.target` from the same
 historical assignment. Use kind 138 with `@network.session.audit`. After
-admitting the requesting auditor, use `@ce138.serve` to reopen custody and
+admitting the requesting peer, use `@ce138.serve` to reopen custody and
 stage both frames with `@network.session.answer`. Serving depends on an
-open audit duty, independently of the export retention deadline.
+open custody obligation, independently of the export retention deadline.
+Tiny restricts its listeners to configured peers. The protocol also allows
+non-validator recovery. A shard request alone proves no audit assignment.
 
-Keep the complete replies and a separate trace for each accepted position.
+Copy both complete bodies before releasing a session event. Keep these
+bytes and a separate trace for each accepted position through recovery.
 Pass the original request and earlier accepted shards to `@ce138.accept`.
 It rejects duplicate coordinates. Recover with `@recovery.bundle` only
 at threshold, then repeat the same historical evaluation as for CE 147.
