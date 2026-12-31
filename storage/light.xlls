@@ -1,0 +1,165 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Light-only session. The caller retains the exclusive files, independently
+; trusted targets and all session buffers until disposal.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable, @bytes.read.variable }
+&import <rx-types:config> { %Config }
+&import <rx-trie:node> { %Key }
+&import <rx-storage:tip> { %StoreID, %Tip }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession }
+&import <rx-storage:files> { %Files }
+&import <rx-storage:publication> { @publication.open }
+&import <rx-storage:witness> { %LightTarget, %LightResult, @witness.header, @witness.point }
+
+%Light = &struct { cfg: %Config, session: %JournalSession, store: %Store }
+%LightKey = &alias [96 x i8]
+
+; Use the externally configured light identity. Never reinterpret a full
+; store, including an empty one, as a witness cache.
+define i1 @light.open(&ref %Files ~files, %Config %cfg, &const %StoreID ~id, &const %Tip ~floor,
+		%Slice(i8) %log, %Slice(%JournalRow) %rows, %Slice(i8) %space, &ref %Light ~db) {
+	&try ~id/light
+	&try @publication.open(~files, ~id, ~floor, %log, %rows, %space, ~db/session, ~db/store)
+	~db/cfg = %cfg
+	&ret true
+}
+
+; Header keys contain the hash only. Proof keys additionally bind the
+; trusted posterior and requested point, even when two siblings share state.
+define private i1 @light.key(&const %LightTarget ~target, &const %Key ~point, &ref %LightKey ~out) {
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~out[0]), 96))
+	&try @writer.byte(~w, 87)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~target/hash[0]), 32)))
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~target/root[0]), 32)))
+	&ret @bytes.write.fixed(~w, 31, &(@slice.from<&const i8>(&addr(~point[0]), 31)))
+}
+
+; The header record stores the accepted posterior followed by the exact
+; signed header. Never overwrite an earlier trusted binding.
+define private i1 @light.bind(&ref %Light ~db, &const %LightTarget ~target, %Bytes %header,
+		%Slice(i8) %scratch) {
+	~key: [33 x i8]
+	~k: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 33))
+	&try @writer.byte(~k, 72)
+	&try @bytes.write.fixed(~k, 32, &(@slice.from<&const i8>(&addr(~target/hash[0]), 32)))
+	%id = @slice.from<&const i8>(&addr(~key[0]), 33)
+	%root = @slice.from<&const i8>(&addr(~target/root[0]), 32)
+	%prior = &try(success) @store.read(~db/store, %id, %scratch)
+	; Repeated admission must agree on both the posterior and the header.
+	&if %prior/found {
+		~r: %Reader = @reader.from(%prior/value)
+		%old = &try(success) @bytes.read.variable(~r, 32)
+		%wire = &try(success) @bytes.read.variable(~r, -1)
+		&try @reader.empty(~r)
+		&try @str.equal(%root, %old)
+		&ret @str.equal(%header, %wire)
+	}
+	~w: %Writer = @writer.from(%scratch)
+	&try @bytes.write.variable(~w, 32, %root)
+	&try @bytes.write.variable(~w, -1, %header)
+	%value = @slice.from<&const i8>(%scratch/data, ~w/pos)
+	&ret @store.write(~db/store, %id, %value, false)
+}
+
+; Copy the checked header and witness in one generation. Reuse disjoint
+; scratch only after the backend has copied the first operation.
+define private i1 @light.stage(&ref %Light ~db, &const %LightTarget ~target, %Bytes %header,
+		%Bytes %key, %Bytes %proof, %Bytes %body, %Slice(i8) %scratch) {
+	&try @light.bind(~db, ~target, %header, %scratch)
+	~w: %Writer = @writer.from(%scratch)
+	&try @writer.byte(~w, 1)
+	&try @bytes.write.variable(~w, 31808, %proof)
+	&try @bytes.write.variable(~w, 4294967295, %body)
+	%value = @slice.from<&const i8>(%scratch/data, ~w/pos)
+	&ret @store.write(~db/store, %key, %value, true)
+}
+
+; Never retain an unchecked peer answer. The chain layer supplies trust.
+define i1 @light.put(&ref %Light ~db, &const %LightTarget ~target, %Bytes %header,
+		&const %Key ~point, %Bytes %proof, %Bytes %body, %Slice(i8) %scratch) {
+	&try @witness.header(~db/cfg, ~db/session/id, ~target, %header)
+	~checked: %LightResult
+	&try @witness.point(~target, ~point, %proof, %body, ~checked)
+	~key: %LightKey
+	&try @light.key(~target, ~point, ~key)
+	%id = @slice.from<&const i8>(&addr(~key[0]), 96)
+	&try @store.begin(~db/store, true)
+	%ok = @light.stage(~db, ~target, %header, %id, %proof, %body, %scratch)
+	&ret @store.finish(~db/store, %ok)
+}
+
+; A durable eviction removes coverage but leaves trusted headers intact.
+define i1 @light.evict(&ref %Light ~db, &const %LightTarget ~target, &const %Key ~point) {
+	~key: %LightKey
+	&try @light.key(~target, ~point, ~key)
+	%id = @slice.from<&const i8>(&addr(~key[0]), 96)
+	&try @store.begin(~db/store, true)
+	%ok = @store.write(~db/store, %id, &s"\00", true)
+	&ret @store.finish(~db/store, %ok)
+}
+
+; Recheck the retained header against the caller's trusted binding. A
+; conflicting posterior or malformed local record cannot support coverage.
+define private i1 @light.header(&ref %Light ~db, &const %LightTarget ~target,
+		%Slice(i8) %scratch) {
+	~key: [33 x i8]
+	~k: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 33))
+	&try @writer.byte(~k, 72)
+	&try @bytes.write.fixed(~k, 32, &(@slice.from<&const i8>(&addr(~target/hash[0]), 32)))
+	%id = @slice.from<&const i8>(&addr(~key[0]), 33)
+	%row = &try(success) @store.read(~db/store, %id, %scratch)
+	&try %row/found
+	~r: %Reader = @reader.from(%row/value)
+	%root = &try(success) @bytes.read.variable(~r, 32)
+	%wire = &try(success) @bytes.read.variable(~r, -1)
+	&try @reader.empty(~r)
+	&try @str.equal(%root, &(@slice.from<&const i8>(&addr(~target/root[0]), 32)))
+	&ret @witness.header(~db/cfg, ~db/session/id, ~target, %wire)
+}
+
+; Reverify on retrieval. Returned values borrow caller scratch. A missing
+; witness or a checked eviction gives unknown, never proven absence.
+define i1 @light.get(&ref %Light ~db, &const %LightTarget ~target, &const %Key ~point,
+		%Slice(i8) %header, %Slice(i8) %scratch, &ref %LightResult ~out) {
+	~key: %LightKey
+	&try @light.key(~target, ~point, ~key)
+	%id = @slice.from<&const i8>(&addr(~key[0]), 96)
+	&try @store.begin(~db/store, false)
+	; Copy the entire record before completing the read transaction.
+	&if %row = @store.read(~db/store, %id, %scratch) {
+		; A stored witness requires its retained header. The eviction marker does not.
+		~valid: i1 = true
+		; Check both rows under the same transaction using disjoint buffers.
+		&if and i1 %row/found, &(icmp ugt i64 %row/value/len, 1) {
+			~valid = @light.header(~db, ~target, %header)
+		}
+		&try @store.finish(~db/store, ~valid)
+		; The cache has no verified evidence for this exact identity.
+		&if !%row/found {
+			~out = zeroinitializer
+			&ret true
+		}
+		~r: %Reader = @reader.from(%row/value)
+		%tag = &try(success) @reader.byte(~r)
+		; An eviction has no further fields.
+		&if icmp eq i8 %tag, 0 {
+			&try @reader.empty(~r)
+			~out = zeroinitializer
+			&ret true
+		}
+		&try icmp eq i8 %tag, 1
+		%proof = &try(success) @bytes.read.variable(~r, 31808)
+		%body = &try(success) @bytes.read.variable(~r, 4294967295)
+		&try @reader.empty(~r)
+		&ret @witness.point(~target, ~point, %proof, %body, ~out)
+	}
+	%ignored = @store.finish(~db/store, false)
+	&ret false
+}
