@@ -1,0 +1,96 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 142 and 143. Announcements identify the service, but a
+; subsequent request carries only the hash and borrows the same connection.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-types:primitive> { %ServiceId, %Hash, @service.read, @service.write }
+&import <rx-types:statekey> { %StateKey, @state.key.service }
+&import <rx-types:staterecord> { %StateEntry, %RequestTimes, @state.lookup, @state.preimage, @state.request }
+&import <rx-types:submissions> { %Preimage }
+
+%PreimageOffer = &struct { service: %ServiceId, hash: %Hash, length: i64 }
+
+; Advertise only data in hand, within the local block preimage budget.
+define ?%Bytes @ce142.write(%Preimage %item, %Slice(i8) %dst) {
+	; Check both bounds before hashing or writing.
+	&if icmp ugt i64 %item/data/len, 33554432 { &ret(none) }
+	; Require space for the two words and one digest.
+	&if icmp ult i64 %dst/len, 40 { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(%item/data, ~digest)
+	~w: %Writer = @writer.from(%dst)
+	; The service precedes the digest.
+	&if !@service.write(~w, %item/service) { &ret(none) }
+	; Announce the full content hash even for an empty preimage.
+	&if !@bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32))) { &ret(none) }
+	; The length is a fixed word, independent of framing.
+	&if !@fixed.write(~w, 4, %item/data/len) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, 40)
+}
+
+; Reuse the checked digest for both admission checks against live state.
+define private i1 @pending(%Slice(&const %StateEntry) %rows, %PreimageOffer %offer) {
+	~account: %StateKey
+	@state.key.service(255, %offer/service, ~account)
+	&try(success) @state.lookup(%rows, ~account)
+	~blob: %StateEntry
+	; Generate the service-specific blob key without the remote data.
+	&if !@state.preimage(%offer/service, %offer/hash, zeroinitializer, ~blob) { &ret false }
+	; An empty blob is still present.
+	&if %have = @state.lookup(%rows, ~blob/key) { &ret false }
+	~request: %StateEntry
+	~times: %RequestTimes = zeroinitializer
+	~empty: [1 x i8]
+	; Include the announced length when identifying the pending request.
+	&if !@state.request(%offer/service, %offer/hash, &(trunc i64 %offer/length to i32), ~times,
+			&(@slice.from(&addr(~empty[0]), 1)), ~request) { &ret false }
+	%history = &try(success) @state.lookup(%rows, ~request/key)
+	; Only an empty request history admits a new preimage.
+	&ret @str.equal(%history, ~request/value)
+}
+
+; The caller suppresses duplicate requests in its own pending pool.
+define ?%PreimageOffer @ce142.read(%Slice(&const %StateEntry) %rows, %Bytes %body) {
+	; Require one complete announcement.
+	&if icmp ne i64 %body/len, 40 { &ret(none) }
+	~r: %Reader = @reader.from(%body)
+	~offer: %PreimageOffer
+	~offer/service = &try @service.read(~r)
+	~offer/hash/bytes = &try @reader.take(~r, 32)
+	~offer/length = &try @fixed.read(~r, 4)
+	; Enforce the local cap before scheduling a response buffer.
+	&if icmp ugt i64 ~offer/length, 33554432 { &ret(none) }
+	; The current service must still need this exact preimage.
+	&if !@pending(%rows, ~offer) { &ret(none) }
+	&ret ~offer
+}
+
+; Match the hash on both ends before serving or considering admission.
+define i1 @ce143.matches(%Bytes %request, %Bytes %data) {
+	&try icmp eq i64 %request/len, 32
+	&try icmp ule i64 %data/len, 33554432
+	~digest: [32 x i8]
+	@blake2b.256(%data, ~digest)
+	&ret @str.equal(%request, @slice.from<&const i8>(&addr(~digest[0]), 32))
+}
+
+; Recheck pending state after the round trip, without mutating the map.
+define ?%Preimage @ce143.read(%Slice(&const %StateEntry) %rows, %PreimageOffer %offer, %Bytes %data) {
+	; Framing must match the earlier offer exactly.
+	&if icmp ne i64 %data/len, %offer/length { &ret(none) }
+	; A matching length alone does not bind this response to the request.
+	&if !@ce143.matches(%offer/hash/bytes, %data) { &ret(none) }
+	~item: %Preimage
+	~item/service = %offer/service
+	~item/data = %data
+	; A competing block may already have supplied this value.
+	&if !@pending(%rows, %offer) { &ret(none) }
+	&ret ~item
+}
