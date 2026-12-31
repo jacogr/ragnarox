@@ -34,6 +34,12 @@ def flags(level):
     return [f"-march={level}", "-mtune=generic"]
 
 
+def machine_args(target):
+    """Match Clang during expansion. An empty ISA requests compiler defaults."""
+    # Benchmark bridges supply all imports, including for isolated builds.
+    return ["--clang-arg=" + arg for arg in target] or ["--no-config"]
+
+
 def main():
     """Use the benchmark's ordinary optimization and capture actual backend argv."""
     args = [os.environ["XLLC"], *sys.argv[1:]]
@@ -52,7 +58,7 @@ def main():
     args[args.index(original)] = level
     isa = os.environ["RX_BENCH_ISA"]
     target = flags(isa) if isa else []
-    args.extend("--clang-arg=" + a for a in target)
+    args.extend(machine_args(target))
     # Exercise each bridge at the same ISA as the measured object.
     if args[1] == "test":
         os.execvp(args[0], args)

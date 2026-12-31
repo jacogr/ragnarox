@@ -14,7 +14,8 @@ import bench
 class BenchmarkTests(unittest.TestCase):
     def test_targets(self):
         """Keep both compilers on the ordinary project target."""
-        self.assertEqual(bench.targets("x86_64"),
+        self.assertEqual(bench.targets("x86_64", "Darwin"), ([], []))
+        self.assertEqual(bench.targets("x86_64", "Linux"),
                          (["-march=x86-64-v3", "-mtune=generic"], ["-C", "target-cpu=x86-64-v3"]))
         # Check both host spellings independently of the test runner.
         for arch in ("arm64", "aarch64"):

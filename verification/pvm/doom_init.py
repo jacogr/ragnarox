@@ -46,7 +46,7 @@ def layout(compiler, folder, binary):
     """Retain local labels in an unlinked copy and verify its text before using offsets."""
     ir = folder / "guest.ll"
     named = folder / "named.o"
-    subprocess.run([compiler, "expand", "verification/pvm/guest.xlls", "-I", "rx-pvm=pvm",
+    subprocess.run([compiler, "expand", "verification/pvm/guest.xlls", "--no-config", "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
                     "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                     "-I", "vendor/xllc-bindings/bindings/libc", "-o", ir], check=True)

@@ -84,12 +84,12 @@ def parse(lines):
     return samples
 
 
-def build(compiler, here, out, revision):
+def build(compiler, here, out, revision, *, options=()):
     """Use a separate link to avoid duplicating the exported PVM symbols."""
     obj = out.resolve() / "guest.o"
     cargo = out.parent.resolve() / "cargo-home"
     folder = out / "guests"
-    subprocess.run([compiler, "build", here / "guest.xlls", "-I", "rx-pvm=pvm",
+    subprocess.run([compiler, "build", here / "guest.xlls", *options, "-I", "rx-pvm=pvm",
                     "-I", "rx-codecs=codecs", "-I", "lib=vendor/xllc-lib/lib",
                     "-I", "llvm=vendor/xllc-bindings/bindings/llvm",
                     "-I", "vendor/xllc-bindings/bindings/libc", "--emit=obj", "-O2", "-o", obj], check=True)
@@ -105,6 +105,7 @@ def build(compiler, here, out, revision):
 
 def measure(compiler, here, out, revision):
     """Preserve the historical DOOM comparison's original 13-call protocol."""
-    binary, folder = build(compiler, here, out, revision)
+    # Historical DOOM revisions predate project machine defaults.
+    binary, folder = build(compiler, here, out, revision, options=("--no-config",))
     lines = subprocess.check_output([binary], cwd=folder, text=True, timeout=3300).splitlines()
     return dict(cases=CASES, rounds=[parse(lines)], assets={**BLOBS, **DOOM}, warmup_ticks=1320)

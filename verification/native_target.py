@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Match the native launcher for source-built benchmark participants."""
+"""Match the project targets for source-built benchmark participants."""
 
 import json
 import platform
@@ -16,13 +16,12 @@ ARM_FEATURES = "+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh"
 
 def native_isa(machine, system):
     """Select a static baseline independently of runtime CPU capabilities."""
-    # The v3 floor applies across native x86-64 systems.
-    if machine == "x86_64":
-        return X86_TARGET
-    # Darwin keeps its ordinary compiler defaults.
-    if machine in ("arm64", "aarch64"):
-        return ARM_TARGET if system == "Linux" else None
-    raise ValueError(f"unsupported benchmark architecture {machine}")
+    # Mirror the two Linux groups while keeping Darwin defaults.
+    if machine not in ("x86_64", "arm64", "aarch64"):
+        raise ValueError(f"unsupported benchmark architecture {machine}")
+    if system != "Linux":
+        return None
+    return X86_TARGET if machine == "x86_64" else ARM_TARGET
 
 
 def target_info(isa):
