@@ -13,11 +13,12 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "verification/trie"))
 from verify import build_library
 import race
+import ballots
 
 
 def native(out, source, level):
     """Reuse the normal xllc and Clang flags with the pinned object."""
-    modules = ("storage", "chain", "types", "codecs", "assurance", "audit", "stf",
+    modules = ("finality", "storage", "chain", "types", "codecs", "assurance", "audit", "stf",
                "work", "erasure", "merkle", "pvm", "guarantee", "lib/crypto")
     imports = [arg for path in modules for arg in ("-I", f"rx-{Path(path).name}={path}")]
     imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
@@ -93,6 +94,11 @@ def exercise(source, symbol):
             # Reuse the eligible fork left by the history fixture.
             if symbol == "rx_history":
                 race.compete(image, path)
+                # Reopen the same fork with a separate finality bridge.
+                bridge = out / "ballots"
+                bridge.mkdir()
+                ballots.exercise(native(bridge, "ballots.xlls", level), path)
+                print(level, "signed ballots passed")
             print(level, source, "passed")
 
 

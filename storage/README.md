@@ -123,7 +123,8 @@ After `make storage-sqlite`, run
 native adapter and uses a temporary database per optimization level.
 Checks include two competing writers, a reader blocking commit, rollback
 after a duplicate insert, read-only refusal, binary values, insufficient
-space and reopen.
+space and reopen. The signed ballot fixtures use Node.js with the
+public test identities in `verification/validator/edkeys.py`.
 
 The independent [Verify storage](../.github/workflows/verify-storage.yml)
 workflow runs these checks on Linux x86-64 and ARM64 after each push to
@@ -409,6 +410,49 @@ Keep inputs separate from both. The response borrows the row.
   key, u64 set and round and phase byte identifies an RXR1 reservation.
   Its binding is genesis, authority and BLAKE2b-256 of the entire
   [RXGV1 message](../finality/README.md), including the posterior root.
+
+## Received GRANDPA votes
+
+`rx-storage:ballots` retains signed RXGV1 prevotes and precommits
+independently of local signing. Supply a verified ordered electorate
+for the requested chain and set, including for historical evidence.
+Before calling the delivery API, check that the signed header belongs
+to the accepted chain within the authorized set interval. Defer unknown
+headers until retrieval. A different posterior root on a known header
+can establish equivocation. Apply peer admission and round limits.
+The archive bounds votes per round, with no bound on retained rounds.
+
+* `@storage.ballot` authenticates a complete wire before taking the
+  write lock. It compares the exact heads revision and genesis, including
+  while voting is disabled. A new distinct vote advances the revision
+  once without changing eligibility or the active signing round.
+  Refresh the expected heads after changes. A verified duplicate or
+  third target succeeds without changing the first two targets or
+  advancing the revision. Reopen and read back after uncertain commits.
+* `@storage.ballots` verifies both lists in a single snapshot. It
+  returns voter order and then arrival order within each pair. A
+  conflicting posterior root on an identical header counts as a
+  second target. The caller must resolve ancestry and audit status,
+  combine local and incoming evidence, and enforce the round-wide
+  fault limit before voting or adopting a proof. Missing blocks do
+  not erase signed statements. A failed read must halt adoption.
+
+Supply independent heads buffers in `%BallotSpace` for both calls.
+Delivery requires `row` as large as the longest wire (87,192 bytes
+suffices). Recovery borrows `messages`, `bytes` and `hashes` from the
+caller. Allow up to twice the voter count per phase, one 32-byte
+`%BallotHash` per stored statement and space for the sum of their
+wire lengths. Keep inputs and all buffers disjoint.
+
+The manifest key is L followed by u64 set ID and u64 round. Its
+value echoes the key, then stores BLAKE2b-256 of genesis and all
+ordered keys, one count byte per position for each phase (prevotes
+first) and a BLAKE2b-256 checksum. Immutable wire keys append a u16
+position in the combined counts and a zero-based rank byte. Integers
+use little endian. Recovery checks every possible position, including
+unexpected rows when a manifest is absent. This detects individual
+missing rows. Removal of an entire round including its manifest, or
+rollback of a database, requires independent backup integrity checks.
 
 ## Reopen replay
 
