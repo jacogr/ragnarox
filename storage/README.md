@@ -367,3 +367,35 @@ shared outer path and every inner path. Size the data buffer for C,
 both duty buffers for 80 plus 33 bytes per origin, and obligation
 slots for the complete history including any new children. The
 returned view borrows the target and workspace.
+
+## Reopen replay
+
+Follow the [signed replay setup](../verification/stf/README.md#complete-signed-block-replay)
+for the pinned vectors and the [signed forks setup](../verification/chain/README.md)
+for the verifier and Node.js test identities. After `make storage-sqlite`,
+run these commands sequentially on merged master in one checkout.
+The public fixture generator shares a linker output. Use a separate
+process for each profile so the verifier initializes the matching ring.
+
+```sh
+python3 -B verification/storage/durable.py build/conformance tiny --level 0
+python3 -B verification/storage/durable.py build/conformance tiny --level 3
+python3 -B verification/storage/durable.py build/conformance full --level 0
+python3 -B verification/storage/durable.py build/conformance full --level 3
+```
+
+Tiny reads each trusted genesis and applies all 1,000 pinned signed
+transitions across eight families. The next step uses only the map,
+rebuilt root and signed history recovered after closing and reopening
+SQLite. Complete maps, roots and transition facts are checked against
+the historical replay oracle. Full uses public test identities with
+1,023 validators, fallback and ticketed schedules, and two competing
+branches per schedule. It compares every posterior root with the
+independent Python trie. Both profiles check exact wire bytes,
+sealers and executed report lists after every reopen.
+
+The script reports closed database sizes before temporary cleanup.
+Budget for the sum of all complete snapshots, links and indexes,
+plus transient journal space. Historical forks, dispute evidence,
+closed obligations and authenticated availability bytes remain
+archived. This backend has no physical pruning policy.

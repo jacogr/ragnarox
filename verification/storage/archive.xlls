@@ -1,0 +1,89 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline bridge over the actual signed-block import and snapshot APIs.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:header> { @header.read }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+
+; Use distinct typed scratch for hashing and externally owned output records.
+define private i1 @archive.roundtrip(%Config %cfg, &ref %Arena ~arena, ptr(&const %Bytes) %fields,
+		ptr(&const %StateEntry) %state, i64 %count, i64 %capacity, i64 %depth, i64 %linkBytes,
+		ptr(%StateEntry) %output, ptr(%Bytes) %headers) {
+	~item: %StoredBlock
+	~item/wire = %fields[1]
+	~r: %Reader = @reader.from(~item/wire)
+	%h = &try(success) @header.read(~r, %cfg)
+	~item/target/header = @slice.from<&const i8>(~item/wire/data, ~r/pos)
+	~item/target/hash = %fields[2]
+	~item/target/root = %fields[3]
+	~item/parent = %h/unsigned/parent/bytes
+	~item/slot = %h/unsigned/slot
+	~item/sealer = %fields[4]
+	~item/accumulated = %fields[5]
+	~item/state = @slice.from<&const %StateEntry>(%state, %count)
+	%entries = @arena.alloc<%Entry>(~arena, %count)
+	%order = @arena.alloc<i64>(~arena, %count)
+	%raw = @arena.alloc<i8>(~arena, %capacity)
+	%links = @arena.alloc<i8>(~arena, %linkBytes)
+	&try icmp ne ptr %entries, null
+	&try icmp ne ptr %order, null
+	&try icmp ne ptr %raw, null
+	&try icmp ne ptr %links, null
+	~write: %StoreSpace
+	~write/map/entries = @slice.from<%Entry>(%entries, %count)
+	~write/map/order = @slice.from<i64>(%order, %count)
+	~write/raw = @slice.from<i8>(%raw, %capacity)
+	~write/link = @slice.from<i8>(%links, %linkBytes)
+	~db = &try(success) @sqlite.open(%fields[0])
+	%ok = @storage.import(%cfg, ~db, ~item, ~write)
+	&try @sqlite.close(~db)
+	&try %ok
+	~read: %SnapshotSpace
+	~read/map = ~write/map
+	~read/raw = ~write/raw
+	~read/links = ~write/link
+	~read/slots = @slice.from(%output, %count)
+	~read/headers = @slice.from(%headers, %depth)
+	~again = &try(success) @sqlite.open(%fields[0])
+	; Close the second connection before inspecting any returned data.
+	&if %view = @storage.snapshot(%cfg, ~again, %fields[2], %fields[3], %depth, ~read) {
+		&try @sqlite.close(~again)
+		&try icmp eq i64 %view/ancestry/len, %depth
+		&try icmp eq i64 %view/block/state/len, %count
+		&try @str.equal(%view/block/wire, ~item/wire)
+		&try @str.equal(%view/block/sealer, ~item/sealer)
+		&ret @str.equal(%view/block/accumulated, ~item/accumulated)
+	}
+	%closed = @sqlite.close(~again)
+	&ret false
+}
+
+; All returned views survive until the caller copies and releases the arena.
+define i1 @rx_archive(i1 %full, ptr(%Arena) %arena, ptr(&const %Bytes) %fields, ptr(&const %StateEntry) %state,
+		i64 %count, i64 %capacity, i64 %depth, i64 %linkBytes, ptr(%StateEntry) %output, ptr(%Bytes) %headers) {
+	; The bridge receives a single zeroed pointer and two arrays of byte views.
+	&try icmp eq i64 &sizeof(%Arena), &sizeof(ptr)
+	&try icmp eq i64 &sizeof(%Bytes), 16
+	&try icmp eq i64 &sizeof(%StateEntry), 48
+	~cfg = @config.tiny()
+	; Full signed forks use the production geometry.
+	&if %full { ~cfg = @config.full() }
+	&ret @archive.roundtrip(~cfg, %arena[0], %fields, %state, %count, %capacity, %depth, %linkBytes, %output, %headers)
+}
+
+; Release even after an unsuccessful allocation or database operation.
+define void @rx_archive_release(ptr(%Arena) %arena) {
+	@arena.destroy(%arena[0])
+	&ret
+}
