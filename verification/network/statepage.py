@@ -131,7 +131,7 @@ def exercise(link, peer, lib, target, root, rows, nodes):
         if used < len(rows):
             require(end < last, "continuation after maximum key")
             first = (int.from_bytes(end, "big") + 1).to_bytes(31, "big")
-    require(exceptions and pages > 1, "missing continuation")
+    require((used, pages, exceptions) == (21, 3, 1), "fixture pagination changed")
     gap = target + bytes(62) + budget
     reply = link.call(129, (gap,), serve)
     require(reply == (b"".join(path(nodes, bytes(31))), b"") and verify(gap, reply) == 0, "gap")
