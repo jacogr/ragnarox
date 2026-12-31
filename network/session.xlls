@@ -1,0 +1,370 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Persistent standard Tiny announcement sessions. No state or transaction is
+; borrowed across a poll. Only the caller decides how to act on a valid hint.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain }
+&import <rx-network:transport> { %Endpoint, &NetOp::Open, &NetOp::Incoming, &NetOp::Close, &NetStatus::Pending }
+&import <rx-network:link> { @link.control, @link.stream }
+&import <rx-network:manager> { %Manager, %ManagedPeer, @manager.step }
+&import <rx-network:channel> { %Channel, @channel.start, @channel.stage, &ChannelStep::Kind, &ChannelStep::Size,
+	&ChannelStep::Pending, &ChannelStep::Message }
+&import <rx-network:framing> { %FrameLimit }
+&import <rx-network:io> { @channel.send, @channel.receive }
+&import <rx-network:streams> { %Persistent, @stream.replace, @stream.retire }
+&import <rx-network:up0> { @up0.leaves, @up0.write, @up0.handshake, @up0.read }
+
+%NetworkDecision = &enum i8 { Accept, Defer, Reject }
+%NetworkEvent = &struct {
+	progress: i1, deadline: i64, token: i64, peer: %Bytes, kind: i8, hello: i1, body: %Bytes
+}
+%NetworkNotice = &struct { bytes: [16384 x i8], size: i64 }
+%NetworkUp = &struct {
+	channel: %Channel, sent: i1, received: i1, reject: i1, token: i64,
+	expires: i64, size: i64, sendBy: i64
+}
+%NetworkLane = &struct {
+	parent: i64, persistent: %Persistent, active: %NetworkUp, candidate: %Channel, id: i64,
+	opened: i1, expires: i64, wire: [16389 x i8], input: [16384 x i8]
+}
+%NetworkSession = &struct {
+	manager: %Manager, lanes: [18 x %NetworkLane], hello: %NetworkNotice, serial: i64, cursor: i64, turn: i1
+}
+
+; Refresh the local greeting from accepted history before opening new streams.
+define i1 @network.session.snapshot(&ref %NetworkSession ~s, &const %Chain ~chain, %Slice(i8) %marks) {
+	%dst = @slice.from(&addr(~s/hello/bytes[0]), 16384)
+	%body = &try(success) @up0.leaves(~chain, %marks, %dst)
+	~s/hello/size = %body/len
+	&ret true
+}
+
+; Each message has a fresh bounded frame reservation. One staged message
+; per direction and one retained event per peer bound total storage.
+define private %FrameLimit @network.session.quota() {
+	~q: %FrameLimit
+	~q/maximum = 16384
+	~q/messages = 1
+	~q/bytes = 16388
+	&ret ~q
+}
+
+; Copy the complete body and prefix before releasing the caller's snapshot.
+define private i1 @network.session.stage(&ref %NetworkLane ~lane, %Bytes %body, i64 %now) {
+	~limit = @network.session.quota()
+	%wire = @slice.from(&addr(~lane/wire[0]), 16389)
+	&try @channel.stage(~lane/active/channel, %body, ~limit, %wire)
+	~lane/active/sendBy = add i64 %now, 5000
+	&ret true
+}
+
+; Send only after local acceptance. Busy recipients learn current leaves
+; on the next handshake. Return the number of copies actually staged.
+define ?i64 @network.session.announce(&ref %NetworkSession ~s, &const %Chain ~chain, i64 %index) {
+	~data: [16384 x i8]
+	%body = &try @up0.write(~chain, %index, &(@slice.from(&addr(~data[0]), 16384)))
+	~count: i64 = 0
+	~i: i64 = 0
+	; A blocked stream never prevents staging for another neighbour.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		%p = ~s/manager/peers[~i]
+		%active = ~s/lanes[~i]/active
+		%required = and i1 %p/policy/local, %p/policy/remote
+		%live = icmp eq i64 %p/link/handle, ~s/lanes[~i]/parent
+		%sent = and i1 %active/sent, &(xor i1 %active/reject, true)
+		%ready = and i1 %sent, &(icmp eq i64 %active/channel/length, 0)
+		; Skip unpublished, removed and non-grid peers.
+		&if and i1 &(and i1 %required, %p/policy/announce), &(and i1 %live, %ready) {
+			; The fixed-size source fits every idle wire buffer.
+			&if !@network.session.stage(~s/lanes[~i], %body, ~s/manager/now) { &ret(none) }
+			~count = add i64 ~count, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~count
+}
+
+; Consume exactly one outstanding token. A deferral retains the same
+; immutable network-owned bytes without extending the delivery deadline.
+define i1 @network.session.ack(&ref %NetworkSession ~s, i64 %token, %NetworkDecision %decision) {
+	&try icmp ne i64 %token, 0
+	&try icmp ule i8 %decision, &NetworkDecision::Reject
+	~i: i64 = 0
+	; Tokens are unique for the session, even across link replacements.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		; Only a complete message can have a nonzero token.
+		&if icmp eq i64 ~s/lanes[~i]/active/token, %token {
+			%p = ~s/manager/peers[~i]
+			&try and i1 %p/policy/local, %p/policy/remote
+			&try %p/policy/announce
+			&try icmp eq i64 ~s/lanes[~i]/parent, %p/link/handle
+			&try icmp ult i64 ~s/manager/now, ~s/lanes[~i]/active/expires
+			; Release or discard the message before the next receive.
+			&if icmp ne i8 %decision, &NetworkDecision::Defer {
+				~s/lanes[~i]/active/token = 0
+				~s/lanes[~i]/active/received = true
+				~s/lanes[~i]/active/expires = 0
+				~s/lanes[~i]/active/reject = icmp eq i8 %decision, &NetworkDecision::Reject
+			}
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Close one published or pending stream without retaining any borrowed views.
+define private i1 @network.session.close(&ref %Endpoint ~ep, i64 %handle) {
+	; A zero handle owns no provider slot.
+	&if icmp ne i64 %handle, 0 {
+		&try(success) @link.control(~ep, &NetOp::Close, %handle, 0)
+	}
+	&ret true
+}
+
+; Forget stream IDs only on a new connection. A grid change keeps the
+; existing high-water mark to reject late arrivals on the same connection.
+define private i1 @network.session.reconcile(&ref %NetworkLane ~lane, &const %ManagedPeer ~peer, &ref %Endpoint ~ep) {
+	; The manager already closed all child handles of the previous link.
+	&if icmp ne i64 ~lane/parent, ~peer/link/handle {
+		~lane/parent = ~peer/link/handle
+		~lane/persistent = zeroinitializer
+		~lane/active = zeroinitializer
+		~lane/candidate = zeroinitializer
+		~lane/opened = false
+	}
+	%required = and i1 ~peer/policy/local, ~peer/policy/remote
+	; Immediately stop UP 0 activity when adjacency expires.
+	&if !&(and i1 %required, ~peer/policy/announce) {
+		&try @network.session.close(~ep, ~lane/persistent/handle)
+		~lane/persistent/handle = 0
+		~lane/active = zeroinitializer
+		; Release even a pending accept when the grid obligation disappears.
+		&try @network.session.close(~ep, ~lane/candidate/handle)
+		~lane/candidate = zeroinitializer
+		~lane/opened = false
+	}
+	&ret true
+}
+
+; Poll a candidate independently of an existing UP stream. The receiver
+; waits for the kind before committing to a parser or reserving any body.
+define private i1 @network.session.candidate(&ref %NetworkLane ~lane, &ref %Endpoint ~ep, i64 %now, i1 %initiated,
+		&ref %NetworkEvent ~out) {
+	%id = ~lane/candidate/handle
+	; Only a link initiator can start the announcement stream.
+	&if icmp eq i64 %id, 0 {
+		; Once active, the opener must not create spurious replacements.
+		&if and i1 %initiated, &(icmp ne i64 ~lane/persistent/handle, 0) { &ret true }
+		%op = select i1 %initiated, i64 &NetOp::Open, i64 &NetOp::Incoming
+		%handle = &try(success) @link.control(~ep, %op, ~lane/parent, 0)
+		~lane/candidate = @channel.start(%handle, %initiated, 0)
+		~lane/expires = add i64 %now, 5000
+		~out/progress = true
+		&ret true
+	}
+	; Keep idle accepts open. Outgoing credit and an incomplete kind are bounded.
+	&if and i1 &(or i1 %initiated, ~lane/opened), &(icmp uge i64 %now, ~lane/expires) { &ret false }
+	; Wait for a stream ID before performing any data operation.
+	&if !~lane/opened {
+		; The provider consumes a failed establishment before returning failure.
+		&if %event = @link.stream(~ep, %id) {
+			; The same operation may span several pump turns.
+			&if icmp eq i64 %event/status, &NetStatus::Pending { &ret true }
+			~lane/id = %event/value
+			~lane/opened = true
+			~lane/expires = add i64 %now, 5000
+			~out/progress = true
+			; The acceptor reads the kind on a separate turn.
+			&if !%initiated { &ret true }
+		; Failed establishments no longer own a handle to close.
+		} &else {
+			~lane/candidate = zeroinitializer
+			&ret true
+		}
+	}
+	; The opener supplies the kind as part of the greeting.
+	&if !%initiated {
+		~limit: %FrameLimit = zeroinitializer
+		%step = &try(success) @channel.receive(~ep, ~lane/candidate, ~limit, zeroinitializer)
+		; Leave fragmented input untouched until a kind byte arrives.
+		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
+		&try icmp eq i8 %step, &ChannelStep::Kind
+		&try icmp eq i8 ~lane/candidate/kind, 0
+	}
+	%lost = &try(success) @stream.replace(~lane/persistent, ~lane/id, %id)
+	&try @network.session.close(~ep, %lost)
+	; Only the greatest admitted stream receives fresh framing and token state.
+	&if icmp ne i64 %lost, %id {
+		~lane/active = zeroinitializer
+		~lane/active/channel = ~lane/candidate
+		~lane/active/expires = add i64 %now, 5000
+	}
+	~lane/candidate = zeroinitializer
+	~lane/opened = false
+	~out/progress = true
+	&ret true
+}
+
+; Keep the exact partially written suffix through backpressure.
+define private i1 @network.session.write(&ref %NetworkLane ~lane, &ref %Endpoint ~ep, i64 %now, %Bytes %hello,
+		&ref %NetworkEvent ~out) {
+	; Stage exactly one handshake before any local announcement.
+	&if icmp eq i64 ~lane/active/channel/length, 0 {
+		; An idle stream has no write deadline.
+		&if ~lane/active/sent { &ret true }
+		&try @network.session.stage(~lane, %hello, %now)
+	}
+	&try icmp ult i64 %now, ~lane/active/sendBy
+	%wire = @slice.from<&const i8>(&addr(~lane/wire[0]), 16389)
+	%offset = ~lane/active/channel/offset
+	%step = &try(success) @channel.send(~ep, ~lane/active/channel, %wire)
+	; Backpressure must not cause another greeting to be staged.
+	&if icmp eq i8 %step, &ChannelStep::Pending {
+		~out/progress = or i1 ~out/progress, &(icmp ne i64 %offset, ~lane/active/channel/offset)
+		&ret true
+	}
+	&try icmp eq i8 %step, &ChannelStep::Message
+	~lane/active/sent = true
+	~out/progress = true
+	&ret true
+}
+
+; Validate frame and body structure before assigning a unique token.
+define private i1 @network.session.read(&ref %NetworkLane ~lane, &ref %Endpoint ~ep, i64 %now, &ref i64 ~serial,
+		&ref %NetworkEvent ~out) {
+	; The initial greeting, partial frames and deferred messages have deadlines.
+	&if icmp ne i64 ~lane/active/expires, 0 {
+		&try icmp ult i64 %now, ~lane/active/expires
+	}
+	%dst = @slice.from(&addr(~lane/input[0]), 16384)
+	; Never write into a deferred frame while its token is outstanding.
+	&if icmp eq i64 ~lane/active/token, 0 {
+		~limit = @network.session.quota()
+		%before = ~lane/active/channel/input
+		%step = &try(success) @channel.receive(~ep, ~lane/active/channel, ~limit, %dst)
+		; Start a deadline on the first prefix byte after an idle period.
+		&if and i1 &(icmp ne i64 ~lane/active/channel/input/used, 0), &(icmp eq i64 ~lane/active/expires, 0) {
+			~lane/active/expires = add i64 %now, 5000
+		}
+		; Prefix and body may arrive over independent reads.
+		&if icmp eq i8 %step, &ChannelStep::Pending {
+			%prefix = icmp ne i64 %before/used, ~lane/active/channel/input/used
+			%bodyProgress = icmp ne i64 %before/copied, ~lane/active/channel/input/copied
+			~out/progress = or i1 ~out/progress, &(or i1 %prefix, %bodyProgress)
+			&ret true
+		}
+		~out/progress = true
+		; Frame completion clears the input counters, so retain the charged size.
+		&if icmp eq i8 %step, &ChannelStep::Size {
+			~lane/active/size = ~lane/active/channel/input/size
+			&ret true
+		}
+		&try icmp eq i8 %step, &ChannelStep::Message
+		%body = @slice.from<&const i8>(%dst/data, ~lane/active/size)
+		; The first message from each direction is a bounded leaf snapshot.
+		&if !~lane/active/received {
+			&try(success) @up0.handshake(%body, 454)
+		; Every later message carries a complete header and finality hint.
+		} &else {
+			&try(success) @up0.read(@config.tiny(), %body)
+		}
+		&try icmp ne i64 ~serial, 18446744073709551615
+		~serial = add i64 ~serial, 1
+		~lane/active/token = ~serial
+		~lane/active/expires = add i64 %now, 5000
+	}
+	~out/token = ~lane/active/token
+	~out/hello = xor i1 ~lane/active/received, true
+	~out/body = @slice.from<&const i8>(%dst/data, ~lane/active/size)
+	&ret true
+}
+
+; Take one stream turn. A malformed message retires only that stream.
+define private i1 @network.session.turn(&ref %NetworkLane ~lane, &const %ManagedPeer ~peer, &ref %Endpoint ~ep,
+		i64 %now, %Bytes %hello, i64 %phase, &ref i64 ~serial, &ref %NetworkEvent ~out) {
+	&try @network.session.reconcile(~lane, ~peer, ~ep)
+	; A disconnected parent owns no provider streams.
+	&if icmp eq i64 ~lane/parent, 0 { &ret true }
+	; Stop all peer traffic immediately on removal from the validator union.
+	&if !&(and i1 ~peer/policy/local, ~peer/policy/remote) { &ret true }
+	; Only grid neighbours have an UP 0 obligation.
+	&if !~peer/policy/announce { &ret true }
+	; Spend separate turns on establishment, send and receive.
+	&if icmp eq i64 %phase, 0 {
+		; Retire an invalid kind or timed-out establishment independently.
+		&if !@network.session.candidate(~lane, ~ep, %now, ~peer/link/initiated, ~out) {
+			&try @network.session.close(~ep, ~lane/candidate/handle)
+			~lane/candidate = zeroinitializer
+			~lane/opened = false
+			~out/progress = true
+		}
+		&ret true
+	}
+	%id = ~lane/persistent/handle
+	; No data operations before successful stream selection.
+	&if icmp eq i64 %id, 0 { &ret true }
+	; Explicit rejection discards both directions before any new reads.
+	&if !~lane/active/reject {
+		; Send and receive independently even during backpressure.
+		&if icmp eq i64 %phase, 1 {
+			; A failed send retires both halves of this stream.
+			&if @network.session.write(~lane, ~ep, %now, %hello, ~out) { &ret true }
+		; Read one fragment or redeliver the pending token.
+		} &else {
+			; Invalid frames and expired tokens cannot be redelivered.
+			&if @network.session.read(~lane, ~ep, %now, ~serial, ~out) { &ret true }
+		}
+	}
+	&try @network.session.close(~ep, %id)
+	&try @stream.retire(~lane/persistent, %id)
+	~lane/active = zeroinitializer
+	~out/progress = true
+	&ret true
+}
+
+; Alternate link work and stream work even when every caller budget is one.
+; Event views borrow the session until the next mutation. No callback occurs.
+define ?%NetworkEvent @network.session.step(&ref %NetworkSession ~s, &ref %Endpoint ~ep, i64 %now, i32 %slot, i64 %budget) {
+	; The node must snapshot its local greeting before joining the grid.
+	&if icmp eq i64 ~s/hello/size, 0 { &ret(none) }
+	; Validate the clock even on a stream-only turn.
+	%clock = &try @manager.step(~s/manager, ~ep, %now, 0)
+	~out: %NetworkEvent = zeroinitializer
+	~out/deadline = %clock/deadline
+	%hello = @slice.from<&const i8>(&addr(~s/hello/bytes[0]), ~s/hello/size)
+	%round = mul i64 ~s/manager/count, 3
+	%both = mul i64 %round, 2
+	%limit = call i64 @llvm.umin.i64(i64 %budget, i64 %both)
+	~n: i64 = 0
+	; Preserve rotation when delivering a message partway through a round.
+	&while icmp ult i64 ~n, %limit {
+		~s/turn = xor i1 ~s/turn, true
+		; A parent change invalidates every child before another delivery.
+		&if ~s/turn {
+			%change = &try @manager.step(~s/manager, ~ep, %now, 1)
+			~out/progress = or i1 ~out/progress, %change/progress
+		; Poll one peer and phase without borrowing any node state.
+		} &else {
+			%i = urem i64 ~s/cursor, ~s/manager/count
+			%phase = udiv i64 ~s/cursor, ~s/manager/count
+			~s/cursor = urem i64 &(add i64 ~s/cursor, 1), %round
+			; A failed close indicates an inconsistent provider owner.
+			&if !@network.session.turn(~s/lanes[%i], ~s/manager/peers[%i], ~ep, %now, %hello, %phase, ~s/serial, ~out) {
+				&ret(none)
+			}
+			; Return one complete event, including a retained deferral.
+			&if icmp ne i64 ~out/token, 0 {
+				~out/peer = @slice.from<&const i8>(&addr(~s/manager/peers[%i]/key[0]), 32)
+				~out/deadline = %now
+				&ret ~out
+			}
+		}
+		~n = add i64 ~n, 1
+	}
+	; Idle callers can wait until the manager's bounded pump deadline.
+	&if ~out/progress { ~out/deadline = %now }
+	&ret ~out
+}
