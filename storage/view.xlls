@@ -1,0 +1,96 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Caller pins sorted entries and their values unchanged through release.
+&import <lib:slice> { %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+
+%ViewRange = &struct { first: i64, past: i64 }
+%View = &struct { hash: %Identity, root: %Identity, entries: %Slice(&const %Entry), live: i1 }
+
+; The caller supplies the accepted signed header hash and its posterior
+; root. Check the borrowed map and order before replacing the output.
+define i1 @view.open(&const %Identity ~hash, &const %Identity ~expected,
+		%Slice(&const %Entry) %entries, %Slice(i64) %order, &ref %View ~out) {
+	~root: %Identity
+	&try @trie.root(%entries, %order, ~root)
+	%actual = @slice.from<&const i8>(&addr(~root[0]), 32)
+	&try @str.equal(%actual, &(@slice.from<&const i8>(&addr(~expected[0]), 32)))
+	~i: i64 = 0
+	; A sorted unique input has the identity trie permutation.
+	&while icmp ult i64 ~i, %entries/len {
+		&try icmp eq i64 %order/data[~i], ~i
+		~i = add i64 ~i, 1
+	}
+	~out/hash = ~hash
+	~out/root = ~root
+	~out/entries = %entries
+	~out/live = true
+	&ret true
+}
+
+; All ranges and aliases expire together. The caller owns the backing map.
+define void @view.release(&ref %View ~view) {
+	~view = zeroinitializer
+	&ret
+}
+
+; Unsigned lexicographic order matches the trie's MSB-first partitions.
+define i1 @view.less(&const %Key ~a, &const %Key ~b) {
+	~i: i64 = 0
+	; A shared prefix may span all 248 bits.
+	&while icmp ult i64 ~i, 31 {
+		; Stop on the first different octet.
+		&if icmp ne i8 ~a[~i], ~b[~i] { &ret icmp ult i8 ~a[~i], ~b[~i] }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Find the first key >= the bound, or strictly greater for an upper bound.
+define private i64 @view.seek(%Slice(&const %Entry) %rows, &const %Key ~key, i1 %upper) {
+	~lo: i64 = 0
+	~hi: i64 = %rows/len
+	; Keep the insertion point in [lo, hi].
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		~advance: i1
+		; Reverse comparison to include equality only for the upper search.
+		&if %upper {
+			~advance = xor i1 &(@view.less(~key, %rows/data[%mid]/key)), true
+		} &else {
+			~advance = @view.less(%rows/data[%mid]/key, ~key)
+		}
+		; Exclude the midpoint when it precedes the insertion point.
+		&if ~advance {
+			~lo = add i64 %mid, 1
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret ~lo
+}
+
+; Inclusive endpoints. Equal bounds give zero or one entry, preserving
+; present empty values. Only invalid bounds or an expired view fail.
+define ?%ViewRange @view.range(&const %View ~view, &const %Key ~lo, &const %Key ~hi) {
+	; Reject released views before touching the backing storage.
+	&if !~view/live { &ret(none) }
+	; Reject a reversed interval even for an empty map.
+	&if @view.less(~hi, ~lo) { &ret(none) }
+	~span: %ViewRange
+	~span/first = @view.seek(~view/entries, ~lo, false)
+	~span/past = @view.seek(~view/entries, ~hi, true)
+	&ret ~span
+}
+
+; Copy the key and borrow the value through release of this view.
+define ?%Entry @view.at(&const %View ~view, i64 %index) {
+	; Never dereference a released map.
+	&if !~view/live { &ret(none) }
+	; A range's past index is excluded even when it equals the map end.
+	&if icmp uge i64 %index, ~view/entries/len { &ret(none) }
+	&ret ~view/entries/data[%index]
+}
