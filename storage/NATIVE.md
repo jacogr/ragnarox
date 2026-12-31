@@ -103,3 +103,23 @@ report commit through final barrier, cold process reopen through verified
 index reconstruction, already-pinned reads, allocated and retained cell
 and owned value bytes, peak memory and actual file and process writes.
 Compare against SQLite with the same transactions and durability scope.
+
+## Experimental RXT1 header
+
+The fixed 213 bytes contain the following fields in order. All digests
+use BLAKE2b-256. The profile digest and expected instance identity come
+from the caller. The codec checks framing and integrity. Mutation validity
+and filesystem ordering require the higher layers described above.
+
+| Offset | Field | Bytes |
+| ---: | --- | ---: |
+| 0 | ASCII RXT1 | 4 |
+| 4 | Instance | 32 |
+| 36 | Genesis | 32 |
+| 68 | Profile digest | 32 |
+| 100 | Full (0) or light (1) | 1 |
+| 101 | Generation | 8 |
+| 109 | Exclusive log end | 8 |
+| 117 | Previous header checksum | 32 |
+| 149 | Payload digest | 32 |
+| 181 | Header checksum over bytes 0 through 180 | 32 |

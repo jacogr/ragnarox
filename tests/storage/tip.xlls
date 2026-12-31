@@ -1,0 +1,65 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.next, @tip.bytes, @tip.end, @tip.generation, @tip.verify }
+
+&test "replay binds the exact committed prefix and rejects stale or conflicting history" {
+	~id: %StoreID = zeroinitializer
+	~id/instance[0] = 1
+	~id/genesis[1] = 2
+	~id/profile[2] = 3
+	~initial: %Tip
+	~a: %Tip
+	~b: %Tip
+	~other: %Tip
+	~out: %Tip
+	&try @tip.initial(~id, ~initial)
+	&try @tip.verify(~id, ~initial, &(@tip.bytes(~initial)), zeroinitializer, ~out)
+	&try !@tip.next(~id, ~initial, zeroinitializer, ~a)
+	&try @tip.next(~id, ~initial, &s"a", ~a)
+	&try @tip.next(~id, ~a, &s"bb", ~b)
+	&try @tip.next(~id, ~initial, &s"c", ~other)
+	~log: [430 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~log[0]), 430))
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~a)))
+	&try @writer.byte(~w, 97)
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~b)))
+	&try @bytes.write.fixed(~w, 2, &s"bb")
+	&try @writer.byte(~w, 99)
+	%bytes = @slice.from<&const i8>(&addr(~log[0]), 430)
+	%tip = @tip.bytes(~b)
+	&try @tip.verify(~id, ~initial, &(@tip.bytes(~a)), %bytes, ~out)
+	&try icmp eq i64 &(@tip.end(~out)), 214
+	&try @tip.verify(~id, ~a, %tip, %bytes, ~out)
+	&try icmp eq i64 &(@tip.end(~out)), 429
+	&try icmp eq i64 &(@tip.generation(~out)), 2
+	&try !@tip.verify(~id, ~other, %tip, %bytes, ~out)
+	&try !@tip.verify(~id, ~b, &(@tip.bytes(~a)), %bytes, ~out)
+	&try !@tip.verify(~id, ~a, zeroinitializer, %bytes, ~out)
+	&try !@tip.verify(~id, ~a, %bytes, %bytes, ~out)
+	~i: i64 = 0
+	; Every committed byte is required and protected against single-bit damage.
+	&while icmp ult i64 ~i, 429 {
+		%short = @slice.from<&const i8>(&addr(~log[0]), ~i)
+		&try !@tip.verify(~id, ~initial, %tip, %short, ~out)
+		~log[~i] = xor i8 ~log[~i], 1
+		&try !@tip.verify(~id, ~initial, %tip, %bytes, ~out)
+		~log[~i] = xor i8 ~log[~i], 1
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; A matching log cannot rescue a damaged tip.
+	&while icmp ult i64 ~i, 213 {
+		~b[~i] = xor i8 ~b[~i], 128
+		&try !@tip.verify(~id, ~initial, %tip, %bytes, ~out)
+		~b[~i] = xor i8 ~b[~i], 128
+		~i = add i64 ~i, 1
+	}
+	~id/light = true
+	&try @tip.initial(~id, ~other)
+	&try !@tip.verify(~id, ~other, %tip, %bytes, ~out)
+	&try icmp eq i64 &(@tip.end(~out)), 429
+}
