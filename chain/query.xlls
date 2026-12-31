@@ -1,0 +1,122 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Read between node commits. All published fields own their bytes.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:heads> { %Heads, @heads.match }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read }
+&import <rx-storage:link> { %Link, @link.read, @link.fetch, @link.decode }
+
+%QueryStatus = &enum i8 { Unavailable, Busy, Invalid, Stale, Unknown, Ready }
+%QueryBlock = &struct { hash: [32 x i8], root: [32 x i8], parent: [32 x i8], slot: i32 }
+%QueryPage = &struct {
+	genesis: [32 x i8], revision: i64, eligible: i1, best: %QueryBlock, finalized: %QueryBlock,
+	count: i64, blocks: [16 x %QueryBlock], more: i1
+}
+
+; Each link has passed the fixed-width identity and signed-header checks.
+define private void @query.copy(%Link %link, &ref %QueryBlock ~out) {
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out/hash[0]), ptr %link/target/hash/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out/root[0]), ptr %link/target/root/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out/parent[0]), ptr %link/parent/data, i64 32, i1 false)
+	~out/slot = %link/slot
+	&ret
+}
+
+; Fetch by hash so the work bound is independent of insertion order.
+define private i1 @query.walk(%Config %cfg, &const %Store ~s, %Catalog %catalog, %Bytes %hash,
+		i64 %depth, &ref %QueryPage ~page, &ref %QueryStatus ~status) {
+	~buf: [4096 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 4096)
+	~next = %hash
+	~prior: [32 x i8]
+	; Copy the parent and prior commitment before reusing the row buffer.
+	&while icmp ult i64 ~page/count, %depth {
+		%row = &try(success) @link.fetch(~s, ~next, %dst)
+		; An absent requested target is unknown. A missing required ancestor
+		; leaves the page unverifiable, even if a prefix was available.
+		&if !%row/found {
+			&try icmp eq i64 ~page/count, 0
+			~status = &QueryStatus::Unknown
+			&ret true
+		}
+		&try icmp ult i64 ~page/count, %catalog/count
+		%link = &try(success) @link.decode(%cfg, ~next, %row/value)
+		; Bind every edge to the child's prior root and decreasing slot.
+		&if icmp ne i64 ~page/count, 0 {
+			%child = sub i64 ~page/count, 1
+			&try icmp ult i32 %link/slot, ~page/blocks[%child]/slot
+			&try @str.equal(%link/target/root, &(@slice.from<&const i8>(&addr(~prior[0]), 32)))
+		}
+		%i = ~page/count
+		@query.copy(%link, ~page/blocks[%i])
+		~page/count = add i64 %i, 1
+		; Genesis alone terminates a complete ancestry page.
+		&if @str.equal(~next, %catalog/genesis) { &ret true }
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~prior[0]), ptr %link/prior/data, i64 32, i1 false)
+		~next = @slice.from<&const i8>(&addr(~page/blocks[%i]/parent[0]), 32)
+	}
+	~page/more = true
+	&ret true
+}
+
+; Resolve both roles and any requested branch in the same store transaction.
+define private i1 @query.collect(%Config %cfg, &const %Store ~s, %Bytes %genesis, &const %Heads ~pin,
+		%Bytes %hash, i64 %depth, &ref %QueryPage ~page, &ref %QueryStatus ~status) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	&try icmp ne i64 ~m/count, 0
+	&try @str.equal(~m/genesis, %genesis)
+	~best: [4096 x i8]
+	~final: [4096 x i8]
+	%b = &try(success) @link.read(%cfg, ~s, ~m/best, &(@slice.from(&addr(~best[0]), 4096)))
+	%f = &try(success) @link.read(%cfg, ~s, ~m/finalized, &(@slice.from(&addr(~final[0]), 4096)))
+	~live: %Heads
+	~live/best = %b/target
+	~live/finalized = %f/target
+	~live/eligible = ~m/eligible
+	~live/revision = ~m/revision
+	; A revision change matters even if both heads returned to their old hashes.
+	&if !@heads.match(~live, ~pin) {
+		~status = &QueryStatus::Stale
+		&ret true
+	}
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~page/genesis[0]), ptr ~m/genesis/data, i64 32, i1 false)
+	~page/revision = ~m/revision
+	~page/eligible = ~m/eligible
+	@query.copy(%b, ~page/best)
+	@query.copy(%f, ~page/finalized)
+	~status = &QueryStatus::Ready
+	; A heads request never implies a best-branch traversal.
+	&if icmp eq i64 %depth, 0 { &ret true }
+	&ret @query.walk(%cfg, ~s, ~m, %hash, %depth, ~page, ~status)
+}
+
+; Empty hash and depth zero select heads. Otherwise include the exact target
+; as the first of at most sixteen blocks. Only Ready publishes a page.
+define %QueryStatus @query.read(%Config %cfg, &const %Store ~s, %Bytes %genesis, &const %Heads ~pin,
+		%Bytes %hash, i64 %depth, &ref %QueryPage ~out) {
+	~out = zeroinitializer
+	; Check selector geometry before acquiring the caller's store session.
+	&if icmp ne i64 %genesis/len, 32 { &ret &QueryStatus::Invalid }
+	; The fixed page bounds reads even for adversarial unsigned depths.
+	&if icmp ugt i64 %depth, 16 { &ret &QueryStatus::Invalid }
+	%length = select i1 &(icmp eq i64 %depth, 0), i64 0, i64 32
+	; A missing target must never turn into an implicit head lookup.
+	&if icmp ne i64 %hash/len, %length { &ret &QueryStatus::Invalid }
+	; Leave an existing transaction untouched.
+	&if !@store.begin(~s, false) { &ret &QueryStatus::Busy }
+	~page: %QueryPage = zeroinitializer
+	~status: %QueryStatus = &QueryStatus::Unavailable
+	%ok = @query.collect(%cfg, ~s, %genesis, ~pin, %hash, %depth, ~page, ~status)
+	; Roll back malformed history and suppress results on failed completion.
+	&if !@store.finish(~s, %ok) { &ret &QueryStatus::Unavailable }
+	; Never expose partial ancestry or metadata from a stale revision.
+	&if icmp eq i8 ~status, &QueryStatus::Ready { ~out = ~page }
+	&ret ~status
+}

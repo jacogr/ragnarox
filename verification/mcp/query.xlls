@@ -1,0 +1,87 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Use the same signed-prefix fork fixture as storage recovery.
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:backend> { @store.begin, @store.finish }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage-tests:history> { %Fixture, @fixture.make }
+&import <rx-chain:query> { %QueryPage, @query.read, &QueryStatus::Ready, &QueryStatus::Busy,
+	&QueryStatus::Stale, &QueryStatus::Unknown, &QueryStatus::Unavailable, &QueryStatus::Invalid }
+
+; Advance the selected head while retaining a different locally observed sibling.
+define i1 @rx_query(ptr(&const i8) %file, i64 %length) {
+	%path = @slice.from<&const i8>(%file, %length)
+	%cfg = @config.tiny()
+	~db = &try(success) @sqlite.open(%path)
+	~raw: [1024 x i8]
+	~links: [1200 x i8]
+	~entry: %Entry
+	~order: i64
+	~space: %StoreSpace
+	~space/raw = @slice.from(&addr(~raw[0]), 1024)
+	~space/link = @slice.from(&addr(~links[0]), 1200)
+	~space/map/entries = @slice.from(&addr(~entry), 1)
+	~space/map/order = @slice.from(&addr(~order), 1)
+	~g: %Fixture
+	~a: %Fixture
+	~b: %Fixture
+	&try @fixture.make(~g, zeroinitializer, zeroinitializer, 0, &s"genesis", ~space)
+	%genesis = ~g/block/target/hash
+	&try @fixture.make(~a, %genesis, ~g/block/target/root, 1, &s"left", ~space)
+	&try @fixture.make(~b, %genesis, ~g/block/target/root, 2, &s"right", ~space)
+	&try @storage.import(%cfg, ~db, ~g/block, ~space)
+	&try @storage.import(%cfg, ~db, ~a/block, ~space)
+	&try @storage.import(%cfg, ~db, ~b/block, ~space)
+	~tmp: [1600 x i8]
+	~read: %HeadsSpace
+	~write: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[0]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~write/best = @slice.from(&addr(~tmp[800]), 400)
+	~write/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	~pin = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~out: %QueryPage
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, zeroinitializer, 0, ~out)), &QueryStatus::Ready
+	&try icmp eq i64 ~out/revision, 3
+	~choice = ~pin
+	~choice/eligible = true
+	~choice/best = ~b/block/target
+	&try @storage.select(%cfg, ~db, ~pin, ~choice, ~write)
+	%left = ~a/block/target/hash
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 1, ~out)), &QueryStatus::Stale
+	&try icmp eq i64 ~out/revision, 0
+	~pin = &try(success) @storage.heads(%cfg, ~db, ~read)
+	; Nested attempts must leave the caller's transaction intact.
+	&try @store.begin(~db, false)
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 1, ~out)), &QueryStatus::Busy
+	&try @store.finish(~db, true)
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %left, ~pin, %left, 1, ~out)), &QueryStatus::Unavailable
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 17, ~out)), &QueryStatus::Invalid
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, zeroinitializer, 1, ~out)), &QueryStatus::Invalid
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, ~a/block/target/root, 1, ~out)), &QueryStatus::Unknown
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 1, ~out)), &QueryStatus::Ready
+	&try ~out/more
+	&try icmp eq i64 ~out/count, 1
+	&try @sqlite.close(~db)
+	; Reopen the same chain, then inspect only owned output after shutdown.
+	~db = &try(success) @sqlite.open(%path)
+	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 16, ~out)), &QueryStatus::Ready
+	&try @sqlite.close(~db)
+	~tmp = zeroinitializer
+	&try !~out/more
+	&try icmp eq i64 ~out/count, 2
+	&try icmp eq i64 ~out/revision, 4
+	&try icmp eq i32 ~out/best/slot, 2
+	&try icmp eq i32 ~out/finalized/slot, 0
+	&try icmp eq i32 ~out/blocks[0]/slot, 1
+	&try @str.equal(@slice.from<&const i8>(&addr(~out/best/hash[0]), 32), ~b/block/target/hash)
+	&try @str.equal(@slice.from<&const i8>(&addr(~out/finalized/root[0]), 32), ~g/block/target/root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~out/blocks[0]/root[0]), 32), ~a/block/target/root)
+	&ret @str.equal(@slice.from<&const i8>(&addr(~out/blocks[1]/hash[0]), 32), %genesis)
+}
