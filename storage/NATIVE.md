@@ -335,3 +335,28 @@ log size. Both include native handles. Worker RSS additionally includes
 host objects, fixture checks, compiler bridge loading and snapshot
 scratch. Input preparation, allocation and independent result checks
 are outside native timers. Both modes use the same full-map writer.
+
+## Light singleton witnesses
+
+The trusted chain layer supplies an authenticated signed header and
+independently accepted posterior commitment. `@witness.header` requires
+a light identity, complete header framing and matching signed hash.
+The header's own state field describes the parent. Never treat a peer
+response as an authority for the posterior. `@witness.point` applies
+the existing CE 129 verifier to an inclusive singleton interval. It
+distinguishes a present empty value from an authenticated gap. Invalid
+or incomplete evidence fails verification. Only missing local coverage
+can be reported as unknown. Values borrow the verified response body.
+
+## Light cache persistence
+
+`@light.open` requires a light instance and a trusted generation floor.
+The same native recovery code rejects a full-mode tip. Keep the handle
+at a stable address with its own buffers and exclusive files. A checked
+point put binds the signed header to its accepted posterior and stores
+the exact witness under hash, root and key in one transaction. Duplicate
+header bindings must agree. On lookup, check the header and proof again
+using disjoint scratch. Missing or evicted evidence returns unknown.
+Eviction appends a marker and does not erase the header, affect another
+key or reclaim old bytes. Run `python3 -B verification/storage/light.py
+--level 3` and repeat at level 0 to check real reopen and mode isolation.
