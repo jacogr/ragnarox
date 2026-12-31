@@ -1,0 +1,109 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Produce signed statements for the Tiny public loopback branch.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-stf:services> { @services.init }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-chain:selection> { %ChainAudit }
+&import <rx-audit:initial> { @audit.challenge }
+&import <rx-audit:first> { @announce.first }
+&import <rx-audit:announce> { %AnnouncementBuffer, @announce.message }
+&import <rx-audit:evaluation> { %AuditEvidence, %AuditHistory, %EvaluationSpace, @audit.evaluate }
+&import <rx-audit:judgment> { @judgment.request, @judgment.accept }
+&import <rx-audit:status> { @audit.status }
+&import <rx-network:announcement> { %AuditPacket, @rxaa.write }
+&import <rx-network:judgment> { @ce145.write }
+&import <fixture:observations> { %Observed, @fixture.observed }
+&import <fixture:reportbranch> { %Buffers, @fixture.work.space }
+
+; Recheck retained signed observations for chain selection.
+define i1 @rx_status(ptr(&const %Bytes) %args, i64 %count, ptr(i8) %out) {
+	~space: %Observed
+	~audit: %ChainAudit
+	&try @fixture.observed(@slice.from<&const %Bytes>(%args, %count), ~space, ~audit)
+	%status = &try(success) @audit.status(~audit/view, ~audit/local)
+	%out[0] = zext i1 %status/audited to i8
+	&ret true
+}
+
+; Ask the public fixture prover for the challenge, then sign the exact
+; reconstructed statement. Only the final phase emits a local CE 240 body.
+define i1 @rx_claim(ptr(&const %Bytes) %args, i64 %count, ptr(i8) %out) {
+	~space: %Observed
+	~audit: %ChainAudit
+	&try @fixture.observed(@slice.from<&const %Bytes>(%args, %count), ~space, ~audit)
+	%who = ~audit/local/validator
+	%proof = %args[%count]
+	~w = @writer.from(@slice.from(%out, 202))
+	; Derive the entropy from the authenticated seal before any draw.
+	&if icmp eq i64 %proof/len, 0 {
+		~data: [41 x i8]
+		%input = &try(success) @audit.challenge(~audit/view/block, %who, ~data)
+		&ret @bytes.write.fixed(~w, 41, %input/context)
+	}
+	~claim = &try(success) @announce.first(~audit/view/block, 18, %who, %proof)
+	&try ~claim/cores/has[1]
+	%sig = %args[&(add i64 %count, 1)]
+	; One available report yields a fixed 79-byte signed message.
+	&if icmp eq i64 %sig/len, 0 {
+		~msg: %AnnouncementBuffer
+		%statement = &try(success) @announce.message(~audit/view/block, ~claim, ~msg)
+		&ret @bytes.write.fixed(~w, 79, %statement/message)
+	}
+	~packet: %AuditPacket = zeroinitializer
+	~packet/validator = %who
+	~packet/initial = %proof
+	~packet/signature = %sig
+	&try(success) @rxaa.write(~audit/view, 18, ~packet, &(@slice.from(%out, 202)))
+	&ret true
+}
+
+; Only a conclusive positive re-execution can produce a fixture judgment.
+; The direct input may also be the authenticated CE 138 reconstruction.
+define i1 @rx_judge(ptr(&const %Bytes) %args, i64 %count, ptr(i8) %out) {
+	~space: %Observed
+	~audit: %ChainAudit
+	&try @fixture.observed(@slice.from<&const %Bytes>(%args, %count), ~space, ~audit)
+	%who = ~audit/local/validator
+	~records: [3 x %StateEntry]
+	~i: i64 = 0
+	; Borrow only the three service records from the restored slot-one map.
+	&while icmp ult i64 ~i, 3 {
+		%at = add i64 %count, &(mul i64 ~i, 2)
+		%key = %args[%at]
+		&try icmp eq i64 %key/len, 31
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~records[~i]/key[0]), ptr %key/data, i64 31, i1 false)
+		~records[~i]/value = %args[&(add i64 %at, 1)]
+		~i = add i64 ~i, 1
+	}
+	~history: %AuditHistory
+	~history/anchor/header/bytes = %args[&(add i64 %count, 6)]
+	~history/anchor/state/bytes = %args[&(add i64 %count, 7)]
+	~history/anchor/slot/value = 1
+	~history/services = @services.init(@slice.from<&const %StateEntry>(&addr(~records[0]), 3), zeroinitializer, zeroinitializer)
+	~history/complete = true
+	~evidence: %AuditEvidence = zeroinitializer
+	~evidence/report = &try(success) @slice.sub(%args[7], 0, 431)
+	~evidence/direct = %args[&(add i64 %count, 8)]
+	~field: %ErasureField
+	@erasure.init(~field)
+	~b: %Buffers
+	~s: %EvaluationSpace = zeroinitializer
+	@fixture.work.space(~s/offline, ~b)
+	~result = @audit.evaluate(@config.tiny(), ~audit/view/block, 1, ~evidence, ~field, ~history, ~s)
+	~buf: [43 x i8]
+	%request = &try(success) @judgment.request(~audit/view, ~result, 1, %who, ~buf)
+	~w = @writer.from(@slice.from(%out, 103))
+	%sig = %args[&(add i64 %count, 9)]
+	; Inconclusive evidence never reaches the provider.
+	&if icmp eq i64 %sig/len, 0 { &ret @bytes.write.fixed(~w, 41, %request/message) }
+	%vote = &try(success) @judgment.accept(~audit/view, ~result, 1, %who, %sig)
+	&try %vote/valid
+	&ret @ce145.write(~w, ~audit/view/block, 0, %vote, zeroinitializer)
+}

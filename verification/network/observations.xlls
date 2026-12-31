@@ -1,0 +1,122 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Tiny slot three. Reopen audit state from accepted import facts and
+; independently verified additions for each chain-selection invocation.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:primitive> { %Hash, %TimeSlot }
+&import <rx-types:statework> { %Assignment, @state.assignments.read }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:report> { %WorkReport }
+&import <rx-stf:admission> { @admission.check }
+&import <rx-stf:assurancecheck> { @assurances.apply }
+&import <rx-stf:assurances> { %AssuranceOutcome }
+&import <rx-audit:initial> { %AuditInput, %AuditSpace, @audit.open }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:announce> { %Announcement }
+&import <rx-audit:vote> { %Vote }
+&import <rx-audit:view> { @observations.start, @observations.vote }
+&import <rx-chain:selection> { %ChainAudit }
+&import <rx-network:validator> { @network.validator }
+&import <rx-network:announcement> { @rxaa.accept }
+&import <rx-network:judgment> { %Publication, @ce145.read, @ce145.support, @ce145.verify }
+
+%Observed = &struct {
+	keys: [6 x %ValidatorKey], candidates: [2 x %Candidate],
+	claims: [6 x %Announcement], votes: [12 x %Vote]
+}
+
+; Fields 0..8 contain the slot-two hash, active roster, assignments,
+; state root, slot-three block, verified sealer, posterior eta3, original
+; guarantee and local key. Further fields are alternating kind and body.
+define i1 @fixture.observed(%Slice(&const %Bytes) %fields, &ref %Observed ~space, &ref %ChainAudit ~out) {
+	&try icmp uge i64 %fields/len, 9
+	&try icmp ule i64 %fields/len, 45
+	&try icmp eq i64 &(and i64 %fields/len, 1), 1
+	%cfg = @config.tiny()
+	~r: %Reader = @reader.from(%fields/data[1])
+	%keys = &try(success) @state.validators.read(~r, %cfg, @slice.from(&addr(~space/keys[0]), 6))
+	&try @reader.empty(~r)
+	&try icmp eq i64 %keys/len, 6
+	~prior: [2 x %Assignment]
+	~items: [1 x %WorkDigest]
+	~r = @reader.from(%fields/data[2])
+	%assigned = &try(success) @state.assignments.read(~r, %cfg, @slice.from(&addr(~prior[0]), 2),
+		@slice.from(&addr(~items[0]), 1))
+	&try @reader.empty(~r)
+	&try ~prior[1]/present
+	&try icmp eq i32 ~prior[1]/timestamp/value, 2
+	~parent: %Hash
+	~parent/bytes = %fields/data[0]
+	~state: %Hash
+	~state/bytes = %fields/data[3]
+	~from: %TimeSlot
+	~from/value = 2
+	~now: %TimeSlot
+	~now/value = 3
+	~rows: [6 x %Assurance]
+	~storage: %BlockSlots = zeroinitializer
+	~storage/assurances = @slice.from(&addr(~rows[0]), 6)
+	~scratch: [512 x i8]
+	%buf = @slice.from(&addr(~scratch[0]), 512)
+	%accepted = &try(success) @admission.check(%cfg, %fields/data[4], ~parent, ~state, ~from, ~now, ~storage, %buf)
+	~available: [1 x %WorkReport]
+	~released: [2 x %Assignment]
+	~resolved: %AssuranceOutcome
+	~resolved/assignments = @slice.from(&addr(~released[0]), 2)
+	~resolved/available = @slice.from(&addr(~available[0]), 1)
+	%release = &try(success) @assurances.apply(%cfg, ~now, ~parent, %keys, 6, %assigned,
+		%accepted/block/extrinsic/assurances, ~resolved)
+	&try icmp eq i64 %release/available/len, 1
+	&try !~released[1]/present
+	~opening: %AuditInput
+	~opening/header = %accepted/block/header
+	~opening/posterior = %keys
+	~opening/prior = %keys
+	~opening/sealer = %fields/data[5]
+	~opening/seed = %fields/data[6]
+	~opening/assignments = %assigned
+	~opening/available = %release/available
+	~openingSpace: %AuditSpace
+	~openingSpace/scratch = %buf
+	~openingSpace/slots = @slice.from(&addr(~space/candidates[0]), 2)
+	~block = &try(success) @audit.open(%cfg, ~opening, ~openingSpace)
+	%tail = &try(success) @ce145.support(%cfg, ~block, 1, %fields/data[7])
+	; Require the exact credential bytes from the prior state.
+	%original = &try(success) @slice.sub(%fields/data[2], 2, %fields/data[7]/len)
+	&try @str.equal(%original, %fields/data[7])
+	~out = zeroinitializer
+	~out/view = @observations.start(~block, &(@slice.from(&addr(~space/claims[0]), 6)), &(@slice.from(&addr(~space/votes[0]), 12)))
+	~out/local/header = @slice.from<&const i8>(&addr(~out/view/block/hash[0]), 32)
+	~out/local/now = 18
+	~out/local/validator = &try(success) @network.validator(%cfg, %keys, %fields/data[8])
+	~out/local/accumulated/has[1] = true
+	~i: i64 = 9
+	; No inferred local readiness. Use only a verified judgment quorum.
+	&while icmp ult i64 ~i, %fields/len {
+		%kind = %fields/data[~i]
+		&try icmp eq i64 %kind/len, 1
+		%body = %fields/data[&(add i64 ~i, 1)]
+		; Initial additions have no reason list.
+		&if icmp eq i8 %kind/data[0], 240 {
+			&try icmp eq i64 %body/len, 202
+			&try @rxaa.accept(~out/view, 18, %body, zeroinitializer, zeroinitializer)
+		; The fixed loopback workload sends one judgment per exchange.
+		} &else {
+			&try icmp eq i8 %kind/data[0], 145
+			~row: %Publication
+			%batch = &try(success) @ce145.read(%body, &(@slice.from(&addr(~row), 1)))
+			%vote = &try(success) @ce145.verify(~block, 0, 1, %tail, ~row)
+			&try @observations.vote(~out/view, %vote)
+		}
+		~i = add i64 ~i, 2
+	}
+	&ret true
+}

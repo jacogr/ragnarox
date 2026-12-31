@@ -7,6 +7,7 @@ import ctypes as c
 from pathlib import Path
 
 from reportbranch import HERE, ROOT, View, digest, ed25519, key, verify, views
+from auditing import Auditing, audit_library
 
 
 def application(directory: Path, level: str, n: int, index: int, db: Path):
@@ -28,6 +29,9 @@ def application(directory: Path, level: str, n: int, index: int, db: Path):
     lib.rx_collect.restype = c.c_bool
     lib.rx_recover.argtypes = lib.rx_collect.argtypes
     lib.rx_recover.restype = c.c_bool
+    lib.rx_direct.argtypes = [c.c_uint8, fields, c.c_void_p]
+    lib.rx_direct.restype = c.c_bool
+    lib.audit = audit_library(directory, level) if n == 6 else None
     return Application(lib, n, index, db)
 
 
@@ -42,6 +46,8 @@ class Application:
         self.lib, self.full, self.index = lib, n == 1023, index
         self.local = ed25519(1, b"", first=index)[0]
         self.author = ed25519(1, b"", first=3)[0]
+        self.audit = Auditing(lib.audit, index, self.local) if lib.audit else None
+        self.direct = None
         self.file = bytes(db.resolve()) + bytes(1)
         self.head = self.assignment = ()
         self.bundle = b""
@@ -59,6 +65,9 @@ class Application:
         # The controller must supply the exact accepted wire for this snapshot.
         if not wire.startswith(header):
             raise ValueError("wire does not match the imported head")
+        # Reconstruct the local audit opening only for the Tiny workload.
+        if self.audit:
+            self.audit.imported(engine, wire)
         slot = int.from_bytes(header[96:100], "little")
         link = digest(header)
         # Repeated notifications of the same head preserve admitted messages.
@@ -68,12 +77,14 @@ class Application:
         self.head = ()
         # Only the slot-two branch in this fixture carries the assignment.
         if slot == 2:
+            self.direct = None
             self.shards.clear()
             self.recovered = None
             self.head = (link, engine.state[key(8)], engine.state[key(10)])
             self.assignment = self.head
         # A reorganization outside this branch retires the serving view.
         elif not (slot == 3 and self.assignment and self.assignment[0] == header[:32]):
+            self.direct = None
             self.shards.clear()
             self.recovered = None
             self.assignment = ()
@@ -108,8 +119,41 @@ class Application:
             raise ValueError("assurance no longer valid")
         return out.raw[:139 if self.full else 97]
 
+    def observations(self):
+        """Pass the exact snapshot fields to the native chain selector."""
+        return self.audit.fields() if self.audit else ()
+
+    @property
+    def audited(self):
+        """Expose the current positive quorum result for the report branch."""
+        return bool(self.audit and self.audit.audited)
+
+    def _direct(self, action, peer, *messages):
+        """Bind a CE 147 exchange to the signer and imported assignment."""
+        # Direct audit requests require a live availability event.
+        if not self.assignment or not self.observations():
+            return None
+        out = c.create_string_buffer(32)
+        args = views(*self.assignment, self.local, peer, *messages)
+        # Both endpoints check the root and complete package before use.
+        if not self.lib.rx_direct(action, args, out):
+            return None
+        return out.raw if action == 0 else messages[-1]
+
     def request(self, kind, peer):
         """Prepare exact request bodies before the dispatcher adds framing."""
+        # The local profile separates initial additions from standard judgments.
+        if kind == 240 and self.audit:
+            return (self.audit.claim(),)
+        # No signed judgment is generated for a missing bundle.
+        if kind == 145 and self.audit:
+            return (self.audit.judgment(self.recovered or self.direct),)
+        # Request the exact committed bundle from an original guarantor.
+        if kind == 147:
+            root = self._direct(0, peer)
+            # Refuse a peer outside the accepted guarantee.
+            if root:
+                return (root,)
         # Assurances flow to the scheduled author.
         if kind == 141 and peer == self.author:
             return (self._issue(),)
@@ -144,10 +188,17 @@ class Application:
 
     def handle(self, kind, peer, bodies):
         """Admit only complete requests after FIN, returning None on rejection."""
-        # All three supported streams carry exactly one request message.
+        # All supported streams carry exactly one request message.
         if len(bodies) != 1:
             return None
         body, = bodies
+        # The connection authenticates the forwarder. The body identifies the signer.
+        if kind in (145, 240) and self.audit:
+            return () if self.audit.accept(kind, body) else None
+        # A local bundle must match the requested historical erasure root.
+        if kind == 147:
+            data = self._direct(1, peer, body, self.bundle)
+            return (data,) if data else None
         # A complete assurance has no reply body.
         if kind == 141:
             # Keep the first accepted body across conflicting deliveries.
@@ -195,4 +246,12 @@ class Application:
             if len(self.shards) == (342 if self.full else 3):
                 self.recovered = out.raw
             return True
-        return kind == 141 and peer == self.author and not replies
+        # A successful direct fetch still requires complete historical execution.
+        if kind == 147 and len(replies) == 1:
+            bundle = self._direct(2, peer, *request, *replies)
+            # Reject the entire result without replacing earlier evidence.
+            if not bundle:
+                return False
+            self.direct = bytes(bundle)
+            return True
+        return (kind in (145, 240) or (kind == 141 and peer == self.author)) and not replies
