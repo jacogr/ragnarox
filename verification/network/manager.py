@@ -97,6 +97,7 @@ class Node:
         # Grid changes reuse a handle while replacement changes its identity.
         if new:
             self.links[key] = (new, initiated, announce)
+        # A loss without replacement removes the old generation from the public table.
         else:
             del self.links[key]
         return progress
