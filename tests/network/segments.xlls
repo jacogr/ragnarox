@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.sub, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment }
+&import <rx-work:proofs> { %SegmentEvidence }
+&import <rx-network:segments> { @ce148.keys, @ce148.request, @ce148.reply, @ce148.read }
+
+; Independent hashlib BLAKE2b-256 leaves for two segments with first
+; byte zero or one and all remaining bytes zero. The first is also a root.
+&test "CE 148 preserves repetitions across roots and rejects partial or altered evidence" {
+	~keys: [3 x %SegmentKey] = zeroinitializer
+	~keys[0]/root/bytes = &s"\1C\FF\DE\46\6A\0A\2E\55\C5\EB\12\25\C9\56\DF\56\6D\F4\7B\1E\89\FA\A6\E0\AF\EF\E9\1A\8E\18\8F\33"
+	~keys[0]/index = 1
+	~keys[1] = ~keys[0]
+	~keys[2]/root/bytes = &s"\6A\14\FC\52\0E\43\0C\55\DE\98\31\61\52\0C\AF\8A\9C\57\95\7B\D3\A9\3A\CB\BC\CA\2D\03\A8\5E\42\BD"
+	%want = @slice.from<&const %SegmentKey>(&addr(~keys[0]), 3)
+	~request: [72 x i8]
+	%query = &try(success) @ce148.request(%want, &(@slice.from(&addr(~request[0]), 72)))
+	&try icmp eq i64 %query/len, 72
+	; Independent layout with two repeated LE16 indices and a singleton group.
+	&try @str.equal(&(&try @slice.sub(%query, 0, 32)), ~keys[0]/root/bytes)
+	&try @str.equal(&(&try @slice.sub(%query, 32, 5)), &s"\02\01\00\01\00")
+	&try @str.equal(&(&try @slice.sub(%query, 37, 32)), ~keys[2]/root/bytes)
+	&try @str.equal(&(&try @slice.sub(%query, 69, 3)), &s"\01\00\00")
+	~received: [3 x %SegmentKey]
+	%slots = @slice.from(&addr(~received[0]), 3)
+	~request[32] = 0
+	&try(none) @ce148.keys(%query, %slots)
+	~request[32] = 2
+	~request[34] = 12
+	&try(none) @ce148.keys(%query, %slots)
+	~request[34] = 0
+	&try(none) @ce148.keys(%query, &(@slice.from(&addr(~received[0]), 2)))
+	%asked = &try(success) @ce148.keys(%query, %slots)
+	&try icmp eq i64 %asked/len, 3
+	~a: [4104 x i8] = zeroinitializer
+	~b: [4104 x i8] = zeroinitializer
+	~b[0] = 1
+	~rows: [3 x %SegmentEvidence] = zeroinitializer
+	~rows[0]/data = @slice.from<&const i8>(&addr(~b[0]), 4104)
+	~rows[0]/path = &s"\6A\14\FC\52\0E\43\0C\55\DE\98\31\61\52\0C\AF\8A\9C\57\95\7B\D3\A9\3A\CB\BC\CA\2D\03\A8\5E\42\BD"
+	~rows[1] = ~rows[0]
+	~rows[2]/data = @slice.from<&const i8>(&addr(~a[0]), 4104)
+	%source = @slice.from<&const %SegmentEvidence>(&addr(~rows[0]), 3)
+	~checked: [3 x %VerifiedSegment]
+	%out = @slice.from(&addr(~checked[0]), 3)
+	~buf: [12312 x i8]
+	~proof: [68 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~buf[0]), 12312)
+	%paths = @slice.from(&addr(~proof[0]), 68)
+	; Neither a partial path buffer nor an altered local proof can produce a reply.
+	&try(none) @ce148.reply(%asked, %source, %out, %dst, &(@slice.from(&addr(~proof[0]), 66)))
+	~b[0] = 2
+	&try(none) @ce148.reply(%asked, %source, %out, %dst, %paths)
+	~b[0] = 1
+	~reply = &try(success) @ce148.reply(%asked, %source, %out, %dst, %paths)
+	&try icmp eq i64 ~reply/paths/len, 67
+	; Each depth is encoded separately, including zero for the final leaf.
+	&try icmp eq i8 ~proof[0], 1
+	&try icmp eq i8 ~proof[33], 1
+	&try icmp eq i8 ~proof[66], 0
+	&try @str.equal(&(&try @slice.sub(~reply/paths, 1, 32)), ~rows[0]/path)
+	&try @str.equal(&(&try @slice.sub(~reply/paths, 34, 32)), ~rows[1]/path)
+	~evidence: [3 x %SegmentEvidence]
+	%space = @slice.from(&addr(~evidence[0]), 3)
+	%valid = &try(success) @ce148.read(%want, ~reply, %space, %out)
+	&try @str.equal(%valid/data[1]/data, ~rows[0]/data)
+	&try @str.equal(%valid/data[2]/data, ~rows[2]/data)
+	~reply/paths/len = 68
+	&try(none) @ce148.read(%want, ~reply, %space, %out)
+	~reply/paths/len = 67
+	~proof[1] = xor i8 ~proof[1], 1
+	&try(none) @ce148.read(%want, ~reply, %space, %out)
+	~proof[1] = xor i8 ~proof[1], 1
+	~buf[4104] = 0
+	&try(none) @ce148.read(%want, ~reply, %space, %out)
+	~buf[4104] = 1
+	~reply/data/len = 8208
+	&try(none) @ce148.read(%want, ~reply, %space, %out)
+}
+
+&test "CE 148 group counts are natural numbers capped across the entire stream" {
+	~root: [32 x i8] = zeroinitializer
+	~keys: [3073 x %SegmentKey]
+	~i: i64 = 0
+	; Repeat the last permitted segment in a single multi-byte group.
+	&while icmp ult i64 ~i, 3073 {
+		~keys[~i]/root/bytes = @slice.from<&const i8>(&addr(~root[0]), 32)
+		~keys[~i]/index = 3071
+		~i = add i64 ~i, 1
+	}
+	~buf: [6213 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~buf[0]), 6213)
+	%want = @slice.from<&const %SegmentKey>(&addr(~keys[0]), 3072)
+	&try(none) @ce148.request(&(@slice.from<&const %SegmentKey>(&addr(~keys[0]), 3073)), %dst)
+	&try(none) @ce148.request(%want, &(@slice.from(&addr(~buf[0]), 6177)))
+	%body = &try @ce148.request(%want, %dst)
+	&try icmp eq i64 %body/len, 6178
+	&try @str.equal(&(&try @slice.sub(%body, 32, 4)), &s"\8C\00\FF\0B")
+	%slots = @slice.from(&addr(~keys[0]), 3073)
+	%all = &try @ce148.keys(%body, %slots)
+	&try icmp eq i64 %all/len, 3072
+	; A second nonempty group crosses the total even with spare output storage.
+	~buf[6210] = 1
+	&try(none) @ce148.keys(&(@slice.from<&const i8>(&addr(~buf[0]), 6213)), %slots)
+}

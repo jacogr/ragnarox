@@ -137,6 +137,21 @@ columns use a zero root. Keep the three messages, accepted target,
 returned column. Discard all scratch after failure. Verify completion
 of both stream directions before [attaching custody](../storage/README.md#archival-availability).
 
+## CE 148 direct segment requests
+
+Use the [direct segment protocol](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L653-L675).
+Give `@ce148.request` the ordered import keys. Adjacent occurrences
+of one segments root share a counted group. There is no outer count.
+`@ce148.keys` accepts up to 3,072 occurrences in total and borrows
+roots from the body. Keep each occurrence, including repeats.
+
+The two reply bodies contain the segments in order and one counted
+proof per segment. `@ce148.reply` verifies local evidence before
+publication. `@ce148.read` checks the same keys, payload and paths
+before returning verified imports. Keep both bodies and the supplied
+scratch alive with the result. A failed direct fetch can be retried
+using segment shards from assurers.
+
 ## Receiving CE 141
 
 Use one zero-initialized `%AssuranceInbox` per immutable
