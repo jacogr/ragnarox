@@ -8,8 +8,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 The node opens only the public [Tiny report
 branch genesis](../network/VALIDATORS.md#signed-report-branch). The
 native executable owns the writer and optionally pumps two loopback
-listeners with authenticated JAMNP-S greetings. Signing, authoring and block import are pending. It refuses any
-catalog after genesis until signed history and safety recovery land.
+listeners with authenticated JAMNP-S greetings. The ordinary build
+accepts genesis catalogs. The explicit public Tiny signing build can
+produce and import signed blocks, replay its archive and participate in
+the [six-process local network](PANEL.md).
 
 ## Build and exercise
 
@@ -108,8 +110,9 @@ The standard listener drives the validator manager and persistent UP 0
 streams. Before startup the node checks every Ed25519 key in the previous,
 current and staging rosters against the ordered fixture. It overlays local
 destinations only in temporary metadata. The accepted genesis supplies
-the handshake snapshot. Incoming greetings are hints. Announcements are
-rejected until block import is available.
+the handshake snapshot. Incoming greetings are hints. The plain layout
+rejects announcements. With an explicit signing clock the owner walks
+missing ancestors over CE 128 and verifies every transition locally.
 
 The optional diagnostic build emits one 32-byte peer key after each
 authenticated greeting on stdout following the ready line. Keep that
@@ -138,7 +141,8 @@ build/ragnarox run "$PWD/build/node-0" build/public-tiny/0.rxn --mcp
 Configure the MCP client to invoke the same standalone executable with
 arguments `mcp` and the absolute directory. This stdio mode connects to
 the running owner and never opens SQLite. The owner steps the bounded
-[query service](../mcp/README.md) with its immutable genesis heads.
+[query service](../mcp/README.md) with a fresh immutable head snapshot
+between commits.
 Shutdown closes the service before releasing the writer lock.
 
 ```sh
@@ -169,7 +173,7 @@ The CE 128 path helper permits an exact descending request for one viable
 pending child of the selected tip. It requires an unchanged revision,
 matching heads and a unique extension without equivocation or banned
 accumulation. This temporary response path cannot change fork choice or
-authorize a vote. The node loop still rejects updates pending live import.
+authorize a vote.
 
 ## Public Tiny signing build
 
@@ -195,5 +199,44 @@ whose digest the verifier checks before use. QUICHE's linked BoringSSL
 supplies TLS and the Ed25519 signing API. JAM Ed25519 verification always
 uses xllc-lib's ZIP 215 checks, including on locally generated signatures.
 BoringSSL verification has different acceptance rules and cannot override
-a consensus rejection. The fixture build initializes these providers.
-Block production and voting are separate integration steps.
+a consensus rejection. The fixture build initializes these providers before signing.
+
+
+## Signed local operation
+
+The [six-process harness](PANEL.md) appends an LE64 Unix epoch in
+seconds to the 2,428-byte RXL1 layout before launching the owners.
+Only `make node-public-tiny` accepts this profile. Use the same
+`run DATA_DIR CONFIG --loopback LAYOUT --mcp` command as above.
+The timestamp and any extra fixture bytes are committed by their
+BLAKE2b-256 digest under `RXD1` in the data directory. Each owner
+binds this setting before creating its first voting cursor. On restart
+ports can change but the signed profile must match. A trusted local
+clock supplies the six-second slot ceiling. Monotonic time drives
+peer retries and voting.
+
+The driver supports slots 1 through 11 of the initial Tiny fallback
+epoch, 65 admitted records including genesis, 64 KiB per record and
+144 state entries per snapshot. No tickets or electorate changes are
+scheduled. The owner rebuilds the exact signed archive in acceptance
+order and verifies the durable voting journal before signaling
+readiness. Incoming ballots and catch-up proofs use the separate
+local profile. Only verified signed transitions enter the archive
+or an announcement. The local signer reserves before signing and
+publishes only after completion. A missing response leaves a pending
+reservation. The owner can retransmit a completed active vote from
+the journal after verifying its reservation again.
+
+The default fixture has empty extrinsics. A separate pending-only
+profile appends `RXP1` and two LE16-length-prefixed extrinsic bodies
+for slots 2 and 3. It stops proposing after slot 3. The independent
+test builds a signed guarantee and five assurances before launch.
+The runtime selects its own author and parent, signs the header and
+derives the posterior independently. Without audit judgments the
+admitted slot 3 must stay outside strict best and finality. No remote
+audit retrieval or release of this pending report is enabled here.
+
+```sh
+python3 -B verification/node/profile_check.py build/ragnarox build/public-tiny
+python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/pending
+```

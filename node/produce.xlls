@@ -1,0 +1,141 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:memory/arena> { %Arena }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:block> { %Extrinsic, %BlockSlots, @extrinsic.wire.read }
+&import <lib:reader> { @reader.from, @reader.empty }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-storage:record> { %Snapshot, %StoredBlock }
+&import <rx-storage:derive> { %Derivation, @storage.prior }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-storage:proposal> { %ProposalSpace }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Complete }
+&import <rx-author:assembly> { %AuthorSpace, @author.assemble, @author.entropy, @author.unsigned, @author.sealed }
+&import <rx-author:slot> { @author.ceiling }
+&import <rx-author:reservation> { @author.reserve, @author.complete }
+&import <rx-node:public> { @public.thin }
+&import <rx-node:validate> { %Validation, @node.inputs, @node.validate }
+
+; Public Tiny fallback authoring. A signed proposal is private
+; until it passes the ordinary signed transition and durable completion.
+
+%Production = &struct {
+	guarantee: %Bytes, assurances: %Bytes,
+	assembly: %AuthorSpace, body: [16384 x i8], sets: [1024 x i8], scratch: [131072 x i8],
+	message: [87040 x i8], temp: [87040 x i8], best: [4096 x i8], final: [4096 x i8],
+	record: [131072 x i8], trial: [131072 x i8], complete: [131072 x i8], validation: %Validation
+}
+
+; The explicit fixture allows only the guarantee followed by its assurances.
+%BodySpace = &struct { g: [2 x %Guarantee], d: [32 x %WorkDigest], a: [6 x %Assurance] }
+
+; Keep source and assembly records separate until the transition has been checked.
+define private %BlockSlots @fixture.slots(&ref %BodySpace ~s) {
+	~slots: %BlockSlots = zeroinitializer
+	~slots/guarantees = @slice.from(&addr(~s/g[0]), 2)
+	~slots/digests = @slice.from(&addr(~s/d[0]), 32)
+	~slots/assurances = @slice.from(&addr(~s/a[0]), 6)
+	&ret ~slots
+}
+
+; All other slots have empty extrinsics. No prior state can be supplied here.
+define private ?%Extrinsic @fixture.body(&const %Production ~p, i32 %slot, &ref %BodySpace ~s) {
+	~out: %Extrinsic = zeroinitializer
+	; An ordinary public fixture uses no signed report inputs.
+	&if icmp eq i64 ~p/guarantee/len, 0 { &ret ~out }
+	; The first fallback header fixes the public report anchor.
+	&if icmp eq i32 %slot, 1 { &ret ~out }
+	%first = icmp eq i32 %slot, 2
+	~bytes = ~p/assurances
+	; Decode one exact body for the requested slot.
+	&if %first { ~bytes = ~p/guarantee }
+	~r = @reader.from(~bytes)
+	~out = &try @extrinsic.wire.read(~r, @config.tiny(), @fixture.slots(~s))
+	; Trailing bytes are never passed to assembly.
+	&if !@reader.empty(~r) { &ret(none) }
+	; The public report fixture has no ticket submissions.
+	&if icmp ne i64 ~out/tickets/entries/len, 0 { &ret(none) }
+	; No dispute participant can enter through the fixture.
+	&if icmp ne i64 ~out/disputes/culprits/len, 0 { &ret(none) }
+	; Reject the remaining dispute suffix independently.
+	&if icmp ne i64 ~out/disputes/faults/len, 0 { &ret(none) }
+	; Zero-capacity slots reject preimages and verdicts.
+	&if %first {
+		; Require exactly one guarantee before the assurance block.
+		&if icmp ne i64 ~out/guarantees/len, 1 { &ret(none) }
+		; No early assurance can release this report.
+		&if icmp ne i64 ~out/assurances/len, 0 { &ret(none) }
+	; The next slot supplies only the signed Tiny quorum.
+	} &else {
+		; Never supply a second guarantee.
+		&if icmp ne i64 ~out/guarantees/len, 0 { &ret(none) }
+		; Require five actual assurance records.
+		&if icmp ne i64 ~out/assurances/len, 5 { &ret(none) }
+	}
+	&ret ~out
+}
+
+; Reject malformed fixture geometry before binding either endpoint.
+define i1 @fixture.check(&const %Production ~p) {
+	~s: %BodySpace
+	&try(success) @fixture.body(~p, 2, ~s)
+	&try(success) @fixture.body(~p, 3, ~s)
+	&ret true
+}
+
+; All local key selection derives from the bound genesis position.
+define ?%StoredBlock @node.produce(&const %Store ~store, %Heads %heads, &const %Snapshot ~snapshot,
+		i8 %position, %Bytes %key, i64 %seconds, &ref %Production ~p, &ref %Arena ~arena) {
+	%cfg = @config.tiny()
+	%slot = @author.ceiling(%seconds)
+	~input: %Derivation
+	; Refuse an incomplete local parent before assembling the proposal.
+	&if !@node.inputs(~snapshot, ~p/validation, ~input) { &ret(none) }
+	%prior = &try @storage.prior(~arena, %cfg, ~input/chapters, ~input/extra, 128)
+	~copy: %BodySpace
+	~p/assembly/slots = @fixture.slots(~copy)
+	~p/assembly/body = @slice.from(&addr(~p/body[0]), 16384)
+	~p/assembly/sets = @slice.from(&addr(~p/sets[0]), 1024)
+	~p/assembly/scratch = @slice.from(&addr(~p/scratch[0]), 131072)
+	~source: %BodySpace
+	%items = &try @fixture.body(~p, %slot/value, ~source)
+	%a = &try @author.assemble(%cfg, %heads/best, %prior, %slot, %seconds, %key, %items, ~p/assembly)
+	~proof: [96 x i8]
+	~hash: [32 x i8]
+	; Empty-message VRF output determines the entropy input.
+	&if !@public.thin(%position, %key, %a/signer/domain, zeroinitializer, ~proof, ~hash) { &ret(none) }
+	%test = @slice.from<&const i8>(&addr(~proof[0]), 96)
+	~domain: [49 x i8]
+	%entropy = &try @author.entropy(%a, %test, ~domain)
+	~vrf: [96 x i8]
+	; Both proofs are checked before the exact signing message is frozen.
+	&if !@public.thin(%position, %key, %entropy, zeroinitializer, ~vrf, ~hash) { &ret(none) }
+	~request = &try @author.unsigned(%a, %test, @slice.from<&const i8>(&addr(~vrf[0]), 96),
+		@slice.from(&addr(~p/message[0]), 87040), ~p/assembly/scratch)
+	~space: %ProposalSpace
+	~space/heads/best = @slice.from(&addr(~p/best[0]), 4096)
+	~space/heads/finalized = @slice.from(&addr(~p/final[0]), 4096)
+	~space/row = @slice.from(&addr(~p/record[0]), 131072)
+	%reserved = &try @author.reserve(~store, %heads, %a, ~request, ~space)
+	~phase: i64 = 0
+	; Revalidate a completed retry without signing another header.
+	&if icmp eq i8 %reserved/status, &ReservationStatus::Complete {
+		&ret &try @node.validate(~snapshot, %reserved/signed, %slot/value, ~p/validation, ~arena, ~phase)
+	}
+	; Pending and conflicting reservations cannot authorize signing.
+	&if icmp ne i8 %reserved/status, &ReservationStatus::Acquired { &ret(none) }
+	~seal: [96 x i8]
+	; Only this path supplies a nonempty message to the Thin signer.
+	&if !@public.thin(%position, %key, %a/signer/domain, ~request/message, ~seal, ~hash) { &ret(none) }
+	%sig = @slice.from<&const i8>(&addr(~seal[0]), 96)
+	%wire = &try @author.sealed(%a, ~request, %sig, ~p/temp, @slice.from(&addr(~p/trial[0]), 131072))
+	%accepted = &try @node.validate(~snapshot, %wire, %slot/value, ~p/validation, ~arena, ~phase)
+	&try @author.complete(~store, %heads, %a, ~request, %sig, %accepted/wire, ~space,
+		~p/temp, @slice.from(&addr(~p/complete[0]), 131072))
+	&ret %accepted
+}

@@ -1,0 +1,586 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-storage:progress> { @progress.current, @progress.previous, &ProgressKind::Next, &ProgressKind::Commit, &ProgressKind::Catchup }
+&import <rx-finality:round> { @round.catchup }
+&import <rx-finality:admission> { @admission.decode }
+&import <rx-storage:record> { %StoredBlock, %MapSpace }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:ballots> { %BallotHash, @storage.ballots }
+&import <rx-chain:history> { %Chain, @chain.find }
+&import <rx-chain:selection> { %ChainRank }
+&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.append }
+&import <rx-finality:session> { @session.open, @session.view }
+&import <rx-finality:coordinator> { %VotingInputs, @voting.snapshot, @voting.queue, @voting.drain }
+&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.completed, @signing.reserve, @signing.record, @signing.release }
+&import <rx-finality:admission> { @admission.vote, @admission.packet }
+&import <rx-finality:proof> { %ProofSpace, %FinalityProof, @proof.encode, @proof.catchup }
+&import <rx-finality:vote> { %SignedVote, @finality.encode, @finality.decode }
+&import <rx-finality:support> { %VoteWeight }
+&import <rx-finality:tally> { %VotePair }
+&import <rx-finality:build> { @proof.build }
+&import <rx-finality:apply> { %FinalityInputs, %LocalSteps, %DecisionSpace, @decision.start, @decision.next, @decision.apply }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay }
+&import <rx-node:public> { @public.ed }
+&import <rx-node:rosters> { @node.now }
+&import <rx-network:evidence> { %EvidenceSession, @evidence.send, @evidence.pending, @evidence.generation, @evidence.ticket, @evidence.accepted }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+
+; Coordinate signed Tiny voting, bounded delivery and verified catch-up.
+
+%Live = &struct {
+	bans: [128 x %Bytes], attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
+	position: i8, prevote: i64, precommit: i64, outgoing: [32 x [512 x i8]], length: [32 x i64], observed: [6 x i64], queues: [6 x %Sending], used: i64, latestSize: i64, latest: [4096 x i8],
+	packetBytes: [4096 x i8],
+	db: %Store, chain: %Chain, sets: [65 x %Authority], flags: [65 x i1],
+	keys: [65 x [6 x %Ed25519Key]], validators: [6 x %ValidatorKey],
+	ranks: [65 x %ChainRank], ties: [65 x i64],
+	heads: %HeadsSpace, buffers: [3200 x i8], progress: [4096 x i8], row: [512 x i8],
+	aux: [512 x i8], wire: [512 x i8], data: [12288 x i8], hashes: [24 x %BallotHash],
+	votes: [24 x %SignedVote], pairs: [12 x %VotePair], weights: [130 x %VoteWeight],
+	journal: %ReplaySpace, previous: [4096 x i8], packet: [40 x %SignedVote],
+	sign: %SigningSpace, snapshot: %VotingSnapshot, local: %SigningSession,
+	queue: [8 x %Bytes], intake: [4096 x i8], message: [512 x i8], voteRow: [256 x i8]
+}
+
+; Assign disjoint persistent buffers. Sequential calls share temporary bytes.
+define void @live.buffers(&ref %Live ~f) {
+	~f/heads/best = @slice.from(&addr(~f/buffers[0]), 400)
+	~f/heads/finalized = @slice.from(&addr(~f/buffers[400]), 400)
+	~f/journal/session/progress/heads/best = @slice.from(&addr(~f/buffers[800]), 400)
+	~f/journal/session/progress/heads/finalized = @slice.from(&addr(~f/buffers[1200]), 400)
+	~f/journal/session/progress/row = @slice.from(&addr(~f/progress[0]), 4096)
+	~f/journal/session/ballots/heads/best = @slice.from(&addr(~f/buffers[1600]), 400)
+	~f/journal/session/ballots/heads/finalized = @slice.from(&addr(~f/buffers[2000]), 400)
+	~f/journal/session/ballots/messages/votes = @slice.from(&addr(~f/votes[0]), 12)
+	~f/journal/session/ballots/messages/commits = @slice.from(&addr(~f/votes[12]), 12)
+	~f/journal/session/ballots/hashes = @slice.from(&addr(~f/hashes[0]), 24)
+	~f/journal/session/ballots/bytes = @slice.from(&addr(~f/data[0]), 12288)
+	~f/journal/session/ballots/row = @slice.from(&addr(~f/row[0]), 512)
+	~f/journal/session/scratch = @slice.from(&addr(~f/aux[0]), 512)
+	~f/journal/session/work/votes/voters = @slice.from(&addr(~f/pairs[0]), 6)
+	~f/journal/session/work/commits/voters = @slice.from(&addr(~f/pairs[6]), 6)
+	~f/journal/session/work/votes/weights = @slice.from(&addr(~f/weights[0]), 65)
+	~f/journal/session/work/commits/weights = @slice.from(&addr(~f/weights[65]), 65)
+	~f/journal/session/work/votes/scratch = ~f/journal/session/scratch
+	~f/journal/session/work/commits/scratch = ~f/journal/session/scratch
+	~f/journal/proof/prevotes = @slice.from(&addr(~f/packet[0]), 20)
+	~f/journal/proof/precommits = @slice.from(&addr(~f/packet[20]), 20)
+	~f/journal/proof/scratch = ~f/journal/session/scratch
+	~f/journal/alternate = @slice.from(&addr(~f/previous[0]), 4096)
+	~f/sign/store/heads/best = @slice.from(&addr(~f/buffers[2400]), 400)
+	~f/sign/store/heads/finalized = @slice.from(&addr(~f/buffers[2800]), 400)
+	~f/sign/store/row = @slice.from(&addr(~f/voteRow[0]), 256)
+	~f/sign/selection/ranks = @slice.from(&addr(~f/ranks[0]), 65)
+	~f/sign/selection/ties = @slice.from(&addr(~f/ties[0]), 65)
+	~f/sign/message = @slice.from(&addr(~f/message[0]), 512)
+	~f/sign/scratch = ~f/journal/session/scratch
+	~f/local/gate/items = @slice.from(&addr(~f/queue[0]), 8)
+	~f/local/gate/data = @slice.from(&addr(~f/intake[0]), 4096)
+	~f/sign/selection/bans = @slice.from(&addr(~f/bans[0]), 128)
+	&ret
+}
+
+; Supply the complete local observations for the current heads.
+define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
+	~input: %VotingInputs = zeroinitializer
+	~input/heads = ~f/snapshot/heads
+	~input/history = @slice.from(&addr(~f/sets[0]), 65)
+	~input/changes = @slice.from(&addr(~f/flags[0]), 65)
+	~input/audits = ~f/snapshot/audits
+	~input/elapsed = sub i64 ~f/stamp, ~f/first
+	~input/bound = 200
+	~input/prevote = %prior
+	&ret ~input
+}
+
+; Reconstruct the active session against current storage and retained ballots.
+define i1 @live.refresh(&ref %Live ~f) {
+	%h = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
+	~f/chain/finalized = &try(success) @chain.find(~f/chain, %h/finalized/hash)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %h, &(@slice.from(&addr(~f/sets[0]), 65)),
+		&(@slice.from(&addr(~f/flags[0]), 65)), ~f/journal/session)
+	~f/snapshot/heads = %h
+	~f/snapshot/context = %session/context
+	~f/snapshot/state = zeroinitializer
+	~f/snapshot/state/round = %session/round
+	~f/snapshot/state/elapsed = sub i64 ~f/stamp, ~f/first
+	~f/snapshot/state/bound = 200
+	~f/snapshot/state/current = &try(success) @session.view(~f/chain, ~f/db, %session, %session/round, ~f/journal/session)
+	; Recalculate the previous estimate even after process restart.
+	&if icmp ugt i64 %session/round, 1 {
+		~f/snapshot/state/previous = &try(success) @session.view(~f/chain, ~f/db, %session,
+			&(sub i64 %session/round, 1), ~f/journal/session)
+	}
+	&ret true
+}
+
+; Deliver now or queue until the active signing callback finishes.
+define i1 @vote.admit(&ref %Live ~f, ptr(&const i8) %input, i64 %length) {
+	%wire = @slice.from<&const i8>(%input, %length)
+	; Keep the exact acquisition revision until the callback or timeout.
+	&if ~f/local/gate/waiting { &ret @voting.queue(~f/chain, ~f/snapshot, %wire, ~f/local) }
+	%heads = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %heads, @slice.from(&addr(~f/sets[0]), 65),
+		@slice.from(&addr(~f/flags[0]), 65), ~f/journal/session)
+	&ret @admission.vote(~f/chain, ~f/db, %heads, %session/context, %wire, ~f/journal/session/ballots)
+}
+
+; The independent signer checks the exact request against its own bytes.
+define i64 @vote.begin(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior, &ref %Bytes ~out) {
+	; Avoid snapshot workspace reuse until the prior callback finishes.
+	&if ~f/local/gate/waiting { &ret 0 }
+	; A setup problem is never a successful refusal.
+	&if !@live.refresh(~f) { &ret -1 }
+	%input = @live.inputs(~f, %prior)
+	; Recalculate under the active signing identity.
+	&if %view = @voting.snapshot(~f/chain, ~f/db, %input, %voter, %phase, ~f/journal, ~f/sign) {
+		~f/snapshot = %view
+	; Refuse a missing or inconsistent snapshot.
+	} &else { &ret -1 }
+	; Only an acquired vote yields a request.
+	&if %request = @signing.reserve(~f/chain, ~f/db, ~f/snapshot, %voter, %phase, ~f/stamp, 2000, ~f/local, ~f/sign) {
+		~out = %request/message
+		&ret %request/token
+	}
+	&ret 0
+}
+
+; Record or time out without publishing.
+define i1 @vote.record(&ref %Live ~f, i64 %token, i64 %now, ptr(&const i8) %input, i64 %length) {
+	%response = @slice.from<&const i8>(%input, %length)
+	&ret @signing.record(~f/chain, ~f/db, ~f/snapshot, %token, %now, %response, ~f/local, ~f/sign)
+}
+
+; Drain queued valid inputs, reconstruct both phases and check publication.
+define i64 @vote.release(&ref %Live ~f, i64 %prior, &ref %Bytes ~out) {
+	; Preserve every queued statement through its durable admission.
+	&while icmp ne i64 ~f/local/gate/queued, 0 {
+		; A pending request must block release.
+		&if ~f/local/gate/waiting { &ret 0 }
+		; Every distinct ballot invalidates the preceding revision.
+		&if !@live.refresh(~f) { &ret -1 }
+		%input = @live.inputs(~f, %prior)
+		; A failed admission leaves the item available for retry.
+		&if !@voting.drain(~f/chain, ~f/db, %input, ~f/local, ~f/journal/session) { &ret -1 }
+	}
+	; Refresh after the final queued revision.
+	&if !@live.refresh(~f) { &ret -1 }
+	%fresh = @live.inputs(~f, %prior)
+	; The completed step must still be safe to publish.
+	&if %view = @voting.snapshot(~f/chain, ~f/db, %fresh, ~f/local/voter, ~f/local/phase, ~f/journal, ~f/sign) {
+		~f/snapshot = %view
+	; Setup errors must never satisfy suppression assertions.
+	} &else { &ret -1 }
+	; Authenticate and return the complete released wire.
+	&if %item = @signing.release(~f/chain, ~f/db, ~f/snapshot, ~f/local, ~f/sign) {
+		; Output is disjoint from the borrowed reservation bytes.
+		&if %wire = @finality.encode(~f/chain/config, ~f/snapshot/context/set, %item, @slice.from(&addr(~f/wire[0]), 512)) {
+			~out = %wire
+			&ret 1
+		}
+		&ret -1
+	}
+	&ret 0
+}
+
+; Build the commit from authenticated ballots under the replayed electorate.
+define i1 @vote.build(&ref %Live ~f, &ref %Bytes ~output) {
+	&try @live.refresh(~f)
+	&try @finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 65),
+		@slice.from(&addr(~f/flags[0]), 65), ~f/journal)
+	%context = ~f/snapshot/context
+	%round = ~f/snapshot/state/round
+	%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads, %context/set, %round, ~f/journal/session/ballots)
+	%view = ~f/snapshot/state/current
+	&try !%view/unsafe
+	&try icmp ne i64 %view/candidate, -1
+	~buffer: [7 x %SignedVote]
+	~space: %ProofSpace = zeroinitializer
+	~space/precommits = @slice.from(&addr(~buffer[0]), 7)
+	~space/scratch = ~f/journal/session/scratch
+	~output = &try(success) @proof.build(~f/chain, %context, %round, %view/candidate, %items/commits,
+		~f/journal/session/work/commits, ~space, @slice.from(&addr(~f/packetBytes[0]), 4096))
+	&ret true
+}
+
+; Retain the active authority keys in stable storage for this branch entry.
+define i1 @vote.append(&ref %Live ~f, &const %Chain ~chain, i64 %i, %StoredBlock %b, %MapSpace %map) {
+	~space: %AuthoritySpace
+	~space/map = %map
+	~space/validators = @slice.from(&addr(~f/validators[0]), 6)
+	~space/keys = @slice.from(&addr(~f/keys[%i][0]), 6)
+	~f/chain = ~chain
+	&ret @authority.append(~chain, %i, %b/target, %b/state, ~space, @slice.from(&addr(~f/sets[0]), 65), @slice.from(&addr(~f/flags[0]), 65))
+}
+
+; Pair a fresh revision with the matching authority and audit history.
+define private ?%FinalityInputs @vote.inputs(&ref %Live ~f) {
+	~input: %FinalityInputs
+	~input/heads = &try @storage.heads(~f/chain/config, ~f/db, ~f/heads)
+	~input/history = @slice.from(&addr(~f/sets[0]), 65)
+	~input/changes = @slice.from(&addr(~f/flags[0]), 65)
+	~input/audits = ~f/snapshot/audits
+	&ret ~input
+}
+
+; Create the first durable cursor before any public signing attempt.
+define i1 @vote.start(&ref %Live ~f, i64 %now) {
+	%input = &try(success) @vote.inputs(~f)
+	~space: %DecisionSpace
+	~space/journal = ~f/journal
+	~space/signer = ~f/sign
+	&try @decision.start(~f/chain, ~f/db, %input, ~space)
+	~f/first = %now
+	~f/stamp = %now
+	~f/phase = 1
+	&ret @live.refresh(~f)
+}
+
+; Admit a signed ballot before updating the peer progress estimate.
+define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
+	&try icmp eq i8 %kind, 241
+	&try icmp ne i8 ~f/phase, 0
+	&try @vote.admit(~f, %body/data, %body/len)
+	~hash: [32 x i8]
+	%vote = &try(success) @finality.decode(~f/chain/config, ~f/sets[0]/set, %body, ~hash)
+	; Out-of-order votes cannot move the estimate backwards.
+	&if icmp ugt i64 %vote/vote/round, ~f/observed[%vote/voter] {
+		~f/observed[%vote/voter] = %vote/vote/round
+	}
+	&ret true
+}
+
+; Reserve, sign and journal one local vote before exposing its wire.
+define private i1 @vote.sign(&ref %Live ~f) {
+	~request: %Bytes
+	%token = @vote.begin(~f, ~f/voter, ~f/phase, ~f/prevote, ~request)
+	&try icmp ne i64 %token, -1
+	; An unavailable reservation can never authorize a signature.
+	&if icmp eq i64 %token, 0 { &ret true }
+	~sig: [64 x i8]
+	%key = ~f/snapshot/context/set/keys/data[~f/voter]/bytes
+	&try @public.ed(~f/position, %key, ~request, ~sig)
+	%now = &try(success) @node.now()
+	&try @vote.record(~f, %token, %now, &addr(~sig[0]), 64)
+	~out: %Bytes
+	&try icmp eq i64 &(@vote.release(~f, ~f/prevote, ~out)), 1
+	%i = add i64 ~f/used, 0
+	&try icmp ult i64 %i, 32
+	~f/used = add i64 %i, 1
+	~f/length[%i] = ~out/len
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/outgoing[%i][0]), ptr ~out/data, i64 ~out/len, i1 false)
+	&try @vote.admit(~f, ~out/data, ~out/len)
+	; The next phase must refer to the exact prevote target.
+	&if icmp eq i8 ~f/phase, 1 {
+		~f/prevote = ~f/local/target
+	; A completed precommit fixes the second local decision input.
+	} &else {
+		~f/precommit = ~f/local/target
+	}
+	~f/phase = add i8 ~f/phase, 1
+	&ret true
+}
+
+%Sending = &struct { cursor: i64, ticket: i64, generation: i64, previous: i64, retry: i64, attempts: i64, proof: i1, sync: i1, size: i64, packet: [4096 x i8] }
+
+; Retire one attempted transmission without changing any signed bytes.
+define private void @send.done(&ref %Sending ~q) {
+	; A catch-up transmission leaves the ordinary ballot cursor unchanged.
+	&if ~q/proof {
+		~q/proof = false
+		~q/size = 0
+	; A ballot has a single ordered slot in the outgoing queue.
+	} &else {
+		~q/cursor = add i64 ~q/cursor, 1
+	}
+	~q/ticket = 0
+	~q/attempts = 0
+	~q/retry = 0
+	&ret
+}
+
+; Advance one ticket per peer with bounded retries across reconnects.
+define private i1 @send.peer(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %i, &ref %Sending ~q, i64 %now) {
+	%peer = ~f/sets[0]/set/keys/data[%i]/bytes
+	%generation = @evidence.generation(~s, %peer)
+	; A disconnected peer has no usable ticket generation.
+	&if icmp eq i64 %generation, 0 { &ret true }
+	; A new connection can have missed completed rounds.
+	&if icmp ne i64 ~q/previous, %generation {
+		~q/previous = %generation
+		; Only a verified proof can seed catch-up on the new link.
+		&if icmp ne i64 ~f/latestSize, 0 { ~q/sync = true }
+	}
+	; Preserve an outstanding send across later proof updates.
+	&if and i1 ~q/sync, &(icmp eq i64 ~q/attempts, 0) {
+		~q/sync = false
+		~q/proof = true
+		~q/size = ~f/latestSize
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~q/packet[0]), ptr &addr(~f/latest[0]), i64 ~q/size, i1 false)
+	}
+	~wire: %Bytes
+	~kind: i8 = 241
+	; Send the retained proof under its distinct local operation.
+	&if ~q/proof {
+		~wire = @slice.from<&const i8>(&addr(~q/packet[0]), ~q/size)
+		~kind = 243
+	; Otherwise process completed local ballots in release order.
+	} &else {
+		; An empty queue needs no transport work.
+		&if icmp uge i64 ~q/cursor, ~f/used { &ret true }
+		%at = ~q/cursor
+		~wire = @slice.from<&const i8>(&addr(~f/outgoing[%at][0]), ~f/length[%at])
+	}
+	; Match completion to the original connection and ticket.
+	&if icmp ne i64 ~q/ticket, 0 {
+		; Wait for the lane to retire this attempt.
+		&if @evidence.pending(~s, %peer) { &ret true }
+		; Only the originating connection can confirm receipt.
+		&if and i1 &(icmp eq i64 %generation, ~q/generation), &(@evidence.accepted(~s, %peer, ~q/ticket)) {
+			@send.done(~q)
+			&ret true
+		}
+		~q/ticket = 0
+		; A repeatedly failed delivery cannot starve the next ballot.
+		&if icmp uge i64 ~q/attempts, 3 {
+			@send.done(~q)
+			&ret true
+		}
+		~q/retry = add i64 %now, 100
+	}
+	; Respect the retry delay even if the lane is already idle.
+	&if icmp ult i64 %now, ~q/retry { &ret true }
+	; A busy lane does not consume an attempt.
+	&if @evidence.send(~s, %peer, ~kind, ~wire) {
+		~q/generation = %generation
+		~q/ticket = @evidence.ticket(~s, %peer)
+		&try icmp ne i64 ~q/ticket, 0
+		~q/attempts = add i64 ~q/attempts, 1
+	}
+	&ret true
+}
+
+; Service each remote queue at most once in this turn.
+define private i1 @vote.send(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %now) {
+	~i: i64 = 0
+	; The public profile has six independent delivery cursors.
+	&while icmp ult i64 ~i, 6 {
+		; Local votes have already been admitted before release.
+		&if icmp ne i64 ~i, ~f/voter { &try @send.peer(~f, ~s, ~i, ~f/queues[~i], %now) }
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Advance at most one local voting phase on a monotonic timer.
+define i1 @vote.tick(&ref %Live ~f, &ref %Chain ~chain, i64 %best, &ref %EvidenceSession ~s, i64 %now) {
+	; The bare genesis has no descendant to finalize.
+	&if icmp eq i64 ~chain/count, 1 { &ret true }
+	&try @vote.send(~f, ~s, %now)
+	; Keep sending queued evidence between decision ticks.
+	&if icmp ult i64 %now, ~f/tick { &ret true }
+	~f/tick = add i64 %now, 100
+	~f/stamp = %now
+	; The cursor must have been durably initialized before the first block.
+	&try icmp ne i8 ~f/phase, 0
+	; Drive prevote and precommit through the same reservation gate.
+	&if icmp ule i8 ~f/phase, 2 {
+		; Wait for an eligible extension before a fresh local vote.
+		&if icmp eq i64 %best, ~chain/finalized { &ret true }
+		; The recovery-only image may import signed history but cannot reserve a vote.
+		&cfg(define = "node_recovery_only") { &ret true }
+		; Only the signing build may reserve and release the next ballot.
+		&cfg(define != "node_recovery_only") { &ret @vote.sign(~f) }
+	}
+	~steps: %LocalSteps
+	~steps/voter = ~f/voter
+	~steps/prevote = ~f/prevote
+	~steps/precommit = ~f/precommit
+	~space: %DecisionSpace
+	~space/journal = ~f/journal
+	~space/signer = ~f/sign
+	; A completed local pair still requires independent ballot support.
+	&if icmp eq i8 ~f/phase, 3 {
+		%heads = &try(success) @storage.heads(~chain/config, ~f/db, ~f/heads)
+		; Reconsider a failed proof only after a catalog change.
+		&if icmp eq i64 ~f/attempted, %heads/revision { &ret true }
+		~f/attempted = %heads/revision
+		~wire: %Bytes
+		; Insufficient evidence leaves the round open.
+		&if !@vote.build(~f, ~wire) { &ret true }
+		%inputs = &try(success) @vote.inputs(~f)
+		; An early quorum can support only the already finalized base.
+		; Wait for more signed evidence before publishing an advancing proof.
+		&if icmp eq i64 ~f/snapshot/state/current/candidate, ~chain/finalized {
+			%base = &try(success) @vote.inputs(~f)
+			; A completed split can advance the cursor without a new anchor.
+			&if @decision.next(~chain, ~f/db, %base, ~steps, ~space) {
+				~f/phase = 1
+				~f/first = %now
+			}
+			&ret true
+		}
+		&try @vote.proof(~f)
+		&try @decision.apply(~chain, ~f/db, %inputs, ~steps, ~wire, false, ~space)
+		&try @live.refresh(~f)
+		~chain/finalized = ~f/chain/finalized
+		~f/phase = 4
+		&ret true
+	}
+	%fresh = &try(success) @vote.inputs(~f)
+	; Advance only after both local steps and the safety check succeed.
+	&if @decision.next(~chain, ~f/db, %fresh, ~steps, ~space) {
+		~f/phase = 1
+		~f/first = %now
+
+	}
+	&ret true
+}
+
+; Retain the latest complete signed round on its own stable page.
+define private i1 @vote.proof(&ref %Live ~f) {
+	%context = ~f/snapshot/context
+	%round = ~f/snapshot/state/round
+	%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads, %context/set, %round, ~f/journal/session/ballots)
+	~proof: %FinalityProof = zeroinitializer
+	~proof/round = %round
+	~proof/target = ~f/snapshot/state/current/candidate
+	~proof/prevotes = %items/votes
+	~proof/precommits = %items/commits
+	%wire = &try(success) @proof.encode(~f/chain, %context, ~proof, true, ~f/journal/session/scratch, @slice.from(&addr(~f/latest[0]), 4096))
+	~f/latestSize = %wire/len
+	; If two completed rounds have no fresh ballot, offer a signed later round.
+	&if icmp uge i64 %round, 2 {
+		~i: i64 = 0
+		; Look for stalled peers even on uninterrupted connections.
+		&while icmp ult i64 ~i, 6 {
+			; A peer two rounds behind can apply the signed catch-up packet.
+			&if icmp ult i64 ~f/observed[~i], &(sub i64 %round, 1) {
+				~f/queues[~i]/sync = true
+			}
+			~i = add i64 ~i, 1
+		}
+	}
+	&ret true
+}
+
+; A stored local ballot is retransmittable only if backed by its own exact
+; completed reservation. Recovery never asks the signer to repeat a step.
+define private i1 @vote.retain(&ref %Live ~f, %VotePair %pair, %SignedVote %item, i8 %phase) {
+	&try icmp eq i64 %pair/second, -1
+	&try icmp ult i64 %pair/block, ~f/chain/count
+	&try icmp eq i64 %item/voter, ~f/voter
+	&try icmp eq i8 %item/vote/phase, %phase
+	&try icmp eq i64 %item/vote/round, ~f/snapshot/state/round
+	&try @signing.completed(~f/chain, ~f/db, ~f/snapshot/context, ~f/snapshot/state/round,
+		~f/voter, %phase, %pair/block, ~f/sign)
+	%i = add i64 ~f/used, 0
+	&try icmp ult i64 %i, 32
+	%wire = &try(success) @finality.encode(~f/chain/config, ~f/snapshot/context/set, %item,
+		@slice.from(&addr(~f/outgoing[%i][0]), 512))
+	~f/length[%i] = %wire/len
+	~f/used = add i64 %i, 1
+	&ret true
+}
+
+; Recover a serveable proof only after full journal replay. The current cursor
+; may have advanced past the finalizing round without changing the anchor.
+define private i1 @vote.recover.proof(&ref %Live ~f, %FinalityInputs %input) {
+	~f/latestSize = 0
+	; No earlier round can advance a peer from genesis.
+	&if icmp eq i64 ~f/chain/finalized, 0 { &ret true }
+	~item = &try(success) @progress.current(~f/chain/config, ~f/db, %input/heads, ~f/journal/session/progress)
+	~free = ~f/journal/alternate
+	~used = ~f/journal/session/progress/row
+	; Round-only links have no proof. Read their checked predecessors in disjoint buffers.
+	&while icmp eq i8 ~item/kind, &ProgressKind::Next {
+		~item = &try(success) @progress.previous(~f/db, ~item/previous, ~free)
+		%swap = ~used
+		~used = ~free
+		~free = %swap
+	}
+	%jump = icmp eq i8 ~item/kind, &ProgressKind::Catchup
+	&try or i1 %jump, &(icmp eq i8 ~item/kind, &ProgressKind::Commit)
+	%context = ~f/snapshot/context
+	%proof = &try(success) @admission.decode(~f/chain, %context, ~item/wire, %jump, ~f/journal/proof)
+	&try icmp eq i64 %proof/target, ~f/chain/finalized
+	; A receiver starts at round one and accepts only a strictly later round.
+	&if icmp ule i64 %proof/round, 1 { &ret true }
+	~wire = ~item/wire
+	; The compact local commit omits prevotes. Recover both signed phases
+	; from the exact finalized round, never from the active signing cursor.
+	&if !%jump {
+		%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, %input/heads, %context/set,
+			%proof/round, ~f/journal/session/ballots)
+		~packet = %proof
+		~packet/prevotes = %items/votes
+		~packet/precommits = %items/commits
+		~wire = &try(success) @proof.encode(~f/chain, %context, ~packet, true,
+			~f/journal/session/scratch, @slice.from(&addr(~f/packetBytes[0]), 4096))
+	}
+	; Require the exact safe, complete candidate under this verified electorate.
+	%verified = &try(success) @round.catchup(~f/chain, %context, 1, ~wire, zeroinitializer,
+		~f/journal/proof, ~f/journal/session/work)
+	&try icmp eq i64 %verified/view/candidate, ~f/chain/finalized
+	&try icmp ule i64 ~wire/len, 4096
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/latest[0]), ptr ~wire/data, i64 ~wire/len, i1 false)
+	~f/latestSize = ~wire/len
+	&ret true
+}
+
+; Match the finalized anchor to a fully replayed branch before network I/O.
+define i1 @vote.restore(&ref %Live ~f, &ref %Chain ~chain) {
+	&try @live.refresh(~f)
+	~chain/finalized = ~f/chain/finalized
+	%input = &try(success) @vote.inputs(~f)
+	&try @finality.replay(~chain, ~f/db, %input/heads, %input/history, %input/changes, ~f/journal)
+	&try @vote.recover.proof(~f, %input)
+	~f/first = &try(success) @node.now()
+	~f/stamp = ~f/first
+	~f/phase = 1
+	; Rebuild this round last so both phase descriptors refer to this cursor.
+	%round = ~f/snapshot/state/round
+	%session = &try(success) @session.open(~chain, ~f/db, %input/heads, %input/history, %input/changes, ~f/journal/session)
+	&try(success) @session.view(~chain, ~f/db, %session, %round, ~f/journal/session)
+	%votes = ~f/journal/session/work/votes/voters/data[~f/voter]
+	%commits = ~f/journal/session/work/commits/voters/data[~f/voter]
+	; Any pending local reservation still blocks acquisition in the signer.
+	&if icmp eq i64 %votes/first, -1 { &ret icmp eq i64 %commits/first, -1 }
+	%items = &try(success) @storage.ballots(~chain/config, ~f/db, %input/heads, %session/context/set, %round, ~f/journal/session/ballots)
+	&try icmp ult i64 %votes/first, %items/votes/len
+	&try @vote.retain(~f, %votes, %items/votes/data[%votes/first], 1)
+	~f/prevote = %votes/block
+	~f/phase = 2
+	; A completed prevote alone authorizes only the ordinary precommit checks.
+	&if icmp eq i64 %commits/first, -1 { &ret true }
+	&try icmp ult i64 %commits/first, %items/commits/len
+	&try @vote.retain(~f, %commits, %items/commits/data[%commits/first], 2)
+	~f/precommit = %commits/block
+	~f/phase = 3
+	&ret true
+}
+
+; Apply only a later complete round and preserve all verified statements.
+define i1 @vote.jump(&ref %Live ~f, &ref %Chain ~chain, %Bytes %wire) {
+	&try @live.refresh(~f)
+	%context = ~f/snapshot/context
+	%proof = &try(success) @proof.catchup(~chain, %context, %wire, ~f/journal/proof)
+	&try icmp ugt i64 %proof/round, ~f/snapshot/state/round
+	&try @admission.packet(~chain, ~f/db, ~f/snapshot/heads, %context, %wire, true, ~f/journal/proof, @slice.from(&addr(~f/wire[0]), 512), ~f/journal/session/ballots)
+	%input = &try(success) @vote.inputs(~f)
+	~space: %DecisionSpace
+	~space/journal = ~f/journal
+	~space/signer = ~f/sign
+	~local: %LocalSteps = zeroinitializer
+	&try @decision.apply(~chain, ~f/db, %input, ~local, %wire, true, ~space)
+	&try @live.refresh(~f)
+	~chain/finalized = ~f/chain/finalized
+	~f/phase = 1
+	~f/first = &try(success) @node.now()
+	~f/stamp = ~f/first
+	&ret true
+}
