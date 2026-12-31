@@ -5,7 +5,7 @@
 
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import audit_replay as audit
 
@@ -21,13 +21,14 @@ PREFIX = b"NAE1" + audit.TARGET
 SCOPE = b"NAS1" + KEYS[0] + bytes([240]) + audit.TARGET
 
 
-def events(*bodies):
-    """Forward from position five while retaining the original judgment signer."""
+def events(*bodies, peer=5):
+    """Supply the forwarding identity separately from the original signer."""
     rows = {}
     # Use distinct revisions for each observation.
     for index, body in enumerate(bodies):
         key = PREFIX + struct.pack("<H", index)
-        meta = struct.pack("<QQ32sBI", 38 + index, 18, KEYS[5], 145, len(body))
+        kind = 240 if body.startswith(b"RXAA1") else 145
+        meta = struct.pack("<QQ32sBI", 38 + index, 18, KEYS[peer], kind, len(body))
         rows[key] = seal(b"RXE1" + key + meta + body)
         head = struct.pack("<HQ", index + 1, 38 + index) + audit.digest(rows[key])
         rows[audit.COUNT] = seal(b"RXC1" + audit.COUNT + head)
@@ -56,6 +57,22 @@ class AuditReplay(unittest.TestCase):
         self.assertFalse(status["disregard"])
         seen[2, b"jam_invalid" + audit.REPORT] = 40
         self.assertTrue(audit.tally(seen)["disregard"])
+
+    def test_local_order(self):
+        """Check signer order independently of transport and of later duties."""
+        duty = b"RXAA1" + audit.TARGET + bytes([1]) + bytes(164)
+        # Both a direct local release and a forwarded local signature need
+        # the same earlier local duty in this single-report profile.
+        for peer in (1, 5):
+            with self.assertRaisesRegex(ValueError, "local judgment without duty"):
+                audit.observations(events(BODY, duty, peer=peer), 65, 1, KEYS, b"", self.fail, "3")
+        with patch.object(audit, "verify_all"):
+            validate = Mock()
+            _, local, _ = audit.observations(events(duty, BODY, peer=1), 65, 1, KEYS, b"", validate, "3")
+            self.assertEqual(local, {240: duty, 145: BODY})
+            seen, local, _ = audit.observations(events(BODY, duty), 65, 0, KEYS, b"", validate, "3")
+            self.assertEqual(local, {})
+            self.assertLess(seen[1, audit.VALID], seen[1, audit.ANNOUNCE])
 
     def test_gap_duplicate_and_tail(self):
         """A detached count, missing prefix or repeated sign cannot add a voter."""
