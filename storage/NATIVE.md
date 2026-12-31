@@ -216,3 +216,24 @@ verification. File bytes sum logical member sizes after closing each
 writer. Process write counters span store creation through writer close
 per family and exclude prior fixture staging. These OS counters can be
 affected by delayed writeback. They do not measure device wear.
+
+## Matched RXB1 admission
+
+Run `python3 -B verification/storage/admission.py build/vectors --level 3`
+and repeat at level 0. Add `--full` for the two generated Full schedules
+with signed siblings. Use the same offline signing and transition
+dependencies as durable.py. The driver prepares accepted transitions once
+through the signed replay before starting fresh alternating storage workers.
+Keep these captures private. Their checksums detect accidental changes.
+
+Each arm uses the original full-state RXB1 layout and the same storage
+import, link, insertion index and catalog operations. Genesis is durable
+and timed separately. Admission includes parsing the accepted header,
+checking and encoding the state, and the complete storage transaction
+through commit. It excludes STF execution and host preparation. Snapshot
+timings include native record verification and retained ancestry lookup
+on a single reopened handle per family. Compare every signed block, map,
+recomputed root, transition fact and signed ancestor outside timing.
+Native space is preallocated from the fixture sizes with headroom for
+metadata and counts toward peak worker memory. The same synchronization
+and cache caveats apply as in the paired payload experiment.

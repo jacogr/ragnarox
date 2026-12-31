@@ -1,0 +1,65 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Use the same backend handles as the payload comparison.
+&include "matched.xlls"
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:header> { @header.read }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+
+; Supply accepted transition facts and a full map from the signed replay.
+define i1 @rx_admit(ptr(%Run) %run, i1 %full, ptr(&const %Bytes) %fields,
+		ptr(&const %StateEntry) %state, i64 %count, ptr(%Entry) %entries, ptr(i64) %order,
+		ptr(i8) %raw, i64 %capacity, ptr(i8) %links, i64 %linkBytes) {
+	~cfg = @config.tiny()
+	; Synthetic Full and pinned Tiny use separate databases.
+	&if %full { ~cfg = @config.full() }
+	~item: %StoredBlock
+	~item/wire = %fields[0]
+	~r: %Reader = @reader.from(~item/wire)
+	%h = &try(success) @header.read(~r, ~cfg)
+	~item/target/header = @slice.from<&const i8>(~item/wire/data, ~r/pos)
+	~item/target/hash = %fields[1]
+	~item/target/root = %fields[2]
+	~item/parent = %h/unsigned/parent/bytes
+	~item/slot = %h/unsigned/slot
+	~item/sealer = %fields[3]
+	~item/accumulated = %fields[4]
+	~item/state = @slice.from<&const %StateEntry>(%state, %count)
+	~space: %StoreSpace
+	~space/map/entries = @slice.from(%entries, %count)
+	~space/map/order = @slice.from(%order, %count)
+	~space/raw = @slice.from(%raw, %capacity)
+	~space/link = @slice.from(%links, %linkBytes)
+	&ret @storage.import(~cfg, %run[0]/store, ~item, ~space)
+}
+
+; Return borrowed copies of all durable facts for checking outside timing.
+define i1 @rx_snapshot(ptr(%Run) %run, i1 %full, ptr(&const %Bytes) %fields,
+		ptr(%StateEntry) %state, i64 %count, ptr(%Entry) %entries, ptr(i64) %order,
+		ptr(i8) %raw, i64 %capacity, ptr(i8) %links, i64 %linkBytes,
+		ptr(%Bytes) %headers, i64 %depth, ptr(%Bytes) %facts) {
+	~cfg = @config.tiny()
+	; Read with the same profile used at admission.
+	&if %full { ~cfg = @config.full() }
+	~space: %SnapshotSpace
+	~space/map/entries = @slice.from(%entries, %count)
+	~space/map/order = @slice.from(%order, %count)
+	~space/raw = @slice.from(%raw, %capacity)
+	~space/links = @slice.from(%links, %linkBytes)
+	~space/slots = @slice.from(%state, %count)
+	~space/headers = @slice.from(%headers, %depth)
+	%view = &try(success) @storage.snapshot(~cfg, %run[0]/store, %fields[1], %fields[2], %depth, ~space)
+	&try icmp eq i64 %view/ancestry/len, %depth
+	&try icmp eq i64 %view/block/state/len, %count
+	%facts[0] = %view/block/wire
+	%facts[1] = %view/block/sealer
+	%facts[2] = %view/block/accumulated
+	&ret true
+}

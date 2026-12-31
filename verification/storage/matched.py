@@ -27,9 +27,9 @@ from payload import sweep, traces, transitions, verify
 PROFILE = sha256(struct.pack("<IIIQQQQI", 2, 12, 3, 50000000, 1000000000, 10000000, 20000000, 32)).digest()
 
 
-def library(out, level):
+def library(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Compile both adapters into one bridge using the pinned SQLite object."""
-    lib = verify.build_library(out, Path(__file__).with_suffix(".xlls"), [], level=level,
+    lib = verify.build_library(out, source, [], level=level,
                                libraries=(BUILD / "storage/sqlite3.o",))
     size, ptr, flag = c.c_uint64, c.c_void_p, c.c_bool
     lib.rx_run_size.restype = lib.rx_row_size.restype = size
@@ -63,12 +63,17 @@ def prepare(directory, family, source):
 
 
 @contextmanager
-def opened(lib, native, create, directory, identity, records, times):
+def opened(lib, native, create, directory, identity, records, times, *, space=None):
     """Hold one session per phase and time recovery separately from scratch allocation."""
     path = bytes(directory / "rx.db") + bytes(1)
     run = c.create_string_buffer(lib.rx_run_size())
-    count = 2 * len(records)
-    capacity = sum(n + m + 213 + 52 for _, _, n, m, _, _ in records)
+    # RXB1 admission requires extra catalog, link, time and index space.
+    if space is None:
+        count = 2 * len(records)
+        capacity = sum(n + m + 213 + 52 for _, _, n, m, _, _ in records)
+    # A caller with a different logical workload supplies its own upper bounds.
+    else:
+        count, capacity = space
     rows = c.create_string_buffer(count * lib.rx_row_size() if native else 0)
     buffer = c.create_string_buffer(capacity if native else 0)
     parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
