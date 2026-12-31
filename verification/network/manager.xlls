@@ -1,0 +1,86 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Expose only copied decisions and caller-owned manager storage to Python.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:peers> { %Rosters }
+&import <rx-network:transport> { %Endpoint }
+&import <rx-network:manager> { %Manager, %PeerPin, @manager.init, @manager.start,
+	@manager.transition, @manager.disconnect, @manager.step }
+
+; Allocate one aligned stable region per independent owner.
+define i64 @rx_manager_size() {
+	&ret &sizeof(%Manager)
+}
+
+; Discard all caller key and port buffers after this call.
+define i1 @rx_init(&ref %Manager ~m, &const %Bytes ~local, ptr(&const %PeerPin) %pins, i64 %count) {
+	&ret @manager.init(~m, ~local, @slice.from<&const %PeerPin>(%pins, %count))
+}
+
+; A synthetic accepted block at slot 12 independently gates the second snapshot.
+define i1 @rx_roster(&ref %Manager ~m, ptr(&const %Bytes) %keys, ptr(&const %Bytes) %metadata,
+		i32 %slot, i64 %finalized, i64 %now) {
+	~keys: [18 x %ValidatorKey] = zeroinitializer
+	~sets: %Rosters
+	~e: i64 = 0
+	; Rebuild borrowed ordered sets on every invocation.
+	&while icmp ult i64 ~e, 3 {
+		%base = mul i64 ~e, 6
+		~i: i64 = 0
+		; Retain the supplied position even across population changes.
+		&while icmp ult i64 ~i, 6 {
+			%j = add i64 %base, ~i
+			~keys[%j]/ed/bytes = %keys[%j]
+			~keys[%j]/metadata = %metadata[%j]
+			~i = add i64 ~i, 1
+		}
+		~sets[~e] = @slice.from<&const %ValidatorKey>(&addr(~keys[%base]), 6)
+		~e = add i64 ~e, 1
+	}
+	; Only the initial view may be installed without transition evidence.
+	&if icmp eq i32 %slot, 0 { &ret @manager.start(~m, ~sets, 0, %now) }
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~entries[1]/slot = 12
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~chain/count = 2
+	~chain/finalized = %finalized
+	&ret @manager.transition(~m, ~sets, ~chain, 1, %slot, 1, %now)
+}
+
+; Flatten the public change without exposing xllc aggregate layout.
+define i1 @rx_step(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %now, i64 %budget,
+		ptr(i64) %out, &ref [32 x i8] ~key) {
+	%e = &try(success) @manager.step(~m, ~ep, %now, %budget)
+	~key = %e/peer
+	%out[0] = %e/old
+	%out[1] = %e/handle
+	%out[2] = zext i1 %e/initiated to i64
+	%out[3] = zext i1 %e/announce to i64
+	%out[4] = zext i1 %e/progress to i64
+	%out[5] = %e/deadline
+	&ret true
+}
+
+; Inspect the scheduler independently of eventual wire success.
+define i64 @rx_pending(&const %Manager ~m, i1 %outbound) {
+	~i: i64 = 0
+	~n: i64 = 0
+	; Count occupied reservation slots, including unpolled operations.
+	&while icmp ult i64 ~i, ~m/count {
+		%id = select i1 %outbound, i64 ~m/peers[~i]/dial, i64 ~m/accepts[~i]
+		~n = add i64 ~n, &(zext i1 &(icmp ne i64 %id, 0) to i64)
+		~i = add i64 ~i, 1
+	}
+	&ret ~n
+}
+
+; Drop only the link explicitly selected by the event consumer.
+define i1 @rx_drop(&ref %Manager ~m, &ref %Endpoint ~ep, &const %Bytes ~key, i64 %handle) {
+	&ret @manager.disconnect(~m, ~ep, ~key, %handle)
+}

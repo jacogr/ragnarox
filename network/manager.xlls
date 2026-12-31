@@ -1,0 +1,319 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Caller-driven standard Tiny validator links on one pinned loopback endpoint.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain }
+&import <rx-network:peers> { %Rosters, %Relation, @peers.relation, @peers.transition }
+&import <rx-network:connect> { %PeerLink, @peers.due, @peers.install, @peers.loopback }
+&import <rx-network:transport> { %Endpoint, %NetEvent, &NetOp::Accept, &NetOp::Close, &NetStatus::Pending }
+&import <rx-network:link> { @link.control, @link.dial, @link.poll }
+
+%PeerPin = &struct { key: %Bytes, port: i64 }
+%ManagedPeer = &struct {
+	key: [32 x i8], port: i64, policy: %Relation, link: %PeerLink,
+	dial: i64, expires: i64, since: i64, retry: i64, announced: i1
+}
+%Manager = &struct {
+	local: [32 x i8], peers: [18 x %ManagedPeer], count: i64, accepts: [18 x i64],
+	cursor: i64, now: i64, epoch: i32, started: i1
+}
+%PeerEvent = &struct {
+	progress: i1, deadline: i64, peer: [32 x i8], old: i64, handle: i64, initiated: i1, announce: i1
+}
+
+; Match an authenticated identity against the copied configuration.
+define private ?i64 @find(&const %Manager ~m, %Bytes %key) {
+	~i: i64 = 0
+	; Search only initialized pins, including validators outside the current union.
+	&while icmp ult i64 ~i, ~m/count {
+		%candidate = @slice.from<&const i8>(&addr(~m/peers[~i]/key[0]), 32)
+		; Configuration validation makes this match unique.
+		&if @str.equal(%candidate, %key) { &ret ~i }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Copy the listener map once. A failed initialization leaves the owner empty.
+define i1 @manager.init(&ref %Manager ~m, %Bytes %local, %Slice(&const %PeerPin) %pins) {
+	&try icmp eq i64 ~m/count, 0
+	&try icmp eq i64 %local/len, 32
+	&try icmp ugt i64 %pins/len, 0
+	&try icmp ule i64 %pins/len, 18
+	~next: %Manager = zeroinitializer
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~next/local[0]), ptr %local/data, i64 32, i1 false)
+	; Every listener has one remote key and one nonzero UDP port.
+	&while icmp ult i64 ~next/count, %pins/len {
+		%i = ~next/count
+		%pin = %pins/data[%i]
+		&try icmp eq i64 %pin/key/len, 32
+		&try !@str.equal(%pin/key, %local)
+		&try(none) @find(~next, %pin/key)
+		&try icmp ugt i64 %pin/port, 0
+		&try icmp ule i64 %pin/port, 65535
+		~j: i64 = 0
+		; Do not let two different pins resolve to one listener.
+		&while icmp ult i64 ~j, %i {
+			&try icmp ne i64 ~next/peers[~j]/port, %pin/port
+			~j = add i64 ~j, 1
+		}
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~next/peers[%i]/key[0]), ptr %pin/key/data, i64 32, i1 false)
+		~next/peers[%i]/port = %pin/port
+		~next/count = add i64 %i, 1
+	}
+	~m = ~next
+	&ret true
+}
+
+; Check every remote destination before publishing any change to live policy.
+define private i1 @roster(&ref %Manager ~m, &const %Rosters ~sets, i32 %epoch, i64 %now) {
+	&try icmp ne i64 ~m/count, 0
+	&try icmp uge i64 %now, ~m/now
+	&try icmp ule i64 %now, 18446744073709546615
+	%local = @slice.from<&const i8>(&addr(~m/local[0]), 32)
+	~e: i64 = 0
+	; Even repeated keys must agree on their configured listener.
+	&while icmp ult i64 ~e, 3 {
+		%set = ~sets[~e]
+		&try icmp eq i64 %set/len, 6
+		~j: i64 = 0
+		; The local key is never a dial destination.
+		&while icmp ult i64 ~j, 6 {
+			%key = %set/data[~j]/ed/bytes
+			&try icmp eq i64 %key/len, 32
+			; Never infer a new pin or port from on-chain metadata.
+			&if !@str.equal(%key, %local) {
+				%pos = &try(success) @find(~m, %key)
+				&try(success) @peers.loopback(%set/data[~j]/metadata, ~m/peers[%pos]/port)
+			}
+			~j = add i64 ~j, 1
+		}
+		~e = add i64 ~e, 1
+	}
+	~policy: [18 x %Relation]
+	~i: i64 = 0
+	; Resolve duplicate positions and adjacency against the same snapshot.
+	&while icmp ult i64 ~i, ~m/count {
+		%peer = @slice.from<&const i8>(&addr(~m/peers[~i]/key[0]), 32)
+		~policy[~i] = &try(success) @peers.relation(@config.tiny(), ~sets, %local, %peer)
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Start the fallback timer only for newly required pairs.
+	&while icmp ult i64 ~i, ~m/count {
+		%old = ~m/peers[~i]/policy
+		; Preserve disconnection age across uninterrupted membership.
+		&if !&(and i1 %old/local, %old/remote) {
+			~m/peers[~i]/since = %now
+			~m/peers[~i]/retry = %now
+		}
+		~m/peers[~i]/policy = ~policy[~i]
+		~i = add i64 ~i, 1
+	}
+	~m/now = %now
+	~m/epoch = %epoch
+	~m/started = true
+	&ret true
+}
+
+; Bootstrap once from the selected durable roster snapshot.
+define i1 @manager.start(&ref %Manager ~m, &const %Rosters ~sets, i32 %epoch, i64 %now) {
+	&try !~m/started
+	&ret @roster(~m, ~sets, %epoch, %now)
+}
+
+; The caller supplies the pinned roster for the accepted epoch block.
+define i1 @manager.transition(&ref %Manager ~m, &const %Rosters ~sets, &const %Chain ~chain,
+		i32 %epoch, i32 %slot, i64 %block, i64 %now) {
+	&try ~m/started
+	&try icmp eq i32 ~chain/config/epoch, 12
+	&try icmp eq i32 ~chain/config/cores, 2
+	&try @peers.transition(~chain, ~m/epoch, %epoch, %slot, %block)
+	&ret @roster(~m, ~sets, %epoch, %now)
+}
+
+; Publish a replacement atomically. A grid-only event repeats the live handle.
+define private void @publish(&ref %ManagedPeer ~p, i64 %old, &ref %PeerEvent ~out) {
+	~out/peer = ~p/key
+	~out/old = %old
+	~out/handle = ~p/link/handle
+	~out/initiated = ~p/link/initiated
+	~out/announce = and i1 ~p/policy/announce, &(icmp ne i64 ~p/link/handle, 0)
+	~p/announced = ~out/announce
+	~out/progress = true
+	&ret
+}
+
+; Resolve a crossed connection only after matching the authenticated identity.
+define private i1 @install(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %handle, i64 %expected,
+		&const %NetEvent ~event, &ref %PeerEvent ~out) {
+	%key = @slice.from<&const i8>(&addr(~event/peer[0]), 32)
+	%outbound = icmp ult i64 %expected, ~m/count
+	; An inbound reservation is independent of the remote roster index.
+	&if %i = @find(~m, %key) {
+		%r = ~m/peers[%i]/policy
+		%required = and i1 %r/local, %r/remote
+		%direction = icmp eq i64 ~event/initiator, &(zext i1 %outbound to i64)
+		%target = or i1 &(xor i1 %outbound, true), &(icmp eq i64 %expected, %i)
+		%allowed = and i1 %required, &(icmp eq i64 ~event/value, 0)
+		; Standard validator links can never be satisfied by evidence or guest traffic.
+		&if and i1 %allowed, &(and i1 %direction, %target) {
+			%lost = &try(success) @peers.install(%r, ~m/peers[%i]/link, %handle, %outbound)
+			; The incumbent may have won without changing any stream ownership.
+			&if icmp ne i64 %lost, %handle {
+				; Closing a displaced parent retires all of its children.
+				&if icmp ne i64 %lost, 0 {
+					&try(success) @link.control(~ep, &NetOp::Close, %lost, 0)
+				}
+				@publish(~m/peers[%i], %lost, ~out)
+				&ret true
+			}
+		}
+	}
+	; Release rejected and duplicate connections even if already authenticated.
+	&try(success) @link.control(~ep, &NetOp::Close, %handle, 0)
+	&ret true
+}
+
+; Maintain independent accept reservations so a slow handshake cannot block others.
+define private i1 @accept(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %i, &ref %PeerEvent ~out) {
+	%id = ~m/accepts[%i]
+	; Start once and retain the handle until the provider reports completion.
+	&if icmp eq i64 %id, 0 {
+		~m/accepts[%i] = &try(success) @link.control(~ep, &NetOp::Accept, 0, 0)
+		~out/progress = true
+		&ret true
+	}
+	; The provider automatically retires an unpublished failed reservation.
+	&if %event = @link.poll(~ep, %id) {
+		; QUICHE bounds pending handshakes independently of application progress.
+		&if icmp eq i64 %event/status, &NetStatus::Pending { &ret true }
+		~e = %event
+		&try @install(~m, ~ep, %id, ~m/count, ~e, ~out)
+	}
+	~m/accepts[%i] = 0
+	~out/progress = true
+	&ret true
+}
+
+; Disconnect the published generation and retain a short reconnect backoff.
+define private i1 @retire(&ref %ManagedPeer ~p, &ref %Endpoint ~ep, i64 %now, &ref %PeerEvent ~out) {
+	%id = ~p/link/handle
+	&try(success) @link.control(~ep, &NetOp::Close, %id, 0)
+	~p/link = zeroinitializer
+	~p/since = %now
+	~p/retry = add i64 %now, 250
+	@publish(~p, %id, ~out)
+	&ret true
+}
+
+; A stream owner may drop an offending parent. Ignore stale generations.
+define i1 @manager.disconnect(&ref %Manager ~m, &ref %Endpoint ~ep, %Bytes %key, i64 %handle) {
+	&try icmp ne i64 %handle, 0
+	%i = &try(success) @find(~m, %key)
+	&try icmp eq i64 ~m/peers[%i]/link/handle, %handle
+	~discard: %PeerEvent = zeroinitializer
+	&ret @retire(~m/peers[%i], ~ep, ~m/now, ~discard)
+}
+
+; Poll an established connection or detach it after loss or roster removal.
+define private i1 @live(&ref %ManagedPeer ~p, &ref %Endpoint ~ep, i64 %now, &ref %PeerEvent ~out) {
+	%id = ~p/link/handle
+	; Disconnected slots need only their separate dial turn.
+	&if icmp eq i64 %id, 0 { &ret true }
+	; A roster transition can remove an otherwise healthy connection.
+	&if and i1 ~p/policy/local, ~p/policy/remote {
+		; A surviving link may have acquired or lost an announcement obligation.
+		&if %event = @link.poll(~ep, %id) {
+			&try icmp ne i64 %event/status, &NetStatus::Pending
+			; Inform the stream owner without forcing another handshake.
+			&if icmp ne i1 ~p/announced, ~p/policy/announce {
+				@publish(~p, %id, ~out)
+			}
+			&ret true
+		}
+	}
+	&ret @retire(~p, ~ep, %now, ~out)
+}
+
+; Keep dialing independent of incoming links until crossed attempts settle.
+define private i1 @dial(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %i, &ref %PeerEvent ~out) {
+	%id = ~m/peers[%i]/dial
+	%r = ~m/peers[%i]/policy
+	; Poll or cancel an existing operation before considering another start.
+	&if icmp ne i64 %id, 0 {
+		; Retire an obsolete or overdue dial without waiting for transport timers.
+		&if or i1 &(xor i1 &(and i1 %r/local, %r/remote), true), &(icmp uge i64 ~m/now, ~m/peers[%i]/expires) {
+			&try(success) @link.control(~ep, &NetOp::Close, %id, 0)
+		} &else &if %event = @link.poll(~ep, %id) {
+			; A pending dial still owns its original handle and deadline.
+			&if icmp eq i64 %event/status, &NetStatus::Pending { &ret true }
+			~e = %event
+			&try @install(~m, ~ep, %id, %i, ~e, ~out)
+		}
+		~m/peers[%i]/dial = 0
+		~m/peers[%i]/retry = add i64 ~m/now, 250
+		~out/progress = true
+		&ret true
+	}
+	; Throttle repeated failures without changing the original fallback clock.
+	&if icmp ult i64 ~m/now, ~m/peers[%i]/retry { &ret true }
+	%elapsed = sub i64 ~m/now, ~m/peers[%i]/since
+	; Only the preferred side starts immediately after joining the roster.
+	&if @peers.due(%r, ~m/peers[%i]/link, false, %elapsed) {
+		%key = @slice.from<&const i8>(&addr(~m/peers[%i]/key[0]), 32)
+		~m/peers[%i]/dial = &try(success) @link.dial(~ep, ~m/peers[%i]/port, 0, %key)
+		~m/peers[%i]/expires = add i64 ~m/now, 5000
+		~out/progress = true
+	}
+	&ret true
+}
+
+; After the caller pumps once, visit at most one round and emit at most one
+; link change. Budget counts reservations, established links and dial turns.
+define ?%PeerEvent @manager.step(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %now, i64 %budget) {
+	; Reject a missing snapshot or a clock outside the safe deadline range.
+	&if !~m/started { &ret(none) }
+	; Backward time would turn the fallback subtraction into a huge elapsed time.
+	&if icmp ult i64 %now, ~m/now { &ret(none) }
+	; Leave room for the longest handshake deadline.
+	&if icmp ugt i64 %now, 18446744073709546615 { &ret(none) }
+	~m/now = %now
+	~out: %PeerEvent = zeroinitializer
+	%round = mul i64 ~m/count, 3
+	%limit = call i64 @llvm.umin.i64(i64 %budget, i64 %round)
+	~n: i64 = 0
+	; Advance before returning a change so busy peers cannot monopolize the loop.
+	&while icmp ult i64 ~n, %limit {
+		%at = ~m/cursor
+		~m/cursor = urem i64 &(add i64 %at, 1), %round
+		%i = urem i64 %at, ~m/count
+		; Post inbound reservations before initiating any outbound handshakes.
+		&if icmp ult i64 %at, ~m/count {
+			; Failure to reserve a bounded slot indicates a broken endpoint.
+			&if !@accept(~m, ~ep, %i, ~out) { &ret(none) }
+		; Detect lost connections before deciding whether to reconnect.
+		} &else &if icmp ult i64 %at, &(mul i64 ~m/count, 2) {
+			; A published handle must remain closeable after remote loss.
+			&if !@live(~m/peers[%i], ~ep, %now, ~out) { &ret(none) }
+		; Give each configured key one independent outbound turn.
+		} &else {
+			; Do not consume a failed control result as a new dial.
+			&if !@dial(~m, ~ep, %i, ~out) { &ret(none) }
+		}
+		; Return the copied change before any other operation can replace it.
+		&if icmp ne i64 &(or i64 ~out/old, ~out/handle), 0 {
+			~out/deadline = %now
+			&ret ~out
+		}
+		~n = add i64 ~n, 1
+	}
+	; Idle callers still pump often enough to observe socket and timer activity.
+	%idle = add i64 %now, 10
+	~out/deadline = select i1 ~out/progress, i64 %now, i64 %idle
+	&ret ~out
+}
