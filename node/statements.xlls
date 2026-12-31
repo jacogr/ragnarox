@@ -18,7 +18,7 @@
 ; Only immutable journal rows can back a long-lived observation view.
 %Statements = &struct {
 	log: %AuditJournal, claims: [6 x %Announcement], votes: [12 x %Vote],
-	ownDuty: i64, ownVote: i64
+	opened: i1, hash: [32 x i8], local: i64, ownDuty: i64, ownVote: i64
 }
 
 ; Only six validators and one released report fit the 18 event bound.
@@ -54,9 +54,15 @@ define private ?i64 @statements.apply(&ref %Observations ~view, i64 %core, %Byte
 	&ret &try @release.observe(~view, 0, %core, %support, %row/body)
 }
 
+; A new completion must match the reconstructed scope and signing message.
+define private i1 @statements.matches(&const %AuditIntent ~expected, &const %AuditIntent ~actual) {
+	&try @str.equal(@slice.from<&const i8>(&addr(~expected/key[0]), 69), @slice.from<&const i8>(&addr(~actual/key[0]), 69))
+	&ret @str.equal(@slice.from<&const i8>(&addr(~expected/binding[0]), 32), @slice.from<&const i8>(&addr(~actual/binding[0]), 32))
+}
+
 ; Reconstruct the exact local intent from a verified evidence row.
 define private i1 @statements.backed(&const %Observations ~view, &const %Store ~db, i64 %revision,
-		i64 %local, i64 %core, %AuditRow %row) {
+		i64 %local, i64 %core, %AuditRow %row, ptr(%AuditIntent) %fresh) {
 	~intent: %AuditIntent
 	; An announcement is block-specific and the entire signed packet must match.
 	&if icmp eq i8 %row/kind, 240 {
@@ -66,6 +72,8 @@ define private i1 @statements.backed(&const %Observations ~view, &const %Store ~
 		%request = &try(success) @announce.message(~view/block, ~claim, ~msg)
 		%scope = @slice.from<&const i8>(&addr(~view/block/hash[0]), 32)
 		&try @auditstore.intent(~intent, %request/key, 240, %scope, %request/message)
+		; A pending completion is checked again by the atomic writer.
+		&if icmp ne ptr %fresh, null { &ret @statements.matches(~intent, %fresh[0]) }
 		&try @auditstore.reserve(~db, %revision, ~intent, false)
 		&try icmp eq i8 ~intent/prior/status, &ReservationStatus::Complete
 		&ret @str.equal(~intent/prior/signed, %row/body)
@@ -77,6 +85,8 @@ define private i1 @statements.backed(&const %Observations ~view, &const %Store ~
 	%statement = &try(success) @vote.statement(~view/block, %core, %local, %vote/valid, ~data)
 	%report = @slice.from<&const i8>(&addr(~view/block/reports/data[%core]/hash[0]), 32)
 	&try @auditstore.intent(~intent, %statement/key, 145, %report, %statement/message)
+	; A pending completion is checked again by the atomic writer.
+	&if icmp ne ptr %fresh, null { &ret @statements.matches(~intent, %fresh[0]) }
 	&try @auditstore.reserve(~db, %revision, ~intent, false)
 	&try icmp eq i8 ~intent/prior/status, &ReservationStatus::Complete
 	%signature = &try(success) @release.signature(~view/block, %vote, ~intent/prior/signed)
@@ -86,6 +96,7 @@ define private i1 @statements.backed(&const %Observations ~view, &const %Store ~
 ; Recover the complete authenticated prefix before exposing any decision.
 define i1 @statements.open(&ref %Statements ~s, &ref %Observations ~view, &const %Store ~db, i64 %revision,
 		i64 %local, i64 %core, %Bytes %support, i64 %seconds) {
+	~s/opened = false
 	%hash = @slice.from<&const i8>(&addr(~view/block/hash[0]), 32)
 	&try @statements.profile(~view, %core)
 	&try icmp ult i64 %local, 6
@@ -97,6 +108,7 @@ define i1 @statements.open(&ref %Statements ~s, &ref %Observations ~view, &const
 	~view/votes = @slice.from(&addr(~s/votes[0]), 12)
 	~view/announced = 0
 	~view/voted = 0
+	~s/local = %local
 	~s/ownDuty = -1
 	~s/ownVote = -1
 	~i: i64 = 0
@@ -107,10 +119,10 @@ define i1 @statements.open(&ref %Statements ~s, &ref %Observations ~view, &const
 		%author = &try(success) @statements.apply(~view, %core, %support, %row)
 		&try icmp ne i64 %author, -1
 		%ours = @str.equal(%row/peer, ~view/block/validators/data[%local]/ed/bytes)
+		&try icmp eq i1 %ours, &(icmp eq i64 %author, %local)
 		; A local release must authenticate under the bound local key.
 		&if %ours {
-			&try @statements.backed(~view, ~db, %revision, %local, %core, %row)
-			&try icmp eq i64 %author, %local
+			&try @statements.backed(~view, ~db, %revision, %local, %core, %row, null)
 			; Save only the log index, never a pointer into scratch.
 			&if icmp eq i8 %row/kind, 240 {
 				~s/ownDuty = ~i
@@ -123,12 +135,19 @@ define i1 @statements.open(&ref %Statements ~s, &ref %Observations ~view, &const
 		}
 		~i = add i64 ~i, 1
 	}
+	~s/hash = ~view/block/hash
+	~s/opened = true
 	&ret true
 }
 
 ; Validate against a disposable copy so a rejected or uncommitted event cannot change fork choice.
 define ?i1 @statements.admit(&ref %Statements ~s, &const %Observations ~view, &const %Store ~db, i64 %revision,
 		i64 %core, %Bytes %support, %AuditRow %row, ptr(%AuditIntent) %intent) {
+	; A failed replay cannot authorize a subsequent append.
+	&if !~s/opened { &ret false }
+	%hash = @slice.from<&const i8>(&addr(~view/block/hash[0]), 32)
+	; An ordered release on one fork cannot establish duty on another.
+	&if !@str.equal(%hash, @slice.from<&const i8>(&addr(~s/hash[0]), 32)) { &ret false }
 	~votes = ~s/votes
 	~claims = ~s/claims
 	~trial = ~view
@@ -136,9 +155,26 @@ define ?i1 @statements.admit(&ref %Statements ~s, &const %Observations ~view, &c
 	~trial/votes = @slice.from(&addr(~votes[0]), 12)
 	; Reject untrusted bytes without aborting the owner.
 	&if %author = @statements.apply(~trial, %core, %support, %row) {
-		; Retransmission needs no mutation.
-		&if icmp eq i64 %author, -1 { &ret true }
-		%hash = @slice.from<&const i8>(&addr(~view/block/hash[0]), 32)
+		; A repeated relay cannot complete an outstanding reservation.
+		&if icmp eq i64 %author, -1 { &ret icmp eq ptr %intent, null }
+		; The local position was bound by the authenticated open.
+		&if icmp uge i64 ~s/local, 6 { &ret false }
+		%ours = @str.equal(%row/peer, ~view/block/validators/data[~s/local]/ed/bytes)
+		; A peer cannot publish our signature on a different fork for us.
+		&if icmp ne i1 %ours, &(icmp eq i64 %author, ~s/local) { &ret false }
+		; Enforce the same local publication order as replay before writing.
+		&if %ours {
+			; Reuse of an earlier signature still requires a duty on this branch.
+			&if icmp eq i8 %row/kind, 145 {
+				; The caller must reload the committed duty before judging.
+				&if icmp uge i64 ~s/ownDuty, ~s/log/tail/count { &ret false }
+				; A local signer can issue only one sign.
+				&if icmp ne i64 ~s/ownVote, -1 { &ret false }
+			}
+			; Only a matching new intent or verified completed response may be stored.
+			&if !@statements.backed(~trial, ~db, %revision, ~s/local, %core, %row, %intent) { &ret false }
+		; Remote evidence can precede its announcement but has no signing rights.
+		} &else &if icmp ne ptr %intent, null { &ret false }
 		; A failed write is a local error requiring restart.
 		&if !@auditstore.commit(~db, %revision, %hash, ~s/log/tail, %row, %intent) { &ret(none) }
 		&ret true
@@ -149,6 +185,8 @@ define ?i1 @statements.admit(&ref %Statements ~s, &const %Observations ~view, &c
 ; Reconcile completed signing rights against all authenticated local histories.
 define i1 @statements.restore(&const %Statements ~s, &const %Observations ~view, &const %Store ~db,
 		i64 %revision, i64 %local, i64 %core, i1 %released) {
+	&try ~s/opened
+	&try icmp eq i64 %local, ~s/local
 	&try @statements.profile(~view, %core)
 	&try icmp ult i64 %local, 6
 	; Tiny draws both cores and filters the single missing report.

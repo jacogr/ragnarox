@@ -48,3 +48,10 @@ A completed judgment needs a matching entry on at least one retained
 release of the report. An inconsistent archive fails reopening. These
 checks assume a current local signing ledger. Never use an older copy to
 resume signing after later activity.
+
+Only the local publication path can introduce a statement signed by the
+local key. A local judgment requires an earlier committed local duty on
+this block, even when reusing a signature. A distinct remote signer’s
+judgment may arrive before its announcement. Run
+`python3 verification/node/statements.py` to exercise these rules with
+authenticated Tiny packets and a resident journal at both optimization levels.
