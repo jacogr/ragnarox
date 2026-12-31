@@ -55,7 +55,9 @@ and stream lifecycle.
    peer checks its CE 147 recovery against the reconstructed bytes.
 4. Each node distributes its local CE 240 announcement and standard
    CE 145 judgment. All six views must remain pending after the
-   announcements and pass after the judgments.
+   announcements and pass after the judgments. Compare each local
+   identity against its pin and every other replay field across peers,
+   including all six distinct statements of each kind.
 
 The author checks an independent commitment. After import and storage
 reopen the runner compares each receiver's complete 19-record map and

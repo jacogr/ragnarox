@@ -125,8 +125,10 @@ class Mesh(ExitStack):
         # Native verification must reject the signed block before any mutation.
         try:
             engine.step(wire, 1)
+        # An unrelated framing or link failure cannot satisfy this test.
         except ValueError as exc:
             require(str(exc).startswith("rejected at stage "), exc)
+        # Any successful transition would have trusted the corrupt seal.
         else:
             raise ValueError("accepted an altered seal")
         require(before == (engine.state, engine.root, tuple(engine.headers)), "rejected block changed state")
@@ -160,6 +162,20 @@ class Mesh(ExitStack):
             require(digest(self.engines[i].headers[0]) == tip, "announced header")
         print(self.level, "slot", slot, len(self.maps[slot]), self.engines[slot].root.hex(), flush=True)
 
+    def check_views(self, issued, complete):
+        """Compare every replay field with the signed fanout and each local identity."""
+        count = 12 if complete else 6
+        require(len(issued) == len(set(issued)) == count, "distinct statements")
+        expected = tuple(value for pair in issued for value in pair)
+        opening = self.apps[0].observations()[:8]
+        # Only the local validator key differs across these deterministic views.
+        for i, app in enumerate(self.apps):
+            fields = app.observations()
+            require(len(fields) == 9 + 2 * count, ("audit count", i))
+            require(fields[8] == self.keys[i][0], ("audit identity", i))
+            require(fields[:8] == opening and fields[9:] == expected, ("audit transcript", i))
+            require(app.audited == complete, ("audit quorum", i))
+
     def exchange(self):
         """Run the deterministic report, availability and audit schedule."""
         self.start()
@@ -183,15 +199,17 @@ class Mesh(ExitStack):
         for i in range(5):
             self.call(i, 0 if i == 3 else 3, 147)
             require(self.apps[i].direct == self.apps[5].recovered, "direct package")
+        issued = []
         # Announcements and judgments use disjoint listeners and identical peer pins.
         for kind in (240, 145):
             # A signer produces one statement for all six recipients.
             for i, app in enumerate(self.apps):
                 request = app.request(kind, self.keys[(i+1) % 6][0])
+                issued.append((bytes([kind]), request[0]))
                 # Include local admission without contacting the network.
                 for j in range(6):
                     self.call(i, j, kind, request)
-            require(all(app.audited == (kind == 145) for app in self.apps), "audit quorum")
+            self.check_views(issued, kind == 145)
         print(self.level, "six matching maps and verified audit views", flush=True)
 
 
