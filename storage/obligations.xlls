@@ -1,0 +1,61 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Store fork duties separately so completion never rewrites shard data.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.take, @reader.le64, @reader.empty }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+&import <rx-assurance:retention> { %Custody }
+
+; Include closed obligations to prevent delayed replays from renewing a hold.
+define i1 @duties.pack(&const %Custody ~store, %Bytes %id, %Slice(i8) %dst, &ref %Bytes ~result) {
+	~w: %Writer = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 32, %id)
+	&try @writer.le64(~w, ~store/until)
+	&try @writer.le64(~w, ~store/count)
+	&try icmp ule i64 ~store/count, ~store/obligations/len
+	~i: i64 = 0
+	; Each fork has its own immutable ID and one completion flag.
+	&while icmp ult i64 ~i, ~store/count {
+		%item = ~store/obligations/data[~i]
+		&try @bytes.write.fixed(~w, 32, %item/origin)
+		&try @writer.byte(~w, &(zext i1 %item/closed to i8))
+		~i = add i64 ~i, 1
+	}
+	&try @catalog.seal(~w)
+	~result = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret true
+}
+
+; Populate a new custody view only from a complete, matching record.
+define i1 @duties.unpack(&ref %Custody ~store, %Bytes %id, %Bytes %value, i64 %now) {
+	%payload = &try(success) @catalog.payload(%value)
+	~r: %Reader = @reader.from(%payload)
+	%owner = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%owner, %id)
+	%until = &try(success) @reader.le64(~r)
+	&try icmp uge i64 %until, 2419200
+	&try icmp ule i64 &(sub i64 %until, 2419200), %now
+	%n = &try(success) @reader.le64(~r)
+	&try icmp ne i64 %n, 0
+	&try icmp ule i64 %n, ~store/obligations/len
+	~store/until = %until
+	~store/count = %n
+	~store/open = 0
+	~i: i64 = 0
+	; Derive the outstanding count instead of persisting an independent total.
+	&while icmp ult i64 ~i, %n {
+		%origin = &try(success) @reader.take(~r, 32)
+		%flag = &try(success) @reader.byte(~r)
+		&try icmp ule i8 %flag, 1
+		~store/obligations/data[~i]/origin = %origin
+		~store/obligations/data[~i]/closed = icmp eq i8 %flag, 1
+		; Every open origin independently pins the audit chunk.
+		&if icmp eq i8 %flag, 0 { ~store/open = add i64 ~store/open, 1 }
+		~i = add i64 ~i, 1
+	}
+	&ret @reader.empty(~r)
+}

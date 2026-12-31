@@ -327,3 +327,43 @@ judgments, or A, public key and parent hash for assurances. The
 binding is the BLAKE2b-256 digest of the complete signing message.
 The only permitted response is the exact 64-byte signature. Validator
 indices, epochs, revisions and tranches never create new rights.
+
+## Archival availability
+
+Use [custody](custody.xlls) with the assignment independently recovered
+from the accepted state and the original ordered validator keys.
+Authenticate origin identities, fork ancestry, time and audit outcomes
+as described in [assurance](../assurance/README.md). Every operation
+checks the persisted chain clock. Supply JAM seconds from a trusted
+clock shared across callers. Reacquire after every change and serialize
+serving against clock changes. An uncertain commit requires readback.
+
+`Attach` and `Split` require a verified complete delivery, including
+after expiry. Use `Split` before discharging a common audit hold.
+`Audited` closes only the supplied origin. `Read` projects a fresh view
+without extending retention. A successful read can still have no
+eligible rows. Use the existing custody accessors to check serving
+eligibility. Archive retention is indefinite, including closed fork
+records. It confers no right to serve expired exports or completed
+audit chunks. Physical pruning is deferred.
+
+The C and D keys each append the same BLAKE2b-256 identity. Its
+preimage is RXC1, core count, epoch length and assignment slot (u32),
+core, validator index and validator count (u64), report digest and
+all Ed25519 public keys in order. Integers use little endian.
+
+* C stores the identity, variable-length audit chunk, segment root,
+  outer path, audit chunk digest, then one variable-length shard and
+  inner path per export and proof page. Each path is a u64 length
+  followed by length-prefixed nodes. Byte strings use the protocol
+  natural length encoding. Recovery verifies all proofs.
+* D stores the identity, u64 deadline, u64 count and each 32-byte
+  origin plus a one-byte closure flag. Recovery counts open duties.
+  Both rows end in a BLAKE2b-256 checksum.
+
+Keep the target and all inputs alive, separate from scratch. Provide
+one row descriptor per shard and enough path descriptors for the
+shared outer path and every inner path. Size the data buffer for C,
+both duty buffers for 80 plus 33 bytes per origin, and obligation
+slots for the complete history including any new children. The
+returned view borrows the target and workspace.

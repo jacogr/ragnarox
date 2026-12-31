@@ -1,0 +1,126 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Store one verified column for an assignment and ordered validator set.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from, @writer.le32, @writer.le64 }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.le64, @reader.empty }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable, @bytes.read.variable }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+&import <rx-assurance:column> { %Column, %CustodyTarget, %CustodyRow, @column.complete, @column.start }
+
+%ColumnSpace = &struct { rows: %Slice(%CustodyRow), paths: %Slice(%Bytes) }
+
+; Use exactly the identity fields of column.same. The report digest
+; already covers the full availability specification.
+define i1 @archive.identity(&const %CustodyTarget ~t, &ref [32 x i8] ~out) {
+	&try icmp ule i64 ~t/validators/len, 1023
+	&try icmp ult i64 ~t/validator, ~t/validators/len
+	~data: [32808 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~data[0]), 32808))
+	&try @bytes.write.fixed(~w, 4, &s"RXC1")
+	&try @writer.le32(~w, ~t/cfg/cores)
+	&try @writer.le32(~w, ~t/cfg/epoch)
+	&try @writer.le32(~w, ~t/slot)
+	&try @writer.le64(~w, ~t/core)
+	&try @writer.le64(~w, ~t/validator)
+	&try @writer.le64(~w, ~t/validators/len)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~t/digest[0]), 32)))
+	~i: i64 = 0
+	; Rotation anywhere in the electorate changes the column identity.
+	&while icmp ult i64 ~i, ~t/validators/len {
+		&try @bytes.write.fixed(~w, 32, ~t/validators/data[~i]/ed/bytes)
+		~i = add i64 ~i, 1
+	}
+	@blake2b.256(@slice.from<&const i8>(&addr(~data[0]), ~w/pos), ~out)
+	&ret true
+}
+
+; Paths can include a neighboring leaf of variable width.
+define private i1 @archive.path(&ref %Writer ~w, %Slice(&const %Bytes) %path) {
+	&try @writer.le64(~w, %path/len)
+	~i: i64 = 0
+	; Keep proof elements in the exact verified order.
+	&while icmp ult i64 ~i, %path/len {
+		&try @bytes.write.variable(~w, -1, %path/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; The outer path, audit digest and row root are common to every row.
+define i1 @archive.pack(&const %Column ~column, %Slice(i8) %dst, &ref %Bytes ~result) {
+	&try @column.complete(~column)
+	~id: [32 x i8]
+	&try @archive.identity(~column/target, ~id)
+	~w: %Writer = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~id[0]), 32)))
+	&try @bytes.write.variable(~w, -1, ~column/audit/chunk/data)
+	&try @bytes.write.fixed(~w, 32, ~column/audit/segments)
+	&try @archive.path(~w, ~column/audit/path)
+	~audit: [32 x i8]
+	@blake2b.256(~column/audit/chunk/data, ~audit)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~audit[0]), 32)))
+	~i: i64 = 0
+	; Export rows are followed by their proof pages.
+	&while icmp ult i64 ~i, ~column/rows/len {
+		%row = ~column/rows/data[~i]/shard
+		&try @bytes.write.variable(~w, -1, %row/chunk/data)
+		&try @archive.path(~w, %row/inner)
+		~i = add i64 ~i, 1
+	}
+	&try @catalog.seal(~w)
+	~result = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret true
+}
+
+; Consume a disjoint descriptor prefix for each borrowed path.
+define private ?%Slice(&const %Bytes) @archive.read.path(&ref %Reader ~r, &ref %Slice(%Bytes) ~slots) {
+	%n = &try @reader.le64(~r)
+	%path = &try @slice.sub(~slots, 0, %n)
+	~slots = &try @slice.sub(~slots, %n, &(sub i64 ~slots/len, %n))
+	~i: i64 = 0
+	; Retain the immutable encoded bytes until all requests have completed.
+	&while icmp ult i64 ~i, %n {
+		%path/data[~i] = &try @bytes.read.variable(~r, -1)
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const %Bytes>(%path/data, %n)
+}
+
+; Rebuild from the target independently derived from accepted state.
+define i1 @archive.unpack(&const %CustodyTarget ~target, %Bytes %row, %ColumnSpace %space, &ref %Column ~out) {
+	%payload = &try(success) @catalog.payload(%row)
+	~r: %Reader = @reader.from(%payload)
+	~id: [32 x i8]
+	&try @archive.identity(~target, ~id)
+	%key = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%key, &(@slice.from<&const i8>(&addr(~id[0]), 32)))
+	~out = &try(success) @column.start(~target, %space/rows)
+	~paths = %space/paths
+	~out/audit/chunk/index = ~target/validator
+	~out/audit/chunk/data = &try(success) @bytes.read.variable(~r, -1)
+	~out/audit/segments = &try(success) @reader.take(~r, 32)
+	~out/audit/path = &try(success) @archive.read.path(~r, ~paths)
+	~out/received = true
+	%audit = &try(success) @reader.take(~r, 32)
+	~digest: [32 x i8]
+	@blake2b.256(~out/audit/chunk/data, ~digest)
+	&try @str.equal(%audit, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	~i: i64 = 0
+	; Derive row ordinals and validator from the authenticated target.
+	&while icmp ult i64 ~i, ~target/rows {
+		~out/rows/data[~i]/shard/chunk/index = ~target/validator
+		~out/rows/data[~i]/shard/chunk/data = &try(success) @bytes.read.variable(~r, -1)
+		~out/rows/data[~i]/shard/audit = %audit
+		~out/rows/data[~i]/shard/root = ~out/audit/segments
+		~out/rows/data[~i]/shard/outer = ~out/audit/path
+		~out/rows/data[~i]/shard/inner = &try(success) @archive.read.path(~r, ~paths)
+		~out/rows/data[~i]/present = true
+		~i = add i64 ~i, 1
+	}
+	&try @reader.empty(~r)
+	&ret @column.complete(~out)
+}
