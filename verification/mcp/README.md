@@ -18,7 +18,8 @@ for level in 0 3; do
 done
 ```
 
-The check covers absolute pathname limits, ownership and mode checks,
+The check requires prompt failure without a connection when stdin, stdout
+or both are closed. It also covers pathname limits, ownership and mode checks,
 refusal to replace links, regular files or live listeners, cleanup of a
 stale private socket and byte-for-byte relay across fragmented transfers.
 The local listener requires the node's exclusive data directory lock

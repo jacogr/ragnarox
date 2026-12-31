@@ -56,6 +56,26 @@ def verify(source):
             peer, _ = server.accept()
             peer.close()
             assert path.is_socket()
+            # A missing stdin or stdout must fail before even connecting.
+            for closed in ((0,), (1,), (0, 1)):
+                def close_standard(fds=closed):
+                    """Close only the child descriptors after pipe setup."""
+                    for fd in fds:
+                        os.close(fd)
+
+                with subprocess.Popen([binary, "mcp", base], cwd=base, env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, preexec_fn=close_standard) as child:
+                    try:
+                        # Keep parent stdin open so a broken relay cannot exit via EOF.
+                        assert child.wait(timeout=2) == 1
+                        assert child.stdout.read() == b"" and child.stderr.read() == b""
+                        assert not select.select([server], [], [], 0)[0]
+                    finally:
+                        # Bound a regression that polls a reused descriptor forever.
+                        if child.poll() is None:
+                            child.kill()
+
             with subprocess.Popen([binary, "mcp", base], cwd=base, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
