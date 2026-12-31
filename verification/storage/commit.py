@@ -27,7 +27,6 @@ def case(lib, file, mode):
     db = lib.rx_begin(path, len(path) + 1, store)
     require(db, "writer setup")
     reader = c.c_void_p()
-    require(not lib.sqlite3_open(path, c.byref(reader)), "open reader")
     sql = []
     releases = []
 
@@ -51,7 +50,9 @@ def case(lib, file, mode):
         """Force SQLite to roll back automatically on a non-busy error."""
         return 1
 
+    # Cover partial reader setup as well as a failed assertion.
     try:
+        require(not lib.sqlite3_open(path, c.byref(reader)), "open reader")
         # A veto must reach the commit hook without a reader lock.
         if mode == "veto":
             lib.sqlite3_commit_hook(db, veto, None)
@@ -79,9 +80,15 @@ def case(lib, file, mode):
             suffix = [] if mode == "deny" else [b"ROLLBACK"]
             require(sql == [b"COMMIT"] * count + suffix, sql)
         print(mode, count, round(elapsed * 1000, 2), "ms")
+    # Release both connections before checking either close result.
     finally:
-        require(not lib.sqlite3_close(reader), "close reader")
-        require(lib.rx_close(store), "close writer")
+        reader_error = lib.sqlite3_close(reader)
+        writer_closed = lib.rx_close(store)
+        require(not reader_error and writer_closed, "close connections")
+    # A duplicate insert fails after open and acquisition of the writer lock.
+    if ok:
+        require(not lib.rx_begin(path, len(path) + 1, store), "duplicate setup")
+        require(not store[0], "failed setup retained writer")
     require(lib.rx_reopen(path, len(path) + 1), "native reopen")
     with closing(sqlite3.connect(file)) as check:
         rows = check.execute("SELECT k,v FROM rx").fetchall()
