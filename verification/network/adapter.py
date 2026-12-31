@@ -162,11 +162,13 @@ def wait(left, right, action):
     raise TimeoutError("loopback progress")
 
 
+# Share handshake checks across both protocol choices and dial directions.
 def connect(left, right, a, b, protocol):
     """Authenticate both ends with opposite local orderings of the ALPN list."""
     accept = right.ready(ACCEPT)
     dial = left.ready(DIAL, right.port, protocol, b[0])
 
+    # Wait for mutual authentication before allowing any stream operations.
     def both():
         """Poll each retained handshake at most once per cycle."""
         x, y = left.call(LINK, dial), right.call(LINK, accept)
@@ -182,6 +184,7 @@ def connect(left, right, a, b, protocol):
     return dial, accept
 
 
+# Exercise independent streams while one receiver applies backpressure.
 def exchange(left, right, a, b):
     """Exercise ALPN mapping, stream identity and bounded partial transfers."""
     dial, accept = connect(left, right, a, b, 1)
@@ -241,6 +244,7 @@ def exchange(left, right, a, b):
                     if expected == PENDING:
                         require(poll.value == 0, "progress before FIN")
                     left.ready(FINISH, outgoing)
+                    # A successful FIN consumes the right to finish this direction.
                     require(left.call(FINISH, outgoing).status == ERROR, "duplicate FIN")
         # Stream identity becomes available with the first data.
         if other is None:
@@ -336,18 +340,21 @@ def exchange(left, right, a, b):
     right.ready(CLOSE, accept)
 
 
+# Check certificate validation before any network handshake can obscure a bind failure.
 def invalid_pins(image, a, b):
     """Reject malformed leaves even when the certificate carries the correct key."""
     key, secret, cert = a
     name = identities.dns(key)
     require(name == b"ekech6otoji4lz6lk3olyd5wlstspwe4x5affrnm6udcda26bpdxa", "Tiny DNS")
     require(identities.dns(bytes([255])*32) == b"e" + b"7"*51 + b"b", "DNS final bit")
+    # Change only the outer algorithm identifier to test agreement with the signed body.
     scheme = cert.rindex(identities.ED25519) + len(identities.ED25519) - 1
     leaves = [cert + b"\0", cert[:scheme] + b"\x71" + cert[scheme+1:]]
     # Sign each altered SAN so a bad signature cannot mask a name check.
     for names in ([], [b"localhost"], [name.upper()], [name, name]):
         message = identities.body(key, 1, names)
         leaves.append(identities.certificate(message, ed25519(1, message)[1]))
+    # Use the same accepting endpoint for every malformed peer certificate.
     invalid = [config(b, [(key, secret, leaf)], PROTOCOLS) for leaf in leaves]
     # Use a nonlocal claimed key to isolate the key/leaf mismatch.
     invalid.extend([config(b, [(key, secret, b[2])], PROTOCOLS),
@@ -360,6 +367,7 @@ def invalid_pins(image, a, b):
         require(not owner.value, "leaked endpoint")
 
 
+# Check local destination policy before starting a valid exchange.
 def invalid_dials(left, right, a, b):
     """Refuse an unknown destination key or an out-of-range protocol index."""
     # A lazy backend can defer validation until the first link poll.
@@ -373,8 +381,10 @@ def invalid_dials(left, right, a, b):
         require(event.status == ERROR, "invalid dial accepted")
 
 
+# Exercise link exhaustion without requiring a second endpoint to complete a handshake.
 def pending_links(node):
     """Pending accepts consume bounded slots and retired handles stay invalid."""
+    # Fill all 64 slots with distinct pending requests.
     pending = [node.ready(ACCEPT) for _ in range(64)]
     require(0 < pending[0] and pending == sorted(set(pending)), "link allocation")
     require(node.call(LINK, pending[0]).status == PENDING, "idle accept")
@@ -388,6 +398,7 @@ def pending_links(node):
         node.ready(CLOSE, handle)
 
 
+# Test stream ownership across slot reuse, cancellation and parent shutdown.
 def lifecycle(left, right, a, b):
     """Abandon unpolled opens, then cancel both halves of a replacement stream."""
     dial, accept = connect(left, right, a, b, 0)
@@ -431,9 +442,11 @@ def lifecycle(left, right, a, b):
     left.ready(CLOSE, dial)
     require(left.call(STREAM, tx).status == ERROR, "orphan stream")
 
+    # Check that closing the local link reaches its peer after both halves terminate.
     def closed():
         """Wait for explicit peer closure independently of the stream reset."""
         event = right.call(LINK, accept)
+        # Continue pumping only while the peer still reports a live link.
         return Event(PENDING) if event.status == CONNECTED else event
 
     require(wait(left, right, closed).status == CLOSED, "peer closure")

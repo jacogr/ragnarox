@@ -129,3 +129,12 @@ must preserve writes on the other half. When the baseline cancels
 and the candidate lacks send-completion polling, the sender still
 has to return the peer code on Send. A partial result establishes
 only the listed checks and cannot qualify an adapter for replacement.
+
+## Bounded sampler waits
+
+The [optional sampler](SAMPLING.md) also uses `rx_arm()` and `rx_idle()`.
+Both take no arguments and return void. Arm before a sweep on the owning
+thread. If the sweep made no application progress, idle checks for
+intervening events and can wait up to one millisecond plus scheduling
+delay across that thread's endpoints. The adapter owns the sockets
+throughout. The xllc client only needs bind, call and shutdown.

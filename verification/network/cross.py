@@ -23,6 +23,7 @@ def endpoint(stack, backend, own, peers, names):
     return node
 
 
+# Distinguish exact leaf pinning from a public key comparison.
 def reissued(record, index):
     """Keep the signing key and canonical name while changing the leaf serial."""
     key, secret, original = record
@@ -37,6 +38,7 @@ def refuse(client, server, identities, fault):
     """Vary exactly one of server identity, client identity and protocol."""
     a, b, other, new_a, new_b = identities
     offered = (b"jamnp-s/1/89abcdef",) if fault == "protocol" else PROTOCOLS
+    # Replace one pin at a time with an unrelated key or a reissued leaf.
     expected = {"server": other, "server leaf": new_b}.get(fault, b)
     allowed = {"client": other, "client leaf": new_a}.get(fault, a)
     checking_client = fault in ("client", "client leaf")
@@ -50,10 +52,12 @@ def refuse(client, server, identities, fault):
             """Drive both lazy handshake tasks even when checking only one result."""
             outbound = left.call(LINK, dial)
             inbound = right.call(LINK, accept)
+            # Check the endpoint responsible for authenticating the altered identity.
             return inbound if checking_client else outbound
 
         event = wait(left, right, handshake)
         require(event.status in (ERROR, CLOSED), f"accepted wrong {fault}")
+        # The first terminal poll must retire the failed handshake handle.
         verifier, handle = (right, accept) if checking_client else (left, dial)
         require(verifier.call(LINK, handle).status == ERROR, f"retained failed {fault} handle")
 
@@ -88,6 +92,7 @@ def main():
     if args.candidate and args.baseline.samefile(args.candidate):
         parser.error("use distinct libraries or omit --candidate")
     identities = fixtures(args.identities, [0, 1022, 1])
+    # Reuse the same alternate leaves across directions and optimization levels.
     identities.extend([reissued(identities[0], 0), reissued(identities[1], 1022)])
     missing = {CAPABILITIES[item] for item in args.unsupported}
     # Rebuild distinct bridges per optimization level and backend.

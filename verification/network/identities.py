@@ -12,12 +12,14 @@ sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "validator"))
 from edkeys import ed25519, ed25519_batch
 
 
+# Keep the historical certificate bytes stable across library versions.
 def der(tag, content):
     """Wrap one fixture field using the shortest DER length encoding."""
     size = len(content)
-    # All fixture fields fit in at most two length octets.
+    # DER stores short lengths directly in the first octet.
     if size < 128:
         return bytes([tag, size]) + content
+    # Longer fixture lengths require one or two big-endian octets.
     width = 1 if size < 256 else 2
     return bytes([tag, 128 + width]) + size.to_bytes(width, "big") + content
 
@@ -28,13 +30,16 @@ NAME = der(0x30, der(0x31, der(0x30, bytes.fromhex("0603550403") + der(12, b"rcg
 VALIDITY = der(0x30, der(23, b"750101000000Z") + der(24, b"40960101000000Z"))
 
 
+# Derive the exact lowercase name checked by the transport at bind time.
 def dns(key):
     """Read the validator key in little-endian five-bit groups with zero padding."""
     value = int.from_bytes(key, "little")
     alphabet = b"abcdefghijklmnopqrstuvwxyz234567"
+    # The final alphabet index carries only the high bit of the last byte.
     return b"e" + bytes(alphabet[value >> bit & 31] for bit in range(0, 256, 5))
 
 
+# Share the signed layout between canonical fixtures and deliberate pin mismatches.
 def body(key, serial, names):
     """Encode the signed portion of a v3 certificate with the given DNS SANs."""
     # The leading zero keeps serials 128 through 255 positive.
@@ -48,11 +53,13 @@ def body(key, serial, names):
     return der(0x30, der(0xa0, der(2, b"\x02")) + number + ED25519 + NAME + VALIDITY + NAME + subject_key + extensions)
 
 
+# Keep the outer signature algorithm identical to the one in the signed body.
 def certificate(message, signature):
     """Attach the Ed25519 signature as an integral number of bytes."""
     return der(0x30, message + ED25519 + der(3, b"\0" + signature))
 
 
+# Reuse the validator signer while preserving repeated and out-of-order requests.
 def records(indices):
     """Batch consecutive positions without signing the gaps in sparse requests."""
     # A constant difference from the ordinal identifies one consecutive run.
@@ -60,16 +67,20 @@ def records(indices):
         positions = [index for _, index in run]
         first = positions[0]
         public, _ = ed25519(len(positions), b"", first=first)
+        # Split the packed public keys before deriving each certificate name.
         keys = [public[i:i+32] for i in range(0, len(public), 32)]
+        # Pair each key with its one-based serial before signing the whole run.
         messages = [body(key, index + 1, [dns(key)]) for index, key in zip(positions, keys)]
         _, signatures = ed25519_batch(messages, first=first)
         # Reproduce the Tiny seed convention and its full-width extension.
         for i, index in enumerate(positions):
+            # Only the six Tiny positions repeat a single byte.
             seed = bytes([index + 1]) * 32 if index < 6 else (index + 1).to_bytes(4, "little") * 8
             private = der(0x30, der(2, b"\0") + ED25519 + der(4, der(4, seed)))
             yield keys[i], private, certificate(messages[i], signatures[64*i:64*i+64])
 
 
+# Keep the executable interface compatible with existing loopback drivers.
 def main(args):
     """Accept only public positions and frame each record with three LE16 lengths."""
     positions = []
