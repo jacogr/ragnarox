@@ -1,6 +1,9 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:report> { %Retained, @retained.open }
+&import <rx-node:execution> { %Execution, @execution.direct }
+&import <rx-chain:history> { @chain.ancestor }
 &import <lib:slice> { %Bytes, @slice.from, @slice.sub }
 &import <lib:reader> { @reader.from }
 &import <lib:memory/arena> { %Arena, @arena.destroy }
@@ -30,7 +33,7 @@
 ; Retain the exact admitted public Tiny records in stable, process-owned storage.
 
 %Branch = &struct {
-	live: %Live,
+	live: %Live, online: i1, reports: [64 x %Retained], execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
 	records: [65 x [65536 x i8]], wires: [65 x %Bytes], observations: [64 x %ChainAudit],
 	slots: [64 x [2 x %Candidate]], validators: [6 x %ValidatorKey],
@@ -80,6 +83,8 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &co
 	~b/audit/slots = @slice.from(&addr(~b/slots[%i][0]), 2)
 	~b/audit/scratch = @slice.from(&addr(~b/production/scratch[0]), 131072)
 	~audit = &try(success) @audit.open(%cfg, ~open, ~b/audit)
+	; Restrict the single-report fixture to the explicit online profile.
+	&if ~b/online { &try @retained.open(~b/reports[%i], ~audit, ~open, ~block/accumulated) }
 	~b/observations[%i] = zeroinitializer
 	~b/observations[%i]/view = @observations.start(~audit, zeroinitializer, zeroinitializer)
 	~b/observations[%i]/local/header = @slice.from<&const i8>(&addr(~b/observations[%i]/view/block/hash[0]), 32)
@@ -283,4 +288,16 @@ define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 		~i = add i64 ~i, 1
 	}
 	&ret @branch.select(~b, ~chain, %seconds)
+}
+
+; Resolve the historical service state on this release's own branch.
+define i1 @branch.direct(&ref %Branch ~b, &const %Chain ~chain, i64 %i, %Bytes %request, %Bytes %body) {
+	%at = add i64 %i, 1
+	&try icmp ult i64 %at, ~chain/count
+	%lookup = &try(success) @chain.find(~chain, ~b/reports[%i]/lookup)
+	&try icmp ult i64 %lookup, %at
+	&try @chain.ancestor(~chain, %lookup, %at)
+	~snapshot = &try(success) @branch.parent(~b, ~chain, %lookup)
+	&ret @execution.direct(~b/reports[%i], ~b/observations[%i]/view/block, ~snapshot, %request, %body,
+		~b/production/validation, ~b/execution)
 }

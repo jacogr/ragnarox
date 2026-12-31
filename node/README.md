@@ -233,10 +233,45 @@ for slots 2 and 3. It stops proposing after slot 3. The independent
 test builds a signed guarantee and five assurances before launch.
 The runtime selects its own author and parent, signs the header and
 derives the posterior independently. Without audit judgments the
-admitted slot 3 must stay outside strict best and finality. No remote
-audit retrieval or release of this pending report is enabled here.
+admitted slot 3 must stay outside strict best and finality. The pending-only profile leaves
+remote audit retrieval disabled.
 
 ```sh
 python3 -B verification/node/profile_check.py build/ragnarox build/public-tiny
 python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/pending
+```
+
+## Direct report retrieval
+
+The explicit public fixture layout `RXA1` uses the two signed bodies
+from `RXP1` and enables CE 147. The immutable layout binding prevents
+switching profiles on reopen. Only the two credential owners receive
+`--bundle FILE` after the loopback file, before any observer flag.
+This local input is the original unpadded 265-byte bundle. The request
+uses the erasure root of the admitted report. A server needs its own
+credential in the historical guarantee and a successful execution of
+the supplied work before answering. Clients request from remote
+guarantors only, including when they also have a local copy.
+
+The supported case has one immediate accumulation and one work item
+with no imports or exports. The driver matches the accepted prior
+assignment and availability event to the actual accumulated digest.
+It retains the original canonical report before releasing transition
+storage. For each response it verifies the source and bundle, checks
+the lookup block is an ancestor, reopens its exact state root and runs
+the work on its complete service map. An unavailable or altered file
+leaves evaluation pending. A successful direct result alone cannot
+advance fork choice. No judgments are issued at this step.
+
+The diagnostic image writes a 32-byte authenticated remote peer key
+to standard error for every successful direct evaluation. The external
+check compares each key to the original guarantee signers and excludes
+the local identity. These opt-in runs require distinct fresh paths.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_trace --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/direct --retrieval direct
+python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/missing --retrieval missing
+python3 -B verification/node/pending.py build/ragnarox build/public-tiny build/mismatch --retrieval mismatch
 ```

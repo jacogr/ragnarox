@@ -423,3 +423,31 @@ Run `python3 -B verification/storage/segments.py DIRECTORY --level 3`
 on the same capture inputs as the offline migration check. Repeat at
 level 0 and add `--full` for Full. The probe repeats each import and
 recovers every snapshot in reverse order after reopening the files.
+
+## Guarded copy-out
+
+Freeze the authenticated version index, hard-finality choice, unresolved
+forks, live pins and all external obligations under exclusive ownership.
+Call `@compact.copy` on two distinct split publication sessions. Use a
+fresh destination instance in the same profile at generation zero.
+The source generation, genesis, selected heads, parent links, slots,
+posteriors, descriptors and both physical payloads must agree with the
+pin. The planner refuses missing mandatory coverage. Every non-payload
+operation is retained in order, even a shadowed journal value. Transaction
+boundaries change. A present empty physical value explicitly retires one
+payload. A missing physical key is an error.
+
+One synchronous transaction publishes the candidate. Keep the source
+and its external trusted tip. Verify a fresh reopen and audit coverage
+and safety records before considering a separately reviewed switch.
+Drain readers before removing any old files. This offline experiment
+needs both logs on disk and staging space for the retained copy. It
+does not delete source files, transfer signing authority or automatically
+select a candidate. The owner must supply complete, verified obligations
+from the same frozen revision.
+
+Run `python3 -B verification/storage/compact.py DIRECTORY --level 3`
+on the generated Full inputs and repeat with level 0. The independent
+bounded reader keeps the old file descriptor through publication and
+candidate recovery. The probe checks all retained operations, the two
+retired payload markers, audit history, stale generation and reuse.

@@ -9,7 +9,7 @@ import shutil
 import tempfile
 
 from public import ROOT, anchor
-from reportbranch import bander, commitment, digest, genesis, native, next_block, producer, verify, views
+from reportbranch import package, bander, commitment, digest, genesis, native, next_block, producer, verify, views
 
 HERE = Path(__file__).resolve().parent
 
@@ -26,6 +26,9 @@ def exercise(path, level):
     wires, roots = [], []
     # Each child uses its own locally computed parent commitment.
     for slot in (1, 2, 3):
+        # Capture the work input against the slot-one service state.
+        if slot == 2:
+            bundle = package(engine)
         wire = next_block(engine, 6, slot, producer=produce)
         state, root = engine.step(wire, slot)
         # Compare with the independent Python trie before using this result.
@@ -48,7 +51,7 @@ def exercise(path, level):
     if not image.rx_node_validate(fields):
         raise ValueError("native validation mismatch")
     print(level, roots[-1].hex(), "signed import and report release passed")
-    return wires, roots
+    return wires, roots, bundle
 
 
 # Keep process and native library builds out of routine CI.

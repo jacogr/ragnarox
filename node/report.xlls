@@ -1,0 +1,53 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-audit:initial> { %AuditInput }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-network:retrieval> { @ce147.source, @ce136.report }
+&import <rx-types:digest> { %WorkDigest }
+
+; Retain the report and authenticated source positions across transition arena reuse.
+%Retained = &struct { wire: %Bytes, lookup: %Bytes, root: %Bytes, valid: i1, retry: i64, core: i64, sources: i8, bytes: [65536 x i8] }
+
+; The initial fallback profile uses one roster for guarantees and availability.
+define i1 @retained.open(&ref %Retained ~out, &const %AuditBlock ~block,
+		&const %AuditInput ~input, %Bytes %accumulated) {
+	~out/wire = zeroinitializer
+	~out/sources = 0
+	~out/valid = false
+	~out/retry = 0
+	&try icmp eq i64 ~block/validators/len, 6
+	&try icmp eq i64 ~block/reports/len, 2
+	&try icmp eq i64 ~input/assignments/len, 2
+	; No deferred accumulation is supported by this single-report fixture.
+	&if icmp eq i64 ~input/available/len, 0 { &ret icmp eq i64 %accumulated/len, 0 }
+	&try icmp eq i64 ~input/available/len, 1
+	%core = ~input/available/data[0]/core/value
+	&try icmp ult i64 %core, 2
+	&try ~block/reports/data[%core]/present
+	&try @str.equal(%accumulated, @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32))
+	~out/core = %core
+	%count = ~input/assignments/data[%core]/guarantee/count
+	&try icmp uge i64 %count, 2
+	&try icmp ule i64 %count, 3
+	~i: i64 = 0
+	; Resolve every credential while the authenticated prior assignment is still live.
+	&while icmp ult i64 ~i, %count {
+		%index = ~input/assignments/data[%core]/guarantee/credentials[~i]/validator
+		&try icmp ult i64 %index, 6
+		%bit = shl i8 1, &(trunc i64 %index to i8)
+		&try icmp eq i8 &(and i8 ~out/sources, %bit), 0
+		~out/wire = &try(success) @ce147.source(@config.tiny(), ~block, %core, ~input/assignments/data[%core],
+			~block/validators, ~block/validators/data[%index]/ed/bytes, @slice.from(&addr(~out/bytes[0]), 65536))
+		~out/sources = or i8 ~out/sources, %bit
+		~i = add i64 ~i, 1
+	}
+	~slots: [16 x %WorkDigest]
+	%report = &try(success) @ce136.report(@config.tiny(), %accumulated, ~out/wire, @slice.from(&addr(~slots[0]), 16))
+	~out/lookup = %report/context/lookup/bytes
+	~out/root = %report/availability/erasure/bytes
+	&ret true
+}
