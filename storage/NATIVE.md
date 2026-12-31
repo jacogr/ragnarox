@@ -123,3 +123,10 @@ and filesystem ordering require the higher layers described above.
 | 117 | Previous header checksum | 32 |
 | 149 | Payload digest | 32 |
 | 181 | Header checksum over bytes 0 through 180 | 32 |
+
+Each nonempty payload concatenates one or more operations. A one-byte
+tag selects immutable insert (0) or upsert (1). The key and value each
+consist of a u64 length followed by exactly that many bytes. Empty fields
+are valid. Replay uses a caller-bounded list in append order, with newest
+matching key winning. This simple reference index has linear lookup and
+potentially quadratic recovery cost. Keep all indexed bytes immutable.
