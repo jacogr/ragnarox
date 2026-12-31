@@ -62,11 +62,8 @@ class AuditReplay(unittest.TestCase):
     def test_local_order(self):
         """Check signer order independently of transport and of later duties."""
         duty = b"RXAA1" + audit.TARGET + bytes([1]) + bytes(164)
-        # Both a direct local release and a forwarded local signature need
-        # the same earlier local duty in this single-report profile.
-        for peer in (1, 5):
-            with self.assertRaisesRegex(ValueError, "local judgment without duty"):
-                audit.observations(events(BODY, duty, peer=peer), 65, 1, KEYS, b"", self.fail, "3")
+        with self.assertRaisesRegex(ValueError, "local judgment without duty"):
+            audit.observations(events(BODY, duty, peer=1), 65, 1, KEYS, b"", self.fail, "3")
         with patch.object(audit, "verify_all"):
             validate = Mock()
             _, local, _ = audit.observations(events(duty, BODY, peer=1), 65, 1, KEYS, b"", validate, "3")
@@ -74,6 +71,25 @@ class AuditReplay(unittest.TestCase):
             seen, local, _ = audit.observations(events(BODY, duty), 65, 0, KEYS, b"", validate, "3")
             self.assertEqual(local, {})
             self.assertLess(seen[1, audit.VALID], seen[1, audit.ANNOUNCE])
+
+    def test_peer_attribution(self):
+        """Reseal non-tail rows without changing the signed statement or head."""
+        duty = b"RXAA1" + audit.TARGET + bytes([1]) + bytes(164)
+        other = BODY[:4] + bytes([2]) + BODY[5:]
+        # Keep a later remote statement so the edited row never binds the tail.
+        for index in (0, 1):
+            key = PREFIX + struct.pack("<H", index)
+            # Owner zero receives both statements from a relay. Owner one publishes locally.
+            for owner, peer in ((0, 5), (1, 1)):
+                rows = events(duty, BODY, other, peer=5)
+                local = events(duty, BODY, peer=peer)
+                rows.update({k: v for k, v in local.items() if k != audit.COUNT})
+                with patch.object(audit, "verify_all"):
+                    audit.observations(rows, 65, owner, KEYS, b"", Mock(), "3")
+                raw = audit.sealed(rows[key])
+                rows[key] = seal(raw[:58] + KEYS[0] + raw[90:])
+                with self.assertRaisesRegex(ValueError, "local peer"):
+                    audit.observations(rows, 65, owner, KEYS, b"", Mock(), "3")
 
     def test_gap_duplicate_and_tail(self):
         """A detached count, missing prefix or repeated sign cannot add a voter."""

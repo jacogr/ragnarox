@@ -118,14 +118,14 @@ def observations(rows, revision, owner, keys, support, duty, level):
         body = item[95:]
         require(last < rev <= revision and when >= 18 and peer in keys and size == len(body), "event metadata")
         who, message = statement(kind, body, when, support, duty)
+        require((peer == keys[owner]) == (who == owner), "local peer and author disagree")
         require((who, message) not in seen, "duplicate evidence")
         seen[who, message] = rev
         messages.append((keys[who], message, body[-64:]))
-        # A relay cannot turn our own judgment into a remote one. Require
-        # our earlier duty even when the authenticated peer is different.
+        # Only the local publication path can introduce our own statement.
         if who == owner:
             require(kind == 240 or 240 in local, "local judgment without duty")
-            require(peer == keys[owner] and message in (ANNOUNCE, VALID), "local release")
+            require(message in (ANNOUNCE, VALID), "local release")
             local[kind] = body
         revisions.append(rev)
         last = rev
