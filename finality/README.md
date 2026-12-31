@@ -12,6 +12,8 @@ state field cannot provide this commitment. The profile below defines
 local interoperability choices for Ragnaröx. It makes no claim of
 wire compatibility with another GRANDPA implementation.
 
+See [commit and catch-up evidence](PROOFS.md) for compact signed lists.
+
 ## Electorate
 
 Supply a trusted chain anchor (32-byte signed genesis header hash), a

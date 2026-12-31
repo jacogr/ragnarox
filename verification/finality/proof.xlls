@@ -1,0 +1,93 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Feed independent compact proofs into a four-block structural fork.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept }
+&import <rx-finality:vote> { %SignedVote }
+&import <rx-finality:proof> { %ProofContext, %ProofSpace, %FinalityProof, @proof.commit, @proof.catchup, @proof.encode }
+
+; Return zero only for an actual decoder refusal. Setup or re-encoding
+; failure must never satisfy an expected rejection.
+define i64 @rx_proof(i64 %n, i64 %base, i64 %boundary, i1 %catchup, ptr(&const %Bytes) %fields) {
+	~cfg = @config.tiny()
+	; Both test populations use all configured positions.
+	&if icmp eq i64 %n, 1023 { ~cfg = @config.full() }
+	; Require the exact public fixture dimensions.
+	&if icmp ugt i64 %n, 1023 { &ret -1 }
+	; Input zero packs public keys without a count.
+	&if icmp ne i64 %fields[0]/len, &(mul i64 %n, 32) { &ret -1 }
+	~keys: [1023 x %Ed25519Key]
+	~i: i64 = 0
+	; Preserve repeated positions and nulls for the native checks.
+	&while icmp ult i64 ~i, %n {
+		~keys[~i]/bytes = @slice.from<&const i8>(&addr(%fields[0]/data[&(mul i64 ~i, 32)]), 32)
+		~i = add i64 ~i, 1
+	}
+	~entries: [4 x %ChainEntry]
+	~changes: [4 x i1] = zeroinitializer
+	~context: %ProofContext
+	~context/set/genesis = %fields[1]
+	~context/set/id = 19
+	~context/set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), %n)
+	~context/base = %base
+	~context/changes = @slice.from<&const i1>(&addr(~changes[0]), 4)
+	; A boundary outside the fixture means no change.
+	&if icmp ult i64 %boundary, 4 { ~changes[%boundary] = true }
+	~chain: %Chain
+	; Initialize using the independently supplied anchor.
+	&if %history = @chain.start(~cfg, %fields[2], %fields[3], @slice.from(&addr(~entries[0]), 4)) {
+		~chain = %history
+	; An invalid anchor is a fixture problem.
+	} &else { &ret -1 }
+	~i = 1
+	; Model accepted parent links without relying on proof-supplied headers.
+	&while icmp ult i64 ~i, 4 {
+		~block: %AcceptedBlock = zeroinitializer
+		%at = add i64 2, &(mul i64 ~i, 2)
+		~block/header = %fields[%at]
+		~block/root = %fields[&(add i64 %at, 1)]
+		~block/sealer = %fields[1]
+		; Require a new distinct identity for every fixture branch.
+		&if %position = @chain.accept(~chain, ~block) {
+			; The expected insertion order is also the fixture's target order.
+			&if icmp ne i64 %position, ~i { &ret -1 }
+		; A missing parent must not be interpreted as a rejected proof.
+		} &else { &ret -1 }
+		~i = add i64 ~i, 1
+	}
+	~prevotes: [1363 x %SignedVote]
+	~precommits: [1363 x %SignedVote]
+	~scratch: [385 x i8]
+	~bytes: [354565 x i8]
+	~space: %ProofSpace
+	~space/prevotes = @slice.from(&addr(~prevotes[0]), 1363)
+	~space/precommits = @slice.from(&addr(~precommits[0]), 1363)
+	~space/scratch = @slice.from(&addr(~scratch[0]), 385)
+	%wire = %fields[10]
+	~proof: %FinalityProof
+	; Use the requested domain even if the frame advertises another.
+	&if %catchup {
+		; A failed catch-up verification is the expected negative status.
+		&if %item = @proof.catchup(~chain, ~context, %wire, ~space) {
+			~proof = %item
+		; Only an actual rejection may return zero.
+		} &else { &ret 0 }
+	; Verify a standalone justification without a prevote list.
+	} &else {
+		; The decoder independently computes support.
+		&if %commit = @proof.commit(~chain, ~context, %wire, ~space) {
+			~proof = %commit
+		; Keep setup errors separate from proof refusals.
+		} &else { &ret 0 }
+	}
+	; Every accepted packet must reproduce its complete original bytes.
+	&if %encoded = @proof.encode(~chain, ~context, ~proof, %catchup, ~space/scratch, @slice.from(&addr(~bytes[0]), 354565)) {
+		; Compare the round trip independently of support.
+		&if @str.equal(%wire, %encoded) { &ret ~proof/support }
+	}
+	&ret -1
+}

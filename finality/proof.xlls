@@ -1,0 +1,280 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local compact GRANDPA evidence. Each signed item is authenticated as
+; RXGV1 against the complete header recovered from accepted history.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.le16, @reader.le64, @reader.empty, @reader.remaining }
+&import <lib:writer> { %Writer, @writer.from, @writer.le16, @writer.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %Hash }
+&import <rx-types:context> { @hash.less }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.find, @chain.target, @chain.ancestor }
+&import <rx-finality:vote> { %Electorate, %SignedVote, @voter.valid, @voter.threshold, @finality.verify }
+
+%ProofContext = &struct { set: %Electorate, base: i64, changes: %Slice(&const i1) }
+%ProofSpace = &struct { prevotes: %Slice(%SignedVote), precommits: %Slice(%SignedVote), scratch: %Slice(i8) }
+%FinalityProof = &struct {
+	round: i64, target: i64, prevotes: %Slice(%SignedVote), precommits: %Slice(%SignedVote), support: i64
+}
+
+; The caller supplies the authorized set base and a change flag for
+; every accepted entry. The old set can finalize the first change only.
+define i1 @proof.allowed(&const %Chain ~chain, %ProofContext %context, i64 %index) {
+	&try icmp ule i64 ~chain/count, ~chain/entries/len
+	&try icmp eq i64 %context/changes/len, ~chain/count
+	&try icmp ult i64 %index, ~chain/count
+	&try icmp uge i64 %index, %context/base
+	%anchor = &try(success) @chain.target(~chain, 0)
+	&try @str.equal(%anchor/hash, %context/set/genesis)
+	~at = %index
+	; A change at the base belongs to the current electorate.
+	&while icmp ugt i64 ~at, %context/base {
+		%parent = ~chain/entries/data[~at]/parent
+		&try icmp ult i64 %parent, ~at
+		&try icmp uge i64 %parent, %context/base
+		; An intermediate change forbids every subsequent descendant.
+		&if icmp ne i64 %parent, %context/base {
+			&try !%context/changes/data[%parent]
+		}
+		~at = %parent
+	}
+	&ret true
+}
+
+; A double vote is strictly ordered by signed header hash, then root.
+define private i1 @proof.less(%ChainTarget %a, %ChainTarget %b) {
+	~left: %Hash
+	~right: %Hash
+	~left/bytes = %a/hash
+	~right/bytes = %b/hash
+	; Equal headers with different posterior roots are different targets.
+	&if @str.equal(%a/hash, %b/hash) {
+		~left/bytes = %a/root
+		~right/bytes = %b/root
+	}
+	&ret @hash.less(~left, ~right)
+}
+
+; Require the exact authorized header and verify even the second vote
+; in a conflicting pair. A noncanonical root is evidence only in a pair.
+define private i1 @proof.authenticate(&const %Chain ~chain, %ProofContext %context, i64 %round, i8 %phase,
+		%SignedVote %item, %Slice(i8) %scratch, i1 %paired, &ref i64 ~index) {
+	&try icmp eq i64 %round, %item/vote/round
+	&try icmp eq i8 %phase, %item/vote/phase
+	%vote = %item/vote
+	~index = &try(success) @chain.find(~chain, %vote/target/hash)
+	&try @proof.allowed(~chain, %context, ~index)
+	%block = &try(success) @chain.target(~chain, ~index)
+	&try @str.equal(%block/header, %vote/target/header)
+	; Singletons must agree with the accepted posterior commitment.
+	&if !%paired { &try @str.equal(%block/root, %vote/target/root) }
+	&ret @finality.verify(~chain/config, %context/set, %item, %scratch)
+}
+
+; Require a quorum of positions and at most f double voters per phase.
+; Only precommits contribute to the claimed finalization.
+define private i1 @proof.count(&const %Chain ~chain, %ProofContext %context, i64 %round, i64 %target,
+		i8 %phase, %Slice(%SignedVote) %items, i1 %catchup, %Slice(i8) %scratch, &ref i64 ~support) {
+	%n = %context/set/keys/len
+	%need = @voter.threshold(%n)
+	%faults = sub i64 %n, %need
+	&try icmp uge i64 %items/len, %need
+	&try icmp ule i64 %items/len, &(add i64 %n, %faults)
+	~support = 0
+	~pairs: i64 = 0
+	~i: i64 = 0
+	; Consume a singleton or both adjacent votes for one position.
+	&while icmp ult i64 ~i, %items/len {
+		%first = %items/data[~i]
+		; A third vote, duplicate group or unordered position is invalid.
+		&if icmp ne i64 ~i, 0 {
+			&try icmp ult i64 %items/data[&(sub i64 ~i, 1)]/voter, %first/voter
+		}
+		~i = add i64 ~i, 1
+		~paired: i1 = false
+		; Never inspect a descriptor past the final group.
+		&if icmp ult i64 ~i, %items/len {
+			~paired = icmp eq i64 %first/voter, %items/data[~i]/voter
+		}
+		~index: i64
+		&try @proof.authenticate(~chain, %context, %round, %phase, %first, %scratch, ~paired, ~index)
+		; One authenticated equivocation contributes exactly one position.
+		&if ~paired {
+			%second = %items/data[~i]
+			&try @proof.authenticate(~chain, %context, %round, %phase, %second, %scratch, true, ~index)
+			&try @proof.less(%first/vote/target, %second/vote/target)
+			~pairs = add i64 ~pairs, 1
+			&try icmp ule i64 ~pairs, %faults
+			~i = add i64 ~i, 1
+			~support = add i64 ~support, 1
+		; A singleton supports an ancestor of its accepted target.
+		} &else {
+			%backs = @chain.ancestor(~chain, %target, ~index)
+			; Catch-up can include dissent. A commit contains only supporting evidence.
+			&if !%catchup { &try %backs }
+			~support = add i64 ~support, &(zext i1 %backs to i64)
+		}
+	}
+	&ret icmp uge i64 &(sub i64 %items/len, ~pairs), %need
+}
+
+; Recompute support independently of the sender and local round state.
+define private i1 @proof.check(&const %Chain ~chain, %ProofContext %context, %FinalityProof %proof,
+		i1 %catchup, %Slice(i8) %scratch, &ref i64 ~support) {
+	&try @voter.valid(~chain/config, %context/set)
+	&try @proof.allowed(~chain, %context, %proof/target)
+	&try icmp ne i64 %proof/round, 0
+	; Catch-up needs both phases. The round engine checks completion.
+	&if %catchup {
+		~votes: i64
+		&try @proof.count(~chain, %context, %proof/round, %proof/target, 1, %proof/prevotes, true, %scratch, ~votes)
+	; A commit must contain only the precommit list.
+	} &else {
+		&try icmp eq i64 %proof/prevotes/len, 0
+	}
+	&try @proof.count(~chain, %context, %proof/round, %proof/target, 2, %proof/precommits, %catchup, %scratch, ~support)
+	&ret icmp uge i64 ~support, &(@voter.threshold(%context/set/keys/len))
+}
+
+; Both the set base and the claimed target must be known exactly.
+define private ?i64 @proof.read.target(&const %Chain ~chain, &ref %Reader ~r) {
+	%hash = &try @reader.take(~r, 32)
+	%root = &try @reader.take(~r, 32)
+	%index = &try @chain.find(~chain, %hash)
+	%block = &try @chain.target(~chain, %index)
+	; An accepted header with a different posterior is a different target.
+	&if !@str.equal(%root, %block/root) { &ret(none) }
+	&ret %index
+}
+
+; Recover the exact wire preimages from locally accepted signed headers.
+define private ?%Slice(%SignedVote) @proof.read.list(&const %Chain ~chain, &ref %Reader ~r, i64 %round,
+		i8 %phase, i64 %n, %Slice(%SignedVote) %slots) {
+	%size = &try @reader.le16(~r)
+	%count = zext i16 %size to i64
+	; Bound lookups before reading the first record.
+	&if icmp ugt i64 %count, &(mul i64 %n, 2) { &ret(none) }
+	; Each compact entry is exactly 130 bytes.
+	&if icmp ult i64 &(@reader.remaining(~r)), &(mul i64 %count, 130) { &ret(none) }
+	%items = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	; The recovered header borrows history. Roots and signatures borrow wire.
+	&while icmp ult i64 ~i, %count {
+		%voter = &try @reader.le16(~r)
+		%hash = &try @reader.take(~r, 32)
+		%index = &try @chain.find(~chain, %hash)
+		%items/data[~i]/voter = zext i16 %voter to i64
+		%items/data[~i]/vote/phase = %phase
+		%items/data[~i]/vote/round = %round
+		%items/data[~i]/vote/target = &try @chain.target(~chain, %index)
+		%items/data[~i]/vote/target/root = &try @reader.take(~r, 32)
+		%items/data[~i]/signature = &try @reader.take(~r, 64)
+		~i = add i64 ~i, 1
+	}
+	&ret %items
+}
+
+; Domain separation prevents a two-phase catch-up being read as a commit.
+define private %Bytes @proof.domain(i1 %catchup) {
+	; Catch-up carries the additional prevote evidence.
+	&if %catchup { &ret &s"RXGC1" }
+	&ret &s"RXGJ1"
+}
+
+; Never interpret an unknown header or short workspace as a partial quorum.
+define private ?%FinalityProof @proof.read(&const %Chain ~chain, %ProofContext %context, %Bytes %wire,
+		%ProofSpace %space, i1 %catchup) {
+	; Require a valid base before traversing the accepted prefix.
+	&if !@proof.allowed(~chain, %context, %context/base) { &ret(none) }
+	; Limit both lists using the trusted profile.
+	&if !@voter.valid(~chain/config, %context/set) { &ret(none) }
+	~r = @reader.from(%wire)
+	%domain = &try @reader.take(~r, 5)
+	; Only the requested kind of evidence is accepted.
+	&if !@str.equal(%domain, &(@proof.domain(%catchup))) { &ret(none) }
+	%anchor = &try @reader.take(~r, 32)
+	; Reject a different chain before looking up any vote.
+	&if !@str.equal(%anchor, %context/set/genesis) { &ret(none) }
+	%id = &try @reader.le64(~r)
+	; Do not reinterpret old or future voters in the current electorate.
+	&if icmp ne i64 %id, %context/set/id { &ret(none) }
+	~out: %FinalityProof = zeroinitializer
+	~out/round = &try @reader.le64(~r)
+	%base = &try @proof.read.target(~chain, ~r)
+	; The base belongs to the authenticated handoff.
+	&if icmp ne i64 %base, %context/base { &ret(none) }
+	~out/target = &try @proof.read.target(~chain, ~r)
+	; Only catch-up contains prevotes.
+	&if %catchup {
+		~out/prevotes = &try @proof.read.list(~chain, ~r, ~out/round, 1, %context/set/keys/len, %space/prevotes)
+	}
+	~out/precommits = &try @proof.read.list(~chain, ~r, ~out/round, 2, %context/set/keys/len, %space/precommits)
+	; Reject suffixes before signature verification.
+	&if !@reader.empty(~r) { &ret(none) }
+	~support: i64
+	; Neither the claimed target nor a vote count establishes finality.
+	&if !@proof.check(~chain, %context, ~out, %catchup, %space/scratch, ~support) { &ret(none) }
+	~out/support = ~support
+	&ret ~out
+}
+
+; Authenticate a standalone precommit justification.
+define ?%FinalityProof @proof.commit(&const %Chain ~chain, %ProofContext %context, %Bytes %wire, %ProofSpace %space) {
+	&ret &try @proof.read(~chain, %context, %wire, %space, false)
+}
+
+; Authentication precedes independent round-completion and anchor checks.
+define ?%FinalityProof @proof.catchup(&const %Chain ~chain, %ProofContext %context, %Bytes %wire, %ProofSpace %space) {
+	&ret &try @proof.read(~chain, %context, %wire, %space, true)
+}
+
+; Keep the posterior commitment adjacent to its signed header hash.
+define private i1 @proof.write.target(&ref %Writer ~w, %ChainTarget %target) {
+	&try @bytes.write.fixed(~w, 32, %target/hash)
+	&ret @bytes.write.fixed(~w, 32, %target/root)
+}
+
+; Every position and count has already been checked against the electorate.
+define private i1 @proof.write.list(&ref %Writer ~w, %Slice(%SignedVote) %items) {
+	&try @writer.le16(~w, &(trunc i64 %items/len to i16))
+	~i: i64 = 0
+	; Reuse the common round and phase without repeating them in each entry.
+	&while icmp ult i64 ~i, %items/len {
+		%item = %items/data[~i]
+		&try @writer.le16(~w, &(trunc i64 %item/voter to i16))
+		&try @proof.write.target(~w, %item/vote/target)
+		&try @bytes.write.fixed(~w, 64, %item/signature)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Encode a checked justification using disposable disjoint output storage.
+define private i1 @proof.write(&const %Chain ~chain, %ProofContext %context, %FinalityProof %proof,
+		i1 %catchup, &ref %Writer ~w) {
+	%base = &try(success) @chain.target(~chain, %context/base)
+	%target = &try(success) @chain.target(~chain, %proof/target)
+	&try @bytes.write.fixed(~w, 5, &(@proof.domain(%catchup)))
+	&try @bytes.write.fixed(~w, 32, %context/set/genesis)
+	&try @writer.le64(~w, %context/set/id)
+	&try @writer.le64(~w, %proof/round)
+	&try @proof.write.target(~w, %base)
+	&try @proof.write.target(~w, %target)
+	; The standalone form omits even the prevote count.
+	&if %catchup { &try @proof.write.list(~w, %proof/prevotes) }
+	&ret @proof.write.list(~w, %proof/precommits)
+}
+
+; Recompute support rather than trusting a caller-supplied count.
+define ?%Bytes @proof.encode(&const %Chain ~chain, %ProofContext %context, %FinalityProof %proof,
+		i1 %catchup, %Slice(i8) %scratch, %Slice(i8) %dst) {
+	~support: i64
+	; Reject stale or incomplete evidence before encoding.
+	&if !@proof.check(~chain, %context, %proof, %catchup, %scratch, ~support) { &ret(none) }
+	~w = @writer.from(%dst)
+	; A short destination cannot return a truncated justification.
+	&if !@proof.write(~chain, %context, %proof, %catchup, ~w) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
