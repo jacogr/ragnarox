@@ -1,0 +1,230 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Recovery-only Tiny CE 129 exercise. No state installation or block fetch.
+&import <unistd.h> { @write }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { @writer.from, @writer.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-chain:history> { @chain.target }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-network:range> { @ce129.query }
+&import <rx-network:statesync> { %StateTarget, %StateSync, @statesync.begin, @statesync.finish }
+&import <rx-network:session> { %NetworkEvent, &NetworkDecision::Accept, &NetworkDecision::Reject,
+	@network.session.step, @network.session.generation, @network.session.pending, @network.session.ack,
+	@network.session.serve, @network.session.state, @network.session.apply }
+&import <rx-network:link> { @link.control }
+&import <rx-network:transport> { &NetOp::Pump }
+&import <rx-node:localchain> { %Branch, @branch.heads }
+&import <rx-node:loopback> { %Loopback }
+&import <rx-node:rosters> { @node.now }
+
+%StateProbe = &struct {
+	sync: %StateSync, staging: [65536 x i8], rows: [144 x %Entry], order: [144 x i64],
+	parent: i64, waiting: i1, stale: i1, done: i1, resume: i64
+}
+
+; Fail closed even if branch replay tries to change the selected heads.
+define i1 @stateprobe.deny(ptr %db, %Bytes %key, %Bytes %value, i1 %replace) {
+	&ret false
+}
+
+; Bind a fresh local catalog to the chain restored from signed blocks and votes.
+define private i1 @stateprobe.target(&ref %Branch ~b, &const %Loopback ~g, &ref %StateTarget ~t) {
+	&try @branch.heads(~b)
+	&try ~b/heads/eligible
+	&try icmp ne i64 ~b/heads/revision, 0
+	&try icmp ne i64 ~g/chain/finalized, 0
+	%tip = &try(success) @chain.target(~g/chain, ~g/chain/finalized)
+	&try @str.equal(%tip/hash, ~b/heads/finalized/hash)
+	&try @str.equal(%tip/root, ~b/heads/finalized/root)
+	&try @str.equal(%tip/header, ~b/heads/finalized/header)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~t/hash[0]), ptr %tip/hash/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~t/root[0]), ptr %tip/root/data, i64 32, i1 false)
+	~t/revision = ~b/heads/revision
+	&ret true
+}
+
+; Borrow the idle branch's snapshot buffers only through this turn.
+define private i1 @stateprobe.open(&ref %Branch ~b, &const %Loopback ~g, &const %StateTarget ~t, &ref %View ~view) {
+	~s: %SnapshotSpace
+	~s/raw = @slice.from(&addr(~b/parent[0]), 65536)
+	~s/slots = @slice.from(&addr(~b/rows[0]), 144)
+	~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
+	~s/map/order = @slice.from(&addr(~b/order[0]), 144)
+	~s/headers = @slice.from(&addr(~b/headers[0]), 1)
+	~s/links = @slice.from(&addr(~b/links[0]), 4096)
+	%hash = @slice.from<&const i8>(&addr(~t/hash[0]), 32)
+	%root = @slice.from<&const i8>(&addr(~t/root[0]), 32)
+	%snap = &try(success) @storage.snapshot(~g/chain/config, ~b/db, %hash, %root, 1, ~s)
+	%entries = @slice.from<&const %Entry>(&addr(~b/entries[0]), %snap/block/state/len)
+	&ret @view.open(~t/hash, ~t/root, %entries, ~s/map/order, ~view)
+}
+
+; Record the authenticated peer and local target alongside verified page sizes.
+define private i1 @stateprobe.trace(&const %StateTarget ~t, %Bytes %peer, i64 %proof, i64 %body, i64 %count) {
+	~buf: [128 x i8]
+	~w = @writer.from(@slice.from(&addr(~buf[0]), 128))
+	&try @bytes.write.fixed(~w, 32, %peer)
+	&try @bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~t/hash[0]), 32))
+	&try @bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~t/root[0]), 32))
+	&try @writer.le64(~w, ~t/revision)
+	&try @writer.le64(~w, %proof)
+	&try @writer.le64(~w, %body)
+	&try @writer.le64(~w, %count)
+	&ret icmp eq i64 &(@write(2, &addr(~buf[0]), 128)), 128
+}
+
+; A different hash is never a request to choose a new target.
+define private i1 @stateprobe.serve(&ref %Branch ~b, &ref %Loopback ~g, %NetworkEvent %e) {
+	&try icmp eq i8 ~b/position, 1
+	&try @str.equal(%e/peer, ~g/keys[5])
+	~q = &try(success) @ce129.query(%e/body)
+	~t: %StateTarget
+	&try @stateprobe.target(~b, ~g, ~t)
+	&try @str.equal(@slice.from<&const i8>(&addr(~q/hash[0]), 32), ~b/heads/finalized/hash)
+	~view: %View
+	&try @stateprobe.open(~b, ~g, ~t, ~view)
+	&defer @view.release(~view)
+	&try @stateprobe.trace(~t, %e/peer, 0, 0, ~view/entries/len)
+	&ret @network.session.serve(~g/session, %e/token, ~view)
+}
+
+; Require the reconstructed ordered bytes as well as the independently pinned root.
+define private i1 @stateprobe.compare(&ref %StateProbe ~p, &ref %Branch ~b, &const %Loopback ~g) {
+	~t: %StateTarget
+	&try @stateprobe.target(~b, ~g, ~t)
+	~received: %View = zeroinitializer
+	&try @statesync.finish(~p/sync, ~t, @slice.from<&const i8>(&addr(~p/staging[0]), 65536),
+		@slice.from(&addr(~p/rows[0]), 144), @slice.from(&addr(~p/order[0]), 144), ~received)
+	&defer @view.release(~received)
+	~local: %View
+	&try @stateprobe.open(~b, ~g, ~t, ~local)
+	&defer @view.release(~local)
+	&try icmp eq i64 ~received/entries/len, ~local/entries/len
+	~i: i64 = 0
+	; Match every fixed key and its full variable-length value.
+	&while icmp ult i64 ~i, ~local/entries/len {
+		%key = @slice.from<&const i8>(&addr(~received/entries/data[~i]/key[0]), 31)
+		&try @str.equal(%key, @slice.from<&const i8>(&addr(~local/entries/data[~i]/key[0]), 31))
+		&try @str.equal(~received/entries/data[~i]/value, ~local/entries/data[~i]/value)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; A failed probe exits the recovery loop. Never acknowledge a consumed token twice.
+define private i1 @stateprobe.receive(&ref %StateProbe ~p, &ref %Branch ~b, &ref %Loopback ~g, %NetworkEvent %e, i64 %now) {
+	&try ~p/waiting
+	&try @str.equal(%e/peer, ~g/keys[1])
+	&try icmp eq i64 ~p/parent, &(@network.session.generation(~g/session, %e/peer))
+	~t: %StateTarget
+	&try @stateprobe.target(~b, ~g, ~t)
+	%rows = @slice.from(&addr(~p/rows[0]), 144)
+	%bytes = @slice.from(&addr(~p/staging[0]), 65536)
+	~p/waiting = false
+	; Inject one stale local revision on page two, then discard the whole prefix.
+	&if and i1 &(xor i1 ~p/stale, true), &(icmp ne i64 ~p/sync/count, 0) {
+		%before = ~p/sync
+		&try icmp eq i64 %before/target/revision, ~t/revision
+		~changed = ~t
+		~changed/revision = add i64 ~t/revision, 1
+		&try !@network.session.apply(~g/session, %e/token, ~p/sync, ~changed, %rows, %bytes)
+		&try ~p/sync/started
+		&try icmp eq i64 ~p/sync/count, %before/count
+		&try icmp eq i64 ~p/sync/used, %before/used
+		&try @network.session.ack(~g/session, %e/token, &NetworkDecision::Reject)
+		~p = zeroinitializer
+		~p/stale = true
+		&ret @stateprobe.trace(~t, ~g/keys[1], 0, 0, 0)
+	}
+	~i: i64 = 0
+	; CE 129 keeps its proof private to the exchange. Capture only the length.
+	&while icmp ult i64 ~i, ~g/session/manager/count {
+		; Only the exact delivered fetch can supply the frame sizes.
+		&if icmp eq i64 ~g/session/lanes[~i]/fetch/token, %e/token {
+			%proof = add i64 ~g/session/lanes[~i]/fetch/extraSize, 0
+			%body = add i64 %e/body/len, 0
+			&try @network.session.apply(~g/session, %e/token, ~p/sync, ~t, %rows, %bytes)
+			; Never report a complete page until the local reference matches.
+			&if ~p/sync/complete {
+				&try @stateprobe.compare(~p, ~b, ~g)
+				~p/done = true
+			}
+			; Leave a bounded window for a clean interruption after page one.
+			&if !~p/stale { ~p/resume = add i64 %now, 500 }
+			&try @stateprobe.trace(~t, ~g/keys[1], %proof, %body, ~p/sync/count)
+			; Release all private staging after comparison.
+			&if ~p/done {
+				~p = zeroinitializer
+				~p/done = true
+			}
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Bind a traversal to one authenticated roster generation. A vanished pending
+; request or replacement connection ends this run without exposing a prefix.
+define private i1 @stateprobe.request(&ref %StateProbe ~p, &ref %Branch ~b, &ref %Loopback ~g, i64 %now) {
+	%peer = ~g/keys[1]
+	%parent = @network.session.generation(~g/session, %peer)
+	; Begin only once this peer has a reconciled lane.
+	&if !~p/sync/started {
+		; An initial dial or rejected token may still be draining.
+		&if or i1 &(icmp eq i64 %parent, 0), &(@network.session.pending(~g/session, %peer)) { &ret true }
+		~t: %StateTarget
+		&try @stateprobe.target(~b, ~g, ~t)
+		&try @statesync.begin(~p/sync, ~t, 4096)
+		~p/parent = %parent
+	}
+	&try icmp eq i64 ~p/parent, %parent
+	; A consumed page stays pending until the next exchange turn.
+	&if @network.session.pending(~g/session, %peer) { &ret true }
+	&try !~p/waiting
+	; Keep pumping the transport during the interruption window.
+	&if icmp ult i64 %now, ~p/resume { &ret true }
+	&try @network.session.state(~g/session, %peer, ~p/sync)
+	~p/waiting = true
+	&ret true
+}
+
+; This isolated event loop has no competing CE 128 fetch or local signing task.
+define ?i64 @stateprobe.step(&ref %StateProbe ~p, &ref %Loopback ~g, &ref %Branch ~b, i32 %slot) {
+	&try @link.control(~g/standard, &NetOp::Pump, 0, 0)
+	&try @link.control(~g/local, &NetOp::Pump, 0, 0)
+	%now = &try @node.now()
+	%e = &try @network.session.step(~g/session, ~g/standard, %now, %slot, 60)
+	; Resolve a delivered event before issuing further requests.
+	&if icmp ne i64 %e/token, 0 {
+		; Only CE 129 may use a snapshot.
+		&if icmp eq i8 %e/kind, 129 {
+			; A response must belong to the outstanding request.
+			&if %e/response {
+				; End this run on a failed verification.
+				&if !@stateprobe.receive(~p, ~b, ~g, %e, %now) { &ret(none) }
+			; Reject unsupported queries without advancing local state.
+			} &else &if !@stateprobe.serve(~b, ~g, %e) {
+				; The responder still owns this unconsumed token.
+				&if !@network.session.ack(~g/session, %e/token, &NetworkDecision::Reject) { &ret(none) }
+			}
+		; Greetings are only hints.
+		} &else {
+			%decision = select i1 %e/hello, i8 &NetworkDecision::Accept, i8 &NetworkDecision::Reject
+			; Fail the probe if the session has already retired the event.
+			&if !@network.session.ack(~g/session, %e/token, %decision) { &ret(none) }
+		}
+	}
+	; Only position five traverses, and only until one successful comparison.
+	&if and i1 &(icmp eq i8 ~b/position, 5), &(xor i1 ~p/done, true) {
+		; A missing fetch cannot resume a partial traversal.
+		&if !@stateprobe.request(~p, ~b, ~g, %now) { &ret(none) }
+	}
+	&ret sub i64 %e/deadline, %now
+}
