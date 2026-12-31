@@ -158,3 +158,38 @@ image participates only in the initial live interval.
 ```sh
 python3 -B verification/node/cold.py build/proof-only build/absence-proof --proof-only --live build/ragnarox build/public-tiny
 ```
+
+## Signed offline epoch boundary
+
+After preparing the public fixture dependencies in [README.md](README.md),
+run the offline check from the checkout root.
+
+```sh
+make network-transport
+XLLC="$PWD/build/xllc" python3 -B verification/node/epoch.py
+```
+
+This test pins its own genesis inside the verification bridge. Ordinary
+RXN1 startup must reject it. The public keys are the same six identities.
+The previous, active and pending orders agree at genesis. Only staging
+swaps records zero and one. The test generates a real pending ring
+commitment, signs empty fallback blocks at slots 11 and 12, checks each
+state root with an independent Python trie and reconstructs the epoch
+marker from the parent entropy and the expected key order. Both native
+optimization levels must import the signed blocks and reject a damaged
+marker.
+
+Gray Paper v0.8.1 `safrole.tex` defines next epoch membership using
+pending keys in C(4). The slot-12 transition moves staging into pending
+while the active identities retain their positions. The test demonstrates
+why reading C(7) at genesis would make validators 0 and 3 UP 0 neighbours
+one epoch early. The current node's positional staging check instead
+rejects this roster. The ordinary genesis supplies a positive control
+with the same initial connectivity policy.
+
+The bridge supplies finality indices to the real manager on the validated
+branch. With only slot 11 finalized, slot 13 is too early to change policy.
+With slot 12 finalized, the manager must still wait until slot 13 for
+the one-slot grace period. A stale epoch-zero target must fail. This
+checks the manager's announcement obligation offline. It does not
+exercise finality voting, live stream reconciliation or peer discovery.
