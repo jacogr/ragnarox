@@ -25,6 +25,13 @@
 
 &import <rx-storage:evidence> { %StoredEvidence, %EvidenceSpace, &EvidenceKind::Judgment, &EvidenceKind::Ban, @storage.observe, @storage.observed, @storage.evidence }
 
+&import <rx-storage:statements> { %StatementSpace, &StatementAction::Acquire, &StatementAction::Complete,
+	&StatementAction::Read, @storage.judgment, @storage.assurance }
+&import <rx-audit:announce> { %Statement }
+&import <rx-types:primitive> { %Hash }
+&import <rx-assurance:issue> { %AssuranceRequest }
+&import <rx-stf:assurancecheck> { @assurances.message }
+
 declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
 
 ; Simulate losing the commit acknowledgement after durable acquisition.
@@ -340,6 +347,55 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	~choice/eligible = true
 	~choice/best = ~a/block/target
 	&try @storage.select(%cfg, ~db, %banned, ~choice, ~write)
+	; Reuse the public Ed25519 fixtures from audit and assurance.
+	%active = &try(success) @storage.heads(%cfg, ~db, ~read)
+	%rev = add i64 %active/revision, 0
+	~row: %StatementSpace
+	~j: %Statement
+	~j/key = &s"\8A\88\E3\DD\74\09\F1\95\FD\52\DB\2D\3C\BA\5D\72\CA\67\09\BF\1D\94\12\1B\F3\74\88\01\B4\0F\6F\5C"
+	~j/message = &s"\6A\61\6D\5F\76\61\6C\69\64\09\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
+	~yes: %Bytes = &s"\4B\DE\D3\A3\89\44\0A\C3\63\AE\A8\A9\E0\78\79\8A\47\6E\6F\99\76\2C\40\6D\33\BE\09\0C\2A\31\D1\97\6D\24\EA\4E\96\79\CF\CE\60\73\C6\77\72\81\EB\C9\A5\9F\76\EF\3E\4C\A2\D7\9E\02\E4\52\46\93\D5\07"
+	~no: %Bytes = &s"\6E\50\B9\A0\A3\61\3B\DB\2A\24\41\8B\3C\6F\F8\CF\B2\F1\E6\23\81\C7\4D\8F\AF\C9\49\FA\32\4C\2D\B8\8D\D6\06\4B\7C\E2\83\2F\EC\0D\F5\1F\97\AA\0B\DA\8F\DE\CD\FD\2D\60\51\54\86\CF\29\EC\CA\AE\6B\03"
+	%late = &try(success) @storage.judgment(%cfg, ~db, 1, ~j, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try icmp eq i8 %late/status, &ReservationStatus::Refused
+	%acquired = &try(success) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try icmp eq i8 %acquired/status, &ReservationStatus::Acquired
+	&try(none) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Complete, ~no, ~row)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	~opposite = ~j
+	~opposite/message = &s"\6A\61\6D\5F\69\6E\76\61\6C\69\64\09\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
+	%refused = &try(success) @storage.judgment(%cfg, ~db, %rev, ~opposite, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try icmp eq i8 %refused/status, &ReservationStatus::Refused
+	&try(none) @storage.judgment(%cfg, ~db, %rev, ~opposite, &StatementAction::Complete, ~no, ~row)
+	&try(success) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Complete, ~yes, ~row)
+	~parent: %Hash
+	~zeros: [32 x i8] = zeroinitializer
+	~parent/bytes = @slice.from<&const i8>(&addr(~zeros[0]), 32)
+	~bits: [1 x i8] = zeroinitializer
+	~message: [45 x i8]
+	~request: %AssuranceRequest = zeroinitializer
+	~request/key = ~j/key
+	~request/available/bytes = @slice.from<&const i8>(&addr(~bits[0]), 1)
+	~request/available/len = 2
+	&try @assurances.message(%cfg, ~parent, ~request/available, ~message)
+	~request/message = @slice.from<&const i8>(&addr(~message[0]), 45)
+	~response: %Bytes = &s"\9E\3C\71\DD\2A\BF\09\66\74\47\1F\A9\93\48\96\1E\EB\8D\EC\4A\B1\79\96\11\7F\C3\98\B2\0E\EC\93\FA\8B\F5\AB\1C\0C\46\66\07\52\FD\B5\60\EA\C5\D5\68\98\D6\33\3A\2B\6C\56\37\E6\A0\89\8A\83\60\83\0A"
+	%reserved = &try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try icmp eq i8 %reserved/status, &ReservationStatus::Acquired
+	&try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Complete, ~response, ~row)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	%cached = &try(success) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Read, zeroinitializer, ~row)
+	&try @str.equal(%cached/signed, ~yes)
+	~request/validator = 1
+	%old = &try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try @str.equal(%old/signed, ~response)
+	~bits[0] = 1
+	&try(none) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try @assurances.message(%cfg, ~parent, ~request/available, ~message)
+	%blocked = &try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Acquire, zeroinitializer, ~row)
+	&try icmp eq i8 %blocked/status, &ReservationStatus::Refused
 	~view: %SnapshotSpace
 	~view/map = ~space/map
 	~view/raw = ~space/raw

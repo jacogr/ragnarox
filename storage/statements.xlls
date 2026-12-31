@@ -1,0 +1,112 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Apply role-specific signing identities to previously checked requests.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { %Hash }
+&import <rx-stf:assurancecheck> { @assurances.message }
+&import <rx-assurance:issue> { %AssuranceRequest }
+&import <rx-audit:announce> { %Statement }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read }
+&import <rx-storage:reservation> { %Reservation, &ReservationStatus::Refused, &ReservationStatus::Complete,
+	@reservation.lookup, @reservation.complete }
+
+%StatementAction = &enum i8 { Read, Acquire, Complete }
+%StatementSpace = &alias [197 x i8]
+
+; Recheck the revision before reserving or completing an external request.
+define private i1 @statement.apply(%Config %cfg, &const %Store ~s, i64 %revision, i8 %role, %Bytes %subject,
+		%Statement %request, %StatementAction %action, %Bytes %signature, &ref %StatementSpace ~row, &ref %Reservation ~out) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	&try icmp ne i64 ~m/count, 0
+	; Readback grants no authority to publish or sign.
+	&if icmp ne i8 %action, &StatementAction::Read {
+		; A changed view requires fresh admission before any external work.
+		&if icmp ne i64 %revision, ~m/revision {
+			~out/status = &ReservationStatus::Refused
+			&ret true
+		}
+	}
+	~key: [65 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 65))
+	&try @writer.byte(~w, %role)
+	&try @bytes.write.fixed(~w, 32, %request/key)
+	&try @bytes.write.fixed(~w, 32, %subject)
+	%id = @slice.from<&const i8>(&addr(~key[0]), 65)
+	~digest: [32 x i8]
+	@blake2b.256(%request/message, ~digest)
+	%binding = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	%space = @slice.from<i8>(&addr(~row[0]), 197)
+	; Completion requires an authenticated response and the original reservation.
+	&if icmp eq i8 %action, &StatementAction::Complete {
+		&try @ed25519.verify(%request/key, %request/message, %signature)
+		&try @reservation.complete(~s, %id, %binding, %signature, %space)
+		~out/status = &ReservationStatus::Complete
+		~out/signed = %signature
+		&ret true
+	}
+	&try icmp eq i64 %signature/len, 0
+	%acquire = icmp eq i8 %action, &StatementAction::Acquire
+	&try @reservation.lookup(~s, %id, %binding, %space, %acquire, ~out)
+	; Authenticate a completed replay independently of the row checksum.
+	&if icmp eq i8 ~out/status, &ReservationStatus::Complete {
+		&try @ed25519.verify(%request/key, %request/message, ~out/signed)
+	}
+	&ret true
+}
+
+; Commit the identity before returning any result to a signer.
+define private ?%Reservation @statement.run(%Config %cfg, &const %Store ~s, i64 %revision, i8 %role, %Bytes %subject,
+		%Statement %request, %StatementAction %action, %Bytes %signature, &ref %StatementSpace ~row) {
+	; Refuse unknown operations before taking a lock.
+	&if icmp ugt i8 %action, &StatementAction::Complete { &ret(none) }
+	; A read can share its snapshot with other readers.
+	&if !@store.begin(~s, &(icmp ne i8 %action, &StatementAction::Read)) { &ret(none) }
+	~out: %Reservation = zeroinitializer
+	%ok = @statement.apply(%cfg, ~s, %revision, %role, %subject, %request, %action, %signature, ~row, ~out)
+	; On a failed commit the caller must assume the decision may have persisted.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
+
+; Derive the report digest directly from the checked judgment preimage.
+define ?%Reservation @storage.judgment(%Config %cfg, &const %Store ~s, i64 %revision, %Statement %request,
+		%StatementAction %action, %Bytes %signature, &ref %StatementSpace ~row) {
+	%n = %request/message/len
+	; Only the two judgment domains can enter this namespace.
+	&if and i1 &(icmp ne i64 %n, 41), &(icmp ne i64 %n, 43) { &ret(none) }
+	%offset = sub i64 %n, 32
+	%prefix = @slice.from<&const i8>(%request/message/data, %offset)
+	; Domain and exact width must agree.
+	&if !@str.equal(%prefix, &s"jam_valid") {
+		; Both signs share one signing right per public key and report.
+		&if !@str.equal(%prefix, &s"jam_invalid") { &ret(none) }
+	}
+	%report = @slice.from<&const i8>(&addr(%request/message/data[%offset]), 32)
+	%result = &try @statement.run(%cfg, ~s, %revision, 86, %report, %request, %action, %signature, ~row)
+	&ret %result
+}
+
+; Bind a checked request to the exact parent and canonical availability bits.
+define ?%Reservation @storage.assurance(%Config %cfg, &const %Store ~s, i64 %revision, %Hash %parent,
+		%AssuranceRequest %request, %StatementAction %action, %Bytes %signature, &ref %StatementSpace ~row) {
+	~message: [45 x i8]
+	; Never permit a different parent to reopen a used signing identity.
+	&if !@assurances.message(%cfg, %parent, %request/available, ~message) { &ret(none) }
+	~statement: %Statement
+	~statement/key = %request/key
+	~statement/message = @slice.from<&const i8>(&addr(~message[0]), 45)
+	; Reject a mismatched request before reserving anything.
+	&if !@str.equal(~statement/message, %request/message) { &ret(none) }
+	%result = &try @statement.run(%cfg, ~s, %revision, 65, %parent/bytes, ~statement, %action, %signature, ~row)
+	&ret %result
+}

@@ -298,3 +298,32 @@ evidence. The lookup value repeats that key followed by the ordinal
 and checksum. Both checksums use BLAKE2b-256. Supply disjoint link
 and observation buffers (header plus 96, evidence plus 82 bytes).
 Read results borrow the observation buffer.
+
+## Judgment and assurance reservations
+
+Use [statements](statements.xlls) with the exact request from
+`@judgment.request` or `@assurance.request`. For assurance use the
+same parent hash. The caller authenticates the original header,
+assignment, electorate and local decision. Serialize the operation
+against changes to custody and the clock. Different forks may need
+auditing even while there is no eligible best.
+
+1. Supply the revision under which admission was checked, a disjoint
+   197-byte `%StatementSpace` and an empty signature for `Acquire`.
+   Use the same acquisition and uncertain-commit rules as proposals.
+2. Keep the request live through the external operation. Check the
+   signature and current decision through `@judgment.accept` or
+   `@assurance.accept` before recording `Complete`. Storage also checks
+   Ed25519 independently on completion and replay. Publish only after
+   durable success and a final check that admission still holds.
+3. Historical `Read` takes an empty signature. Replay may borrow the
+   row until its next use. Completion borrows the supplied signature.
+   After a revision change, repeat admission before using the new
+   revision. An unchanged message can recover a completed response.
+   Pending still forbids a second external request.
+
+RXR1 uses V, the 32-byte public key and 32-byte report digest for
+judgments, or A, public key and parent hash for assurances. The
+binding is the BLAKE2b-256 digest of the complete signing message.
+The only permitted response is the exact 64-byte signature. Validator
+indices, epochs, revisions and tranches never create new rights.
