@@ -38,7 +38,7 @@
 
 %Driver = &struct {
 	evidence: %EvidenceSession, delayed: [6 x i64], targets: [6 x [32 x i8]], retries: [6 x i64], due: [6 x i64],
-	resume: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
+	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
 	grid: %Loopback
 }
 
@@ -265,6 +265,11 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 	&try @link.control(~net/grid/local, &NetOp::Pump, 0, 0)
 	%now = &try @node.now()
 	%local = &try @evidence.step(~net/evidence, ~net/grid/local, %now, 30)
+	; Each evidence step either delivers one peer token or scans the entire
+	; round. A bounded pass lets deferred proofs run before new local votes.
+	&if icmp ne i64 ~net/drain, 0 {
+		~net/drain = select i1 &(icmp eq i64 %local/token, 0), i64 0, i64 &(sub i64 ~net/drain, 1)
+	}
 	; The local evidence sink refuses unsupported messages.
 	&if icmp ne i64 %local/token, 0 {
 		~decision = &NetworkDecision::Reject
@@ -372,11 +377,9 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 		&if icmp uge i64 %now, ~net/resume {
 			; Import at most one parent-first block per turn.
 			&if !@node.ingest(~net, %seconds) { &ret(none) }
-			; The evidence lane ran before this import. Give a deferred catch-up
-			; proof one voting interval to reach the new target before signing.
-			&if icmp ne i64 ~net/grid/chain/count, %before {
-				~net/branch/live/tick = add i64 %now, 200
-			}
+			; The evidence lane ran before this import. Revisit at most one
+			; token per Tiny peer after the suffix, even if a token is cancelled.
+			&if icmp ne i64 ~net/grid/chain/count, %before { ~net/drain = 6 }
 			&cfg(define = "node_sync_pause") {
 				; Keep both transports and observers running during the pause.
 				&if ~net/walk/active { ~net/resume = add i64 %now, 1500 }
@@ -396,6 +399,8 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 		&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
 		&try @network.session.announce(~net/grid/session, ~net/grid/chain, %before)
 	}
+	; Keep pumping both transports until the post-import evidence pass ends.
+	&if icmp ne i64 ~net/drain, 0 { &ret 0 }
 	; Finish the staged suffix before issuing local votes against its prefix.
 	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {
 		%old = add i64 ~net/grid/chain/finalized, 0

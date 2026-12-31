@@ -118,8 +118,19 @@ It skips cursor-only links and reopens the two signed ballot lists for
 a local compact commit. A received catch-up link already contains both
 lists. Before retaining either form, the owner verifies the electorate,
 round, signed target and completeness against its finalized branch.
-After signed imports, the evidence lane gets one 200 ms voting interval
-to deliver a deferred proof before the next signing decision.
+The evidence step runs before import. After a successful import, the
+driver scans the peer lanes again before voting. This pass ends after
+at most six delivered tokens or one complete scan without a delivery.
+It does not delay a voting decision for a fixed time or assume a proof
+will arrive. Normal voting ticks are 100 ms apart.
+
+A proof delivered later may follow a legitimate local prevote on a
+current signing ledger. In a separate loopback control with the proof
+delayed by 1.2 seconds, validator 5 cast one prevote and then finalized
+slot 11. With no proof, it imported through 11 but stayed finalized at
+2 because the other validators had already finished those rounds.
+The ordinary cold test deliberately checks that no new vote was needed
+on its schedule. Late delivery can fail that timing check.
 
 A separate diagnostic combines closed donors from the ordinary outage
 test with its earlier stopped copy. The donors may remember signatures
@@ -139,3 +150,11 @@ python3 -B verification/node/cold.py build/proof-only build/mixed --outage build
 
 The diagnostic checks convergence after 25 seconds and another 22-second
 restart. It cannot restore missing local signing authority.
+
+To check a genuine absence with signing disabled for both restarts,
+use the same diagnostic image with fresh data directories. The signing
+image participates only in the initial live interval.
+
+```sh
+python3 -B verification/node/cold.py build/proof-only build/absence-proof --proof-only --live build/ragnarox build/public-tiny
+```

@@ -57,7 +57,7 @@ def restart(runtime, image, level, prior, seconds, mode):
     overlay.write_bytes(layout()[1] + original[2428:])
     with ExitStack() as stack:
         children = []
-        # The normal signing build rejects this command before opening storage.
+        # Bind every process to its own stopped directory and original identity.
         for index in range(6):
             command = [image, mode, runtime / str(index), runtime / f"{index}.rxn",
                        "--loopback", overlay, "--mcp"]
@@ -88,6 +88,7 @@ def main():
     parser.add_argument("recovery", type=Path)
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--outage", type=Path)
+    parser.add_argument("--proof-only", action="store_true", help="use a recovery-only image for a live outage")
     parser.add_argument("--live", type=Path, nargs=2, metavar=("BINARY", "CONFIGS"))
     parser.add_argument("--level", choices=("0", "3"), default="3")
     args = parser.parse_args()
@@ -105,9 +106,9 @@ def main():
         require(node["best"] == node["finalized"], "initial heads disagree")
         require(node["history"][node["best"]]["slot"] == (2 if index == 5 else 11), "initial slot")
         shutil.copytree(runtime / str(index), runtime / f"prior-{index}")
-    image = runtime / "proof-only"
+    image = runtime / "restart-image"
     shutil.copy(args.recovery, image)
-    mode = "recover" if args.outage else "run"
+    mode = "recover" if args.outage or args.proof_only else "run"
     recovered = restart(runtime, image, args.level, initial, 25 if args.outage else 22, mode)
     # Replay the imported catch-up proof on a second independent cold start.
     final = restart(runtime, image, args.level, recovered, 22, mode)
