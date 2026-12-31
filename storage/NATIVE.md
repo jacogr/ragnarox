@@ -237,3 +237,29 @@ recomputed root, transition fact and signed ancestor outside timing.
 Native space is preallocated from the fixture sizes with headroom for
 metadata and counts toward peak worker memory. The same synchronization
 and cache caveats apply as in the paired payload experiment.
+
+## Runtime boundary
+
+The normal runtime is one native xllc Ragnaröx executable. Storage is
+linked into that executable. Any MCP transport runs inside the executable.
+The Python scripts, compiler, host bridges and crash workers referenced
+here are independent verification tools. No setup or operation of a running
+node depends on those tools. SQLite remains the linked default.
+
+## Retention planning
+
+`@history.plan` consumes one parent-before-child catalog snapshot with
+externally resolved dependency holds and pin counts. Derive a seven-day
+example using `@history.week` with the profile slot duration (100,800
+six-second slots). Block and state windows are independent and archive
+applies separately. A window of zero preserves newer slots, genesis,
+finality and holds. Previously retired payloads require explicit backfill
+when expanding coverage. A required hold on missing data fails closed.
+
+All descendants of the finalized version stay active. Explicit unresolved
+branches also preserve their replay routes through the nearest anchor or
+finalized version. Aggregate external finality, obligation, audit and
+dispute references before planning. Never feed metadata, signing journals
+or custody bytes to this planner. A plan alone cannot authorize physical
+reclamation. Publish retirement under the same generation and pin budget,
+and keep old immutable extents until the last reader releases them.

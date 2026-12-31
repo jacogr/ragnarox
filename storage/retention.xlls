@@ -1,0 +1,93 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Plan logical expiration for separate block and posterior payloads.
+; Safety journals, version metadata and custody material are never candidates.
+&import <lib:slice> { %Slice }
+
+%HistoryWindow = &struct { archive: i1, slots: i64 }
+%HistoryPolicy = &struct { blocks: %HistoryWindow, states: %HistoryWindow }
+%HistoryVersion = &struct {
+	parent: i64, slot: i32, blockLive: i1, stateLive: i1,
+	anchor: i1, unresolved: i1, finality: i1, obligation: i1, audit: i1, dispute: i1,
+	blockPins: i64, statePins: i64
+}
+%HistoryPlan = &struct { keepBlock: i1, keepState: i1, active: i1, replay: i1 }
+
+; Round up for profiles whose slot duration does not divide a week.
+define ?i64 @history.week(i64 %seconds) {
+	; An unknown duration cannot authorize a shorter history.
+	&if icmp eq i64 %seconds, 0 { &ret(none) }
+	&ret add i64 &(udiv i64 604799, %seconds), 1
+}
+
+; Frozen policy snapshot. Future slots are retained even for a zero window.
+define private i1 @history.recent(%HistoryWindow %window, i64 %slot, i64 %finalized) {
+	; Guard the age subtraction near genesis and on unresolved forks.
+	&if icmp ugt i64 %slot, %finalized { &ret true }
+	%age = sub i64 %finalized, %slot
+	&ret or i1 %window/archive, &(icmp ult i64 %age, %window/slots)
+}
+
+; Consume a verified parent-before-child catalog in one generation.
+; Row zero is the trusted genesis and refers to itself. Resolve all
+; external dependencies and aggregate live pins before calling. The caller
+; discards disjoint plan scratch on failure. Never reclaim from this alone.
+define i1 @history.plan(%Slice(&const %HistoryVersion) %rows, i64 %best, i64 %finalized,
+		%HistoryPolicy %policy, %Slice(%HistoryPlan) %plan) {
+	&try icmp ult i64 %best, %rows/len
+	&try icmp ult i64 %finalized, %rows/len
+	&try icmp uge i64 %plan/len, %rows/len
+	&try icmp eq i64 %rows/data[0]/parent, 0
+	%f = zext i32 %rows/data[%finalized]/slot to i64
+	~i: i64 = 0
+	; Every descendant of the finalized version is potentially active.
+	&while icmp ult i64 ~i, %rows/len {
+		%row = %rows/data[~i]
+		%parent = %row/parent
+		~active: i1 = icmp eq i64 ~i, %finalized
+		; Require a strictly older parent and reject cycles before indexing.
+		&if icmp ne i64 ~i, 0 {
+			&try icmp ult i64 %parent, ~i
+			&try icmp ult i32 %rows/data[%parent]/slot, %row/slot
+			~active = or i1 ~active, %plan/data[%parent]/active
+		}
+		%slot = zext i32 %row/slot to i64
+		%root = icmp eq i64 ~i, 0
+		%fork = or i1 ~active, %row/unresolved
+		%dependency = or i1 %row/anchor, %row/finality
+		%evidence = or i1 %row/audit, %row/dispute
+		%held = or i1 %row/obligation, &(or i1 %dependency, %evidence)
+		%both = or i1 %root, &(or i1 %fork, %held)
+		%block = or i1 %both, &(icmp ne i64 %row/blockPins, 0)
+		%state = or i1 %both, &(icmp ne i64 %row/statePins, 0)
+		; Missing mandatory data is a coverage failure. Never resurrect it.
+		&if %block { &try %row/blockLive }
+		; A live block cannot satisfy an independent posterior dependency.
+		&if %state { &try %row/stateLive }
+		%recentBlock = @history.recent(%policy/blocks, %slot, %f)
+		%recentState = @history.recent(%policy/states, %slot, %f)
+		%plan/data[~i]/keepBlock = or i1 %block, &(and i1 %row/blockLive, %recentBlock)
+		%plan/data[~i]/keepState = or i1 %state, &(and i1 %row/stateLive, %recentState)
+		%plan/data[~i]/active = ~active
+		%plan/data[~i]/replay = %row/unresolved
+		~i = add i64 ~i, 1
+	}
+	&try %plan/data[%best]/active
+	; An unresolved side branch needs its entire route to a replay anchor.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		; Descendants are processed first, so a shared dependency propagates once.
+		&if %plan/data[~i]/replay {
+			%version = %rows/data[~i]
+			&try %version/blockLive
+			&try %version/stateLive
+			%plan/data[~i]/keepBlock = true
+			%plan/data[~i]/keepState = true
+			; The finalized version and explicit anchors end replay dependencies.
+			%stop = or i1 %version/anchor, &(icmp eq i64 ~i, %finalized)
+			&if !%stop { %plan/data[%version/parent]/replay = true }
+		}
+	}
+	&ret true
+}
