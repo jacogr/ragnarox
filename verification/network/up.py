@@ -298,8 +298,8 @@ def state_pages(lib, a, b, target):
                     require(not lib.rx_apply(a.owner, token, fresh, 18), "replacement revision")
                     require(not lib.rx_apply(a.owner, token, fresh, 17), "replacement cursor")
                     require(bytes(fresh) == before, "replacement cursor changed")
+                # Even a partially staged replacement must remain byte-for-byte unchanged.
                 if index == 1:
-                    # Even a partially staged replacement must remain byte-for-byte unchanged.
                     before = bytes(replacement)
                     require(not lib.rx_apply(a.owner, token, replacement, 18), "replacement continuation")
                     require(bytes(replacement) == before, "replacement staging changed")
