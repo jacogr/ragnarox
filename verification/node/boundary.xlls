@@ -2,6 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Separate test executable. No authoring, signing or external state injection.
+&import <rx-probe:transfer> { @transfer }
 &import <unistd.h> { @read, @write }
 &import <string.h> { @strlen }
 &import <lib:slice> { %Bytes, @slice.from }
@@ -111,7 +112,7 @@ define private ?%Store @database(%Bytes %path, i1 %init) {
 	&ret &try @sqlite.reopen(%path)
 }
 
-; Accept at most a pinned configuration, three bounded blocks and one proof.
+; Read a pinned configuration with either signed replay inputs or a transfer layout.
 define private i1 @run(%Bytes %path) {
 	&try @public.setup()
 	~data: [32768 x i8]
@@ -127,15 +128,27 @@ define private i1 @run(%Bytes %path) {
 	&try icmp ult i64 ~n, 32768
 	~r = @reader.from(@slice.from<&const i8>(&addr(~data[0]), ~n))
 	%mode = &try(success) @reader.le32(~r)
-	&try icmp ule i32 %mode, 1
+	&try icmp ule i32 %mode, 2
 	%init = icmp eq i32 %mode, 1
 	~rows: %GenesisRows
 	%config = &try(success) @frame(~r)
 	~start = &try(success) @node.config(%config, ~rows)
+	%online = icmp eq i32 %mode, 2
+	~params: %Bytes = zeroinitializer
+	; Refuse malformed transfer framing before acquiring a database handle.
+	&if %online {
+		~params = &try(success) @frame(~r)
+		&try @reader.empty(~r)
+	}
 	~db = &try(success) @database(%path, %init)
-	%result = @exercise(~db, ~start, %init, ~r)
+	~result: i1 = false
+	; A live transfer always reopens an independently verified archive.
+	&if %online {
+		~result = @transfer(~db, ~start, ~params)
+	; Offline preparation and replay never open sockets.
+	} &else { ~result = @exercise(~db, ~start, %init, ~r) }
 	&try @sqlite.close(~db)
-	&ret %result
+	&ret ~result
 }
 
 ; Keep this test entry point outside the node executable.
