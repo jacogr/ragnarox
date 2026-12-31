@@ -5,6 +5,11 @@
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 root="$PWD/build/network"
+target=librx_transport.so
+# The executable and verification library share the pinned Bazel package.
+if [[ ${1:-} == node ]]; then
+    target=ragnarox
+fi
 git submodule update --init --checkout vendor/quiche
 pin=$(git rev-parse :vendor/quiche)
 vendor="$PWD/vendor/quiche"
@@ -53,11 +58,35 @@ echo "RX_DARWIN = $darwin" >> quiche/BUILD.bazel
 cat "$src/target.bazel" >> quiche/BUILD.bazel
 cp "$src"/{adapter.cc,engine.inc,exports.map,clock_local.h} quiche/rx/
 
+# Stage native objects only for the standalone executable.
+if [[ $target == ragnarox ]]; then
+    cp "$root/../node.o" "$root/../storage/sqlite3.o" quiche/rx/
+    cat "$src/node.bazel" >> quiche/BUILD.bazel
+fi
+
 "$root/$bazel" --nosystem_rc --nohome_rc --output_user_root="$root/cache" build \
     --jobs="${JOBS:-4}" --local_resources=memory=4096 --repository_cache="$root/repositories" --disk_cache="$root/objects" \
     --repo_env=BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 --repo_env=CC="$(command -v "${CC:-clang}")" \
     --repo_env=CXX="$(command -v "${CXX:-clang++}")" --@com_google_googleurl//build_config:system_icu=0 \
-    -c opt "${flags[@]}" //quiche:librx_transport.so
+    -c opt "${flags[@]}" "//quiche:$target"
+
+# Keep all build-time adapter paths out of the runtime dependency list.
+if [[ $target == ragnarox ]]; then
+    image="bazel-bin/quiche/$target"
+    # Inspect the linked dependencies with the host loader tools.
+    if [[ $platform == darwin-* ]]; then
+        otool -L "$image" | tee "$root/$target.deps"
+    # Linux reports missing dependencies alongside resolved paths.
+    else
+        ldd "$image" | tee "$root/$target.deps"
+    fi
+    # Reject unresolved libraries and shared transport, TLS or SQLite objects.
+    if grep -E 'not found|lib(rx_transport|ssl|crypto|sqlite3)[.]' "$root/$target.deps"; then exit 1; fi
+    cp "$image" "$root/../$target.tmp"
+    chmod u+w "$root/../$target.tmp"
+    mv "$root/../$target.tmp" "$root/../$target"
+    exit 0
+fi
 
 # Check a private copy before replacing the image used by existing callers.
 lib=librx_transport.so
