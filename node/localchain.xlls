@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <rx-node:recover> { %Recovery, @recover.open }
@@ -15,13 +15,15 @@
 &import <rx-node:auditlog> { %AuditTail, @auditlog.tail }
 &import <rx-storage:backend> { @store.begin, @store.finish }
 &import <lib:slice> { %Bytes, @slice.from, @slice.sub }
-&import <lib:reader> { @reader.from }
+&import <lib:reader> { @reader.from, @reader.empty }
 &import <lib:memory/arena> { %Arena, @arena.destroy }
 &import <lib:str> { @str.equal }
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:header> { @header.read }
 &import <rx-types:keys> { %ValidatorKey }
-&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:staterecord> { %StateEntry, @state.lookup }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-types:statesafrole> { @state.validators.read }
 &import <rx-chain:history> { %Chain, %AcceptedBlock, @chain.target, @chain.accept, @chain.find }
 &import <rx-chain:selection> { %ChainAudit, %ChainRank, %SelectionSpace, @chain.select, @chain.latest }
 &import <rx-storage:record> { %Snapshot, %StoredBlock, @record.decode, @record.encode }
@@ -97,15 +99,34 @@ define ?%Snapshot @branch.parent(&ref %Branch ~b, &const %Chain ~chain, i64 %ind
 	&ret &try @storage.snapshot(~chain/config, ~b/db, %target/hash, %target/root, 24, ~s)
 }
 
-; Only the isolated empty-body fixture can import the first slot of epoch one.
+; Keep the normal signing limits independent of recovery-only verification.
 define private i1 @branch.supported(i32 %slot) {
-	; The epoch fixture stops before its pending keys can become active.
-	&cfg(define = "node_epoch_grid") { &ret icmp ule i32 %slot, 12 }
+	; Only the offline recovery verifier follows the first changed electorate.
+	&cfg(define = "node_epoch_grid") {
+		&cfg(define = "node_boundary_probe") {
+			&cfg(define = "node_recovery_only") { &ret icmp ule i32 %slot, 25 }
+			&cfg(define != "node_recovery_only") { &ret false }
+		}
+		&cfg(define != "node_boundary_probe") { &ret icmp ule i32 %slot, 12 }
+	}
 	; Other profiles retain their original initial-epoch limit.
 	&cfg(define != "node_epoch_grid") { &ret icmp ult i32 %slot, 12 }
 }
 
-; The prior and posterior active roster is fixed through this fixture's last block.
+; Resolve duties by the pinned public identity in this specific parent.
+define private ?i64 @branch.position(&const %Branch ~b, i64 %parent) {
+	%own = ~b/validators[&(zext i8 ~b/position to i64)]/ed/bytes
+	~i: i64 = 0
+	; The authenticated parent set has already passed key uniqueness checks.
+	&while icmp ult i64 ~i, 6 {
+		; Position changes must follow the same authenticated key.
+		&if @str.equal(%own, ~b/live/validators[%parent][~i]/ed/bytes) { &ret ~i }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; The parent supplies duties. The candidate supplies the sealing roster.
 define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &const %StoredBlock ~block,
 		i64 %i, &ref %Arena ~arena) {
 	&try @branch.supported(~block/slot/value)
@@ -118,8 +139,18 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &co
 	~open/header = &try(success) @header.read(~r, %cfg)
 	~open/seed = &try(success) @slice.sub(%prior/entropy/hashes, 96, 32)
 	~open/sealer = ~block/sealer
-	~open/prior = @slice.from(&addr(~b/validators[0]), 6)
-	~open/posterior = ~open/prior
+	%parent = &try(success) @chain.find(~b/live/chain, ~block/parent)
+	&try icmp ule i64 %parent, %i
+	%position = &try(success) @branch.position(~b, %parent)
+	~open/prior = @slice.from(&addr(~b/live/validators[%parent][0]), 6)
+	; Only seal verification borrows these temporary posterior descriptors.
+	~key: %StateKey
+	@state.key.component(8, ~key)
+	%chapter = &try(success) @state.lookup(~block/state, ~key)
+	~reader = @reader.from(%chapter)
+	~posterior: [6 x %ValidatorKey]
+	~open/posterior = &try(success) @state.validators.read(~reader, %cfg, @slice.from(&addr(~posterior[0]), 6))
+	&try @reader.empty(~reader)
 	~open/assignments = ~b/production/validation/derived/assignments
 	~open/available = ~b/production/validation/derived/available
 	~b/audit/slots = @slice.from(&addr(~b/slots[%i][0]), 2)
@@ -130,7 +161,7 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &co
 	~b/observations[%i] = zeroinitializer
 	~b/observations[%i]/view = @observations.start(~audit, zeroinitializer, zeroinitializer)
 	~b/observations[%i]/local/header = @slice.from<&const i8>(&addr(~b/observations[%i]/view/block/hash[0]), 32)
-	~b/observations[%i]/local/validator = zext i8 ~b/position to i64
+	~b/observations[%i]/local/validator = %position
 	; Only a digest matched to the actual accumulation can trigger disregard.
 	&if icmp ne i64 ~b/reports[%i]/wire/len, 0 {
 		~b/observations[%i]/local/accumulated/has[~b/reports[%i]/core] = true
@@ -244,6 +275,7 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain, &const %Sn
 
 ; Bind an immutable genesis roster to the configured public identity.
 define i1 @branch.start(&ref %Branch ~b, &const %Store ~db, i8 %index, &const %Chain ~chain, &const %StoredBlock ~genesis) {
+	&try icmp ult i8 %index, 6
 	~b/db = ~db
 	~b/live/db = ~db
 	~b/live/position = %index

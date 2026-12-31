@@ -195,6 +195,32 @@ the one-slot grace period. A stale epoch-zero target must fail. This
 checks the manager's announcement obligation offline. It does not
 exercise finality voting, live stream reconciliation or peer discovery.
 
+## Signed change of active order
+
+Build a separate recovery verifier for slots 11, 12, 24 and 25. This
+uses the pinned epoch genesis, SQLite and the same public fixture
+dependencies as the offline test. The normal node keeps its slot limits.
+
+```sh
+make node-signers
+export XLLC="$PWD/build/xllc"
+for level in 0 3; do
+  tools/native-xllc build verification/node/boundary.xlls -O$level -Dnode_public_tiny -Dnode_recovery_only -Dnode_epoch_grid -Dnode_boundary_probe --emit=obj -o build/boundary.o
+  bash network/transport/build.sh boundary public-tiny
+  cp build/boundary-probe "build/boundary-O$level"
+done
+python3 -B verification/node/boundary.py
+```
+
+Slot 24 activates the reordered keys. Its seal uses the new order while
+audit duties still use slot 12's order. The verifier applies an outgoing
+round-two proof, closes the archive and reopens at set one, round one.
+It rejects changes to the child seal and body before accepting slot 25.
+The test compares every retained parent roster and the selected state
+root with independent replay, including after two more restarts.
+Validator one moves to position zero for the child's audit duties.
+Slot 24 stays finalized.
+
 ## Live public Tiny epoch change
 
 Use the same prepared checkout as the offline test, including the public
