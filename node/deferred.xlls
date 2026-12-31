@@ -1,0 +1,69 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One Tiny evidence session owns this cache. Peer indices refer to pinned
+; transport identities. Voting positions come only from the active set.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-chain:history> { %Chain, @chain.find }
+&import <rx-finality:vote> { %Electorate, @finality.decode }
+
+%BallotHint = &struct { token: i64, attempts: i64, last: i64, target: [32 x i8] }
+%DeferredBallots = &struct { election: i64, peers: [6 x %BallotHint] }
+%BallotAction = &enum i8 { Reject, Wait, Fetch, Admit }
+
+; Call on handoff and session replacement, even when the keys overlap.
+define void @deferred.reset(&ref %DeferredBallots ~cache, %Electorate %active) {
+	~cache = zeroinitializer
+	~cache/election = %active/id
+	&ret
+}
+
+; The caller supplies the verified session electorate and an immutable
+; evidence body per nonzero token. Admit requires ordinary vote admission.
+; Fetch borrows the target until the cache is next touched.
+define %BallotAction @deferred.poll(&ref %DeferredBallots ~cache, &const %Chain ~chain, %Electorate %active,
+		i64 %peer, i64 %token, %Bytes %body, i64 %now, i1 %walking, &ref %Bytes ~fetch) {
+	~fetch = zeroinitializer
+	; Retire every peer before looking at a token in another signing domain.
+	&if icmp ne i64 ~cache/election, %active/id { @deferred.reset(~cache, %active) }
+	; Refuse malformed history before scanning the populated prefix.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret &BallotAction::Reject }
+	; No cache access without a pinned Tiny peer and a live evidence token.
+	&if icmp uge i64 %peer, 6 { &ret &BallotAction::Reject }
+	; Zero denotes an empty lane.
+	&if icmp eq i64 %token, 0 { &ret &BallotAction::Reject }
+	; Authenticate a replacement before it can request any history.
+	&if icmp ne i64 ~cache/peers[%peer]/token, %token {
+		~cache/peers[%peer] = zeroinitializer
+		; Decode under the current set even if this voter kept the same key.
+		&if %vote = @finality.decode(~chain/config, %active, %body, ~cache/peers[%peer]/target) {
+			~cache/peers[%peer]/token = %token
+		; Invalid signatures cannot authorize a fetch.
+		} &else { &ret &BallotAction::Reject }
+	}
+	%hash = @slice.from<&const i8>(&addr(~cache/peers[%peer]/target[0]), 32)
+	; Availability wins over a pending retry or an unrelated active walk.
+	&if %known = @chain.find(~chain, %hash) {
+		~cache/peers[%peer] = zeroinitializer
+		&ret &BallotAction::Admit
+	}
+	; A busy walk consumes neither a retry nor its expiry.
+	&if %walking { &ret &BallotAction::Wait }
+	; Measure elapsed milliseconds without wrapping an absolute deadline.
+	&if icmp ne i64 ~cache/peers[%peer]/attempts, 0 {
+		%last = ~cache/peers[%peer]/last
+		; A regressed clock cannot accelerate a retry.
+		&if icmp ult i64 %now, %last { &ret &BallotAction::Wait }
+		; Keep the final attempt live for the same interval.
+		&if icmp ult i64 &(sub i64 %now, %last), 500 { &ret &BallotAction::Wait }
+	}
+	; Expire only after three requests and the last response window.
+	&if icmp uge i64 ~cache/peers[%peer]/attempts, 3 {
+		~cache/peers[%peer] = zeroinitializer
+		&ret &BallotAction::Reject
+	}
+	~fetch = %hash
+	~cache/peers[%peer]/attempts = add i64 ~cache/peers[%peer]/attempts, 1
+	~cache/peers[%peer]/last = %now
+	&ret &BallotAction::Fetch
+}
