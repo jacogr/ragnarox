@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes, @tip.generation }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %Publisher, %Session, @session.open }
+
+; Fail the second publication to model an uncertain final barrier.
+define private i1 @publish(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~calls: ptr(i64) = getelementptr i64, ptr %ctx, i64 0
+	~calls[0] = add i64 ~calls[0], 1
+	&try icmp eq i64 %old/len, 213
+	&try icmp eq i64 %next/len, 213
+	&try icmp ne i64 %payload/len, 0
+	&ret icmp eq i64 ~calls[0], 1
+}
+
+&test "transaction admission, read-your-writes, rollback, poison and publisher fencing" {
+	~id: %StoreID = zeroinitializer
+	~head: %Tip
+	&try @tip.initial(~id, ~head)
+	~calls: i64 = 0
+	~publisher: %Publisher
+	~publisher/ctx = bitcast ptr &addr(~calls) to ptr
+	~publisher/commit = @publish
+	~session: %Session
+	~store: %Store
+	~rows: [4 x %JournalRow]
+	~space: [128 x i8]
+	%index = @slice.from(&addr(~rows[0]), 4)
+	%staging = @slice.from(&addr(~space[0]), 128)
+	&try @session.open(~id, ~head, &(@tip.bytes(~head)), zeroinitializer, %index, %staging, ~publisher, ~session, ~store)
+	~buf: [8 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 8)
+	&try !@store.write(~store, &s"a", &s"bad", false)
+	&try @store.begin(~store, true)
+	&try !@store.begin(~store, true)
+	&try @store.write(~store, &s"a", &s"old", false)
+	%hit = &try(success) @store.read(~store, &s"a", %dst)
+	&try %hit/found
+	&try @str.equal(%hit/value, &s"old")
+	&try !@store.write(~store, &s"a", &s"bad", false)
+	&try !@store.finish(~store, true)
+	&try @store.begin(~store, true)
+	%miss = &try(success) @store.read(~store, &s"a", %dst)
+	&try !%miss/found
+	&try @store.write(~store, &s"a", &s"saved", false)
+	&try @store.write(~store, &s"b", zeroinitializer, false)
+	&try @store.finish(~store, true)
+	&try icmp eq i64 &(@tip.generation(~session/head)), 1
+	&try @store.begin(~store, true)
+	&try @store.write(~store, &s"a", &s"error", true)
+	&try !@store.finish(~store, false)
+	&try @store.begin(~store, false)
+	%old = &try(success) @store.read(~store, &s"a", %dst)
+	&try @str.equal(%old/value, &s"saved")
+	%empty = &try(success) @store.read(~store, &s"b", zeroinitializer)
+	&try %empty/found
+	&try icmp eq i64 %empty/value/len, 0
+	&try @store.finish(~store, true)
+	&try @store.begin(~store, false)
+	&try !@store.write(~store, &s"x", &s"bad", false)
+	&try !@store.finish(~store, true)
+	&try icmp eq i64 ~calls, 1
+	&try @store.begin(~store, true)
+	&try @store.write(~store, &s"a", &s"next", true)
+	&try !@store.finish(~store, true)
+	&try icmp eq i64 ~calls, 2
+	&try ~session/fenced
+	&try !@store.begin(~store, false)
+	&try !@store.begin(~store, true)
+}
