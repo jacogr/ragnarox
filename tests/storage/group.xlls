@@ -1,0 +1,152 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity, %Key, @trie.leaf, @trie.branch, @trie.identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:group> { %Group, @group.prefix, @group.encode, @group.decode }
+
+&test "sparse group preserves the trie root and both leaf forms" {
+	~rows: [2 x %Entry] = zeroinitializer
+	~rows[0]/value = &s"0123456789abcdefghijklmnopqrstuv"
+	~rows[1]/key[0] = 128
+	~rows[1]/value = &s"0123456789abcdefghijklmnopqrstuvw"
+	~order: [2 x i64]
+	~root: %Identity
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~rows[0]), 2)), &(@slice.from(&addr(~order[0]), 2)), ~root)
+	~g: %Group = zeroinitializer
+	~g/mask = 14
+	@trie.leaf(~rows[0]/key, ~rows[0]/value, ~g/nodes[2])
+	@trie.leaf(~rows[1]/key, ~rows[1]/value, ~g/nodes[3])
+	~a: %Identity
+	~b: %Identity
+	@trie.identity(~g/nodes[2], ~a)
+	@trie.identity(~g/nodes[3], ~b)
+	@trie.branch(~a, ~b, ~g/nodes[1])
+	~buf: [257 x i8] = zeroinitializer
+	~buf[0] = 99
+	&try(none) @group.encode(~g, &(@slice.from(&addr(~buf[0]), 255)))
+	&try icmp eq i8 ~buf[0], 99
+	%dst = @slice.from(&addr(~buf[0]), 256)
+	%raw = &try(success) @group.encode(~g, %dst)
+	&try icmp eq i64 %raw/len, 256
+	&try icmp eq i8 ~buf[32], 14
+	&try icmp eq i8 ~buf[128], 160
+	&try icmp eq i8 ~buf[192], 192
+	~decoded: %Group
+	&try @group.decode(%raw, ~decoded)
+	~actual: %Identity
+	@trie.identity(~decoded/nodes[1], ~actual)
+	&try @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 32), @slice.from<&const i8>(&addr(~root[0]), 32))
+	; A changed branch identity cannot be excused by valid leaf tags.
+	~buf[65] = xor i8 ~buf[65], 1
+	&try !@group.decode(%raw, ~decoded)
+	&try icmp eq i8 ~decoded/nodes[1][1], ~g/nodes[1][1]
+	~buf[65] = ~g/nodes[1][1]
+	&try !@group.decode(&(@slice.from<&const i8>(&addr(~buf[0]), 257)), ~decoded)
+	~n: i64 = 0
+	; No strict prefix is a complete record.
+	&while icmp ult i64 ~n, 256 {
+		&try !@group.decode(&(@slice.from<&const i8>(&addr(~buf[0]), ~n)), ~decoded)
+		~n = add i64 ~n, 1
+	}
+	; Swap the leaf positions and recompute the branch to isolate route validation.
+	%old = ~g/nodes[2]
+	~g/nodes[2] = ~g/nodes[3]
+	~g/nodes[3] = %old
+	@trie.branch(~b, ~a, ~g/nodes[1])
+	&try(none) @group.encode(~g, %dst)
+}
+
+&test "prefix alignment, terminal depth, canonical padding and reserved bytes" {
+	~g: %Group = zeroinitializer
+	~g/mask = 2
+	~g/depth = 244
+	~key: %Key = zeroinitializer
+	~key[30] = 255
+	&try @group.prefix(~key, 244, ~g/prefix)
+	&try icmp eq i8 ~g/prefix[30], 240
+	&try !@group.prefix(~key, 245, ~g/prefix)
+	&try !@group.prefix(~key, 252, ~g/prefix)
+	@trie.leaf(~key, zeroinitializer, ~g/nodes[1])
+	~buf: [128 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 128)
+	%raw = &try(success) @group.encode(~g, %dst)
+	~decoded: %Group
+	&try @group.decode(%raw, ~decoded)
+	~buf[30] = 241
+	&try !@group.decode(%raw, ~decoded)
+	~buf[30] = 224
+	&try !@group.decode(%raw, ~decoded)
+	~buf[30] = 240
+	~buf[63] = 1
+	&try !@group.decode(%raw, ~decoded)
+	~buf[63] = 0
+	~buf[127] = 1
+	&try !@group.decode(%raw, ~decoded)
+	~buf[127] = 0
+	~buf[64] = 161
+	&try !@group.decode(%raw, ~decoded)
+	~buf[64] = 193
+	&try !@group.decode(%raw, ~decoded)
+	~buf[64] = 128
+	~buf[32] = 1
+	&try !@group.decode(%raw, ~decoded)
+	~buf[32] = 4
+	&try !@group.decode(%raw, ~decoded)
+	~g/depth = 248
+	~g/prefix = ~key
+	%last = &try(success) @group.encode(~g, %dst)
+	&try @group.decode(%last, ~decoded)
+	~g/nodes[1][0] = 0
+	&try(none) @group.encode(~g, %dst)
+}
+
+&test "group rejects unreachable slots and branches with a single leaf" {
+	~g: %Group = zeroinitializer
+	~key: %Key = zeroinitializer
+	@trie.leaf(~key, &s"a", ~g/nodes[2])
+	~a: %Identity
+	~b: %Identity = zeroinitializer
+	@trie.identity(~g/nodes[2], ~a)
+	@trie.branch(~a, ~b, ~g/nodes[1])
+	~buf: [1024 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 1024)
+	~g/mask = 6
+	&try(none) @group.encode(~g, %dst)
+	~g/mask = 18
+	&try(none) @group.encode(~g, %dst)
+	~g/mask = 6
+	@trie.leaf(~key, &s"a", ~g/nodes[1])
+	&try(none) @group.encode(~g, %dst)
+}
+
+&test "all fifteen heap slots fit in one kilobyte" {
+	~g: %Group = zeroinitializer
+	~g/mask = 65534
+	~ids: [16 x %Identity]
+	~key: %Key = zeroinitializer
+	~i: i64 = 15
+	; Generate all eight third-level routes, then their seven parents.
+	&while icmp ne i64 ~i, 0 {
+		; Fill every terminal slot including the high mask bit.
+		&if icmp uge i64 ~i, 8 {
+			~key[0] = trunc i64 &(shl i64 ~i, 5) to i8
+			@trie.leaf(~key, zeroinitializer, ~g/nodes[~i])
+		; All lower slot indices connect two populated children.
+		} &else {
+			%left = shl i64 ~i, 1
+			@trie.branch(~ids[%left], ~ids[&(add i64 %left, 1)], ~g/nodes[~i])
+		}
+		@trie.identity(~g/nodes[~i], ~ids[~i])
+		~i = sub i64 ~i, 1
+	}
+	~buf: [1024 x i8]
+	%raw = &try(success) @group.encode(~g, &(@slice.from(&addr(~buf[0]), 1024)))
+	&try icmp eq i64 %raw/len, 1024
+	~decoded: %Group
+	&try @group.decode(%raw, ~decoded)
+	&try icmp eq i16 ~decoded/mask, 65534
+	&try icmp eq i8 ~decoded/nodes[15][1], 224
+}
