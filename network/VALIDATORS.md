@@ -304,3 +304,43 @@ does not consume another slot. The test checks the positive threshold
 on the fifth distinct vote. It exercises only the initial tranche
 in epoch zero with one available report. The observation log lives
 in memory and requires replay after restart.
+
+## Local BEEFY evidence
+
+Use one `EvidenceFlow` per initialized Tiny consensus coordinator.
+The two local streams carry one packet each, CE 244 for RXBI1 and
+CE 245 for RXBG1. Require the local profile, authenticated transport
+and clean completion in each direction. The peer may relay a packet.
+The signed positions come from the verified evidence.
+
+Start at the configured genesis. Call `activate()` to traverse the
+durable finalized path in order. Each target requires a checked
+posterior and one completed reservation per signer. Reopening the
+coordinator and activating again retrieves earlier releases without
+asking the signer for another signature. The public provider runs
+synchronously with a five-second timeout. Keep a single writer.
+This fixture bounds the path and each service map to 32 entries.
+
+Use `request(244, peer, target=...)` for a specific activated hash
+or omit the target for the latest one. A receiving node rechecks the
+finalized position, enrollment and packet. A CE 245 request combines
+only retained individual shares for the chosen target. Keep each
+verified aggregate by its ordered signer set. Never add overlapping
+groups to infer coverage. Received evidence is volatile. Reacquire
+it after restart.
+
+Only the domain and superpeak are signed. Local checks associate
+the packet with this genesis, block, state and roster. Repeated
+superpeaks under the same key can share valid signatures. See the
+[packet contract](../beefy/EVIDENCE.md) for the exact limits.
+
+Prepare the [loopback prerequisites](LOOPBACK.md). Run
+`python3 -B verification/network/evidencecheck.py "$RX_ADAPTER" "$RX_IDENTITIES"`.
+Three of the six finalized nodes release individual packets for
+the earliest and latest positions. Another peer verifies and
+relays each group over a fresh local connection. A stale target
+must cause stream rejection without changing either intake set.
+The runner also calls the receiving handler directly with altered
+fields, duplicate bodies, wrong stream kinds and truncated packets.
+Repeat after the competing branch and durable reopen, comparing
+the exact individual packets.

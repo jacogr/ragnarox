@@ -57,6 +57,9 @@ class EvidenceFlow:
 
     def _provider(self, op, after, token=0, reply=b""):
         """Request native inspection, reservation, completion or fresh release."""
+        # A previous coordinator may still have callbacks after restart.
+        if self.node.obj is None:
+            raise ValueError("closed coordinator")
         fields = views(self.genesis, after, self.key, reply)
         output = c.create_string_buffer(290)
         result = self.node.lib.rx_provider(self.node.obj, self.local, op, self.node.index,
@@ -117,6 +120,9 @@ class EvidenceFlow:
 
     def _check(self, kind, after, packets):
         """Rebuild the finalized posterior for intake or group construction."""
+        # Never pass a retired coordinator through the native reference.
+        if self.node.obj is None:
+            return None
         out = c.create_string_buffer(236)
         args = views(self.genesis, after, self.pin, self.manifest, *packets)
         # Failed verification exposes neither bytes nor positions.
@@ -127,6 +133,9 @@ class EvidenceFlow:
     def request(self, kind, peer, *, target=None):
         """Release one local share or a checked aggregate for a selected block."""
         target = self.cursor if target is None else target
+        # A caller cannot reopen a missing or unfinalized target by naming it.
+        if target not in self.predecessors:
+            raise ValueError("unavailable target")
         after = self.predecessors[target]
         # A repeat publication rereads the completed durable reservation.
         if kind == 244:
@@ -145,7 +154,17 @@ class EvidenceFlow:
         # Reject the wrong direction or message count before any local lookup.
         if kind not in (244, 245) or len(bodies) != 1:
             return None
-        packet = bytes(bodies[0])
+        # Check Tiny packet bounds and the selected stream before journal replay.
+        body, = bodies
+        # The stream kind selects the sole permitted packet format.
+        if kind == 244:
+            # An individual carries exactly one position and a double signature.
+            if len(body) != 290 or body[:5] != b"RXBI1":
+                return None
+        # A group carries one to six positions and one aggregate signature.
+        elif not 226 <= len(body) <= 236 or body[:5] != b"RXBG1":
+            return None
+        packet = bytes(body)
         target = packet[37:69]
         after = self.predecessors.get(target)
         # The wire hash is only a lookup hint until the native replay succeeds.
