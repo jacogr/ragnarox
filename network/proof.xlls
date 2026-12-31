@@ -1,0 +1,183 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; CE 129 authenticates a prefix of the requested interval. Boundary nodes
+; may interleave after their last common ancestor. Interior subtrees must
+; be reproducible from the returned rows alone.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.identity, @trie.leaf, @trie.branch }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { @view.less }
+&import <rx-network:range> { %StateQuery, @ce129.pairs }
+
+%Boundary = &struct {
+	wire: %Bytes, hashes: [497 x %Identity], used: [497 x i1], remaining: i64,
+	rows: %Slice(&const %Entry), start: %Key, end: %Key
+}
+
+; Match all 256 bits at the root and on right edges. A branch replaces
+; the top bit of its left child with the branch tag.
+define private i1 @edge(&const %Identity ~hash, &const %Identity ~expected, i1 %left) {
+	%mask = select i1 %left, i8 127, i8 255
+	&try icmp eq i8 &(and i8 ~hash[0], %mask), ~expected[0]
+	&ret @str.equal(@slice.from<&const i8>(&addr(~hash[1]), 31), @slice.from<&const i8>(&addr(~expected[1]), 31))
+}
+
+; Resolve a boundary child only after its parent. Exhaustion at the end
+; excludes repeated nodes and unrelated subtrees.
+define private ?i64 @resolve(&ref %Boundary ~p, &const %Identity ~hash, i1 %left, i64 %first) {
+	~i = %first
+	; Search at most two paths, each of depth at most 248.
+	&while icmp ult i64 ~i, &(udiv i64 ~p/wire/len, 64) {
+		; Each proof node can satisfy only one edge.
+		&if !~p/used[~i] {
+			; The two paths can appear in either sibling order.
+			&if @edge(~p/hashes[~i], ~hash, %left) {
+				~p/used[~i] = true
+				~p/remaining = sub i64 ~p/remaining, 1
+				&ret ~i
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Bit numbers increase from the most significant bit of the first octet.
+define private i1 @right(&const %Key ~key, i64 %depth) {
+	%shift = trunc i64 &(and i64 %depth, 7) to i8
+	&ret icmp ne i8 &(and i8 ~key[&(lshr i64 %depth, 3)], &(lshr i8 128, %shift)), 0
+}
+
+; The wire parser has already established strict lexicographic order.
+define private i64 @split(%Slice(&const %Entry) %rows, i64 %lo, i64 %hi, i64 %depth) {
+	~i = %lo
+	; Keys with a zero at this depth precede every key with a one.
+	&while icmp ult i64 ~i, %hi {
+		; A partition may have no left side.
+		&if @right(%rows/data[~i]/key, %depth) { &break }
+		~i = add i64 ~i, 1
+	}
+	&ret ~i
+}
+
+; Rebuild an entirely covered subtree at its original depth, preserving
+; unary branches up to the first distinguishing bit.
+define private i1 @inside(%Slice(&const %Entry) %rows, i64 %lo, i64 %hi, i64 %depth, &ref %Identity ~out) {
+	; An omitted subtree must have the empty commitment.
+	&if icmp eq i64 %lo, %hi {
+		~out = zeroinitializer
+		&ret true
+	}
+	~node: %Node
+	; A singleton ends immediately regardless of the remaining key bits.
+	&if icmp eq i64 &(sub i64 %hi, %lo), 1 {
+		@trie.leaf(%rows/data[%lo]/key, %rows/data[%lo]/value, ~node)
+	; More than one row requires a fork.
+	} &else {
+		&try icmp ult i64 %depth, 248
+		%mid = @split(%rows, %lo, %hi, %depth)
+		%next = add i64 %depth, 1
+		~a: %Identity
+		~b: %Identity
+		&try @inside(%rows, %lo, %mid, %next, ~a)
+		&try @inside(%rows, %mid, %hi, %next, ~b)
+		@trie.branch(~a, ~b, ~node)
+	}
+	@trie.identity(~node, ~out)
+	&ret true
+}
+
+; The known posterior is a canonical GP trie. A divergent leaf can prove
+; absence only outside the whole interval under verification.
+define private i1 @terminal(&const %Boundary ~p, &const %Node ~node, i64 %lo, i64 %hi) {
+	; An unreturned leaf must be strictly outside the covered range.
+	&if icmp eq i64 %lo, %hi {
+		~key: %Key
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~key[0]), ptr &addr(~node[1]), i64 31, i1 false)
+		&ret or i1 &(@view.less(~key, ~p/start)), &(@view.less(~p/end, ~key))
+	}
+	&try icmp eq i64 &(sub i64 %hi, %lo), 1
+	~actual: %Node
+	@trie.leaf(~p/rows/data[%lo]/key, ~p/rows/data[%lo]/value, ~actual)
+	&ret @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 64), @slice.from<&const i8>(&addr(~node[0]), 64))
+}
+
+; Visit only subtrees intersecting [start,end]. Flags indicate which
+; endpoints still share this prefix. The empty case has no end path.
+define private i1 @walk(&ref %Boundary ~p, &const %Identity ~hash, i1 %left, i64 %first,
+		i64 %lo, i64 %hi, i64 %depth, i1 %start, i1 %end) {
+	~zero: %Identity = zeroinitializer
+	; Empty children have no proof nodes and can never cover a returned key.
+	&if @edge(~zero, ~hash, false) { &ret icmp eq i64 %lo, %hi }
+	; Without an actual last pair only the start path can be supplied.
+	&if !%start {
+		&try icmp ne i64 ~p/rows/len, 0
+		; A subtree strictly between the boundaries is entirely in the page.
+		&if !%end {
+			~actual: %Identity
+			&try @inside(~p/rows, %lo, %hi, %depth, ~actual)
+			&ret @edge(~actual, ~hash, %left)
+		}
+	}
+	%index = &try(success) @resolve(~p, ~hash, %left, %first)
+	~node: %Node
+	%offset = mul i64 %index, 64
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~node[0]), ptr &addr(~p/wire/data[%offset]), i64 64, i1 false)
+	; An authenticated leaf completes all paths through this prefix.
+	&if icmp uge i8 ~node[0], 128 { &ret @terminal(~p, ~node, %lo, %hi) }
+	&try icmp ult i64 %depth, 248
+	%mid = @split(~p/rows, %lo, %hi, %depth)
+	%next = add i64 %depth, 1
+	%after = add i64 %index, 1
+	%skipLeft = and i1 %start, &(@right(~p/start, %depth))
+	%skipRight = and i1 %end, &(xor i1 &(@right(~p/end, %depth)), true)
+	~child: %Identity
+	; The left half intersects unless the start lies in the right half.
+	&if !%skipLeft {
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~child[0]), ptr &addr(~node[0]), i64 32, i1 false)
+		&try @walk(~p, ~child, true, %after, %lo, %mid, %next, %start, %skipRight)
+	}
+	; The right half intersects unless the end lies in the left half.
+	&if !%skipRight {
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~child[0]), ptr &addr(~node[32]), i64 32, i1 false)
+		&try @walk(~p, ~child, false, %after, %mid, %hi, %next, %skipLeft, %end)
+	}
+	&ret true
+}
+
+; Supply the header hash and posterior root from one authenticated local
+; target. Success covers through the last returned key, or the whole
+; interval when empty. Rows borrow the second body. Discard scratch on error.
+define ?%Slice(&const %Entry) @ce129.verify(&const %StateQuery ~q, &const %Identity ~hash,
+		&const %Identity ~root, %Bytes %proof, %Bytes %body, %Slice(%Entry) %space) {
+	; A proof for another signed header cannot answer this request.
+	&if !@edge(~hash, ~q/hash, false) { &ret(none) }
+	~p: %Boundary
+	~p/rows = &try @ce129.pairs(~q, %proof, %body, %space)
+	~p/start = ~q/lo
+	~p/end = ~q/hi
+	; Never infer coverage past the last returned key.
+	&if icmp ne i64 ~p/rows/len, 0 {
+		~p/end = ~p/rows/data[&(sub i64 ~p/rows/len, 1)]/key
+	}
+	~p/wire = %proof
+	~p/remaining = udiv i64 %proof/len, 64
+	~i: i64 = 0
+	; Hash each complete boundary node once before following child identities.
+	&while icmp ult i64 ~i, ~p/remaining {
+		~node: %Node
+		%offset = mul i64 ~i, 64
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~node[0]), ptr &addr(%proof/data[%offset]), i64 64, i1 false)
+		~p/used[~i] = false
+		@trie.identity(~node, ~p/hashes[~i])
+		~i = add i64 ~i, 1
+	}
+	; Every intersecting subtree must be accounted for at the expected root.
+	&if !@walk(~p, ~root, false, 0, 0, ~p/rows/len, 0, true, true) { &ret(none) }
+	; Extra or duplicate nodes are forbidden even when the root matches.
+	&if icmp ne i64 ~p/remaining, 0 { &ret(none) }
+	&ret ~p/rows
+}
