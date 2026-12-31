@@ -34,7 +34,7 @@ def bridge(out, level):
     lib.rx_forward.restype = c.c_bool
     lib.rx_builder.argtypes = [c.c_bool, c.c_bool, U, ptr]
     lib.rx_builder.restype = c.c_bool
-    lib.rx_replacement.argtypes = [c.c_bool, U, U]
+    lib.rx_replacement.argtypes = [c.c_bool, c.c_bool, U, U]
     lib.rx_replacement.restype = c.c_bool
     return lib
 
@@ -94,6 +94,7 @@ def exercise(lib, image, records, stack):
             checked += 1
     # Synthetic position fixtures never enter the transport configuration.
     full = [i.to_bytes(32, "big") for i in range(1, 1024)]
+    # Cover the first row boundary and the final Full positions.
     for i, j in ((0, 30), (0, 31), (0, 32), (30, 1022), (991, 1022), (992, 1022)):
         relation(lib, [full]*3, full[i], full[j])
         checked += 1
@@ -105,10 +106,12 @@ def exercise(lib, image, records, stack):
     stack.callback(right.shutdown)
     ab, ab_in, _ = connect(lib, left, right, a, b, 0)
     ba, ba_in, _ = connect(lib, right, left, b, a, 0)
-    require(lib.rx_replacement(preferred, ba_in, ab), "left winner")
-    require(lib.rx_replacement(not preferred, ab_in, ba), "right winner")
-    # Retire the same physical connection at both ends.
+    # Replay both local arrival orders against the two live pairs of handles.
+    for outbound_first in (True, False):
+        require(lib.rx_replacement(preferred, outbound_first, ba_in, ab), "left winner")
+        require(lib.rx_replacement(not preferred, outbound_first, ab_in, ba), "right winner")
     winner, loser = ((ab, ab_in), (ba_in, ba)) if preferred else ((ba_in, ba), (ab, ab_in))
+    # Retire the same physical connection at both ends.
     for node, handle in zip((left, right), loser, strict=True):
         node.ready(CLOSE, handle)
     # A late loser close cannot invalidate the winner.
