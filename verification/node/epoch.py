@@ -21,6 +21,7 @@ from tickets import issue
 
 def require(condition, message):
     """Keep checks enabled under optimized Python."""
+    # Abort on the first mismatch before reusing a signed parent.
     if not condition:
         raise ValueError(message)
 
