@@ -225,3 +225,20 @@ and finality revisions come from head samples and can lag the changes.
 The replay checks application events and their association with public
 peer identities. The panel supplies transport authentication. Keep these
 tests outside normal CI.
+
+The initial archive must contain only genesis and slot one in its history,
+with no audit evidence or signing records. The verifier checks the sampled
+revisions against each owner restart, allowing ties within a millisecond.
+For peers four, zero and three it bounds the launch time by the first
+sample containing a delivery from that peer. A relayed statement bounds
+the forwarder's launch. If a bound is missing the replay fails without
+reporting a lead.
+
+Run the following check on the stopped panel to repeat three rejection
+tests. It recomputes the checksums on private copies after substituting
+the partial archive for the initial stop, moving the restart before
+earlier samples or delaying both guarantor launches past their deliveries.
+
+```sh
+python3 -B verification/network/receipt_checks.py build/shard611 --level 0
+```

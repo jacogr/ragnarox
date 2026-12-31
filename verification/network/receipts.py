@@ -16,7 +16,7 @@ import tempfile
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage"))
-from audit_replay import TARGET, VALID, checked
+from audit_replay import TRACE, TARGET, VALID, checked
 from restart import inspect, read_stopped, record
 from restart_votes import sealed
 from reportbranch import HERE, ROOT, View, key, package, verify, views
@@ -24,7 +24,7 @@ from auditing import audit_library
 from shardproof import digest, prove, recover, require
 
 
-def manifest(path):
+def manifest(path, copies=None):
     """Check all required capture files, reading just the known fixture paths."""
     required = {"5.raw", "5.err", "shards.json", "receipts.json", "lifecycle.json", "bundle",
                 "layout", "epoch", "report.json", "stopped/node.sqlite", "partial/node.sqlite", "5/node.sqlite"}
@@ -43,6 +43,9 @@ def manifest(path):
             else:
                 data = file.read_bytes()
             require(name not in found and sha256(data).hexdigest() == expected, name)
+            # Regression inputs must use these same locked archive bytes.
+            if copies is not None:
+                copies[name] = data
             found.add(name)
     require(found == required, "missing capture checksums")
     return archives
@@ -132,12 +135,52 @@ def raw_events(path):
             pos += size
     require(pos == len(wire) and head == (path / "5.err").read_bytes(), "head trace")
     require(events == json.loads((path / "shards.json").read_text()), "shard trace")
-    return events, frames
+    return events, frames, [(t, r) for t, r, *_ in TRACE.iter_unpack(head)]
 
 
-def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_rev):
+def checkpoint(rows, level):
+    """Require the original Tiny owner before the guarantee and audit duties exist."""
+    initial = inspect(rows, level, True)
+    history = initial["history"]
+    require(initial["position"] == 5 and [h["slot"] for h in history.values()] == [0, 1]
+            and history[initial["best"]]["slot"] == 1, "initial checkpoint")
+    require(not any(k.startswith((b"NAE1", b"NAC1", b"NAS1")) for k in rows), "initial evidence")
+    return initial["revision"]
+
+
+def timeline(samples, life, stopped, partial, rows, assurers):
+    """Bound each restart by the revisions that the controller actually observed."""
+    # A sample exactly at a launch can belong to either side of the millisecond.
+    for stamp, revision in samples:
+        require(stamp >= life[6][1] or revision <= stopped, "before partial launch")
+        require(stamp <= life[6][1] or revision >= stopped, "behind stopped checkpoint")
+        require(stamp >= life[7][1] or revision <= partial, "before final launch")
+        require(stamp <= life[7][1] or revision >= partial, "behind partial checkpoint")
+
+    # A forwarding peer can differ from the author. Bound a launch only by rows
+    # actually delivered by that peer, using the first sample containing the row.
+    launches = {peer: start for peer, start, _ in life[-3:]}
+    bounded = set()
+    # Iterate verified events independently of their signer and journal order.
+    for name, value in rows.items():
+        # Only the verified evidence journal records the delivering peer.
+        if not name.startswith(b"NAE1"):
+            continue
+        revision, _, peer = struct.unpack_from("<QQ32s", sealed(value), 42)
+        source = assurers.get(peer)
+        # Only these three peers rejoin after partial recovery.
+        if source in launches:
+            observed = next((t for t, r in samples if r >= revision), None)
+            # Later rows may fall beyond the last sample. Require a bound per peer below.
+            if observed is not None:
+                require(launches[source] <= observed, "delivery before launch")
+                bounded.add(source)
+    require(bounded == launches.keys(), "unverified peer timing")
+
+
+def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_rev, stopped, rows):
     """Match every JSON receipt to the binary trace and its authenticated coordinate."""
-    events, frames = raw_events(path)
+    events, frames, samples = raw_events(path)
     receipts = json.loads((path / "receipts.json").read_text())
     require(len(receipts) == len(frames) == 5, "receipt count")
     require([e[2] for e in events] == [138]*5 + [139, 145], "recovery order")
@@ -171,6 +214,7 @@ def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_
     require(life[6][1] <= events[0][0] and events[1][0] < life[7][1], "partial session")
     require(life[7][1] <= events[2][0] and events[3][0] < life[8][1], "restarted session")
     require(life[8][1] <= events[4][0] and events[6][0] < life[9][1], "recovery timing")
+    timeline(samples, life, stopped, partial_rev, rows, assurers)
     return frames, life[9][1] - events[6][0]
 
 
@@ -235,8 +279,10 @@ def reconstruct(decode, root, assurers, frames, canonical):
         # A complete result from fewer than three positions would violate the threshold.
         try:
             recover(root, assurers, rows[:count])
+        # Only the expected threshold error counts as a valid rejection.
         except ValueError as error:
             require(str(error) == "insufficient shards", "wrong partial failure")
+        # Returning any result would publish from too few shards.
         else:
             raise ValueError("premature reconstruction")
     # Reject duplicate, misbound and damaged evidence independently in both implementations.
@@ -245,6 +291,7 @@ def reconstruct(decode, root, assurers, frames, canonical):
         # A mutation must fail before returning any bytes.
         try:
             recover(root, assurers, bad)
+        # Move on only after an independent rejection.
         except ValueError:
             continue
         raise ValueError("independent invalid acceptance")
@@ -276,6 +323,7 @@ def evaluate(lib, prefix, service, bundle, local):
 def replay(path, level):
     """Validate the stopped archive chain and replay the recorded responses offline."""
     archives = manifest(path)
+    stopped = checkpoint(archives["stopped"], level)
     prior, rows = archives["partial"], archives["5"]
     partial = checked(prior, level, archives["stopped"], None)
     final = checked(rows, level, prior, path / "5.err")
@@ -299,7 +347,8 @@ def replay(path, level):
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         lib = audit_library(Path(directory), "-O" + level)
         prefix, vote, index, revision = evidence(rows, fields, lib)
-        frames, lead = captures(path, assurers, root, service[6], fields[8], index, revision, partial["revision"])
+        frames, lead = captures(path, assurers, root, service[6], fields[8], index, revision,
+                                partial["revision"], stopped, rows)
         decode = decoder(Path(directory), "-O" + level, fields)
         bundle = reconstruct(decode, root, assurers, frames, canonical)
         evaluate(lib, prefix, service, bundle, vote)
