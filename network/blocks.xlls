@@ -1,0 +1,179 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; CE 128. Requests use fixed lengths. Replies concatenate whole GP blocks
+; without a count or per-block wrapper. A parsed reply still requires STF.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.byte, @reader.le32 }
+&import <lib:writer> { @writer.from, @writer.byte, @writer.le32 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:header> { @header.read }
+&import <rx-types:block> { %BlockSlots, @extrinsic.wire.read }
+&import <rx-chain:history> { %Chain, @chain.find, @chain.ancestor }
+
+%BlockQuery = &struct { start: %Bytes, descending: i1, maximum: i32 }
+
+; Decode the only request body. Larger maxima never require a larger reply.
+define ?%BlockQuery @blocks.query(%Bytes %body) {
+	; The hash, direction and maximum occupy exactly 37 bytes.
+	&if icmp ne i64 %body/len, 37 { &ret(none) }
+	~r = @reader.from(%body)
+	~q: %BlockQuery
+	~q/start = &try @reader.take(~r, 32)
+	%dir = &try @reader.byte(~r)
+	; Reject reserved direction values before narrowing.
+	&if icmp ugt i8 %dir, 1 { &ret(none) }
+	~q/descending = icmp eq i8 %dir, 1
+	~q/maximum = &try @reader.le32(~r)
+	&ret ~q
+}
+
+; Build the canonical request in disjoint storage.
+define ?%Bytes @blocks.request(%BlockQuery %q, %Slice(i8) %dst) {
+	; Reserve the whole fixed-size request first.
+	&if icmp ult i64 %dst/len, 37 { &ret(none) }
+	~w = @writer.from(%dst)
+	; A partial digest cannot select a fork.
+	&if !@bytes.write.fixed(~w, 32, %q/start) { &ret(none) }
+	; Ascending exclusive is zero, descending inclusive is one.
+	&if !@writer.byte(~w, &(zext i1 %q/descending to i8)) { &ret(none) }
+	; A peer can return fewer than this many blocks.
+	&if !@writer.le32(~w, %q/maximum) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Select indices only on a caller-verified viable path through the current
+; finalized anchor. The responder supplies the tip from local fork choice.
+; Entry zero is configured genesis and has no ordinary block body.
+define ?%Slice(i64) @blocks.path(&const %Chain ~chain, i64 %tip, %BlockQuery %q, %Slice(i64) %space) {
+	; Reject a stale selection after finality moved to a different fork.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %tip) { &ret(none) }
+	%start = &try @chain.find(~chain, %q/start)
+	; A remote query never chooses a branch outside the selected path.
+	&if !@chain.ancestor(~chain, %start, %tip) { &ret(none) }
+	%max = zext i32 %q/maximum to i64
+	%limit = select i1 &(icmp ult i64 %max, %space/len), i64 %max, i64 %space/len
+	~n: i64 = 0
+	; Descending replies begin with the requested block itself.
+	&if %q/descending {
+		; Genesis is supplied separately and cannot start this reply.
+		&if icmp eq i64 %start, 0 { &ret(none) }
+		~at: i64 = %start
+		; Stop before genesis or when either bound is reached.
+		&while and i1 &(icmp ne i64 ~at, 0), &(icmp ult i64 ~n, %limit) {
+			%space/data[~n] = ~at
+			~at = ~chain/entries/data[~at]/parent
+			~n = add i64 ~n, 1
+		}
+	; Ascending replies need the earliest children even when truncated.
+	} &else {
+		~cursor: i64 = %tip
+		; Count the selected path without allocating from the requested maximum.
+		&while icmp ne i64 ~cursor, %start {
+			~cursor = ~chain/entries/data[~cursor]/parent
+			~n = add i64 ~n, 1
+		}
+		~cursor = %tip
+		; Skip later descendants beyond the caller's page.
+		&while icmp ugt i64 ~n, %limit {
+			~cursor = ~chain/entries/data[~cursor]/parent
+			~n = sub i64 ~n, 1
+		}
+		~i: i64 = ~n
+		; Fill backwards so the child immediately follows the requested parent.
+		&while icmp ne i64 ~i, 0 {
+			~i = sub i64 ~i, 1
+			%space/data[~i] = ~cursor
+			~cursor = ~chain/entries/data[~cursor]/parent
+		}
+	}
+	&ret @slice.from(%space/data, ~n)
+}
+
+; Split a bounded reply into borrowed wire views. Scratch slots can be
+; reused after each block. Discard all output slots on failure.
+define ?%Slice(%Bytes) @blocks.read(%Config %cfg, %BlockQuery %q, %Bytes %body, %BlockSlots %slots, %Slice(%Bytes) %space) {
+	; Match at least one full header identity for a nonempty reply.
+	&if icmp ne i64 %q/start/len, 32 { &ret(none) }
+	~r = @reader.from(%body)
+	~expected: %Bytes = %q/start
+	~n: i64 = 0
+	~hash: [32 x i8]
+	%max = zext i32 %q/maximum to i64
+	; Never infer a count from untrusted bytes or retain a partial suffix.
+	&while icmp ult i64 ~r/pos, %body/len {
+		; Check caller capacity before parsing another block.
+		&if icmp uge i64 ~n, %space/len { &ret(none) }
+		; The responder cannot extend the request.
+		&if icmp uge i64 ~n, %max { &ret(none) }
+		%offset = add i64 ~r/pos, 0
+		%h = &try @header.read(~r, %cfg)
+		%header = &try @slice.sub(%body, %offset, &(sub i64 ~r/pos, %offset))
+		; Ascending links compare the parent before replacing the prior hash.
+		&if !%q/descending {
+			; The first child must reference the exact requested hash.
+			&if !@str.equal(~expected, %h/unsigned/parent/bytes) { &ret(none) }
+		}
+		@blake2b.256(%header, ~hash)
+		%digest = @slice.from<&const i8>(&addr(~hash[0]), 32)
+		; Descending links verify the sealed header against the requested parent.
+		&if %q/descending {
+			; Include the start block itself.
+			&if !@str.equal(~expected, %digest) { &ret(none) }
+			~expected = %h/unsigned/parent/bytes
+		; Ascending replies advance to the next child.
+		} &else { ~expected = %digest }
+		%xt = &try @extrinsic.wire.read(~r, %cfg, %slots)
+		%space/data[~n] = &try @slice.sub(%body, %offset, &(sub i64 ~r/pos, %offset))
+		~n = add i64 ~n, 1
+	}
+	; A positive descending request cannot omit its explicitly requested block.
+	&if and i1 %q/descending, &(icmp ne i64 %max, 0) {
+		; The peer must reject an unavailable target instead.
+		&if icmp eq i64 ~n, 0 { &ret(none) }
+	}
+	&ret @slice.from(%space/data, ~n)
+}
+
+; Encode a selected prefix from trusted accepted wires indexed alongside
+; chain entries. The wire archive and output storage must be disjoint.
+define ?%Bytes @blocks.reply(&const %Chain ~chain, i64 %tip, %BlockQuery %q,
+		%Slice(%Bytes) %wires, %Slice(i64) %space, %Slice(i8) %dst) {
+	%path = &try @blocks.path(~chain, %tip, %q, %space)
+	; Never silently turn insufficient scratch into an empty reply.
+	&if and i1 &(icmp ne i32 %q/maximum, 0), &(icmp eq i64 %space/len, 0) { &ret(none) }
+	~n: i64 = 0
+	~room: i64 = %dst/len
+	; Preflight every emitted wire and stop at a complete block boundary.
+	&while icmp ult i64 ~n, %path/len {
+		%index = %path/data[~n]
+		; An unavailable ancestor cannot be replaced with another block.
+		&if icmp uge i64 %index, %wires/len { &ret(none) }
+		%wire = %wires/data[%index]
+		%header = ~chain/entries/data[%index]/header
+		%prefix = &try @slice.sub(%wire, 0, %header/len)
+		; Compare the full header with the accepted path.
+		&if !@str.equal(%prefix, %header) { &ret(none) }
+		; Even an empty extrinsic has seven count bytes.
+		&if icmp ult i64 &(sub i64 %wire/len, %header/len), 7 { &ret(none) }
+		; Retry later blocks with a new request.
+		&if icmp ugt i64 %wire/len, ~room { &break }
+		~room = sub i64 ~room, %wire/len
+		~n = add i64 ~n, 1
+	}
+	; Failure to fit even the first selected block requires rejection.
+	&if and i1 &(icmp ne i64 %path/len, 0), &(icmp eq i64 ~n, 0) { &ret(none) }
+	~w = @writer.from(%dst)
+	~i: i64 = 0
+	; The entire selected prefix fits without additional lengths.
+	&while icmp ult i64 ~i, ~n {
+		%item = %wires/data[%path/data[~i]]
+		; Preserve every byte of the verified extrinsic.
+		&if !@bytes.write.fixed(~w, %item/len, %item) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}

@@ -1,0 +1,134 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; UP 0 bodies are peer hints. No received header or finality claim
+; changes fork choice, state, audit status or a durable anchor.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.le32, @reader.take, @reader.remaining }
+&import <lib:writer> { %Writer, @writer.from, @writer.le32 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.read, @natural.size, @natural.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:header> { @header.read }
+&import <rx-chain:history> { %Chain, @chain.target, @chain.ancestor }
+
+%HeadHint = &struct { hash: %Bytes, slot: i32 }
+%Leaves = &struct { anchor: %HeadHint, entries: %Bytes }
+%Announcement = &struct { header: %Bytes, anchor: %HeadHint }
+
+; A hint is one header digest followed by its LE32 slot.
+define ?%HeadHint @up0.hint(&ref %Reader ~r) {
+	~trial = ~r
+	~hint: %HeadHint
+	~hint/hash = &try @reader.take(~trial, 32)
+	~hint/slot = &try @reader.le32(~trial)
+	~r = ~trial
+	&ret ~hint
+}
+
+; Validate the complete count before exposing any borrowed leaf bytes.
+define ?%Leaves @up0.handshake(%Bytes %body, i64 %maximum) {
+	~r = @reader.from(%body)
+	~out: %Leaves
+	~out/anchor = &try @up0.hint(~r)
+	%count = &try @natural.read(~r)
+	; Limit peer-supplied work independently of the transport budget.
+	&if icmp ugt i64 %count, %maximum { &ret(none) }
+	%n = @reader.remaining(~r)
+	; Check exact divisibility before interpreting fixed-size rows.
+	&if icmp ne i64 &(urem i64 %n, 36), 0 { &ret(none) }
+	; Divide the available bytes to avoid multiplying an untrusted count.
+	&if icmp ne i64 &(udiv i64 %n, 36), %count { &ret(none) }
+	~out/entries = &try @reader.take(~r, %n)
+	&ret ~out
+}
+
+; Retain the exact signed header bytes for lookup after structural decoding.
+define ?%Announcement @up0.read(%Config %cfg, %Bytes %body) {
+	~r = @reader.from(%body)
+	%header = &try @header.read(~r, %cfg)
+	~out: %Announcement
+	~out/header = &try @slice.sub(%body, 0, ~r/pos)
+	~out/anchor = &try @up0.hint(~r)
+	; A suffix cannot supply another announcement.
+	&if icmp ne i64 ~r/pos, %body/len { &ret(none) }
+	&ret ~out
+}
+
+; Only known local entries can supply outgoing head identities.
+define private i1 @up0.put(&ref %Writer ~w, &const %Chain ~chain, i64 %index) {
+	%target = &try(success) @chain.target(~chain, %index)
+	&try @bytes.write.fixed(~w, 32, %target/hash)
+	&ret @writer.le32(~w, ~chain/entries/data[%index]/slot)
+}
+
+; Mark reachable leaves in parent-first order. Zero means outside the
+; finalized subtree, one an internal entry, two a strict descendant leaf.
+define ?%Bytes @up0.leaves(&const %Chain ~chain, %Slice(i8) %marks, %Slice(i8) %dst) {
+	; Require scratch for every accepted entry and a live anchor.
+	&if icmp ult i64 %marks/len, ~chain/count { &ret(none) }
+	; The finalized block alone contributes no leaf.
+	&if icmp uge i64 ~chain/finalized, ~chain/count { &ret(none) }
+	~count: i64 = 0
+	~i: i64 = 0
+	; An earlier index cannot descend from the current anchor.
+	&while icmp ult i64 ~i, ~chain/finalized {
+		%marks/data[~i] = 0
+		~i = add i64 ~i, 1
+	}
+	%marks/data[~i] = 1
+	~i = add i64 ~i, 1
+	; Each reachable child retires its parent from the leaf set once.
+	&while icmp ult i64 ~i, ~chain/count {
+		%parent = ~chain/entries/data[~i]/parent
+		%marks/data[~i] = 0
+		; Retain sibling forks even when local fork choice prefers one.
+		&if icmp ne i8 %marks/data[%parent], 0 {
+			; The first child replaces its parent. Further children add leaves.
+			&if icmp eq i8 %marks/data[%parent], 1 { ~count = add i64 ~count, 1 }
+			%marks/data[%parent] = 1
+			%marks/data[~i] = 2
+		}
+		~i = add i64 ~i, 1
+	}
+	%prefix = add i64 36, &(@natural.size(~count))
+	; Preflight all output before writing the anchor.
+	&if icmp ult i64 %dst/len, %prefix { &ret(none) }
+	; Every leaf requires another complete fixed-size record.
+	&if icmp ugt i64 ~count, &(udiv i64 &(sub i64 %dst/len, %prefix), 36) { &ret(none) }
+	~w = @writer.from(%dst)
+	; Use the local finality snapshot for this entire message.
+	&if !@up0.put(~w, ~chain, ~chain/finalized) { &ret(none) }
+	; The leaf count is the canonical GP natural.
+	&if !@natural.write(~w, ~count) { &ret(none) }
+	~i = add i64 ~chain/finalized, 1
+	; Emit leaves in local insertion order.
+	&while icmp ult i64 ~i, ~chain/count {
+		; Internal and unrelated entries remain private.
+		&if icmp eq i8 %marks/data[~i], 2 {
+			; Exactly one identity per marked leaf.
+			&if !@up0.put(~w, ~chain, ~i) { &ret(none) }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Announce a known descendant and the current finalized identity together.
+define ?%Bytes @up0.write(&const %Chain ~chain, i64 %index, %Slice(i8) %dst) {
+	; The finalized entry itself is already covered by every message.
+	&if icmp eq i64 %index, ~chain/finalized { &ret(none) }
+	; No unrelated fork can follow this anchor.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %index) { &ret(none) }
+	%target = &try @chain.target(~chain, %index)
+	; Reserve the final identity before writing any header.
+	&if icmp ult i64 %dst/len, 36 { &ret(none) }
+	; Keep the exact accepted header including the seal.
+	&if icmp ugt i64 %target/header/len, &(sub i64 %dst/len, 36) { &ret(none) }
+	~w = @writer.from(%dst)
+	; Copy the signed bytes without an additional length.
+	&if !@bytes.write.fixed(~w, %target/header/len, %target/header) { &ret(none) }
+	; Include the finality hint after the variable-length header.
+	&if !@up0.put(~w, ~chain, ~chain/finalized) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
