@@ -78,7 +78,7 @@ def decode(raw, header, target, root, anchor):
         state[key] = field()
         previous = key
     require(pos == len(body) and tree(state)[0] == root, "posterior commitment")
-    return state
+    return state, wire
 
 
 def descends(history, child, ancestor):
@@ -102,7 +102,7 @@ def inspect(rows, level="3", require_votes=False):
     best, final = catalog[108:140].hex(), catalog[140:172].hex()
     clock = sealed(rows[b"T"])
     require(len(clock) == 8, "custody clock")
-    history, headers = {}, {}
+    history, headers, wires = {}, {}, {}
     # Recompute every retained commitment, including nonselected siblings.
     for i in range(count):
         key = b"I" + struct.pack("<Q", i)
@@ -115,7 +115,7 @@ def inspect(rows, level="3", require_votes=False):
         require(len(header) >= 297 and digest(header) == target, "signed header")
         raw = rows[b"B" + target]
         require(link[32:64] == raw[-32:], "record checksum binding")
-        state = decode(raw, header, target, root, i == 0)
+        state, wire = decode(raw, header, target, root, i == 0)
         slot = int.from_bytes(header[96:100], "little")
         parent = header[:32].hex()
         # The public Tiny anchor authenticates the initial validator roster.
@@ -134,11 +134,12 @@ def inspect(rows, level="3", require_votes=False):
             require(history[parent]["root"] == header[32:64].hex(), "prior commitment")
         history[target.hex()] = dict(slot=slot, parent=parent, root=root.hex(), record=raw[-32:].hex())
         headers[target] = header + root
+        wires[digest(wire)] = digest(header[:-96])
     require(best in history and final in history and descends(history, best, final), "head ancestry")
     # Reject orphaned or extra immutable records even when all referenced rows exist.
     for tag, size in ((b"I", 9), (b"B", 33), (b"H", 33)):
         require(sum(len(k) == size and k.startswith(tag) for k in rows) == count, "archive coverage")
-    safety = audit(rows, headers, GENESIS, position, roster, revision, final, level, require_votes)
+    safety = audit(rows, headers, wires, GENESIS, position, roster, revision, final, level, require_votes)
     return dict(position=position, revision=revision, observed=observed, clock=int.from_bytes(clock, "little"),
                 best=best, finalized=final, history=history, safety=safety)
 

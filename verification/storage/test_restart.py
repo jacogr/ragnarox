@@ -133,6 +133,44 @@ class Restart(unittest.TestCase):
         self.assertEqual(report["below_threshold"][0], [[2, 2, 4]])
         self.assertIn([2, 1, 0], report["missing"][5])
 
+    def test_proposal(self):
+        """Refuse an altered extrinsic even with an identical signed header and fresh seal."""
+        root = self.target[-32:]
+        slot = struct.pack("<I", 1)
+        header = self.anchor + root + bytes(32) + slot + bytes(197)
+        target = digest(header)
+        wire = header + b"actual"
+        state = sealed(self.rows[b"B" + self.anchor])[76+len(natural(297))+297+2:]
+        body = (b"RXB1" + PROFILE[:8] + target + root + natural(len(wire)) + wire
+                + natural(32) + bytes(32) + bytes(1) + state)
+        raw = seal(body)
+        self.rows[b"B" + target] = raw
+        self.rows[b"H" + target] = seal(root + raw[-32:] + header)
+        index = b"I" + struct.pack("<Q", 1)
+        self.rows[index] = seal(index + target)
+        self.rows[b"M"] = seal(b"RXM1" + PROFILE + struct.pack("<QQQ", 2, 2, 0)
+                               + self.anchor + target + self.anchor + bytes(1))
+        key = b"P" + bytes(32) + slot
+        binding = b"RXR1" + key + struct.pack("<Q", 1) + self.anchor + root + digest(header[:-96])
+        self.rows[key] = seal(binding + wire)
+        self.assertEqual(len(inspect(self.rows)["safety"]["proposals"]), 1)
+        self.rows[key] = seal(binding + header + b"wrong")
+        with self.assertRaisesRegex(ValueError, "unmatched completed proposal"):
+            inspect(self.rows)
+
+    def test_detached(self):
+        """Require both selector and journal even without the explicit voting flag."""
+        self.assertFalse(inspect(self.rows)["safety"]["cursor"])
+        voting(self.rows, self.anchor, self.signer, self.target)
+        detached = dict(self.rows)
+        del detached[b"F"]
+        with self.assertRaisesRegex(ValueError, "detached"):
+            inspect(detached)
+        del self.rows[b"RXGF"]
+        del self.rows[b"RXGJ" + struct.pack("<Q", 2)]
+        with self.assertRaisesRegex(ValueError, "detached"):
+            inspect(self.rows)
+
     def test_votes(self):
         """Verify public signatures, pending completion and irreversible outcomes."""
         key, mark = voting(self.rows, self.anchor, self.signer, self.target)

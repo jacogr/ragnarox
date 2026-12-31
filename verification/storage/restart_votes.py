@@ -52,6 +52,7 @@ def verify_all(messages, level):
 def progress(rows, headers, genesis, revision, final):
     """Walk the sealed finality journal backwards from the active selector."""
     found, active = {}, None
+    require((b"F" in rows) == (b"RXGF" in rows), "detached selector or journal")
     # A missing selector is valid only before voting starts.
     if b"F" in rows:
         selector = sealed(rows[b"F"])
@@ -86,7 +87,7 @@ def progress(rows, headers, genesis, revision, final):
     return found, active
 
 
-def audit(rows, headers, genesis, position, roster, revision, final, level, require_votes):
+def audit(rows, headers, wires, genesis, position, roster, revision, final, level, require_votes):
     """Match the local vote reservations, selector, watermarks and responses."""
     keys = [roster[33+336*i:65+336*i] for i in range(6)]
     signer = keys[position]
@@ -131,7 +132,7 @@ def audit(rows, headers, genesis, position, roster, revision, final, level, requ
         rev, done = struct.unpack_from("<QB", mark, 50)
         require(latest == max(phases) and done == int(phases[latest]) and 0 < rev <= revision, "watermark")
         watermark = [*latest, rev, done]
-    sent = proposals(rows, headers, roster[1+336*position:33+336*position], revision)
+    sent = proposals(rows, headers, wires, roster[1+336*position:33+336*position], revision)
     ballots = evidence(rows, headers, genesis, keys, messages)
     verify_all(messages, level)
     signed = {}
@@ -237,7 +238,7 @@ def evidence(rows, headers, genesis, keys, messages):
     return ballots
 
 
-def proposals(rows, headers, signer, revision):
+def proposals(rows, headers, wires, signer, revision):
     """Bind the saved unsigned-header digest and any completed block to the slot."""
     out = {}
     # Proposal identity is the local Bandersnatch key and little-endian slot.
@@ -253,7 +254,6 @@ def proposals(rows, headers, signer, revision):
         # An acquired proposal may still be awaiting its response.
         if wire:
             require(len(wire) > 297 and wire[:64] == item[49:113] and wire[96:100] == key[-4:], "proposal slot")
-            require(any(wire.startswith(v[:-32]) and digest(v[:-128]) == item[113:145]
-                        for v in headers.values()), "unmatched completed proposal")
+            require(wires.get(digest(wire)) == item[113:145], "unmatched completed proposal")
         out[key.hex()] = [digest(item[:145]).hex(), digest(wire).hex() if wire else ""]
     return out
