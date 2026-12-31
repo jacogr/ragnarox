@@ -1,0 +1,70 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:session> { %NetworkSession, @network.session.snapshot, @network.session.reply, @network.session.fetch }
+&import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
+&import <fixture:sync> { @fixture.archive }
+
+%Walk = &struct { trail: %Trail, bytes: [262144 x i8] }
+
+; Each receiving peer has a private bounded walk independent of its history.
+define i64 @rx_walk_size() {
+	&ret &sizeof(%Walk)
+}
+
+; Rebuild from local signed imports on every step so a remote header alone
+; cannot authorize a greeting, a reply or the next ancestor's delivery.
+define i1 @rx_walk(&ref %NetworkSession ~s, &ref %Walk ~w, ptr(&const %Bytes) %fields,
+		i64 %count, i64 %anchor, i8 %mode, i64 %token, &const %Bytes ~body, &ref %Bytes ~out) {
+	~entries: [32 x %ChainEntry]
+	~wires: [32 x %Bytes]
+	~chain: %Chain
+	&try @fixture.archive(%fields, %count, %anchor, ~chain, ~entries, ~wires)
+	; Publish only the greeting. A late peer misses all announcements.
+	&if icmp eq i8 %mode, 0 {
+		~marks: [32 x i8]
+		&ret @network.session.snapshot(~s, ~chain, @slice.from(&addr(~marks[0]), 32))
+	}
+	; Answer from the current selected path.
+	&if icmp eq i8 %mode, 1 {
+		&ret @network.session.reply(~s, %token, ~chain, &(sub i64 %count, 1), @slice.from(&addr(~wires[0]), %count))
+	}
+	; An unknown finalized hint is only a target for retrieval.
+	&if icmp eq i8 %mode, 2 { &ret @trail.begin(~w/trail, ~chain, ~body) }
+	; Request a single block to force a multi-page walk.
+	&if icmp eq i8 %mode, 3 {
+		~q = &try(success) @trail.query(~w/trail)
+		~q/maximum = 1
+		&ret @network.session.fetch(~s, ~body, ~q)
+	}
+	; Stage only structurally checked ancestry.
+	&if icmp eq i8 %mode, 4 {
+		~p: [256 x %Preimage]
+		~g: [2 x %Guarantee]
+		~d: [32 x %WorkDigest]
+		~a: [6 x %Assurance]
+		~v: [16 x %Verdict]
+		~slots: %BlockSlots
+		~slots/preimages = @slice.from(&addr(~p[0]), 256)
+		~slots/guarantees = @slice.from(&addr(~g[0]), 2)
+		~slots/digests = @slice.from(&addr(~d[0]), 32)
+		~slots/assurances = @slice.from(&addr(~a[0]), 6)
+		~slots/verdicts = @slice.from(&addr(~v[0]), 16)
+		&ret @trail.page(~w/trail, ~chain, ~body, ~slots, @slice.from(&addr(~w/bytes[0]), 262144))
+	}
+	; The next wire is available only in parent-first order.
+	&if icmp eq i8 %mode, 5 {
+		~out = &try(success) @trail.block(~w/trail, ~chain, @slice.from<&const i8>(&addr(~w/bytes[0]), 262144))
+		&ret true
+	}
+	&try icmp eq i8 %mode, 6
+	&ret @trail.committed(~w/trail, ~chain)
+}

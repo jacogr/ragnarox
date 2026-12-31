@@ -154,3 +154,32 @@ membership and dialing, metadata-based discovery and actual builder
 slot reservation. The builder suffix is a negotiation preference.
 The exercise makes no claim of general JAM peer interoperability,
 production credential handling or Full-scale network behavior.
+
+## Interrupted recovery on caller-driven sessions
+
+With the same signed fixtures and SQLite setup, run the opt-in exercise.
+
+```sh
+python3 -B verification/network/recovery.py "$RX_ADAPTER" "$RX_IDENTITIES"
+```
+
+Five voters finish the first round and supply two sets of signed votes
+for the next round. The late peer receives no ordinary votes. Separate
+pinned listeners join after the votes. A new receiver starting at genesis
+gets only a finalized anchor in its UP 0 greeting. It requests descending
+CE 128 pages of one block each, disconnects after the first page and
+discards the partial walk. The replacement connection must send a new
+greeting before the receiver can restart. It imports the three missing
+blocks parent-first, verifies each seal, executes the STF, reopens a
+fresh SQLite archive and compares the resulting rows and posterior.
+
+The audited sixth coordinator checks CE 243 on the local profile. A
+damaged signature must leave its round and anchor unchanged. Only a
+matching two-phase proof delivered on another authenticated connection
+can move it to round three. The original signed fixture then checks all
+six durable decisions again after the competing branch and reopen.
+
+This checks protocol delivery in one test process. The independent
+genesis replay and the audited coordinator use separate SQLite archives.
+It does not demonstrate process restart or generate signatures for a
+live node. Those checks belong to the standalone node exercise.
