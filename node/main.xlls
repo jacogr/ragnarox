@@ -18,6 +18,14 @@
 &import <rx-node:loopback> { %Loopback, @loopback.start, @loopback.step, @loopback.stop }
 &import <rx-node:archive> { @node.initialize, @node.recover }
 
+&import <rx-mcp:service> { %Service, @mcp.start, @mcp.step, @mcp.stop }
+&import <rx-mcp:stdio> { @mcp.stdio }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-types:config> { @config.tiny }
+&import <rx-node:rosters> { @node.now }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+
 @stop = private global i32 0
 
 ; Signal context only sets a sig_atomic_t flag. Cleanup runs on the owner.
@@ -91,18 +99,49 @@ define private i32 @archive(%Bytes %path, i1 %init) {
 	&ret call i32 (ptr, i32, ...) @open(ptr %path/data, i32 %flags)
 }
 
-; Announce readiness only after both requested listeners are bound.
-define private i1 @drive(&ref %Loopback ~net, i1 %online) {
-	&try icmp eq i64 &(@write(1, &z"ready\0A", 6)), 6
+; Start each requested listener before announcing readiness.
+define private i1 @drive(&ref %Loopback ~net, i1 %online, &const %Store ~db, %Bytes %genesis, %Bytes %dir) {
+	~service: %Service
+	; Clear the large fixed buffers without materializing an aggregate value.
+	call void @llvm.memset.p0.i64(ptr &addr(~service), i8 0, i64 &sizeof(%Service), i1 false)
+	%enabled = icmp ne i64 %dir/len, 0
+	; Start the owner-only listener after recovery and before readiness.
+	&if %enabled {
+		&try @mcp.start(~service, %dir)
+		&defer @mcp.stop(~service)
+		&ret @node.turns(~net, %online, ~db, %genesis, ~service, true)
+	}
+	&ret @node.turns(~net, %online, ~db, %genesis, ~service, false)
+}
+
+; Step the local observer between commits with one immutable head snapshot.
+define private i1 @node.turns(&ref %Loopback ~net, i1 %online, &const %Store ~db,
+		%Bytes %genesis, &ref %Service ~service, i1 %enabled) {
 	~delay: %Timespec = zeroinitializer
-	~delay/tv_nsec = select i1 %online, i64 2000000, i64 50000000
+	~delay/tv_nsec = select i1 %enabled, i64 2000000, i64 50000000
+	~buf: [8192 x i8]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~buf[0]), 4096)
+	~read/finalized = @slice.from(&addr(~buf[4096]), 4096)
+	%cfg = @config.tiny()
+	~pin = &try(success) @storage.heads(%cfg, ~db, ~read)
+	; Signal readiness only after the initial heads are validated.
+	&try icmp eq i64 &(@write(1, &z"ready\0A", 6)), 6
 	; Bound shutdown latency even when a signal arrives just before sleep.
 	&while true {
 		%stopping = load volatile i32, ptr @stop
 		; No further work is scheduled after cancellation.
 		&if icmp ne i32 %stopping, 0 { &ret true }
 		; One bounded, nonblocking pass per profile.
-		&if %online { &try @loopback.step(~net) }
+		&if %online {
+			%ms = &try(success) @loopback.step(~net)
+			~delay/tv_nsec = mul i64 %ms, 1000000
+		}
+		; One observer cannot monopolize the event loop.
+		&if %enabled {
+			%now = &try(success) @node.now()
+			@mcp.step(~service, %now, %cfg, ~db, %genesis, ~pin)
+		}
 		%wait = @nanosleep(&addr(~delay), null)
 		; Only a stop signal may interrupt the idle wait.
 		&if icmp ne i32 %wait, 0 {
@@ -114,21 +153,26 @@ define private i1 @drive(&ref %Loopback ~net, i1 %online) {
 }
 
 ; A ready line means startup checks passed and this process owns the writer.
-define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(&const i8) %overlay) {
+define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
 	; Init and run both verify the committed rows.
 	&if %init { &try @node.initialize(~db, ~start) }
 	&try @node.recover(~db, ~start)
 	; Initialization is a one-shot operation.
 	&if %init { &ret true }
-	~net: %Loopback = zeroinitializer
+	; Keep bounded stream buffers off the process stack.
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%net = @arena.alloc<%Loopback>(~arena, 1)
+	&try icmp ne ptr %net, null
+	call void @llvm.memset.p0.i64(ptr %net, i8 0, i64 &sizeof(%Loopback), i1 false)
 	; An omitted loopback file leaves both listeners disabled.
-	&if icmp eq ptr %overlay, null { &ret @drive(~net, false) }
+	&if icmp eq ptr %overlay, null { &ret @drive(%net[0], false, ~db, ~start/block/target/hash, %observer) }
 	~buf: [2429 x i8]
 	%input = &try(success) @configuration(%overlay, @slice.from(&addr(~buf[0]), 2429))
-	~ok = @loopback.start(~net, ~start, %input)
+	~ok = @loopback.start(%net[0], ~start, %input)
 	; Never advertise a partially bound pair.
-	&if ~ok { ~ok = @drive(~net, true) }
-	@loopback.stop(~net)
+	&if ~ok { ~ok = @drive(%net[0], true, ~db, ~start/block/target/hash, %observer) }
+	@loopback.stop(%net[0])
 	&ret ~ok
 }
 
@@ -148,8 +192,9 @@ define private ?%Store @node.store(%Bytes %path, i1 %init) {
 }
 
 ; Lock the directory, leaving SQLite its own file locking protocol.
-define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init, ptr(&const i8) %overlay) {
-	&try icmp eq i32 &(@flock(%fd, &(or i32 &LOCK_EX, &LOCK_NB))), 0
+; LOCK_EX | LOCK_NB is shared by the Darwin and Linux targets.
+define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
+	&try icmp eq i32 &(@flock(%fd, 6)), 0
 	%file = @archive(%path, %init)
 	&try icmp sge i32 %file, 0
 	~valid = %init
@@ -158,13 +203,13 @@ define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init,
 	&try icmp eq i32 &(@close(%file)), 0
 	&try ~valid
 	~db = &try(success) @node.store(%path, %init)
-	%ok = @serve(~db, ~start, %init, %overlay)
+	%ok = @serve(~db, ~start, %init, %overlay, %observer)
 	&try @sqlite.close(~db)
 	&ret %ok
 }
 
 ; Hold all borrowed configuration storage until the database has closed.
-define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, ptr(&const i8) %overlay) {
+define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
 	~file: [65537 x i8]
 	~rows: %GenesisRows
 	%input = &try(success) @configuration(%name, @slice.from(&addr(~file[0]), 65537))
@@ -175,34 +220,49 @@ define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, p
 	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
 	%fd = call i32 (ptr, i32, ...) @open(ptr %dir, i32 %flags)
 	&try icmp sge i32 %fd, 0
-	%ok = @locked(%fd, %path, ~start, %init, %overlay)
+	%ok = @locked(%fd, %path, ~start, %init, %overlay, %observer)
 	&try icmp eq i32 &(@close(%fd)), 0
 	&ret %ok
 }
 
 ; Report successful completion only after all owned descriptors are closed.
 define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
-	; Never infer the startup mode from an existing file.
-	&if or i1 &(icmp eq i32 %argc, 4), &(icmp eq i32 %argc, 6) {
+	; Stdio is a client of an existing local owner.
+	&if icmp eq i32 %argc, 3 {
+		; Refuse unrecognized client modes.
+		&if icmp ne i32 &(@strcmp(%argv[1], &z"mcp")), 0 { &ret 2 }
+		&ret @mcp.stdio(@slice.from<&const i8>(%argv[2], &(@strlen(%argv[2]))))
+	}
+	; Retain the single required pair of directory and genesis arguments.
+	&if and i1 &(icmp uge i32 %argc, 4), &(icmp ule i32 %argc, 7) {
 		%init = icmp eq i32 &(@strcmp(%argv[1], &z"init")), 0
 		%run = icmp eq i32 &(@strcmp(%argv[1], &z"run")), 0
-		; Only explicitly recognized modes may touch the archive.
-		&if or i1 %init, %run {
+		; Only a running node accepts listeners.
+		&if or i1 &(and i1 %init, &(icmp eq i32 %argc, 4)), %run {
 			~overlay: ptr(&const i8) = null
-			; The optional overlay applies exclusively to a running node.
-			&if icmp eq i32 %argc, 6 {
-				; Reject unrecognized flags before touching the directory.
-				&if or i1 %init, &(icmp ne i32 &(@strcmp(%argv[4], &z"--loopback")), 0) { &ret 2 }
+			~observer: %Bytes = zeroinitializer
+			~next: i32 = 4
+			; The optional overlay precedes the observer flag.
+			&if icmp uge i32 %argc, 6 {
+				; The path is never inferred from the data directory.
+				&if icmp ne i32 &(@strcmp(%argv[4], &z"--loopback")), 0 { &ret 2 }
 				~overlay = %argv[5]
+				~next = 6
+			}
+			; The only valid trailing option is the private observer.
+			&if icmp ne i32 ~next, %argc {
+				; Reject unrecognized flags before opening the database.
+				&if icmp ne i32 &(@strcmp(%argv[~next], &z"--mcp")), 0 { &ret 2 }
+				~observer = @slice.from<&const i8>(%argv[2], &(@strlen(%argv[2])))
 			}
 			; The ready signal is distinct from clean process exit.
-			&if @launch(%argv[2], %argv[3], %init, ~overlay) { &ret 0 }
+			&if @launch(%argv[2], %argv[3], %init, ~overlay, ~observer) { &ret 0 }
 			~error: %Bytes = &s"node startup, operation or shutdown failed\0A"
 			%ignored = @write(2, ~error/data, ~error/len)
 			&ret 1
 		}
 	}
-	~usage: %Bytes = &s"usage: ragnarox init|run DATA_DIR CONFIG [--loopback FILE]\0A"
+	~usage: %Bytes = &s"usage: ragnarox init DATA_DIR CONFIG | run DATA_DIR CONFIG [--loopback FILE] [--mcp] | mcp DATA_DIR\0A"
 	%wrote = @write(2, ~usage/data, ~usage/len)
 	&ret 2
 }

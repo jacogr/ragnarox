@@ -1,0 +1,78 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Build disposable network views of the three exact Tiny validator rosters.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { @reader.from, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <time.h> { %Timespec, @clock_gettime, &CLOCK_MONOTONIC }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-types:staterecord> { @state.lookup }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-network:peers> { %Rosters }
+&import <rx-network:manager> { %Manager, %PeerPin, @manager.init, @manager.start }
+&import <rx-node:genesis> { %Start }
+
+; Resolve elapsed transport time independently of wall-clock slot selection.
+define ?i64 @node.now() {
+	~stamp: %Timespec
+	; Clock failure cannot be interpreted as a timer reset.
+	&if icmp ne i32 &(@clock_gettime(&CLOCK_MONOTONIC, &addr(~stamp))), 0 { &ret(none) }
+	; Leave room for a partial second and manager deadlines.
+	&if icmp uge i64 ~stamp/tv_sec, 18446744073709545 { &ret(none) }
+	&ret add i64 &(mul i64 ~stamp/tv_sec, 1000), &(udiv i64 ~stamp/tv_nsec, 1000000)
+}
+
+; Every key must match its configured identity in all three views.
+define i1 @rosters.start(&ref %Manager ~manager, &const %Start ~start,
+		&const [6 x %Bytes] ~keys, &const [12 x i64] ~ports) {
+	~metadata: [6 x [128 x i8]] = zeroinitializer
+	~pins: [5 x %PeerPin]
+	%index = zext i8 ~start/index to i64
+	&try icmp ult i64 %index, 6
+	~count: i64 = 0
+	~i: i64 = 0
+	; Overlay literal ::1 and LE16 only in transient copies of the keys.
+	&while icmp ult i64 ~i, 6 {
+		%port = ~ports[~i]
+		~metadata[~i][15] = 1
+		~metadata[~i][16] = trunc i64 %port to i8
+		~metadata[~i][17] = trunc i64 &(lshr i64 %port, 8) to i8
+		; Exclude the local endpoint from the configured destinations.
+		&if icmp ne i64 ~i, %index {
+			~pins[~count]/key = ~keys[~i]
+			~pins[~count]/port = %port
+			~count = add i64 ~count, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	~sets: %Rosters
+	~records: [3 x [6 x %ValidatorKey]]
+	~empty: [128 x i8] = zeroinitializer
+	~e: i64 = 0
+	; Decode C(9), C(8), C(7) for previous, current and staging.
+	&while icmp ult i64 ~e, 3 {
+		~key: %StateKey
+		@state.key.component(&(trunc i64 &(sub i64 9, ~e) to i8), ~key)
+		%raw = &try(success) @state.lookup(~start/block/state, ~key)
+		~reader = @reader.from(%raw)
+		%items = &try(success) @state.validators.read(~reader, @config.tiny(), @slice.from(&addr(~records[~e][0]), 6))
+		&try @reader.empty(~reader)
+		&try icmp eq i64 %items/len, 6
+		~i = 0
+		; Fail on any pin mismatch or nonempty on-chain destination.
+		&while icmp ult i64 ~i, 6 {
+			&try @str.equal(%items/data[~i]/ed/bytes, ~keys[~i])
+			&try @str.equal(%items/data[~i]/metadata, @slice.from<&const i8>(&addr(~empty[0]), 128))
+			%items/data[~i]/metadata = @slice.from<&const i8>(&addr(~metadata[~i][0]), 128)
+			~i = add i64 ~i, 1
+		}
+		~sets[~e] = @slice.from<&const %ValidatorKey>(%items/data, 6)
+		~e = add i64 ~e, 1
+	}
+	%now = &try(success) @node.now()
+	&try @manager.init(~manager, ~keys[%index], @slice.from<&const %PeerPin>(&addr(~pins[0]), 5))
+	&ret @manager.start(~manager, ~sets, 0, %now)
+}
