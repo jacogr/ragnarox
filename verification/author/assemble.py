@@ -54,6 +54,9 @@ def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False)
     # A proposal one second early cannot trigger even a VRF request.
     if call(0, fields, slot * 6 - 1):
         raise ValueError("early proposal")
+    # Rank and authenticate unordered network entries before assembly.
+    if entries:
+        fields[11] = request(4)
     domain = request(0)
     fields[12], output = proof(index, domain)
     entropy = request(1)

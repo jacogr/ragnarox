@@ -108,3 +108,27 @@ bytes against the Python encoder, reimport and reconstruct trie roots.
 XLLC="$PWD/build/xllc" python3 -B verification/author/assemble.py build/conformance tiny
 XLLC="$PWD/build/xllc" python3 -B verification/author/assemble.py build/conformance full
 ```
+
+## Signed contest
+
+Run the following separately from the normal test suite with the same
+public test setup. The Full prover can take several minutes. Each process
+generates its proofs once and runs both optimization levels.
+
+```sh
+XLLC="$PWD/build/xllc" python3 -B verification/author/contest.py build/conformance tiny
+XLLC="$PWD/build/xllc" python3 -B verification/author/contest.py build/conformance full
+```
+
+The agreed genesis uses distinct entropy hashes, a real pending commitment,
+a shifted active set and a fallback schedule drawn from that set. The test
+submits 13 or 601 externally issued tickets through signed blocks, with
+each batch presented in reverse order. It holds back the best ticket until
+the accumulator is full and checks which ticket is displaced.
+
+The first tail block announces the complete outside-in schedule. Two
+children of that block exercise an adjacent epoch with a winning ticket
+and a skipped epoch with fallback. The test checks the epoch markers,
+rotated entropy, exact imported sealer, absence of accumulated reports
+and independent posterior trie roots. These local fixture branches use
+distinct slots and carry no extrinsics beyond ticket submissions.
