@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Full-mode RXB1 adapter. One backend transaction covers the descriptor,
+; signed bytes, posterior, link, acceptance index and catalog.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-storage:record> { %MapSpace }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:extents> { %Extents, @extent.split, @extent.parts, @extent.join, @extent.matches }
+
+%SegmentSpace = &struct {
+	descriptor: %Slice(i8), block: %Slice(i8), state: %Slice(i8), slots: %Slice(%StateEntry), map: %MapSpace
+}
+%SegmentStore = &struct { base: %Store, cfg: %Config, space: %SegmentSpace, active: i1, failed: i1 }
+
+; Reserve two physical key families outside ordinary logical namespaces.
+define private i1 @segment.reserved(%Bytes %key) {
+	; All other lengths pass through unchanged.
+	&if icmp ne i64 %key/len, 34 { &ret false }
+	&ret and i1 &(icmp eq i8 %key/data[0], 0), &(icmp ult i8 %key/data[1], 2)
+}
+
+; Only exact B || signed hash rows carry RXB1.
+define private i1 @segment.record(%Bytes %key) {
+	; Avoid dereferencing arbitrary empty keys.
+	&if icmp ne i64 %key/len, 33 { &ret false }
+	&ret icmp eq i8 %key/data[0], 66
+}
+
+; Each physical key binds a payload kind to the complete signed hash.
+define i1 @segment.key(%Bytes %hash, i1 %state, &ref [34 x i8] ~out) {
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~out[0]), 34))
+	&try @writer.byte(~w, 0)
+	&try @writer.byte(~w, &(zext i1 %state to i8))
+	&ret @bytes.write.fixed(~w, 32, %hash)
+}
+
+; Read one available payload against its independently checked digest.
+define ?%Bytes @segment.payload(&const %Store ~base, %Bytes %hash, i1 %state, %Bytes %digest, %Slice(i8) %dst) {
+	~k: [34 x i8]
+	; Never look up a truncated hash.
+	&if !@segment.key(%hash, %state, ~k) { &ret(none) }
+	%row = &try @store.read(~base, &(@slice.from<&const i8>(&addr(~k[0]), 34)), %dst)
+	; An unavailable extent cannot satisfy a complete snapshot.
+	&if !%row/found { &ret(none) }
+	; Require the descriptor's exact digest even for an empty value.
+	&if !@extent.matches(%digest, %row/value) { &ret(none) }
+	&ret %row/value
+}
+
+; Use a single exclusive transaction and retain failed write state.
+define private i1 @segment.begin(ptr %ctx, i1 %write) {
+	~s: ptr(%SegmentStore) = getelementptr %SegmentStore, ptr %ctx, i64 0
+	&try !~s[0]/active
+	&try @store.begin(~s[0]/base, %write)
+	~s[0]/active = true
+	~s[0]/failed = false
+	&ret true
+}
+
+; Reconstruct original bytes only when both payloads remain available.
+define private i1 @segment.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~s: ptr(%SegmentStore) = getelementptr %SegmentStore, ptr %ctx, i64 0
+	&try ~s[0]/active
+	&try !~s[0]/failed
+	&try !@segment.reserved(%key)
+	; Catalog, safety and link reads use the original byte store.
+	&if !@segment.record(%key) {
+		~out = &try(success) @store.read(~s[0]/base, %key, %dst)
+		&ret true
+	}
+	%space = ~s[0]/space
+	%row = &try(success) @store.read(~s[0]/base, %key, %space/descriptor)
+	~out = zeroinitializer
+	; Only a missing descriptor reports an absent record.
+	&if !%row/found { &ret true }
+	%hash = &try(success) @slice.sub(%key, 1, 32)
+	%root = &try(success) @slice.sub(%row/value, 48, 32)
+	~parts = &try(success) @extent.parts(%row/value, %hash, %root)
+	%wire = &try(success) @segment.payload(~s[0]/base, %hash, false, ~parts/blockDigest, %space/block)
+	%state = &try(success) @segment.payload(~s[0]/base, %hash, true, ~parts/stateDigest, %space/state)
+	&try @extent.join(~parts, %wire, %state, %dst, ~out/value)
+	~out/found = true
+	&ret true
+}
+
+; Staging errors poison the transaction even if a caller requests commit.
+define private i1 @segment.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	~s: ptr(%SegmentStore) = getelementptr %SegmentStore, ptr %ctx, i64 0
+	&try ~s[0]/active
+	&try !~s[0]/failed
+	~s[0]/failed = true
+	&try !@segment.reserved(%key)
+	; Recheck the admitted record before staging any physical bytes.
+	&if @segment.record(%key) {
+		&try !%replace
+		%space = ~s[0]/space
+		~e: %Extents
+		&try @extent.split(~s[0]/cfg, %value, %space/slots, %space/map, %space/descriptor, ~e)
+		%hash = &try(success) @slice.sub(%key, 1, 32)
+		%root = &try(success) @slice.sub(%value, 44, 32)
+		%checked = &try(success) @extent.parts(~e/descriptor, %hash, %root)
+		~k: [34 x i8]
+		%name = @slice.from<&const i8>(&addr(~k[0]), 34)
+		&try @store.write(~s[0]/base, %key, ~e/descriptor, false)
+		&try @segment.key(%hash, false, ~k)
+		&try @store.write(~s[0]/base, %name, ~e/block, false)
+		&try @segment.key(%hash, true, ~k)
+		&try @store.write(~s[0]/base, %name, ~e/state, false)
+	; All other operations participate in the same underlying transaction.
+	} &else {
+		&try @store.write(~s[0]/base, %key, %value, %replace)
+	}
+	~s[0]/failed = false
+	&ret true
+}
+
+; A failed split can never publish a partial pair.
+define private i1 @segment.end(ptr %ctx, i1 %success) {
+	~s: ptr(%SegmentStore) = getelementptr %SegmentStore, ptr %ctx, i64 0
+	&try ~s[0]/active
+	~s[0]/active = false
+	&ret @store.finish(~s[0]/base, &(and i1 %success, &(xor i1 ~s[0]/failed, true)))
+}
+
+; Supply a dedicated full-mode store, stable handle and disjoint scratch.
+define %Store @segment.open(%Config %cfg, %Store %base, %SegmentSpace %space, &ref %SegmentStore ~s) {
+	~s = zeroinitializer
+	~s/base = %base
+	~s/cfg = %cfg
+	~s/space = %space
+	~adapter: %Store
+	~adapter/ctx = bitcast ptr &addr(~s) to ptr
+	~adapter/begin = @segment.begin
+	~adapter/read = @segment.read
+	~adapter/write = @segment.write
+	~adapter/end = @segment.end
+	&ret ~adapter
+}

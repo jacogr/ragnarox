@@ -388,3 +388,38 @@ directory containing records.json, then run
 Repeat with level 0 and use `--full` for the generated Full cases. The
 probe retries with short buffers, rejects a second copy, checks the
 SQLite file digest and recovers every signed snapshot by path.
+
+## Derived fork indexes
+
+After checking a catalog, transfer its version pin into `@fork.open`.
+Supply separate slot, parent and scratch arrays. Only scratch can be
+reused immediately. Stable radix passes preserve admission order among
+ties. Use `@fork.find` with a slot or the parent's position from the same
+generation. Genesis has no incoming edge. A childless parent yields an
+empty range and an invalid parent fails. The borrowed positions include
+retired versions so the caller still checks block and state availability
+individually. Release `versions` with `@version.release` to invalidate
+the entire view. Rebuild both permutations on recovery.
+
+## Split publication
+
+Use a dedicated full-mode instance for `@segment.open`. Reserve 34-byte
+physical keys starting with 00 00 for signed bytes and 00 01 for state,
+followed by the signed hash. Keep the RXE1 descriptor at B plus hash.
+Use the adapter consistently for all ordinary logical operations. Keep
+the underlying handle private to recovery and retention. The adapter
+refuses logical access to both physical namespaces and rejects record
+replacement. All three inserts, ancestry, acceptance order, time and
+catalog changes commit under one tip. A failed insert poisons the write.
+
+Reserve independent descriptor, wire and state scratch, decoder entries
+and ordering space for the largest complete record. An ordinary snapshot
+requires both payloads and reproduces the original RXB1 checksum before
+the existing decoder rechecks the commitment. Single-payload consumers
+check the exact trusted hash and root with `@extent.parts` and use
+`@segment.payload` for the requested digest.
+
+Run `python3 -B verification/storage/segments.py DIRECTORY --level 3`
+on the same capture inputs as the offline migration check. Repeat at
+level 0 and add `--full` for Full. The probe repeats each import and
+recovers every snapshot in reverse order after reopening the files.
