@@ -1,0 +1,269 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Persist the local voting round separately from incoming network evidence.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.byte, @reader.le64, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:catalog> { %Catalog, @catalog.payload, @catalog.seal }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @heads.read, @heads.match }
+&import <rx-storage:reservation> { %Reservation, &ReservationStatus::Refused, &ReservationStatus::Acquired, &ReservationStatus::Absent, &ReservationStatus::Complete, @reservation.lookup, @reservation.complete }
+
+%ActiveRound = &struct { genesis: %Bytes, set: i64, round: i64, authority: %Bytes }
+%VoteIntent = &struct { signer: %Bytes, active: %ActiveRound, phase: i8, digest: %Bytes }
+%VoteSpace = &struct { heads: %HeadsSpace, row: %Slice(i8) }
+
+; Reserve round zero for an uninitialized selector. All returned references
+; point into the caller's row buffer.
+define private i1 @votes.selector(&const %Store ~s, &ref [117 x i8] ~row, &ref %ActiveRound ~a) {
+	%f = &try(success) @store.read(~s, &s"F", &(@slice.from<i8>(&addr(~row[0]), 117)))
+	; Only initialization can accept absence.
+	&if !%f/found {
+		~a = zeroinitializer
+		&ret true
+	}
+	%payload = &try(success) @catalog.payload(%f/value)
+	~r: %Reader = @reader.from(%payload)
+	%magic = &try(success) @reader.take(~r, 5)
+	&try @str.equal(%magic, &s"RXGF1")
+	~a/genesis = &try(success) @reader.take(~r, 32)
+	~a/set = &try(success) @reader.le64(~r)
+	~a/round = &try(success) @reader.le64(~r)
+	&try icmp ne i64 ~a/round, 0
+	~a/authority = &try(success) @reader.take(~r, 32)
+	&ret @reader.empty(~r)
+}
+
+; Compare the verified electorate and change anchor as well as both numbers.
+define i1 @votes.current(&const %Store ~s, %ActiveRound %a) {
+	~row: [117 x i8]
+	~old: %ActiveRound
+	&try @votes.selector(~s, ~row, ~old)
+	&ret @votes.same(~old, %a)
+}
+
+; Keep missing selectors distinct from failed reads.
+define private i1 @votes.same(%ActiveRound %old, %ActiveRound %a) {
+	&try icmp ne i64 %old/round, 0
+	&try icmp eq i64 %old/set, %a/set
+	&try icmp eq i64 %old/round, %a/round
+	&try @str.equal(%old/genesis, %a/genesis)
+	&ret @str.equal(%old/authority, %a/authority)
+}
+
+; The caller holds the heads write transaction and verifies the handoff.
+define i1 @votes.activate(&const %Store ~s, %ActiveRound %a) {
+	~row: [117 x i8]
+	~old: %ActiveRound
+	&try @votes.selector(~s, ~row, ~old)
+	%exists = icmp ne i64 ~old/round, 0
+	; Start at set zero and round one.
+	&if !%exists {
+		&try icmp eq i64 %a/set, 0
+		&try icmp eq i64 %a/round, 1
+	; Subsequent transitions must remain on the same chain.
+	} &else {
+		&try @str.equal(~old/genesis, %a/genesis)
+		; Round jumps preserve the verified authority commitment.
+		&if icmp eq i64 ~old/set, %a/set {
+			&try icmp ugt i64 %a/round, ~old/round
+			&try @str.equal(~old/authority, %a/authority)
+		; A new set starts from round one, without skipping or wrapping.
+		} &else {
+			&try icmp ne i64 ~old/set, -1
+			&try icmp eq i64 %a/set, &(add i64 ~old/set, 1)
+			&try icmp eq i64 %a/round, 1
+			&try !@str.equal(~old/authority, %a/authority)
+		}
+	}
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~row[0]), 117))
+	&try @bytes.write.fixed(~w, 5, &s"RXGF1")
+	&try @bytes.write.fixed(~w, 32, %a/genesis)
+	&try @writer.le64(~w, %a/set)
+	&try @writer.le64(~w, %a/round)
+	&try @bytes.write.fixed(~w, 32, %a/authority)
+	&try @catalog.seal(~w)
+	&ret @store.write(~s, &s"F", &(@slice.from<&const i8>(&addr(~row[0]), ~w/pos)), %exists)
+}
+
+; The high water mark carries the actual acquisition revision. It is
+; separate from identity so a heads change never grants another attempt.
+%Water = &struct { set: i64, round: i64, phase: i8, revision: i64, done: i1 }
+
+; Bind progress to the actual signer even when keys overlap across sets.
+define private i1 @water.read(&const %Store ~s, %Bytes %key, &ref %Water ~mark) {
+	~row: [91 x i8]
+	%f = &try(success) @store.read(~s, %key, &(@slice.from<i8>(&addr(~row[0]), 91)))
+	; A never-used key still has to match the global selector.
+	&if !%f/found {
+		~mark = zeroinitializer
+		&ret true
+	}
+	%payload = &try(success) @catalog.payload(%f/value)
+	~r: %Reader = @reader.from(%payload)
+	%echo = &try(success) @reader.take(~r, 33)
+	&try @str.equal(%key, %echo)
+	~mark/set = &try(success) @reader.le64(~r)
+	~mark/round = &try(success) @reader.le64(~r)
+	~mark/phase = &try(success) @reader.byte(~r)
+	~mark/revision = &try(success) @reader.le64(~r)
+	%flag = &try(success) @reader.byte(~r)
+	&try icmp ne i64 ~mark/round, 0
+	&try icmp ule i8 ~mark/phase, 2
+	&try icmp ne i64 ~mark/revision, 0
+	&try icmp ule i8 %flag, 1
+	~mark/done = icmp eq i8 %flag, 1
+	&ret @reader.empty(~r)
+}
+
+; Commit the mark and the vote together or roll back both.
+define private i1 @water.write(&const %Store ~s, %Bytes %key, %VoteIntent %p, i64 %revision, i1 %done) {
+	~row: [91 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~row[0]), 91))
+	&try @bytes.write.fixed(~w, 33, %key)
+	&try @writer.le64(~w, %p/active/set)
+	&try @writer.le64(~w, %p/active/round)
+	&try @writer.byte(~w, %p/phase)
+	&try @writer.le64(~w, %revision)
+	&try @writer.byte(~w, &(zext i1 %done to i8))
+	&try @catalog.seal(~w)
+	&ret @store.write(~s, %key, &(@slice.from<&const i8>(&addr(~row[0]), ~w/pos)), true)
+}
+
+; Primary is optional. Only a completed prevote permits precommit.
+define private i1 @water.advance(%Water %m, %VoteIntent %p) {
+	; A different set must be newer and start with primary or prevote.
+	&if icmp ne i64 %m/set, %p/active/set {
+		&try icmp ult i64 %m/set, %p/active/set
+		&ret icmp ult i8 %p/phase, 2
+	}
+	; Idle voters can skip rounds but cannot skip the new prevote.
+	&if icmp ne i64 %m/round, %p/active/round {
+		&try icmp ult i64 %m/round, %p/active/round
+		&ret icmp ult i8 %p/phase, 2
+	}
+	&try icmp ult i8 %m/phase, %p/phase
+	; Advancing past primary permanently closes its pending reply.
+	&if icmp eq i8 %p/phase, 1 { &ret true }
+	&try icmp eq i8 %m/phase, 1
+	&ret %m/done
+}
+
+; The key omits the revision and the voter index. Bind the exact signed
+; preimage, including the header and posterior root, via its digest.
+define private i1 @votes.identity(%VoteIntent %p, &ref [50 x i8] ~id, &ref [96 x i8] ~intent) {
+	&try icmp ne i64 %p/active/round, 0
+	&try icmp ule i8 %p/phase, 2
+	~k: %Writer = @writer.from(@slice.from<i8>(&addr(~id[0]), 50))
+	&try @writer.byte(~k, 71)
+	&try @bytes.write.fixed(~k, 32, %p/signer)
+	&try @writer.le64(~k, %p/active/set)
+	&try @writer.le64(~k, %p/active/round)
+	&try @writer.byte(~k, %p/phase)
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~intent[0]), 96))
+	&try @bytes.write.fixed(~w, 32, %p/active/genesis)
+	&try @bytes.write.fixed(~w, 32, %p/active/authority)
+	&ret @bytes.write.fixed(~w, 32, %p/digest)
+}
+
+; Check the current decision before issuing or completing any signing right.
+define private i1 @votes.check(%Config %cfg, &const %Store ~s, %Heads %expected, %VoteIntent %p, i1 %write,
+		%Bytes %signed, &ref %VoteSpace ~space, &ref %Reservation ~out) {
+	~m: %Catalog
+	~live: %Heads
+	&try @heads.read(%cfg, ~s, ~space/heads, ~m, ~live)
+	~out/status = &ReservationStatus::Refused
+	; Do not expose records under an unrelated chain.
+	&if !@str.equal(~m/genesis, %p/active/genesis) { &ret true }
+	~id: [50 x i8]
+	~intent: [96 x i8]
+	&try @votes.identity(%p, ~id, ~intent)
+	%key = @slice.from<&const i8>(&addr(~id[0]), 50)
+	%binding = @slice.from<&const i8>(&addr(~intent[0]), 96)
+	; Historical evidence remains available without signing authority.
+	&if !%write {
+		&try @reservation.lookup(~s, %key, %binding, ~space/row, false, ~out)
+		&ret @votes.length(~out)
+	}
+	; Compare both targets, eligibility, revision and active authority.
+	&if !~live/eligible { &ret true }
+	; A changed decision invalidates a delayed caller.
+	&if !@heads.match(~live, %expected) { &ret true }
+	~selector: [117 x i8]
+	~old: %ActiveRound
+	&try @votes.selector(~s, ~selector, ~old)
+	; The shared selector also protects idle and never-used signers.
+	&if !@votes.same(~old, %p/active) { &ret true }
+	~buf: [33 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~buf[0]), 33))
+	&try @writer.byte(~w, 87)
+	&try @bytes.write.fixed(~w, 32, %p/signer)
+	%water = @slice.from<&const i8>(&addr(~buf[0]), 33)
+	~mark: %Water
+	&try @water.read(~s, %water, ~mark)
+	&try icmp ule i64 ~mark/revision, ~live/revision
+	; Only the latest acquisition can accept its exact verified reply.
+	&if icmp ne i64 %signed/len, 0 {
+		&try icmp eq i64 ~mark/revision, ~live/revision
+		&try icmp eq i64 ~mark/set, %p/active/set
+		&try icmp eq i64 ~mark/round, %p/active/round
+		&try icmp eq i8 ~mark/phase, %p/phase
+		&try @reservation.complete(~s, %key, %binding, %signed, ~space/row)
+		&try @water.write(~s, %water, %p, ~live/revision, true)
+		~out/status = &ReservationStatus::Complete
+		&ret true
+	}
+	; Even exact retries cannot reacquire an existing reservation.
+	&if !@water.advance(~mark, %p) {
+		&try @reservation.lookup(~s, %key, %binding, ~space/row, false, ~out)
+		; An absent record in a closed phase is a refusal.
+		&if icmp eq i8 ~out/status, &ReservationStatus::Absent { ~out/status = &ReservationStatus::Refused }
+		&ret @votes.length(~out)
+	}
+	&try @reservation.lookup(~s, %key, %binding, ~space/row, true, ~out)
+	&try icmp eq i8 ~out/status, &ReservationStatus::Acquired
+	&ret @water.write(~s, %water, %p, ~live/revision, false)
+}
+
+; Only verified 64-byte signatures belong in completed vote records.
+define private i1 @votes.length(&const %Reservation ~out) {
+	; Pending, absent and refused results carry no response.
+	&if icmp ne i8 ~out/status, &ReservationStatus::Complete { &ret true }
+	&ret icmp eq i64 ~out/signed/len, 64
+}
+
+; Commit the reservation before exposing Acquired to the caller.
+define ?%Reservation @storage.vote(%Config %cfg, &const %Store ~s, %Heads %expected, %VoteIntent %p, &ref %VoteSpace ~space) {
+	; A lock error cannot confer signing authority.
+	&if !@store.begin(~s, true) { &ret(none) }
+	~out: %Reservation = zeroinitializer
+	%ok = @votes.check(%cfg, ~s, %expected, %p, true, zeroinitializer, ~space, ~out)
+	; An uncertain commit requires explicit readback.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
+
+; Readback never authorizes signing or fresh publication.
+define ?%Reservation @storage.vote.read(%Config %cfg, &const %Store ~s, %Heads %expected, %VoteIntent %p, &ref %VoteSpace ~space) {
+	; Require a single consistent view of the profile and cached decision.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~out: %Reservation = zeroinitializer
+	%ok = @votes.check(%cfg, ~s, %expected, %p, false, zeroinitializer, ~space, ~out)
+	; Publish only after a successful read.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
+
+; Pass the verified signature, disjoint from scratch.
+define i1 @storage.vote.complete(%Config %cfg, &const %Store ~s, %Heads %expected, %VoteIntent %p, %Bytes %signed, &ref %VoteSpace ~space) {
+	&try icmp eq i64 %signed/len, 64
+	&try @store.begin(~s, true)
+	~out: %Reservation = zeroinitializer
+	%ok = @votes.check(%cfg, ~s, %expected, %p, true, %signed, ~space, ~out)
+	%accepted = icmp eq i8 ~out/status, &ReservationStatus::Complete
+	&ret @store.finish(~s, &(and i1 %ok, %accepted))
+}

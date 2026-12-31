@@ -1,0 +1,175 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Structural tests use opaque signature bytes after the role verification boundary.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store, %EndStore, @store.begin, @store.finish }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:votes> { %ActiveRound, %VoteIntent, %VoteSpace, @votes.activate, @votes.current,
+	@storage.vote, @storage.vote.read, @storage.vote.complete }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Refused,
+	&ReservationStatus::Pending, &ReservationStatus::Complete, &ReservationStatus::Absent }
+
+; Exercise the existing fork with independent heads and reservation buffers.
+define i1 @votes.exercise(&ref %Store ~db, %Bytes %path, %Bytes %genesis, %EndStore %lost) {
+	%cfg = @config.tiny()
+	~tmp: [1600 x i8]
+	~row: [246 x i8]
+	~space: %VoteSpace
+	~space/heads/best = @slice.from(&addr(~tmp[0]), 400)
+	~space/heads/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~space/row = @slice.from(&addr(~row[0]), 246)
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[800]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	%h = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~a: %ActiveRound = zeroinitializer
+	~a/genesis = %genesis
+	~a/authority = &s"00000000000000000000000000000000"
+	~a/round = 1
+	~p: %VoteIntent
+	~p/active = ~a
+	~p/signer = &s"11111111111111111111111111111111"
+	~p/digest = &s"22222222222222222222222222222222"
+	~p/phase = 1
+	~sig: %Bytes = &s"3333333333333333333333333333333333333333333333333333333333333333"
+	%missing = &try(success) @storage.vote(%cfg, ~db, %h, ~p, ~space)
+	&try icmp eq i8 %missing/status, &ReservationStatus::Refused
+	; Refuse an invalid first round, repeated initialization and skipped sets.
+	&try @store.begin(~db, true)
+	~next = ~a
+	~next/round = 2
+	&try !@votes.activate(~db, ~next)
+	&try @votes.activate(~db, ~a)
+	&try !@votes.activate(~db, ~a)
+	~next/authority = ~p/signer
+	&try !@votes.activate(~db, ~next)
+	~next/set = 1
+	&try !@votes.activate(~db, ~next)
+	~next/round = 1
+	~next/set = 2
+	&try !@votes.activate(~db, ~next)
+	&try @votes.current(~db, ~a)
+	&try @store.finish(~db, true)
+	; Roll back a valid jump and verify the previous selector survives.
+	~next = ~a
+	~next/round = 9
+	&try @store.begin(~db, true)
+	&try @votes.activate(~db, ~next)
+	&try !@store.finish(~db, false)
+	~other = ~p
+	~other/active/authority = ~p/signer
+	%wrong = &try(success) @storage.vote(%cfg, ~db, %h, ~other, ~space)
+	&try icmp eq i8 %wrong/status, &ReservationStatus::Refused
+	; A matching revision alone cannot substitute a different posterior root.
+	~wrongHead = %h
+	~wrongHead/best/root = ~p/digest
+	%fork = &try(success) @storage.vote(%cfg, ~db, ~wrongHead, ~p, ~space)
+	&try icmp eq i8 %fork/status, &ReservationStatus::Refused
+	; Losing the commit acknowledgement must still close the signing right.
+	~lost = ~db
+	~lost/end = %lost
+	&try(none) @storage.vote(%cfg, ~lost, %h, ~p, ~space)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	%retry = &try(success) @storage.vote(%cfg, ~db, %h, ~p, ~space)
+	&try icmp eq i8 %retry/status, &ReservationStatus::Pending
+	~other = ~p
+	~other/digest = ~p/signer
+	%changed = &try(success) @storage.vote(%cfg, ~db, %h, ~other, ~space)
+	&try icmp eq i8 %changed/status, &ReservationStatus::Refused
+	&try !@storage.vote.complete(%cfg, ~db, %h, ~other, ~sig, ~space)
+	~other = ~p
+	~other/phase = 2
+	%early = &try(success) @storage.vote(%cfg, ~db, %h, ~other, ~space)
+	&try icmp eq i8 %early/status, &ReservationStatus::Refused
+	; A short row must roll back completion and keep precommit closed.
+	~space/row/len = 245
+	&try !@storage.vote.complete(%cfg, ~db, %h, ~p, ~sig, ~space)
+	~space/row/len = 246
+	%again = &try(success) @storage.vote(%cfg, ~db, %h, ~other, ~space)
+	&try icmp eq i8 %again/status, &ReservationStatus::Refused
+	&try !@storage.vote.complete(%cfg, ~db, %h, ~p, ~p/digest, ~space)
+	&try @storage.vote.complete(%cfg, ~db, %h, ~p, ~sig, ~space)
+	&try @storage.vote.complete(%cfg, ~db, %h, ~p, ~sig, ~space)
+	&try !@storage.vote.complete(%cfg, ~db, %h, ~p, &s"4444444444444444444444444444444444444444444444444444444444444444", ~space)
+	%ok = &try(success) @storage.vote(%cfg, ~db, %h, ~other, ~space)
+	&try icmp eq i8 %ok/status, &ReservationStatus::Acquired
+	; Changing only the revision still invalidates a delayed precommit reply.
+	&try @storage.select(%cfg, ~db, %h, %h, ~space/heads)
+	&try !@storage.vote.complete(%cfg, ~db, %h, ~other, ~sig, ~space)
+	~blocked = ~p
+	~blocked/signer = ~p/digest
+	%delayed = &try(success) @storage.vote(%cfg, ~db, %h, ~blocked, ~space)
+	&try icmp eq i8 %delayed/status, &ReservationStatus::Refused
+	%fresh = &try(success) @storage.heads(%cfg, ~db, ~read)
+	&try !@storage.vote.complete(%cfg, ~db, %fresh, ~other, ~sig, ~space)
+	; Even a matching decision cannot authorize signing if disabled.
+	~disable = %fresh
+	~disable/eligible = false
+	~disable/best = ~disable/finalized
+	&try @storage.select(%cfg, ~db, %fresh, ~disable, ~space/heads)
+	~disabled = &try(success) @storage.heads(%cfg, ~db, ~read)
+	%off = &try(success) @storage.vote(%cfg, ~db, ~disabled, ~blocked, ~space)
+	&try icmp eq i8 %off/status, &ReservationStatus::Refused
+	~enable = ~disabled
+	~enable/eligible = true
+	&try @storage.select(%cfg, ~db, ~disabled, ~enable, ~space/heads)
+	%enabled = &try(success) @storage.heads(%cfg, ~db, ~read)
+	; A prevote closes a pending primary even at an unchanged revision.
+	~idle = ~p
+	~idle/signer = ~p/digest
+	~idle/phase = 0
+	%primary = &try(success) @storage.vote(%cfg, ~db, %enabled, ~idle, ~space)
+	&try icmp eq i8 %primary/status, &ReservationStatus::Acquired
+	~idle/phase = 1
+	%vote = &try(success) @storage.vote(%cfg, ~db, %enabled, ~idle, ~space)
+	&try icmp eq i8 %vote/status, &ReservationStatus::Acquired
+	~idle/phase = 0
+	&try !@storage.vote.complete(%cfg, ~db, %enabled, ~idle, ~sig, ~space)
+	~idle/phase = 1
+	&try @store.begin(~db, true)
+	&try @votes.activate(~db, ~next)
+	&try !@votes.activate(~db, ~a)
+	&try @store.finish(~db, true)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	; Neither an idle key nor a new key may vote in skipped round eight.
+	&try !@storage.vote.complete(%cfg, ~db, %enabled, ~idle, ~sig, ~space)
+	~idle/active/round = 8
+	%late = &try(success) @storage.vote(%cfg, ~db, %enabled, ~idle, ~space)
+	&try icmp eq i8 %late/status, &ReservationStatus::Refused
+	~idle/signer = ~a/authority
+	%unused = &try(success) @storage.vote(%cfg, ~db, %enabled, ~idle, ~space)
+	&try icmp eq i8 %unused/status, &ReservationStatus::Refused
+	%absent = &try(success) @storage.vote.read(%cfg, ~db, %enabled, ~idle, ~space)
+	&try icmp eq i8 %absent/status, &ReservationStatus::Absent
+	; An overlapping signer resets to round one only under the next set.
+	~other = ~p
+	~other/active = ~next
+	%jump = &try(success) @storage.vote(%cfg, ~db, %enabled, ~other, ~space)
+	&try icmp eq i8 %jump/status, &ReservationStatus::Acquired
+	~next/set = 1
+	~next/round = 1
+	&try @store.begin(~db, true)
+	&try !@votes.activate(~db, ~next)
+	~next/authority = ~p/signer
+	&try @votes.activate(~db, ~next)
+	&try @store.finish(~db, true)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	&try !@storage.vote.complete(%cfg, ~db, %enabled, ~other, ~sig, ~space)
+	%stale = &try(success) @storage.vote(%cfg, ~db, %enabled, ~other, ~space)
+	&try icmp eq i8 %stale/status, &ReservationStatus::Refused
+	%pending = &try(success) @storage.vote.read(%cfg, ~db, %enabled, ~other, ~space)
+	&try icmp eq i8 %pending/status, &ReservationStatus::Pending
+	~other/active = ~next
+	%new = &try(success) @storage.vote(%cfg, ~db, %enabled, ~other, ~space)
+	&try icmp eq i8 %new/status, &ReservationStatus::Acquired
+	%old = &try(success) @storage.vote.read(%cfg, ~db, %enabled, ~p, ~space)
+	&try icmp eq i8 %old/status, &ReservationStatus::Complete
+	&ret @str.equal(%old/signed, ~sig)
+}
