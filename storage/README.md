@@ -128,3 +128,25 @@ space and reopen.
 The independent [Verify storage](../.github/workflows/verify-storage.yml)
 workflow runs these checks on Linux x86-64 and ARM64 after each push to
 master. Pull request checks and ordinary setup omit this optional build.
+
+## Accepted transition facts
+
+Call `@storage.facts(cfg, value, space, dst, report)` from
+[transition](transition.xlls) immediately after a successful
+`@transition.apply`, before reusing its inputs or workspace.
+Supply disjoint output bytes for the 32-byte fallback key or 33-byte
+ticket and 32 bytes per executed report. Reserve a separate scratch
+buffer for the largest canonical work report. Keep both buffers
+separate from the transition and its backing data.
+
+The [copy helper](facts.xlls) takes the slot's entry in the posterior
+Safrole schedule, including across epochs. It hashes only the executed
+prefix of the accumulation plan in execution order. Each digest covers
+the full canonical report. A package hash or a report still waiting in
+the queue cannot substitute for an executed report. The output views
+borrow only `dst` and remain valid across subsequent scratch reuse.
+Use these views for `%StoredBlock.sealer` and `%StoredBlock.accumulated`.
+
+The storage read result is named `%StoreFetch` so clients can import the
+PVM and storage together. Existing callers that spell the old storage
+type `%Fetch` explicitly must update that name. Its layout is unchanged.
