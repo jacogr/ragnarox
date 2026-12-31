@@ -65,6 +65,9 @@ impl<T> Slot<T> {
 }
 
 struct Stream {
+    finished: bool,
+    tx: Option<Event>,
+    rx: Option<Event>,
     parent: u64,
     halves: Slot<(SendStream, RecvStream)>,
 }
@@ -196,6 +199,9 @@ impl Driver {
         self.streams.insert(
             handle,
             Stream {
+                finished: false,
+                tx: None,
+                rx: None,
                 parent,
                 halves: Slot::Starting(Box::pin(task)),
             },
@@ -230,21 +236,32 @@ impl Driver {
         let _entered = self.runtime.enter();
         // Never initiate implicit stream opens on write.
         let Some(Stream {
+            finished,
+            tx,
             halves: Slot::Live((send, _)),
             ..
         }) = self.streams.get_mut(&handle)
         else {
             return Event::Error;
         };
+        // Never allow writes after FIN, local reset or a terminal send event.
+        if *finished || tx.is_some() {
+            return Event::Error;
+        }
         // Quinn write is cancellation-safe. A pending poll consumes nothing.
-        match once(send.write(&data[..data.len().min(CHUNK)])) {
+        let event = match once(send.write(&data[..data.len().min(CHUNK)])) {
             Poll::Pending => Event::Pending,
             Poll::Ready(Ok(0)) => Event::Error,
             Poll::Ready(Ok(n)) => Event::Data(n),
             Poll::Ready(Err(WriteError::Stopped(code))) => Event::Stopped(code.into_inner()),
             Poll::Ready(Err(WriteError::ConnectionLost(_))) => Event::Closed,
             Poll::Ready(Err(_)) => Event::Error,
+        };
+        // Preserve the peer's STOP code even if the driver releases the stream.
+        if !matches!(event, Event::Data(_) | Event::Pending) {
+            *tx = Some(event)
         }
+        event
     }
 
     /// Only received bytes enter the caller's destination.
@@ -256,15 +273,20 @@ impl Driver {
         let _entered = self.runtime.enter();
         // Read only from a successfully polled stream.
         let Some(Stream {
+            rx,
             halves: Slot::Live((_, recv)),
             ..
         }) = self.streams.get_mut(&handle)
         else {
             return Event::Error;
         };
+        // Quinn can report EOF after local STOP or a consumed peer reset.
+        if let Some(event) = *rx {
+            return event;
+        }
         let count = data.len().min(CHUNK);
         // Keep peer reset, stream EOF and connection loss distinct.
-        match once(recv.read(&mut data[..count])) {
+        let event = match once(recv.read(&mut data[..count])) {
             Poll::Pending => Event::Pending,
             Poll::Ready(Ok(None)) => Event::Fin,
             Poll::Ready(Ok(Some(0))) => Event::Error,
@@ -272,7 +294,12 @@ impl Driver {
             Poll::Ready(Err(ReadError::Reset(code))) => Event::Reset(code.into_inner()),
             Poll::Ready(Err(ReadError::ConnectionLost(_))) => Event::Closed,
             Poll::Ready(Err(_)) => Event::Error,
+        };
+        // Only a genuine EOF may produce a repeatable FIN.
+        if !matches!(event, Event::Data(_) | Event::Pending) {
+            *rx = Some(event)
         }
+        event
     }
 
     /// Poll peer STOP even when there are no more bytes to send.
@@ -280,19 +307,31 @@ impl Driver {
         let _entered = self.runtime.enter();
         // Closed and pending handles have no established send side.
         let Some(Stream {
+            finished,
+            tx,
             halves: Slot::Live((send, _)),
             ..
-        }) = self.streams.get(&handle)
+        }) = self.streams.get_mut(&handle)
         else {
             return Event::Error;
         };
+        // Completed, cancelled and stopped halves keep their original result.
+        if let Some(event) = *tx {
+            return event;
+        }
         // Transport acknowledgement says nothing about application acceptance.
-        match once(send.stopped()) {
+        let event = match once(send.stopped()) {
             Poll::Pending => Event::Pending,
             Poll::Ready(Ok(Some(code))) => Event::Stopped(code.into_inner()),
-            Poll::Ready(Ok(None)) => Event::Acknowledged,
+            Poll::Ready(Ok(None)) if *finished => Event::Acknowledged,
+            Poll::Ready(Ok(None)) => Event::Error,
             Poll::Ready(Err(_)) => Event::Closed,
+        };
+        // Cache acknowledgements only after a successful local finish.
+        if event != Event::Pending {
+            *tx = Some(event)
         }
+        event
     }
 
     /// Finish, reset or stop one direction without closing the other.
@@ -300,6 +339,9 @@ impl Driver {
         let _entered = self.runtime.enter();
         // Reject closed or pending handles.
         let Some(Stream {
+            finished,
+            tx,
+            rx,
             halves: Slot::Live((send, recv)),
             ..
         }) = self.streams.get_mut(&handle)
@@ -308,9 +350,19 @@ impl Driver {
         };
         // QUIC application codes must fit the transport integer.
         match action {
-            End::Finish => send.finish()?,
-            End::Reset(code) => send.reset(VarInt::from_u64(code)?)?,
-            End::Stop(code) => recv.stop(VarInt::from_u64(code)?)?,
+            End::Finish if !*finished && tx.is_none() => {
+                send.finish()?;
+                *finished = true;
+            }
+            End::Reset(code) if tx.is_none() => {
+                send.reset(VarInt::from_u64(code)?)?;
+                *tx = Some(Event::Error);
+            }
+            End::Stop(code) if rx.is_none() => {
+                recv.stop(VarInt::from_u64(code)?)?;
+                *rx = Some(Event::Error);
+            }
+            _ => return Err("closed stream direction".into()),
         }
         Ok(())
     }

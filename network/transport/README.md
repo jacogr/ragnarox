@@ -84,7 +84,11 @@ from the pump budget.
   Reset abandons transmission and Stop asks the peer to stop sending.
   Their peer events carry the application code. Sending and checking
   send completion are separate. Acknowledged indicates transport
-  receipt only. Closed signals connection loss. Error includes invalid
+  receipt only after a successful local Finish. A peer Reset or Stop
+  remains visible on repeated receive or send-completion polls. Local
+  Stop makes subsequent reads fail. Local Reset makes send-completion
+  polls fail. Neither cancellation can become a clean completion.
+  Closed signals connection loss. Error includes invalid
   handles and invalid operations.
 * Hold at most 64 link and 256 stream handles per endpoint, counting
   pending operations. These are local harness limits. IDs increase

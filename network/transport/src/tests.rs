@@ -335,3 +335,39 @@ fn independent_streams() {
         Event::Closed
     );
 }
+
+/// Closed halves must never turn cancellation into a clean FIN or delivery.
+#[test]
+fn cancelled_halves_stay_cancelled() {
+    let (mut a, dial, mut b, listen) = connected();
+    let tx = a.start_stream(dial, true).unwrap();
+    let rx = b.start_stream(listen, false).unwrap();
+    let id = ready(&mut a, &mut b, |a, _| a.stream(tx));
+    assert_eq!(a.send(tx, b"x"), Event::Data(1));
+    assert_eq!(ready(&mut a, &mut b, |_, b| b.stream(rx)), id);
+    let mut byte = [0];
+    assert_eq!(
+        ready(&mut a, &mut b, |_, b| b.receive(rx, &mut byte)),
+        Event::Data(1)
+    );
+    assert_eq!(a.receive(tx, &mut byte), Event::Pending);
+    a.end(tx, End::Stop(7)).unwrap();
+    assert_eq!(a.receive(tx, &mut byte), Event::Error);
+    a.end(tx, End::Reset(9)).unwrap();
+    assert_eq!(
+        ready(&mut a, &mut b, |_, b| b.receive(rx, &mut byte)),
+        Event::Reset(9)
+    );
+    assert_eq!(ready(&mut a, &mut b, |_, b| b.sent(rx)), Event::Stopped(7));
+    // Keep polling after QUIC has released the underlying halves.
+    for _ in 0..30 {
+        a.pump(1).unwrap();
+        b.pump(1).unwrap();
+        assert_eq!(a.sent(tx), Event::Error);
+        assert_eq!(a.receive(tx, &mut byte), Event::Error);
+        assert_eq!(b.receive(rx, &mut byte), Event::Reset(9));
+        assert_eq!(b.sent(rx), Event::Stopped(7));
+    }
+    assert!(a.end(tx, End::Finish).is_err());
+    assert!(b.end(rx, End::Stop(0)).is_err());
+}
