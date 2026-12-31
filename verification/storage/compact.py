@@ -93,7 +93,7 @@ def exercise(lib, directory, records, src, dst):
     original, candidate = os.urandom(32) + common, os.urandom(32) + common
     sizes = [sum(lengths) + 2 * lengths[0] + 8192 for lengths, _ in records]
     scratch = max(sizes), max(map(len, maps))
-    opts = dict(space=(40, sum(sizes)))
+    opts = dict(space=(64, sum(sizes)))
     times = defaultdict(list)
     with opened(lib, True, True, src, original, records, times, **opts) as a:
         wrap(lib, a, True, *scratch)
@@ -104,6 +104,9 @@ def exercise(lib, directory, records, src, dst):
         # Selection precedes the externally frozen retention obligations.
         if not lib.rx_choose(a, *buffers, max(sizes)):
             raise ValueError("fixture selection failed")
+        # Exercise the actual selector, high-water mark and vote reservation rows.
+        if not lib.rx_safety(a, True):
+            raise ValueError("could not prepare safety records")
         with pinned(lib, a, *scratch) as old:
             transaction(lib, old, parts[3], True, True)
             with opened(lib, True, True, dst, candidate, records, times, **opts) as b:
@@ -112,6 +115,9 @@ def exercise(lib, directory, records, src, dst):
                     raise ValueError("copy failed")
             with opened(lib, True, False, dst, candidate, records, times, **opts) as b:
                 wrap(lib, b, True, *scratch)
+                # Repeated requests must observe the old outcomes without any new signing right.
+                if not lib.rx_safety(b, False):
+                    raise ValueError("safety history changed after pruning")
                 # Check surviving anchors, finality and audit evidence.
                 for i in (0, 2, 4):
                     transaction(lib, b, parts[i], True, True)
@@ -146,6 +152,8 @@ def run(directory, level):
         lib.rx_old_close.argtypes = [ptr]
         lib.rx_old_open.restype = lib.rx_old_close.restype = c.c_bool
         lib.rx_choose.argtypes = [ptr] * 6 + [size]
+        lib.rx_safety.argtypes = [ptr, c.c_bool]
+        lib.rx_safety.restype = c.c_bool
         lib.rx_compact.argtypes = [ptr] * 3
         lib.rx_choose.restype = lib.rx_compact.restype = c.c_bool
         # Keep each candidate physically separate from its source.
