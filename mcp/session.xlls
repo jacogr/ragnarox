@@ -1,0 +1,150 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One connection owns one MCP 2025-11-25 lifecycle. Dispatch performs no I/O.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal, @str.find_byte }
+&import <lib:buffer> { %Buffer, @buffer.append, @buffer.reset }
+&import <lib:encoding/json_reader> { @json.reader, @json.skip_value, @json.read.finish }
+&import <rx-mcp:object> { %Object, @rpc.get, @rpc.object, @rpc.is }
+&import <rx-mcp:arguments> { %Call, @mcp.arguments }
+&import <rx-mcp:schema> { @mcp.tools }
+
+%Session = &struct { initialized: i1, ready: i1 }
+%Action = &enum i8 { Silent, Reply, Query, Cancel }
+%Request = &struct { action: %Action, id: [256 x i8], size: i64, call: %Call }
+
+; Only validated string and integer IDs may be copied into a response.
+define private i1 @session.id(%Bytes %id, &ref %Request ~req) {
+	&try icmp ne i64 %id/len, 0
+	&try icmp ule i64 %id/len, 256
+	; JSON syntax is already valid. Exclude fractional or exponential numbers.
+	&if icmp ne i8 %id/data[0], 34 {
+		~i: i64 = 0
+		; Negative integer identifiers are valid too.
+		&if icmp eq i8 %id/data[0], '-' { ~i = 1 }
+		; Reject booleans, null and containers without reflecting their bytes.
+		&while icmp ult i64 ~i, %id/len {
+			&try icmp ule i8 &(sub i8 %id/data[~i], '0'), 9
+			~i = add i64 ~i, 1
+		}
+	}
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~req/id[0]), ptr %id/data, i64 %id/len, i1 false)
+	~req/size = %id/len
+	&ret true
+}
+
+; Emit an owned request ID verbatim, or null when no valid ID was available.
+define i1 @mcp.prefix(&const %Request ~req, &ref %Buffer ~out) {
+	&try @buffer.append(~out, &s"{\22jsonrpc\22:\222.0\22,\22id\22:")
+	; Parse and envelope errors can precede ID extraction.
+	&if icmp eq i64 ~req/size, 0 { &ret @buffer.append(~out, &s"null") }
+	&ret @buffer.append(~out, &(@slice.from<&const i8>(&addr(~req/id[0]), ~req/size)))
+}
+
+; Finish simple replies without consulting the node's store.
+define private i1 @session.reply(&ref %Request ~req, &ref %Buffer ~out, %Bytes %suffix) {
+	~req/action = &Action::Reply
+	&try @mcp.prefix(~req, ~out)
+	&ret @buffer.append(~out, %suffix)
+}
+
+; Distinguish invalid JSON from a syntactically valid but unusable envelope.
+define private i1 @session.valid(%Bytes %line) {
+	~r = @json.reader(%line)
+	~scratch: %Buffer = zeroinitializer
+	%ok = @json.skip_value(~r, ~scratch)
+	@buffer.reset(~scratch)
+	&try %ok
+	&ret @json.read.finish(~r)
+}
+
+; Negotiate our supported revision and require the client's identity.
+define private i1 @session.init(%Bytes %params) {
+	~p: %Object
+	~obj: %Object
+	&try @rpc.object(%params, ~p)
+	%version = @rpc.get(~p, &s"protocolVersion")
+	&try icmp ugt i64 %version/len, 2
+	&try icmp eq i8 %version/data[0], 34
+	&try @rpc.object(@rpc.get(~p, &s"capabilities"), ~obj)
+	&try @rpc.object(@rpc.get(~p, &s"clientInfo"), ~obj)
+	%name = @rpc.get(~obj, &s"name")
+	%build = @rpc.get(~obj, &s"version")
+	&try icmp ugt i64 %name/len, 2
+	&try icmp ugt i64 %build/len, 2
+	&try icmp eq i8 %name/data[0], 34
+	&ret icmp eq i8 %build/data[0], 34
+}
+
+; Return a synchronous reply, a copied work item or a silent notification.
+define i1 @mcp.dispatch(&ref %Session ~s, %Bytes %line, &ref %Request ~req, &ref %Buffer ~out) {
+	~req = zeroinitializer
+	~out/len = 0
+	&try icmp ule i64 %line/len, 8192
+	&try icmp eq i64 &(@str.find_byte(%line, 10)), -1
+	~obj: %Object
+	; An invalid envelope must never reach a query handler.
+	&if !@rpc.object(%line, ~obj) {
+		; Parse errors have a distinct JSON-RPC code.
+		&if !@session.valid(%line) { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32700,\22message\22:\22Parse error\22}}") }
+		&ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Invalid Request\22}}")
+	}
+	%id = @rpc.get(~obj, &s"id")
+	%method = @rpc.get(~obj, &s"method")
+	%params = @rpc.get(~obj, &s"params")
+	%version = @rpc.is(@rpc.get(~obj, &s"jsonrpc"), &s"2.0")
+	; Validate the envelope before processing notifications or reflecting IDs.
+	&if !&(and i1 %version, &(icmp ne i64 %method/len, 0)) {
+		&ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Invalid Request\22}}")
+	}
+	; A method is always a JSON string.
+	&if icmp ne i8 %method/data[0], 34 { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Invalid Request\22}}") }
+	; Notifications never receive replies, even for an unknown method.
+	&if icmp eq i64 %id/len, 0 {
+		; Only the negotiated connection may enter normal operation.
+		&if @rpc.is(%method, &s"notifications/initialized") { ~s/ready = ~s/initialized }
+		; Cancellation targets the current connection's outstanding request.
+		&if @rpc.is(%method, &s"notifications/cancelled") {
+			~cancel: %Object
+			; Ignore a malformed cancellation without disturbing pending work.
+			&if @rpc.object(%params, ~cancel) {
+				; Only a valid identifier can address queued work.
+				&if @session.id(@rpc.get(~cancel, &s"requestId"), ~req) { ~req/action = &Action::Cancel }
+			}
+		}
+		&ret true
+	}
+	; An invalid ID cannot be echoed back into the JSON stream.
+	&if !@session.id(%id, ~req) { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Invalid Request\22}}") }
+	; Ping is allowed even during initialization.
+	&if @rpc.is(%method, &s"ping") { &ret @session.reply(~req, ~out, &s",\22result\22:{}}") }
+	; Initialization is accepted once per connection.
+	&if @rpc.is(%method, &s"initialize") {
+		; Reject renegotiation on a live session.
+		&if ~s/initialized { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Already initialized\22}}") }
+		; Reply with the supported revision even if the client proposed another.
+		&if !@session.init(%params) { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32602,\22message\22:\22Invalid params\22}}") }
+		~s/initialized = true
+		&ret @session.reply(~req, ~out, &s",\22result\22:{\22protocolVersion\22:\222025-11-25\22,\22capabilities\22:{\22tools\22:{\22listChanged\22:false}},\22serverInfo\22:{\22name\22:\22ragnarox\22,\22version\22:\221\22}}}")
+	}
+	; Do not expose chain data before notifications/initialized.
+	&if !~s/ready { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Not initialized\22}}") }
+	; Discovery returns a single static page.
+	&if @rpc.is(%method, &s"tools/list") {
+		~req/action = &Action::Reply
+		&try @mcp.prefix(~req, ~out)
+		&try @buffer.append(~out, &s",\22result\22:")
+		&try @mcp.tools(~out)
+		&ret @buffer.append(~out, &s"}")
+	}
+	; Only a validated tool call can schedule work in the node loop.
+	&if @rpc.is(%method, &s"tools/call") {
+		; Reject unknown tools and malformed arguments before scheduling.
+		&if !@mcp.arguments(%params, ~req/call) { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32602,\22message\22:\22Invalid params\22}}") }
+		~req/action = &Action::Query
+		&ret true
+	}
+	&ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32601,\22message\22:\22Method not found\22}}")
+}

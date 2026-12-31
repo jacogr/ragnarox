@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:buffer> { %Buffer, @buffer.view, @buffer.reset }
+&import <lib:str> { @str.equal }
+&import <rx-mcp:object> { %Object, @rpc.get, @rpc.object }
+&import <rx-mcp:arguments> { &Tool::Changes, &Tool::Ancestry }
+&import <rx-mcp:session> { %Session, %Request, @mcp.dispatch, &Action::Silent, &Action::Query,
+	&Action::Reply, &Action::Cancel }
+
+&test "initialize and discover only after the client notification" {
+	~s: %Session = zeroinitializer
+	~req: %Request
+	~out: %Buffer = zeroinitializer
+	~obj: %Object
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22id\22:2,\22method\22:\22tools/list\22}", ~req, ~out)
+	&try @rpc.object(@buffer.view(~out), ~obj)
+	&try @str.equal(@rpc.get(~obj, &s"error"), &s"{\22code\22:-32600,\22message\22:\22Not initialized\22}")
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22id\22:\22a\5C\22b\22,\22method\22:\22initialize\22,\22params\22:{\22protocolVersion\22:\222025-11-25\22,\22clientInfo\22:{\22name\22:\22tiny\22,\22version\22:\221\22},\22capabilities\22:{}}}", ~req, ~out)
+	&try ~s/initialized
+	&try !~s/ready
+	&try @rpc.object(@buffer.view(~out), ~obj)
+	&try @str.equal(@rpc.get(~obj, &s"id"), &s"\22a\5C\22b\22")
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22notifications/initialized\22}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Silent
+	&try icmp eq i64 ~out/len, 0
+	&try ~s/ready
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22id\22:2,\22method\22:\22tools/list\22}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @rpc.object(@buffer.view(~out), ~obj)
+	~result: %Object
+	&try @rpc.object(@rpc.get(~obj, &s"result"), ~result)
+	%tools = @rpc.get(~result, &s"tools")
+	&try icmp ugt i64 %tools/len, 1000
+	@buffer.reset(~out)
+}
+
+&test "owned selectors enforce depth, exact keys, revisions and a closed tool set" {
+	~s: %Session = zeroinitializer
+	~s/initialized = true
+	~s/ready = true
+	~req: %Request
+	~out: %Buffer = zeroinitializer
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_ancestry\22,\22arguments\22:{\22hash\22:\22abababababababababababababababababababababababababababababababab\22,\22depth\22:16,\22revision\22:\2218446744073709551615\22}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Query
+	&try icmp eq i8 ~req/call/tool, &Tool::Ancestry
+	&try icmp eq i64 ~req/call/revision, -1
+	&try icmp eq i64 ~req/call/depth, 16
+	&try icmp eq i8 ~req/call/hash[31], 171
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_changes\22,\22arguments\22:{\22from\22:\22abababababababababababababababababababababababababababababababab\22,\22to\22:\22abababababababababababababababababababababababababababababababab\22,\22lo\22:\2200000000000000000000000000000000000000000000000000000000000000\22,\22hi\22:\2200000000000000000000000000000000000000000000000000000000000000\22}}}", ~req, ~out)
+	&try icmp eq i8 ~req/call/tool, &Tool::Changes
+	&try icmp eq i8 ~req/action, &Action::Query
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22notifications/cancelled\22,\22params\22:{\22requestId\22:5}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Cancel
+	&try icmp eq i8 ~req/id[0], '5'
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_ancestry\22,\22arguments\22:{\22hash\22:\22abababababababababababababababababababababababababababababababab\22,\22depth\22:17}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_heads\22,\22arguments\22:{\22revision\22:\2218446744073709551616\22}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_heads\22,\22arguments\22:{\22extra\22:1}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_block\22,\22arguments\22:{\22hash\22:\22aa\22}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22chain_state\22,\22arguments\22:{\22hash\22:\22abababababababababababababababababababababababababababababababab\22,\22key\22:\22000000000000000000000000000000000000000000000000000000000000\22}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22method\22:\22tools/call\22,\22id\22:5,\22params\22:{\22name\22:\22admin\22,\22arguments\22:{}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22id\22:2,\22method\22:\22foo\22}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{\22jsonrpc\22:\222.0\22,\22id\22:1,\22i\5Cu0064\22:2,\22method\22:\22ping\22}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	&try @mcp.dispatch(~s, &s"{", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Reply
+	@buffer.reset(~out)
+}

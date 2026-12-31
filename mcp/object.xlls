@@ -1,0 +1,88 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Borrow validated value spans only during dispatch of one bounded frame.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { %Str, @str.slice, @str.equal }
+&import <lib:buffer> { %Buffer, @buffer.reset }
+&import <lib:encoding/json_reader> { %JsonReader, %JsonItems, %JsonToken, &JsonKind::Object,
+	&JsonKind::String, @json.reader, @json.member, @json.value, @json.skip_value, @json.read.finish }
+
+%Member = &struct { key: [64 x i8], size: i64, raw: %Str }
+%Object = &struct { fields: [16 x %Member], count: i64 }
+
+; A zero-length span means omitted. Even JSON null has a nonzero length.
+define %Str @rpc.get(&const %Object ~obj, %Str %name) {
+	~i: i64 = 0
+	; Search the small bounded set using decoded member names.
+	&while icmp ult i64 ~i, ~obj/count {
+		%key = @slice.from<&const i8>(&addr(~obj/fields[~i]/key[0]), ~obj/fields[~i]/size)
+		; Retain the original value syntax for nested parsing and request IDs.
+		&if @str.equal(%key, %name) { &ret ~obj/fields[~i]/raw }
+		~i = add i64 ~i, 1
+	}
+	&ret zeroinitializer
+}
+
+; Validate the whole value, including any ignored metadata, before dispatch.
+define private i1 @rpc.parse(%Str %src, &ref %Buffer ~scratch, &ref %Object ~obj) {
+	~r: %JsonReader = @json.reader(%src)
+	~items: %JsonItems = zeroinitializer
+	~t: %JsonToken
+	&try @json.value(~r, ~scratch, ~t)
+	&try icmp eq i32 ~t/kind, &JsonKind::Object
+	; Check duplicate decoded keys before reusing the string scratch.
+	&while true {
+		&try @json.member(~r, ~items, ~scratch, ~t)
+		; Require the close delimiter and reject any trailing document.
+		&if ~items/done { &ret @json.read.finish(~r) }
+		%i = ~obj/count
+		&try icmp ult i64 %i, 16
+		&try icmp ule i64 ~t/text/len, 64
+		%old = @rpc.get(~obj, ~t/text)
+		&try icmp eq i64 %old/len, 0
+		~obj/fields[%i]/size = ~t/text/len
+		; Empty member names are valid JSON and require no copy.
+		&if icmp ne i64 ~t/text/len, 0 {
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~obj/fields[%i]/key[0]), ptr ~t/text/data, i64 ~t/text/len, i1 false)
+		}
+		%start = ~r/input/pos
+		&try @json.skip_value(~r, ~scratch)
+		~pos = %start
+		; raw starts at the first non-whitespace byte after the colon.
+		&while icmp ult i64 ~pos, ~r/input/pos {
+			; The JSON reader has already validated whitespace.
+			&if icmp ugt i8 %src/data[~pos], 32 { &break }
+			~pos = add i64 ~pos, 1
+		}
+		~obj/fields[%i]/raw = @str.slice(%src, ~pos, ~r/input/pos)
+		~obj/count = add i64 %i, 1
+	}
+	&ret false
+}
+
+; Each message is a single UTF-8 JSON object at most 8192 bytes long.
+define i1 @rpc.object(%Str %src, &ref %Object ~obj) {
+	~obj/count = 0
+	&try icmp ule i64 %src/len, 8192
+	~scratch: %Buffer = zeroinitializer
+	%ok = @rpc.parse(%src, ~scratch, ~obj)
+	@buffer.reset(~scratch)
+	&ret %ok
+}
+
+; Match an already validated field including JSON escape sequences.
+define i1 @rpc.is(%Str %src, %Str %expected) {
+	~scratch: %Buffer = zeroinitializer
+	~r = @json.reader(%src)
+	~t: %JsonToken
+	~ok: i1 = false
+	; Missing or non-string fields cannot identify a method.
+	&if @json.value(~r, ~scratch, ~t) {
+		; Compare decoded bytes while scratch is still alive.
+		&if icmp eq i32 ~t/kind, &JsonKind::String { ~ok = @str.equal(~t/text, %expected) }
+	}
+	@buffer.reset(~scratch)
+	&ret ~ok
+}
