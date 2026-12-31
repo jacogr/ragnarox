@@ -5,13 +5,13 @@
 &import <rx-clock:clock> { %EvidenceSession }
 &import <rx-clock:structural> { %Structural }
 &import <rx-clock:voter> { %Live, @live.buffers, @vote.restore, @vote.jump,
-	@vote.tick, @vote.begin }
+	@vote.recheck, @vote.ready, @vote.tick, @vote.begin }
 
 ; Keep the native voter and the signed history alive in separate host buffers.
 define i64 @rx_clock_size() { &ret &sizeof(%Live) }
 
-; Advance the original electorate to round three with a signed catch-up.
-define i1 @rx_prepare(&ref %Structural ~old, &ref %Live ~f, %Bytes %wire) {
+; Use the same signed branch for a same-set jump and an electorate replacement.
+define i1 @rx_prepare(&ref %Structural ~old, &ref %Live ~f, %Bytes %wire, i64 %head) {
 	~f/chain = ~old/chain
 	~f/db = ~old/db
 	~f/snapshot/audits = ~old/snapshot/audits
@@ -24,20 +24,29 @@ define i1 @rx_prepare(&ref %Structural ~old, &ref %Live ~f, %Bytes %wire) {
 	}
 	@live.buffers(~f)
 	~f/position = 2
-	~f/voter = 2
 	&try @vote.restore(~f, ~old/chain)
 	&try @vote.jump(~f, ~old/chain, %wire)
+	&try @vote.recheck(~f)
+	&try @vote.ready(~f)
 	&try icmp eq i64 ~f/first, 1000
-	&try icmp eq i64 ~f/chain/finalized, 0
-	&try icmp eq i64 ~f/snapshot/state/round, 3
+	&try icmp eq i64 ~f/chain/finalized, %head
+	; Handoff remaps public identity two and starts at round one with no manifests.
+	&if icmp eq i64 %head, 3 {
+		&try icmp eq i64 ~f/retained/current, 1
+		&try icmp eq i64 ~f/retained/set, 1
+		&ret icmp eq i64 ~f/voter, 1
+	}
+	; The same-set pass visits the retained catch-up round before reaching the end.
+	&try icmp eq i64 ~f/retained/current, 3
+	&try icmp eq i64 ~f/retained/set, 0
 	&ret icmp eq i64 ~f/voter, 2
 }
 
 ; Exercise both the tick path and direct reservation on independent stores.
 define i64 @rx_timing(&ref %Structural ~old, &ref %Live ~f, ptr(&const i8) %data, i64 %len,
-		i64 %sample, i1 %direct) {
+		i64 %head, i64 %sample, i1 %direct) {
 	; Preparation errors must never look like a refused signing request.
-	&if !@rx_prepare(~old, ~f, @slice.from<&const i8>(%data, %len)) { &ret -1 }
+	&if !@rx_prepare(~old, ~f, @slice.from<&const i8>(%data, %len), %head) { &ret -1 }
 	; Direct entry must defend against a caller retaining a pre-jump sample.
 	&if %direct {
 		~f/stamp = %sample

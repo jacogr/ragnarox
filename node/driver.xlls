@@ -9,13 +9,13 @@
 &import <rx-network:link> { @link.control }
 &import <rx-node:genesis> { %Start }
 &import <rx-node:rosters> { @rosters.start, @node.now }
-&import <rx-finality:vote> { @finality.decode }
-&import <rx-network:session> { &NetworkDecision::Defer, @network.session.block.deadline, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-node:deferred> { @deferred.poll, &BallotAction::Reject, &BallotAction::Admit }
+&import <rx-network:session> { %NetworkDecision, &NetworkDecision::Defer, @network.session.block.deadline, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
 &import <rx-node:recover> { @recover.request, @recover.accept, @recover.serve }
 &import <rx-node:columns> { @columns.receive, @columns.incoming, @columns.tick }
 &import <rx-node:report> { %Delivery }
 &import <rx-node:heads> { @node.finalized }
-&import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
+&import <rx-node:voter> { %Live, @vote.recheck, @vote.tick, @vote.incoming, @vote.jump }
 &import <rx-node:produce> { @fixture.check }
 ; Shard and audit diagnostics share one monotonic clock.
 &cfg(define = "node_shard_trace") {
@@ -60,7 +60,7 @@
 
 %Driver = &struct {
 	bundle: %Bytes, auditing: i1, journal: i1,
-	evidence: %EvidenceSession, delayed: [6 x i64], targets: [6 x [32 x i8]], retries: [6 x i64], due: [6 x i64],
+	evidence: %EvidenceSession,
 	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, alternate: %Alternate, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
 	grid: %Loopback, pages: %StateProbe
 }
@@ -608,39 +608,15 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 			&while icmp ult i64 ~k, 6 {
 				; Use the authenticated sender only for fetching missing history.
 				&if @str.equal(~net/grid/keys[~k], %local/peer) {
-					; Decode once per stable transport token.
-					&if icmp ne i64 ~net/delayed[~k], %local/token {
-						; Malformed statements do not authorize any fetch.
-						&if %vote = @finality.decode(~net/grid/chain/config, ~net/branch/live/sets[0]/set, %local/body, ~net/targets[~k]) {
-							~net/delayed[~k] = %local/token
-							~net/retries[~k] = 0
-							~net/due[~k] = %now
-						}
-					}
-					; Only this exact deferred message can reuse its target.
-					&if icmp eq i64 ~net/delayed[~k], %local/token {
-						%hash = @slice.from<&const i8>(&addr(~net/targets[~k][0]), 32)
-						; A known target can proceed to ordinary signature admission.
-						&if %known = @chain.find(~net/grid/chain, %hash) {
-							~net/delayed[~k] = 0
-						; Keep a missing target outside the voter.
-						} &else {
-							~decision = &NetworkDecision::Defer
-							; A scoped signed hint may trigger only a normal signed block request.
-							&if !~net/walk/active {
-								; Release the token after bounded retries, even for an unreachable target.
-								&if and i1 &(icmp uge i64 ~net/retries[~k], 3), &(icmp uge i64 %now, ~net/due[~k]) {
-									~net/delayed[~k] = 0
-									~decision = &NetworkDecision::Reject
-								}
-								; Limit retrieval attempts per deferred vote.
-								&if and i1 &(icmp ult i64 ~net/retries[~k], 3), &(icmp uge i64 %now, ~net/due[~k]) {
-									@node.hint(~net, %hash, %local/peer)
-									~net/retries[~k] = add i64 ~net/retries[~k], 1
-									~net/due[~k] = add i64 %now, 500
-								}
-							}
-						}
+					; The cache belongs to the active voting session.
+					~fetch: %Bytes
+					~decision = @driver.ballot(~net/branch/live, ~k, %local/token, %local/body, %now, ~net/walk/active, ~fetch)
+					; A deferred unknown target may trigger one ordinary history request.
+					&if icmp ne i64 ~fetch/len, 0 { @node.hint(~net, ~fetch, %local/peer) }
+					; Accepted statements can advance the catalog.
+					&if icmp eq i8 ~decision, &NetworkDecision::Accept {
+						; Never reuse a selector from before durable admission.
+						&if !@branch.heads(~net/branch) { &ret(none) }
 					}
 					&break
 				}
@@ -675,14 +651,6 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 			%accepted = &try @branch.statement(~net/branch, ~net/grid/chain, %jam, %local/peer, %local/kind, %local/body)
 			; Delivery succeeds only after durable admission or a verified duplicate.
 			&if %accepted { ~decision = &NetworkDecision::Accept }
-		; Deferred ballots remain owned by the evidence session.
-		} &else &if icmp ne i8 ~decision, &NetworkDecision::Defer {
-			; Unknown kinds and ballots without an admitted target fail closed.
-			&if @vote.incoming(~net/branch/live, %local/kind, %local/body) {
-				~decision = &NetworkDecision::Accept
-				; A new ballot can advance the catalog revision.
-				&if !@branch.heads(~net/branch) { &ret(none) }
-			}
 		}
 		; Never process a second message before resolving this token.
 		&if !@evidence.ack(~net/evidence, %local/token, ~decision) { &ret(none) }
@@ -752,6 +720,15 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 		&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
 		&try @network.session.announce(~net/grid/session, ~net/grid/chain, %before)
 	}
+	; Service even during evidence drain and staged walks before signing.
+	&if !@vote.recheck(~net/branch/live) { &ret(none) }
+	; Publish any earlier commit before the next vote or transport event.
+	&if icmp ne i64 ~net/grid/chain/finalized, ~net/branch/live/chain/finalized {
+		; Read the selector from the completed decision.
+		&if !@branch.heads(~net/branch) { &ret(none) }
+		; Update the cached best index and the announced anchor together.
+		&if !@driver.finalized(~net) { &ret(none) }
+	}
 	; Keep pumping both transports until the post-import evidence pass ends.
 	&if icmp ne i64 ~net/drain, 0 { &ret 0 }
 	; Resolve an admitted guarantee before local assurance production.
@@ -810,7 +787,7 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 	}
 	; Finish the staged suffix before issuing local votes against its prefix.
 	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {
-		; A jump may have reset the round clock during this turn.
+		; A jump or handoff may have reset the round clock during this turn.
 		%voteNow = &try @node.now()
 		; Use a fresh monotonic sample after evidence processing and recovery.
 		&if !@vote.tick(~net/branch/live, ~net/grid/chain, ~net/branch/best, ~net/evidence, %voteNow) { &ret(none) }
@@ -932,4 +909,21 @@ define private i1 @node.relay(&ref %Driver ~net, i64 %now) {
 		~i = add i64 ~i, 1
 	}
 	&ret true
+}
+
+; Poll the immutable evidence token before normal admission.
+define private %NetworkDecision @driver.ballot(&ref %Live ~f, i64 %peer, i64 %token, %Bytes %body, i64 %now, i1 %walking, &ref %Bytes ~fetch) {
+	~fetch = zeroinitializer
+	; Restrict hints to verified active identities.
+	&if or i1 ~f/inactive, &(icmp eq i8 ~f/phase, 0) { &ret &NetworkDecision::Reject }
+	%action = @deferred.poll(~f/hints, ~f/chain, ~f/snapshot/context/set, %peer, %token, %body, %now, %walking, ~fetch)
+	; Reject exhausted tokens or malformed evidence.
+	&if icmp eq i8 %action, &BallotAction::Reject { &ret &NetworkDecision::Reject }
+	; Require ordinary signature and scope validation whenever a target is present.
+	&if icmp eq i8 %action, &BallotAction::Admit {
+		; Admission checks the target scope before recording any vote.
+		&if @vote.incoming(~f, 241, %body) { &ret &NetworkDecision::Accept }
+		&ret &NetworkDecision::Reject
+	}
+	&ret &NetworkDecision::Defer
 }

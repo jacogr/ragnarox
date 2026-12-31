@@ -41,7 +41,24 @@ def exercise(image, path):
     poll(1, old, 501, REJECT)
     poll(2, same, 502, REJECT, peer=0)
     poll(4, new[:-1] + bytes([new[-1] ^ 1]), 503, REJECT)
-    poll(5, new, 600, FETCH)
+    # An advisory proposal must leave both a fresh and an occupied lane unchanged.
+    proposal = signed(0, phase=0, target=4, election=1)
+
+    def snapshot():
+        """Compare every peer lane and durable row before and after the proposal."""
+        with closing(sqlite3.connect(path)) as db:
+            return bytes(cache), dict(db.execute("select k,v from rx"))
+
+    # The second pair of proposals arrives while token five still owns a retry window.
+    for token in (51, 53):
+        before = snapshot()
+        poll(token, proposal, 601, REJECT)
+        poll(token + 1, proposal, 602, REJECT, missing=False)
+        v.send(proposal, False)
+        require(snapshot() == before, "primary proposal mutated ballot state")
+        # Populate the lane only after testing the empty case.
+        if token == 51:
+            poll(5, new, 600, FETCH)
     poll(5, new, 599, WAIT)
     poll(5, new, 1099, WAIT)
     poll(5, new, 1100, WAIT, walking=True)
