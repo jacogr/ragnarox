@@ -11,8 +11,14 @@
 &import <rx-types:assurance> { %Assurance }
 &import <rx-types:digest> { %WorkDigest }
 &import <rx-network:blocks> { %BlockQuery, @blocks.request, @blocks.query, @blocks.read, @blocks.reply }
+&import <rx-trie:node> { %Node }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View }
+&import <rx-network:statesync> { %StateSync, %StateTarget, @statesync.page }
+&import <rx-network:range> { @ce129.request, @ce129.query }
+&import <rx-network:serve> { @ce129.serve }
 &import <rx-network:streams> { @stream.start }
-&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.stage,
+&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.stage, @network.exchange.page,
 	&NetworkPhase::Idle, &NetworkPhase::Acknowledge, &NetworkPhase::Opening, &NetworkPhase::Done, &NetworkPhase::Deliver }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny }
@@ -24,6 +30,12 @@
 	&ChannelStep::Pending, &ChannelStep::Message }
 &import <rx-network:framing> { %FrameLimit }
 &import <rx-network:io> { @channel.send, @channel.receive }
+&import <rx-trie:node> { %Node }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View }
+&import <rx-network:statesync> { %StateSync, %StateTarget, @statesync.page }
+&import <rx-network:range> { @ce129.request, @ce129.query }
+&import <rx-network:serve> { @ce129.serve }
 &import <rx-network:streams> { %Persistent, @stream.replace, @stream.retire }
 &import <rx-network:up0> { @up0.leaves, @up0.write, @up0.handshake, @up0.read }
 
@@ -142,6 +154,21 @@ define i1 @network.session.fetch(&ref %NetworkSession ~s, %Bytes %peer, %BlockQu
 	&ret true
 }
 
+; Reserve the same bounded outgoing slot as block requests. Copy only the
+; next range, leaving trusted state and staged bytes in the caller.
+define i1 @network.session.state(&ref %NetworkSession ~s, %Bytes %peer, &const %StateSync ~sync) {
+	&try ~sync/started
+	&try !~sync/complete
+	%i = &try(success) @network.session.locate(~s, %peer)
+	&try icmp eq i8 ~s/lanes[%i]/fetch/phase, &NetworkPhase::Idle
+	%dst = @slice.from(&addr(~s/lanes[%i]/fetch/request[0]), 98)
+	&try(success) @ce129.request(~sync/query, %dst)
+	~s/lanes[%i]/fetch/requestSize = 98
+	~s/lanes[%i]/fetch/phase = &NetworkPhase::Opening
+	~s/lanes[%i]/fetch/expires = add i64 ~s/manager/now, 5000
+	&ret true
+}
+
 ; Match an active token to a specific current, unexpired parent.
 define private i1 @network.session.current(&const %NetworkSession ~s, i64 %i, &const %NetworkTransfer ~t) {
 	&try icmp eq i8 ~t/phase, &NetworkPhase::Deliver
@@ -150,6 +177,56 @@ define private i1 @network.session.current(&const %NetworkSession ~s, i64 %i, &c
 	&try and i1 %p/policy/local, %p/policy/remote
 	&try icmp ne i64 %p/link/handle, 0
 	&ret icmp eq i64 %p/link/handle, ~s/lanes[%i]/parent
+}
+
+; Copy proof and pairs from a matching pinned posterior before returning.
+define i1 @network.session.serve(&ref %NetworkSession ~s, i64 %token, &const %View ~view) {
+	&try icmp ne i64 %token, 0
+	~i: i64 = 0
+	; Only a delivered state query on a live peer may consume the view.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		; Match the unique inbound token before reading its request.
+		&if icmp eq i64 ~s/lanes[~i]/serve/token, %token {
+			&try @network.session.current(~s, ~i, ~s/lanes[~i]/serve)
+			&try icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 129
+			%request = @slice.from<&const i8>(&addr(~s/lanes[~i]/reply[0]), ~s/lanes[~i]/serve/size)
+			~q = &try(success) @ce129.query(%request)
+			~nodes: [497 x %Node]
+			%dst = @slice.from(&addr(~s/scratch[0]), 262144)
+			%page = &try(success) @ce129.serve(~q, ~view, @slice.from(&addr(~nodes[0]), 497), %dst)
+			&try @network.exchange.page(~s/lanes[~i]/serve, ~s/lanes[~i]/reply, %page/proof, %page/pairs)
+			~s/lanes[~i]/serve/token = 0
+			~s/lanes[~i]/serve/expires = add i64 ~s/manager/now, 5000
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Verify the retained wire against a fresh target before advancing the cursor.
+; A failed page can be rejected without exposing the private staging area.
+define i1 @network.session.apply(&ref %NetworkSession ~s, i64 %token, &ref %StateSync ~sync,
+		&const %StateTarget ~target, %Slice(%Entry) %rows, %Slice(i8) %staging) {
+	&try icmp ne i64 %token, 0
+	~i: i64 = 0
+	; The page and witness belong to the same outgoing request.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		; Recheck the deadline and link even for a previously deferred page.
+		&if icmp eq i64 ~s/lanes[~i]/fetch/token, %token {
+			&try @network.session.current(~s, ~i, ~s/lanes[~i]/fetch)
+			&try icmp eq i8 ~s/lanes[~i]/fetch/channel/kind, 129
+			%request = @slice.from<&const i8>(&addr(~s/lanes[~i]/fetch/request[0]), 98)
+			%proof = @slice.from<&const i8>(&addr(~s/lanes[~i]/fetch/proof[0]), ~s/lanes[~i]/fetch/proofSize)
+			%body = @slice.from<&const i8>(&addr(~s/lanes[~i]/page[0]), ~s/lanes[~i]/fetch/size)
+			&try @statesync.page(~sync, ~target, %request, %proof, %body, %rows, %staging)
+			~s/lanes[~i]/fetch/token = 0
+			~s/lanes[~i]/fetch/phase = &NetworkPhase::Done
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
 }
 
 ; Resolve a request against accepted wires without holding a storage view
@@ -162,6 +239,7 @@ define i1 @network.session.reply(&ref %NetworkSession ~s, i64 %token, &const %Ch
 		; Only a delivered request can authorize a response.
 		&if icmp eq i64 ~s/lanes[~i]/serve/token, %token {
 			&try @network.session.current(~s, ~i, ~s/lanes[~i]/serve)
+			&try icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 128
 			%request = @slice.from<&const i8>(&addr(~s/lanes[~i]/reply[0]), ~s/lanes[~i]/serve/size)
 			%q = &try(success) @blocks.query(%request)
 			~path: [16 x i64]
@@ -206,7 +284,8 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 		; Issue the operation exactly once.
 		&if icmp eq i64 ~t/channel/handle, 0 {
 			%handle = &try(success) @link.control(~ep, &NetOp::Open, %parent, 0)
-			~t/channel = @channel.start(%handle, true, 128)
+			%kind = select i1 &(icmp eq i64 ~t/requestSize, 98), i8 129, i8 128
+			~t/channel = @channel.start(%handle, true, %kind)
 			~out/progress = true
 			&ret true
 		}
@@ -214,7 +293,7 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 		&if %e = @link.stream(~ep, ~t/channel/handle) {
 			; No bytes may be sent before the provider grants credit.
 			&if icmp eq i64 %e/status, &NetStatus::Pending { &ret true }
-			~t/stream = &try(success) @stream.start(false, 128)
+			~t/stream = &try(success) @stream.start(false, ~t/channel/kind)
 			%query = @slice.from<&const i8>(&addr(~t/request[0]), ~t/requestSize)
 			~out/progress = true
 			&ret @network.exchange.stage(~t, ~buffer, %query)
@@ -228,8 +307,12 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 		%request = @slice.from<&const i8>(&addr(~t/request[0]), ~t/requestSize)
 		; Reuse the token and the checked body across bounded deferrals.
 		&if icmp eq i64 ~t/token, 0 {
-			; Responses must match the exact retained outgoing query.
-			&if ~t/channel/opener {
+			; State replies require the caller's independent target at apply.
+			&if icmp eq i8 ~t/channel/kind, 129 {
+				; Reject malformed requests before asking for a snapshot.
+				&if !~t/channel/opener { &try(success) @ce129.query(%body) }
+			; Block responses must match the retained outgoing query.
+			} &else &if ~t/channel/opener {
 				&try @network.session.checked(%request, %body)
 			; Only well-formed queries reach the serving application.
 			} &else {
@@ -241,7 +324,7 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 			~out/progress = true
 		}
 		~out/token = ~t/token
-		~out/kind = 128
+		~out/kind = ~t/channel/kind
 		~out/response = ~t/channel/opener
 		~out/request = %request
 		~out/body = %body
@@ -279,7 +362,8 @@ define private i1 @network.session.work(&ref %NetworkTransfer ~t, &ref %NetworkB
 define private i1 @network.session.decision(&ref %NetworkTransfer ~t, %NetworkDecision %decision) {
 	; A deferred event stays in delivery with the same absolute deadline.
 	&if icmp eq i8 %decision, &NetworkDecision::Defer { &ret true }
-	&try or i1 ~t/channel/opener, &(icmp eq i8 %decision, &NetworkDecision::Reject)
+	%block = and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 128)
+	&try or i1 %block, &(icmp eq i8 %decision, &NetworkDecision::Reject)
 	~t/token = 0
 	~t/phase = &NetworkPhase::Done
 	&ret true
@@ -411,7 +495,7 @@ define private i1 @network.session.candidate(&ref %NetworkLane ~lane, &ref %Endp
 		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
 		&try icmp eq i8 %step, &ChannelStep::Kind
 		; Hand a supported common exchange to its separate bounded reader.
-		&if icmp eq i8 ~lane/candidate/kind, 128 {
+		&if or i1 &(icmp eq i8 ~lane/candidate/kind, 128), &(icmp eq i8 ~lane/candidate/kind, 129) {
 			&try @network.exchange.accept(~lane/serve, ~lane/candidate, %now)
 			~lane/candidate = zeroinitializer
 			~lane/opened = false

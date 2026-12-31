@@ -6,22 +6,31 @@
 &import <rx-network:transport> { %Endpoint, %NetCommand, &NetOp::Sent, @transport.call,
 	&NetStatus::Pending, &NetStatus::Acknowledged }
 &import <rx-network:channel> { %Channel, @channel.stage, &ChannelStep::Size, &ChannelStep::Message, &ChannelStep::Pending, &ChannelStep::Fin }
-&import <rx-network:framing> { %FrameLimit }
+&import <rx-network:framing> { %FrameLimit, @frame.write }
 &import <rx-network:io> { @channel.receive, @channel.send, @channel.finish }
 &import <rx-network:streams> { %Stream, @stream.start, @stream.message, @stream.fin }
 
 %NetworkPhase = &enum i8 { Idle, Opening, Send, Finish, Receive, Deliver, Acknowledge, Done }
 %NetworkTransfer = &struct {
 	channel: %Channel, stream: %Stream, phase: %NetworkPhase, limit: %FrameLimit,
-	expires: i64, size: i64, token: i64, request: [37 x i8], requestSize: i64
+	expires: i64, size: i64, token: i64, request: [98 x i8], requestSize: i64,
+	proof: [31812 x i8], proofSize: i64, follow: i64
 }
 %NetworkBuffer = &alias [262149 x i8]
 
-; A one-message turn cannot accept a second prefix before FIN.
+; Bound both CE 129 frames independently, including an empty proof.
 define private void @network.exchange.receive(&ref %NetworkTransfer ~t) {
-	~t/limit/maximum = select i1 ~t/channel/opener, i64 262144, i64 37
+	%state = icmp eq i8 ~t/channel/kind, 129
+	%query = select i1 %state, i64 98, i64 37
+	~t/limit/maximum = select i1 ~t/channel/opener, i64 262144, i64 %query
 	~t/limit/messages = 1
 	~t/limit/bytes = add i64 ~t/limit/maximum, 4
+	; A response starts with the smaller witness before the pair data.
+	&if and i1 %state, ~t/channel/opener {
+		~t/limit/maximum = 31808
+		~t/limit/messages = 2
+		~t/limit/bytes = 293960
+	}
 	~t/phase = &NetworkPhase::Receive
 	&ret
 }
@@ -31,7 +40,7 @@ define i1 @network.exchange.accept(&ref %NetworkTransfer ~t, %Channel %channel, 
 	&try icmp eq i8 ~t/phase, &NetworkPhase::Idle
 	&try !%channel/opener
 	&try %channel/known
-	&try icmp eq i8 %channel/kind, 128
+	&try or i1 &(icmp eq i8 %channel/kind, 128), &(icmp eq i8 %channel/kind, 129)
 	~t/stream = &try(success) @stream.start(false, %channel/kind)
 	~t/channel = %channel
 	~t/expires = add i64 %now, 5000
@@ -43,7 +52,7 @@ define i1 @network.exchange.accept(&ref %NetworkTransfer ~t, %Channel %channel, 
 ; accepted snapshot synchronously and never retains a pointer to it.
 define i1 @network.exchange.stage(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, %Bytes %body) {
 	~limit: %FrameLimit
-	~limit/maximum = select i1 ~t/channel/opener, i64 37, i64 262144
+	~limit/maximum = select i1 ~t/channel/opener, i64 ~t/requestSize, i64 262144
 	~limit/messages = 1
 	~limit/bytes = add i64 ~limit/maximum, 4
 	%wire = @slice.from(&addr(~buffer[0]), 262149)
@@ -52,21 +61,49 @@ define i1 @network.exchange.stage(&ref %NetworkTransfer ~t, &ref %NetworkBuffer 
 	&ret true
 }
 
+; Copy the two frames before releasing the posterior view. Stage the proof
+; last so a failed framing attempt never publishes an incomplete response.
+define i1 @network.exchange.page(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, %Bytes %proof, %Bytes %pairs) {
+	&try !~t/channel/opener
+	&try icmp eq i8 ~t/channel/kind, 129
+	~limit: %FrameLimit
+	~limit/maximum = 262144
+	~limit/messages = 2
+	~limit/bytes = 293960
+	%wire = &try(success) @frame.write(129, false, %pairs, ~limit, @slice.from(&addr(~buffer[0]), 262149))
+	~limit/maximum = 31808
+	&try @channel.stage(~t/channel, %proof, ~limit, @slice.from(&addr(~t/proof[0]), 31812))
+	~t/follow = %wire/len
+	~t/phase = &NetworkPhase::Send
+	&ret true
+}
+
 ; Preserve the entire completed receive buffer until the clean peer FIN.
 define private i1 @network.exchange.input(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, &ref %Endpoint ~ep) {
-	%dst = @slice.from(&addr(~buffer[0]), 262144)
-	%step = &try(success) @channel.receive(~ep, ~t/channel, ~t/limit, %dst)
+	%proof = and i1 ~t/channel/opener, &(icmp eq i64 ~t/stream/replies, 2)
+	~dst = @slice.from(&addr(~buffer[0]), 262144)
+	; Keep partial proof bytes disjoint from the subsequent pairs.
+	&if %proof { ~dst = @slice.from(&addr(~t/proof[0]), 31808) }
+	%step = &try(success) @channel.receive(~ep, ~t/channel, ~t/limit, ~dst)
 	; A partial frame remains private to this exchange.
 	&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
 	; Charge and retain the accepted body length through completion.
 	&if icmp eq i8 %step, &ChannelStep::Size {
+		; Retain the witness length separately across the second prefix.
+		&if %proof {
+			~t/proofSize = ~t/channel/input/size
+			&ret true
+		}
 		~t/size = ~t/channel/input/size
 		&ret true
 	}
 	%request = xor i1 ~t/channel/opener, true
 	; A complete message alone does not permit delivery.
 	&if icmp eq i8 %step, &ChannelStep::Message {
-		&ret @stream.message(~t/stream, %request, 0)
+		&try @stream.message(~t/stream, %request, 0)
+		; Only a complete witness unlocks the larger frame.
+		&if %proof { ~t/limit/maximum = 262144 }
+		&ret true
 	}
 	&try icmp eq i8 %step, &ChannelStep::Fin
 	&try @stream.fin(~t/stream, %request)
@@ -79,12 +116,21 @@ define i1 @network.exchange.poll(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~
 	&try icmp ult i64 %now, ~t/expires
 	; Handle every accepted byte once, even under send backpressure.
 	&if icmp eq i8 ~t/phase, &NetworkPhase::Send {
-		%wire = @slice.from<&const i8>(&addr(~buffer[0]), 262149)
-		%step = &try(success) @channel.send(~ep, ~t/channel, %wire)
+		~wire = @slice.from<&const i8>(&addr(~buffer[0]), 262149)
+		; A pending second frame means the proof is still being sent.
+		&if icmp ne i64 ~t/follow, 0 { ~wire = @slice.from<&const i8>(&addr(~t/proof[0]), 31812) }
+		%step = &try(success) @channel.send(~ep, ~t/channel, ~wire)
 		; Retain the unaccepted suffix on this handle.
 		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
 		&try icmp eq i8 %step, &ChannelStep::Message
 		&try @stream.message(~t/stream, ~t/channel/opener, 0)
+		; Send the pair frame on its own turn, including its empty prefix.
+		&if icmp ne i64 ~t/follow, 0 {
+			~t/channel/length = ~t/follow
+			~t/channel/offset = 0
+			~t/follow = 0
+			&ret true
+		}
 		~t/phase = &NetworkPhase::Finish
 		&ret true
 	}
@@ -99,7 +145,7 @@ define i1 @network.exchange.poll(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~
 		} &else { ~t/phase = &NetworkPhase::Acknowledge }
 		&ret true
 	}
-	; Data cannot be used until the peer finishes exactly one message.
+	; Data cannot be used until the peer finishes the required messages.
 	&if icmp eq i8 ~t/phase, &NetworkPhase::Receive {
 		&ret @network.exchange.input(~t, ~buffer, ~ep)
 	}
