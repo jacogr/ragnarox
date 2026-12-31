@@ -62,6 +62,10 @@ def exercise(lib, directory, level):
         require(source.read_bytes() == original, "SQLite input changed")
         with opened(lib, True, False, db, identity, [], times, space=space) as run:
             scratch = c.create_string_buffer(max(map(len, rows.values())))
+            meta = rows[b"M"]
+            # The same handle must recover immediately from a one-byte-short read.
+            for size, expected in ((len(meta), True), (len(meta) - 1, False), (len(meta), True)):
+                require(lib.rx_exact(run, b"M", 1, meta, size, scratch) == expected, "metadata retry")
             # Include signing, evidence and custody bytes without inferring their semantics.
             for key, value in rows.items():
                 require(lib.rx_exact(run, key, len(key), value, len(value), scratch), "row mismatch")
