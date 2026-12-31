@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-finality:support> { %VoteWeight, %Participation, @finality.support }
+&import <rx-finality:round> { @round.evaluate, @round.past }
+
+&test "round estimates require observed precommits and exclude every possible child" {
+	; Entries 2 and 3 both extend entry 1.
+	~entries: [4 x %ChainEntry] = zeroinitializer
+	~entries[2]/parent = 1
+	~entries[3]/parent = 1
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 4
+	~chain/entries = @slice.from(&addr(~entries[0]), 4)
+	~p: %Participation = zeroinitializer
+	~p/positions = 6
+	~p/enabled = 6
+	~votes: [4 x %VoteWeight] = zeroinitializer
+	~commits: [4 x %VoteWeight] = zeroinitializer
+	%v = @slice.from(&addr(~votes[0]), 4)
+	%c = @slice.from(&addr(~commits[0]), 4)
+	~votes[1]/direct = 1
+	~votes[2]/direct = 4
+	%g = &try @finality.support(~chain, ~p, %v)
+	~commits[1]/direct = 4
+	%few = &try @finality.support(~chain, ~p, %c)
+	%pending = &try @round.evaluate(~chain, %g, %few)
+	&try icmp eq i64 %pending/estimate, 1
+	&try icmp eq i64 %pending/candidate, -1
+	&try !%pending/completable
+	; Two direct votes at the GHOST still permit child 2 to reach five.
+	~commits[1]/direct = 2
+	~commits[2]/direct = 3
+	%open = &try @finality.support(~chain, ~p, %c)
+	%child = &try @round.evaluate(~chain, %g, %open)
+	&try icmp eq i64 %child/candidate, 1
+	&try !%child/completable
+	; A final vote elsewhere makes a quorum for either child impossible.
+	~commits[3]/direct = 1
+	%closed = &try @finality.support(~chain, ~p, %c)
+	%complete = &try @round.evaluate(~chain, %g, %closed)
+	&try %complete/completable
+	&try icmp eq i64 %complete/estimate, 1
+	; Deeper precommits alone cannot extend the prevote GHOST.
+	~commits[1]/direct = 0
+	~commits[2]/direct = 5
+	%deep = &try @finality.support(~chain, ~p, %c)
+	%before = &try @round.evaluate(~chain, %g, %deep)
+	&try icmp eq i64 %before/candidate, 1
+	&try !%before/completable
+	~votes[2]/direct = 5
+	%late = &try @finality.support(~chain, ~p, %v)
+	%after = &try @round.evaluate(~chain, %late, %deep)
+	&try icmp eq i64 %after/candidate, 2
+	&try %after/completable
+	; Divergent phase GHOSTs share only their parent as a local candidate.
+	~commits[2]/direct = 1
+	~commits[3]/direct = 5
+	%other = &try @finality.support(~chain, ~p, %c)
+	%split = &try @round.evaluate(~chain, %late, %other)
+	&try icmp eq i64 %split/candidate, 1
+	&try icmp eq i64 %split/estimate, 1
+	&try %split/completable
+	; Import invalidates both prior views.
+	~chain/count = 3
+	&try(none) @round.evaluate(~chain, %late, %other)
+}
+
+&test "commit application waits for the corresponding precommit step" {
+	&try !@round.past(6, true, 7)
+	&try !@round.past(7, false, 7)
+	&try @round.past(7, true, 7)
+	&try @round.past(8, false, 7)
+	&try !@round.past(8, true, 0)
+}

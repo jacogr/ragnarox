@@ -2,17 +2,21 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Feed independent compact proofs into a four-block structural fork.
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-types:config> { @config.tiny, @config.full }
 &import <rx-types:keys> { %Ed25519Key }
 &import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept }
-&import <rx-finality:vote> { %SignedVote }
+&import <rx-finality:vote> { %SignedVote, @finality.decode }
 &import <rx-finality:proof> { %ProofContext, %ProofSpace, %FinalityProof, @proof.commit, @proof.catchup, @proof.encode }
+
+&import <rx-finality:support> { %VoteWeight }
+&import <rx-finality:tally> { %VotePair }
+&import <rx-finality:round> { %RoundMessages, %RoundSpace, @round.observe, @round.catchup, @round.commit }
 
 ; Return zero only for an actual decoder refusal. Setup or re-encoding
 ; failure must never satisfy an expected rejection.
-define i64 @rx_proof(i64 %n, i64 %base, i64 %boundary, i1 %catchup, ptr(&const %Bytes) %fields) {
+define i64 @rx_proof(i64 %n, i64 %base, i64 %boundary, i1 %catchup, i64 %cursor, i64 %finalized, i1 %flag, ptr(&const %Bytes) %fields) {
 	~cfg = @config.tiny()
 	; Both test populations use all configured positions.
 	&if icmp eq i64 %n, 1023 { ~cfg = @config.full() }
@@ -68,6 +72,17 @@ define i64 @rx_proof(i64 %n, i64 %base, i64 %boundary, i1 %catchup, ptr(&const %
 	~space/precommits = @slice.from(&addr(~precommits[0]), 1363)
 	~space/scratch = @slice.from(&addr(~scratch[0]), 385)
 	%wire = %fields[10]
+	; A nonzero cursor asks for adoption or replay of signed evidence.
+	&if icmp ne i64 %cursor, 0 {
+		~chain/finalized = %finalized
+		; For a standalone commit the flag records the local precommit step.
+		&if !%catchup {
+			; The fixture uses nonzero indices for every strict advance.
+			&if %advance = @round.commit(~chain, ~context, %cursor, %flag, %wire, ~space) { &ret %advance }
+			&ret 0
+		}
+		&ret @fixture.round(~chain, ~context, %cursor, %wire, ~space, %flag, %fields[11])
+	}
 	~proof: %FinalityProof
 	; Use the requested domain even if the frame advertises another.
 	&if %catchup {
@@ -90,4 +105,146 @@ define i64 @rx_proof(i64 %n, i64 %base, i64 %boundary, i1 %catchup, ptr(&const %
 		&if @str.equal(%wire, %encoded) { &ret ~proof/support }
 	}
 	&ret -1
+}
+
+; Reverse the encounter order without altering signed fields.
+define private void @fixture.reverse(%Slice(%SignedVote) %items) {
+	~i: i64 = 0
+	; Swap each symmetric pair once.
+	&while icmp ult i64 ~i, &(udiv i64 %items/len, 2) {
+		%j = sub i64 %items/len, &(add i64 ~i, 1)
+		~saved = %items/data[~i]
+		%items/data[~i] = %items/data[%j]
+		%items/data[%j] = ~saved
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; Compare the verified cursor jump with local replay in reverse order.
+define private i64 @fixture.round(&const %Chain ~chain, %ProofContext %context, i64 %cursor,
+		%Bytes %wire, %ProofSpace %space, i1 %flag, %Bytes %retained) {
+	~a: [1023 x %VotePair]
+	~b: [1023 x %VotePair]
+	~v: [4 x %VoteWeight]
+	~c: [4 x %VoteWeight]
+	~work: %RoundSpace
+	~work/votes/voters = @slice.from(&addr(~a[0]), 1023)
+	~work/commits/voters = @slice.from(&addr(~b[0]), 1023)
+	~work/votes/weights = @slice.from(&addr(~v[0]), 4)
+	~work/commits/weights = @slice.from(&addr(~c[0]), 4)
+	~work/votes/scratch = %space/scratch
+	~work/commits/scratch = %space/scratch
+	; Rebuild local evidence after discarding all previous work buffers.
+	&if and i1 %flag, &(icmp eq i64 %retained/len, 0) {
+		; Require independent phase authentication before reordering.
+		&if %p = @proof.catchup(~chain, %context, %wire, %space) {
+			@fixture.reverse(%p/prevotes)
+			@fixture.reverse(%p/precommits)
+			; The two retained pairs must refer back to the reordered input.
+			&if %e = @round.observe(~chain, %context, %p/round, %p/prevotes, %p/precommits, ~work) {
+				; The fixture has a precommit pair for position zero.
+				&if icmp eq i64 %e/commits/voters/data[0]/second, -1 { &ret -1 }
+				; The prevote pair is at position zero or one.
+				&if icmp eq i64 %e/votes/voters/data[0]/second, -1 {
+					; A separate offender proves a fault budget violation.
+					&if icmp eq i64 %e/votes/voters/data[1]/second, -1 { &ret -1 }
+				}
+				; Unsafe rounds must suppress all usable decisions.
+				&if %e/view/unsafe {
+					; No candidate can survive the halt.
+					&if icmp ne i64 %e/view/candidate, -1 { &ret -1 }
+					&ret %e/offenders
+				}
+				&ret add i64 10, %e/offenders
+			}
+		}
+		&ret -1
+	}
+	~local: %RoundMessages = zeroinitializer
+	~single: %SignedVote = zeroinitializer
+	~hash: [32 x i8]
+	~earlier: [7 x %SignedVote]
+	~later: [7 x %SignedVote]
+	; Supply a separately authenticated local observation from the same round.
+	&if icmp ne i64 %retained/len, 0 {
+		; Retain just one independently signed message in the singleton cases.
+		&if %item = @finality.decode(~chain/config, %context/set, %retained, ~hash) {
+			~single = %item
+			; The fixture covers potential-only votes in each phase.
+			&if icmp eq i8 ~single/vote/phase, 1 {
+				~local/votes = @slice.from(&addr(~single), 1)
+			; Precommits use the other list.
+			} &else {
+				~local/commits = @slice.from(&addr(~single), 1)
+			}
+		; Decode the full alternate fixture for cross-phase tests.
+		} &else {
+			~other: %ProofSpace
+			~other/prevotes = @slice.from(&addr(~earlier[0]), 7)
+			~other/precommits = @slice.from(&addr(~later[0]), 7)
+			~other/scratch = %space/scratch
+			; The local fixture has a signed prevote on a sibling branch.
+			&if %prior = @proof.catchup(~chain, %context, %retained, ~other) {
+				~local/votes = %prior/prevotes
+				~local/commits = %prior/precommits
+			; Setup errors must never satisfy a rejection expectation.
+			} &else { &ret -1 }
+		}
+	}
+	; Rebuild with the alternate first, before the packet's canonical votes.
+	&if %flag {
+		; This mode requires a successfully decoded singleton.
+		&if icmp eq i64 ~single/vote/round, 0 { &ret -1 }
+		; Use a separately verified list to populate the four or six voters.
+		&if %packet = @proof.catchup(~chain, %context, %wire, %space) {
+			~items = %packet/prevotes
+			; The selected phase determines which list to replace.
+			&if icmp eq i8 ~single/vote/phase, 2 { ~items = %packet/precommits }
+			; With five voters omit one to test four plus the alternate.
+			~count: i64 = 4
+			; With six voters the last one supplies the second statement.
+			&if icmp eq i64 ~items/len, 6 { ~count = 6 }
+			~earlier[0] = ~single
+			~k: i64 = 0
+			; Preserve every canonical signature unmodified.
+			&while icmp ult i64 ~k, ~count {
+				~earlier[&(add i64 ~k, 1)] = ~items/data[~k]
+				~k = add i64 ~k, 1
+			}
+			~local/votes = %packet/prevotes
+			~local/commits = %packet/precommits
+			%joined = @slice.from(&addr(~earlier[0]), &(add i64 ~count, 1))
+			; Only one phase contains the alternate root.
+			&if icmp eq i8 ~single/vote/phase, 1 {
+				~local/votes = %joined
+			; Test precommit support independently.
+			} &else { ~local/commits = %joined }
+			; Distinguish unresolved evidence from an authenticated pair.
+			&if %seen = @round.observe(~chain, %context, %packet/round, ~local/votes, ~local/commits, ~work) {
+				~phase = %seen/votes
+				; Read the corresponding direct phase result.
+				&if icmp eq i8 ~single/vote/phase, 2 { ~phase = %seen/commits }
+				; Only a pair permits the sixth position to count.
+				&if icmp eq i64 ~count, 6 {
+					; Require first and second in their actual delivery order.
+					&if icmp ne i64 ~phase/voters/data[5]/first, 0 { &ret -1 }
+					; The last canonical signer conflicts with the first statement.
+					&if icmp ne i64 ~phase/voters/data[5]/second, 6 { &ret -1 }
+					&ret %seen/offenders
+				}
+				; With four canonical positions there is no candidate.
+				&if icmp ne i64 %seen/view/candidate, -1 { &ret -1 }
+				; Preserve the singleton as unresolved.
+				&if icmp ne i64 ~phase/counts/unresolved, 1 { &ret -1 }
+				&ret ~phase/result/weights/data[2]/support
+			}
+		}
+		&ret -1
+	}
+	; Return the exact next cursor only on adoption.
+	&if %result = @round.catchup(~chain, %context, %cursor, %wire, ~local, %space, ~work) {
+		&ret %result/next
+	}
+	&ret 0
 }
