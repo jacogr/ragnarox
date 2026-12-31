@@ -48,3 +48,20 @@ with its complete proof. Zero pairs have no exception. The receiver
 still enforces independent hard limits on frames, bytes and row slots
 before accepting data. A proof contains at most 497 nodes because two
 paths of 248 branches and a leaf share the root.
+
+## Serving a pinned view
+
+`@ce129.serve` uses the ordered [storage view](../storage/view.xlls)
+and its [boundary paths](../storage/path.xlls). Keep the view and all
+backing rows and values pinned until the function returns. Supply
+disjoint writable node and pair buffers, bounded by local policy.
+The returned bodies borrow these output buffers independently of the
+view. Discard both buffers on failure and refuse or reset the stream.
+
+The producer scans the requested range in order. It tries the longest
+prefix fitting the body and start path, then at most one conservative
+fallback that reserves room for the second path. The first matching
+pair always gets a complete proof attempt. A later key can have a
+shorter proof, so this bounded strategy can return fewer pairs than an
+exhaustive search. A local cap too small for the first pair and proof
+causes refusal. It never converts an oversized match into an empty page.
