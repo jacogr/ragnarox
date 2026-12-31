@@ -1,0 +1,98 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Both paths share the same logical requests and one handle per family.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.read, @store.finish }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial }
+&import <rx-storage:session> { %JournalSession }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:publication> { @publication.open }
+
+%Run = &struct { native: i1, files: %Files, session: %JournalSession, store: %Store }
+
+; Allocate exact native layouts outside timing.
+define i64 @rx_run_size() {
+	%end = getelementptr %Run, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; Each retained immutable operation occupies one native index slot.
+define i64 @rx_row_size() {
+	%end = getelementptr %JournalRow, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; Open one family under its fixture identity. The same allocation serves
+; staging on the writer and committed log bytes on the reopened reader.
+define i1 @rx_open(ptr(%Run) %run, i1 %native, i1 %create, i32 %parent,
+		ptr(&const i8) %path, i64 %n, ptr(&const %StoreID) %id,
+		ptr(%JournalRow) %rows, i64 %count, ptr(i8) %buffer, i64 %capacity) {
+	%run[0]/native = %native
+	; Use the pinned SQLite implementation on an absolute path.
+	&if !%native {
+		%run[0]/store = &try(success) @sqlite.open(&(@slice.from<&const i8>(%path, %n)))
+		&ret true
+	}
+	~floor: %Tip
+	&try @tip.initial(%id[0], ~floor)
+	; Reopen cannot recreate a missing native store.
+	&if %create { &try @files.create(%parent, &s"db\00", %id[0]) }
+	&try @files.acquire_existing(%parent, &s"db\00", %run[0]/files)
+	%space = @slice.from<i8>(%buffer, %capacity)
+	%index = @slice.from(%rows, %count)
+	~ok: i1
+	; The fresh writer has no committed bytes to recover.
+	&if %create {
+		~ok = @publication.open(%run[0]/files, %id[0], ~floor, zeroinitializer, %index,
+			%space, %run[0]/session, %run[0]/store)
+	; The reader uses all supplied space for committed bytes.
+	} &else {
+		~ok = @publication.open(%run[0]/files, %id[0], ~floor, %space, %index,
+			zeroinitializer, %run[0]/session, %run[0]/store)
+	}
+	; Never leak the lock after a failed open.
+	&if !~ok { @files.close(%run[0]/files) }
+	&ret ~ok
+}
+
+; Store the exact signed block and full posterior in separate immutable rows.
+define i1 @rx_commit(ptr(%Run) %run, ptr(&const i8) %keys, ptr(&const i8) %block, i64 %n,
+		ptr(&const i8) %state, i64 %m) {
+	~db: %Store = %run[0]/store
+	&try @store.begin(~db, true)
+	%a = @slice.from<&const i8>(%keys, 9)
+	%b = @slice.from<&const i8>(&addr(%keys[9]), 9)
+	~ok: i1 = @store.write(~db, %a, &(@slice.from<&const i8>(%block, %n)), false)
+	; A failed block insert rolls back both rows.
+	&if ~ok { ~ok = @store.write(~db, %b, &(@slice.from<&const i8>(%state, %m)), false) }
+	&ret @store.finish(~db, ~ok)
+}
+
+; Require the exact requested length, including embedded zero bytes.
+define private i1 @fetch(&const %Store ~store, ptr(&const i8) %key, ptr(i8) %dst, i64 %n) {
+	%k = @slice.from<&const i8>(%key, 9)
+	%row = &try(success) @store.read(~store, %k, &(@slice.from<i8>(%dst, %n)))
+	&try %row/found
+	&ret icmp eq i64 %row/value/len, %n
+}
+
+; Both row copies are inside the same read transaction.
+define i1 @rx_fetch(ptr(%Run) %run, ptr(&const i8) %keys, ptr(i8) %block, i64 %n,
+		ptr(i8) %state, i64 %m) {
+	~db: %Store = %run[0]/store
+	&try @store.begin(~db, false)
+	~ok: i1 = @fetch(~db, %keys, %block, %n)
+	; Do not trust a posterior with a missing signed block.
+	&if ~ok { ~ok = @fetch(~db, &addr(%keys[9]), %state, %m) }
+	&ret @store.finish(~db, ~ok)
+}
+
+; Drop the writer or reader after the last operation of its phase.
+define i1 @rx_close(ptr(%Run) %run) {
+	; The lock remains held until this call.
+	&if %run[0]/native { &ret @files.close(%run[0]/files) }
+	&ret @sqlite.close(%run[0]/store)
+}
