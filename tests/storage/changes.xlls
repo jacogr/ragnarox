@@ -1,0 +1,153 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.at, @view.release }
+&import <rx-storage:changes> { %Change, @changes.apply }
+
+&test "siblings independently retain, replace, insert and delete rows" {
+	~base: [4 x %Entry] = zeroinitializer
+	~base[1]/key[30] = 2
+	~base[1]/value = &s"old"
+	~base[2]/key[30] = 4
+	~base[3]/key[30] = 6
+	~base[3]/value = &s"tail"
+	~scratch: [4 x i64]
+	%order = @slice.from(&addr(~scratch[0]), 4)
+	%entries = @slice.from<&const %Entry>(&addr(~base[0]), 4)
+	~hash: %Identity = zeroinitializer
+	~root: %Identity
+	&try @trie.root(%entries, %order, ~root)
+	~parent: %View
+	&try @view.open(~hash, ~root, %entries, %order, ~parent)
+
+	~edits: [3 x %Change] = zeroinitializer
+	~edits[0]/row/key[30] = 1
+	~edits[0]/row/value = &s"insert"
+	~edits[1]/row/key[30] = 2
+	~edits[2]/row/key[30] = 4
+	~edits[2]/remove = true
+	%changes = @slice.from<&const %Change>(&addr(~edits[0]), 3)
+	~expected: [4 x %Entry] = zeroinitializer
+	~expected[1] = ~edits[0]/row
+	~expected[2]/key[30] = 2
+	~expected[3] = ~base[3]
+	~next: %Identity
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~expected[0]), 4)), %order, ~next)
+	~a: [4 x %Entry]
+	~b: [4 x %Entry]
+	%left = @slice.from(&addr(~a[0]), 4)
+	%right = @slice.from(&addr(~b[0]), 4)
+	~child: %View
+	~sibling: %View
+	~hash[0] = 1
+	&try @changes.apply(~parent, %changes, ~hash, ~next, %left, %order, ~child)
+	~hash[0] = 2
+	&try @changes.apply(~parent, zeroinitializer, ~hash, ~root, %right, %order, ~sibling)
+	&try icmp eq i8 ~child/hash[0], 1
+	&try icmp eq i8 ~sibling/hash[0], 2
+	%old = &try(success) @view.at(~parent, 1)
+	%retained = &try(success) @view.at(~sibling, 1)
+	%replacement = &try(success) @view.at(~child, 2)
+	&try @str.equal(%old/value, &s"old")
+	&try @str.equal(%retained/value, &s"old")
+	&try icmp eq i64 %replacement/value/len, 0
+	@view.release(~sibling)
+	@view.release(~child)
+	@view.release(~parent)
+}
+
+&test "failed changes preserve the destination and reject expired parents" {
+	~hash: %Identity = zeroinitializer
+	~parent: %View
+	~child: %View = zeroinitializer
+	&try @view.open(~hash, ~hash, zeroinitializer, zeroinitializer, ~parent)
+	~edits: [2 x %Change] = zeroinitializer
+	%both = @slice.from<&const %Change>(&addr(~edits[0]), 2)
+	%one = @slice.from<&const %Change>(&addr(~edits[0]), 1)
+	~rows: [2 x %Entry]
+	~scratch: [2 x i64]
+	%out = @slice.from(&addr(~rows[0]), 2)
+	%order = @slice.from(&addr(~scratch[0]), 2)
+	~edits[0]/remove = true
+	&try !@changes.apply(~parent, %one, ~hash, ~hash, %out, %order, ~child)
+	~edits[0]/remove = false
+	&try !@changes.apply(~parent, %both, ~hash, ~hash, %out, %order, ~child)
+	&try !@changes.apply(~parent, %one, ~hash, ~hash, %out, %order, ~child)
+	~root: %Identity
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~edits[0]/row), 1)), %order, ~root)
+	&try !@changes.apply(~parent, %one, ~hash, ~root, zeroinitializer, %order, ~child)
+	@view.release(~parent)
+	&try !@changes.apply(~parent, %one, ~hash, ~root, %out, %order, ~child)
+	&try !~child/live
+}
+
+&test "a batch of tiny puts and deletes restores the empty commitment" {
+	~puts: [64 x %Change] = zeroinitializer
+	~deletes: [64 x %Change] = zeroinitializer
+	~expected: [64 x %Entry] = zeroinitializer
+	~rows: [64 x %Entry]
+	~scratch: [64 x i64]
+	~i: i64 = 0
+	; Exercise the final key byte while sharing the first 240 bits.
+	&while icmp ult i64 ~i, 64 {
+		~expected[~i]/key[30] = trunc i64 ~i to i8
+		~expected[~i]/value = &s"x"
+		~puts[~i]/row = ~expected[~i]
+		~deletes[~i]/row/key = ~expected[~i]/key
+		~deletes[~i]/remove = true
+		~i = add i64 ~i, 1
+	}
+	%order = @slice.from(&addr(~scratch[0]), 64)
+	%out = @slice.from(&addr(~rows[0]), 64)
+	%add = @slice.from<&const %Change>(&addr(~puts[0]), 64)
+	%remove = @slice.from<&const %Change>(&addr(~deletes[0]), 64)
+	~zero: %Identity = zeroinitializer
+	~hash: %Identity = zeroinitializer
+	~root: %Identity
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~expected[0]), 64)), %order, ~root)
+	~parent: %View
+	~child: %View
+	~empty: %View
+	&try @view.open(~zero, ~zero, zeroinitializer, zeroinitializer, ~parent)
+	~hash[0] = 1
+	&try @changes.apply(~parent, %add, ~hash, ~root, %out, %order, ~child)
+	~hash[0] = 2
+	~deletes[63]/row/value = &s"invalid"
+	&try !@changes.apply(~child, %remove, ~hash, ~zero, zeroinitializer, zeroinitializer, ~empty)
+	~deletes[63]/row/value = zeroinitializer
+	&try @changes.apply(~child, %remove, ~hash, ~zero, zeroinitializer, zeroinitializer, ~empty)
+	&try(none) @view.at(~empty, 0)
+	@view.release(~empty)
+	@view.release(~child)
+	@view.release(~parent)
+}
+
+&test "a matching root cannot excuse conflicting delete and put edits" {
+	~row: %Entry = zeroinitializer
+	~row/value = &s"retained"
+	~index: i64
+	%order = @slice.from(&addr(~index), 1)
+	%entries = @slice.from<&const %Entry>(&addr(~row), 1)
+	~hash: %Identity = zeroinitializer
+	~root: %Identity
+	&try @trie.root(%entries, %order, ~root)
+	~parent: %View
+	&try @view.open(~hash, ~root, %entries, %order, ~parent)
+	~edits: [2 x %Change] = zeroinitializer
+	~edits[0]/remove = true
+	~edits[1]/row = ~row
+	%both = @slice.from<&const %Change>(&addr(~edits[0]), 2)
+	~result: %Entry
+	%out = @slice.from(&addr(~result), 1)
+	~child: %View = zeroinitializer
+	~hash[0] = 1
+	&try !@changes.apply(~parent, %both, ~hash, ~root, %out, %order, ~child)
+	&try !~child/live
+	%unchanged = &try(success) @view.at(~parent, 0)
+	&try @str.equal(%unchanged/value, &s"retained")
+	@view.release(~parent)
+}

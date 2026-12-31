@@ -1,0 +1,69 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Reference merge for immutable forks. The caller validates ancestry and
+; binds parent and child to their accepted signed targets.
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View, @view.less, @view.open }
+
+%Change = &struct { row: %Entry, remove: i1 }
+
+; Apply sorted unique edits. A put inserts or replaces, including empty
+; bytes. Deletion requires a present key and a zero-length payload.
+; Keep rows, order and child disjoint from each other and all inputs.
+; On failure discard scratch. Child is untouched. On success pin rows and
+; all referenced parent and put value storage until child release.
+define i1 @changes.apply(&const %View ~parent, %Slice(&const %Change) %edits,
+		&const %Identity ~hash, &const %Identity ~root, %Slice(%Entry) %rows,
+		%Slice(i64) %order, &ref %View ~child) {
+	&try ~parent/live
+	%base = ~parent/entries
+	~i: i64 = 0
+	~j: i64 = 0
+	~n: i64 = 0
+	; Each edit consumes at most one matching parent row.
+	&while icmp ult i64 ~j, %edits/len {
+		; Reject duplicate edits even when their values agree.
+		&if icmp ne i64 ~j, 0 {
+			%prev = sub i64 ~j, 1
+			&try @view.less(%edits/data[%prev]/row/key, %edits/data[~j]/row/key)
+		}
+		~found: i1 = false
+		; Copy untouched rows preceding this edit, stopping at its insertion point.
+		&while icmp ult i64 ~i, %base/len {
+			; The next greater key must remain available to subsequent edits.
+			&if !@view.less(%base/data[~i]/key, %edits/data[~j]/row/key) {
+				~found = xor i1 &(@view.less(%edits/data[~j]/row/key, %base/data[~i]/key)), true
+				&break
+			}
+			&try icmp ult i64 ~n, %rows/len
+			%rows/data[~n] = %base/data[~i]
+			~n = add i64 ~n, 1
+			~i = add i64 ~i, 1
+		}
+		; Consume a replaced or deleted key exactly once.
+		&if ~found { ~i = add i64 ~i, 1 }
+		; A tombstone never contributes a row to the new view.
+		&if %edits/data[~j]/remove {
+			&try ~found
+			&try icmp eq i64 %edits/data[~j]/row/value/len, 0
+		; Both inserts and replacements emit the new row.
+		} &else {
+			&try icmp ult i64 ~n, %rows/len
+			%rows/data[~n] = %edits/data[~j]/row
+			~n = add i64 ~n, 1
+		}
+		~j = add i64 ~j, 1
+	}
+	; Retain the untouched suffix, including the complete map for no edits.
+	&while icmp ult i64 ~i, %base/len {
+		&try icmp ult i64 ~n, %rows/len
+		%rows/data[~n] = %base/data[~i]
+		~i = add i64 ~i, 1
+		~n = add i64 ~n, 1
+	}
+	%entries = @slice.from<&const %Entry>(%rows/data, ~n)
+	&ret @view.open(~hash, ~root, %entries, %order, ~child)
+}
