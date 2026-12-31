@@ -60,3 +60,14 @@ The wrapper checks exact widths before invoking the foreign functions.
 They retain no pointers, return one on success and zero for a missing
 pointer, verification failure or caught panic. The native checks remain
 separate from the default test suite.
+
+## Public test process
+
+Build the example separately with the same Cargo build command plus
+`--example public`. The resulting `build/bls/release/examples/public`
+reads fixed records on stdin. Each request consists of a little-endian
+u16 public test identity (0 through 1022) followed by the 41-byte
+protocol message. Each response contains the 144-byte key, 112-byte
+signature and 112-byte proof of possession in that order. Each identity
+is derived from a public constant and its index. Anyone can reproduce
+all these signatures. Never enroll these identities on a real network.
