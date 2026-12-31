@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity, @trie.identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-storage:group> { %Group, @group.decode }
+&import <rx-storage:pages> { %PageImage, %PageSpace, @pages.build }
+
+&test "empty images need no buffers and expired views fail" {
+	~zero: %Identity = zeroinitializer
+	~view: %View
+	&try @view.open(~zero, ~zero, zeroinitializer, zeroinitializer, ~view)
+	~image: %PageImage
+	&try @pages.build(~view, zeroinitializer, ~image)
+	&try icmp eq i64 ~image/pages/len, 0
+	&try icmp eq i64 ~image/values/len, 0
+	@view.release(~view)
+	&try !@pages.build(~view, zeroinitializer, ~image)
+}
+
+&test "longest shared prefix crosses pages and separates only external values" {
+	~rows: [2 x %Entry] = zeroinitializer
+	~rows[0]/value = &s"0123456789abcdefghijklmnopqrstuv"
+	~rows[1]/key[30] = 1
+	~value: [33 x i8] = zeroinitializer
+	~value[32] = 99
+	~rows[1]/value = @slice.from<&const i8>(&addr(~value[0]), 33)
+	~scratch: [2 x i64]
+	%order = @slice.from(&addr(~scratch[0]), 2)
+	%entries = @slice.from<&const %Entry>(&addr(~rows[0]), 2)
+	~hash: %Identity = zeroinitializer
+	~root: %Identity
+	&try @trie.root(%entries, %order, ~root)
+	~view: %View
+	&try @view.open(~hash, ~root, %entries, %order, ~view)
+	~groups: [64 x %Group]
+	~indices: [64 x i64]
+	~pages: [24576 x i8]
+	~values: [65 x i8]
+	~space: %PageSpace
+	~space/groups = @slice.from(&addr(~groups[0]), 63)
+	~space/order = @slice.from(&addr(~indices[0]), 64)
+	~space/pages = @slice.from(&addr(~pages[0]), 24576)
+	~space/values = @slice.from(&addr(~values[0]), 65)
+	~image: %PageImage = zeroinitializer
+	~image/pages = &s"unchanged"
+	; One group or one ordering index short must not publish an image.
+	&try !@pages.build(~view, ~space, ~image)
+	~space/groups/len = 64
+	~space/order/len = 63
+	&try !@pages.build(~view, ~space, ~image)
+	~space/order/len = 64
+	~space/values/len = 64
+	&try !@pages.build(~view, ~space, ~image)
+	~space/values/len = 65
+	~space/pages/len = 24575
+	&try !@pages.build(~view, ~space, ~image)
+	&try @str.equal(~image/pages, &s"unchanged")
+	~space/pages/len = 24576
+	~pages[4095] = 255
+	~pages[24575] = 255
+	&try @pages.build(~view, ~space, ~image)
+	@view.release(~view)
+	; The two image buffers own every output byte.
+	~value[32] = 0
+	~groups[0] = zeroinitializer
+	&try icmp eq i64 ~image/pages/len, 24576
+	&try icmp eq i64 ~image/values/len, 65
+	&try icmp eq i8 ~image/values/data[30], 1
+	&try icmp eq i8 ~image/values/data[31], 33
+	&try icmp eq i8 ~image/values/data[64], 99
+	&try icmp eq i8 ~image/pages/data[4095], 0
+	&try icmp eq i8 ~image/pages/data[24575], 0
+	~decoded: %Group
+	%first = &try(success) @slice.sub(~image/pages, 0, 320)
+	&try @group.decode(%first, ~decoded)
+	~actual: %Identity
+	@trie.identity(~decoded/nodes[1], ~actual)
+	&try @str.equal(@slice.from<&const i8>(&addr(~actual[0]), 32), @slice.from<&const i8>(&addr(~root[0]), 32))
+	; Five pages hold twelve groups each. Page six ends in two leaf records.
+	%left = &try(success) @slice.sub(~image/pages, 21120, 128)
+	%right = &try(success) @slice.sub(~image/pages, 21248, 128)
+	&try @group.decode(%left, ~decoded)
+	&try icmp eq i8 ~decoded/depth, 248
+	&try icmp eq i8 ~decoded/nodes[1][0], 160
+	&try @group.decode(%right, ~decoded)
+	&try icmp eq i8 ~decoded/prefix[30], 1
+	&try icmp eq i8 ~decoded/nodes[1][0], 192
+}

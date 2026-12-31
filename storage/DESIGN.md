@@ -317,3 +317,25 @@ inside the group. Local validation alone cannot authenticate a subtree.
 Opening a complete version must additionally verify links across groups,
 external values, the expected posterior root and the selected block.
 Neither the header nor four-level grouping is a stable disk format.
+
+## Building an experimental image
+
+[`@pages.build`](pages.xlls) takes a live ordered full view, caller-owned
+scratch and two independent output buffers. Keep all buffers disjoint from
+each other, the view and the output descriptor. Supply one group and one
+64-bit order index per occupied four-level prefix. Insufficient capacity
+fails without replacing the descriptor. Discard scratch and both buffer
+contents on failure.
+
+The builder reconstructs the trie and checks its root against the view.
+It visits groups left first, then stably orders them by depth. Each group
+goes into the current 4,096-byte page if it fits. The remaining bytes of
+each page are zero. The separate value buffer contains only values longer
+than 32 bytes, in ascending key order. Each record consists of its 31-byte
+key, natural length and complete value. Empty state uses no pages or values.
+The image borrows only the two populated buffers. Releasing the view and
+reusing the group and order scratch cannot change it.
+
+This experiment rebuilds all groups. It does not publish to disk. A reader
+must validate the complete image against an independently supplied target
+before trusting lookups.
