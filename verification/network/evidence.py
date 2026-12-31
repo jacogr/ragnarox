@@ -50,8 +50,10 @@ class Local(Endpoint):
         self.session = (U*((lib.rx_local_size()+7)//8))()
         genesis = c.byref(view(genesis_hash))
         name = b"ragnarox-local/1/" + genesis_hash.hex().encode()
-        # Neither an alternative endpoint nor a fallback list may be admitted.
-        for names in (PROTOCOLS[:1], (name, PROTOCOLS[0]), (name[:-1]+b"z",)):
+        # Exercise a different valid genesis as well as a malformed digest.
+        other = name[:-1] + (b"1" if name.endswith(b"0") else b"0")
+        # Reject the standard endpoint, a fallback list and either wrong binding.
+        for names in (PROTOCOLS[:1], (name, PROTOCOLS[0]), (other,), (name[:-1] + b"z",)):
             bad = config(own, peers, names)
             require(not lib.rx_local_bind(self.session, c.byref(self.owner), c.byref(bad), genesis), "wrong ALPN")
             require(not self.owner.value, "leaked endpoint")
