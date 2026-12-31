@@ -498,3 +498,13 @@ The offline probe holds the node directory lock, reopens the existing
 archive, checks its public binding and runs the same node recovery code
 on the reopened native candidate. A different position with the same
 genesis must fail on both sides. The node continues to use SQLite.
+
+Run `python3 -B verification/storage/copyfaults.py --probe
+build/ragnarox build/public-tiny 3` and repeat at level 0. The offline
+probe reuses the publication shims during migration. It interrupts the
+two initial synchronization calls, seven publication operations and
+two readback barriers. Each site exercises a returned error and worker
+exit. Recovery requires generation zero with no rows before rename or
+the complete node archive after rename. The parent compares the original
+SQLite file after every attempt. These process failures do not simulate
+loss of power or filesystem cache contents.

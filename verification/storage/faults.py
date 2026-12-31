@@ -16,10 +16,9 @@ from checkpoint import BUILD
 from payload import verify
 
 
-def instrument(out, level):
+def instrument(out, level, source=Path(__file__).resolve().with_suffix(".xlls"), libraries=()):
     """Redirect one call per named function in a scratch copy of expanded IR."""
     ir = out / "probe.ll"
-    source = Path(__file__).resolve().with_suffix(".xlls")
     subprocess.run([verify.ROOT / "build/xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
     text = ir.read_text()
     # Restrict redirects to the production call sites, leaving shim calls real.
@@ -42,7 +41,7 @@ def instrument(out, level):
     library = out / "faults.so"
     clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
     mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    subprocess.run([clang, mode, "-fPIC", level, ir, "-o", library], check=True)
+    subprocess.run([clang, mode, "-fPIC", level, ir, *libraries, "-o", library], check=True)
     return library
 
 
