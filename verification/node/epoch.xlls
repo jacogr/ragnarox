@@ -1,0 +1,147 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Replay signed fixture blocks independently of the Python STF bridge.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:memory/arena> { %Arena, @arena.destroy }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %Snapshot, %MapSpace, @record.decode }
+&import <rx-storage:derive> { %Derivation, @storage.prior }
+&import <rx-chain:history> { %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-node:validate> { %Validation, @node.inputs, @node.validate }
+&import <rx-node:rosters> { @rosters.start }
+&import <rx-network:manager> { %Manager, @manager.transition }
+&import <rx-network:peers> { %Rosters, @peers.relation }
+
+; The separate fixture pin must never authorize this archive for ordinary RXN1 startup.
+define i1 @rx_epoch(ptr(&const %Bytes) %fields) {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%cfg = @config.tiny()
+	~normalRows: %GenesisRows
+	&try(none) @node.config(%fields[6], ~normalRows)
+	~normal = &try(success) @node.config(%fields[5], ~normalRows)
+	~rows: %GenesisRows
+	~entries: [32 x %Entry]
+	~order: [32 x i64]
+	~map: %MapSpace
+	~map/entries = @slice.from(&addr(~entries[0]), 32)
+	~map/order = @slice.from(&addr(~order[0]), 32)
+	~start: %Start = zeroinitializer
+	~start/block = &try(success) @record.decode(%cfg, %fields[0], @slice.from(&addr(~rows[0]), 32), ~map)
+	~pin: %Bytes = &s"\16\17\48\EF\07\CE\C8\3B\05\DD\71\D3\C6\A3\C5\99\CC\B5\B9\96\6E\7F\05\DA\F5\8F\09\55\DE\F3\2F\7B"
+	&try @str.equal(~start/block/target/hash, ~pin)
+	&try @str.equal(~start/block/wire, ~start/block/target/header)
+	%root = &try(success) @slice.sub(~start/block/wire, 32, 32)
+	&try @str.equal(%root, ~start/block/target/root)
+	~parent: %Snapshot = zeroinitializer
+	~parent/block = ~start/block
+	~input: %Derivation
+	~scratch: %Validation
+	&try @node.inputs(~parent, ~scratch, ~input)
+	%before = &try(success) @storage.prior(~arena, %cfg, ~input/chapters, ~input/extra, 128)
+	&try icmp eq i64 %before/previous/len, 6
+	&try icmp eq i64 %before/active/len, 6
+	&try icmp eq i64 %before/contest/pending/len, 6
+	&try icmp eq i64 %before/staging/len, 6
+	~keys: [6 x %Bytes]
+	~ports: [12 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Listener identities stay fixed even when the next roster changes order.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i] = %before/active/data[~i]/ed/bytes
+		&try @str.equal(~keys[~i], %before/previous/data[~i]/ed/bytes)
+		&try @str.equal(~keys[~i], %before/contest/pending/data[~i]/ed/bytes)
+		~ports[~i] = add i64 ~i, 31000
+		~i = add i64 ~i, 1
+	}
+	~sets: %Rosters
+	~sets[0] = @slice.from<&const %ValidatorKey>(%before/previous/data, 6)
+	~sets[1] = @slice.from<&const %ValidatorKey>(%before/active/data, 6)
+	~sets[2] = @slice.from<&const %ValidatorKey>(%before/contest/pending/data, 6)
+	%correct = &try(success) @peers.relation(%cfg, ~sets, ~keys[0], ~keys[3])
+	&try !%correct/announce
+	~sets[2] = @slice.from<&const %ValidatorKey>(%before/staging/data, 6)
+	%early = &try(success) @peers.relation(%cfg, ~sets, ~keys[0], ~keys[3])
+	&try %early/announce
+	; Characterize the existing C(7) positional check with a positive control.
+	~manager: %Manager = zeroinitializer
+	&try @rosters.start(~manager, ~normal, ~keys, ~ports, 0)
+	&try !~manager/peers[2]/policy/announce
+	~probe: %Manager = zeroinitializer
+	&try !@rosters.start(~probe, ~start, ~keys, ~ports, 0)
+	~history: [3 x %ChainEntry]
+	~chain = &try(success) @chain.start(%cfg, ~start/block/target/header, ~start/block/target/root, @slice.from(&addr(~history[0]), 3))
+	~links: [2 x %Bytes]
+	~work: [2 x %Validation]
+	~i = 0
+	; Both the native validator and chain history must accept the same signed path.
+	&while icmp ult i64 ~i, 2 {
+		%at = sub i64 1, ~i
+		~links[%at] = ~parent/block/target/header
+		~parent/ancestry = @slice.from<&const %Bytes>(&addr(~links[%at]), &(add i64 ~i, 1))
+		%wire = add i64 1, &(mul i64 ~i, 2)
+		%slot = add i32 11, &(trunc i64 ~i to i32)
+		~phase: i64 = 0
+		%b = &try(success) @node.validate(~parent, %fields[%wire], %slot, ~work[~i], ~arena, ~phase)
+		&try icmp eq i32 %b/slot/value, %slot
+		&try @str.equal(%b/target/root, %fields[&(add i64 %wire, 1)])
+		~accepted: %AcceptedBlock
+		~accepted/header = %b/target/header
+		~accepted/root = %b/target/root
+		~accepted/sealer = %b/sealer
+		~accepted/accumulated = %b/accumulated
+		&try(success) @chain.accept(~chain, ~accepted)
+		~parent/block = %b
+		~i = add i64 ~i, 1
+	}
+	&try @node.inputs(~parent, ~scratch, ~input)
+	%after = &try(success) @storage.prior(~arena, %cfg, ~input/chapters, ~input/extra, 128)
+	&try icmp eq i64 %after/previous/len, 6
+	&try icmp eq i64 %after/active/len, 6
+	&try icmp eq i64 %after/contest/pending/len, 6
+	~sets[0] = @slice.from<&const %ValidatorKey>(%after/previous/data, 6)
+	~sets[1] = @slice.from<&const %ValidatorKey>(%after/active/data, 6)
+	~sets[2] = @slice.from<&const %ValidatorKey>(%after/contest/pending/data, 6)
+	~metadata: [6 x [128 x i8]] = zeroinitializer
+	~copies: [3 x [6 x %ValidatorKey]]
+	~e: i64 = 0
+	; The only permutation in this fixture is a swap of pending positions zero and one.
+	&while icmp ult i64 ~e, 3 {
+		~i = 0
+		; Overlay listener addresses on copies after checking the exact identities.
+		&while icmp ult i64 ~i, 6 {
+			%swap = and i1 &(icmp eq i64 ~e, 2), &(icmp ult i64 ~i, 2)
+			%id = select i1 %swap, i64 &(xor i64 ~i, 1), i64 ~i
+			~copies[~e][~i] = ~sets[~e]/data[~i]
+			&try @str.equal(~copies[~e][~i]/ed/bytes, ~keys[%id])
+			~metadata[%id][15] = 1
+			~metadata[%id][16] = trunc i64 ~ports[%id] to i8
+			~metadata[%id][17] = trunc i64 &(lshr i64 ~ports[%id], 8) to i8
+			~copies[~e][~i]/metadata = @slice.from<&const i8>(&addr(~metadata[%id][0]), 128)
+			~i = add i64 ~i, 1
+		}
+		~sets[~e] = @slice.from<&const %ValidatorKey>(&addr(~copies[~e][0]), 6)
+		~e = add i64 ~e, 1
+	}
+	; Inject finality only as an input to the policy under test.
+	%now = ~manager/now
+	~chain/finalized = 1
+	&try !@manager.transition(~manager, ~sets, ~chain, 1, 13, 2, %now)
+	&try !~manager/peers[2]/policy/announce
+	&try icmp eq i32 ~manager/epoch, 0
+	~chain/finalized = 2
+	; An ancestor from epoch zero cannot authorize the next grid.
+	&try !@manager.transition(~manager, ~sets, ~chain, 1, 13, 1, %now)
+	&try !~manager/peers[2]/policy/announce
+	&try !@manager.transition(~manager, ~sets, ~chain, 1, 12, 2, %now)
+	&try !~manager/peers[2]/policy/announce
+	&try icmp eq i32 ~manager/epoch, 0
+	&try @manager.transition(~manager, ~sets, ~chain, 1, 13, 2, %now)
+	&try icmp eq i32 ~manager/epoch, 1
+	&ret ~manager/peers[2]/policy/announce
+}
