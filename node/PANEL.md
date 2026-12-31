@@ -1,0 +1,160 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Six local Tiny validators
+
+Use a fresh, short output path for each run. Each process owns its SQLite
+archive, standard QUICHE socket, local evidence socket and private MCP
+socket. All network endpoints use IPv6 loopback. The public fixture
+contains deterministic signing material. Never use these identities
+outside local tests.
+
+## Reproduce the outage
+
+Run from the checkout root after building the [public fixture](README.md).
+The external observer needs the pinned MCP SDK in `build/mcp-env`.
+For a prepared checkout one command runs the complete test.
+
+```sh
+python3 -B verification/node/panel.py build/ragnarox build/public-tiny build/panel
+```
+
+The Python driver copies only the executable and public inputs into a
+fresh directory and runs each owner with an empty PATH. It writes one
+RXL1 layout with a future Unix timestamp in seconds encoded as LE64.
+Each owner computes its own six-second slots relative to that timestamp.
+The controller schedules starts and stops from wall time. It never gives
+an owner a block, parent, vote, selected tip or protocol decision.
+
+| Seconds from epoch | Event |
+| --- | --- |
+| 10 | Six independent MCP clients check a common finalized header. |
+| 16 | Validator 5 stops. Save its closed archive under `stopped/`. |
+| 27 | The five survivors must demonstrate later common finality. |
+| 34 | Validator 5 reopens its own directory and catches up from peers. |
+| 38 | One client stops reading. Check advancing finality and reconnect after eviction. |
+| 84 | Verify all six finalized slot 11, exact ancestry and bounded state changes. |
+| 105 | Stop all six and verify immutable history and signing records. |
+
+The SDK transcripts are in `observations/`. The stopped verifier checks
+the entire signed path and durable vote coverage, writes `report.json`
+and preserves the archives for independent inspection. Compare common
+headers and posterior roots. Revisions and the number of duplicate
+signatures in durable evidence can differ between owners.
+
+## Additional schedules
+
+```sh
+python3 -B verification/node/panel.py build/ragnarox build/public-tiny build/fork --scenario fork
+python3 -B verification/node/panel.py build/ragnarox build/public-tiny build/control --scenario continuous
+```
+
+The fork starts only validator 1 until 8.8 seconds. The five others
+start after it has shut down. Their slot 2 proposal extends genesis.
+Validator 1 rejoins at 21 seconds. All six must finalize the same
+branch through slot 11 at 90 seconds, allowing 24 seconds after the
+last supported proposal for the votes to arrive. Only validator 1 retains the
+losing slot 1 proposal. Its isolated prevote is the only permitted
+gap in peer evidence. The continuous schedule keeps all six available.
+
+To reproduce an interruption during synchronization, request one block per
+page and space out imports from the staged suffix in an explicit test build. The event loop
+keeps servicing sockets and shutdown while it waits. The normal build
+has no such delay.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_sync_pause --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+python3 -B verification/node/panel.py build/ragnarox build/public-tiny build/paused --scenario partial
+```
+
+Validator 5 stops 850 ms after its first restart acknowledges readiness.
+Check that best advanced from slot 2 to slot 3, finality stayed at slot 2
+and the signing record is unchanged. At 46 seconds reopen that same
+directory. All six must again converge at slot 11.
+
+These are wall-clock tests. A machine unable to meet the schedule may
+miss a slot or the intended interruption and fail the run. Preserve the
+transcripts for diagnosis. The initial Tiny fallback epoch, bounded
+in-memory history and separate local finality wire are test limits.
+
+## Observed reference runs
+
+Local ARM64, O3, public Tiny profile. The ordinary and interrupted
+schedules both finalized
+`93f2c7befcf94b411eb4645637c05f26bd426e10f6ae597cd5defcd9d608baaf`
+with posterior root
+`390ec9a3564ca1541a5898409ca5417ebed9962a7b3a68e7c96b6d5487f7f924`.
+The ordinary observer confirmed common slots 1, 4 and 11. The healthy
+client completed 28 reads while its peer stalled for 30.3 seconds.
+The interruption retained the exact four local vote records, five
+decisions and 24 ballots at the intermediate stop. The recovered owner
+ended with 124 ballots and the six archives covered all 620 remote votes.
+
+The O0 scheduled fork finalized
+`9d756693fd1e195445af94cde38db1cd63eb9fbae094ee8b1339b5898ea21fb2`
+with posterior root
+`6d82369cc4ded1f160efc2f2edc1750c32a3fca25bc450036ff62ae57d21e733`.
+The losing proposal was a separate signed child of genesis.
+
+## Cold peers
+
+Start with fresh public test directories. All six owners start, validator
+5 stops at 16 seconds and the other five run until 92 seconds. No process
+remains online. Restart the same directories twice for 22 seconds with
+fresh ports and the original epoch. Both starts require best and finality
+at slot 11, identical proposal and vote reservations, unchanged signing
+watermarks and preservation of every ballot and decision prefix. No
+controller supplies a proof or a chain target.
+
+```sh
+python3 -B verification/node/cold.py build/ragnarox build/absence --live build/ragnarox build/public-tiny
+```
+
+The owner verifies the cursor history before reconstructing a proof.
+It skips cursor-only links and reopens the two signed ballot lists for
+a local compact commit. A received catch-up link already contains both
+lists. Before retaining either form, the owner verifies the electorate,
+round, signed target and completeness against its finalized branch.
+The evidence step runs before import. After a successful import, the
+driver scans the peer lanes again before voting. This pass ends after
+at most six delivered tokens or one complete scan without a delivery.
+It does not delay a voting decision for a fixed time or assume a proof
+will arrive. Normal voting ticks are 100 ms apart.
+
+A proof delivered later may follow a legitimate local prevote on a
+current signing ledger. In a separate loopback control with the proof
+delayed by 1.2 seconds, validator 5 cast one prevote and then finalized
+slot 11. With no proof, it imported through 11 but stayed finalized at
+2 because the other validators had already finished those rounds.
+The ordinary cold test deliberately checks that no new vote was needed
+on its schedule. Late delivery can fail that timing check.
+
+A separate diagnostic combines closed donors from the ordinary outage
+test with its earlier stopped copy. The donors may remember signatures
+that this older copy lacks. **Never resume signing from this copy.**
+The following dedicated image accepts the diagnostic `recover` command
+and omits the proposal and vote signing paths. A normal node rejects
+that command. Only the diagnostic image may run this mixed-age test.
+Use the output of the ordinary outage scenario as `build/panel`.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_recovery_only --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/proof-only
+make node-public-tiny
+python3 -B verification/node/cold.py build/proof-only build/mixed --outage build/panel
+```
+
+The diagnostic checks convergence after 25 seconds and another 22-second
+restart. It cannot restore missing local signing authority.
+
+To check a genuine absence with signing disabled for both restarts,
+use the same diagnostic image with fresh data directories. The signing
+image participates only in the initial live interval.
+
+```sh
+python3 -B verification/node/cold.py build/proof-only build/absence-proof --proof-only --live build/ragnarox build/public-tiny
+```

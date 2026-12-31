@@ -48,6 +48,7 @@ def exercise(path, level):
     if not image.rx_node_validate(fields):
         raise ValueError("native validation mismatch")
     print(level, roots[-1].hex(), "signed import and report release passed")
+    return wires, roots
 
 
 # Keep process and native library builds out of routine CI.

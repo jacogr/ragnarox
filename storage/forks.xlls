@@ -1,0 +1,125 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Derived, immutable parent and slot permutations for a pinned catalog.
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-storage:versions> { %VersionIndex }
+&import <rx-storage:retention> { %HistoryVersion }
+
+%ForkIndex = &struct { versions: %VersionIndex, slots: %Slice(i64), children: %Slice(i64) }
+
+; Genesis participates in slot queries but is never its own child.
+define private i64 @fork.key(&const %HistoryVersion ~row, i1 %parent) {
+	&ret select i1 %parent, i64 ~row/parent, i64 &(zext i32 ~row/slot to i64)
+}
+
+; Stable radix passes retain insertion order among siblings and slot ties.
+define private void @fork.pass(&const %VersionIndex ~v, i1 %parent, i64 %shift,
+		%Slice(i64) %src, %Slice(i64) %dst, i64 %n) {
+	~bins: [256 x i64] = zeroinitializer
+	~i: i64 = 0
+	; Count each digit before computing output offsets.
+	&while icmp ult i64 ~i, %n {
+		%key = @fork.key(~v/history/data[%src/data[~i]], %parent)
+		%d = and i64 &(lshr i64 %key, %shift), 255
+		~bins[%d] = add i64 ~bins[%d], 1
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	~total: i64 = 0
+	; Convert frequencies to exclusive prefix sums.
+	&while icmp ult i64 ~i, 256 {
+		%next = add i64 ~total, ~bins[~i]
+		~bins[~i] = ~total
+		~total = %next
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Preserve earlier digits by scattering from left to right.
+	&while icmp ult i64 ~i, %n {
+		%at = %src/data[~i]
+		%value = @fork.key(~v/history/data[%at], %parent)
+		%bin = and i64 &(lshr i64 %value, %shift), 255
+		%dst/data[~bins[%bin]] = %at
+		~bins[%bin] = add i64 ~bins[%bin], 1
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; All three buffers must be disjoint from each other and the original pin.
+; Transfer the pin on success. Only scratch can be reused early.
+define i1 @fork.open(&ref %VersionIndex ~v, %Slice(i64) %slots, %Slice(i64) %children,
+		%Slice(i64) %scratch, &ref %ForkIndex ~out) {
+	&try ~v/live
+	%n = ~v/history/len
+	&try icmp ne i64 %n, 0
+	%m = sub i64 %n, 1
+	&try icmp uge i64 %slots/len, %n
+	&try icmp uge i64 %children/len, %m
+	&try icmp uge i64 %scratch/len, %n
+	~i: i64 = 0
+	; Both permutations begin in catalog order.
+	&while icmp ult i64 ~i, %n {
+		%slots/data[~i] = ~i
+		; Exclude the anchor from the parent permutation.
+		&if icmp ult i64 ~i, %m { %children/data[~i] = add i64 ~i, 1 }
+		~i = add i64 ~i, 1
+	}
+	~shift: i64 = 0
+	; Each pair returns the ordered indices to their permanent buffer.
+	&while icmp ult i64 ~shift, 64 {
+		%high = add i64 ~shift, 8
+		; Slot numbers have only four bytes.
+		&if icmp ult i64 ~shift, 32 {
+			@fork.pass(~v, false, ~shift, %slots, %scratch, %n)
+			@fork.pass(~v, false, %high, %scratch, %slots, %n)
+		}
+		@fork.pass(~v, true, ~shift, %children, %scratch, %m)
+		@fork.pass(~v, true, %high, %scratch, %children, %m)
+		~shift = add i64 ~shift, 16
+	}
+	~out/versions = ~v
+	~v = zeroinitializer
+	~out/slots = @slice.from(%slots/data, %n)
+	~out/children = @slice.from(%children/data, %m)
+	&ret true
+}
+
+; Compare directly to avoid incrementing a maximum slot.
+define private i64 @fork.bound(&const %VersionIndex ~v, %Slice(i64) %order, i1 %parent, i64 %key, i1 %upper) {
+	~lo: i64 = 0
+	~hi: i64 = %order/len
+	; Narrow the half-open interval until it identifies one boundary.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		%value = @fork.key(~v/history/data[%order/data[%mid]], %parent)
+		%equal = and i1 %upper, &(icmp eq i64 %value, %key)
+		; Include equal elements only when finding the end.
+		&if or i1 %equal, &(icmp ult i64 %value, %key) {
+			~lo = add i64 %mid, 1
+		; Retain the candidate as the next upper bound.
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret ~lo
+}
+
+; Return borrowed positions, including retired payloads, until pin release.
+define ?%Slice(&const i64) @fork.find(&const %ForkIndex ~index, i1 %parent, i64 %key) {
+	; Closed pins have no readable permutations.
+	&if !~index/versions/live { &ret(none) }
+	~order = ~index/slots
+	; Parent positions must refer to the same pinned catalog.
+	&if %parent {
+		; Unknown positions are distinct from childless versions.
+		&if icmp uge i64 %key, ~index/versions/history/len { &ret(none) }
+		~order = ~index/children
+	}
+	%lo = @fork.bound(~index/versions, ~order, %parent, %key, false)
+	%hi = @fork.bound(~index/versions, ~order, %parent, %key, true)
+	; Empty ranges may have no backing allocation.
+	&if icmp eq i64 %lo, %hi { &ret zeroinitializer }
+	&ret @slice.from<&const i64>(&addr(~order/data[%lo]), &(sub i64 %hi, %lo))
+}

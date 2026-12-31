@@ -13,6 +13,7 @@
 &import <rx-node:genesis> { %Start }
 
 &import <unistd.h> { @write }
+&import <rx-network:evidence> { %EvidenceSession, @evidence.bind }
 &import <rx-node:rosters> { @rosters.start, @node.now }
 &import <rx-network:session> { %NetworkSession, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, &NetworkDecision::Reject }
 &import <rx-chain:history> { %Chain, %ChainEntry, @chain.start }
@@ -81,7 +82,7 @@ define private i1 @pins(%Bytes %input, i64 %index, &ref %Loopback ~net, &ref %Ne
 }
 
 ; Bind a distinct socket with profile-specific ALPN names.
-define private i1 @bind.profile(&ref %Endpoint ~ep, &ref %NetConfig ~config, %Bytes %hash, i1 %local, i64 %port) {
+define private i1 @bind.profile(ptr(%EvidenceSession) %evidence, &ref %Endpoint ~ep, &ref %NetConfig ~config, %Bytes %hash, i1 %local, i64 %port) {
 	~buf: [2 x [96 x i8]]
 	~names: [2 x %Bytes]
 	%count = select i1 %local, i64 1, i64 2
@@ -93,11 +94,16 @@ define private i1 @bind.profile(&ref %Endpoint ~ep, &ref %NetConfig ~config, %By
 	}
 	~config/port = %port
 	~config/protocols = @slice.from<&const %Bytes>(&addr(~names[0]), %count)
+	; A live local profile binds the evidence lane to that exact endpoint.
+	&if icmp ne ptr %evidence, null {
+		&try %local
+		&ret @evidence.bind(%evidence[0], ~ep, ~config, %hash)
+	}
 	&ret @transport.bind(~ep, ~config)
 }
 
 ; The caller zeroes the owner and closes it even on partial startup.
-define i1 @loopback.start(&ref %Loopback ~net, &const %Start ~start, %Bytes %input) {
+define i1 @loopback.start(&ref %Loopback ~net, &const %Start ~start, %Bytes %input, ptr(%EvidenceSession) %evidence) {
 	&try icmp eq i64 %input/len, 2428
 	%tag = &try(success) @slice.sub(%input, 0, 4)
 	&try @str.equal(%tag, &s"RXL1")
@@ -108,11 +114,11 @@ define i1 @loopback.start(&ref %Loopback ~net, &const %Start ~start, %Bytes %inp
 	~config: %NetConfig
 	&try @pins(%keys, %index, ~net, ~config)
 	%hash = ~start/block/target/hash
-	&try @bind.profile(~net/standard, ~config, %hash, false, ~net/ports[%index])
-	&try @rosters.start(~net/session/manager, ~start, ~net/keys, ~net/ports)
+	&try @bind.profile(null, ~net/standard, ~config, %hash, false, ~net/ports[%index])
+	&try @rosters.start(~net/session/manager, ~start, ~net/keys, ~net/ports, 0)
 	~net/chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header, ~start/block/target/root, @slice.from(&addr(~net/entries[0]), 65))
 	&try @network.session.snapshot(~net/session, ~net/chain, @slice.from(&addr(~net/marks[0]), 65))
-	&ret @bind.profile(~net/local, ~config, %hash, true, ~net/ports[&(add i64 %index, 6)])
+	&ret @bind.profile(%evidence, ~net/local, ~config, %hash, true, ~net/ports[&(add i64 %index, 6)])
 }
 
 ; Advance both endpoints once without waiting for input.
