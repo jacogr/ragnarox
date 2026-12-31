@@ -16,13 +16,18 @@ from signed import block, digest, commitment, genesis, fixture, proof, ed25519, 
 from signed import View, views, bander, verify
 
 
-def linked(directory, root, level, n):
+def linked(directory, root, level, n, *, durable=False):
     """Use a separate linked image for unsigned construction."""
     paths = ("author", "chain", "stf", "types", "codecs", "lib/crypto", "merkle", "pvm")
     imports = [x for path in paths for x in ("-I", f"rx-{Path(path).name}={path}")]
     imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    libraries = (bander.build(),)
+    # Durable checks use the optional local object and storage adapter.
+    if durable:
+        imports.extend(["-Dauthor_store", "-I", "rx-storage=storage", "-I", f"rx-fixture={HERE}"])
+        libraries += (ROOT / "build/storage/sqlite3.o",)
     lib = verify.build_library(directory, HERE / "assemble.xlls", imports,
-                               level=level, libraries=(bander.build(),))
+                               level=level, libraries=libraries)
     bander.initialize(lib, root, n)
     fn = lib.rx_assemble
     fn.argtypes = [c.c_bool, c.c_uint32, c.c_uint64, c.c_uint64, c.POINTER(View), c.c_void_p]
@@ -30,7 +35,7 @@ def linked(directory, root, level, n):
     return fn
 
 
-def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False):
+def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False, guard=None):
     """Test-only external responses with an injected clock and exact parent."""
     header = engine.headers[0]
     fields = [header, digest(header), engine.root, public]
@@ -68,6 +73,9 @@ def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False)
     # Two independent commitments must head every signing request.
     if message[:64] != fields[1] + fields[2]:
         raise ValueError("parent mismatch")
+    # A durable fixture controls whether the signing boundary can be crossed.
+    if guard is not None:
+        return guard(call, fields, index, domain, message)
     fields[14], _ = proof(index, domain, message)
     wire = request(3)
     # The exact signed bytes must prefix the block.

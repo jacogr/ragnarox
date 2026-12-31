@@ -47,6 +47,11 @@ final batch and use ordinary signed import before accepting a block.
 
 ## Verification
 
+Run the public fixture commands **sequentially within one checkout**.
+They share the linker output `build/bandersnatch/audit-fixture` with
+the audit, assurance and signed fork fixtures. Let one command finish
+before starting another, including when switching profiles.
+
 Run `tools/native-xllc test tests/author/contest.xlls -O0` and repeat at
 `-O3`. For linked checks, follow the [signed replay setup](../verification/stf/README.md)
 and run from the repository root.
@@ -132,3 +137,39 @@ and a skipped epoch with fallback. The test checks the epoch markers,
 rotated entropy, exact imported sealer, absence of accumulated reports
 and independent posterior trie roots. These local fixture branches use
 distinct slots and carry no extrinsics beyond ticket submissions.
+
+## Durable signing
+
+Use `<rx-author:reservation>` with a chain-specific [store](../storage/README.md).
+Read the eligible heads and retain their revision before building the proposal
+from the selected snapshot. Keep the two fixed-domain VRF proofs separate
+from the one call that signs the unsigned header.
+
+Call `@author.reserve` with that original selection, the assembly and the
+verified unsigned request. It reconstructs the canonical message, checks
+the digest, parent hash and posterior root, and calls the atomic storage
+reservation. Only `Acquired` permits a single external header signing call.
+The reservation key uses the actual public key and slot even when validator
+indices change. Never request another signature on timeout, an unresolved
+commit, provider failure, a pending row or a different proposed message.
+A lost slot is preferable to a duplicate proposal.
+
+After a response, call `@author.sealed` and run ordinary signed import
+on a private snapshot. Pass those accepted bytes to `@author.complete`
+with disjoint output storage. It rechecks the seal, entropy proof and
+complete wire before storing against the original selection.
+Discard output on failure. A completed retry returns the cached bytes,
+which borrow the row workspace. A historical read does not authorize
+signing or publication. Always check the live selection and pass recovered
+bytes through ordinary signed import before use.
+
+Run the SQLite fixture after building the optional object. It reopens
+the database at each step, including after a lost response, a malformed
+seal and a change of heads. It also checks both sibling maps and their
+signed bytes after reopening.
+
+```sh
+make storage-sqlite
+XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance tiny
+XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance full
+```
