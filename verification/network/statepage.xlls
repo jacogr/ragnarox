@@ -1,0 +1,47 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated CE 129 producer and consumer over a pinned Tiny fixture.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-trie:node> { %Identity, %Node }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-network:range> { @ce129.query }
+&import <rx-network:serve> { @ce129.serve }
+&import <rx-network:proof> { @ce129.verify }
+
+; Ensure Python and xllc agree on all shared storage before the first call.
+define i1 @rx_page_layout(i64 %entry, i64 %node, i64 %bytes) {
+	&try icmp eq i64 %entry, &sizeof(%Entry)
+	&try icmp eq i64 %node, &sizeof(%Node)
+	&ret icmp eq i64 %bytes, &sizeof(%Bytes)
+}
+
+; The server has the full sorted map. The two bodies outlive the view.
+define i1 @rx_serve(&const %Identity ~hash, &const %Identity ~root, ptr(&const %Entry) %rows,
+		i64 %count, &const %Bytes ~request, ptr(%Node) %nodes, ptr(i8) %body, ptr(%Bytes) %reply) {
+	&try icmp ule i64 %count, 32
+	~q = &try(success) @ce129.query(~request)
+	~indices: [32 x i64]
+	~view: %View
+	&try @view.open(~hash, ~root, @slice.from<&const %Entry>(%rows, %count),
+		@slice.from(&addr(~indices[0]), 32), ~view)
+	; Release the pinned input on both success and refusal.
+	&if %page = @ce129.serve(~q, ~view, @slice.from(%nodes, 497), @slice.from(%body, 1048576)) {
+		%reply[0] = %page/proof
+		%reply[1] = %page/pairs
+		@view.release(~view)
+		&ret true
+	}
+	@view.release(~view)
+	&ret false
+}
+
+; The client receives only the accepted target and the wire transcript.
+define i1 @rx_check_page(&const %Identity ~hash, &const %Identity ~root, &const %Bytes ~request,
+		ptr(&const %Bytes) %reply, ptr(%Entry) %rows, &ref i64 ~count) {
+	~q = &try(success) @ce129.query(~request)
+	%page = &try(success) @ce129.verify(~q, ~hash, ~root, %reply[0], %reply[1], @slice.from(%rows, 32))
+	~count = %page/len
+	&ret true
+}

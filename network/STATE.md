@@ -65,3 +65,25 @@ pair always gets a complete proof attempt. A later key can have a
 shorter proof, so this bounded strategy can return fewer pairs than an
 exhaustive search. A local cap too small for the first pair and proof
 causes refusal. It never converts an oversized match into an empty page.
+
+## Public loopback exchange
+
+Follow the [loopback setup](LOOPBACK.md) for the adapter, identities
+and pinned W3F inputs. From the repository root run
+
+```sh
+python3 -B verification/network/statepage.py "$RX_ADAPTER" "$RX_IDENTITIES" --vectors build/conformance
+```
+
+At both optimization levels, two peers exchange CE 129 over one
+authenticated link. The fixture takes the parent hash and posterior
+root from the pinned Tiny fallback block 20. Python reconstructs the
+root from the pre-state and checks every returned proof node and pair
+byte independently. The 24,576-byte limit yields three pages covering
+all 21 rows, including one single-pair exception. Each page must fail
+verification after a proof mutation. A point gap returns a verified
+empty response and an unknown header causes a reset.
+
+The local fixture supplies the trusted target. This checks transport,
+pagination and proof verification. It performs no chain selection,
+state import or database update.
