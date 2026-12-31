@@ -56,6 +56,7 @@ def exercise(lib, directory, records, full, db):
         # Release the directory even if the native migration fails.
         try:
             migrate(lib, run, parent, full, identity, *space)
+        # Close the directory after failed attempts as well.
         finally:
             os.close(parent)
     # Copying must leave the entire source unchanged.

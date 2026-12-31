@@ -106,8 +106,8 @@ Compare against SQLite with the same transactions and durability scope.
 
 ## Experimental RXT1 header
 
-The fixed 213 bytes contain the following fields in order. All digests
-use BLAKE2b-256. The profile digest and expected instance identity come
+The fixed 213 bytes contain the following fields in order. Header and payload
+checksums use BLAKE2b-256. The profile digest and expected instance identity come
 from the caller. The codec checks framing and integrity. Mutation validity
 and filesystem ordering require the higher layers described above.
 
