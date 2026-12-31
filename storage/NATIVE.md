@@ -487,3 +487,36 @@ The two timers cover different work. One measures grouped endpoint
 paths including the repeated start and end for a singleton. The other
 measures the flat producer plus verifier, including value encoding and
 commitment checks. Neither includes opening the view or network I/O.
+
+## Node startup archive check
+
+After building the [native Tiny node](../node/README.md) and its public
+test inputs, run `python3 -B verification/storage/nodecopy.py
+build/ragnarox build/public-tiny --level 3` and repeat at level 0.
+The executable initializes a fresh SQLite archive under an empty PATH.
+The offline probe holds the node directory lock, reopens the existing
+archive, checks its public binding and runs the same node recovery code
+on the reopened native candidate. A different position with the same
+genesis must fail on both sides. The node continues to use SQLite.
+
+Run `python3 -B verification/storage/copyfaults.py --probe
+build/ragnarox build/public-tiny 3` and repeat at level 0. The offline
+probe reuses the publication shims during migration. It interrupts the
+two initial synchronization calls, seven publication operations and
+two readback barriers. Each site exercises a returned error and worker
+exit. Recovery requires generation zero with no rows before rename or
+the complete node archive after rename. The parent compares the original
+SQLite file after every attempt. These process failures do not simulate
+loss of power or filesystem cache contents.
+
+For stopped public Tiny fixtures with retained blocks, run
+`python3 -B verification/storage/archivecopy.py PANEL/5 PANEL/stopped --level 3`
+and repeat at level 0. Supply only cleanly stopped archives. The restart
+verifier takes the directory lock and reads the SQLite image and rows
+together. Migration runs on a private duplicate. The check compares that
+duplicate with the input after the retries, then opens a new native
+session and compares every key and value, both heads, the history and
+each retained snapshot against the independently decoded source.
+This includes pending and completed signing records, evidence and custody
+deadlines when present. Byte equality does not establish signing authority
+or re-execute the transitions.

@@ -1,0 +1,50 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Exercise interrupted migration without changing any production call site.
+&include "faults.xlls"
+&include "nodecopy.xlls"
+&import <lib:slice> { @slice.from }
+&import <rx-storage:tip> { %StoreID, @tip.generation }
+&import <rx-storage:files> { @files.create }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:sqlite> { @sqlite.reopen, @sqlite.close }
+
+; Each worker starts with a fresh, acknowledged generation zero.
+define i1 @rx_interrupt(ptr(&const i8) %path, i64 %n, i32 %parent,
+		ptr(&const %StoreID) %id, i64 %at, i32 %mode) {
+	@rx_arm(0, 0)
+	&try @files.create(%parent, &s"db\00", %id[0])
+	~source: %Run = zeroinitializer
+	~source/store = &try(success) @sqlite.reopen(&(@slice.from<&const i8>(%path, %n)))
+	~rows: [16 x %JournalRow]
+	~buf: [131072 x i8]
+	@rx_arm(%at, %mode)
+	%ok = @rx_copy(&addr(~source), false, false, %parent, %id, &addr(~rows[0]), 16,
+		&addr(~buf[0]), 131072)
+	@rx_arm(0, 0)
+	&try @sqlite.close(~source/store)
+	&ret %ok
+}
+
+; An interrupted copy may expose only the empty store or all node rows.
+define i1 @rx_recover_copy(i32 %parent, ptr(&const %StoreID) %id, i1 %published,
+		ptr(&const i8) %config, i64 %len) {
+	@rx_arm(0, 0)
+	~run: %Run
+	~rows: [16 x %JournalRow]
+	~buf: [131072 x i8]
+	&try @rx_open(&addr(~run), true, false, %parent, null, 0, %id,
+		&addr(~rows[0]), 16, &addr(~buf[0]), 131072)
+	%generation = @tip.generation(~run/session/head)
+	~ok: i1 = icmp eq i64 %generation, &(zext i1 %published to i64)
+	; Publication requires the same node recovery and binding checks as startup.
+	&if %published {
+		~ok = and i1 ~ok, &(@rx_node_check(&addr(~run), %config, %len))
+	; An unpublished tail cannot contribute even one row.
+	} &else {
+		~ok = and i1 ~ok, &(icmp eq i64 ~run/session/index/count, 0)
+	}
+	&try @rx_close(&addr(~run))
+	&ret ~ok
+}
