@@ -1,12 +1,14 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Independent Tiny fork and public-key signing coordinator fixtures."""
 
 import ctypes as c
+from contextlib import closing
 from functools import cache
 from hashlib import blake2b
 from pathlib import Path
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -94,6 +96,7 @@ def bind(image):
     for name, result, args in (
         ("open", c.c_bool, [data, size, ptr, c.c_bool]),
         ("build", c.c_bool, [ptr]),
+        ("delayed", c.c_int64, [size, size, size]),
         ("apply_target", c.c_int64, [c.c_uint8, size, data, size, size]),
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
         ("next", c.c_int64, [size, c.c_uint8, ptr]),
@@ -164,6 +167,11 @@ class Voter:
         result = self.lib.rx_live_apply_target(self.obj, mode, voter, wire, len(wire), precommit)
         require(result == int(expected), "application")
 
+    def delayed(self, expected, *, election=0, number=1, capacity=4096):
+        """Distinguish no decision, commit, handoff, failure and busy signer."""
+        result = self.lib.rx_live_delayed(self.obj, election, number, capacity)
+        require(result == expected, f"delayed {election}/{number} returned {result}, expected {expected}")
+
     def next_block(self, cursor, index=None, *, fault=0, refused=False):
         """Compare every byte of the message, target and six BLS positions."""
         i = index or 0
@@ -197,21 +205,22 @@ def target(index):
     return digest(HEADERS[index]) + ROOTS[index]
 
 
-def packet(number=1, jump=False, head=3, pair=False, first=0):
+def packet(number=1, jump=False, head=3, pair=False, first=0, *, election=0):
     """Encode independently signed compact evidence in position order."""
     prefix = (b"RXGC1" if jump else b"RXGJ1") + digest(HEADERS[0])
-    prefix += struct.pack("<QQ", 0, number) + target(0) + target(head)
+    prefix += struct.pack("<QQ", election, number) + target(3 if election else 0) + target(head)
     # Catch-up carries both phases.
     for phase in ((1, 2) if jump else (2,)):
         doubled = pair and phase == 2
         prefix += struct.pack("<H", 5 + int(doubled))
         # The alternate root sorts first among the two position-zero targets.
         if doubled:
-            alternate = signed(0, phase, head, number=number, alternate=True)
+            alternate = signed(0, phase, head, number=number, election=election, alternate=True)
             prefix += bytes(2) + digest(HEADERS[head]) + bytes(32) + alternate[-64:]
         # Each index signs the same block under its own domain.
         for index in range(first, first + 5):
-            prefix += struct.pack("<H", index) + target(head) + signed(index, phase, head, number=number)[-64:]
+            vote = signed(index, phase, head, number=number, election=election)
+            prefix += struct.pack("<H", index) + target(head) + vote[-64:]
     return prefix
 
 
@@ -249,9 +258,9 @@ def network(image, directory):
 
 def base_round(image, directory):
     """Distinguish late support for a child from a completed split round."""
-    # The last precommit either completes a descendant quorum or splits it.
-    for split in (False, True):
-        v = Voter(image, directory / f"base-{split}")
+    # Deliver the deciding precommit on either side of ordinary progression.
+    for last in ("split", "early", "late"):
+        v = Voter(image, directory / f"base-{last}")
         v.begin(0)
         v.record()
         v.release()
@@ -270,6 +279,22 @@ def base_round(image, directory):
         v.begin(0, 2, refused=True)
         v.apply(1, expected=False, precommit=0)
         v.status(0, 0, 1)
+        # Move the cursor on the base before the last descendant precommit.
+        if last == "late":
+            v.send(signed(5))
+            v.apply(1, precommit=0)
+            v = v.reopen()
+            v.status(0, 0, 2)
+            v.delayed(0)
+            v.send(signed(5, 2))
+            v = v.reopen()
+            v.status(0, 0, 2)
+            v.delayed(2)
+            v = v.reopen()
+            v.status(3, 1, 1)
+            v.close()
+            continue
+        split = last == "split"
         v.send(signed(5, 2, 2 if split else 3))
         v.send(signed(5))
         # A completed split advances only the cursor, without a stale proof.
@@ -281,6 +306,92 @@ def base_round(image, directory):
         v = v.reopen()
         v.status(*((0, 0, 2) if split else (3, 1, 1)))
         v.apply(1, expected=False)
+        v.close()
+
+
+def delayed(image, directory):
+    """Recover round one outside both live rounds, including a change of keys."""
+    # The first target keeps the active set. The second activates its successor.
+    for base, head in ((0, 1), (1, 3)):
+        v = Voter(image, directory / f"delayed-{head}")
+        jump = packet(2, True, head=base)
+        v.apply(5, jump)
+        v.apply(3, jump)
+        v = v.reopen()
+        v.status(base, 0, 3)
+        v.delayed(-1, number=0)
+        v.delayed(-1, election=1)
+        v.delayed(0, number=3)
+        v.delayed(0, number=4)
+        # Hold back exactly one precommit from the earlier round.
+        for voter in range(5):
+            v.send(signed(voter, 1, head))
+            # The last voter only prevotes before the first check.
+            if voter != 4:
+                v.send(signed(voter, 2, head))
+        v.delayed(0)
+        v.send(signed(4, 2, head))
+        v = v.reopen()
+        v.delayed(-1, capacity=16)
+        v.status(base, 0, 3)
+        v.delayed(2 if base else 1)
+        v = v.reopen()
+        v.status(head, base, 1 if base else 3)
+        v.delayed(-1 if base else 0)
+        proofs = [packet(head=head)]
+        reservations = []
+        # The reordered electorate must reuse round numbers independently.
+        if base:
+            v.delayed(0, election=1)
+            v.send(signed(1, 1, 3), False)
+            v.begin(1, target=4, election=1)
+            v.delayed(-2, election=1)
+            v.send(signed(2, 1, 4, election=1))
+            v.record()
+            v.delayed(-2, election=1)
+            v.release()
+            reservations.append(b"G" + KEYS[64:96] + struct.pack("<QQB", 1, 1, 1))
+            jump = packet(2, True, head=3, election=1)
+            v.apply(5, jump)
+            v.apply(3, jump)
+            v = v.reopen()
+            v.status(3, 1, 3)
+            # Complete a different round-one proof under the new authority.
+            for voter in range(5):
+                v.send(signed(voter, 1, 4, election=1))
+                v.send(signed(voter, 2, 4, election=1))
+            v.delayed(-1)
+            v.delayed(1, election=1)
+            v = v.reopen()
+            v.status(4, 1, 3)
+            proofs.append(packet(head=4, election=1))
+        v.close()
+        with closing(sqlite3.connect(v.path)) as db:
+            rows = dict(db.execute("select k,v from rx"))
+        commits = [row[197:-32] for key, row in rows.items() if key.startswith(b"RXGJ") and row[196] == 2]
+        require(sorted(commits) == sorted(proofs), "exact retained delayed proofs")
+        require([key for key in rows if key.startswith(b"G")] == reservations, "delayed reservations")
+
+
+def delayed_refusals(image, directory):
+    """Keep earlier quorums off a sibling and halt an unsafe earlier view."""
+    # A valid sibling proof and a descendant with two offenders both fail.
+    for head in (2, 3):
+        v = Voter(image, directory / f"refused-{head}")
+        jump = packet(2, True, head=1)
+        v.apply(5, jump)
+        v.apply(3, jump)
+        # Each phase alone has five valid signatures for the named target.
+        for voter in range(5):
+            v.send(signed(voter, 1, head))
+            v.send(signed(voter, 2, head))
+        # Count different equivocators across the two phases together.
+        if head == 3:
+            v.send(signed(0, 1, head, alternate=True))
+            v.send(signed(1, 2, head, alternate=True))
+        v.delayed(0)
+        v = v.reopen()
+        v.status(1, 0, 3)
         v.close()
 
 
@@ -581,6 +692,8 @@ def main():
             bind(image)
             exercise(image, out)
             base_round(image, out)
+            delayed(image, out)
+            delayed_refusals(image, out)
             finalize(image, out)
             network(image, out)
             historical(image, out)

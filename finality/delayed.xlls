@@ -1,0 +1,44 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Slice }
+&import <rx-chain:history> { %Chain, @chain.ancestor }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:ballots> { @storage.ballots }
+&import <rx-finality:session> { @session.open }
+&import <rx-finality:round> { @round.observe }
+&import <rx-finality:build> { @proof.build }
+&import <rx-finality:apply> { %DecisionSpace, %FinalityInputs, @decision.apply }
+
+; Call only after draining signer work. The packet must not alias decision
+; scratch. Reload heads after a change or an uncertain result. Return zero
+; for no candidate, one for a same-set commit, two for a handoff.
+define ?i8 @delayed.apply(&const %Chain ~chain, &const %Store ~s, %FinalityInputs %input, i64 %set,
+		i64 %round, &ref %DecisionSpace ~space, %Slice(i8) %packet) {
+	%session = &try @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal/session)
+	; Reject stale work before using its round in the new electorate.
+	&if icmp ne i64 %session/context/set/id, %set { &ret(none) }
+	; Round zero is reserved.
+	&if icmp eq i64 %round, 0 { &ret(none) }
+	; The ordinary path owns current and future evidence.
+	&if icmp uge i64 %round, %session/round { &ret 0 }
+	%items = &try @storage.ballots(~chain/config, ~s, %input/heads, %session/context/set, %round, ~space/journal/session/ballots)
+	%observed = &try @round.observe(~chain, %session/context, %round, %items/votes, %items/commits, ~space/journal/session/work)
+	%view = %observed/view
+	; Require a completed safe observation.
+	&if or i1 %view/unsafe, &(xor i1 %view/completable, true) { &ret 0 }
+	%target = %view/candidate
+	; No candidate is represented by an out-of-range index.
+	&if icmp uge i64 %target, ~chain/count { &ret 0 }
+	; The existing anchor needs no new proof.
+	&if icmp eq i64 %target, ~chain/finalized { &ret 0 }
+	; Exclude siblings and regressions.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %target) { &ret 0 }
+	%wire = &try @proof.build(~chain, %session/context, %round, %target, %items/commits,
+		~space/journal/session/work/commits, ~space/journal/proof, %packet)
+	; Reuse normal proof admission, coverage, replay and atomic selector write.
+	&if !@decision.apply(~chain, ~s, %input, zeroinitializer, %wire, false, ~space) { &ret(none) }
+	; The previous electorate finalizes the first change block.
+	&if %input/changes/data[%target] { &ret 2 }
+	&ret 1
+}

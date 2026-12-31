@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -64,6 +64,28 @@ This conservative check costs a full journal walk per decision.
    A boundary starts the new set at round one. Reload heads after success
    and after uncertain transaction outcomes. No call modifies the
    supplied in-memory anchor.
+
+## Recover an earlier local proof
+
+After draining signer work, call `@delayed.apply` with one retained set
+and round, fresh inputs, decision workspace and a separate packet buffer.
+The helper reads both phases at that revision. It builds a proof only
+for a safe, completable earlier round whose candidate strictly extends
+the finalized anchor. It uses the ordinary commit path for verification,
+journal replay and publication. It never requests a signature.
+
+A result of zero means no decision, including a current or future round.
+One means a commit in the same set with its cursor preserved. Two means
+the old set finalized a change block and the successor starts at round
+one. Reload the heads and authority after either commit. A stale set,
+round zero, insufficient space or a failed operation returns `none`.
+Reload before retrying an uncertain write. A no-decision result grants
+no permission to sign or skip replay.
+
+The signed fixture advances from round one on the base, reopens and
+receives the fifth descendant precommit. Only the earlier-round check
+moves the anchor. Separate cases recover round one at round three on
+each side of a key reorder and compare the journal proofs byte for byte.
 
 ## Memory and tests
 
