@@ -123,3 +123,23 @@ and filesystem ordering require the higher layers described above.
 | 117 | Previous header checksum | 32 |
 | 149 | Payload digest | 32 |
 | 181 | Header checksum over bytes 0 through 180 | 32 |
+
+Each nonempty payload concatenates one or more operations. A one-byte
+tag selects immutable insert (0) or upsert (1). The key and value each
+consist of a u64 length followed by exactly that many bytes. Empty fields
+are valid. Replay uses a caller-bounded list in append order, with newest
+matching key winning. This simple reference index has linear lookup and
+potentially quadratic recovery cost. Keep all indexed bytes immutable.
+
+## Session adapter
+
+The experimental `@journal.session.open` requires a caller-held exclusive lock
+and an admitted publisher callback. Pin the verified log, index, session
+and disjoint staging arena until all transactions finish and the adapter
+is discarded. The callback receives the exact previous header, candidate
+header and staged mutation bytes. It must compare the expected tip under
+lock and report success only after durable publication. A false result
+fences this session regardless of how far publication progressed. No
+callback may reenter the session. Successful mutations retain staging
+space until reopen. Reopen with independently verified bytes and fresh
+scratch to reclaim that space. The adapter alone provides no disk barrier.

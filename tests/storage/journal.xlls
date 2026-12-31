@@ -1,0 +1,69 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.next, @tip.bytes }
+&import <rx-storage:journal> { %JournalRow, %Journal, @journal.open, @journal.find, @journal.put }
+
+; Construct a correctly sealed transaction even for invalid operations.
+define private i1 @replay(%Bytes %payload, i64 %capacity, i1 %valid) {
+	~id: %StoreID = zeroinitializer
+	~zero: %Tip
+	~tip: %Tip
+	~selected: %Tip
+	&try @tip.initial(~id, ~zero)
+	&try @tip.next(~id, ~zero, %payload, ~tip)
+	~log: [320 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~log[0]), 320))
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~tip)))
+	&try @bytes.write.fixed(~w, %payload/len, %payload)
+	~rows: [3 x %JournalRow]
+	~out: %Journal
+	&try icmp ule i64 %capacity, 3
+	%bytes = @slice.from<&const i8>(&addr(~log[0]), ~w/pos)
+	%space = @slice.from(&addr(~rows[0]), %capacity)
+	%ok = @journal.open(~id, ~zero, &(@tip.bytes(~tip)), %bytes, %space, ~out, ~selected)
+	; Negative cases must fail during admission itself.
+	&if !%valid { &ret xor i1 %ok, true }
+	&try %ok
+	&try icmp eq i64 ~out/count, 3
+	&try icmp eq i64 &(@journal.find(~out, &s"a")), 2
+	&try icmp eq i64 &(@journal.find(~out, zeroinitializer)), 1
+	&try icmp eq i64 &(@journal.find(~out, &s"missing")), 3
+	&try @str.equal(~rows[0]/value, &s"old")
+	&ret @str.equal(~rows[2]/value, &s"new")
+}
+
+&test "staged copies survive caller reuse and sealed conflicts fail recovery" {
+	~rows: [3 x %JournalRow]
+	~index: %Journal = zeroinitializer
+	~index/rows = @slice.from(&addr(~rows[0]), 3)
+	~buf: [60 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~buf[0]), 60))
+	~key: [1 x i8]
+	~key[0] = 97
+	&try @journal.put(~index, ~w, &(@slice.from<&const i8>(&addr(~key[0]), 1)), &s"old", false)
+	~key[0] = 98
+	&try !@journal.put(~index, ~w, &s"a", &s"new", false)
+	&try icmp eq i64 ~w/pos, 21
+	&try icmp eq i64 ~index/count, 1
+	&try @journal.put(~index, ~w, zeroinitializer, zeroinitializer, false)
+	&try !@journal.put(~index, ~w, &s"a", &s"extra", true)
+	&try icmp eq i64 ~w/pos, 38
+	&try @journal.put(~index, ~w, &s"a", &s"new", true)
+	%payload = @slice.from<&const i8>(&addr(~buf[0]), ~w/pos)
+	&try @replay(%payload, 3, true)
+	&try @replay(%payload, 2, false)
+	&try @writer.byte(~w, 0)
+	&try @replay(&(@slice.from<&const i8>(&addr(~buf[0]), 60)), 3, false)
+	~buf[38] = 0
+	&try @replay(%payload, 3, false)
+	~buf[38] = 2
+	&try @replay(%payload, 3, false)
+	~buf[38] = 1
+	~buf[8] = 128
+	&try @replay(%payload, 3, false)
+}
