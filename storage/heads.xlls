@@ -2,11 +2,11 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Store a separately validated chain choice against a precise prior revision.
-&import <lib:slice> { %Bytes, %Slice }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-types:config> { %Config }
 &import <rx-chain:history> { %ChainTarget }
-&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read }
 &import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read, @catalog.write }
 &import <rx-storage:link> { @link.read }
 
@@ -77,8 +77,9 @@ define private i1 @heads.descends(%Config %cfg, &const %Store ~s, %ChainTarget %
 	&ret false
 }
 
-; A ban or contradiction leaves no eligible best and preserves finality.
-define private i1 @heads.apply(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen, &ref %HeadsSpace ~space) {
+; Only inside a writer transaction. The journal and selector must already
+; be staged when moving an active GRANDPA anchor. Roll back on failure.
+define i1 @heads.apply(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen, &ref %HeadsSpace ~space) {
 	~m: %Catalog
 	~live: %Heads
 	&try @heads.read(%cfg, ~s, ~space, ~m, ~live)
@@ -99,9 +100,24 @@ define private i1 @heads.apply(%Config %cfg, &const %Store ~s, %Heads %expected,
 	&ret @catalog.write(%cfg, ~s, ~m)
 }
 
+; Once a GRANDPA selector or journal exists, ordinary selection may
+; change the best head but only a journaled transaction can move finality.
+define private i1 @heads.select(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen, &ref %HeadsSpace ~space) {
+	; Legacy callers without a selector supply their own verified evidence.
+	&if !@heads.equal(%expected/finalized, %chosen/finalized) {
+		~buf: [117 x i8]
+		%dst = @slice.from<i8>(&addr(~buf[0]), 117)
+		%active = &try(success) @store.read(~s, &s"F", %dst)
+		&try !%active/found
+		%tip = &try(success) @store.read(~s, &s"RXGF", %dst)
+		&try !%tip/found
+	}
+	&ret @heads.apply(%cfg, ~s, %expected, %chosen, ~space)
+}
+
 ; The caller verifies selection and finality evidence before this comparison.
 define i1 @storage.select(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen, &ref %HeadsSpace ~space) {
 	&try @store.begin(~s, true)
-	%ok = @heads.apply(%cfg, ~s, %expected, %chosen, ~space)
+	%ok = @heads.select(%cfg, ~s, %expected, %chosen, ~space)
 	&ret @store.finish(~s, %ok)
 }
