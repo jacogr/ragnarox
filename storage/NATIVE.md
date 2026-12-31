@@ -315,3 +315,23 @@ when the writer appends and removes only unpublished tails. Physical
 compaction or in-place reclamation requires independent pin coordination.
 This experiment still uses a full resident writer and linear reverse
 key search. Index cost grows with retained operations.
+
+## Matched reader comparison
+
+Run `python3 -B verification/storage/reopen.py build/vectors --level 3`
+and repeat at level 0. Use the same signed replay prerequisites as
+admission.py. Write one native RXB1 log per Tiny family, then alternate
+two reader pairs in fresh processes. All readers verify the same log,
+read the same shuffled versions including genesis, and immediately
+repeat the order. The first-pass total plus open covers verified replay
+and one complete snapshot sweep. Steady timings cover only the second
+sweep. No cache invalidation or simulated cold boot.
+
+Report peak per-family retained buffers separately from the transient
+transaction scratch, which is overwritten and dropped after bounded
+admission. Allocated bytes include full reserved capacities. Retained
+bytes use the initialized operation count and actual key lengths or full
+log size. Both include native handles. Worker RSS additionally includes
+host objects, fixture checks, compiler bridge loading and snapshot
+scratch. Input preparation, allocation and independent result checks
+are outside native timers. Both modes use the same full-map writer.

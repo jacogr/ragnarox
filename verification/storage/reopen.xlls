@@ -1,0 +1,53 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Both readers use the same signed snapshot probe and log bytes.
+&include "admission.xlls"
+&import <lib:slice> { @slice.from }
+&import <rx-storage:tip> { %Tip, %StoreID, @tip.initial }
+&import <rx-storage:files> { @files.acquire_existing, @files.close }
+&import <rx-storage:bounded> { %Location, %Bounded, @bounded.open, @bounded.close }
+
+; Match caller-owned host allocations to the actual compiled layouts.
+define i64 @rx_pin_bytes() {
+	&ret &sizeof(%Bounded)
+}
+
+; Allocate exactly the required number of operation locations.
+define i64 @rx_location_bytes() {
+	&ret &sizeof(%Location)
+}
+
+; A distinct read descriptor allows release of the temporary admission lock.
+define i1 @rx_bounded(ptr(%Run) %run, ptr(%Bounded) %pin, i32 %parent,
+		ptr(&const %StoreID) %id, ptr(%Location) %rows, i64 %count,
+		ptr(i8) %keys, i64 %length, ptr(i8) %scratch, i64 %capacity) {
+	~floor: %Tip
+	&try @tip.initial(%id[0], ~floor)
+	&try @files.acquire_existing(%parent, &s"db\00", %run[0]/files)
+	%index = @slice.from(%rows, %count)
+	%names = @slice.from<i8>(%keys, %length)
+	%space = @slice.from<i8>(%scratch, %capacity)
+	%ok = @bounded.open(%run[0]/files, %id[0], ~floor, %index, %names, %space, %pin[0], %run[0]/store)
+	%closed = @files.close(%run[0]/files)
+	; Drop the new reader on a failed lock close too.
+	&if and i1 %ok, &(xor i1 %closed, true) { @bounded.close(%pin[0]) }
+	&ret and i1 %ok, %closed
+}
+
+; Report initialized entries separately from host allocation capacity.
+define i64 @rx_count(ptr(%Run) %run, ptr(%Bounded) %pin, i1 %bounded) {
+	; The bounded reader owns an independent index.
+	&if %bounded { &ret %pin[0]/count }
+	&ret %run[0]/session/index/count
+}
+
+; Packed key lengths are independent of descriptor stride.
+define i64 @rx_keys(ptr(%Bounded) %pin) {
+	&ret %pin[0]/keys/pos
+}
+
+; Close the separate reader after all snapshots are checked.
+define i1 @rx_release_pin(ptr(%Bounded) %pin) {
+	&ret @bounded.close(%pin[0])
+}
