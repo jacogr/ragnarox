@@ -7,9 +7,14 @@
 &import <lib:reader> { %Reader, @reader.from, @reader.empty }
 &import <lib:str> { @str.equal }
 &import <lib:hashing/blake2b> { @blake2b.256 }
-&import <rx-types:config> { %Config }
+&import <lib:writer> { @writer.from }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-network:validator> { @network.validator }
 &import <rx-types:digest> { %WorkDigest }
-&import <rx-types:report> { %WorkReport, @report.read }
+&import <rx-types:report> { %WorkReport, @report.read, @report.stage }
 &import <rx-work:bundle> { %Bundle, %BundleSpace, @bundle.read }
 
 ; A request or context must supply the entire digest before any lookup.
@@ -32,6 +37,47 @@ define ?%WorkReport @ce136.report(%Config %cfg, %Bytes %request, %Bytes %wire, %
 	; The hash cannot legitimize a structurally invalid suffix.
 	&if !@reader.empty(~r) { &ret(none) }
 	&ret %report
+}
+
+; Use the prior assignment and the signer roster from its admitted guarantee.
+; Return the canonical report in caller scratch for historical evaluation.
+define ?%Bytes @ce147.source(%Config %cfg, &const %AuditBlock ~block, i64 %core,
+		&const %Assignment ~prior, %Slice(%ValidatorKey) %signers, %Bytes %server, %Slice(i8) %scratch) {
+	; The accepted availability event fixes the core and the report identity.
+	&if !~prior/present { &ret(none) }
+	; Use the configured validator population to derive the core count.
+	&if !@config.validators(%cfg, ~block/validators/len) { &ret(none) }
+	; Require one availability entry per historical core.
+	&if icmp ne i64 ~block/reports/len, &(udiv i64 ~block/validators/len, 3) { &ret(none) }
+	; Reject an out-of-range core before indexing the duty list.
+	&if icmp uge i64 %core, ~block/reports/len { &ret(none) }
+	; An unavailable core creates no audit duty.
+	&if !~block/reports/data[%core]/present { &ret(none) }
+	; A report assigned to a different core cannot satisfy this duty.
+	&if icmp ne i64 %core, ~prior/guarantee/report/core/value { &ret(none) }
+	%index = &try @network.validator(%cfg, %signers, %server)
+	%count = ~prior/guarantee/count
+	; Only credentials in the admitted prefix designate actual guarantors.
+	&if icmp ult i64 %count, 2 { &ret(none) }
+	; Stay within the three credential slots in the guarantee.
+	&if icmp ugt i64 %count, 3 { &ret(none) }
+	~i: i64 = 0
+	; Resolve by signer identity even if the current validator set has changed.
+	&while icmp ult i64 ~i, %count {
+		; Compare the entire canonical report before using the erasure root.
+		&if icmp eq i64 ~prior/guarantee/credentials[~i]/validator, %index {
+			~w = @writer.from(%scratch)
+			; Reject a partial encoding before hashing any scratch bytes.
+			&if !@report.stage(~w, %cfg, ~prior/guarantee/report) { &ret(none) }
+			%wire = @slice.from<&const i8>(%scratch/data, ~w/pos)
+			%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+			; Bind the entire canonical report to the accepted duty digest.
+			&if !@matches(%hash, %wire) { &ret(none) }
+			&ret %wire
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
 }
 
 ; Match the request to a previously authenticated report on both ends.

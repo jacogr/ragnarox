@@ -30,6 +30,7 @@ def bridge(path, adapter, level):
     # Carry every token at full width through the borrowed-event ABI.
     for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*7),
                        ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
+                       ("bundle", [ptr, ptr, ptr]), ("answer", [ptr, U, ptr]),
                        ("begin", [ptr, U]), ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
                        ("apply", [ptr, U, ptr, U]), ("complete", [ptr]), ("ack", [ptr, U, c.c_uint8])):
         fn = getattr(lib, "rx_" + name)
@@ -250,11 +251,52 @@ def pages(lib, nodes):
             sent = True
     require(sent, "missing wrong-parent response")
     state_pages(lib, a, b, target)
+    bundles(lib, a, b, target)
     # Withhold the other endpoint until the new request expires.
     require(lib.rx_fetch(a.owner, target), "retry after malformed page")
     require(not poll(lib, a, 5500, 50, True), "unexpected immediate page")
     require(not poll(lib, a, 10500, 50, True), "late page")
     require(not lib.rx_pending_page(a.owner, target), "fetch timeout")
+
+
+# Check exact transport bytes, shared slots and reset on an unavailable bundle.
+def bundles(lib, a, b, target):
+    root = bytes(range(32))
+    require(not lib.rx_bundle(a.owner, target, c.byref(view(root[:-1]))), "short root")
+    require(not lib.rx_bundle(a.owner, target, c.byref(view(root + b"x"))), "long root")
+    # Reject the first request. Reuse the same peer for a full-size reply and a small one.
+    for body in (None, bytes(range(256)) * 1024, b"z" * 265):
+        require(lib.rx_bundle(a.owner, target, c.byref(view(root))), "bundle query")
+        require(not lib.rx_fetch(a.owner, target), "shared bundle slot")
+        deadline = time.monotonic() + 10
+        served = False
+        received = None
+        # Both endpoints must complete the original exchange before reusing its storage.
+        while lib.rx_pending_page(a.owner, target):
+            require(time.monotonic() < deadline, "bundle deadline")
+            incoming = poll(lib, b, 5500, 50, True)
+            # A request without an admitted source must receive a reset.
+            if incoming:
+                require(not served and incoming[0] == a.key and incoming[2:] == (147, False, b"", root), "root")
+                token = incoming[1]
+                require(not lib.rx_ack(b.owner, token, ACCEPT), "bare bundle acceptance")
+                # Simulate a guarantor with no available bundle.
+                if body is None:
+                    require(lib.rx_ack(b.owner, token, REJECT), "unavailable")
+                # Rejected staging attempts cannot consume the live token.
+                else:
+                    require(not lib.rx_answer(b.owner, token, c.byref(view(b""))), "empty bundle")
+                    require(not lib.rx_answer(b.owner, token, c.byref(view(bytes(262145)))), "oversize bundle")
+                    require(lib.rx_answer(b.owner, token, c.byref(view(body))), "bundle reply")
+                    require(not lib.rx_answer(b.owner, token, c.byref(view(body))), "spent bundle token")
+                served = True
+            response = poll(lib, a, 5500, 50, True)
+            # Require one complete response matching the retained request and peer.
+            if response:
+                require(received is None and response[0] == b.key and response[2:] == (147, True, root, body), "bundle")
+                received = response[5]
+                require(lib.rx_ack(a.owner, response[1], ACCEPT), "bundle release")
+        require(served and received == body, "bundle delivery")
 
 
 # Interrupt a traversal, invalidate a second and restart to verified completion.
@@ -417,7 +459,7 @@ def main():
                 nodes.append(node)
             exercise(lib, nodes)
             pages(lib, nodes)
-            print(level, "UP 0, CE 128 and CE 129 sessions passed", flush=True)
+            print(level, "UP 0, CE 128, CE 129 and CE 147 sessions passed", flush=True)
 
 
 # Do not open listeners on import.

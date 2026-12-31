@@ -3,6 +3,7 @@
 
 ; Standard Tiny announcement and catch-up sessions. No state or transaction is
 ; borrowed across a poll. Only the caller decides how to act on a valid hint.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <lib:str> { @str.equal }
 &import <rx-types:block> { %BlockSlots }
 &import <rx-types:submissions> { %Preimage }
@@ -18,7 +19,7 @@
 &import <rx-network:range> { @ce129.request, @ce129.query }
 &import <rx-network:serve> { @ce129.serve }
 &import <rx-network:streams> { @stream.start }
-&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.stage, @network.exchange.page,
+&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.width, @network.exchange.stage, @network.exchange.page,
 	&NetworkPhase::Idle, &NetworkPhase::Acknowledge, &NetworkPhase::Opening, &NetworkPhase::Done, &NetworkPhase::Deliver }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny }
@@ -142,6 +143,7 @@ define i1 @network.session.fetch(&ref %NetworkSession ~s, %Bytes %peer, %BlockQu
 	&try icmp ule i32 %query/maximum, 16
 	%dst = @slice.from(&addr(~s/lanes[%i]/fetch/request[0]), 37)
 	&try(success) @blocks.request(%query, %dst)
+	~s/lanes[%i]/fetch/channel/kind = 128
 	~s/lanes[%i]/fetch/requestSize = 37
 	~s/lanes[%i]/fetch/phase = &NetworkPhase::Opening
 	~s/lanes[%i]/fetch/expires = add i64 ~s/manager/now, 5000
@@ -157,8 +159,24 @@ define i1 @network.session.state(&ref %NetworkSession ~s, %Bytes %peer, &const %
 	&try icmp eq i8 ~s/lanes[%i]/fetch/phase, &NetworkPhase::Idle
 	%dst = @slice.from(&addr(~s/lanes[%i]/fetch/request[0]), 98)
 	&try(success) @ce129.request(~sync/query, %dst)
+	~s/lanes[%i]/fetch/channel/kind = 129
 	~s/lanes[%i]/fetch/requestSize = 98
 	~s/lanes[%i]/fetch/revision = ~sync/target/revision
+	~s/lanes[%i]/fetch/phase = &NetworkPhase::Opening
+	~s/lanes[%i]/fetch/expires = add i64 ~s/manager/now, 5000
+	&ret true
+}
+
+; Reserve a direct bundle request after checking the historical guarantor.
+; The owner must retain the admitted assignment until validation or retry.
+define i1 @network.session.audit(&ref %NetworkSession ~s, %Bytes %peer, i8 %kind, %Bytes %body) {
+	&try icmp eq i8 %kind, 147
+	&try icmp eq i64 %body/len, 32
+	%i = &try(success) @network.session.locate(~s, %peer)
+	&try icmp eq i8 ~s/lanes[%i]/fetch/phase, &NetworkPhase::Idle
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~s/lanes[%i]/fetch/request[0]), ptr %body/data, i64 32, i1 false)
+	~s/lanes[%i]/fetch/channel/kind = %kind
+	~s/lanes[%i]/fetch/requestSize = 32
 	~s/lanes[%i]/fetch/phase = &NetworkPhase::Opening
 	~s/lanes[%i]/fetch/expires = add i64 ~s/manager/now, 5000
 	&ret true
@@ -172,6 +190,28 @@ define private i1 @network.session.current(&const %NetworkSession ~s, i64 %i, &c
 	&try and i1 %p/policy/local, %p/policy/remote
 	&try icmp ne i64 %p/link/handle, 0
 	&ret icmp eq i64 %p/link/handle, ~s/lanes[%i]/parent
+}
+
+; Copy a checked bundle before releasing the historical assignment.
+define i1 @network.session.answer(&ref %NetworkSession ~s, i64 %token, %Bytes %body, %Bytes %proof) {
+	&try icmp ne i64 %token, 0
+	&try icmp ne i64 %body/len, 0
+	&try icmp eq i64 %proof/len, 0
+	~i: i64 = 0
+	; Only a delivered request can authorize a response.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		; Match both the operation and the live connection before staging.
+		&if icmp eq i64 ~s/lanes[~i]/serve/token, %token {
+			&try @network.session.current(~s, ~i, ~s/lanes[~i]/serve)
+			&try icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 147
+			&try @network.exchange.stage(~s/lanes[~i]/serve, ~s/lanes[~i]/reply, %body)
+			~s/lanes[~i]/serve/token = 0
+			~s/lanes[~i]/serve/expires = add i64 ~s/manager/now, 5000
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
 }
 
 ; Copy proof and pairs from a matching pinned posterior before returning.
@@ -283,8 +323,7 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 		; Issue the operation exactly once.
 		&if icmp eq i64 ~t/channel/handle, 0 {
 			%handle = &try(success) @link.control(~ep, &NetOp::Open, %parent, 0)
-			%kind = select i1 &(icmp eq i64 ~t/requestSize, 98), i8 129, i8 128
-			~t/channel = @channel.start(%handle, true, %kind)
+			~t/channel = @channel.start(%handle, true, ~t/channel/kind)
 			~out/progress = true
 			&ret true
 		}
@@ -310,6 +349,13 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 			&if icmp eq i8 ~t/channel/kind, 129 {
 				; Reject malformed requests before asking for a snapshot.
 				&if !~t/channel/opener { &try(success) @ce129.query(%body) }
+			; The caller checks the bundle against the original historical report.
+			} &else &if icmp eq i8 ~t/channel/kind, 147 {
+				; Direct retrieval has one nonempty response or an exact root request.
+				&if ~t/channel/opener {
+					&try icmp ne i64 %body/len, 0
+				; A request carries exactly one erasure root.
+				} &else { &try icmp eq i64 %body/len, 32 }
 			; Block responses must match the retained outgoing query.
 			} &else &if ~t/channel/opener {
 				&try @network.session.checked(%request, %body)
@@ -361,8 +407,9 @@ define private i1 @network.session.work(&ref %NetworkTransfer ~t, &ref %NetworkB
 define private i1 @network.session.decision(&ref %NetworkTransfer ~t, %NetworkDecision %decision) {
 	; A deferred event stays in delivery with the same absolute deadline.
 	&if icmp eq i8 %decision, &NetworkDecision::Defer { &ret true }
-	%block = and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 128)
-	&try or i1 %block, &(icmp eq i8 %decision, &NetworkDecision::Reject)
+	%plain = or i1 &(icmp eq i8 ~t/channel/kind, 128), &(icmp eq i8 ~t/channel/kind, 147)
+	%response = and i1 ~t/channel/opener, %plain
+	&try or i1 %response, &(icmp eq i8 %decision, &NetworkDecision::Reject)
 	~t/token = 0
 	~t/phase = &NetworkPhase::Done
 	&ret true
@@ -494,7 +541,7 @@ define private i1 @network.session.candidate(&ref %NetworkLane ~lane, &ref %Endp
 		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
 		&try icmp eq i8 %step, &ChannelStep::Kind
 		; Hand a supported common exchange to its separate bounded reader.
-		&if or i1 &(icmp eq i8 ~lane/candidate/kind, 128), &(icmp eq i8 ~lane/candidate/kind, 129) {
+		&if icmp ne i64 &(@network.exchange.width(~lane/candidate/kind)), 0 {
 			&try @network.exchange.accept(~lane/serve, ~lane/candidate, %now)
 			~lane/candidate = zeroinitializer
 			~lane/opened = false

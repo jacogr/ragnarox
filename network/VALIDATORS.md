@@ -173,6 +173,33 @@ digest. The returned views borrow immutable input and caller scratch.
   report comparison. On failure use CE 138 recovery. A failed direct
   response alone cannot establish an invalid work report.
 
+### Live Tiny bundle retrieval
+
+Use the prior assignment for the exact core and the signer roster from
+the original guarantee rotation. On both ends call `@ce147.source` with
+the accepted audit block and the authenticated server key. It checks
+the credential position and stages the canonical report in caller
+scratch. Keep this history pinned for the exchange. Recheck it before
+using a response after any local head change.
+
+* Call `@network.session.audit` with the peer, kind 147 and the 32-byte
+  erasure root. One outgoing slot per peer is shared with CE 128 and 129.
+* The guarantor checks the incoming root and retained bytes with
+  `@ce147.bundle`. Pass the complete bundle and an empty proof to
+  `@network.session.answer`. The session copies it before returning.
+  Reject unavailable or mismatched requests. The live Tiny limit is
+  256 KiB. Larger bundles require a different retrieval path.
+* Wait for the single response frame and FIN. Compare the peer and
+  retained request to the original assignment. Check the returned body
+  with `@ce147.bundle` before accepting it. Copy the bytes before releasing
+  the event and supply them to `@audit.evaluate` with the canonical report
+  and exact historical service view. A successful transfer alone supplies
+  neither an audit decision nor evidence of shard custody.
+
+The [listener exercise](../verification/network/up.py) uses opaque bytes
+to check limits, reset and reuse. The [signed fixture](LOOPBACK.md)
+describes the separate checks for execution and custody.
+
 ## CE 137 distribution
 
 The authenticated assurer sends the shared request and finishes.
