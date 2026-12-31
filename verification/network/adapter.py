@@ -227,7 +227,11 @@ def exchange(left, right, a, b):
                 if sent == len(payload):
                     # An open writing half cannot yet have a terminal acknowledgment.
                     expected = ERROR if SENT in left.unsupported else PENDING
-                    require(left.call(SENT, outgoing).status == expected, "premature acknowledgment")
+                    poll = left.call(SENT, outgoing)
+                    require(poll.status == expected, "premature acknowledgment")
+                    # An unfinished transfer reports no progress on this poll.
+                    if expected == PENDING:
+                        require(poll.value == 0, "progress before FIN")
                     left.ready(FINISH, outgoing)
         # Stream identity becomes available with the first data.
         if other is None:
@@ -267,7 +271,8 @@ def exchange(left, right, a, b):
     e = wait(left, right, lambda: left.call(RECEIVE, outgoing, dst=buf))
     require((e.status, e.value) == (RESET_BY_PEER, 456), "reset code")
     # Both sides must retain terminal states across extra polls.
-    require(left.call(RECEIVE, outgoing, dst=buf).status == RESET_BY_PEER, "lost reset")
+    again = left.call(RECEIVE, outgoing, dst=buf)
+    require((again.status, again.value) == (RESET_BY_PEER, 456), "lost reset")
     require(right.call(SENT, incoming).status == ERROR, "false acknowledgement")
     require(left.call(SEND, outgoing, src=b"!").status == ERROR, "post-FIN write")
     left.ready(CLOSE, outgoing)
@@ -276,7 +281,8 @@ def exchange(left, right, a, b):
     tx = right.ready(OPEN, accept)
     rx = left.ready(INCOMING, dial)
     require(wait(left, right, lambda: right.call(STREAM, tx)).status == OPENED, "reverse open")
-    require(wait(left, right, lambda: right.call(SEND, tx, src=b"q")).value == 1, "reverse write")
+    sent_back = wait(left, right, lambda: right.call(SEND, tx, src=b"q"))
+    require((sent_back.status, sent_back.value) == (DATA, 1), "reverse write")
     require(wait(left, right, lambda: left.call(STREAM, rx)).status == OPENED, "reverse accept")
     require(left.call(STOP, rx, 1 << 62).status == ERROR, "oversized stop code")
     # Unsupported stop must leave the received byte available.
@@ -307,7 +313,8 @@ def exchange(left, right, a, b):
         else:
             event = wait(left, right, lambda: right.call(SENT, tx))
             require((event.status, event.value) == (STOPPED, 7), "stop code")
-            require(right.call(SENT, tx).status == STOPPED, "lost stop")
+            again = right.call(SENT, tx)
+            require((again.status, again.value) == (STOPPED, 7), "lost stop")
     # Both successful cancellation and explicit refusal must preserve writes.
     written = wait(left, right, lambda: left.call(SEND, rx, src=b"r"))
     require((written.status, written.value) == (DATA, 1), "reverse response")
