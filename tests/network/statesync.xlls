@@ -1,0 +1,83 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-trie:node> { %Node }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-network:range> { @ce129.request }
+&import <rx-network:serve> { @ce129.serve }
+&import <rx-network:statesync> { %StateSync, %StateTarget, @statesync.begin, @statesync.page, @statesync.finish }
+
+; A continuation crossing FF must not skip the next key or accept the prior page.
+&test "CE 129 stages complete coverage at an independently pinned target" {
+	~entries: [2 x %Entry] = zeroinitializer
+	~entries[0]/key[30] = 255
+	~entries[1]/key[0] = 128
+	~entries[1]/value = &s"abc"
+	%rows = @slice.from<&const %Entry>(&addr(~entries[0]), 2)
+	~indices: [2 x i64]
+	%order = @slice.from(&addr(~indices[0]), 2)
+	~target: %StateTarget = zeroinitializer
+	~target/hash[0] = 42
+	~target/revision = 17
+	&try @trie.root(%rows, %order, ~target/root)
+	~view: %View
+	&try @view.open(~target/hash, ~target/root, %rows, %order, ~view)
+	~sync: %StateSync = zeroinitializer
+	&try @statesync.begin(~sync, ~target, 200)
+	~nodes: [3 x %Node]
+	~buf: [80 x i8]
+	~req: [98 x i8]
+	~data: [67 x i8]
+	~out: [2 x %Entry]
+	~import: %View = zeroinitializer
+	%proof = @slice.from(&addr(~nodes[0]), 3)
+	%body = @slice.from(&addr(~buf[0]), 80)
+	%request = @slice.from(&addr(~req[0]), 98)
+	%staging = @slice.from(&addr(~data[0]), 67)
+	%stored = @slice.from<&const i8>(&addr(~data[0]), 67)
+	%space = @slice.from(&addr(~out[0]), 2)
+	%first = &try(success) @ce129.serve(~sync/query, ~view, %proof, %body)
+	%q = &try(success) @ce129.request(~sync/query, %request)
+	&try @statesync.page(~sync, ~target, %q, %first/proof, %first/pairs, %space, %staging)
+	&try icmp eq i64 ~sync/count, 1
+	&try icmp eq i8 ~sync/query/lo[29], 1
+	&try icmp eq i8 ~sync/query/lo[30], 0
+	&try !@statesync.finish(~sync, ~target, %stored, %space, %order, ~import)
+	&try !~import/live
+	~replay = ~sync
+	&try !@statesync.page(~replay, ~target, %q, %first/proof, %first/pairs, %space, %staging)
+	&try !~replay/started
+	; A changed local revision or proof cannot append even a correct second body.
+	%second = &try(success) @ce129.serve(~sync/query, ~view, %proof, %body)
+	%next = &try(success) @ce129.request(~sync/query, %request)
+	~stale = ~target
+	~stale/revision = 18
+	~replay = ~sync
+	&try !@statesync.page(~replay, ~stale, %next, %second/proof, %second/pairs, %space, %staging)
+	~replay = ~sync
+	~nodes[0][31] = xor i8 ~nodes[0][31], 1
+	&try !@statesync.page(~replay, ~target, %next, %second/proof, %second/pairs, %space, %staging)
+	~nodes[0][31] = xor i8 ~nodes[0][31], 1
+	&try @statesync.page(~sync, ~target, %next, %second/proof, %second/pairs, %space, %staging)
+	&try !~sync/complete
+	; The two rows need an authenticated empty suffix before publication.
+	%end = &try(success) @ce129.serve(~sync/query, ~view, %proof, %body)
+	%last = &try(success) @ce129.request(~sync/query, %request)
+	&try icmp eq i64 %end/count, 0
+	&try @statesync.page(~sync, ~target, %last, %end/proof, %end/pairs, %space, %staging)
+	@view.release(~view)
+	&try ~sync/complete
+	~replay = ~sync
+	&try !@statesync.finish(~replay, ~stale, %stored, %space, %order, ~import)
+	~replay = ~sync
+	~data[66] = xor i8 ~data[66], 1
+	&try !@statesync.finish(~replay, ~target, %stored, %space, %order, ~import)
+	&try !~import/live
+	~data[66] = xor i8 ~data[66], 1
+	&try @statesync.finish(~sync, ~target, %stored, %space, %order, ~import)
+	&try icmp eq i64 ~import/entries/len, 2
+	&try icmp eq i8 ~import/entries/data[1]/value/data[2], 99
+	@view.release(~import)
+}

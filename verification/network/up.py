@@ -24,12 +24,14 @@ def bridge(path, adapter, level):
                         libraries=(adapter.resolve(),))
     ptr = c.c_void_p
     lib.rx_session_size.restype = U
+    lib.rx_sync_size.restype = U
     lib.rx_announce.argtypes = [ptr, ptr]
     lib.rx_announce.restype = U
     # Carry every token at full width through the borrowed-event ABI.
     for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*7),
                        ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
-                       ("ack", [ptr, U, c.c_uint8])):
+                       ("begin", [ptr, U]), ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
+                       ("apply", [ptr, U, ptr, U]), ("complete", [ptr]), ("ack", [ptr, U, c.c_uint8])):
         fn = getattr(lib, "rx_" + name)
         fn.argtypes = args
         fn.restype = c.c_bool
@@ -48,7 +50,7 @@ def poll(lib, node, now, budget, common=False):
         require(peer.size == 32 and body.size <= 262144, "borrowed span")
         # A requester must receive the same query it sent alongside the checked response.
         if common:
-            require(request.size <= 37, "retained request")
+            require(request.size <= (98 if kind.value == 129 else 37), "retained request")
             return (c.string_at(peer.data, peer.size), token.value, kind.value, response.value,
                     c.string_at(request.data, request.size), c.string_at(body.data, body.size))
         require(kind.value == 0 and 0 < body.size <= 16384, "expected UP 0")
@@ -247,6 +249,7 @@ def pages(lib, nodes):
             require(lib.rx_reply(b.owner, incoming[1], c.byref(view(bad))), "unrelated reply")
             sent = True
     require(sent, "missing wrong-parent response")
+    state_pages(lib, a, b, target)
     # Withhold the other endpoint until the new request expires.
     require(lib.rx_fetch(a.owner, target), "retry after malformed page")
     require(not poll(lib, a, 5500, 50, True), "unexpected immediate page")
@@ -254,6 +257,65 @@ def pages(lib, nodes):
     require(not lib.rx_pending_page(a.owner, target), "fetch timeout")
 
 
+# Interrupt a traversal, invalidate a second and restart to verified completion.
+def state_pages(lib, a, b, target):
+    storage = U * ((lib.rx_sync_size() + 7) // 8)
+    # Keep one partial owner solely to challenge a later continuation token.
+    replacement = storage()
+    require(lib.rx_begin(replacement, 18), "replacement traversal")
+    # Advance revision 18 once so its second query matches the later revision 17 continuation.
+    for revisions in ((18,), (17,), (17, 18), (17, 17, 17)):
+        cursor = replacement if revisions == (18,) else storage()
+        # Two separate rows and a final empty suffix establish full coverage.
+        for index, rev in enumerate(revisions):
+            require(lib.rx_state(a.owner, target, cursor), "state query")
+            require(not lib.rx_fetch(a.owner, target), "shared request bound")
+            deadline = time.monotonic() + 10
+            query = None
+            # A request and both reply frames must complete on the same link.
+            while True:
+                require(time.monotonic() < deadline, f"state deadline at page {index}")
+                incoming = poll(lib, b, 5500, 50, True)
+                # The view must be released before the next provider call.
+                if incoming:
+                    require(incoming[0] == a.key and incoming[2:5] == (129, False, b"") and query is None, "state request")
+                    query = incoming[5]
+                    require(len(query) == 98 and query[0] == 42, "target")
+                    require(lib.rx_serve(b.owner, incoming[1]), "serve")
+                reply = poll(lib, a, 5500, 50, True)
+                # A partially delivered page cannot be applied.
+                if not reply:
+                    continue
+                require(reply[0] == b.key and reply[2:5] == (129, True, query), "state response")
+                require(len(reply[5]) == (32, 35, 0)[index], "pair extent")
+                token = reply[1]
+                require(not lib.rx_ack(a.owner, token, ACCEPT), "unchecked state acceptance")
+                # A replacement cursor produces the same first wire at a different revision.
+                if index == 0 and rev == 17:
+                    fresh = storage()
+                    require(lib.rx_begin(fresh, 18), "replacement cursor")
+                    before = bytes(fresh)
+                    require(not lib.rx_apply(a.owner, token, fresh, 18), "replacement revision")
+                    require(not lib.rx_apply(a.owner, token, fresh, 17), "replacement cursor")
+                    require(bytes(fresh) == before, "replacement cursor changed")
+                # Even a partially staged replacement must remain byte-for-byte unchanged.
+                if index == 1:
+                    before = bytes(replacement)
+                    require(not lib.rx_apply(a.owner, token, replacement, 18), "replacement continuation")
+                    require(bytes(replacement) == before, "replacement staging changed")
+                # Only the original revision can consume the retained token.
+                current = rev == revisions[0]
+                before = bytes(cursor)
+                require(lib.rx_apply(a.owner, token, cursor, rev) == current, "revision")
+                # A stale local target must not invalidate the original cursor either.
+                if not current:
+                    require(bytes(cursor) == before, "stale target changed staging")
+                require(lib.rx_ack(a.owner, token, REJECT) == (not current), "spent state token")
+                require(lib.rx_complete(cursor) == (index == 2), "publication")
+                break
+            # Retire the transfer before requesting the next range.
+            for node in (a, b):
+                require(not poll(lib, node, 5500, 50, True), "duplicate state page")
 # Ask again as soon as FIN arrives, even if delivery acknowledgment is in flight.
 def consecutive(lib, a, b, other, query, wire):
     target = c.byref(view(b.key))
@@ -355,7 +417,7 @@ def main():
                 nodes.append(node)
             exercise(lib, nodes)
             pages(lib, nodes)
-            print(level, "UP 0 and CE 128 sessions passed", flush=True)
+            print(level, "UP 0, CE 128 and CE 129 sessions passed", flush=True)
 
 
 # Do not open listeners on import.

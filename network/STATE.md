@@ -87,3 +87,54 @@ empty response and an unknown header causes a reset.
 The local fixture supplies the trusted target. This checks transport,
 pagination and proof verification. It performs no chain selection,
 state import or database update.
+
+## Isolated full-state traversal
+
+[statesync.xlls](statesync.xlls) retains the header hash, posterior root
+and history revision from an independently trusted local target. Resolve
+these together again before each page and before publication. No peer
+supplies a trusted root.
+
+* Start a zeroed `%StateSync` with `@statesync.begin`. Keep the same
+  private staging allocation for the traversal. Send the exact current
+  `query` only while `started` is true and `complete` is false.
+* After both response frames and clean FIN, pass the retained request,
+  proof and pair bytes to `@statesync.page`. It checks the current
+  target and continuation, verifies the proof, copies the canonical
+  pairs and advances beyond the last proved key. A proven empty suffix
+  or a page through the all-ones key completes coverage. The per-body
+  cap is 256 KiB. Total staging is capped at 16 MiB and 65,536 entries,
+  subject to smaller caller limits.
+* Release page scratch and network buffers after the call. A failed
+  page, revision change or interrupted traversal requires discarding
+  staging and restarting from a freshly pinned target.
+* Only `@statesync.finish` may publish the complete ordered view. It
+  checks the target again and recomputes the root over every staged
+  entry. Keep the staging bytes and output entries immutable until
+  `@view.release`. Neither the partial buffers nor the completed view
+  updates the caller's SQLite store, chain selection or finality.
+
+## Live Tiny pages
+
+Use `@network.session.state` with the selected peer and active traversal.
+It retains the 98-byte query and its local revision in the outgoing slot
+shared with CE 128. Only the query goes on the wire. A revision mismatch
+leaves the token available for rejection and the supplied cursor untouched. On
+kind 129 the responder calls `@network.session.serve` with a pinned view
+matching the requested hash. Release the view after the call. The session
+retains separate frames for the witness (up to 497 nodes or 31,808 bytes)
+and the pairs (up to 256 KiB), including an empty second frame.
+
+A response token becomes available only after both frames and FIN.
+Pass it to `@network.session.apply` with a fresh trusted target, disjoint
+row scratch and private staging. It performs the page check above and
+consumes the token on success. Generic Accept cannot bypass verification.
+Reject a failed response, discard staging and retry from a new target.
+On expiry or link loss discard the traversal even if the last page
+succeeded. Request a continuation only when the previous slot is idle.
+
+The [six-listener exercise](../verification/network/up.py) discards a
+partial traversal, rejects a changed local revision, then starts over and
+checks the entire two-row root after a third, empty page. The source and
+independently reconstructed target are synthetic. This test makes no
+claim about database installation or interoperability with other clients.

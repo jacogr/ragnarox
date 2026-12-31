@@ -12,6 +12,13 @@
 &import <rx-network:session> { %NetworkSession, %NetworkDecision, @network.session.snapshot, @network.session.announce,
 	@network.session.step, @network.session.ack }
 
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-network:statesync> { %StateSync, %StateTarget, @statesync.begin, @statesync.finish }
+&import <rx-network:session> { @network.session.state, @network.session.serve, @network.session.apply }
+
+%FixtureSync = &struct { sync: %StateSync, data: [67 x i8] }
+
 ; The node allocates this state once and keeps it at the same address.
 define i64 @rx_session_size() {
 	&ret &sizeof(%NetworkSession)
@@ -111,4 +118,74 @@ define i1 @rx_hold(&ref %NetworkSession ~s) {
 	&if icmp ne i8 ~s/lanes[%i]/serve/phase, &NetworkPhase::Acknowledge { &ret false }
 	~s/cursor = urem i64 &(add i64 ~s/cursor, 1), &(mul i64 %count, 5)
 	&ret ~s/lanes[%i]/opened
+}
+
+; Keep the receiving cursor and private bytes outside the session.
+define i64 @rx_sync_size() {
+	&ret &sizeof(%FixtureSync)
+}
+
+; Reconstruct a local target without consulting any remote data.
+define private i1 @fixture.target(&ref %StateTarget ~target, &ref [2 x %Entry] ~entries) {
+	~entries[0]/key[30] = 255
+	~entries[1]/key[0] = 128
+	~entries[1]/value = &s"abc"
+	~target/hash[0] = 42
+	~target/revision = 17
+	~indices: [2 x i64]
+	&ret @trie.root(@slice.from<&const %Entry>(&addr(~entries[0]), 2), @slice.from(&addr(~indices[0]), 2), ~target/root)
+}
+
+; Bind a fresh traversal to an independently selected local revision.
+define i1 @rx_begin(&ref %FixtureSync ~f, i64 %revision) {
+	~target: %StateTarget = zeroinitializer
+	~entries: [2 x %Entry] = zeroinitializer
+	&try @fixture.target(~target, ~entries)
+	~target/revision = %revision
+	&ret @statesync.begin(~f/sync, ~target, 200)
+}
+
+; A fresh owner starts from zero and a continuation uses its saved cursor.
+define i1 @rx_state(&ref %NetworkSession ~s, &const %Bytes ~peer, &ref %FixtureSync ~f) {
+	; Start only an unused traversal.
+	&if !~f/sync/started { &try @rx_begin(~f, 17) }
+	&ret @network.session.state(~s, ~peer, ~f/sync)
+}
+
+; Release the serving view before sending even the first response byte.
+define i1 @rx_serve(&ref %NetworkSession ~s, i64 %token) {
+	~target: %StateTarget = zeroinitializer
+	~entries: [2 x %Entry] = zeroinitializer
+	&try @fixture.target(~target, ~entries)
+	~indices: [2 x i64]
+	~view: %View
+	&try @view.open(~target/hash, ~target/root, @slice.from<&const %Entry>(&addr(~entries[0]), 2),
+		@slice.from(&addr(~indices[0]), 2), ~view)
+	%ok = @network.session.serve(~s, %token, ~view)
+	@view.release(~view)
+	&ret %ok
+}
+
+; Supply a fresh trusted revision at response delivery.
+define i1 @rx_apply(&ref %NetworkSession ~s, i64 %token, &ref %FixtureSync ~f, i64 %revision) {
+	~target: %StateTarget = zeroinitializer
+	~entries: [2 x %Entry] = zeroinitializer
+	&try @fixture.target(~target, ~entries)
+	~target/revision = %revision
+	~out: [2 x %Entry]
+	&ret @network.session.apply(~s, %token, ~f/sync, ~target, @slice.from(&addr(~out[0]), 2), @slice.from(&addr(~f/data[0]), 67))
+}
+
+; Only the complete traversal may open a view at the original root.
+define i1 @rx_complete(&ref %FixtureSync ~f) {
+	~target: %StateTarget = zeroinitializer
+	~entries: [2 x %Entry] = zeroinitializer
+	&try @fixture.target(~target, ~entries)
+	~out: [2 x %Entry]
+	~indices: [2 x i64]
+	~view: %View = zeroinitializer
+	&try @statesync.finish(~f/sync, ~target, @slice.from<&const i8>(&addr(~f/data[0]), 67),
+		@slice.from(&addr(~out[0]), 2), @slice.from(&addr(~indices[0]), 2), ~view)
+	@view.release(~view)
+	&ret true
 }

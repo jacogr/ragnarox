@@ -1,0 +1,109 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolate one full CE 129 traversal from the node's durable state. The trusted
+; target and current revision always come from the caller, never the reply.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity, %Key }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View, @view.open }
+&import <rx-network:range> { %StateQuery, @ce129.request, @ce129.pairs }
+&import <rx-network:proof> { @ce129.verify }
+
+%StateTarget = &struct { hash: %Identity, root: %Identity, revision: i64 }
+%StateSync = &struct {
+	target: %StateTarget, query: %StateQuery, count: i64, used: i64, started: i1, complete: i1
+}
+
+; Match the signed header, posterior root and local history revision together.
+define private i1 @network.statesync.current(&const %StateSync ~sync, &const %StateTarget ~target) {
+	&try icmp eq i64 ~sync/target/revision, ~target/revision
+	&try @str.equal(@slice.from<&const i8>(&addr(~sync/target/hash[0]), 32),
+		@slice.from<&const i8>(&addr(~target/hash[0]), 32))
+	&ret @str.equal(@slice.from<&const i8>(&addr(~sync/target/root[0]), 32),
+		@slice.from<&const i8>(&addr(~target/root[0]), 32))
+}
+
+; Start with the entire inclusive 248-bit key space.
+define i1 @statesync.begin(&ref %StateSync ~sync, &const %StateTarget ~target, i32 %maximum) {
+	&try !~sync/started
+	&try icmp uge i32 %maximum, 8
+	&try icmp ule i32 %maximum, 262144
+	~sync = zeroinitializer
+	~sync/target = ~target
+	~sync/query/hash = ~target/hash
+	~sync/query/maximum = %maximum
+	~i: i64 = 0
+	; Every bit of the final possible key belongs to the interval.
+	&while icmp ult i64 ~i, 31 {
+		~sync/query/hi[~i] = 255
+		~i = add i64 ~i, 1
+	}
+	~sync/started = true
+	&ret true
+}
+
+; Increment the big-endian key without wrapping the final key back to zero.
+define private i1 @network.statesync.advance(&ref %Key ~key) {
+	~i: i64 = 31
+	; Carry through trailing FF bytes until the first available successor.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		~key[~i] = add i8 ~key[~i], 1
+		; A nonzero result absorbed the carry.
+		&if icmp ne i8 ~key[~i], 0 { &ret true }
+	}
+	&ret false
+}
+
+; Require the exact outstanding request and a complete proof before appending
+; canonical rows. A failed operation invalidates the entire partial traversal.
+define i1 @statesync.page(&ref %StateSync ~sync, &const %StateTarget ~target, %Bytes %request,
+		%Bytes %proof, %Bytes %body, %Slice(%Entry) %rows, %Slice(i8) %staging) {
+	&try ~sync/started
+	&try !~sync/complete
+	~sync/started = false
+	&try @network.statesync.current(~sync, ~target)
+	~expected: [98 x i8]
+	%query = &try(success) @ce129.request(~sync/query, @slice.from(&addr(~expected[0]), 98))
+	&try @str.equal(%query, %request)
+	&try icmp ule i64 %body/len, 262144
+	%page = &try(success) @ce129.verify(~sync/query, ~target/hash, ~target/root, %proof, %body, %rows)
+	%dst = &try(success) @slice.sub(%staging, ~sync/used, %body/len)
+	; Limit total work and storage independently of the caller's capacity.
+	&try icmp ule i64 %body/len, &(sub i64 16777216, ~sync/used)
+	&try icmp ule i64 %page/len, &(sub i64 65536, ~sync/count)
+	; A verified empty suffix proves the interval through its upper bound.
+	&if icmp eq i64 %page/len, 0 {
+		~sync/complete = true
+	; Every nonempty page ends at its last proven key.
+	} &else {
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst/data, ptr %body/data, i64 %body/len, i1 false)
+		~sync/query/lo = %page/data[&(sub i64 %page/len, 1)]/key
+		~sync/complete = xor i1 &(@network.statesync.advance(~sync/query/lo)), true
+	}
+	~sync/used = add i64 ~sync/used, %body/len
+	~sync/count = add i64 ~sync/count, %page/len
+	~sync/started = true
+	&ret true
+}
+
+; Recompute the complete ordered root before exposing a view. Entries borrow
+; immutable staging until release. This operation never installs a posterior.
+define i1 @statesync.finish(&ref %StateSync ~sync, &const %StateTarget ~target, %Bytes %staging,
+		%Slice(%Entry) %rows, %Slice(i64) %order, &ref %View ~view) {
+	&try ~sync/started
+	&try ~sync/complete
+	&try !~view/live
+	~sync/started = false
+	&try @network.statesync.current(~sync, ~target)
+	%body = &try(success) @slice.sub(%staging, 0, ~sync/used)
+	~all = ~sync/query
+	~all/lo = zeroinitializer
+	~all/maximum = 16777224
+	%entries = &try(success) @ce129.pairs(~all, zeroinitializer, %body, %rows)
+	&try icmp eq i64 %entries/len, ~sync/count
+	&ret @view.open(~target/hash, ~target/root, %entries, %order, ~view)
+}
