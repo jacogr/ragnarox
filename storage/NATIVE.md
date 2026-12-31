@@ -280,3 +280,20 @@ When both survive, `@extent.join` restores the exact original for ordinary
 RXB1 decoding. This codec does not change default persistence or retire
 any live data. The descriptor and ancestry index must remain available
 independently of payload retirement.
+
+## Exact version metadata
+
+`@version.open` constructs a sorted signed-hash permutation over
+caller-pinned authenticated metadata. The caller must first bind the store
+identity and every signed parent to its insertion index. Check genesis,
+prior roots, increasing slots, duplicate hashes and hard-finalized ancestry
+before exposing a generation. Rebuilds need fresh scratch. Construction
+uses insertion sort and queries use binary search. The experimental
+index does not replace the chain query API.
+
+`@version.resolve` requires the full signed hash and posterior root
+and distinguishes unknown hash, root mismatch, explicitly retired
+payload and advertised availability. A retired state can coexist with
+an available block and conversely. An advertised payload still needs
+a checked read. A missing live extent is an error. Releasing the handle
+expires all borrowed metadata, independent of other generations.
