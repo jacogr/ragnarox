@@ -1,0 +1,126 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S v1 stream direction and message counts. A transport receipt
+; alone never advances this state. Call only for complete frames and FIN.
+%Exchange = &enum i8 { Invalid, Active, Complete, Cancelled, Rejected, Lost }
+%Stream = &struct {
+	kind: i8, status: %Exchange, requests: i64, replies: i64,
+	requestFin: i1, variable: i1
+}
+%Persistent = &struct { seen: i1, greatest: i64, handle: i64 }
+
+; UP 0 is opened only by the connection initiator. QUIC client-initiated
+; bidirectional IDs have two low zero bits. A delayed older stream loses
+; even after the current one closes. Reset and stop the returned handle.
+define ?i64 @stream.replace(&ref %Persistent ~up, i64 %id, i64 %handle) {
+	; Zero is the empty transport handle, but a valid stream ID.
+	&if icmp eq i64 %handle, 0 { &ret(none) }
+	; Require a valid client bidirectional stream number.
+	&if icmp uge i64 %id, 4611686018427387904 { &ret(none) }
+	; Server and unidirectional streams cannot carry announcements.
+	&if icmp ne i64 &(and i64 %id, 3), 0 { &ret(none) }
+	; Repeated delivery of a handle cannot cause it to reset itself.
+	&if icmp eq i64 %handle, ~up/handle { &ret(none) }
+	; A replacement keeps the greatest observed ID.
+	&if and i1 ~up/seen, &(icmp ule i64 %id, ~up/greatest) { &ret %handle }
+	%old = add i64 ~up/handle, 0
+	~up/seen = true
+	~up/greatest = %id
+	~up/handle = %handle
+	&ret %old
+}
+
+; Forget only the active stream on this connection. The next connection
+; starts with a separate zeroed record.
+define i1 @stream.retire(&ref %Persistent ~up, i64 %handle) {
+	&try icmp ne i64 %handle, 0
+	&try icmp eq i64 %handle, ~up/handle
+	~up/handle = 0
+	&ret true
+}
+
+; Classify a CE kind before consuming its first length. Callers must also
+; select a supported body handler and check the authenticated peer's role.
+define ?%Stream @stream.start(i1 %local, i8 %kind) {
+	~s: %Stream = zeroinitializer
+	~s/kind = %kind
+	~s/status = &Exchange::Active
+	~s/requests = 1
+	; Only six local evidence kinds share the versioned test profile.
+	&if %local {
+		; Never permit a standard kind on this connection.
+		&if icmp ult i8 %kind, 240 { &ret(none) }
+		; Unassigned local kinds are also refused.
+		&if icmp ugt i8 %kind, 245 { &ret(none) }
+		&ret ~s
+	}
+	; Standard v1 CE kinds occupy a disjoint range.
+	&if icmp ult i8 %kind, 128 { &ret(none) }
+	; Do not infer a body format for future assignments.
+	&if icmp ugt i8 %kind, 148 { &ret(none) }
+	; 130 is unassigned and 144 differs from the current GP audit profile.
+	&if or i1 &(icmp eq i8 %kind, 130), &(icmp eq i8 %kind, 144) { &ret(none) }
+	; Counts indexed by kind minus 128. CE 140 starts with the shard list
+	; and requires one additional justification per requested shard.
+	~requests: [21 x i8] = [i8 1, i8 1, i8 0, i8 1, i8 1, i8 2, i8 2, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 0, i8 1, i8 5, i8 1, i8 1]
+	~replies: [21 x i8] = [i8 1, i8 2, i8 0, i8 0, i8 0, i8 0, i8 1, i8 0, i8 1, i8 3, i8 2, i8 1, i8 1, i8 0, i8 0, i8 1, i8 0, i8 0, i8 0, i8 1, i8 2]
+	%i = zext i8 &(sub i8 %kind, 128) to i64
+	~s/requests = zext i8 ~requests[%i] to i64
+	~s/replies = zext i8 ~replies[%i] to i64
+	~s/variable = icmp eq i8 %kind, 140
+	&ret ~s
+}
+
+; Count a complete body, including a zero-length body. For CE 140 supply
+; the verified number of requested shards with the request only.
+define i1 @stream.message(&ref %Stream ~s, i1 %request, i64 %shards) {
+	&try icmp eq i8 ~s/status, &Exchange::Active
+	; Response messages always follow the initiator's FIN.
+	&try icmp ne i1 %request, ~s/requestFin
+	; The variable count is available after decoding the only request.
+	&if ~s/variable {
+		&try %request
+		&try icmp ne i64 %shards, 0
+		&try icmp ule i64 %shards, 6144
+		~s/replies = add i64 %shards, 1
+		~s/variable = false
+	; No other body may change the reply count.
+	} &else { &try icmp eq i64 %shards, 0 }
+	; Count each body in exactly one direction.
+	&if %request {
+		&try icmp ne i64 ~s/requests, 0
+		~s/requests = sub i64 ~s/requests, 1
+		&ret true
+	}
+	&try icmp ne i64 ~s/replies, 0
+	~s/replies = sub i64 ~s/replies, 1
+	&ret true
+}
+
+; Apply only a successful local Finish or a clean incoming frame boundary.
+define i1 @stream.fin(&ref %Stream ~s, i1 %request) {
+	&try icmp eq i8 ~s/status, &Exchange::Active
+	&try icmp ne i1 %request, ~s/requestFin
+	&try icmp eq i64 ~s/requests, 0
+	; An empty response still needs a distinct FIN from the acceptor.
+	&if %request {
+		~s/requestFin = true
+		&ret true
+	}
+	&try icmp eq i64 ~s/replies, 0
+	~s/status = &Exchange::Complete
+	&ret true
+}
+
+; Attribute a reset or stop to its issuer. Connection loss supplies no
+; evidence of either party's intent and cannot synthesize a FIN.
+define i1 @stream.abort(&ref %Stream ~s, i1 %lost, i1 %initiator) {
+	&try icmp eq i8 ~s/status, &Exchange::Active
+	~s/status = &Exchange::Lost
+	; Distinguish cancellation by the requester from rejection by its peer.
+	&if !%lost {
+		~s/status = select i1 %initiator, i8 &Exchange::Cancelled, i8 &Exchange::Rejected
+	}
+	&ret true
+}

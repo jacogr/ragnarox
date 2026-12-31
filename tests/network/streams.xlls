@@ -1,0 +1,76 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-network:streams> { %Persistent, &Exchange::Active, &Exchange::Complete,
+	&Exchange::Rejected, &Exchange::Cancelled, &Exchange::Lost, @stream.replace, @stream.retire,
+	@stream.start, @stream.fin, @stream.message, @stream.abort }
+
+&test "UP zero retains the greatest client bidirectional ID across delayed arrivals" {
+	~up: %Persistent = zeroinitializer
+	&try(none) @stream.replace(~up, 1, 21)
+	&try(none) @stream.replace(~up, 2, 22)
+	&try(none) @stream.replace(~up, 4611686018427387904, 23)
+	%first = &try(success) @stream.replace(~up, 0, 10)
+	&try icmp eq i64 %first, 0
+	%old = &try(success) @stream.replace(~up, 12, 11)
+	&try icmp eq i64 %old, 10
+	%late = &try(success) @stream.replace(~up, 4, 12)
+	&try icmp eq i64 %late, 12
+	&try !@stream.retire(~up, 10)
+	&try @stream.retire(~up, 11)
+	%stale = &try(success) @stream.replace(~up, 8, 13)
+	&try icmp eq i64 %stale, 13
+	&try icmp eq i64 ~up/handle, 0
+}
+
+&test "an empty response still needs a second FIN and builder requests have two frames" {
+	~s = &try(success) @stream.start(false, 133)
+	&try !@stream.fin(~s, true)
+	&try @stream.message(~s, true, 0)
+	&try !@stream.fin(~s, true)
+	&try @stream.message(~s, true, 0)
+	&try !@stream.message(~s, true, 0)
+	&try !@stream.fin(~s, false)
+	&try @stream.fin(~s, true)
+	&try icmp eq i8 ~s/status, &Exchange::Active
+	&try !@stream.message(~s, false, 0)
+	&try @stream.fin(~s, false)
+	&try icmp eq i8 ~s/status, &Exchange::Complete
+	&try !@stream.fin(~s, false)
+	&try !@stream.abort(~s, true, true)
+}
+
+&test "CE 140 expects a shard list and one justification for each requested shard" {
+	~s = &try(success) @stream.start(false, 140)
+	&try !@stream.message(~s, true, 0)
+	&try !@stream.message(~s, true, 6145)
+	&try @stream.message(~s, true, 2)
+	&try !@stream.message(~s, false, 0)
+	&try @stream.fin(~s, true)
+	&try @stream.message(~s, false, 0)
+	&try @stream.message(~s, false, 0)
+	&try !@stream.fin(~s, false)
+	&try @stream.message(~s, false, 0)
+	&try @stream.fin(~s, false)
+}
+
+&test "local evidence stays isolated and terminal failures cannot turn into success" {
+	&try(none) @stream.start(true, 141)
+	&try(none) @stream.start(false, 240)
+	&try(none) @stream.start(false, 130)
+	&try(none) @stream.start(false, 144)
+	&try(none) @stream.start(true, 246)
+	~local = &try(success) @stream.start(true, 240)
+	&try @stream.message(~local, true, 0)
+	&try @stream.fin(~local, true)
+	&try @stream.abort(~local, false, false)
+	&try icmp eq i8 ~local/status, &Exchange::Rejected
+	&try !@stream.fin(~local, false)
+	~req = &try(success) @stream.start(false, 128)
+	&try @stream.abort(~req, false, true)
+	&try icmp eq i8 ~req/status, &Exchange::Cancelled
+	&try !@stream.message(~req, true, 0)
+	~lost = &try(success) @stream.start(true, 245)
+	&try @stream.abort(~lost, true, false)
+	&try icmp eq i8 ~lost/status, &Exchange::Lost
+}

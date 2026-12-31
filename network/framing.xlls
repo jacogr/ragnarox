@@ -1,0 +1,116 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S streams. The initiator writes one kind octet. Both directions
+; then carry LE32 lengths and opaque bodies independently of QUIC chunks.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.byte, @reader.take, @reader.remaining }
+&import <lib:writer> { @writer.from, @writer.byte, @writer.le32 }
+&import <lib:endian> { @load.le32 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+
+%FrameLimit = &struct { maximum: i64, messages: i64, bytes: i64 }
+%FrameInput = &struct {
+	prefix: [4 x i8], used: i64, size: i64, copied: i64, failed: i1, ended: i1
+}
+
+; Charge one complete message before giving the caller its allocation size.
+; Count empty messages and include the prefix in the aggregate byte limit.
+define private i1 @frame.charge(&ref %FrameLimit ~budget, i64 %size) {
+	&try icmp ne i64 ~budget/messages, 0
+	&try icmp ule i64 %size, 4294967295
+	&try icmp ule i64 %size, ~budget/maximum
+	%cost = add i64 %size, 4
+	&try icmp ule i64 %cost, ~budget/bytes
+	~budget/messages = sub i64 ~budget/messages, 1
+	~budget/bytes = sub i64 ~budget/bytes, %cost
+	&ret true
+}
+
+; Return false on a partial prefix. None terminates this stream.
+; The caller can acquire exactly size bytes only after a true result.
+define ?i1 @frame.prefix(&ref %FrameInput ~state, &ref %Reader ~r, &ref %FrameLimit ~budget) {
+	; Never resume parsing a refused length or a closed direction.
+	&if or i1 ~state/failed, ~state/ended { &ret(none) }
+	; Reject an invalid cursor before inspecting the prefix.
+	&if icmp ugt i64 ~state/used, 4 { &ret(none) }
+	; A previously charged body remains available without consuming the next bytes.
+	&if icmp eq i64 ~state/used, 4 { &ret true }
+	; Copy at most four octets, leaving the body and any following frame unread.
+	&while icmp ult i64 ~state/used, 4 {
+		; QUIC is free to split the length at any byte.
+		&if icmp eq i64 &(@reader.remaining(~r)), 0 { &ret false }
+		~state/prefix[~state/used] = &try @reader.byte(~r)
+		~state/used = add i64 ~state/used, 1
+	}
+	%size = zext i32 &(@load.le32(&addr(~state/prefix[0]))) to i64
+	; Refuse oversized frames before allocating or touching a body buffer.
+	&if !@frame.charge(~budget, %size) {
+		~state/failed = true
+		&ret(none)
+	}
+	~state/size = %size
+	&ret true
+}
+
+; Keep one writer for this body across all chunks. A short buffer is
+; recoverable before any data is copied. A true result completes the frame.
+define ?i1 @frame.body(&ref %FrameInput ~state, &ref %Reader ~r, %Slice(i8) %dst) {
+	; The prefix must already have passed both budgets.
+	&if or i1 ~state/failed, ~state/ended { &ret(none) }
+	; Never infer a zero-sized message from an incomplete length.
+	&if icmp ne i64 ~state/used, 4 { &ret(none) }
+	; Validate the retained offset before subtracting it.
+	&if icmp ugt i64 ~state/copied, ~state/size { &ret(none) }
+	; Require the same full capacity on every continuation.
+	&if icmp ult i64 %dst/len, ~state/size { &ret(none) }
+	%need = sub i64 ~state/size, ~state/copied
+	%have = @reader.remaining(~r)
+	%n = select i1 &(icmp ult i64 %need, %have), i64 %need, i64 %have
+	; A zero-sized message can complete with no body storage.
+	&if icmp ne i64 %n, 0 {
+		%part = &try @reader.take(~r, %n)
+		~w = @writer.from(%dst)
+		~w/pos = ~state/copied
+		; The checked range is limited by the declared size.
+		&if !@bytes.write.fixed(~w, %n, %part) { &ret(none) }
+		~state/copied = ~w/pos
+	}
+	; Retain the partial body until further input arrives.
+	&if icmp ult i64 ~state/copied, ~state/size { &ret false }
+	~state/used = 0
+	~state/size = 0
+	~state/copied = 0
+	&ret true
+}
+
+; Call only on actual transport FIN. Reset and connection loss are failures.
+define i1 @frame.finish(&ref %FrameInput ~state) {
+	&try !~state/ended
+	~state/ended = true
+	&try !~state/failed
+	&ret icmp eq i64 ~state/used, 0
+}
+
+; Stage a single frame in disjoint storage. Only the first send by the
+; initiator includes a kind. Retain the same bytes across partial writes.
+define ?%Bytes @frame.write(i8 %kind, i1 %first, %Bytes %body, &ref %FrameLimit ~budget, %Slice(i8) %dst) {
+	~next = ~budget
+	; Enforce identical size, byte and count limits in both directions.
+	&if !@frame.charge(~next, %body/len) { &ret(none) }
+	%cost = add i64 &(add i64 %body/len, 4), &(zext i1 %first to i64)
+	; No caller buffer changes on short output.
+	&if icmp ult i64 %dst/len, %cost { &ret(none) }
+	~w = @writer.from(%dst)
+	; The peer never echoes the stream kind.
+	&if %first {
+		; Preflight includes this octet.
+		&if !@writer.byte(~w, %kind) { &ret(none) }
+	}
+	; The mandatory prefix measures only the message itself.
+	&if !@writer.le32(~w, &(trunc i64 %body/len to i32)) { &ret(none) }
+	; Copy only the exact body bytes.
+	&if !@bytes.write.fixed(~w, %body/len, %body) { &ret(none) }
+	~budget = ~next
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}

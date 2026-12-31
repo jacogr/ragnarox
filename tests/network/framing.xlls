@@ -1,0 +1,115 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.remaining }
+&import <rx-network:framing> { %FrameLimit, %FrameInput, @frame.prefix, @frame.body, @frame.finish, @frame.write }
+
+; Exact space for two three-byte messages and their LE32 lengths.
+define private %FrameLimit @fixture.budget() {
+	~budget: %FrameLimit
+	~budget/maximum = 3
+	~budget/messages = 2
+	~budget/bytes = 14
+	&ret ~budget
+}
+
+; Every split must preserve the following prefix and incomplete body.
+define private i1 @fixture.split(%Bytes %first, %Bytes %second) {
+	~budget = @fixture.budget()
+	~state: %FrameInput = zeroinitializer
+	~buf: [3 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 3)
+	~r = @reader.from(%first)
+	%partial = &try(success) @frame.prefix(~state, ~r, ~budget)
+	&try !%partial
+	&try(none) @frame.body(~state, ~r, %dst)
+	&try icmp eq i64 ~budget/bytes, 14
+	~r = @reader.from(%second)
+	&try &(&try(success) @frame.prefix(~state, ~r, ~budget))
+	&try icmp eq i64 ~state/size, 3
+	&try(none) @frame.body(~state, ~r, &(@slice.from(&addr(~buf[0]), 2)))
+	&try &(&try(success) @frame.body(~state, ~r, %dst))
+	%bytes = @slice.from<&const i8>(&addr(~buf[0]), 3)
+	&try @str.equal(%bytes, &s"abc")
+	&try icmp eq i64 &(@reader.remaining(~r)), 5
+	&try &(&try(success) @frame.prefix(~state, ~r, ~budget))
+	%more = &try(success) @frame.body(~state, ~r, %dst)
+	&try !%more
+	&try icmp eq i64 ~budget/bytes, 0
+	~r = @reader.from(&s"ef")
+	&try &(&try(success) @frame.prefix(~state, ~r, ~budget))
+	&try &(&try(success) @frame.body(~state, ~r, %dst))
+	&try @str.equal(%bytes, &s"def")
+	&try @frame.finish(~state)
+	&try(none) @frame.prefix(~state, ~r, ~budget)
+	&ret true
+}
+
+&test "split LE32 lengths and coalesced frames retain the partial next body" {
+	&try @fixture.split(&s"\03", &s"\00\00\00abc\03\00\00\00d")
+	&try @fixture.split(&s"\03\00\00", &s"\00abc\03\00\00\00d")
+	&ret
+}
+
+&test "oversize and truncated frames cannot finish or resume" {
+	~budget = @fixture.budget()
+	~r = @reader.from(&s"\FF\FF\FF\FFrest")
+	~state: %FrameInput = zeroinitializer
+	&try(none) @frame.prefix(~state, ~r, ~budget)
+	&try icmp eq i64 ~r/pos, 4
+	&try icmp eq i64 ~budget/bytes, 14
+	&try(none) @frame.prefix(~state, ~r, ~budget)
+	&try !@frame.finish(~state)
+	~header: %FrameInput = zeroinitializer
+	~r = @reader.from(&s"\01\00")
+	%partial = &try(success) @frame.prefix(~header, ~r, ~budget)
+	&try !%partial
+	&try !@frame.finish(~header)
+	~body: %FrameInput = zeroinitializer
+	~r = @reader.from(&s"\02\00\00\00a")
+	&try &(&try(success) @frame.prefix(~body, ~r, ~budget))
+	~buf: [2 x i8]
+	%waiting = &try(success) @frame.body(~body, ~r, &(@slice.from(&addr(~buf[0]), 2)))
+	&try !%waiting
+	&try !@frame.finish(~body)
+	&ret
+}
+
+&test "writer includes the kind once and charges even empty frames" {
+	~budget = @fixture.budget()
+	~buf: [8 x i8] = zeroinitializer
+	&try(none) @frame.write(128, true, &s"abc", ~budget, &(@slice.from(&addr(~buf[0]), 7)))
+	&try icmp eq i8 ~buf[0], 0
+	%dst = @slice.from(&addr(~buf[0]), 8)
+	%first = &try(success) @frame.write(128, true, &s"abc", ~budget, %dst)
+	&try @str.equal(%first, &s"\80\03\00\00\00abc")
+	%next = &try(success) @frame.write(128, false, &s"", ~budget, %dst)
+	&try @str.equal(%next, &s"\00\00\00\00")
+	&try icmp eq i64 ~budget/messages, 0
+	&try icmp eq i64 ~budget/bytes, 3
+	&try(none) @frame.write(128, false, &s"", ~budget, %dst)
+	&ret
+}
+
+&test "empty messages consume quota and an exhausted direction still accepts FIN" {
+	~budget = @fixture.budget()
+	~budget/bytes = 4
+	~state: %FrameInput = zeroinitializer
+	~r = @reader.from(&s"\00\00\00\00")
+	&try &(&try(success) @frame.prefix(~state, ~r, ~budget))
+	~buf: [1 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 0)
+	&try &(&try(success) @frame.body(~state, ~r, %dst))
+	&try icmp eq i64 ~budget/bytes, 0
+	&try icmp eq i64 ~budget/messages, 1
+	&try @frame.finish(~state)
+	&try !@frame.finish(~state)
+	~r = @reader.from(&s"\00\00\00\00")
+	&try(none) @frame.prefix(~state, ~r, ~budget)
+	&try icmp eq i64 ~r/pos, 0
+	~fresh: %FrameInput = zeroinitializer
+	&try(none) @frame.prefix(~fresh, ~r, ~budget)
+	&try icmp eq i64 ~budget/messages, 1
+}
