@@ -1,0 +1,323 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Fixture scheduler for a pair of independently owned endpoints. Only
+; transport events supply peer identities and received body bytes.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-network:profile> { @profile.name }
+&import <rx-network:transport> { %Endpoint, %NetEvent, &NetOp::Accept, &NetOp::Open,
+	&NetOp::Incoming, &NetOp::Reset, &NetOp::Close, &NetOp::Pump, &NetOp::Port,
+	&NetStatus::Pending }
+&import <rx-network:link> { @link.control, @link.dial, @link.poll, @link.stream }
+&import <rx-network:channel> { %Channel, @channel.start, @channel.stage,
+	&Step::Pending, &Step::Kind, &Step::Size, &Step::Message, &Step::Fin, &Step::Aborted }
+&import <rx-network:io> { @channel.finish, @channel.send, @channel.receive }
+&import <rx-network:streams> { %Stream, @stream.start, @stream.message, @stream.fin,
+	@stream.abort, &Exchange::Complete, &Exchange::Rejected }
+&import <rx-network:framing> { %FrameLimit }
+
+%Pair = &struct {
+	dial: i64, accept: i64, left: %NetEvent, right: %NetEvent, local: i1,
+	outgoing: %Channel, incoming: %Channel, sent: %Stream, received: %Stream,
+	active: i1, opened: i1, visible: i1, id: i64,
+	up: i1, upOut: %Channel, upIn: %Channel, upId: i64
+}
+
+; Share one bounded round between both endpoints.
+define private i1 @pair.pump(&ref %Endpoint ~a, &ref %Endpoint ~b) {
+	&try(success) @link.control(~a, &NetOp::Pump, 0, 0)
+	&try(success) @link.control(~b, &NetOp::Pump, 0, 0)
+	&ret true
+}
+
+; Construct one immutable ALPN entry before binding either endpoint.
+define i64 @rx_name(&const %Bytes ~genesis, i1 %local, i64 %index, ptr(i8) %out) {
+	; The longest supported name occupies exactly 81 bytes.
+	&if %name = @profile.name(~genesis, %local, %index, &(@slice.from(%out, 81))) {
+		&ret %name/len
+	}
+	&ret 0
+}
+
+; Allocate zeroed, aligned storage for this fixture on the host.
+define i64 @rx_pair_size() {
+	&ret &sizeof(%Pair)
+}
+
+; Match the actual connection metadata before interpreting any stream.
+define i1 @rx_connect(&ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b, &const %Bytes ~target, i1 %local) {
+	&try icmp eq i64 ~p/dial, 0
+	%port = &try(success) @link.control(~b, &NetOp::Port, 0, 0)
+	~p/accept = &try(success) @link.control(~b, &NetOp::Accept, 0, 0)
+	~p/dial = &try(success) @link.dial(~a, %port, 0, ~target)
+	~p/local = %local
+	~i: i64 = 0
+	; Refuse a stalled or misconfigured test instead of spinning indefinitely.
+	&while icmp ult i64 ~i, 200000 {
+		~i = add i64 ~i, 1
+		&try @pair.pump(~a, ~b)
+		~p/left = &try(success) @link.poll(~a, ~p/dial)
+		~p/right = &try(success) @link.poll(~b, ~p/accept)
+		; Both peers need progress even after one handshake completes.
+		&if icmp eq i64 ~p/left/status, &NetStatus::Pending { &continue }
+		; Keep waiting on the same accept handle.
+		&if icmp eq i64 ~p/right/status, &NetStatus::Pending { &continue }
+		&try icmp eq i64 ~p/left/value, 0
+		&try icmp eq i64 ~p/right/value, 0
+		&try icmp eq i64 ~p/left/initiator, 1
+		&try icmp eq i64 ~p/right/initiator, 0
+		&ret @str.equal(~target, @slice.from<&const i8>(&addr(~p/left/peer[0]), 32))
+	}
+	&ret false
+}
+
+; Retire both sides, including all pending stream work.
+define i1 @rx_disconnect(&ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b) {
+	~closed: i1 = true
+	; A failed handshake may have retired one side automatically.
+	&if %left = @link.control(~a, &NetOp::Close, ~p/dial, 0) {
+		~closed = icmp eq i64 %left, 0
+	; Always retire the other side even if this handle already expired.
+	} &else { ~closed = false }
+	; Close the inbound reservation independently.
+	&if %right = @link.control(~b, &NetOp::Close, ~p/accept, 0) {
+		~closed = and i1 ~closed, &(icmp eq i64 %right, 0)
+	; Report incomplete cleanup on normal disconnection.
+	} &else { ~closed = false }
+	~p/dial = 0
+	~p/accept = 0
+	~p/active = false
+	~p/up = false
+	&ret ~closed
+}
+
+; Start once per exchange, reserving one stream at each end.
+define i1 @rx_open(&ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b, i8 %kind) {
+	&try icmp ne i64 ~p/dial, 0
+	; Hold the persistent announcement stream while a CE exchange runs.
+	&if ~p/active {
+		&try icmp eq i8 ~p/outgoing/kind, 0
+		&try icmp ne i8 %kind, 0
+		&try ~p/visible
+		&try ~p/incoming/started
+	}
+	; Only a standard connection supports UP 0.
+	&if icmp eq i8 %kind, 0 {
+		&try !~p/local
+	; All other supported kinds require the CE message rules.
+	} &else {
+		; Variable-count shard requests need a separate request decoder.
+		&try icmp ne i8 %kind, 140
+		~p/sent = &try(success) @stream.start(~p/local, %kind)
+	}
+	%tx = &try(success) @link.control(~a, &NetOp::Open, ~p/dial, 0)
+	%rx = &try(success) @link.control(~b, &NetOp::Incoming, ~p/accept, 0)
+	; Suspend only after both reservations have succeeded.
+	&if ~p/active {
+		~p/upOut = ~p/outgoing
+		~p/upIn = ~p/incoming
+		~p/upId = ~p/id
+		~p/up = true
+	}
+	~p/outgoing = @channel.start(%tx, true, %kind)
+	~p/incoming = @channel.start(%rx, false, 0)
+	~p/active = true
+	~p/opened = false
+	~p/visible = false
+	&ret true
+}
+
+; Every message receives a fresh local per-body limit. CE counts also
+; bound the aggregate number of messages. UP messages are processed singly.
+define private %FrameLimit @pair.limit(i64 %size) {
+	~limit: %FrameLimit
+	~limit/maximum = %size
+	~limit/messages = 1
+	~limit/bytes = add i64 %size, 4
+	&ret ~limit
+}
+
+; Deliver one complete message, retaining partial read and write state.
+define private ?i64 @pair.body(&ref %Endpoint ~a, &ref %Endpoint ~b,
+		&ref %Channel ~tx, &ref %Channel ~rx, %Bytes %body, %Slice(i8) %wire, %Slice(i8) %dst,
+		i64 %id, i1 %visible, i8 %kind) {
+	~out = @pair.limit(%dst/len)
+	~in = @pair.limit(%dst/len)
+	; The two buffers are separate from the source and from each other.
+	&if !@channel.stage(~tx, %body, ~out, %wire) { &ret(none) }
+	%bytes = @slice.from<&const i8>(%wire/data, %wire/len)
+	~done: i1 = false
+	~ready: i1 = %visible
+	~size: i64 = 0
+	~i: i64 = 0
+	; Poll both halves even when flow control blocks further writes.
+	&while icmp ult i64 ~i, 200000 {
+		~i = add i64 ~i, 1
+		; Do not sleep once per stream.
+		&if !@pair.pump(~a, ~b) { &ret(none) }
+		; Retain the staged suffix until the last byte is accepted.
+		&if !~done {
+			%write = &try @channel.send(~a, ~tx, %bytes)
+			~done = icmp eq i8 %write, &Step::Message
+			; The only other live result is backpressure.
+			&if !~done {
+				; Cancellation and loss terminate this stream.
+				&if icmp ne i8 %write, &Step::Pending { &ret(none) }
+			}
+		}
+		; The first transmitted bytes expose the incoming stream.
+		&if !~ready {
+			%remote = &try @link.stream(~b, ~rx/handle)
+			; A pending accept preserves the original handle.
+			&if icmp eq i64 %remote/status, &NetStatus::Pending { &continue }
+			; Verify both endpoints agree about the stream ID.
+			&if icmp ne i64 %remote/value, %id { &ret(none) }
+			~ready = true
+		}
+		%read = &try @channel.receive(~b, ~rx, ~in, %dst)
+		; Another chunk may complete the current body.
+		&if icmp eq i8 %read, &Step::Pending { &continue }
+		; Dispatch only after matching the received stream kind.
+		&if icmp eq i8 %read, &Step::Kind {
+			; The fixture expects exactly the configured protocol.
+			&if icmp ne i8 ~rx/kind, %kind { &ret(none) }
+			&continue
+		}
+		; Remember the charged size before completion clears the parser.
+		&if icmp eq i8 %read, &Step::Size {
+			~size = ~rx/input/size
+			&continue
+		}
+		; No other event delivers bytes to an application.
+		&if icmp ne i8 %read, &Step::Message { &ret(none) }
+		; A complete receive cannot precede acceptance of the send.
+		&if !~done { &ret(none) }
+		&ret ~size
+	}
+	&ret(none)
+}
+
+; Resolve the sending side once, before the first request bytes.
+define private i1 @pair.opened(&ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b) {
+	~i: i64 = 0
+	; An open stream never needs a second start operation.
+	&while icmp ult i64 ~i, 200000 {
+		~i = add i64 ~i, 1
+		&try @pair.pump(~a, ~b)
+		%event = &try(success) @link.stream(~a, ~p/outgoing/handle)
+		; Retain the same pending handle.
+		&if icmp eq i64 %event/status, &NetStatus::Pending { &continue }
+		~p/id = %event/value
+		~p/opened = true
+		&ret true
+	}
+	&ret false
+}
+
+; Relay an unframed body using independent endpoint-owned storage.
+define i1 @rx_body(&ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b, i1 %request,
+		&const %Bytes ~body, &const %Slice(i8) ~wire, &const %Slice(i8) ~dst, &ref i64 ~length) {
+	&try ~p/active
+	%kind = add i8 ~p/outgoing/kind, 0
+	%ce = icmp ne i8 %kind, 0
+	; The responder must wait for the first kind before replying.
+	&if !~p/opened {
+		&try %request
+		&try @pair.opened(~p, ~a, ~b)
+	}
+	; Enforce the local message count before emitting a body.
+	&if %ce { &try @stream.message(~p/sent, %request, 0) }
+	; A response never echoes the stream kind.
+	&if %request {
+		~length = &try(success) @pair.body(~a, ~b, ~p/outgoing, ~p/incoming, ~body, ~wire, ~dst, ~p/id, ~p/visible, %kind)
+		; Activate the received kind exactly once.
+		&if !~p/visible {
+			; The peer opens an independent CE parser from the actual kind.
+			&if %ce { ~p/received = &try(success) @stream.start(~p/local, ~p/incoming/kind) }
+			~p/visible = true
+		}
+	; Swap endpoint and channel roles for the reply.
+	} &else {
+		&try ~p/visible
+		~length = &try(success) @pair.body(~b, ~a, ~p/incoming, ~p/outgoing, ~body, ~wire, ~dst, ~p/id, true, %kind)
+	}
+	; Apply the remote count only after delivery.
+	&if %ce { &try @stream.message(~p/received, %request, 0) }
+	&ret true
+}
+
+; Wait for a clean FIN or an explicit application rejection.
+define private i1 @pair.end(&ref %Endpoint ~a, &ref %Endpoint ~b, &ref %Channel ~tx, &ref %Channel ~rx, i1 %reject) {
+	; Rejection abandons the response direction.
+	&if %reject {
+		&try(success) @link.control(~a, &NetOp::Reset, ~tx/handle, 1)
+	; Completion requires a cleanly finished sender.
+	} &else {
+		&try @channel.finish(~a, ~tx)
+	}
+	~limit: %FrameLimit = zeroinitializer
+	~i: i64 = 0
+	; Refuse any additional bytes after the expected message sequence.
+	&while icmp ult i64 ~i, 200000 {
+		~i = add i64 ~i, 1
+		&try @pair.pump(~a, ~b)
+		%e = &try(success) @channel.receive(~b, ~rx, ~limit, zeroinitializer)
+		; Pending never counts as application acknowledgement.
+		&if icmp eq i8 %e, &Step::Pending { &continue }
+		&ret icmp eq i8 %e, &(select i1 %reject, i8 &Step::Aborted, i8 &Step::Fin)
+	}
+	&ret false
+}
+
+; Expose the identity from this exact established connection to the handler.
+define i1 @rx_peer(&ref %Pair ~p, i1 %request, &ref %Bytes ~peer) {
+	&try icmp ne i64 ~p/dial, 0
+	; Request handlers see the authenticated initiator.
+	&if %request {
+		~peer = @slice.from<&const i8>(&addr(~p/right/peer[0]), 32)
+	; Reply handlers see the authenticated responder.
+	} &else {
+		~peer = @slice.from<&const i8>(&addr(~p/left/peer[0]), 32)
+	}
+	&ret true
+}
+
+; Complete a CE direction. Both ends validate the same ordered exchange.
+define i1 @rx_end(&ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b, i1 %request, i1 %reject) {
+	&try ~p/active
+	&try ~p/visible
+	&try icmp ne i8 ~p/outgoing/kind, 0
+	; Do not invoke the application until the request FIN arrives.
+	&if %request {
+		&try !%reject
+		&try @stream.fin(~p/sent, true)
+		&try @pair.end(~a, ~b, ~p/outgoing, ~p/incoming, false)
+		&ret @stream.fin(~p/received, true)
+	}
+	&try ~p/received/requestFin
+	&try @pair.end(~b, ~a, ~p/incoming, ~p/outgoing, %reject)
+	; Rejections on this path are issued only by the acceptor.
+	&if %reject {
+		&try @stream.abort(~p/sent, false, false)
+		&try @stream.abort(~p/received, false, false)
+		&try icmp eq i8 ~p/sent/status, &Exchange::Rejected
+	; A clean reply must consume every required body.
+	} &else {
+		&try @stream.fin(~p/sent, false)
+		&try @stream.fin(~p/received, false)
+		&try icmp eq i8 ~p/sent/status, &Exchange::Complete
+	}
+	&try icmp eq i8 ~p/sent/status, ~p/received/status
+	&try(success) @link.control(~a, &NetOp::Close, ~p/outgoing/handle, 0)
+	&try(success) @link.control(~b, &NetOp::Close, ~p/incoming/handle, 0)
+	~p/active = ~p/up
+	; Resume the prior UP stream without sending another kind or handshake.
+	&if ~p/up {
+		~p/outgoing = ~p/upOut
+		~p/incoming = ~p/upIn
+		~p/id = ~p/upId
+		~p/up = false
+	}
+	&ret true
+}

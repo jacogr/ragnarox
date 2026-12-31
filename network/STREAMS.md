@@ -122,3 +122,30 @@ Tiny and Full. The receiver waits for request FIN before calling the
 inbox. Acceptance returns FIN and rejection resets the response half.
 This is a channel test with a fixed local head. It does not import a
 block or persist a chain.
+
+## Paired endpoint fixture
+
+[The fixture scheduler](../verification/network/pair.xlls) drives a
+single link between two independently bound endpoints. Each iteration
+pumps both sides and polls their current operations without additional
+waits. It retains one UP 0 stream while serving sequential CE requests.
+A harness guard stops after 200,000 rounds per operation. This is a
+deterministic workload driver with one outstanding exchange per pair,
+a 1 MiB per-body cap and no CE 140 handler. Reuse an endpoint across
+links but serialize new inbound handshakes on that listener. Discard
+the pair on a failed operation. Use separate listeners for local traffic.
+
+The Python fixture passes completed messages to a handler only after
+request FIN. Handler return values are a tuple of complete replies
+or None for rejection. The peer key is the authenticated remote key
+from that connection. A successful empty reply is an empty tuple. The
+scheduler tests use opaque payloads to exercise I/O independently of
+application validation, including a 768,000-byte body, an empty body
+and a resumed UP stream. Build the [shared adapter](transport/ABI.md)
+first, adjusting the library extension as above.
+
+```sh
+XLLC="$PWD/build/xllc" python3 -B verification/network/pair.py \
+  "$CARGO_TARGET_DIR/release/librx_transport.so" \
+  "$CARGO_TARGET_DIR/release/examples/identities"
+```
