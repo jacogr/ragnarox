@@ -1,0 +1,151 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Structural fork fixtures exercise storage after the admission boundary.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock, @record.root }
+&import <rx-storage:time> { @time.advance }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-storage:backend> { @store.begin, @store.finish }
+&import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+
+%Fixture = &struct { wire: [305 x i8], hash: [32 x i8], root: [32 x i8], row: %StateEntry, block: %StoredBlock }
+
+; Produce one distinct posterior map per branch with an exact signed prefix.
+define private i1 @fixture.make(&ref %Fixture ~f, %Bytes %parent, %Bytes %prior, i8 %slot, %Bytes %value, &ref %StoreSpace ~space) {
+	~f = zeroinitializer
+	~f/wire[96] = %slot
+	~f/block/slot/value = zext i8 %slot to i32
+	~f/block/target/header = @slice.from<&const i8>(&addr(~f/wire[0]), 297)
+	~f/block/wire = ~f/block/target/header
+	; A trusted genesis carries no extrinsic or sealer.
+	&if icmp ne i64 %parent/len, 0 {
+		&try icmp eq i64 %parent/len, 32
+		&try icmp eq i64 %prior/len, 32
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/wire[0]), ptr %parent/data, i64 32, i1 false)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/wire[32]), ptr %prior/data, i64 32, i1 false)
+		~f/block/wire = @slice.from<&const i8>(&addr(~f/wire[0]), 305)
+		~f/block/sealer = &s"0123456789abcdefghijklmnopqrstuv"
+	}
+	~f/block/parent = @slice.from<&const i8>(&addr(~f/wire[0]), 32)
+	@blake2b.256(~f/block/target/header, ~f/hash)
+	~f/block/target/hash = @slice.from<&const i8>(&addr(~f/hash[0]), 32)
+	~f/row/value = %value
+	~f/block/state = @slice.from<&const %StateEntry>(&addr(~f/row), 1)
+	&try @record.root(~f/block/state, ~space/map, ~f/root)
+	~f/block/target/root = @slice.from<&const i8>(&addr(~f/root[0]), 32)
+	&ret true
+}
+
+; An import becomes visible at one revision and survives independent reopen.
+define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
+	%path = @slice.from<&const i8>(%file, %length)
+	%cfg = @config.tiny()
+	~s = &try(success) @sqlite.open(%path)
+	~raw: [1024 x i8]
+	~links: [1200 x i8]
+	~entry: %Entry
+	~order: i64
+	~space: %StoreSpace
+	~space/raw = @slice.from(&addr(~raw[0]), 1024)
+	~space/link = @slice.from(&addr(~links[0]), 1200)
+	~space/map/entries = @slice.from(&addr(~entry), 1)
+	~space/map/order = @slice.from(&addr(~order), 1)
+	~g: %Fixture
+	~a: %Fixture
+	~b: %Fixture
+	~c: %Fixture
+	~bad: %Fixture
+	&try @fixture.make(~g, zeroinitializer, zeroinitializer, 0, &s"genesis", ~space)
+	&try @fixture.make(~a, ~g/block/target/hash, ~g/block/target/root, 1, &s"left", ~space)
+	&try @fixture.make(~b, ~g/block/target/hash, ~g/block/target/root, 2, &s"right", ~space)
+	&try @fixture.make(~c, ~a/block/target/hash, ~a/block/target/root, 3, &s"third", ~space)
+	&try !@storage.import(%cfg, ~s, ~a/block, ~space)
+	; An undersized link fails after staging the genesis record. Retry must succeed.
+	~space/link = @slice.from(&addr(~links[0]), 392)
+	&try !@storage.import(%cfg, ~s, ~g/block, ~space)
+	~space/link = @slice.from(&addr(~links[0]), 1200)
+	&try @storage.import(%cfg, ~s, ~g/block, ~space)
+	&try @storage.import(%cfg, ~s, ~g/block, ~space)
+	; An alternate genesis and a profile differing only in gas cannot join this database.
+	&try @fixture.make(~bad, zeroinitializer, zeroinitializer, 1, &s"other", ~space)
+	&try !@storage.import(%cfg, ~s, ~bad/block, ~space)
+	~profile = %cfg
+	~profile/reportAccGas = 1
+	&try !@storage.import(~profile, ~s, ~a/block, ~space)
+	&try !@storage.import(%cfg, ~s, ~c/block, ~space)
+	&try @fixture.make(~bad, ~g/block/target/hash, ~b/block/target/root, 1, &s"wrong prior", ~space)
+	&try !@storage.import(%cfg, ~s, ~bad/block, ~space)
+	&try @fixture.make(~bad, ~g/block/target/hash, ~g/block/target/root, 0, &s"stale", ~space)
+	&try !@storage.import(%cfg, ~s, ~bad/block, ~space)
+	&try @storage.import(%cfg, ~s, ~a/block, ~space)
+	&try @storage.import(%cfg, ~s, ~b/block, ~space)
+	; The same header with a changed extrinsic must fail without advancing the catalog.
+	~c/wire[304] = 1
+	&try @storage.import(%cfg, ~s, ~c/block, ~space)
+	~c/wire[304] = 0
+	&try !@storage.import(%cfg, ~s, ~c/block, ~space)
+	~c/wire[304] = 1
+	&try @storage.import(%cfg, ~s, ~c/block, ~space)
+	; A rolled back clock change must not outrun the committed high-water mark.
+	&try @store.begin(~s, true)
+	&try @time.advance(~s, 500)
+	&try @store.finish(~s, true)
+	&try @store.begin(~s, true)
+	&try @time.advance(~s, 600)
+	&try !@store.finish(~s, false)
+	&try @sqlite.close(~s)
+	~db = &try(success) @sqlite.open(%path)
+	&try @store.begin(~db, true)
+	&try !@time.advance(~db, 499)
+	&try !@store.finish(~db, false)
+	&try @store.begin(~db, true)
+	&try @time.advance(~db, 500)
+	&try @store.finish(~db, true)
+	~m: %Catalog
+	~buf: %CatalogBytes
+	&try @store.begin(~db, false)
+	&try @catalog.read(%cfg, ~db, ~buf, ~m)
+	&try @store.finish(~db, true)
+	&try icmp eq i64 ~m/count, 4
+	&try icmp eq i64 ~m/revision, 4
+	&try !~m/eligible
+	&try @str.equal(~m/finalized, ~g/block/target/hash)
+	~view: %SnapshotSpace
+	~view/map = ~space/map
+	~view/raw = ~space/raw
+	~view/links = ~space/link
+	~slot: %StateEntry
+	~headers: [3 x %Bytes]
+	~view/slots = @slice.from(&addr(~slot), 1)
+	~view/headers = @slice.from(&addr(~headers[0]), 3)
+	&try(none) @storage.snapshot(@config.full(), ~db, ~c/block/target/hash, ~c/block/target/root, 3, ~view)
+	&try(none) @storage.snapshot(%cfg, ~db, ~c/block/target/hash, ~a/block/target/root, 3, ~view)
+	; A short window must not return a truncated snapshot as success.
+	~view/links/len = 1178
+	&try(none) @storage.snapshot(%cfg, ~db, ~c/block/target/hash, ~c/block/target/root, 3, ~view)
+	~view/links/len = 1179
+	~view/headers/len = 2
+	&try(none) @storage.snapshot(%cfg, ~db, ~c/block/target/hash, ~c/block/target/root, 3, ~view)
+	~view/headers/len = 3
+	%zero = &try(success) @storage.snapshot(%cfg, ~db, ~c/block/target/hash, ~c/block/target/root, 0, ~view)
+	&try icmp eq i64 %zero/ancestry/len, 0
+	%right = &try(success) @storage.snapshot(%cfg, ~db, ~b/block/target/hash, ~b/block/target/root, 1, ~view)
+	&try icmp eq i64 %right/ancestry/len, 1
+	&try @str.equal(%right/block/state/data[0]/value, &s"right")
+	%left = &try(success) @storage.snapshot(%cfg, ~db, ~c/block/target/hash, ~c/block/target/root, 8, ~view)
+	&try @sqlite.close(~db)
+	&try @str.equal(%left/block/state/data[0]/value, &s"third")
+	&try icmp eq i64 %left/ancestry/len, 3
+	&try @str.equal(%left/ancestry/data[0], ~c/block/target/header)
+	&try @str.equal(%left/ancestry/data[1], ~a/block/target/header)
+	&ret @str.equal(%left/ancestry/data[2], ~g/block/target/header)
+}

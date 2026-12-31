@@ -1,0 +1,98 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; The catalog belongs to the same transaction as the rows it names.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.le64, @reader.byte, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.le32, @writer.le64, @writer.byte }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.read, @store.write }
+
+%CatalogBytes = &alias [205 x i8]
+%Catalog = &struct { count: i64, revision: i64, observed: i64, genesis: %Bytes, best: %Bytes, finalized: %Bytes, eligible: i1 }
+
+; Bind all profile parameters even when two profiles share header geometry.
+define private i1 @catalog.profile(&ref %Writer ~w, %Config %cfg) {
+	&try @bytes.write.fixed(~w, 4, &s"RXM1")
+	&try @writer.le32(~w, %cfg/cores)
+	&try @writer.le32(~w, %cfg/epoch)
+	&try @writer.le32(~w, %cfg/maxTickets)
+	&try @writer.le64(~w, %cfg/reportAuthGas)
+	&try @writer.le64(~w, %cfg/reportRefineGas)
+	&try @writer.le64(~w, %cfg/reportAccGas)
+	&try @writer.le64(~w, %cfg/blockAccGas)
+	&ret @writer.le32(~w, %cfg/expungePeriod)
+}
+
+; Append a digest covering the complete local payload before insertion.
+define i1 @catalog.seal(&ref %Writer ~w) {
+	~digest: [32 x i8]
+	&try icmp ule i64 ~w/pos, ~w/bytes/len
+	@blake2b.256(@slice.from<&const i8>(~w/bytes/data, ~w/pos), ~digest)
+	&ret @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+}
+
+; Validate the checksum before trusting variable-length fields.
+define ?%Bytes @catalog.payload(%Bytes %row) {
+	; Bound the suffix subtraction.
+	&if icmp ult i64 %row/len, 32 { &ret(none) }
+	%n = sub i64 %row/len, 32
+	%payload = @slice.from<&const i8>(%row/data, %n)
+	~digest: [32 x i8]
+	@blake2b.256(%payload, ~digest)
+	%tail = @slice.from<&const i8>(&addr(%row/data[%n]), 32)
+	; Reject damage even when the structure would still parse.
+	&if !@str.equal(%tail, &(@slice.from<&const i8>(&addr(~digest[0]), 32))) { &ret(none) }
+	&ret %payload
+}
+
+; An absent catalog has count zero. Damaged or incompatible data is an error.
+define i1 @catalog.read(%Config %cfg, &const %Store ~s, &ref %CatalogBytes ~buf, &ref %Catalog ~out) {
+	%row = &try(success) @store.read(~s, &s"M", &(@slice.from<i8>(&addr(~buf[0]), 205)))
+	; Only the first genesis import may initialize an empty store.
+	&if !%row/found {
+		~out = zeroinitializer
+		&ret true
+	}
+	%payload = &try(success) @catalog.payload(%row/value)
+	~r: %Reader = @reader.from(%payload)
+	~profile: [52 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~profile[0]), 52))
+	&try @catalog.profile(~w, %cfg)
+	%prefix = &try(success) @reader.take(~r, 52)
+	&try @str.equal(%prefix, &(@slice.from<&const i8>(&addr(~profile[0]), 52)))
+	~out/count = &try(success) @reader.le64(~r)
+	~out/revision = &try(success) @reader.le64(~r)
+	~out/observed = &try(success) @reader.le64(~r)
+	&try icmp ne i64 ~out/count, 0
+	&try icmp uge i64 ~out/revision, ~out/count
+	&try icmp ule i64 ~out/observed, &(sub i64 ~out/revision, ~out/count)
+	~out/genesis = &try(success) @reader.take(~r, 32)
+	~out/best = &try(success) @reader.take(~r, 32)
+	~out/finalized = &try(success) @reader.take(~r, 32)
+	%flag = &try(success) @reader.byte(~r)
+	&try icmp ule i8 %flag, 1
+	~out/eligible = icmp eq i8 %flag, 1
+	&ret @reader.empty(~r)
+}
+
+; Increment the revision on every change and refuse counter wrap.
+define i1 @catalog.write(%Config %cfg, &const %Store ~s, %Catalog %m) {
+	&try icmp ne i64 %m/revision, -1
+	~buf: %CatalogBytes
+	%dst = @slice.from<i8>(&addr(~buf[0]), 205)
+	~w: %Writer = @writer.from(%dst)
+	&try @catalog.profile(~w, %cfg)
+	&try @writer.le64(~w, %m/count)
+	&try @writer.le64(~w, &(add i64 %m/revision, 1))
+	&try @writer.le64(~w, %m/observed)
+	&try @bytes.write.fixed(~w, 32, %m/genesis)
+	&try @bytes.write.fixed(~w, 32, %m/best)
+	&try @bytes.write.fixed(~w, 32, %m/finalized)
+	&try @writer.byte(~w, &(zext i1 %m/eligible to i8))
+	&try @catalog.seal(~w)
+	&ret @store.write(~s, &s"M", &(@slice.from<&const i8>(&addr(~buf[0]), ~w/pos)), true)
+}
