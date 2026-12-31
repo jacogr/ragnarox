@@ -29,6 +29,14 @@ genesis in set zero, round one. A historical commit is independently
 verified without requiring a current local signing step. A newly unsafe
 union stops replay. Historical validation cannot authorize fresh signing.
 
+Live operation repeats this same walk at the exact heads revision before
+each signing request, after draining the queue before publication, and
+before ordinary progression, delayed or current commits and catch-up.
+A late ballot can affect a link older than both live rounds. A failed
+walk blocks these actions without rolling back the anchor. Continue
+retaining authenticated evidence and inspecting the selector while halted.
+This conservative check costs a full journal walk per decision.
+
 ## Deliver, evaluate and apply
 
 1. Deliver signed RXGV1 prevotes and precommits using `@admission.vote`.

@@ -290,6 +290,76 @@ def finalize(image, directory):
         v.close()
 
 
+def historical(image, directory):
+    """Late round-seven ballots must affect live and restarted round ten alike."""
+    # Compare pre-reservation delivery with buffered delivery before release.
+    for queued in (False, True):
+        # A shared offender is within budget. Two distinct offenders halt.
+        for split in (False, True):
+            v = Voter(image, directory / f"historical-{queued}-{split}")
+            # Move the first proof outside both live rounds.
+            for number in (7, 9):
+                wire = packet(number, True, head=1)
+                v.apply(5, wire)
+                v.apply(3, wire)
+                v = v.reopen()
+                v.status(1, 0, number + 1)
+            # Buffer both late statements during an outstanding request.
+            if queued:
+                v.begin(3, number=10)
+            v.send(signed(0, 1, 1, number=7, alternate=True))
+            v.send(signed(int(split), 2, 1, number=7, alternate=True))
+            # The cached signature must be suppressed after the drain.
+            if queued:
+                v.record()
+                v.release(not split)
+            # A fresh reservation must fail before contacting the signer.
+            else:
+                v.begin(3, number=10, refused=split)
+                # A single offender still permits voting.
+                if not split:
+                    v.record()
+                    v.release()
+            # Retain later evidence even while halted.
+            proof = packet(12, True) if queued else packet(8)
+            v.apply(5 if queued else 4, proof)
+            v.apply(3 if queued else 2, proof, not split)
+            # A failed replay permits diagnostics without rollback or signing.
+            if split:
+                v.status(1, 0, 10)
+                v.begin(4, number=10, refused=True)
+                v.close()
+                require(not image.rx_live_open(v.obj, v.path, len(v.path)+1, FIELDS, False), "unsafe restart")
+                v.status(1, 0, 10)
+            # Both delayed commits and later catch-up can complete a safe handoff.
+            else:
+                v = v.reopen()
+                v.status(3, 1, 1)
+            v.close()
+
+    # Both local completions are present before a late historical conflict.
+    for split in (False, True):
+        v = Voter(image, directory / f"ordinary-{split}")
+        # Advance twice so checking the immediate predecessor alone misses it.
+        for number in (7, 9):
+            wire = packet(number, True, head=1)
+            v.apply(5, wire)
+            v.apply(3, wire)
+        # Complete both exact local reservations and both retained quorums.
+        for phase in (1, 2):
+            v.begin(0, phase, number=10)
+            v.record()
+            v.release()
+            # Deliver the local statement alongside four peers.
+            for voter in range(5):
+                v.send(signed(voter, phase, number=10))
+        v.send(signed(0, 1, 1, number=7, alternate=True))
+        v.send(signed(int(split), 2, 1, number=7, alternate=True))
+        v.apply(1, expected=not split)
+        v.status(1, 0, 10 if split else 11)
+        v.close()
+
+
 def exercise(image, directory):
     """Separate pending, completed, unsafe and racing databases."""
     v = Voter(image, directory / "normal")
@@ -400,6 +470,7 @@ def main():
             exercise(image, out)
             finalize(image, out)
             network(image, out)
+            historical(image, out)
             print(level, "coordinator passed", flush=True)
 
 

@@ -25,7 +25,10 @@ the accepted targets with `@signing.completed`.
 1. Use `@voting.snapshot` for the intended voter and phase. It loads
    the active selector and recomputes both the current and previous
    [rounds](ROUNDS.md) from stored statements at the exact heads
-   revision. Missing data, stale views or an unsafe round stop signing.
+   revision. It also [replays the journal](APPLY.md) with all retained
+   evidence. A snapshot with `replayed` false is diagnostic only. Both
+   reservation and release refuse it. Always refresh after draining,
+   including when the queued evidence concerns a historical round.
 2. Call `@signing.reserve` with that snapshot, the same voter and phase,
    a monotonic timestamp and a positive timeout. Only a fresh committed
    reservation returns a public key and exact RXGV1 message. Send that

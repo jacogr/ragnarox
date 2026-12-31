@@ -14,8 +14,8 @@
 &import <rx-storage:ballots> { @storage.ballots }
 &import <rx-finality:authority> { %Authority, @authority.context, @authority.digest }
 &import <rx-finality:admission> { @admission.decode, @admission.covered }
-&import <rx-finality:session> { %VoterSession, %SessionSpace, @session.open, @session.view }
-&import <rx-finality:proof> { %ProofSpace }
+&import <rx-finality:session> { %VoterSession, @session.open, @session.view }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay }
 &import <rx-finality:signing> { %SigningSpace, @signing.completed }
 &import <rx-finality:steps> { %RoundState, @step.next }
 &import <rx-finality:round> { @round.observe, @round.catchup, @round.commit }
@@ -24,7 +24,7 @@
 	heads: %Heads, history: %Slice(%Authority), changes: %Slice(i1), audits: %Slice(%ChainAudit)
 }
 %LocalSteps = &struct { voter: i64, prevote: i64, precommit: i64 }
-%DecisionSpace = &struct { session: %SessionSpace, proof: %ProofSpace, signer: %SigningSpace }
+%DecisionSpace = &struct { journal: %ReplaySpace, signer: %SigningSpace }
 
 ; A newly finalized anchor must be eligible under the old view, where
 ; every unfinalized ancestor is still subject to the strict audit rule.
@@ -56,14 +56,14 @@ define private i1 @decision.write(&const %Chain ~chain, &const %Store ~s, %Final
 		&if %input/changes/data[%target] { ~active/round = 1 }
 	}
 	~id: [32 x i8]
-	&try @authority.digest(~post, %context, ~space/session/scratch, ~id)
+	&try @authority.digest(~post, %context, ~space/journal/session/scratch, ~id)
 	~active/authority = @slice.from<&const i8>(&addr(~id[0]), 32)
 	%selection = &try(success) @chain.select(~post, %input/audits, true, ~space/signer/selection)
 	%best = &try(success) @chain.latest(~post, %selection)
 	~choice = %input/heads
 	~choice/best = &try(success) @chain.target(~post, %best)
 	~choice/finalized = &try(success) @chain.target(~post, %target)
-	&ret @storage.progress(~chain/config, ~s, %input/heads, ~choice, ~active, %kind, %wire, ~space/session/progress)
+	&ret @storage.progress(~chain/config, ~s, %input/heads, ~choice, ~active, %kind, %wire, ~space/journal/session/progress)
 }
 
 ; Initialize only on trusted genesis, with the verified genesis assignment.
@@ -76,11 +76,11 @@ define i1 @decision.start(&const %Chain ~chain, &const %Store ~s, %FinalityInput
 ; supplied indices are hints, never trusted declarations of completion.
 define private i1 @decision.completed(&const %Chain ~chain, &const %Store ~s, %VoterSession %session,
 		%LocalSteps %steps, &ref %DecisionSpace ~space) {
-	%current = &try(success) @session.view(~chain, ~s, %session, %session/round, ~space/session)
+	%current = &try(success) @session.view(~chain, ~s, %session, %session/round, ~space/journal/session)
 	&try !%current/unsafe
 	&try icmp ult i64 %steps/voter, %session/context/set/keys/len
-	&try icmp eq i64 ~space/session/work/votes/voters/data[%steps/voter]/block, %steps/prevote
-	&try icmp eq i64 ~space/session/work/commits/voters/data[%steps/voter]/block, %steps/precommit
+	&try icmp eq i64 ~space/journal/session/work/votes/voters/data[%steps/voter]/block, %steps/prevote
+	&try icmp eq i64 ~space/journal/session/work/commits/voters/data[%steps/voter]/block, %steps/precommit
 	&try @signing.completed(~chain, ~s, %session/context, %session/round, %steps/voter, 1, %steps/prevote, ~space/signer)
 	&ret @signing.completed(~chain, ~s, %session/context, %session/round, %steps/voter, 2, %steps/precommit, ~space/signer)
 }
@@ -89,16 +89,17 @@ define private i1 @decision.completed(&const %Chain ~chain, &const %Store ~s, %V
 ; fresh safety check. Use the same signer throughout an active session.
 define i1 @decision.next(&const %Chain ~chain, &const %Store ~s, %FinalityInputs %input, %LocalSteps %steps,
 		&ref %DecisionSpace ~space) {
-	%session = &try(success) @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/session)
+	&try @finality.replay(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal)
+	%session = &try(success) @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal/session)
 	&try @decision.completed(~chain, ~s, %session, %steps, ~space)
 	~state: %RoundState = zeroinitializer
 	~state/round = %session/round
 	~state/prevoted = true
 	~state/precommitted = true
-	~state/current = &try(success) @session.view(~chain, ~s, %session, %session/round, ~space/session)
+	~state/current = &try(success) @session.view(~chain, ~s, %session, %session/round, ~space/journal/session)
 	; Re-evaluate the predecessor after late deliveries.
 	&if icmp ugt i64 %session/round, 1 {
-		~state/previous = &try(success) @session.view(~chain, ~s, %session, &(sub i64 %session/round, 1), ~space/session)
+		~state/previous = &try(success) @session.view(~chain, ~s, %session, &(sub i64 %session/round, 1), ~space/journal/session)
 	}
 	%next = &try(success) @step.next(~state)
 	&ret @decision.write(~chain, ~s, %input, ~chain/finalized, %next, &ProgressKind::Next, zeroinitializer, ~space)
@@ -108,17 +109,18 @@ define i1 @decision.next(&const %Chain ~chain, &const %Store ~s, %FinalityInputs
 ; locally authenticated evidence before deciding whether to adopt.
 define i1 @decision.apply(&const %Chain ~chain, &const %Store ~s, %FinalityInputs %input, %LocalSteps %steps,
 		%Bytes %wire, i1 %catchup, &ref %DecisionSpace ~space) {
-	%session = &try(success) @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/session)
+	&try @finality.replay(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal)
+	%session = &try(success) @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal/session)
 	%context = %session/context
-	%proof = &try(success) @admission.decode(~chain, %context, %wire, %catchup, ~space/proof)
-	%known = &try(success) @storage.ballots(~chain/config, ~s, %input/heads, %context/set, %proof/round, ~space/session/ballots)
+	%proof = &try(success) @admission.decode(~chain, %context, %wire, %catchup, ~space/journal/proof)
+	%known = &try(success) @storage.ballots(~chain/config, ~s, %input/heads, %context/set, %proof/round, ~space/journal/session/ballots)
 	&try @admission.covered(%known/votes, %proof/prevotes)
 	&try @admission.covered(%known/commits, %proof/precommits)
-	%combined = &try(success) @round.observe(~chain, %context, %proof/round, %known/votes, %known/commits, ~space/session/work)
+	%combined = &try(success) @round.observe(~chain, %context, %proof/round, %known/votes, %known/commits, ~space/journal/session/work)
 	&try !%combined/view/unsafe
 	; Only a verified later complete round may replace missing local steps.
 	&if %catchup {
-		%jump = &try(success) @round.catchup(~chain, %context, %session/round, %wire, %known, ~space/proof, ~space/session/work)
+		%jump = &try(success) @round.catchup(~chain, %context, %session/round, %wire, %known, ~space/journal/proof, ~space/journal/session/work)
 		&ret @decision.write(~chain, ~s, %input, %jump/view/candidate, %jump/next, &ProgressKind::Catchup, %wire, ~space)
 	}
 	~past: i1 = false
@@ -126,6 +128,6 @@ define i1 @decision.apply(&const %Chain ~chain, &const %Store ~s, %FinalityInput
 	&if icmp eq i64 %proof/round, %session/round {
 		~past = @decision.completed(~chain, ~s, %session, %steps, ~space)
 	}
-	%target = &try(success) @round.commit(~chain, %context, %session/round, ~past, %wire, ~space/proof)
+	%target = &try(success) @round.commit(~chain, %context, %session/round, ~past, %wire, ~space/journal/proof)
 	&ret @decision.write(~chain, ~s, %input, %target, %session/round, &ProgressKind::Commit, %wire, ~space)
 }
