@@ -21,13 +21,16 @@ def changes(before, after, root):
     deletes = sorted(before.keys() - after.keys())
     replay = before.copy()
     data = bytearray(root + natural(len(puts)))
+    # Include the complete replacement value even for a one-byte edit.
     for key, value in puts:
         replay[key] = value
         data.extend(key + natural(len(value)) + value)
     data.extend(natural(len(deletes)))
+    # Deletions carry only keys and must remove existing rows.
     for key in deletes:
         del replay[key]
         data.extend(key)
+    # Detect omitted or misclassified changes before counting the step.
     if replay != after:
         raise ValueError("change set did not reproduce posterior state")
     return Counter(puts=len(puts), deletes=len(deletes), delta=len(data))
@@ -38,6 +41,7 @@ def measure(directory, family):
     checks, binaries = traces.authenticate(directory, family)
 
     def read(name):
+        """Recheck both step files against the authenticated manifests."""
         path = f"traces/{family}/{name}"
         return traces.checked(directory, path + ".bin", binaries[path + ".bin"]), json.loads(
             traces.checked(directory, path + ".json", checks[path + ".json"])
@@ -47,9 +51,11 @@ def measure(directory, family):
     traces.frame(raw, genesis, True)
     previous = verify.snapshot(genesis["state"])
     totals = Counter()
+    # Seed continuity with genesis but exclude its bytes from the totals.
     for step in range(1, sweep.FAMILIES[family][0] + 1):
         raw, source = read(f"{step:08}")
         block, prior, root = traces.frame(raw, source, False)
+        # Check both map continuity and the signed header's prior root.
         if verify.snapshot(source["pre_state"]) != previous or block[32:64] != prior:
             raise ValueError(f"{family}/{step}: discontinuous state")
         after = verify.snapshot(source["post_state"])
@@ -60,11 +66,13 @@ def measure(directory, family):
     return totals
 
 
+# Run the offline corpus only when invoked directly.
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     total = Counter()
+    # Report each authenticated family separately before aggregating.
     for family in sweep.FAMILIES:
         result = measure(args.directory, family)
         print(family, dict(result), flush=True)
