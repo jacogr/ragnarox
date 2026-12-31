@@ -263,3 +263,20 @@ dispute references before planning. Never feed metadata, signing journals
 or custody bytes to this planner. A plan alone cannot authorize physical
 reclamation. Publish retirement under the same generation and pin budget,
 and keep old immutable extents until the last reader releases them.
+
+## Split RXB1 extents
+
+`@extent.split` first admits a complete RXB1 record under the selected
+profile. The two payloads then borrow the exact signed wire (or trusted
+genesis header), and the complete little-endian count and ordered map
+entries. The independent RXE1 descriptor contains the first 76 RXB1
+bytes, length-prefixed sealer and accumulation facts, block digest,
+state digest, original RXB1 checksum and finally a checksum of all
+preceding descriptor bytes including the four-byte RXE1 tag.
+
+Look up the descriptor by signed hash and posterior root before using
+either payload. A surviving payload can be verified without its peer.
+When both survive, `@extent.join` restores the exact original for ordinary
+RXB1 decoding. This codec does not change default persistence or retire
+any live data. The descriptor and ancestry index must remain available
+independently of payload retirement.
