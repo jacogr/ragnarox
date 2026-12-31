@@ -1,0 +1,98 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&include "segments.xlls"
+&import <lib:slice> { @slice.from }
+&import <rx-types:config> { @config.full }
+&import <rx-storage:tip> { @tip.generation }
+&import <rx-storage:heads> { %HeadsSpace, %Heads, @storage.heads, @storage.select }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-storage:retention> { %HistoryVersion, %HistoryPolicy, %HistoryPlan }
+&import <rx-storage:versions> { %VersionIndex, %VersionID, @version.open }
+&import <rx-storage:compact> { @compact.copy }
+&import <rx-storage:backend> { @store.begin, @store.write, @store.finish }
+
+; Choose the first branch's final child in the generated Full fixture.
+define i1 @rx_choose(ptr(%Run) %src, ptr(i8) %a, ptr(i8) %b, ptr(i8) %c, ptr(i8) %d, ptr(i8) %e, i64 %n) {
+	%cfg = @config.full()
+	~old: %HeadsSpace
+	~old/best = @slice.from(%a, %n)
+	~old/finalized = @slice.from(%b, %n)
+	~live: %HeadsSpace
+	~live/best = @slice.from(%c, %n)
+	~live/finalized = @slice.from(%d, %n)
+	~item: %HistorySpace
+	~item/link = @slice.from(%e, %n)
+	%before = &try(success) @storage.heads(%cfg, %src[0]/store, ~old)
+	%after = &try(success) @storage.history(%cfg, %src[0]/store, %before/revision, 2, ~item)
+	~choice: %Heads = %before
+	~choice/best = %after/target
+	~choice/finalized = %after/target
+	~choice/eligible = true
+	&try @storage.select(%cfg, %src[0]/store, %before, ~choice, ~live)
+	&try @store.begin(%src[0]/store, true)
+	&try @store.write(%src[0]/store, &s"audit", &s"prior", false)
+	&try @store.write(%src[0]/store, &s"audit", &s"newer", true)
+	&ret @store.finish(%src[0]/store, true)
+}
+
+; Freeze independent obligations and prove a stale pin cannot authorize a copy.
+define i1 @rx_compact(ptr(%Run) %src, ptr(%Run) %dst, ptr(&const %VersionID) %ids) {
+	~rows: [5 x %HistoryVersion] = zeroinitializer
+	~i: i64 = 0
+	; Start with complete coverage in both branches.
+	&while icmp ult i64 ~i, 5 {
+		~rows[~i]/blockLive = true
+		~rows[~i]/stateLive = true
+		~i = add i64 ~i, 1
+	}
+	~rows[1]/slot = 1
+	~rows[1]/statePins = 1
+	~rows[2]/slot = 3
+	~rows[2]/parent = 1
+	~rows[3]/slot = 2
+	~rows[4]/slot = 3
+	~rows[4]/parent = 3
+	~rows[4]/audit = true
+	~order: [5 x i64]
+	~plan: [5 x %HistoryPlan]
+	%space = @slice.from(&addr(~plan[0]), 5)
+	~v: %VersionIndex
+	%generation = @tip.generation(%src[0]/session/head)
+	&try @version.open(%src[0]/session/id, %generation, 2, 2, &(@slice.from<&const %VersionID>(%ids, 5)),
+		&(@slice.from<&const %HistoryVersion>(&addr(~rows[0]), 5)), &(@slice.from(&addr(~order[0]), 5)), ~v)
+	~policy: %HistoryPolicy = zeroinitializer
+	~policy/blocks/slots = 2
+	~v/generation = sub i64 %generation, 1
+	&try !@compact.copy(&(@config.full()), %src[0]/session, %dst[0]/session, ~v, ~policy, %space)
+	~v/generation = %generation
+	&try @compact.copy(&(@config.full()), %src[0]/session, %dst[0]/session, ~v, ~policy, %space)
+	&try !~plan[1]/keepBlock
+	&try ~plan[1]/keepState
+	&try ~plan[3]/keepBlock
+	&try !~plan[3]/keepState
+	&try ~plan[4]/keepState
+	&try !@compact.copy(&(@config.full()), %src[0]/session, %dst[0]/session, ~v, ~policy, %space)
+	&ret true
+}
+
+&import <rx-storage:bounded> { %Location, %Bounded, @bounded.open, @bounded.close }
+
+%OldReader = &struct { pin: %Bounded, index: [40 x %Location], keys: [1360 x i8] }
+
+; Allocate the independent reader and its entire retained index.
+define i64 @rx_old_size() {
+	&ret &sizeof(%OldReader)
+}
+
+; Admit a second file descriptor under the existing owner's lock.
+define i1 @rx_old_open(ptr(%Run) %src, ptr(%Run) %run, ptr(%OldReader) %old, ptr(i8) %buf, i64 %n) {
+	&ret @bounded.open(%src[0]/files, %src[0]/session/id, %src[0]/session/head,
+		&(@slice.from(&addr(%old[0]/index[0]), 40)), &(@slice.from(&addr(%old[0]/keys[0]), 1360)),
+		&(@slice.from(%buf, %n)), %old[0]/pin, %run[0]/store)
+}
+
+; Close only the pinned descriptor after verifying the old coverage.
+define i1 @rx_old_close(ptr(%OldReader) %old) {
+	&ret @bounded.close(%old[0]/pin)
+}

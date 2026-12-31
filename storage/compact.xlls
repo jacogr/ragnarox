@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Copy a pinned split log into a fresh full-mode instance. The owner
+; supplies an authenticated version pin with frozen external obligations.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.finish }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read }
+&import <rx-storage:link> { @link.key, @link.decode }
+&import <rx-storage:tip> { @tip.generation }
+&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <rx-storage:journal> { %Journal, @journal.find }
+&import <rx-storage:retention> { %HistoryPolicy, %HistoryPlan, @history.plan }
+&import <rx-storage:versions> { %VersionIndex }
+&import <rx-storage:segments> { @segment.key }
+&import <rx-storage:extents> { @extent.parts, @extent.matches }
+
+; Compare complete identities without relying on struct padding.
+define private %Bytes @compact.bytes(&const %Identity ~id) {
+	&ret @slice.from<&const i8>(&addr(~id[0]), 32)
+}
+
+; Resolve a required immutable row from the committed prefix.
+define private ?%Bytes @compact.row(&const %Journal ~journal, %Bytes %key) {
+	%at = @journal.find(~journal, %key)
+	; Missing bytes are never evidence of deliberate retirement.
+	&if icmp eq i64 %at, ~journal/count { &ret(none) }
+	&ret ~journal/rows/data[%at]/value
+}
+
+; Empty values explicitly mark retirement. Neither canonical payload can
+; be empty, since the wire has a header and state starts with a count.
+define private i1 @compact.payload(&const %Journal ~journal, &const %Store ~dst,
+		%Bytes %hash, i1 %state, %Bytes %digest, i1 %live, i1 %keep) {
+	~k: [34 x i8]
+	&try @segment.key(%hash, %state, ~k)
+	%key = @slice.from<&const i8>(&addr(~k[0]), 34)
+	%value = &try(success) @compact.row(~journal, %key)
+	&try icmp eq i1 %live, &(icmp ne i64 %value/len, 0)
+	; Check even the data about to expire before discarding it.
+	&if %live { &try @extent.matches(%digest, %value) }
+	; Never create data in a coverage gap.
+	&if %keep {
+		&try %live
+		&ret @store.write(~dst, %key, %value, false)
+	}
+	&ret @store.write(~dst, %key, zeroinitializer, false)
+}
+
+; Validate the pinned fork against signed links and descriptor checksums.
+define private i1 @compact.version(%Config %cfg, &const %Journal ~journal, &const %Store ~dst,
+		&const %VersionIndex ~v, i64 %i, %HistoryPlan %plan) {
+	%hash = @compact.bytes(~v/ids/data[%i]/hash)
+	%root = @compact.bytes(~v/ids/data[%i]/root)
+	%row = ~v/history/data[%i]
+	~k: [33 x i8]
+	%key = @slice.from<&const i8>(&addr(~k[0]), 33)
+	&try @link.key(72, %hash, ~k)
+	%header = &try(success) @compact.row(~journal, %key)
+	%link = &try(success) @link.decode(%cfg, %hash, %header)
+	&try icmp eq i32 %link/slot, %row/slot
+	&try @str.equal(%root, %link/target/root)
+	; Only genesis lacks a signed parent in this catalog.
+	&if icmp ne i64 %i, 0 {
+		&try @str.equal(%link/parent, &(@compact.bytes(~v/ids/data[%row/parent]/hash)))
+		&try @str.equal(%link/prior, &(@compact.bytes(~v/ids/data[%row/parent]/root)))
+	}
+	&try @link.key(66, %hash, ~k)
+	%descriptor = &try(success) @compact.row(~journal, %key)
+	%parts = &try(success) @extent.parts(%descriptor, %hash, %root)
+	&try @str.equal(%parts/checksum, %link/digest)
+	&try @compact.payload(~journal, ~dst, %hash, false, %parts/blockDigest, %row/blockLive, %plan/keepBlock)
+	&ret @compact.payload(~journal, ~dst, %hash, true, %parts/stateDigest, %row/stateLive, %plan/keepState)
+}
+
+; Only the two reserved physical payload namespaces may shrink.
+define private i1 @compact.physical(%Bytes %key) {
+	; Different lengths belong to unrelated rows.
+	&if icmp ne i64 %key/len, 34 { &ret false }
+	&ret and i1 &(icmp eq i8 %key/data[0], 0), &(icmp ult i8 %key/data[1], 2)
+}
+
+; Retain every operation on non-payload keys, including shadowed safety rows.
+define private i1 @compact.stage(%Config %cfg, &const %Journal ~journal, &const %Store ~dst,
+		&const %VersionIndex ~v, %Slice(%HistoryPlan) %plan) {
+	~i: i64 = 0
+	~total: i64 = 0
+	; Preserve insertion order across all metadata and journal updates.
+	&while icmp ult i64 ~i, ~journal/count {
+		%row = ~journal/rows/data[~i]
+		; Account for every payload before rebuilding them from the pin.
+		&if @compact.physical(%row/key) {
+			~total = add i64 ~total, 1
+		; Shadowed values remain represented in the new log.
+		} &else {
+			&try @store.write(~dst, %row/key, %row/value, true)
+		}
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~total, &(mul i64 ~v/ids/len, 2)
+	~i = 0
+	; Require both physical keys for each distinct signed identity.
+	&while icmp ult i64 ~i, ~v/ids/len {
+		&try @compact.version(%cfg, ~journal, ~dst, ~v, ~i, %plan/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Hold exclusive ownership of both publication sessions. Never publish
+; into the source or advance the external trusted generation here.
+define i1 @compact.copy(%Config %cfg, &ref %JournalSession ~a, &ref %JournalSession ~b,
+		&const %VersionIndex ~v, %HistoryPolicy %policy, %Slice(%HistoryPlan) %plan) {
+	&try ~v/live
+	~src: %Store = @journal.session.adapter(~a)
+	~dst: %Store = @journal.session.adapter(~b)
+	&try !~a/id/light
+	&try !~b/id/light
+	&try @str.equal(&(@compact.bytes(~a/id/instance)), &(@compact.bytes(~v/id/instance)))
+	&try !@str.equal(&(@compact.bytes(~a/id/instance)), &(@compact.bytes(~b/id/instance)))
+	&try @str.equal(&(@compact.bytes(~a/id/genesis)), &(@compact.bytes(~v/id/genesis)))
+	&try @str.equal(&(@compact.bytes(~a/id/genesis)), &(@compact.bytes(~b/id/genesis)))
+	&try @str.equal(&(@compact.bytes(~a/id/profile)), &(@compact.bytes(~v/id/profile)))
+	&try @str.equal(&(@compact.bytes(~a/id/profile)), &(@compact.bytes(~b/id/profile)))
+	&try icmp eq i64 &(@tip.generation(~a/head)), ~v/generation
+	&try icmp eq i64 &(@tip.generation(~b/head)), 0
+	&try @history.plan(~v/history, ~v/best, ~v/finalized, %policy, %plan)
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @store.begin(~src, false)
+	%read = @catalog.read(%cfg, ~src, ~buf, ~m)
+	&try @store.finish(~src, %read)
+	&try icmp eq i64 ~m/count, ~v/ids/len
+	&try @str.equal(~m/genesis, &(@compact.bytes(~v/id/genesis)))
+	&try @str.equal(~m/best, &(@compact.bytes(~v/ids/data[~v/best]/hash)))
+	&try @str.equal(~m/finalized, &(@compact.bytes(~v/ids/data[~v/finalized]/hash)))
+	&try @store.begin(~dst, true)
+	%ok = @compact.stage(%cfg, ~a/index, ~dst, ~v, %plan)
+	&ret @store.finish(~dst, %ok)
+}
