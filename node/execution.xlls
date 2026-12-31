@@ -15,7 +15,9 @@
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:digest> { %WorkDigest }
 &import <rx-types:item> { %WorkItem }
-&import <rx-work:distribution> { %ShardPair }
+&import <rx-erasure:shards> { %IndexedChunk }
+&import <rx-node:recover> { %Recovery }
+&import <rx-work:distribution> { %ShardPair, %AuditShard }
 
 ; One public work item, six shards and no imports or exports.
 %Execution = &struct {
@@ -24,9 +26,9 @@
 	leaves: [6 x %Bytes], report: [512 x i8]
 }
 
-; Only a positive locally reproduced result can follow direct retrieval.
-define i1 @execution.direct(&ref %Retained ~saved, &const %AuditBlock ~block, &const %Snapshot ~snapshot,
-		%Bytes %request, %Bytes %wire, &ref %Validation ~v, &ref %Execution ~b) {
+; Both retrieval paths require positive historical execution before a local judgment.
+define i1 @execution.evaluate(&ref %Retained ~saved, &const %AuditBlock ~block, &const %Snapshot ~snapshot,
+		&const %Recovery ~recovery, %Bytes %request, %Bytes %wire, &ref %Validation ~v, &ref %Execution ~b) {
 	%core = ~saved/core
 	&try icmp ult i64 %core, ~block/reports/len
 	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
@@ -34,7 +36,17 @@ define i1 @execution.direct(&ref %Retained ~saved, &const %AuditBlock ~block, &c
 	~report = &try(success) @ce136.report(@config.tiny(), %hash, ~saved/wire, @slice.from(&addr(~slots[0]), 16))
 	~s: %EvaluationSpace = zeroinitializer
 	~s/offline/bundle/items = @slice.from(&addr(~b/items[0]), 1)
-	%bundle = &try(success) @ce147.bundle(~report, %request, %wire, ~s/offline/bundle)
+	~chunks: [3 x %IndexedChunk]
+	~restored: [684 x i8]
+	; Never combine a direct mismatch with a partial shard set.
+	&if icmp ne i64 %wire/len, 0 {
+		%bundle = &try(success) @ce147.bundle(~report, %request, %wire, ~s/offline/bundle)
+	; The existing audit evaluator rechecks the entire distinct threshold.
+	} &else {
+		&try icmp eq i64 ~recovery/count, 3
+		~s/recovery/chunks = @slice.from(&addr(~chunks[0]), 3)
+		~s/recovery/padded = @slice.from(&addr(~restored[0]), 684)
+	}
 	~input: %Derivation
 	&try @node.inputs(~snapshot, ~v, ~input)
 	~history: %AuditHistory
@@ -58,6 +70,10 @@ define i1 @execution.direct(&ref %Retained ~saved, &const %AuditBlock ~block, &c
 	~evidence: %AuditEvidence = zeroinitializer
 	~evidence/report = ~saved/wire
 	~evidence/direct = %wire
+	; Restrict the input to the authenticated slots.
+	&if icmp eq i64 %wire/len, 0 {
+		~evidence/shards = @slice.from<&const %AuditShard>(&addr(~recovery/chunks[0]), ~recovery/count)
+	}
 	~result = @audit.evaluate(@config.tiny(), ~block, %core, ~evidence, ~b/field, ~history, ~s)
 	%positive = &try(success) @evaluation.verdict(~result, ~block, %core)
 	&try %positive

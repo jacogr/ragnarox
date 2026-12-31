@@ -1,0 +1,139 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-assurance:column> { %CustodyTarget }
+&import <rx-assurance:collect> { @assurance.collect }
+&import <rx-assurance:retention> { %CustodyClock }
+&import <rx-network:custody> { @ce138.target, @ce138.serve, @ce138.accept }
+&import <rx-network:session> { %NetworkSession, %NetworkEvent, @network.session.answer, @network.session.audit }
+&import <rx-network:shard> { %ShardTrace, @shard.request.write }
+&import <rx-network:shardaudit> { %AuditReply }
+&import <rx-network:validator> { @network.validator }
+&import <rx-storage:backend> { %Store }
+&import <rx-types:block> { %BlockSlots, @block.wire.decode }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:config> { @config.tiny }
+&import <rx-work:distribution> { %AuditShard }
+&import <rx-node:columns> { %Columns, @columns.space }
+
+%Recovery = &struct {
+	bound: i1, evaluated: i1, assurers: [6 x i1], held: [6 x i1], paths: [3 x %ShardTrace], bodies: [3 x [517 x i8]],
+	count: i64, chunks: [3 x %AuditShard], retry: i64
+}
+
+; Match the parent, report and exact accepted assurances before serving or fetching.
+define i1 @recover.open(&ref %Recovery ~r, &const %Columns ~s, %Bytes %wire, %Bytes %root) {
+	&try ~s/bound
+	&try !~r/bound
+	&try @str.equal(~s/target/spec/erasure/bytes, %root)
+	~items: [6 x %Assurance]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/assurances = @slice.from(&addr(~items[0]), 6)
+	%block = &try(success) @block.wire.decode(%wire, @config.tiny(), ~slots)
+	&try @str.equal(%block/header/unsigned/parent/bytes, ~s/inbox/head/parent/bytes)
+	~sorted: [6 x %Assurance]
+	%checked = &try(success) @assurance.collect(~s/inbox/head, %block/extrinsic/assurances, @slice.from(&addr(~sorted[0]), 6))
+	&try icmp eq i64 %checked/len, 5
+	~i: i64 = 0
+	; Only a historical signer for the released core may provide a shard.
+	&while icmp ult i64 ~i, %checked/len {
+		%item = %checked/data[~i]
+		&try icmp eq i8 %item/available/bytes/data[0], 2
+		~r/assurers[%item/validator] = true
+		~i = add i64 ~i, 1
+	}
+	~r/bound = true
+	&ret true
+}
+
+; Use a fresh target for each authenticated owner.
+define private ?%CustodyTarget @recover.target(&const %Columns ~s, %Bytes %peer) {
+	~scratch: [512 x i8]
+	&ret &try @ce138.target(@config.tiny(), ~s/assigned[1], 1, ~s/inbox/head/active, %peer, @slice.from(&addr(~scratch[0]), 512))
+}
+
+; Preserve both borrowed bodies and the proof path in a distinct slot.
+define i1 @recover.accept(&ref %Recovery ~r, &const %Columns ~s, %NetworkEvent %e) {
+	&try ~r/bound
+	&try icmp eq i64 ~s/index, 5
+	&try icmp ult i64 ~r/count, 3
+	~target = &try(success) @recover.target(~s, %e/peer)
+	%owner = ~target/validator
+	&try ~r/assurers[%owner]
+	&try !~r/held[%owner]
+	&try icmp eq i64 %e/body/len, 90
+	&try icmp ule i64 %e/proof/len, 427
+	%n = add i64 ~r/count, 0
+	~w = @writer.from(@slice.from(&addr(~r/bodies[%n][0]), 517))
+	&try @bytes.write.fixed(~w, 90, %e/body)
+	&try @bytes.write.fixed(~w, %e/proof/len, %e/proof)
+	~reply: %AuditReply
+	~reply/bundle = @slice.from<&const i8>(&addr(~r/bodies[%n][0]), 90)
+	~reply/justification = @slice.from<&const i8>(&addr(~r/bodies[%n][90]), %e/proof/len)
+	; Alter the path in a diagnostic copy before admitting the authentic reply.
+	&cfg(define = "node_shard_trace") {
+		&try icmp ne i64 %e/proof/len, 0
+		~invalid: [427 x i8]
+		~writer = @writer.from(@slice.from(&addr(~invalid[0]), 427))
+		&try @bytes.write.fixed(~writer, %e/proof/len, %e/proof)
+		%last = sub i64 %e/proof/len, 1
+		~invalid[%last] = xor i8 ~invalid[%last], 1
+		~bad = ~reply
+		~bad/justification = @slice.from<&const i8>(&addr(~invalid[0]), %e/proof/len)
+		~scratch: %ShardTrace
+		&try(none) @ce138.accept(~target, %e/peer, %e/request, ~bad, @slice.from(&addr(~r/chunks[0]), %n), ~scratch)
+	}
+	%shard = &try(success) @ce138.accept(~target, %e/peer, %e/request, ~reply, @slice.from(&addr(~r/chunks[0]), %n), ~r/paths[%n])
+	~r/chunks[%n] = %shard
+	; A repeated authenticated shard never advances the threshold.
+	&cfg(define = "node_shard_trace") {
+		~repeat: %ShardTrace
+		&try(none) @ce138.accept(~target, %e/peer, %e/request, ~reply,
+			@slice.from(&addr(~r/chunks[0]), &(add i64 %n, 1)), ~repeat)
+	}
+	~r/count = add i64 %n, 1
+	~r/held[%owner] = true
+	&ret true
+}
+
+; Require the current open hold and an authenticated Tiny peer.
+define i1 @recover.serve(&const %Recovery ~r, &ref %Columns ~s, &const %Store ~db, &ref %NetworkSession ~net, %NetworkEvent %e, i64 %seconds) {
+	&try ~r/bound
+	&try ~r/assurers[~s/index]
+	%peer = &try(success) @network.validator(@config.tiny(), ~s/inbox/head/active, %e/peer)
+	&try icmp ne i64 %peer, ~s/index
+	~clock: %CustodyClock
+	~clock/last = %seconds
+	~space = @columns.space(~s)
+	~proof: [427 x i8]
+	%reply = &try(success) @ce138.serve(~db, ~s/target, ~s/active[~s/index]/ed/bytes, %e/body, ~clock,
+		~space, @slice.from(&addr(~proof[0]), 427))
+	&ret @network.session.answer(~net, %e/token, %reply/bundle, %reply/justification)
+}
+
+; Ask each missing historical owner, independent of which peers guaranteed the report.
+define i1 @recover.request(&ref %Recovery ~r, &const %Columns ~s, &ref %NetworkSession ~net, i64 %now) {
+	; No quorum can be inferred from retries or repeated owners.
+	&if icmp uge i64 ~r/count, 3 { &ret true }
+	; Retry at a bounded rate during the absence of a third owner.
+	&if icmp ult i64 %now, ~r/retry { &ret true }
+	~r/retry = add i64 %now, 500
+	~i: i64 = 0
+	; The two original guarantors may both be unavailable.
+	&while icmp ult i64 ~i, 6 {
+		; Only the first proven reply from each historical owner counts.
+		&if and i1 ~r/assurers[~i], &(xor i1 ~r/held[~i], true) {
+			%peer = ~s/active[~i]/ed/bytes
+			~target = &try(success) @recover.target(~s, %peer)
+			~request: [34 x i8]
+			%body = &try(success) @shard.request.write(~target, %peer, @slice.from(&addr(~request[0]), 34))
+			%sent = @network.session.audit(~net, %peer, 138, %body)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}

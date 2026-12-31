@@ -11,11 +11,17 @@
 &import <rx-node:rosters> { @rosters.start, @node.now }
 &import <rx-finality:vote> { @finality.decode }
 &import <rx-network:session> { &NetworkDecision::Defer, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-node:recover> { @recover.request, @recover.accept, @recover.serve }
 &import <rx-node:columns> { @columns.receive, @columns.incoming, @columns.tick }
 &import <rx-node:report> { %Delivery }
 &import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
 &import <rx-node:produce> { @fixture.check }
-&import <rx-node:localchain> { %Branch, @branch.issue, @branch.statement, @branch.direct, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
+; Shard and audit diagnostics share one monotonic clock.
+&cfg(define = "node_shard_trace") {
+	&import <lib:writer> { @writer.from, @writer.le64 }
+	&import <rx-node:localchain> { @branch.trace }
+}
+&import <rx-node:localchain> { %Branch, @branch.issue, @branch.statement, @branch.evaluate, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
 &import <rx-node:loopback> { %Loopback, @loopback.start, @loopback.step, @loopback.stop }
 &import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
 &import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
@@ -101,6 +107,10 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 		~net/branch/production/assurances = &try(success) @reader.take(~r, &(zext i16 %a to i64))
 		&try @reader.empty(~r)
 		&try @fixture.check(~net/branch/production)
+	}
+	; The recovery-only participant must never receive a local bundle file.
+	&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 ~start/index, 5) {
+		&try icmp eq i64 ~net/bundle/len, 0
 	}
 	; Only the online audit fixture can serve supplied work.
 	&if icmp ne i64 ~net/bundle/len, 0 { &try ~net/auditing }
@@ -189,6 +199,10 @@ define private i1 @node.bundle(&ref %Driver ~net, %NetworkEvent %e) {
 	~i: i64 = 0
 	; An unsolicited request cannot activate a disabled fixture.
 	&if !~net/auditing { &ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject) }
+	; Exclude both directions of CE 147 on the shard-only participant.
+	&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 ~net/branch/position, 5) {
+		&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject)
+	}
 	; Search only admitted releases.
 	&while icmp ult i64 &(add i64 ~i, 1), ~net/grid/chain/count {
 		; A response cannot replace the requested root.
@@ -206,7 +220,7 @@ define private i1 @node.bundle(&ref %Driver ~net, %NetworkEvent %e) {
 						; Require a signer of this guarantee even for a well-formed response.
 						&if and i1 &(icmp ne i8 &(and i8 %bit, %mask), 0), &(@str.equal(~net/grid/keys[~k], %e/peer)) {
 							; Only historical execution can establish local success.
-							&if @branch.direct(~net/branch, ~net/grid/chain, ~i, %root, %e/body) {
+							&if @branch.evaluate(~net/branch, ~net/grid/chain, ~i, %root, %e/body) {
 								~net/branch/reports[~i]/valid = true
 								; Record an authenticated remote source only after historical execution.
 								&cfg(define = "node_trace") { %trace = @write(2, %e/peer/data, 32) }
@@ -224,7 +238,7 @@ define private i1 @node.bundle(&ref %Driver ~net, %NetworkEvent %e) {
 					; A missing input produces no response.
 					&if icmp ne i64 ~net/bundle/len, 0 {
 						; Never serve an unchecked local file.
-						&if @branch.direct(~net/branch, ~net/grid/chain, ~i, %root, ~net/bundle) {
+						&if @branch.evaluate(~net/branch, ~net/grid/chain, ~i, %root, ~net/bundle) {
 							; Release the request only after the network retains the complete answer.
 							&if @network.session.answer(~net/grid/session, %e/token, ~net/bundle, zeroinitializer) { &ret true }
 						}
@@ -268,6 +282,36 @@ define private void @node.request(&ref %Driver ~net, i64 %now) {
 
 ; Transfer complete transport events into caller-owned storage.
 define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
+	; Reconstruct only from distinct historical assurers.
+	&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 %e/kind, 138) {
+		~accepted138: i1 = false
+		; Retain the proven response before retiring the borrowed body.
+		&if %e/response {
+			~accepted138 = @recover.accept(~net/branch/recovery, ~net/branch/columns, %e)
+			; The diagnostic identifies each authenticated responder.
+			&cfg(define = "node_shard_trace") {
+				; Keep proof acceptance separate from execution and voting.
+				&if ~accepted138 {
+					&try @branch.trace(~net/branch, 138, %e/peer)
+					&try icmp eq i64 %e/request/len, 34
+					&try icmp eq i64 &(@write(2, %e/request/data, 34)), 34
+					&try icmp eq i64 &(@write(2, %e/body/data, 90)), 90
+					~length: [8 x i8]
+					~writer = @writer.from(@slice.from(&addr(~length[0]), 8))
+					&try @writer.le64(~writer, %e/proof/len)
+					&try icmp eq i64 &(@write(2, &addr(~length[0]), 8)), 8
+					&try icmp eq i64 &(@write(2, %e/proof/data, %e/proof/len)), %e/proof/len
+				}
+			}
+		; Authorize serving only through a reopened local hold.
+		} &else {
+			%jam138 = &try(success) @driver.seconds(~net/epoch)
+			; A queued response now owns both complete bodies.
+			&if @recover.serve(~net/branch/recovery, ~net/branch/columns, ~net/branch/db, ~net/grid/session, %e, %jam138) { &ret true }
+		}
+		%ack138 = select i1 ~accepted138, i8 &NetworkDecision::Accept, i8 &NetworkDecision::Reject
+		&ret @network.session.ack(~net/grid/session, %e/token, %ack138)
+	}
 	; Admit each assurance against the retained assignment.
 	&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 %e/kind, 141) {
 		%admitted = &try(success) @columns.incoming(~net/branch/columns, ~net/branch/db, ~net/grid/session, %e)
@@ -565,7 +609,27 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 	}
 	; Keep the pending-only profile free of retrieval work.
 	&if ~net/auditing {
-		@node.request(~net, %now)
+		; The late validator exercises shard recovery without a direct fallback.
+		&if and i1 ~net/branch/columns/enabled, &(icmp eq i8 ~net/branch/position, 5) {
+			; A verified release binds historical membership and the single report.
+			&if and i1 ~net/branch/recovery/bound, &(xor i1 ~net/branch/recovery/evaluated, true) {
+				; Match all three proofs before historical execution.
+				&if icmp eq i64 ~net/branch/recovery/count, 3 {
+					~net/branch/recovery/evaluated = true
+					~net/branch/reports[2]/valid = @branch.evaluate(~net/branch, ~net/grid/chain, 2, zeroinitializer, zeroinitializer)
+					; Record the result only after the historical evaluator returns.
+					&cfg(define = "node_shard_trace") {
+						; A failed diagnostic write must invalidate this run.
+						&if !@branch.trace(~net/branch, 139, ~net/grid/keys[5]) { &ret(none) }
+					}
+				; Unavailable work remains pending.
+				} &else {
+					; Retry missing coordinates without retaining borrowed transport bytes.
+					&if !@recover.request(~net/branch/recovery, ~net/branch/columns, ~net/grid/session, %now) { &ret(none) }
+				}
+			}
+		; The initial five use remote guarantor retrieval.
+		} &else { @node.request(~net, %now) }
 	}
 	; Keep the direct retrieval control separate from signed observation.
 	&if ~net/journal {
