@@ -8,12 +8,15 @@ from functools import cache
 from hashlib import blake2b
 from pathlib import Path
 import struct
+import sys
 import tempfile
 
 from vote import ROOT, views, message, build_library
 from edkeys import ed25519
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(1, str(ROOT / "verification/chain"))
+from signed import commitment
 
 
 def digest(data):
@@ -22,19 +25,34 @@ def digest(data):
 
 
 KEYS = ed25519(6, b"")[0]
+# Structural BLS fields have distinct bytes at every position. They are
+# decoder inputs only. No signing or enrollment uses these synthetic keys.
+ROSTERS = []
+HISTORIES = []
+# OpenSSL Keccak-256 of ASCII peak followed by octets 0 through 63.
+BELT = bytes.fromhex("ef40ec5ce7167a71a56697757bd4ccdec43eb8485d09928ced272976c9a7b733")
+PEAKS = [bytes(32), BELT, bytes([2])*32, BELT, bytes([4])*32]
 CHAPTERS = []
 ROOTS = []
 HEADERS = []
 # The changed electorate swaps two positions, retaining all six identities.
 for slot, parent in enumerate((0, 0, 0, 1, 3)):
     positions = range(6) if slot < 3 else (0, 2, 1, 3, 4, 5)
-    chapter = bytes([6]) + b"".join(bytes(32) + KEYS[i*32:i*32+32] + bytes(272) for i in positions)
+    roster = [bytes([16*slot + i + 1])*144 for i in positions]
+    ROSTERS.append(b"".join(roster))
+    chapter = bytes([6]) + b"".join(bytes(32) + KEYS[i*32:i*32+32] + bls + bytes(128)
+                                    for i, bls in zip(positions, roster))
     CHAPTERS.append(chapter)
-    ROOTS.append(digest(bytes([192, 8]) + bytes(30) + digest(chapter)))
     prefix = digest(HEADERS[parent]) + ROOTS[parent] if slot else bytes(64)
     HEADERS.append(prefix + bytes(32) + struct.pack("<I", slot) + bytes(197))
+    # Slots one and three have equal superpeaks with different belts and keys.
+    belt = b"\x02\x01" + bytes(range(32)) + b"\x01" + bytes(range(32, 64)) if slot == 3 else b"\x01\x01" + PEAKS[slot]
+    record = digest(HEADERS[-1]) + PEAKS[slot] + bytes(32) + struct.pack("<I", slot) + bytes(1)
+    history = b"\x01" + record + belt if slot else bytes(2)
+    HISTORIES.append(history)
+    ROOTS.append(commitment([(bytes([3]) + bytes(30), history), (bytes([8]) + bytes(30), chapter)]))
 FIELDS = views(*(v for i, h in enumerate(HEADERS)
-                 for v in (h + (bytes(8) if i else b""), ROOTS[i], CHAPTERS[i])))
+                 for v in (h + (bytes(8) if i else b""), ROOTS[i], CHAPTERS[i], HISTORIES[i])))
 
 
 @cache
@@ -65,6 +83,7 @@ def bind(image):
         ("open", c.c_bool, [data, size, ptr, c.c_bool]),
         ("build", c.c_bool, [ptr]),
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
+        ("next", c.c_int64, [size, c.c_uint8, ptr]),
         ("segment", c.c_int64, [size, c.c_uint8, ptr, size]),
         ("status", c.c_bool, [size, size, size]),
         ("close", c.c_bool, []),
@@ -130,6 +149,13 @@ class Voter:
     def apply(self, mode, wire=b"", expected=True, voter=0):
         """Apply an ordinary step, standalone commit or catch-up."""
         require(self.lib.rx_live_apply(self.obj, mode, voter, wire, len(wire)) == int(expected), "application")
+
+    def next_block(self, cursor, index=None, *, fault=0, refused=False):
+        """Compare every byte of the message, target and six BLS positions."""
+        i = index or 0
+        fields = views(HEADERS[i], digest(HEADERS[i]), ROOTS[i], b"jam_beefy" + PEAKS[i], ROSTERS[i])
+        result = self.lib.rx_live_next(self.obj, cursor, fault, fields)
+        require(result == (-1 if refused else int(index is not None)), "finalized posterior")
 
     def segment(self, cursor, expected, capacity=5, fault=0):
         """Check exact indices and untouched slots on refusal or short output."""
@@ -225,6 +251,7 @@ def finalize(image, directory):
     v = Voter(image, directory / "handoff")
     v.status(0, 0, 1)
     v.segment(0, [], 0)
+    v.next_block(0)
     # Refuse the new set before activation and votes beyond the first change.
     v.send(signed(0, target=4, election=1), False)
     v.send(signed(0, target=4), False)
@@ -250,6 +277,15 @@ def finalize(image, directory):
     v.apply(2, packet())
     v = v.reopen()
     v.status(3, 1, 1)
+    v.next_block(0, 1)
+    v = v.reopen()
+    v.next_block(1, 3)
+    v.next_block(3)
+    v.next_block(2, refused=True)
+    v.next_block(4, refused=True)
+    # Reject stale heads, an alternate posterior and short snapshot storage.
+    for fault in (1, 2, 3):
+        v.next_block(0, fault=fault, refused=True)
     v.segment(0, [1, 3], 2)
     v.segment(0, None, 1)
     v.segment(1, [3])
@@ -346,6 +382,7 @@ def historical(image, directory):
             # A failed replay permits diagnostics without rollback or signing.
             if split:
                 v.status(1, 0, 10)
+                v.next_block(0, refused=True)
                 v.segment(0, None)
                 v.segment(1, None)
                 v.begin(4, number=10, refused=True)
@@ -357,6 +394,8 @@ def historical(image, directory):
                 v = v.reopen()
                 v.status(3, 1, 1)
                 v.segment(0, [1, 3])
+                v.next_block(0, 1)
+                v.next_block(1, 3)
             v.close()
 
     # Both local completions are present before a late historical conflict.
@@ -478,7 +517,7 @@ def exercise(image, directory):
 
 def main():
     """Run the same externally signed cases at both levels."""
-    names = ("finality", "storage", "chain", "types", "codecs", "audit", "stf",
+    names = ("beefy", "finality", "storage", "chain", "types", "codecs", "audit", "stf",
              "work", "assurance", "guarantee", "erasure", "merkle", "pvm", "lib/crypto")
     imports = [arg for path in names for arg in ("-I", f"rx-{Path(path).name}={path}")]
     imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
