@@ -1,0 +1,105 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Fixture adapter for ticket-only bodies. Decode just the prior chapters
+; used by assembly. Ordinary import reads and checks the entire snapshot.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:primitive> { %TimeSlot, @slot.read }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-types:statesafrole> { @state.validators.read, @state.safrole.read, @state.entropy.read }
+&import <rx-types:statecontrol> { @state.judgements.read }
+&import <rx-types:block> { %Extrinsic }
+&import <rx-chain:history> { %ChainTarget }
+&import <rx-stf:prior> { %Prior }
+&import <rx-author:assembly> { %AuthorSpace, @author.assemble, @author.entropy, @author.unsigned, @author.sealed }
+
+; Copy each provider request out of the stack frame before returning.
+define private i64 @publish(ptr(i8) %dst, %Bytes %value) {
+	~w: %Writer = @writer.from(@slice.from(%dst, 131072))
+	; Never publish a truncated signing message.
+	&if !@bytes.write.fixed(~w, %value/len, %value) { &ret 0 }
+	&ret ~w/pos
+}
+
+; Inputs have fifteen fixed views and one disjoint 128 KiB output.
+define private ?i64 @assemble(i1 %full, i32 %slot, i64 %seconds, i64 %phase, ptr(&const %Bytes) %f, ptr(i8) %dst) {
+	~cfg = @config.tiny()
+	; Select the matching epoch and validator bounds.
+	&if %full { ~cfg = @config.full() }
+	~parent: %ChainTarget
+	~parent/header = %f[0]
+	~parent/hash = %f[1]
+	~parent/root = %f[2]
+	~prior: %Prior = zeroinitializer
+	~keys: [4 x [1023 x %ValidatorKey]]
+	~tickets: [600 x %Ticket]
+	~r: %Reader = @reader.from(%f[4])
+	~prior/contest = &try @state.safrole.read(~r, ~cfg, @slice.from(&addr(~keys[0][0]), 1023),
+		@slice.from(&addr(~tickets[0]), 600))
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%f[5])
+	~prior/sets = &try @state.judgements.read(~r)
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%f[6])
+	~prior/entropy = &try @state.entropy.read(~r)
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%f[7])
+	~prior/staging = &try @state.validators.read(~r, ~cfg, @slice.from(&addr(~keys[1][0]), 1023))
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%f[8])
+	~prior/active = &try @state.validators.read(~r, ~cfg, @slice.from(&addr(~keys[2][0]), 1023))
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%f[9])
+	~prior/previous = &try @state.validators.read(~r, ~cfg, @slice.from(&addr(~keys[3][0]), 1023))
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~r = @reader.from(%f[10])
+	~prior/slot = &try @slot.read(~r)
+	; Reject a chapter with trailing bytes.
+	&if !@reader.empty(~r) { &ret(none) }
+	~target: %TimeSlot
+	~target/value = %slot
+	~items: %Extrinsic = zeroinitializer
+	~items/tickets/entries = %f[11]
+	~s: %AuthorSpace
+	~s/slots = zeroinitializer
+	~body: [16384 x i8]
+	~sets: [1024 x i8]
+	~scratch: [131072 x i8]
+	~s/body = @slice.from(&addr(~body[0]), 16384)
+	~s/sets = @slice.from(&addr(~sets[0]), 1024)
+	~s/scratch = @slice.from(&addr(~scratch[0]), 131072)
+	%a = &try @author.assemble(~cfg, ~parent, ~prior, ~target, %seconds, %f[3], ~items, ~s)
+	; The caller first needs the exact empty-message seal domain.
+	&if icmp eq i64 %phase, 0 { &ret @publish(%dst, %a/signer/domain) }
+	~data: [49 x i8]
+	; Request entropy only after validating the first provider response.
+	&if icmp eq i64 %phase, 1 {
+		%input = &try @author.entropy(%a, %f[12], ~data)
+		&ret @publish(%dst, %input)
+	}
+	~message: [87040 x i8]
+	%request = &try @author.unsigned(%a, %f[12], %f[13], @slice.from(&addr(~message[0]), 87040), ~s/scratch)
+	; Return the canonical unsigned header for external signing.
+	&if icmp eq i64 %phase, 2 { &ret @publish(%dst, %request/message) }
+	~temp: [87040 x i8]
+	%wire = &try @author.sealed(%a, %request, %f[14], ~temp, @slice.from(%dst, 131072))
+	&ret %wire/len
+}
+
+; Every successful request or completed block has a positive length.
+define i64 @rx_assemble(i1 %full, i32 %slot, i64 %seconds, i64 %phase, ptr(&const %Bytes) %f, ptr(i8) %dst) {
+	; Translate an absent native result into a zero-length response.
+	&if %size = @assemble(%full, %slot, %seconds, %phase, %f, %dst) { &ret %size }
+	&ret 0
+}
