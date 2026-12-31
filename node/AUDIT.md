@@ -55,3 +55,53 @@ this block, even when reusing a signature. A distinct remote signer’s
 judgment may arrive before its announcement. Run
 `python3 verification/node/statements.py` to exercise these rules with
 authenticated Tiny packets and a resident journal at both optimization levels.
+
+## Six independent owners
+
+The explicit public Tiny tag `RXJ1` uses the two signed bodies from
+`RXP1`. It enables CE 147, local RXAA1 and standard CE 145. The earlier
+`RXA1` remains a direct retrieval control. Each profile is bound to the
+archive. Only the two credential owners receive the optional work file.
+These cases use pre-signed availability assurances. They do not claim
+custody, shard recovery, later tranche coverage or network interoperability
+beyond the local test profile.
+
+Use the [public configuration](README.md) and a fresh short directory per
+case. Run sequentially because the external reference builds share files.
+The node has no runtime dependency on the reference generator or scripts.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_audit_trace --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/online
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_audit_trace -Dnode_duty_pause --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/paused
+python3 -B verification/node/online.py build/online build/public-tiny build/absent611 --case absent
+python3 -B verification/node/online.py build/online build/public-tiny build/pending611 --case pending --paused build/paused
+python3 -B verification/node/online.py build/online build/public-tiny build/missing611 --case missing
+python3 -B verification/node/online.py build/online build/public-tiny build/mismatch611 --case mismatch
+```
+
+The controller prepares public inputs and controls process lifetimes.
+Each owner executes the signed branch, verifies the historical service
+view and computes its own observations, selection and finality. Local
+announcements and judgments retry on reconnect. A matching receipt
+stops delivery on the current connection only. A receipt carries no vote.
+
+| Case | Validator 5 | Required result |
+| --- | --- | --- |
+| absent | Stops at +16 seconds before slot 3. Reopens at +40. | Five finalize before the returning import. Six converge on 12 statements. |
+| pending | Stops at +32 after reserving a duty without completing it. Reopens unpaused at +40. | Five announce and judge. All six finalize. Every row on 5 remains unchanged. |
+| missing | Neither guarantor has the work. | Six announcements, no judgments. Best and final remain 2. |
+| mismatch | Both files have an altered final byte. | Same pending outcome. A direct mismatch cannot justify a negative vote. |
+
+All owners stop by the end of the observation interval at +68 seconds.
+`stopped/` preserves the first closed directory of validator 5. The
+diagnostic build appends 152-byte samples to each `INDEX.err` after
+release import. Fields are monotonic milliseconds, revision and statement
+count as u64, followed by best hash, finalized hash, release hash and
+posterior root. The trace observes changes and does not participate in
+selection. `report.json` compares the signed branch, posterior roots and
+finality with the independent reference. Offline evidence verification
+can then use each closed SQLite directory separately.

@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <rx-audit:initial> { @audit.challenge }
+&import <rx-audit:first> { @announce.first }
+&import <rx-audit:announce> { %AnnouncementBuffer, @announce.message }
+&import <rx-audit:view> { %Observations }
+&import <rx-audit:evaluation> { %Evaluation, @evaluation.verdict }
+&import <rx-audit:judgment> { @judgment.request }
+&import <rx-audit:vote> { %Vote }
+&import <rx-node:public> { @public.ed, @public.thin }
+&import <rx-node:statements> { %Statements, @statements.admit }
+&import <rx-node:auditlog> { %AuditRow }
+&import <rx-node:auditstore> { %AuditIntent, @auditstore.intent, @auditstore.reserve }
+&import <rx-network:announcement> { %AuditPacket, @rxaa.write }
+&import <rx-network:judgment> { @ce145.write }
+&import <rx-node:release> { @release.signature }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Complete, &ReservationStatus::Pending }
+
+%Duty = &struct { index: i64, core: i64, support: %Bytes, seconds: i64, revision: i64 }
+
+; Commit a newly authorized local publication. The owner reloads the durable log before any send.
+define private i1 @duty.record(&ref %Statements ~s, &const %Observations ~view, &const %Store ~db,
+		%Duty %d, i8 %kind, %Bytes %body, ptr(%AuditIntent) %intent) {
+	~event: %AuditRow
+	~event/revision = add i64 %d/revision, 1
+	; An acquired reservation has already advanced the catalog by one.
+	&if icmp ne ptr %intent, null { ~event/revision = add i64 ~event/revision, 1 }
+	~event/seconds = %d/seconds
+	~event/peer = ~view/block/validators/data[%d/index]/ed/bytes
+	~event/kind = %kind
+	~event/body = %body
+	%ok = &try(success) @statements.admit(~s, ~view, ~db, &(sub i64 ~event/revision, 1),
+		%d/core, %d/support, ~event, %intent)
+	&ret %ok
+}
+
+; Derive and verify the initial draw before reserving the announcement signature.
+define i1 @duty.issue(&ref %Statements ~s, &const %Observations ~view, &const %Store ~db, %Duty %d) {
+	~data: [41 x i8]
+	%draw = &try(success) @audit.challenge(~view/block, %d/index, ~data)
+	~proof: [96 x i8]
+	~hash: [32 x i8]
+	%pos = trunc i64 %d/index to i8
+	&try @public.thin(%pos, %draw/key, %draw/context, %draw/message, ~proof, ~hash)
+	~item: %AuditPacket = zeroinitializer
+	~item/validator = %d/index
+	~item/initial = @slice.from<&const i8>(&addr(~proof[0]), 96)
+	~claim = &try(success) @announce.first(~view/block, %d/seconds, %d/index, ~item/initial)
+	~msg: %AnnouncementBuffer
+	%request = &try(success) @announce.message(~view/block, ~claim, ~msg)
+	%scope = @slice.from<&const i8>(&addr(~view/block/hash[0]), 32)
+	~intent: %AuditIntent
+	&try @auditstore.intent(~intent, %request/key, 240, %scope, %request/message)
+	&try @auditstore.reserve(~db, %d/revision, ~intent, true)
+	; An interrupted signing attempt never authorizes another callback.
+	&if icmp eq i8 ~intent/prior/status, &ReservationStatus::Pending { &ret true }
+	; A completed block-specific announcement without its evidence is inconsistent.
+	&try icmp eq i8 ~intent/prior/status, &ReservationStatus::Acquired
+	~sig: [64 x i8]
+	; Simulate loss after durable acquisition only in explicit verification builds.
+	&cfg(define = "node_duty_pause") {
+		; Exercise loss on one owner while the other five continue.
+		&if icmp eq i64 %d/index, 5 { &ret true }
+	}
+	&try @public.ed(%pos, %request/key, %request/message, ~sig)
+	~item/signature = @slice.from<&const i8>(&addr(~sig[0]), 64)
+	~out: [202 x i8]
+	%body = &try(success) @rxaa.write(~view, %d/seconds, ~item, @slice.from(&addr(~out[0]), 202))
+	&ret @duty.record(~s, ~view, ~db, %d, 240, %body, &addr(~intent))
+}
+
+; Publish only after a local duty and a fresh evaluation of this block and report.
+define i1 @duty.judge(&ref %Statements ~s, &const %Observations ~view, &const %Store ~db, %Duty %d,
+		&const %Evaluation ~result) {
+	&try icmp ult i64 ~s/ownDuty, ~s/log/tail/count
+	~data: [43 x i8]
+	%request = &try(success) @judgment.request(~view, ~result, %d/core, %d/index, ~data)
+	%hash = @slice.from<&const i8>(&addr(~view/block/reports/data[%d/core]/hash[0]), 32)
+	~intent: %AuditIntent
+	&try @auditstore.intent(~intent, %request/key, 145, %hash, %request/message)
+	&try @auditstore.reserve(~db, %d/revision, ~intent, true)
+	~vote: %Vote = zeroinitializer
+	~vote/core = %d/core
+	~vote/validator = %d/index
+	~vote/valid = &try(success) @evaluation.verdict(~result, ~view/block, %d/core)
+	~sig: [64 x i8]
+	~finish: ptr(%AuditIntent) = null
+	; Reserve once per report across all admitted forks.
+	&if icmp eq i8 ~intent/prior/status, &ReservationStatus::Acquired {
+		&try @public.ed(&(trunc i64 %d/index to i8), %request/key, %request/message, ~sig)
+		~vote/signature = @slice.from<&const i8>(&addr(~sig[0]), 64)
+		~finish = &addr(~intent)
+	; A completed signature must verify under the current identity before reuse.
+	} &else {
+		; Both pending and conflicting requests leave this report unsigned.
+		&if icmp ne i8 ~intent/prior/status, &ReservationStatus::Complete { &ret true }
+		~vote/signature = &try(success) @release.signature(~view/block, ~vote, ~intent/prior/signed)
+	}
+	~out: [306 x i8]
+	~w = @writer.from(@slice.from(&addr(~out[0]), 306))
+	&try @ce145.write(~w, ~view/block, 0, ~vote, %d/support)
+	%body = @slice.from<&const i8>(&addr(~out[0]), ~w/pos)
+	&ret @duty.record(~s, ~view, ~db, %d, 145, %body, ~finish)
+}
