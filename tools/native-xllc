@@ -4,32 +4,9 @@
 
 set -eu
 
-# Apply import and fusion defaults only to commands that read source.
+# xllc discovers project roots itself. Only translate the opt-in fusion flag.
 case "${1:-}" in
 	build|test|expand|check|inspect)
-		defaults=yes
-		# Look for caller-supplied imports anywhere after the command.
-		for arg do
-			# Recognize both separate and attached import arguments.
-			case "$arg" in
-				# Preserve the complete caller list without duplicate registrations.
-				-I*) defaults=no; break ;;
-			esac
-		done
-		# Supply the vendor roots for standalone commands and Make.
-		if [ "$defaults" = yes ]; then
-			set -- "$@" -I lib=vendor/xllc-lib/lib \
-				-I llvm=vendor/xllc-bindings/bindings/llvm \
-				-I vendor/xllc-bindings/bindings/libc
-			# Derive each rx- name from its final directory component.
-			for dir in network beefy finality storage author assurance audit chain erasure codecs types lib/crypto merkle trie stf pvm work guarantee; do
-				# Skip optional components absent from this checkout.
-				if [ -d "$dir" ]; then
-					set -- "$@" -I "rx-${dir##*/}=$dir"
-				fi
-			done
-		fi
-
 		# Reject typos instead of silently measuring a different interpreter.
 		case "${PVM_FUSION-0}" in
 			1) set -- "$@" -Dpvm_fusion ;;
@@ -37,6 +14,8 @@ case "${1:-}" in
 			*) echo "PVM_FUSION must be 0 or 1" >&2; exit 1 ;;
 		esac
 		;;
+	# Version and help commands need no project settings.
+	*) exec "${XLLC:-build/xllc}" "$@" ;;
 esac
 
 # A source triple also overrides the host. Require a readable root with no
@@ -64,44 +43,42 @@ host_root() {
 	[ "$status" = 1 ]
 }
 
-# Explicit targets own their CPU selection, including cross-builds.
-case "${1:-}" in
-	build|test|expand|check|inspect)
-		host_root "${2:-}" || exec "${XLLC:-build/xllc}" "$@"
-		# A caller-selected machine owns both ISA and tuning.
-		machine=default
-		clang_arg=no
-		# Accept separate and attached Clang arguments after the input.
-		for arg do
-			# Only inspect a separate value when the preceding option forwards it.
-			if [ "$clang_arg" = yes ]; then
-				# Preserve a separately forwarded CPU or target choice.
-				case "$arg" in
-					-m*|-target|--target*) machine=explicit ;;
-				esac
-				clang_arg=no
-			fi
-			# Keep cross builds and machine overrides independent of the host.
-			case "$arg" in
-				# The next argument belongs to Clang.
-				--clang-arg) clang_arg=yes ;;
-				# Attached machine options and WebAssembly own their CPU settings.
-				--clang-arg=-m*|--clang-arg=-target|--clang-arg=--target*|--emit=wasm) machine=explicit ;;
-				# Explicit target triples bypass all native defaults.
-				--target|--target=*) exec "${XLLC:-build/xllc}" "$@" ;;
-			esac
-		done
-		# Linux ARM64 uses a fixed floor. No CPU capability probes are needed.
-		case "$(uname -m):$1" in
-			# Linux uses both common architecture spellings.
-			arm64:*|aarch64:*)
-				# Use the same feature guards for source inspection and compilation.
-				if [ "$machine" = default ] && [ "$(uname -s)" = Linux ]; then
-					set -- "$@" --clang-arg=-march=armv8.2-a+sha3 --clang-arg=-mtune=generic
-				fi ;;
-			# Preserve the existing v3 floor for native x86 code generation.
-			x86_64:build|x86_64:test)
-				set -- "$@" --clang-arg=-march=x86-64-v3 --clang-arg=-mtune=generic ;;
-		esac ;;
+# Only an implicit host build can inherit project CPU flags.
+case "$(uname -m):$1" in
+	# Linux ARM feature guards need the same SHA support as native builds.
+	arm64:*|aarch64:*)
+		# Darwin keeps its compiler defaults.
+		[ "$(uname -s)" = Linux ] || exec "${XLLC:-build/xllc}" "$@"
+		isa=armv8.2-a+sha3 ;;
+	# Use the v3 baseline for x86 code generation and tests.
+	x86_64:build|x86_64:test) isa=x86-64-v3 ;;
+	# Leave other host and command combinations unchanged.
+	*) exec "${XLLC:-build/xllc}" "$@" ;;
 esac
+
+forwarded=no
+# Explicit CPU, target and WebAssembly options own the entire machine selection.
+for arg do
+	# A separate Clang argument occupies the next position.
+	if [ "$forwarded" = yes ]; then
+		# Only machine and target arguments suppress the baseline.
+		case "$arg" in
+			# Respect the caller’s CPU or cross-compilation settings.
+			-m*|-target|--target*) exec "${XLLC:-build/xllc}" "$@" ;;
+		esac
+		forwarded=no
+	fi
+	# Handle both xllc options and attached Clang arguments.
+	case "$arg" in
+		# Inspect the next argument on the following iteration.
+		--clang-arg) forwarded=yes ;;
+		# A target, Wasm output or explicit machine takes precedence.
+		--target|--target=*|--emit=wasm|--clang-arg=-m*|--clang-arg=-target|--clang-arg=--target*)
+			exec "${XLLC:-build/xllc}" "$@" ;;
+	esac
+done
+# Preserve authored targets, including directory tests with mixed triples.
+if host_root "${2:-}"; then
+	set -- "$@" "--clang-arg=-march=$isa" --clang-arg=-mtune=generic
+fi
 exec "${XLLC:-build/xllc}" "$@"
