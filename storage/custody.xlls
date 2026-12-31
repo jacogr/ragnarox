@@ -1,0 +1,110 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Apply one authorized custody operation and publish a fresh serving view.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-assurance:column> { %Column, %CustodyTarget, @column.same, @column.complete }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, %Obligation, @custody.start, @custody.attach,
+	@custody.split, @custody.audited, @custody.release }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read }
+&import <rx-storage:time> { @time.advance }
+&import <rx-storage:link> { @link.key }
+&import <rx-storage:column> { %ColumnSpace, @archive.identity, @archive.pack, @archive.unpack }
+&import <rx-storage:obligations> { @duties.pack, @duties.unpack }
+
+%CustodyAction = &enum i8 { Read, Attach, Split, Audited }
+%CustodyChange = &struct { action: %CustodyAction, origin: %Bytes, left: %Bytes, right: %Bytes, delivery: %Column }
+%CustodySpace = &struct {
+	column: %ColumnSpace, obligations: %Slice(%Obligation), data: %Slice(i8), before: %Slice(i8), after: %Slice(i8)
+}
+
+; Recover archival material before applying any timed serving rules.
+define private i1 @custody.restore(&const %Store ~s, &const %CustodyTarget ~target, %Bytes %id, %Bytes %duties,
+		&const %CustodyChange ~change, &ref %CustodySpace ~space, i64 %now, &ref %Custody ~out) {
+	~k: [33 x i8]
+	&try @link.key(67, %id, ~k)
+	%data = @slice.from<&const i8>(&addr(~k[0]), 33)
+	%prior = &try(success) @store.read(~s, %duties, ~space/before)
+	~column: %Column
+	; An existing duty must have its original authenticated column.
+	&if %prior/found {
+		%row = &try(success) @store.read(~s, %data, ~space/data)
+		&try %row/found
+		&try @archive.unpack(~target, %row/value, ~space/column, ~column)
+		~out = @custody.start(~column, ~space/obligations)
+		&ret @duties.unpack(~out, %id, %prior/value, %now)
+	}
+	; First attachment commits the immutable bytes and obligations together.
+	&try icmp eq i8 ~change/action, &CustodyAction::Attach
+	~encoded: %Bytes
+	&try @archive.pack(~change/delivery, ~space/data, ~encoded)
+	&try @store.write(~s, %data, ~encoded, false)
+	&try @archive.unpack(~target, ~encoded, ~space/column, ~column)
+	~out = @custody.start(~column, ~space/obligations)
+	&ret true
+}
+
+; Delegate deadlines, replay behavior and fork bookkeeping to assurance.
+define private i1 @custody.change(&ref %Custody ~out, &const %CustodyTarget ~target, &const %CustodyChange ~change, &const %CustodyClock ~clock) {
+	; A repeated origin cannot extend the existing deadline.
+	&if icmp eq i8 ~change/action, &CustodyAction::Attach {
+		&ret @custody.attach(~out, ~target, ~change/origin, ~clock)
+	}
+	; Replace a common duty before reporting either child as complete.
+	&if icmp eq i8 ~change/action, &CustodyAction::Split {
+		&ret @custody.split(~out, ~change/origin, ~change/left, ~change/right, ~clock)
+	}
+	&try icmp eq i8 ~change/action, &CustodyAction::Audited
+	&ret @custody.audited(~out, ~change/origin)
+}
+
+; Keep the shared clock, column and all fork duties in one transaction.
+define private i1 @custody.update(&const %Store ~s, &const %CustodyTarget ~target, &const %CustodyChange ~change,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(~target/cfg, ~s, ~buf, ~m)
+	&try icmp ne i64 ~m/count, 0
+	&try @time.advance(~s, ~clock/last)
+	~digest: [32 x i8]
+	&try @archive.identity(~target, ~digest)
+	%id = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~k: [33 x i8]
+	&try @link.key(68, %id, ~k)
+	%key = @slice.from<&const i8>(&addr(~k[0]), 33)
+	; A split can outlive the export deadline. Require a fresh verified
+	; delivery for either operation that could extend retention.
+	%attach = icmp eq i8 ~change/action, &CustodyAction::Attach
+	%split = icmp eq i8 ~change/action, &CustodyAction::Split
+	; Never infer a new delivery from the presence of archival bytes.
+	&if or i1 %attach, %split {
+		&try @column.same(~change/delivery/target, ~target)
+		&try @column.complete(~change/delivery)
+	}
+	&try @custody.restore(~s, ~target, %id, %key, ~change, ~space, ~clock/last, ~out)
+	; Read operations advance time without rewriting duty metadata.
+	&if icmp ne i8 ~change/action, &CustodyAction::Read {
+		&try @custody.change(~out, ~target, ~change, ~clock)
+		~value: %Bytes
+		&try @duties.pack(~out, %id, ~space/after, ~value)
+		&try @store.write(~s, %key, ~value, true)
+		; Rebind any newly appended origin views to caller-owned storage.
+		&try @duties.unpack(~out, %id, ~value, ~clock/last)
+	}
+	@custody.release(~out, ~clock)
+	&ret true
+}
+
+; Callers authenticate assignments, origin ancestry, completion and time.
+; Reacquire on changes. Never serve stale views from a previous operation.
+define ?%Custody @storage.custody(&const %Store ~s, &const %CustodyTarget ~target, &const %CustodyChange ~change,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space) {
+	; Even a read must persist the time used to authorize serving.
+	&if !@store.begin(~s, true) { &ret(none) }
+	~out: %Custody
+	%ok = @custody.update(~s, ~target, ~change, ~clock, ~space, ~out)
+	; Discard every projected view on failed or uncertain publication.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}

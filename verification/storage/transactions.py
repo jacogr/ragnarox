@@ -21,6 +21,7 @@ def native(out, source, level):
                "work", "erasure", "merkle", "pvm", "guarantee", "lib/crypto")
     imports = [arg for path in modules for arg in ("-I", f"rx-{Path(path).name}={path}")]
     imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    imports.extend(["-I", "rx-assurance-tests=tests/assurance"])
     return build_library(out, HERE / source, imports, level=level,
                          libraries=(ROOT / "build/storage/sqlite3.o",))
 
@@ -94,10 +95,30 @@ def exercise(source, symbol):
             print(level, source, "passed")
 
 
+def custody():
+    """Give each geometry a separate database and the same verified column fixture."""
+    # Repeat proof verification on both optimized and unoptimized builds.
+    for level in ("-O0", "-O3"):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build/storage") as directory:
+            out = Path(directory)
+            image = native(out, "custody.xlls", level)
+            run = image.rx_custody
+            run.argtypes = [c.c_char_p, c.c_uint64, c.c_bool]
+            run.restype = c.c_bool
+            # Include two exports and the proof page under both schedules.
+            for profile in ("tiny", "full"):
+                path = bytes(out / (profile + ".sqlite"))
+                # A failed restore or a successful expired lookup fails the test.
+                if not run(path, len(path) + 1, profile == "full"):
+                    raise ValueError(f"{level} failed {profile} custody")
+                print(level, profile, "custody passed")
+
+
 def main():
     """Exercise native contention, rollback, binary values and reopen."""
     exercise("transactions.xlls", "rx_transactions")
     exercise("history.xlls", "rx_history")
+    custody()
 
 
 # Other storage fixtures reuse the same pinned build.
