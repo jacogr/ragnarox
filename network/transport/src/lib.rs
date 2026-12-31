@@ -4,6 +4,7 @@
 //! Loopback QUIC transport for the local JAM test harness.
 
 mod identity;
+pub mod pull;
 pub use identity::{Key, Peer, name};
 
 use quinn::{

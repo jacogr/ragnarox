@@ -24,13 +24,13 @@ fn certificate(pair: &KeyPair, names: Vec<String>, serial: u64) -> CertificateDe
 }
 
 /// Construct a pinned fixture from the same material used for TLS.
-fn peer(index: u8, serial: u64) -> Peer {
+pub(crate) fn peer(index: u8, serial: u64) -> Peer {
     let (key, pair, _) = fixture(index);
     Peer::new(key, certificate(&pair, vec![name(&key)], serial)).unwrap()
 }
 
 /// Allow a different trust root list from the exact application pins.
-fn node(index: u8, protocols: &[&[u8]], pins: Vec<Peer>, trusted: &[Peer]) -> Node {
+pub(crate) fn node(index: u8, protocols: &[&[u8]], pins: Vec<Peer>, trusted: &[Peer]) -> Node {
     let mut roots = RootCertStore::empty();
     // Trust only the explicitly supplied test certificates.
     for p in trusted {
@@ -175,4 +175,163 @@ async fn untrusted_root() {
         right.accept()
     );
     assert!(outbound.is_err());
+}
+
+use crate::pull::{CHUNK, Driver, End, Event};
+
+/// Poll without introducing a sleep per connection or stream.
+fn ready(
+    left: &mut Driver,
+    right: &mut Driver,
+    mut attempt: impl FnMut(&mut Driver, &mut Driver) -> Event,
+) -> Event {
+    let start = std::time::Instant::now();
+    // Bound a test failure even when no network activity occurs.
+    loop {
+        assert!(start.elapsed() < HANDSHAKE);
+        left.pump(0).unwrap();
+        right.pump(0).unwrap();
+        let event = attempt(left, right);
+        // Return the first terminal or progress event unchanged.
+        if event != Event::Pending {
+            return event;
+        }
+    }
+}
+
+/// Establish independent runtime owners and poll their retained operations.
+fn connected() -> (Driver, u64, Driver, u64) {
+    let a = peer(0, 1);
+    let b = peer(1, 1);
+    let mut left = Driver::new(|| {
+        Ok(node(
+            0,
+            &[b"test"],
+            vec![b.clone()],
+            std::slice::from_ref(&b),
+        ))
+    })
+    .unwrap();
+    let mut right = Driver::new(|| {
+        Ok(node(
+            1,
+            &[b"test"],
+            vec![a.clone()],
+            std::slice::from_ref(&a),
+        ))
+    })
+    .unwrap();
+    let dial = left
+        .start(Some((right.address().unwrap(), b.key, 0)))
+        .unwrap();
+    let listen = right.start(None).unwrap();
+    assert!(left.start_stream(dial, true).is_none());
+    let peer_key = a.key;
+    let event = ready(&mut left, &mut right, |a, b| {
+        let incoming = b.link(listen);
+        let outgoing = a.link(dial);
+        // Both admitted identities must be stable across repeated polls.
+        if incoming == Event::Pending || outgoing == Event::Pending {
+            return Event::Pending;
+        }
+        assert_eq!(
+            incoming,
+            Event::Connected {
+                peer: peer_key,
+                protocol: 0,
+                initiator: false
+            }
+        );
+        outgoing
+    });
+    assert_eq!(
+        event,
+        Event::Connected {
+            peer: b.key,
+            protocol: 0,
+            initiator: true
+        }
+    );
+    (left, dial, right, listen)
+}
+
+/// Repeated stream polls must retain a single operation and preserve bytes.
+#[test]
+fn independent_streams() {
+    let (mut a, dial, mut b, listen) = connected();
+    let stalled = a.start_stream(dial, true).unwrap();
+    let blocked = b.start_stream(listen, false).unwrap();
+    let id = ready(&mut a, &mut b, |a, _| a.stream(stalled));
+    assert_eq!(a.stream(stalled), id);
+    assert_eq!(b.stream(blocked), Event::Pending);
+    let payload = vec![42; CHUNK + 100];
+    let mut sent = 0;
+    // Leave the peer unread until flow control prevents further progress.
+    loop {
+        // Every successful poll accepts a bounded positive prefix.
+        match a.send(stalled, &payload) {
+            Event::Data(n) => {
+                assert!((1..=CHUNK).contains(&n));
+                sent += n;
+            }
+            Event::Pending => break,
+            event => panic!("{event:?}"),
+        }
+        assert!(sent <= 2 << 20);
+    }
+    assert!(sent > 0);
+    assert_eq!(ready(&mut a, &mut b, |_, b| b.stream(blocked)), id);
+    let next = a.start_stream(dial, true).unwrap();
+    let other = b.start_stream(listen, false).unwrap();
+    let second = ready(&mut a, &mut b, |a, _| a.stream(next));
+    assert_ne!(second, id);
+    assert_eq!(
+        ready(&mut a, &mut b, |a, _| a.send(next, b"abcdef")),
+        Event::Data(6)
+    );
+    a.end(next, End::Finish).unwrap();
+    assert_eq!(ready(&mut a, &mut b, |_, b| b.stream(other)), second);
+    let mut out = [0; 2];
+    // Multiple short reads must preserve the complete sequence.
+    for expected in [b"ab", b"cd", b"ef"] {
+        assert_eq!(
+            ready(&mut a, &mut b, |_, b| b.receive(other, &mut out)),
+            Event::Data(2)
+        );
+        assert_eq!(&out, expected);
+    }
+    assert_eq!(
+        ready(&mut a, &mut b, |_, b| b.receive(other, &mut out)),
+        Event::Fin
+    );
+    assert_eq!(a.receive(next, &mut out), Event::Pending);
+    assert_eq!(
+        ready(&mut a, &mut b, |a, _| a.sent(next)),
+        Event::Acknowledged
+    );
+    b.end(other, End::Reset(91)).unwrap();
+    assert_eq!(
+        ready(&mut a, &mut b, |a, _| a.receive(next, &mut out)),
+        Event::Reset(91)
+    );
+    b.end(blocked, End::Stop(73)).unwrap();
+    assert_eq!(
+        ready(&mut a, &mut b, |a, _| a.send(stalled, b"!")),
+        Event::Stopped(73)
+    );
+    assert!(a.close(stalled));
+    assert!(!a.close(stalled));
+    assert!(a.close(dial));
+    assert_eq!(a.stream(next), Event::Error);
+    assert_eq!(
+        ready(&mut a, &mut b, |_, b| {
+            let status = b.link(listen);
+            // Wait for explicit transport closure instead of treating FIN as disconnect.
+            if matches!(status, Event::Connected { .. }) {
+                return Event::Pending;
+            }
+            status
+        }),
+        Event::Closed
+    );
 }
