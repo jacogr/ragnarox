@@ -19,7 +19,7 @@ package prefix and declared export count. It relies on bundle verification
 for the external payloads, segment proofs and historical dictionary.
 
 The returned `%Distribution` exposes the availability `spec`, computed
-layout, encoded audit bytes, segment rows and validator leaves. Keep the
+layout, encoded audit bytes, segment rows and shard leaves. Keep the
 space object and backing buffers live and immutable while using the result.
 The output hashes are embedded in the space. Discard all scratch on
 failure. Provide separate writable storage disjoint from all inputs.
@@ -31,17 +31,17 @@ the following slices in `%DistributionSpace`.
 | Slice | Elements | Meaning |
 | --- | ---: | --- |
 | `padded` | `layout.padded` | Bundle bytes rounded up to a multiple of twice the original count |
-| `audit` | `layout.auditBytes` | Audit chunks in validator order |
-| `segments` | `layout.segmentBytes` | Export rows followed by proof-page rows, each in validator order |
+| `audit` | `layout.auditBytes` | Audit chunks in shard order |
+| `segments` | `layout.segmentBytes` | Export rows followed by proof-page rows, each in shard order |
 | `views` | `layout.rows` | Temporary byte views for all exports plus one page per 64 exports, rounded up |
-| `pairs` | `v` | Raw 64-byte validator leaves |
+| `pairs` | `v` | Raw 64-byte shard leaves |
 | `leaves` | `v` | Views of the raw leaves |
 
 The segment root uses the constant-depth tree over exports alone.
-The erasure root uses a well-balanced tree. Each validator contributes
+The erasure root uses a well-balanced tree. Each shard contributes
 the BLAKE2b-256 hash of its audit chunk concatenated with the balanced
 root of its column of raw segment and page chunks. Empty exports give
-a zero segment root and one zero column root per validator. Only the
+a zero segment root and one zero column root per shard. Only the
 audit input is padded. The package hash and unpadded bundle length
 retain the original boundaries.
 
@@ -70,12 +70,29 @@ a single manifest entry for the three ASCII bytes `xyz`. The package
 hash covers 301 bytes, the reported bundle length is 304, and the
 audit encoder consumes 306 bytes after padding.
 
+## Assigned shard coordinates
+
+Use `@distribution.index(cfg, validators, core, validator)` in
+`rx-work:layout` with the original report population, accepted core
+and authenticated position in the original ordered roster. It applies
+[JAMNP-S shard assignment](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L506-L521)
+using the recovery threshold from `@erasure.originals`. For example,
+validator zero on core one receives shard 3 of 6 or 342 of 1023.
+
+Use the result as `index` for `@distribution.audit`, `@distribution.segment`,
+`@recovery.audit.proof` and `@recovery.row.proof`. Keep the row
+coordinate separate for exports and proof pages. The erasure root
+commits to columns in shard order regardless of who receives them.
+Threshold recovery uses distinct authenticated shard indices. The
+original validator position still identifies the signer. Deriving an
+index alone cannot establish roster membership.
+
 ## Audit recovery
 
-Call `@distribution.audit(dist, validator, proof)` with a successful
+Call `@distribution.audit(dist, index, proof)` with a successful
 distribution and separate `%AuditProof` storage per live result. The
 returned `%AuditShard` contains an indexed audit chunk, the matching
-32-byte segment column root and the validator trace. It borrows bytes
+32-byte segment column root and the shard trace. It borrows bytes
 from both the distribution and the proof. Traces are top-down. A raw
 sibling occupies 64 bytes and an internal sibling occupies 32.
 
@@ -103,7 +120,7 @@ at `-O3` for the [parity and mutation cases](../tests/work/recovery.xlls).
 
 Use the exporting report's authenticated availability specifier and
 validator count even if the current validator set differs. For a live
-distribution call `@distribution.segment(dist, validator, row, views, proof)`.
+distribution call `@distribution.segment(dist, index, row, views, proof)`.
 Use `layout.rows` temporary byte views and one `%SegmentProof` per
 live result. The descriptor array is reusable immediately. Keep the
 distribution and proof alive. A `%SegmentShard` contains the indexed
@@ -152,10 +169,10 @@ and replay APIs keep their existing failure behavior.
 
 ## Verifying one validator's delivery
 
-Use `@recovery.audit.proof(cfg, spec, validator, shard)` and
-`@recovery.row.proof(cfg, spec, validator, row, shard)` from
+Use `@recovery.audit.proof(cfg, spec, index, shard)` and
+`@recovery.row.proof(cfg, spec, index, row, shard)` from
 [recovery.xlls](recovery.xlls). Supply the accepted report's availability
-specifier, the expected historical validator index and the exact row
+specifier, the independently derived shard index and the exact row
 index. Both checks use the same path and width checks as reconstruction.
 Audit proof admission also checks the two zero roots for empty exports.
 The row check includes page rows after the original exports.
