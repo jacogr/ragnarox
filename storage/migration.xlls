@@ -1,0 +1,103 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline copy only. Keep the SQLite owner quiescent through any later audit.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/sha256> { @sha256 }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.write }
+&import <rx-storage:sqlite> { @sqlite3_prepare_v2, @sqlite3_step, @sqlite3_finalize,
+	@sqlite3_column_type, @sqlite3_column_blob, @sqlite3_column_bytes }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read }
+&import <rx-storage:tip> { %Tip, %StoreID, @tip.initial, @tip.generation }
+&import <rx-storage:files> { %Files }
+&import <rx-storage:journal> { %Journal, %JournalRow }
+&import <rx-storage:session> { %JournalSession }
+&import <rx-storage:publication> { @publication.open }
+
+; SQLite may also return null for an allocation error. Check the original
+; BLOB length before accepting a null pointer for a zero-length field.
+define private i1 @migration.field(ptr %stmt, i32 %i, &ref %Bytes ~out) {
+	&try icmp eq i32 &(@sqlite3_column_type(%stmt, %i)), 4
+	%n = zext i32 &(@sqlite3_column_bytes(%stmt, %i)) to i64
+	%p = @sqlite3_column_blob(%stmt, %i)
+	; Empty BLOBs have no readable bytes.
+	&if icmp ne i64 %n, 0 { &try icmp ne ptr %p, null }
+	~out = @slice.from<&const i8>(%p, %n)
+	&ret true
+}
+
+; The second pass compares the recovered physical operations one for one.
+define private i1 @migration.rows(ptr %stmt, &const %Store ~dst, %Journal %index, i1 %check) {
+	~i: i64 = 0
+	; Consume both columns before advancing the borrowed SQLite row.
+	&while true {
+		%rc = @sqlite3_step(%stmt)
+		; Only SQLITE_DONE ends a complete scan.
+		&if icmp eq i32 %rc, 101 { &ret or i1 &(xor i1 %check, true), &(icmp eq i64 ~i, %index/count) }
+		&try icmp eq i32 %rc, 100
+		~key: %Bytes
+		~value: %Bytes
+		&try @migration.field(%stmt, 0, ~key)
+		&try @migration.field(%stmt, 1, ~value)
+		; Read the recovered bytes directly, including opaque safety records.
+		&if %check {
+			&try icmp ult i64 ~i, %index/count
+			&try @str.equal(~key, %index/rows/data[~i]/key)
+			&try @str.equal(~value, %index/rows/data[~i]/value)
+		; No upserts or skipped namespaces during import.
+		} &else {
+			&try @store.write(~dst, ~key, ~value, false)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Always release the statement before finishing either transaction.
+define private i1 @migration.scan(ptr %db, &const %Store ~dst, %Journal %index, i1 %check) {
+	~sql: %Bytes = &s"SELECT k,v FROM main.rx ORDER BY k"
+	~stmt: ptr = null
+	&try icmp eq i32 &(@sqlite3_prepare_v2(%db, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0
+	%ok = @migration.rows(~stmt, ~dst, %index, %check)
+	&try icmp eq i32 &(@sqlite3_finalize(~stmt)), 0
+	&ret %ok
+}
+
+; Reserve a header in addition to the staged payload so replay always fits.
+define private i1 @migration.copy(%Config %cfg, &const %Store ~src, &ref %Files ~files,
+		&const %StoreID ~id, %Slice(%JournalRow) %rows, %Slice(i8) %space) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~src, ~buf, ~m)
+	&try icmp ne i64 ~m/count, 0
+	&try @str.equal(~m/genesis, &(@slice.from<&const i8>(&addr(~id/genesis[0]), 32)))
+	~digest: [32 x i8]
+	@sha256(@slice.from<&const i8>(&addr(~buf[4]), 48), ~digest)
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~digest[0]), 32)), &(@slice.from<&const i8>(&addr(~id/profile[0]), 32)))
+	~floor: %Tip
+	&try @tip.initial(~id, ~floor)
+	~s: %JournalSession
+	~dst: %Store
+	&try icmp uge i64 %space/len, 213
+	%stage = &try(success) @slice.sub(%space, 213, &(sub i64 %space/len, 213))
+	&try @publication.open(~files, ~id, ~floor, zeroinitializer, %rows, %stage, ~s, ~dst)
+	&try icmp eq i64 &(@tip.generation(~s/head)), 0
+	&try @store.begin(~dst, true)
+	%copied = @migration.scan(~src/ctx, ~dst, zeroinitializer, false)
+	&try @store.finish(~dst, %copied)
+	~floor = ~s/head
+	&try @publication.open(~files, ~id, ~floor, %space, %rows, zeroinitializer, ~s, ~dst)
+	&ret @migration.scan(~src/ctx, ~dst, ~s/index, true)
+}
+
+; Supply an existing SQLite adapter, locked fresh destination and disjoint
+; scratch. On any failure quarantine the candidate. Never switch authority.
+define i1 @migration.sqlite(%Config %cfg, &const %Store ~src, &ref %Files ~files,
+		&const %StoreID ~id, %Slice(%JournalRow) %rows, %Slice(i8) %space) {
+	&try !~id/light
+	&try @store.begin(~src, false)
+	%ok = @migration.copy(%cfg, ~src, ~files, ~id, %rows, %space)
+	&ret @store.finish(~src, %ok)
+}
