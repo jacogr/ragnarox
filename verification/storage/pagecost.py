@@ -15,7 +15,8 @@ import tempfile
 from time import perf_counter_ns
 
 from checkpoint import BUILD, latency
-from pages import HERE, image, native, reference_path
+from packing import PAGE
+from pages import HERE, image, native, records, reference_path
 from payload import sweep, traces, verify
 
 PATH_BYTES = 249 * 64
@@ -90,6 +91,28 @@ def samples(items, seed, pairs):
     return keys
 
 
+def expected_visits(nodes, keys, paths):
+    """Count distinct pages from independently packed prefixes on each path."""
+    offsets = {}
+    at = 0
+    # Repack whole reference records in canonical order.
+    for raw in records(nodes):
+        slack = -at % PAGE
+        # A group cannot straddle a page boundary.
+        if 0 < slack < len(raw):
+            at += slack
+        depth = raw[31]
+        offsets[depth, int.from_bytes(raw[:31], "big") >> (248 - depth)] = at // PAGE
+        at += len(raw)
+    visits = []
+    # Only groups with at least one node on the path were visited.
+    for key, path in zip(keys, paths):
+        bits = int.from_bytes(key, "big")
+        pages = {offsets[d, bits >> (248 - d)] for d in range(0, len(path) // 64, 4)}
+        visits.append(len(pages))
+    return visits
+
+
 def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
     """Measure native requests only and validate all returned data afterwards."""
     count = len(keys)
@@ -99,6 +122,7 @@ def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
     touched = (c.c_uint64 * count)()
     lengths = [len(rows[k]) if k in rows else 2**64 - 1 for k in keys]
     paths = [reference_path(nodes, key) for key in keys]
+    visits = expected_visits(nodes, keys, paths)
     # Use a larger point batch than path batch to reduce timer overhead.
     for proof in (False, True):
         label = "path" if proof else "point"
@@ -138,6 +162,9 @@ def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
                 raise ValueError(f"{name} point mismatch")
             # Count visits once per request, including repeated point probes.
             if grouped:
+                # Verify every count outside timing, including repeated point probes.
+                if list(pages) != visits * (1 if proof else 16):
+                    raise ValueError(f"{name} {label} page count mismatch")
                 totals[label + "_requests"] += n
                 totals[label + "_pages"] += sum(pages)
 
