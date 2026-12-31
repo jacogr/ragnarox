@@ -154,3 +154,20 @@ Darwin additionally requires F_FULLFSYNC. A host that refuses a barrier
 cannot pass this probe. Check contention across tip replacement, missing
 files, invalid lengths and symlinks before adding a publication path.
 The private directory and its parent must be controlled by the owner.
+
+## Locked publication probe
+
+Run `python3 -B verification/storage/publication.py --level 3` and
+repeat at level 0. Open the stable lock with `@files.acquire_existing`,
+then use `@publication.open` on fresh storage. The exclusive lock stays
+held until the session and adapter are discarded and the files closed.
+Recovery checks the selected prefix and repeats log and directory barriers.
+Each nonempty commit rechecks the selected header before appending, syncs
+the complete log, then syncs and closes a staging tip before replacing
+the tip and syncing its directory.
+
+The host independently encodes every header and operation. It checks
+a synthetic immutable intent and replaceable head across reopen, a staged
+successor, a surplus tail, incompatible mode, stale and conflicting anchors,
+truncation and corruption. The synthetic rows do not exercise live signing.
+These tests use real barriers but do not simulate device power loss.

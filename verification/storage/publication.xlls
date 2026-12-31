@@ -1,0 +1,75 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Bounded host probe with an optional trusted tip floor.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.read, @store.finish }
+&import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.generation }
+&import <rx-storage:session> { %JournalSession }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:publication> { @publication.open }
+
+; Use independent scratch on every call to force real recovery.
+define private i1 @probe(&ref %Files ~files, &const %StoreID ~id, &const %Tip ~floor,
+		i64 %generation, %Bytes %before, %Bytes %after, i1 %commit) {
+	~session: %JournalSession
+	~store: %Store
+	~log: [4096 x i8]
+	~rows: [32 x %JournalRow]
+	~stage: [512 x i8]
+	~buf: [256 x i8]
+	%space = @slice.from<i8>(&addr(~log[0]), 4096)
+	%index = @slice.from(&addr(~rows[0]), 32)
+	%staging = @slice.from<i8>(&addr(~stage[0]), 512)
+	&try @publication.open(~files, ~id, ~floor, %space, %index, %staging, ~session, ~store)
+	&try icmp eq i64 &(@tip.generation(~session/head)), %generation
+	&try @store.begin(~store, %commit)
+	%dst = @slice.from<i8>(&addr(~buf[0]), 256)
+	%row = &try(success) @store.read(~store, &s"head", %dst)
+	; Generation zero must contain no published head.
+	&if icmp eq i64 %generation, 0 {
+		&try !%row/found
+	; Every later transaction retains the initial immutable intent.
+	} &else {
+		&try %row/found
+		&try @str.equal(%row/value, %before)
+		%intent = &try(success) @store.read(~store, &s"intent", %dst)
+		&try %intent/found
+		&try @str.equal(%intent/value, &s"reserved")
+	}
+	; Publish the two initial rows atomically and later replace only the head.
+	&if %commit {
+		; Retain the immutable insert across all later generations.
+		&if icmp eq i64 %generation, 0 {
+			&try @store.write(~store, &s"intent", &s"reserved", false)
+		}
+		&try @store.write(~store, &s"head", %after, true)
+	}
+	&ret @store.finish(~store, true)
+}
+
+; Create a new test instance with the known identity.
+define i1 @rx_init(i32 %parent) {
+	~id: %StoreID = zeroinitializer
+	&ret @files.create(%parent, &s"db\00", ~id)
+}
+
+; Close the stable lock after every outcome.
+define i1 @rx_publish(i32 %parent, ptr(&const %Tip) %anchor, i1 %light, i64 %generation,
+		ptr(&const i8) %old, i64 %n, ptr(&const i8) %new, i64 %m, i1 %commit) {
+	~id: %StoreID = zeroinitializer
+	~id/light = %light
+	~floor: %Tip
+	&try @tip.initial(~id, ~floor)
+	; The host may require a particular previously acknowledged tip.
+	&if icmp ne ptr %anchor, null { ~floor = %anchor[0] }
+	~files: %Files
+	&try @files.acquire_existing(%parent, &s"db\00", ~files)
+	%before = @slice.from<&const i8>(%old, %n)
+	%after = @slice.from<&const i8>(%new, %m)
+	%ok = @probe(~files, ~id, ~floor, %generation, %before, %after, %commit)
+	%closed = @files.close(~files)
+	&ret and i1 %ok, %closed
+}
