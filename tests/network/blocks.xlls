@@ -1,0 +1,139 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:blocks> { %BlockQuery, @blocks.query, @blocks.request, @blocks.path, @blocks.read, @blocks.reply }
+
+&test "CE 128 pages follow the selected path across forks and excluded parents" {
+	~nodes: [5 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/count = 5
+	~chain/entries = @slice.from(&addr(~nodes[0]), 5)
+	~chain/finalized = 1
+	~nodes[1]/hash[0] = 1
+	~nodes[2]/hash[0] = 2
+	~nodes[3]/hash[0] = 3
+	~nodes[4]/hash[0] = 4
+	~nodes[3]/parent = 1
+	~nodes[4]/parent = 3
+	~q: %BlockQuery = zeroinitializer
+	~q/start = @slice.from<&const i8>(&addr(~nodes[0]/hash[0]), 32)
+	~q/maximum = 2
+	~path: [2 x i64]
+	%space = @slice.from(&addr(~path[0]), 2)
+	%up = &try(success) @blocks.path(~chain, 4, ~q, %space)
+	&try icmp eq i64 %up/len, 2
+	&try icmp eq i64 ~path[0], 1
+	&try icmp eq i64 ~path[1], 3
+	&try(none) @blocks.path(~chain, 2, ~q, %space)
+	~q/descending = true
+	&try(none) @blocks.path(~chain, 4, ~q, %space)
+	~q/start = @slice.from<&const i8>(&addr(~nodes[4]/hash[0]), 32)
+	~q/maximum = 4294967295
+	~buf: [37 x i8]
+	%wire = &try(success) @blocks.request(~q, @slice.from(&addr(~buf[0]), 37))
+	%query = &try(success) @blocks.query(%wire)
+	&try icmp eq i32 %query/maximum, 4294967295
+	%down = &try(success) @blocks.path(~chain, 4, %query, %space)
+	&try icmp eq i64 %down/len, 2
+	&try icmp eq i64 ~path[0], 4
+	&try icmp eq i64 ~path[1], 3
+	~buf[32] = 2
+	&try(none) @blocks.query(%wire)
+}
+
+&test "CE 128 binds complete sealed headers across consecutive unwrapped blocks" {
+	~pair: [608 x i8] = zeroinitializer
+	~pair[96] = 1
+	~pair[400] = 2
+	%first = @slice.from<&const i8>(&addr(~pair[0]), 297)
+	%second = @slice.from<&const i8>(&addr(~pair[304]), 297)
+	%body = @slice.from<&const i8>(&addr(~pair[0]), 608)
+	~digest: [32 x i8]
+	@blake2b.256(%first, ~digest)
+	~i: i64 = 0
+	; Form the second block's parent field from the sealed first header.
+	&while icmp ult i64 ~i, 32 {
+		~pair[&(add i64 ~i, 304)] = ~digest[~i]
+		~i = add i64 ~i, 1
+	}
+	~q: %BlockQuery = zeroinitializer
+	~q/start = @slice.from<&const i8>(&addr(~pair[0]), 32)
+	~q/maximum = 2
+	~parts: [2 x %Bytes]
+	%space = @slice.from(&addr(~parts[0]), 2)
+	%cfg = @config.tiny()
+	%rows = &try(success) @blocks.read(%cfg, ~q, %body, zeroinitializer, %space)
+	&try icmp eq i64 %rows/len, 2
+	&try icmp eq i64 ~parts[0]/len, 304
+	&try icmp eq ptr ~parts[1]/data, %second/data
+	~q/maximum = 1
+	&try(none) @blocks.read(%cfg, ~q, %body, zeroinitializer, %space)
+	~q/maximum = 2
+	~pair[296] = 1
+	&try(none) @blocks.read(%cfg, ~q, %body, zeroinitializer, %space)
+	~pair[296] = 0
+	&try(none) @blocks.read(%cfg, ~q, @slice.from<&const i8>(&addr(~pair[0]), 607), zeroinitializer, %space)
+	@blake2b.256(%second, ~digest)
+	~q/start = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	~q/descending = true
+	~i = 0
+	; Reverse the two blocks without changing either wire encoding.
+	&while icmp ult i64 ~i, 304 {
+		%j = add i64 ~i, 304
+		%byte = add i8 ~pair[~i], 0
+		~pair[~i] = ~pair[%j]
+		~pair[%j] = %byte
+		~i = add i64 ~i, 1
+	}
+	%reverse = &try(success) @blocks.read(%cfg, ~q, %body, zeroinitializer, %space)
+	&try icmp eq i64 %reverse/len, 2
+	~pair[600] = 1
+	&try(none) @blocks.read(%cfg, ~q, %body, zeroinitializer, %space)
+}
+
+&test "a bounded CE 128 reply fits only whole wires and rejects archive mismatch" {
+	~nodes: [3 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/count = 3
+	~chain/entries = @slice.from(&addr(~nodes[0]), 3)
+	~nodes[2]/parent = 1
+	~a: [304 x i8] = zeroinitializer
+	~b: [304 x i8] = zeroinitializer
+	~a[96] = 1
+	~b[96] = 2
+	~nodes[1]/header = @slice.from<&const i8>(&addr(~a[0]), 297)
+	~nodes[2]/header = @slice.from<&const i8>(&addr(~b[0]), 297)
+	@blake2b.256(~nodes[1]/header, ~nodes[1]/hash)
+	~i: i64 = 0
+	; Associate both archive entries with their exact headers in chain order.
+	&while icmp ult i64 ~i, 32 {
+		~b[~i] = ~nodes[1]/hash[~i]
+		~i = add i64 ~i, 1
+	}
+	@blake2b.256(~nodes[2]/header, ~nodes[2]/hash)
+	~wires: [3 x %Bytes] = zeroinitializer
+	~wires[1] = @slice.from<&const i8>(&addr(~a[0]), 304)
+	~wires[2] = @slice.from<&const i8>(&addr(~b[0]), 304)
+	%archive = @slice.from(&addr(~wires[0]), 3)
+	~q: %BlockQuery = zeroinitializer
+	~q/start = @slice.from<&const i8>(&addr(~nodes[0]/hash[0]), 32)
+	~q/maximum = 2
+	~path: [2 x i64]
+	%space = @slice.from(&addr(~path[0]), 2)
+	~out: [608 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~out[0]), 608)
+	&try(none) @blocks.reply(~chain, 2, ~q, %archive, %space, @slice.from(&addr(~out[0]), 303))
+	%one = &try(success) @blocks.reply(~chain, 2, ~q, %archive, %space, @slice.from(&addr(~out[0]), 607))
+	&try icmp eq i64 %one/len, 304
+	&try icmp eq i8 ~out[96], 1
+	%two = &try(success) @blocks.reply(~chain, 2, ~q, %archive, %space, %dst)
+	~views: [2 x %Bytes]
+	%rows = &try(success) @blocks.read(@config.tiny(), ~q, %two, zeroinitializer, @slice.from(&addr(~views[0]), 2))
+	&try icmp eq i64 %rows/len, 2
+	~wires[1] = ~wires[2]
+	&try(none) @blocks.reply(~chain, 2, ~q, %archive, %space, %dst)
+}
