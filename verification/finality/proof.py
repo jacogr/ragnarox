@@ -133,6 +133,14 @@ def exercise(check, n):
     expect(proof(pair + [signed(0, 3)] + yes[1:]))
     other = sorted([signed(1, 3), yes[1]])
     expect(proof(pair + other + yes[2:]))
+    # Preserve both pairs for round safety checks. Voter zero in precommits
+    # and voter one in prevotes together exceed the Tiny fault budget.
+    split = votes[:1] + sorted([signed(1, 3, 1), votes[1]]) + votes[2:]
+    fork = sorted([signed(0, 3), yes[0]]) + yes[1:]
+    expect(proof(fork, split), need, catchup=True)
+    # One voter equivocating in both phases remains within the limit.
+    same = sorted([signed(0, 3, 1), votes[0]]) + votes[1:]
+    expect(proof(fork, same), need, catchup=True)
     # Reject unsafe evidence even with only five positions and two extra votes.
     expect(proof(yes, sorted([signed(0, 3, 1), votes[0]]) +
                  sorted([signed(1, 3, 1), votes[1]]) + votes[2:]), catchup=True)

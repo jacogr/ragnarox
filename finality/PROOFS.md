@@ -64,7 +64,12 @@ third votes, invalid signatures and more than f equivocations per phase.
   phase. It admits dissenting singletons but still requires threshold
   precommit support for the claim. The caller must independently
   reconstruct the round, check completion, the exact finalized target
-  and compatibility with local finality before adopting it.
+  and compatibility with local finality before adopting it. Count the
+  union of distinct equivocators across both phases and other known
+  votes in the same round. Stop adoption above f and retain the signed
+  pairs. For example, Tiny can authenticate one pair in each list.
+  If they identify different voters, the round is unsafe even though
+  each list separately stays within its limit.
 * `@proof.encode` takes the same chain and context, a proof, the
   catch-up flag, message scratch and a separate output buffer. It
   independently checks the lists and ignores any supplied support
