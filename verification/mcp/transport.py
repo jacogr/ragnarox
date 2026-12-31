@@ -101,7 +101,7 @@ def exercise(binary, directory):
 
 async def moved(binary, directory, original):
     """Observe a local fork choice under pressure, independent of finality."""
-    with stalled(directory):
+    with stalled(binary, directory):
         async with connect(binary, directory) as client:
             # This structural fixture moves only the best pointer at tick 1500.
             while True:

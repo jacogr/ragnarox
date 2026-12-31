@@ -9,40 +9,52 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
-import socket
+import os
+import select
+import subprocess
 import time
 
 from client import connect, query
 
 
 @contextmanager
-def stalled(directory):
-    """Fill one local connection with discovery requests and never read it."""
-    path = directory.resolve() / "mcp.sock"
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(2)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-        sock.connect(str(path))
-        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
-                           "clientInfo": {"name": "stalled", "version": "1"}}}
-        notice = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        sock.sendall((json.dumps(init) + "\n" + json.dumps(notice) + "\n").encode())
-        sock.setblocking(False)
-        sent = 0
-        # The controller never waits for the stalled peer to drain its input.
-        for request_id in range(2, 1026):
-            frame = {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"}
-            try:
-                line = (json.dumps(frame) + "\n").encode()
-                # Stop on a short write to avoid corrupting the pending frame.
-                if sock.send(line) != len(line):
+def stalled(binary, directory):
+    """Stop reading the native stdio command after a verified handshake."""
+    command = [binary.resolve(), "mcp", directory.resolve()]
+    with subprocess.Popen(command, env={"PATH": ""}, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "stalled", "version": "1"}}}
+            notice = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            proc.stdin.write((json.dumps(init) + "\n").encode())
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 4)[0]
+            assert json.loads(proc.stdout.readline())["result"]["protocolVersion"] == "2025-11-25"
+            proc.stdin.write((json.dumps(notice) + "\n").encode())
+            proc.stdin.flush()
+            fd = proc.stdin.fileno()
+            os.set_blocking(fd, False)
+            sent = 0
+            # Bound the flood and stop when the unread output blocks the relay.
+            for request_id in range(2, 4098):
+                frame = {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"}
+                try:
+                    line = (json.dumps(frame) + "\n").encode()
+                    # A short pipe write must not become a malformed next request.
+                    if os.write(fd, line) != len(line):
+                        break
+                    sent += 1
+                except BlockingIOError:
                     break
-                sent += 1
-            except BlockingIOError:
-                break
-        assert sent > 0
-        yield sent
+            assert sent > 0 and select.select([proc.stdout], [], [], 4)[0]
+            yield sent
+            assert proc.poll() is None
+        finally:
+            # Disconnect the stalled observer without draining queued replies.
+            if proc.poll() is None:
+                proc.kill()
 
 
 async def lineage(client, target, floor):
@@ -169,7 +181,7 @@ async def observe(binary, directories, progress=False, sibling=None, previous=No
     # Record one independent control interval before adding a slow observer.
     if progress:
         timing["control"] = await advance(binary, directories[0])
-    with stalled(directories[0]) as queued:
+    with stalled(binary, directories[0]) as queued:
         # Require the affected node itself to advance with its reader blocked.
         if progress:
             timing["stalled"] = await advance(binary, directories[0])
