@@ -1,0 +1,72 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Replay the fixed Tiny history from retained RXB1 fields and prior chapters.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:reader> { @reader.from, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:header> { @header.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment, @state.assignments.read }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-audit:initial> { %AuditInput, %AuditSpace, @audit.open }
+&import <rx-audit:first> { @announce.initial }
+
+; Fields are header, prior C8, prior C6, sealer, prior C10, target, report,
+; proof and signature. The initial check uses empty proof and signature.
+define i1 @rx_audit_history(ptr(&const %Bytes) %fields, i64 %validator, i64 %now) {
+	%cfg = @config.tiny()
+	~input: %AuditInput = zeroinitializer
+	~r = @reader.from(%fields[0])
+	~input/header = &try(success) @header.read(~r, %cfg)
+	&try @reader.empty(~r)
+	&try icmp eq i32 ~input/header/unsigned/slot/value, 3
+	&try icmp eq i64 %fields[1]/len, 2017
+	&try icmp eq i8 %fields[1]/data[0], 6
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~i: i64 = 0
+	; Duties use prior keys. The caller requires the same posterior roster.
+	&while icmp ult i64 ~i, 6 {
+		%at = add i64 1, &(mul i64 ~i, 336)
+		~keys[~i]/bander/bytes = &try(success) @slice.sub(%fields[1], %at, 32)
+		~keys[~i]/ed/bytes = &try(success) @slice.sub(%fields[1], &(add i64 %at, 32), 32)
+		~i = add i64 ~i, 1
+	}
+	~input/prior = @slice.from(&addr(~keys[0]), 6)
+	~input/posterior = ~input/prior
+	~input/sealer = %fields[3]
+	&try icmp eq i64 %fields[2]/len, 128
+	~input/seed = &try(success) @slice.sub(%fields[2], 96, 32)
+	~assigned: [2 x %Assignment]
+	~digests: [16 x %WorkDigest]
+	~r = @reader.from(%fields[4])
+	%items = &try(success) @state.assignments.read(~r, %cfg,
+		@slice.from(&addr(~assigned[0]), 2), @slice.from(&addr(~digests[0]), 16))
+	&try @reader.empty(~r)
+	&try !~assigned[0]/present
+	&try ~assigned[1]/present
+	&try icmp eq i32 ~assigned[1]/timestamp/value, 2
+	&try icmp eq i64 ~assigned[1]/guarantee/report/core/value, 1
+	~input/assignments = @slice.from(&addr(~assigned[0]), 2)
+	~report: %WorkReport = ~assigned[1]/guarantee/report
+	~input/available = @slice.from(&addr(~report), 1)
+	~scratch: [2048 x i8]
+	~slots: [2 x %Candidate]
+	~space: %AuditSpace
+	~space/scratch = @slice.from(&addr(~scratch[0]), 2048)
+	~space/slots = @slice.from(&addr(~slots[0]), 2)
+	~block = &try(success) @audit.open(%cfg, ~input, ~space)
+	&try @str.equal(%fields[5], &(@slice.from<&const i8>(&addr(~block/hash[0]), 32)))
+	&try ~slots[1]/present
+	&try @str.equal(%fields[6], &(@slice.from<&const i8>(&addr(~slots[1]/hash[0]), 32)))
+	; The history check alone never counts as a signed statement.
+	&if icmp eq i64 %validator, 6 {
+		&try icmp eq i64 %fields[7]/len, 0
+		&ret icmp eq i64 %fields[8]/len, 0
+	}
+	~claim = &try(success) @announce.initial(~block, %now, %validator, %fields[7], %fields[8])
+	&ret ~claim/cores/has[1]
+}
