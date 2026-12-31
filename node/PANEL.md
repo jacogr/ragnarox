@@ -183,9 +183,10 @@ Gray Paper v0.8.1 `safrole.tex` defines next epoch membership using
 pending keys in C(4). The slot-12 transition moves staging into pending
 while the active identities retain their positions. The test demonstrates
 why reading C(7) at genesis would make validators 0 and 3 UP 0 neighbours
-one epoch early. The current node's positional staging check instead
-rejects this roster. The ordinary genesis supplies a positive control
-with the same initial connectivity policy.
+one epoch early. Both genesis configurations start with the same
+announcement policy. The reader maps both profiles' ports by Ed25519
+identity, preserving roster order. It rejects duplicate or unknown keys,
+nonempty fixture metadata, truncated contests and trailing bytes.
 
 The bridge supplies finality indices to the real manager on the validated
 branch. With only slot 11 finalized, slot 13 is too early to change policy.

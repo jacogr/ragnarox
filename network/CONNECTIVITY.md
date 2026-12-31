@@ -94,7 +94,9 @@ endpoint requires a runtime helper process.
    `%PeerPin` key and loopback port per configured remote. It copies at
    most 18 pins, enough for three disjoint Tiny validator sets.
 2. Call `@manager.start` with the selected durable epoch and ordered
-   previous, active and staging sets. Every remote in these sets needs
+   previous, active and pending sets. Safrole pending in C(4) supplies
+   the next epoch. C(7) stages candidates for a later rotation.
+   Every remote in these sets needs
    a pin and matching ::1 metadata. When the public genesis has empty
    metadata, the node supplies a separate fixture view with the configured
    listener bytes. Never rewrite a posterior or learn a port from a peer.

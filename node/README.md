@@ -108,8 +108,10 @@ python3 -B verification/node/listeners.py build/ragnarox build/public-tiny
 
 The standard listener drives the validator manager and persistent UP 0
 streams. Before startup the node checks every Ed25519 key in the previous,
-current and staging rosters against the ordered fixture. It overlays local
-destinations only in temporary metadata. The accepted genesis supplies
+current and pending rosters against the pinned fixture identities.
+Active positions at genesis must match the signing order. Previous and
+pending positions can differ. The node overlays local destinations by
+identity only in temporary metadata. The accepted genesis supplies
 the handshake snapshot. Incoming greetings are hints. The plain layout
 rejects announcements. With an explicit signing clock the owner walks
 missing ancestors over CE 128 and verifies every transition locally.

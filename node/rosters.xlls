@@ -9,7 +9,9 @@
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:statekey> { %StateKey, @state.key.component }
 &import <rx-types:staterecord> { @state.lookup }
-&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-types:statesafrole> { @state.validators.read, @state.safrole.read }
+&import <rx-types:tickets> { %Ticket }
+&import <rx-storage:record> { %StoredBlock }
 &import <rx-types:keys> { %ValidatorKey }
 &import <rx-network:peers> { %Rosters }
 &import <rx-network:manager> { %Manager, %PeerPin, @manager.init, @manager.start }
@@ -25,55 +27,91 @@ define ?i64 @node.now() {
 	&ret add i64 &(mul i64 ~stamp/tv_sec, 1000), &(udiv i64 ~stamp/tv_nsec, 1000000)
 }
 
-; Every key must match its configured identity in all three views.
-define i1 @rosters.start(&ref %Manager ~manager, &const %Start ~start,
+%RosterView = &struct {
+	sets: %Rosters, records: [3 x [6 x %ValidatorKey]], metadata: [6 x [128 x i8]]
+}
+
+; Decode the actual next epoch from Safrole pending, independently of staging.
+; The caller keeps the verified snapshot and this view alive through manager admission.
+define i1 @rosters.read(&ref %RosterView ~view, &const %StoredBlock ~block,
 		&const [6 x %Bytes] ~keys, &const [12 x i64] ~ports, i64 %offset) {
 	&try or i1 &(icmp eq i64 %offset, 0), &(icmp eq i64 %offset, 6)
-	~metadata: [6 x [128 x i8]] = zeroinitializer
+	~empty: [128 x i8] = zeroinitializer
+	~tickets: [12 x %Ticket]
+	~e: i64 = 0
+	; Read C(9), C(8) and the entire C(4) from one accepted state.
+	&while icmp ult i64 ~e, 3 {
+		~key: %StateKey
+		%pending = icmp eq i64 ~e, 2
+		%chapter = select i1 %pending, i64 4, i64 &(sub i64 9, ~e)
+		@state.key.component(&(trunc i64 %chapter to i8), ~key)
+		%raw = &try(success) @state.lookup(~block/state, ~key)
+		~reader = @reader.from(%raw)
+		%slots = @slice.from(&addr(~view/records[~e][0]), 6)
+		; Require a complete contest, including the schedule and ticket suffix.
+		&if %pending {
+			%contest = &try(success) @state.safrole.read(~reader, @config.tiny(), %slots, @slice.from(&addr(~tickets[0]), 12))
+			&try icmp eq i64 %contest/pending/len, 6
+		; Previous and active sets are standalone counted tuples.
+		} &else {
+			%items = &try(success) @state.validators.read(~reader, @config.tiny(), %slots)
+			&try icmp eq i64 %items/len, 6
+		}
+		&try @reader.empty(~reader)
+		~used: [6 x i1] = zeroinitializer
+		~i: i64 = 0
+		; Preserve roster order while selecting each port by authenticated identity.
+		&while icmp ult i64 ~i, 6 {
+			%keyBytes = %slots/data[~i]/ed/bytes
+			~id: i64 = 0
+			; Never infer a new listener from a roster position.
+			&while icmp ult i64 ~id, 6 {
+				; The fixed layout has six distinct pinned keys.
+				&if @str.equal(%keyBytes, ~keys[~id]) { &break }
+				~id = add i64 ~id, 1
+			}
+			&try icmp ult i64 ~id, 6
+			&try !~used[~id]
+			~used[~id] = true
+			&try @str.equal(%slots/data[~i]/metadata, @slice.from<&const i8>(&addr(~empty[0]), 128))
+			%port = ~ports[&(add i64 %offset, ~id)]
+			&try icmp ugt i64 %port, 0
+			&try icmp ule i64 %port, 65535
+			~view/metadata[~id] = ~empty
+			~view/metadata[~id][15] = 1
+			~view/metadata[~id][16] = trunc i64 %port to i8
+			~view/metadata[~id][17] = trunc i64 &(lshr i64 %port, 8) to i8
+			%slots/data[~i]/metadata = @slice.from<&const i8>(&addr(~view/metadata[~id][0]), 128)
+			~i = add i64 ~i, 1
+		}
+		~view/sets[~e] = @slice.from<&const %ValidatorKey>(%slots/data, 6)
+		~e = add i64 ~e, 1
+	}
+	&ret true
+}
+
+; Bootstrap only from the public genesis approved by the node configuration.
+define i1 @rosters.start(&ref %Manager ~manager, &const %Start ~start,
+		&const [6 x %Bytes] ~keys, &const [12 x i64] ~ports, i64 %offset) {
+	~view: %RosterView
+	&try @rosters.read(~view, ~start/block, ~keys, ~ports, %offset)
 	~pins: [5 x %PeerPin]
 	%index = zext i8 ~start/index to i64
 	&try icmp ult i64 %index, 6
 	~count: i64 = 0
 	~i: i64 = 0
-	; Overlay literal ::1 and LE16 only in transient copies of the keys.
+	; Active voting positions must still match public signing identities at genesis.
 	&while icmp ult i64 ~i, 6 {
-		%port = ~ports[&(add i64 %offset, ~i)]
-		~metadata[~i][15] = 1
-		~metadata[~i][16] = trunc i64 %port to i8
-		~metadata[~i][17] = trunc i64 &(lshr i64 %port, 8) to i8
+		&try @str.equal(~view/sets[1]/data[~i]/ed/bytes, ~keys[~i])
 		; Exclude the local endpoint from the configured destinations.
 		&if icmp ne i64 ~i, %index {
 			~pins[~count]/key = ~keys[~i]
-			~pins[~count]/port = %port
+			~pins[~count]/port = ~ports[&(add i64 %offset, ~i)]
 			~count = add i64 ~count, 1
 		}
 		~i = add i64 ~i, 1
 	}
-	~sets: %Rosters
-	~records: [3 x [6 x %ValidatorKey]]
-	~empty: [128 x i8] = zeroinitializer
-	~e: i64 = 0
-	; Decode C(9), C(8), C(7) for previous, current and staging.
-	&while icmp ult i64 ~e, 3 {
-		~key: %StateKey
-		@state.key.component(&(trunc i64 &(sub i64 9, ~e) to i8), ~key)
-		%raw = &try(success) @state.lookup(~start/block/state, ~key)
-		~reader = @reader.from(%raw)
-		%items = &try(success) @state.validators.read(~reader, @config.tiny(), @slice.from(&addr(~records[~e][0]), 6))
-		&try @reader.empty(~reader)
-		&try icmp eq i64 %items/len, 6
-		~i = 0
-		; Fail on any pin mismatch or nonempty on-chain destination.
-		&while icmp ult i64 ~i, 6 {
-			&try @str.equal(%items/data[~i]/ed/bytes, ~keys[~i])
-			&try @str.equal(%items/data[~i]/metadata, @slice.from<&const i8>(&addr(~empty[0]), 128))
-			%items/data[~i]/metadata = @slice.from<&const i8>(&addr(~metadata[~i][0]), 128)
-			~i = add i64 ~i, 1
-		}
-		~sets[~e] = @slice.from<&const %ValidatorKey>(%items/data, 6)
-		~e = add i64 ~e, 1
-	}
 	%now = &try(success) @node.now()
 	&try @manager.init(~manager, ~keys[%index], @slice.from<&const %PeerPin>(&addr(~pins[0]), 5))
-	&ret @manager.start(~manager, ~sets, 0, %now)
+	&ret @manager.start(~manager, ~view/sets, 0, %now)
 }
