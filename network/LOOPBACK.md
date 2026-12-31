@@ -1,0 +1,70 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Six Tiny peers on IPv6 loopback
+
+Prepare the [signed replay inputs](../storage/README.md) in
+`build/conformance` and initialize the [optional adapter](transport/README.md).
+Use only public test identities. From the repository root on Linux run
+the following commands. On macOS replace the shared library suffix
+`.so` with `.dylib`.
+
+```sh
+make setup
+make storage-sqlite
+CARGO_TARGET_DIR="$PWD/build/bls" cargo build --release --locked --manifest-path lib/crypto/bls/Cargo.toml --lib --example public
+export CARGO_TARGET_DIR="$PWD/build/network473/target"
+cargo build --manifest-path network/transport/Cargo.toml --release --locked --lib --example identities
+unset CARGO_TARGET_DIR
+export XLLC="$PWD/build/xllc"
+export RX_ADAPTER="$PWD/build/network473/target/release/librx_transport.so"
+export RX_IDENTITIES="$PWD/build/network473/target/release/examples/identities"
+python3 -B verification/network/mesh.py "$RX_ADAPTER" "$RX_IDENTITIES"
+```
+
+Pass `--vectors PATH` for another location of the same pinned inputs.
+The runner creates fresh directories under `build/` at each of
+`-O0` and `-O3` and removes them on exit. Allow local UDP sockets.
+No external peer, real credential or production service is involved.
+
+## Schedule and checks
+
+One Python process schedules six independent nodes. Each starts from
+the configured [report branch genesis](VALIDATORS.md#signed-report-branch)
+and owns a transition engine, accepted history, SQLite archive, custody
+and audit data, and separate standard and local listeners. They share
+compiled code. Each listener pins the other five public identities.
+Remote messages use authenticated QUIC streams. Self-delivery enters
+the same handler locally. The xllc driver owns framing, peer admission
+and stream lifecycle.
+
+1. Author one imports the first signed block. A pinned peer sends a
+   syntactically valid CE 128 reply with an altered seal. Node zero
+   must reject it with its map, root and ancestry unchanged.
+   For regular synchronization the peers exchange UP 0 handshakes
+   and an announcement, then request a CE 128 page on the same link.
+   The receiver independently verifies and executes every block.
+2. Node five closes its standard listener. Author two includes the
+   guarantee. Five online nodes retrieve CE 137 shards from guarantors
+   zero and three and send CE 141 assurances in reverse signer order.
+3. Author three includes the admitted rows. Node five opens a fresh
+   listener and catches up from slot one in a single two-block page.
+   It reconstructs the package from three CE 138 responses. Each other
+   peer checks its CE 147 recovery against the reconstructed bytes.
+4. Each node distributes its local CE 240 announcement and standard
+   CE 145 judgment. All six views must remain pending after the
+   announcements and pass after the judgments. Compare each local
+   identity against its pin and every other replay field across peers,
+   including all six distinct statements of each kind.
+
+The author checks an independent commitment. After import and storage
+reopen the runner compares each receiver's complete 19-record map and
+root with the author's. No receiver uses that comparison data to
+construct its transition. The final slot-three root is
+`0154fe908429502cbdfc1e5fbe742b1f9ae085af5f1d7672c140066bb17b8782`.
+
+This schedule covers one Tiny branch, a single report and deterministic
+message ordering. The separate Full fixture exercises signed replay.
+The runner does not simulate process crashes, discovery or Internet peers.
