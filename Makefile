@@ -62,4 +62,4 @@ verify-network-transport: setup network-transport
 .PHONY: node
 node: setup storage-sqlite
 	XLLC="$(XLLC)" tools/native-xllc build node/main.xlls -O3 --emit=obj -o build/node.o
-	$(CC) build/node.o build/storage/sqlite3.o -lpthread -ldl -lm -o build/ragnarox
+	bash network/transport/build.sh node

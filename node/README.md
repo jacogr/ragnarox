@@ -5,10 +5,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Native Tiny node
 
-This first lifecycle increment opens only the public [Tiny report
+The node opens only the public [Tiny report
 branch genesis](../network/VALIDATORS.md#signed-report-branch). The
-native executable owns the writer and waits for shutdown. It has no
-listeners, signing, authoring or block import yet. It refuses any
+native executable owns the writer and optionally pumps two loopback
+listeners. Signing, authoring and block import are pending. It refuses any
 catalog after genesis until signed history and safety recovery land.
 
 ## Build and exercise
@@ -66,3 +66,38 @@ the initial block was committed. Reopening checks this binding, the
 custody clock, revision, eligibility, both heads, acceptance index,
 link and posterior before exposing readiness. No missing row is rebuilt
 from configuration on restart.
+
+## Optional loopback listeners
+
+The node build links the pinned Google QUICHE adapter, its BoringSSL
+dependency and SQLite directly into the executable. The build downloads
+and verifies Bazel as described in the [transport build guide](../network/transport/README.md).
+The separate verification library is unnecessary at runtime.
+
+Supply the same public layout file to all six processes. Each process
+selects its two ports from its own bound identity. Omit the option for
+offline recovery. The following example reserves ports 31000 through
+31011 by convention. Choose a free range on your host.
+
+```sh
+python3 -B verification/node/layout.py build/public-tiny/local.rxl 31000
+build/ragnarox run "$PWD/build/node-0" build/public-tiny/0.rxn --loopback build/public-tiny/local.rxl
+```
+
+The layout contains the four ASCII bytes `RXL1`, twelve distinct LE16
+ports in 1024 through 65535, then the exact six framed public identity
+records from [identities.py](../verification/network/identities.py).
+The first six ports select JAMNP-S listeners in validator order. The
+remaining six select separate local evidence listeners in the same
+order. Both bind only IPv6 `::1`. The node verifies the complete
+2400-byte public identity section against its pinned BLAKE2b-256 digest
+before binding. All fixture seeds are public. The layout is a local
+address override and never changes the chain's validator metadata.
+
+The optional listener check starts six processes from a disposable
+directory with empty PATH. It checks all twelve port bindings, explicit
+shutdown and restart, damaged profiles and a busy second socket.
+
+```sh
+python3 -B verification/node/listeners.py build/ragnarox build/public-tiny
+```
