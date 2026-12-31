@@ -406,3 +406,19 @@ and decoding storage alive until local `@guarantee.prepare` with
 separate scratch completes. Compare the prepared bundle against
 the received bytes before signing. Neither initial authorization
 nor decoding alone grants permission to sign.
+
+## CE 142 and CE 143 preimages
+
+Follow the [announcement and request protocol](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L700-L750).
+`@ce142.write` announces the LE32 service, BLAKE2b-256 digest and
+LE32 byte length in a single message. `@ce142.read` checks service
+presence, blob absence and an outstanding request for the exact
+length in the supplied state. Keep the announcement alive while
+using the offer. The local cap is 32 MiB per preimage.
+
+Suppress duplicate fetches in the caller. Send only the 32-byte
+offer hash on the same connection. Serve one unprefixed data body
+after `@ce143.matches`. Use `@ce143.read` with the current state
+to check length, digest and continued eligibility. The returned
+preimage borrows the response. Publication and block admission
+remain separate caller actions.

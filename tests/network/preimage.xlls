@@ -1,0 +1,76 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:primitive> { %Hash }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:statekey> { @state.key.service }
+&import <rx-types:staterecord> { %StateEntry, %RequestTimes, @state.request, @state.preimage }
+&import <rx-network:preimage> { @ce142.read, @ce142.write, @ce143.matches, @ce143.read }
+
+&test "CE 142 and 143 follow only a pending service request through changes of state" {
+	~items: [2 x %Preimage] = zeroinitializer
+	~items[0]/service/value = 1
+	~items[0]/data = &s""
+	~items[1]/service/value = 2
+	~items[1]/data = &s"abc"
+	~rows: [5 x %StateEntry] = zeroinitializer
+	@state.key.service(255, ~items[0]/service, ~rows[0]/key)
+	@state.key.service(255, ~items[1]/service, ~rows[1]/key)
+	~times: %RequestTimes = zeroinitializer
+	~empty: [1 x i8]
+	%space = @slice.from(&addr(~empty[0]), 1)
+	; Independent hashlib BLAKE2b-256 digests for the empty string and abc.
+	~a: %Hash = zeroinitializer
+	~a/bytes = &s"\0E\57\51\C0\26\E5\43\B2\E8\AB\2E\B0\60\99\DA\A1\D1\E5\DF\47\77\8F\77\87\FA\AB\45\CD\F1\2F\E3\A8"
+	~b: %Hash = zeroinitializer
+	~b/bytes = &s"\BD\DD\81\3C\63\42\39\72\31\71\EF\3F\EE\98\57\9B\94\96\4E\3B\B1\CB\3E\42\72\62\C8\C0\68\D5\23\19"
+	&try @state.request(~items[0]/service, ~a, 0, ~times, %space, ~rows[2])
+	&try @state.request(~items[1]/service, ~b, 4, ~times, %space, ~rows[3])
+	%prior = @slice.from<&const %StateEntry>(&addr(~rows[0]), 4)
+	~dst: [41 x i8] = zeroinitializer
+	%out = @slice.from(&addr(~dst[0]), 40)
+	; Neither the writer nor the reader may silently truncate the announcement.
+	&try(none) @ce142.write(~items[1], &(@slice.from(&addr(~dst[0]), 39)))
+	%body = &try(success) @ce142.write(~items[1], %out)
+	&try(none) @ce142.read(%prior, %body)
+	; Both integer fields are LE32 and the digest is unframed.
+	&try icmp eq i64 %body/len, 40
+	&try @str.equal(&(&try @slice.sub(%body, 0, 4)), &s"\02\00\00\00")
+	&try @str.equal(&(&try @slice.sub(%body, 4, 32)), ~b/bytes)
+	&try @str.equal(&(&try @slice.sub(%body, 36, 4)), &s"\03\00\00\00")
+	&try(none) @ce142.read(%prior, &(@slice.from<&const i8>(&addr(~dst[0]), 39)))
+	&try(none) @ce142.read(%prior, &(@slice.from<&const i8>(&addr(~dst[0]), 41)))
+	; A matching pending request cannot override the local size budget.
+	~dst[39] = 2
+	&try @state.request(~items[1]/service, ~b, 33554435, ~times, %space, ~rows[3])
+	&try(none) @ce142.read(%prior, %body)
+	~dst[36] = 0
+	&try @state.request(~items[1]/service, ~b, 33554432, ~times, %space, ~rows[3])
+	&try(success) @ce142.read(%prior, %body)
+	~dst[39] = 0
+	~dst[36] = 3
+	&try @state.request(~items[1]/service, ~b, 3, ~times, %space, ~rows[3])
+	%offer = &try(success) @ce142.read(%prior, %body)
+	&try @str.equal(%offer/hash/bytes, ~b/bytes)
+	&try !@ce143.matches(&(&try @slice.sub(%offer/hash/bytes, 0, 31)), &s"abc")
+	&try @ce143.matches(%offer/hash/bytes, &s"abc")
+	&try(none) @ce143.read(%prior, %offer, &s"ab")
+	&try(none) @ce143.read(%prior, %offer, &s"abd")
+	&try(success) @ce143.read(%prior, %offer, &s"abc")
+	; A matching request alone cannot outlive the account on the checked branch.
+	%orphan = @slice.from<&const %StateEntry>(&addr(~rows[2]), 2)
+	&try(none) @ce142.read(%orphan, %body)
+	&try(none) @ce143.read(%orphan, %offer, &s"abc")
+	~rows[3]/value = &s""
+	&try(none) @ce142.read(%prior, %body)
+	&try(none) @ce143.read(%prior, %offer, &s"abc")
+	%empty = &try(success) @ce142.write(~items[0], %out)
+	%zero = &try(success) @ce142.read(%prior, %empty)
+	&try(success) @ce143.read(%prior, %zero, &s"")
+	&try @state.preimage(~items[0]/service, ~a, &s"", ~rows[4])
+	%next = @slice.from<&const %StateEntry>(&addr(~rows[0]), 5)
+	&try(none) @ce142.read(%next, %empty)
+	&try(none) @ce143.read(%next, %zero, &s"")
+}
