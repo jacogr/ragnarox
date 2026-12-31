@@ -144,3 +144,7 @@ Shutdown closes the service before releasing the writer lock.
 ```sh
 python3 -B verification/node/observer.py build/ragnarox build/public-tiny
 ```
+
+For long checkout paths, pass `--runtime-parent` with a short existing
+directory to the observer check. It creates a private temporary directory
+there and keeps the socket path within the Darwin limit.

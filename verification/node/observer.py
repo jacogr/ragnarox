@@ -57,7 +57,7 @@ def query(binary, directory):
 
 def check(runtime, binary, config):
     """Check opt-in policy, private directory enforcement and clean reopen."""
-    data = runtime / "owner"
+    data = runtime / "d"
     data.mkdir(mode=0o700)
     path = data / "mcp.sock"
     run = [binary, "run", data, config]
@@ -90,9 +90,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("configs", type=Path)
+    parser.add_argument("--runtime-parent", type=Path, default=ROOT / "build",
+                        help="short absolute parent for the temporary Unix socket directory")
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+    with tempfile.TemporaryDirectory(dir=options.runtime_parent.resolve(), prefix="") as directory:
         runtime = Path(directory)
+        require(len(bytes(runtime / "d")) <= 94, "use --runtime-parent with a shorter directory")
         binary = runtime / "ragnarox"
         config = runtime / "0.rxn"
         shutil.copy(options.binary, binary)

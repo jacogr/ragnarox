@@ -100,7 +100,7 @@ define private i32 @archive(%Bytes %path, i1 %init) {
 }
 
 ; Start each requested listener before announcing readiness.
-define private i1 @drive(&ref %Loopback ~net, i1 %online, &const %Store ~db, %Bytes %genesis, %Bytes %dir) {
+define private i1 @drive(ptr(%Loopback) %net, &const %Store ~db, %Bytes %genesis, %Bytes %dir) {
 	~service: %Service
 	; Clear the large fixed buffers without materializing an aggregate value.
 	call void @llvm.memset.p0.i64(ptr &addr(~service), i8 0, i64 &sizeof(%Service), i1 false)
@@ -109,13 +109,13 @@ define private i1 @drive(&ref %Loopback ~net, i1 %online, &const %Store ~db, %By
 	&if %enabled {
 		&try @mcp.start(~service, %dir)
 		&defer @mcp.stop(~service)
-		&ret @node.turns(~net, %online, ~db, %genesis, ~service, true)
+		&ret @node.turns(%net, ~db, %genesis, ~service, true)
 	}
-	&ret @node.turns(~net, %online, ~db, %genesis, ~service, false)
+	&ret @node.turns(%net, ~db, %genesis, ~service, false)
 }
 
 ; Step the local observer between commits with one immutable head snapshot.
-define private i1 @node.turns(&ref %Loopback ~net, i1 %online, &const %Store ~db,
+define private i1 @node.turns(ptr(%Loopback) %net, &const %Store ~db,
 		%Bytes %genesis, &ref %Service ~service, i1 %enabled) {
 	~delay: %Timespec = zeroinitializer
 	~delay/tv_nsec = select i1 %enabled, i64 2000000, i64 50000000
@@ -133,8 +133,8 @@ define private i1 @node.turns(&ref %Loopback ~net, i1 %online, &const %Store ~db
 		; No further work is scheduled after cancellation.
 		&if icmp ne i32 %stopping, 0 { &ret true }
 		; One bounded, nonblocking pass per profile.
-		&if %online {
-			%ms = &try(success) @loopback.step(~net)
+		&if icmp ne ptr %net, null {
+			%ms = &try(success) @loopback.step(%net[0])
 			~delay/tv_nsec = mul i64 %ms, 1000000
 		}
 		; One observer cannot monopolize the event loop.
@@ -159,19 +159,19 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 	&try @node.recover(~db, ~start)
 	; Initialization is a one-shot operation.
 	&if %init { &ret true }
+	; An omitted loopback file leaves both listeners disabled.
+	&if icmp eq ptr %overlay, null { &ret @drive(null, ~db, ~start/block/target/hash, %observer) }
 	; Keep bounded stream buffers off the process stack.
 	~arena: %Arena = zeroinitializer
 	&defer @arena.destroy(~arena)
 	%net = @arena.alloc<%Loopback>(~arena, 1)
 	&try icmp ne ptr %net, null
 	call void @llvm.memset.p0.i64(ptr %net, i8 0, i64 &sizeof(%Loopback), i1 false)
-	; An omitted loopback file leaves both listeners disabled.
-	&if icmp eq ptr %overlay, null { &ret @drive(%net[0], false, ~db, ~start/block/target/hash, %observer) }
 	~buf: [2429 x i8]
 	%input = &try(success) @configuration(%overlay, @slice.from(&addr(~buf[0]), 2429))
 	~ok = @loopback.start(%net[0], ~start, %input)
 	; Never advertise a partially bound pair.
-	&if ~ok { ~ok = @drive(%net[0], true, ~db, ~start/block/target/hash, %observer) }
+	&if ~ok { ~ok = @drive(%net, ~db, ~start/block/target/hash, %observer) }
 	@loopback.stop(%net[0])
 	&ret ~ok
 }
@@ -192,9 +192,8 @@ define private ?%Store @node.store(%Bytes %path, i1 %init) {
 }
 
 ; Lock the directory, leaving SQLite its own file locking protocol.
-; LOCK_EX | LOCK_NB is shared by the Darwin and Linux targets.
 define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, %Bytes %observer) {
-	&try icmp eq i32 &(@flock(%fd, 6)), 0
+	&try icmp eq i32 &(@flock(%fd, &(or i32 &LOCK_EX, &LOCK_NB))), 0
 	%file = @archive(%path, %init)
 	&try icmp sge i32 %file, 0
 	~valid = %init
