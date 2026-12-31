@@ -1,0 +1,143 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from, @writer.le16, @writer.le32, @writer.le64, @writer.byte }
+&import <lib:reader> { @reader.from, @reader.take, @reader.empty, @reader.le16, @reader.le32, @reader.le64, @reader.byte }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:backend> { %Store, @store.read, @store.write }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+
+; One Tiny release permits six initial duties and both signs from six validators.
+%AuditRow = &struct { revision: i64, seconds: i64, peer: %Bytes, kind: i8, body: %Bytes }
+%AuditTail = &struct { count: i64, revision: i64, digest: [32 x i8] }
+%AuditJournal = &struct { tail: %AuditTail, rows: [18 x [512 x i8]], events: [18 x %AuditRow] }
+
+; Echo the complete release identity and sequence in each durable row.
+define private ?%Bytes @auditlog.key(%Bytes %hash, i64 %seq, &ref [38 x i8] ~buf) {
+	~w = @writer.from(@slice.from(&addr(~buf[0]), 38))
+	; The tail has no sequence suffix.
+	&if icmp eq i64 %seq, -1 {
+		; Separate the count namespace from immutable events.
+		&if !@bytes.write.fixed(~w, 4, &s"NAC1") { &ret(none) }
+	; Event positions are zero-based and gapless.
+	} &else {
+		; Encode each event in its own namespace.
+		&if !@bytes.write.fixed(~w, 4, &s"NAE1") { &ret(none) }
+	}
+	; Bind both namespaces to the exact release hash.
+	&if !@bytes.write.fixed(~w, 32, %hash) { &ret(none) }
+	; Only event keys have a little-endian ordinal.
+	&if icmp ne i64 %seq, -1 {
+		; Append the ordinal only to immutable events.
+		&if !@writer.le16(~w, &(trunc i64 %seq to i16)) { &ret(none) }
+	}
+	&ret @slice.from<&const i8>(&addr(~buf[0]), ~w/pos)
+}
+
+; A missing count means no statements have been admitted yet.
+define i1 @auditlog.tail(&const %Store ~db, %Bytes %hash, &ref %AuditTail ~out) {
+	~buf: [38 x i8]
+	%key = &try(success) @auditlog.key(%hash, -1, ~buf)
+	~row: [114 x i8]
+	%read = &try(success) @store.read(~db, %key, @slice.from(&addr(~row[0]), 114))
+	~out = zeroinitializer
+	; The caller also checks for orphan event rows.
+	&if !%read/found { &ret true }
+	%payload = &try(success) @catalog.payload(%read/value)
+	~r = @reader.from(%payload)
+	%magic = &try(success) @reader.take(~r, 4)
+	&try @str.equal(%magic, &s"RXC1")
+	%stored = &try(success) @reader.take(~r, 36)
+	&try @str.equal(%stored, %key)
+	%n = &try(success) @reader.le16(~r)
+	&try icmp uge i16 %n, 1
+	&try icmp ule i16 %n, 18
+	~out/count = zext i16 %n to i64
+	~out/revision = &try(success) @reader.le64(~r)
+	%digest = &try(success) @reader.take(~r, 32)
+	~w = @writer.from(@slice.from(&addr(~out/digest[0]), 32))
+	&try @bytes.write.fixed(~w, 32, %digest)
+	&ret @reader.empty(~r)
+}
+
+; Rebuild stable wire views before authenticating the ordered statements.
+define i1 @auditlog.read(&const %Store ~db, %Bytes %hash, i64 %revision, &ref %AuditJournal ~log) {
+	&try @auditlog.tail(~db, %hash, ~log/tail)
+	&try icmp ule i64 ~log/tail/revision, %revision
+	~last: i64 = 0
+	~i: i64 = 0
+	; Check even the unused suffix to reject an orphan beyond a gap.
+	&while icmp ult i64 ~i, 18 {
+		~keyBuf: [38 x i8]
+		%key = &try(success) @auditlog.key(%hash, ~i, ~keyBuf)
+		%read = &try(success) @store.read(~db, %key, @slice.from(&addr(~log/rows[~i][0]), 512))
+		&try icmp eq i1 %read/found, &(icmp ult i64 ~i, ~log/tail/count)
+		; Decode only committed positions.
+		&if %read/found {
+			%payload = &try(success) @catalog.payload(%read/value)
+			~r = @reader.from(%payload)
+			%magic = &try(success) @reader.take(~r, 4)
+			&try @str.equal(%magic, &s"RXE1")
+			%stored = &try(success) @reader.take(~r, 38)
+			&try @str.equal(%stored, %key)
+			~log/events[~i]/revision = &try(success) @reader.le64(~r)
+			&try icmp ugt i64 ~log/events[~i]/revision, ~last
+			~last = ~log/events[~i]/revision
+			~log/events[~i]/seconds = &try(success) @reader.le64(~r)
+			~log/events[~i]/peer = &try(success) @reader.take(~r, 32)
+			~log/events[~i]/kind = &try(success) @reader.byte(~r)
+			%n = &try(success) @reader.le32(~r)
+			~log/events[~i]/body = &try(success) @reader.take(~r, &(zext i32 %n to i64))
+			&try @reader.empty(~r)
+			; The count record commits the entire final checksummed event.
+			&if icmp eq i64 &(add i64 ~i, 1), ~log/tail/count {
+				~digest: [32 x i8]
+				@blake2b.256(%read/value, ~digest)
+				&try @str.equal(@slice.from<&const i8>(&addr(~digest[0]), 32), @slice.from<&const i8>(&addr(~log/tail/digest[0]), 32))
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~last, ~log/tail/revision
+}
+
+; The caller holds the writer through reservation completion and catalog publication.
+define i1 @auditlog.append(&const %Store ~db, %Bytes %hash, &const %AuditTail ~prior, %AuditRow %event) {
+	~old: %AuditTail
+	&try @auditlog.tail(~db, %hash, ~old)
+	&try icmp eq i64 ~old/count, ~prior/count
+	&try icmp eq i64 ~old/revision, ~prior/revision
+	&try @str.equal(@slice.from<&const i8>(&addr(~old/digest[0]), 32), @slice.from<&const i8>(&addr(~prior/digest[0]), 32))
+	&try icmp ult i64 ~old/count, 18
+	&try icmp ugt i64 %event/revision, ~old/revision
+	&try icmp ule i64 %event/body/len, 306
+	~keyBuf: [38 x i8]
+	%key = &try(success) @auditlog.key(%hash, ~old/count, ~keyBuf)
+	~row: [512 x i8]
+	~w = @writer.from(@slice.from(&addr(~row[0]), 512))
+	&try @bytes.write.fixed(~w, 4, &s"RXE1")
+	&try @bytes.write.fixed(~w, 38, %key)
+	&try @writer.le64(~w, %event/revision)
+	&try @writer.le64(~w, %event/seconds)
+	&try @bytes.write.fixed(~w, 32, %event/peer)
+	&try @writer.byte(~w, %event/kind)
+	&try @writer.le32(~w, &(trunc i64 %event/body/len to i32))
+	&try @bytes.write.fixed(~w, %event/body/len, %event/body)
+	&try @catalog.seal(~w)
+	%wire = @slice.from<&const i8>(&addr(~row[0]), ~w/pos)
+	&try @store.write(~db, %key, %wire, false)
+	~digest: [32 x i8]
+	@blake2b.256(%wire, ~digest)
+	%tail = &try(success) @auditlog.key(%hash, -1, ~keyBuf)
+	~w = @writer.from(@slice.from(&addr(~row[0]), 512))
+	&try @bytes.write.fixed(~w, 4, &s"RXC1")
+	&try @bytes.write.fixed(~w, 36, %tail)
+	&try @writer.le16(~w, &(trunc i64 &(add i64 ~old/count, 1) to i16))
+	&try @writer.le64(~w, %event/revision)
+	&try @bytes.write.fixed(~w, 32, @slice.from<&const i8>(&addr(~digest[0]), 32))
+	&try @catalog.seal(~w)
+	&ret @store.write(~db, %tail, @slice.from<&const i8>(&addr(~row[0]), ~w/pos), &(icmp ne i64 ~old/count, 0))
+}

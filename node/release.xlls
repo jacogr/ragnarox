@@ -1,0 +1,42 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-audit:view> { %Observations, @observations.vote }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:vote> { %Vote, @vote.verify }
+&import <rx-network:judgment> { %Publication, @ce145.read, @ce145.verify }
+
+; Reuse only the authenticated GP signature. Rebuild all CE 145 routing
+; and support fields from the caller's current historical context.
+define ?%Bytes @release.signature(&const %AuditBlock ~block, %Vote %current, %Bytes %wire) {
+	; Select the report from this block before reading the old publication.
+	&if icmp uge i64 %current/core, ~block/reports/len { &ret(none) }
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%current/core]/hash[0]), 32)
+	~one: [1 x %Publication]
+	%batch = &try @ce145.read(%wire, @slice.from(&addr(~one[0]), 1))
+	; A reservation cannot release another report.
+	&if !@str.equal(~one[0]/hash, %hash) { &ret(none) }
+	; The two GP domains authorize different statements.
+	&if icmp ne i1 %current/valid, &(icmp eq i64 ~one[0]/support/len, 0) { &ret(none) }
+	~vote = %current
+	~vote/signature = ~one[0]/signature
+	; Verify the key at its current position before passing the signature on.
+	&if !@vote.verify(~block, ~vote) { &ret(none) }
+	&ret ~vote/signature
+}
+
+; A forwarding peer can repeat an authenticated sign or relay its opposite.
+; Return the original validator for a new sign and -1 for a verified repeat.
+define ?i64 @release.observe(&ref %Observations ~view, i64 %epoch, i64 %core, %Bytes %support, %Bytes %body) {
+	~one: [1 x %Publication]
+	%batch = &try @ce145.read(%body, @slice.from(&addr(~one[0]), 1))
+	%vote = &try @ce145.verify(~view/block, %epoch, %core, %support, ~one[0])
+	%n = add i64 ~view/voted, 0
+	; Preserve distinct signs even when one has already reached quorum.
+	&if !@observations.vote(~view, %vote) { &ret(none) }
+	; Deduplicate the semantic statement independently of the relay.
+	&if icmp eq i64 %n, ~view/voted { &ret -1 }
+	&ret %vote/validator
+}
