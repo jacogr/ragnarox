@@ -1,0 +1,229 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 133 and 146 builder requests and CE 134 sharing.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.le16 }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:discriminator> { @tag.read, @tag.write }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.read }
+&import <rx-types:package> { %WorkPackage, @package.read }
+&import <rx-types:context> { @pairs.ordered }
+&import <rx-types:item> { %WorkItem }
+&import <rx-stf:isauthorized> { %AuthScratch, @isauthorized.run }
+&import <rx-pvm:fetchpackage> { @fetch.package }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty, @guarantee.assigned }
+&import <rx-guarantee:lookup> { @guarantee.lookup }
+&import <rx-guarantee:prepare> { %HistoricalView, %Proposal, @guarantee.preflight, %GuaranteeCandidate, @guarantee.recheck }
+&import <rx-work:bundle> { %Bundle, %BundleSpace, @bundle.read, @bundle.payloads, @bundle.evidence }
+&import <rx-work:proofs> { %SegmentEvidence, @proofs.verify }
+&import <rx-work:imports> { @imports.resolve }
+&import <rx-stf:reportrotation> { @reports.previous, @reports.rotation }
+&import <rx-network:validator> { @network.validator }
+
+; The slot, parent and validator are independent of any proposed core.
+define private i1 @core(&ref %Reader ~r, %GuaranteeDuty %duty) {
+	%core = &try(success) @fixed.read(~r, 2)
+	&ret icmp eq i64 %core, %duty/core/value
+}
+
+; Authorize a small complete package before accepting large builder frames.
+; This early check cannot grant a signature or replace final preparation.
+define private i1 @authorized(&const %GuaranteeHead ~head, %GuaranteeDuty %duty,
+		&const %HistoricalView ~history, %Bytes %wire, %Bytes %mappings, i1 %given, &ref %AuthScratch ~s) {
+	&try icmp ule i64 %wire/len, 204800
+	&try(success) @guarantee.assigned(~head, %duty)
+	%input = &try(success) @fetch.package(~head/config, %wire, ~s/package)
+	~data: [512 x i8]
+	%lookup = &try(success) @guarantee.lookup(%input/package, ~head/context/history, ~data)
+	; A builder may not replace an imported root, omit it or add extra entries.
+	&if %given { &try @str.equal(%lookup, %mappings) }
+	&try @guarantee.preflight(~head, %duty, %input/package, %wire, %lookup, ~history/anchor)
+	%auth = &try(success) @isauthorized.run(~head/config, %wire, %duty/core, ~history/services, ~s)
+	&try icmp eq i8 %auth/result/tag, 0
+	&ret icmp ule i64 %auth/result/output/len, 49152
+}
+
+; CE 133 embeds the package in the core-index message.
+define ?%Bytes @ce133.start(&const %GuaranteeHead ~head, %GuaranteeDuty %duty,
+		&const %HistoricalView ~history, %Bytes %body, &ref %AuthScratch ~s) {
+	~r = @reader.from(%body)
+	; Limit this frame before accepting any extrinsic bytes.
+	&if icmp ugt i64 %body/len, 204802 { &ret(none) }
+	; Require the requested core and consume the two-byte prefix.
+	&if !@core(~r, %duty) { &ret(none) }
+	%wire = &try @reader.take(~r, &(sub i64 %body/len, 2))
+	; A stale parent or failed invocation cannot authorize further input.
+	&if !@authorized(~head, %duty, ~history, %wire, zeroinitializer, false, ~s) { &ret(none) }
+	&ret %wire
+}
+
+; Parse the shared package and payload once, with exact message boundaries.
+define private ?%WorkPackage @prefix(%Bytes %wire, %Bytes %payload, %BundleSpace %space, &ref %Proposal ~input) {
+	; Bound the complete unpadded data even before imports and proofs.
+	&if icmp ugt i64 %wire/len, 204800 { &ret(none) }
+	; Avoid adding attacker-controlled lengths.
+	&if icmp ugt i64 %payload/len, &(sub i64 13904950, %wire/len) { &ret(none) }
+	~r = @reader.from(%wire)
+	%pkg = &try @package.read(~r, %space/items)
+	; No extrinsic belongs inside the package message.
+	&if !@reader.empty(~r) { &ret(none) }
+	~input/wire = %wire
+	~r = @reader.from(%payload)
+	~input/extrinsics = &try @bundle.payloads(~r, %pkg, %space/extrinsics)
+	; The manifest accounts for every byte in the second message.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret %pkg
+}
+
+; Fetch import evidence independently for an accepted CE 133 request.
+define ?%Proposal @ce133.finish(%Bytes %wire, %Bytes %payload, %BundleSpace %space) {
+	~input: %Proposal = zeroinitializer
+	%pkg = &try @prefix(%wire, %payload, %space, ~input)
+	&ret ~input
+}
+
+; The mapping count denotes pairs, not bytes. No dictionary may trail it.
+define private ?%Bytes @mappings(&ref %Reader ~r) {
+	%n = &try @tag.read(~r, 8)
+	%data = &try @reader.take(~r, &(mul i64 %n, 64))
+	; All mappings are resolved independently before any use.
+	&if !@reader.empty(~r) { &ret(none) }
+	; Require the same ordering as the canonical report dictionary.
+	&if !@pairs.ordered(%data) { &ret(none) }
+	&ret %data
+}
+
+; CE 146 starts with mappings, then a separate bounded package.
+define ?%Bytes @ce146.start(&const %GuaranteeHead ~head, %GuaranteeDuty %duty,
+		&const %HistoricalView ~history, %Bytes %first, %Bytes %wire, &ref %AuthScratch ~s) {
+	~r = @reader.from(%first)
+	; No shard count is present in builder submissions.
+	&if !@core(~r, %duty) { &ret(none) }
+	%lookup = &try @mappings(~r)
+	; Run before receiving payloads, segments or proofs.
+	&if !@authorized(~head, %duty, ~history, %wire, %lookup, true, ~s) { &ret(none) }
+	&ret %lookup
+}
+
+; Preserve message boundaries while borrowing the two data frames.
+define ?%Proposal @ce146.finish(%Bytes %wire, %Bytes %lookup, %Bytes %payload,
+		%Bytes %segments, %Bytes %proofs, %BundleSpace %space) {
+	~input: %Proposal = zeroinitializer
+	%pkg = &try @prefix(%wire, %payload, %space, ~input)
+	%used = add i64 %wire/len, %payload/len
+	%room = sub i64 13904950, %used
+	; Bound the segment count before the multiplication below.
+	&if icmp ugt i64 %segments/len, %room { &ret(none) }
+	; Include proof length prefixes in the same availability budget.
+	&if icmp ugt i64 %proofs/len, &(sub i64 %room, %segments/len) { &ret(none) }
+	%keys = &try @imports.resolve(%pkg, %lookup, %space/keys)
+	~r = @reader.from(%proofs)
+	~input/evidence = &try @bundle.evidence(%segments, ~r, %keys/len, %space/evidence)
+	; Never accept another justification beyond the import manifest.
+	&if !@reader.empty(~r) { &ret(none) }
+	&try @proofs.verify(%keys, ~input/evidence, %space/verified)
+	&ret ~input
+}
+
+; For CE 134 this guarantor targets inclusion at the supplied local slot.
+; Require that slot's actual shard count and a distinct assigned sender.
+define ?%Bytes @ce134.start(&const %GuaranteeHead ~head, %GuaranteeDuty %duty, %Bytes %peer, %Bytes %first) {
+	~team = &try @guarantee.assigned(~head, %duty)
+	~r = @reader.from(%first)
+	; Sharing crosses only between guarantors of the same core.
+	&if !@core(~r, %duty) { &ret(none) }
+	%n = &try @fixed.read(~r, 2)
+	; Refuse speculative counts for other possible inclusion slots.
+	&if icmp ne i64 %n, ~team/shards { &ret(none) }
+	%old = &try @reports.previous(~head/epoch, %duty/signed)
+	~cores: [1023 x i16]
+	%set = &try @reports.rotation(~head/config, ~head/epoch, %old, &(@slice.from(&addr(~cores[0]), 1023)))
+	%index = &try @network.validator(~head/config, %set/validators, %peer)
+	; A loopback route cannot establish a second guarantor.
+	&if icmp eq i64 %index, %duty/validator { &ret(none) }
+	~i: i64 = 0
+	; Only a member of this filtered team can supply a bundle.
+	&while icmp ult i64 ~i, ~team/count {
+		; Retain the claimed dictionary for independent lookup at FIN.
+		&if icmp eq i64 ~team/members[~i]/index, %index { &ret &try @mappings(~r) }
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; Decode and authenticate the complete bundle. The candidate must still
+; pass local guarantee preparation and reproduce these exact bundle bytes.
+define ?%Proposal @ce134.finish(&const %GuaranteeHead ~head, %Bytes %lookup, %Bytes %wire, %BundleSpace %space) {
+	%bundle = &try @bundle.read(%wire, %lookup, %space)
+	~data: [512 x i8]
+	%expected = &try @guarantee.lookup(%bundle/package, ~head/context/history, ~data)
+	; A provided dictionary cannot override accepted history.
+	&if !@str.equal(%expected, %lookup) { &ret(none) }
+	~input: %Proposal
+	~input/wire = %bundle/wire
+	~input/extrinsics = %bundle/extrinsics
+	~input/evidence = @slice.from<&const %SegmentEvidence>(%space/evidence/data, %bundle/imports/len)
+	&ret ~input
+}
+
+; Serialize the first CE 133 request body from a canonical package.
+; The raw extrinsic data is a separate message even when it is empty.
+define ?%Bytes @ce133.request(%Config %cfg, i64 %core, %Bytes %wire, %Slice(i8) %dst) {
+	; Limit the builder prefix before copying any package bytes.
+	&if icmp ugt i64 %wire/len, 204800 { &ret(none) }
+	; Require an actual core in the configured profile.
+	&if icmp uge i64 %core, &(zext i32 %cfg/cores to i64) { &ret(none) }
+	~items: [16 x %WorkItem]
+	~r = @reader.from(%wire)
+	%pkg = &try @package.read(~r, &(@slice.from(&addr(~items[0]), 16)))
+	; Keep payload bytes out of the first frame.
+	&if !@reader.empty(~r) { &ret(none) }
+	~w = @writer.from(%dst)
+	; Report no body for an undersized caller buffer.
+	&if !@fixed.write(~w, 2, %core) { &ret(none) }
+	; Only send the complete package.
+	&if !@bytes.write.fixed(~w, %wire/len, %wire) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Both dictionary formats count complete pairs in canonical key order.
+define private i1 @dictionary(&ref %Writer ~w, %Bytes %lookup) {
+	&try icmp ule i64 %lookup/len, 512
+	&try @pairs.ordered(%lookup)
+	&try @tag.write(~w, 8, &(udiv i64 %lookup/len, 64))
+	&ret @bytes.write.fixed(~w, %lookup/len, %lookup)
+}
+
+; Follow with the four independent CE 146 bundle components.
+define ?%Bytes @ce146.request(%Config %cfg, i64 %core, %Bytes %lookup, %Slice(i8) %dst) {
+	; The builder may choose any configured core.
+	&if icmp uge i64 %core, &(zext i32 %cfg/cores to i64) { &ret(none) }
+	~w = @writer.from(%dst)
+	; Prefix the dictionary with the exact two-byte core index.
+	&if !@fixed.write(~w, 2, %core) { &ret(none) }
+	; Every key must have a matching root.
+	&if !@dictionary(~w, %lookup) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Follow with the unchanged bundle from this locally prepared candidate.
+define ?%Bytes @ce134.request(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate, %Slice(i8) %dst) {
+	~team = &try @guarantee.recheck(~head, ~candidate)
+	~items: [16 x %WorkDigest]
+	~r = @reader.from(~candidate/made/wire)
+	%report = &try @report.read(~r, ~head/config, &(@slice.from(&addr(~items[0]), 16)))
+	~w = @writer.from(%dst)
+	; Both the core and the inclusion shard count come from local context.
+	&if !@fixed.write(~w, 2, %report/core/value) { &ret(none) }
+	; The receiver will independently check the expected geometry.
+	&if !@fixed.write(~w, 2, ~team/shards) { &ret(none) }
+	; Share exactly the mappings committed by the report.
+	&if !@dictionary(~w, %report/lookup) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
