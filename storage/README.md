@@ -110,8 +110,17 @@ discard its copies. The adapter opens in private-cache, full-mutex mode,
 requires the pinned runtime and refuses symlink traversal. It uses
 SQLite's default rollback journal on a fresh database, full synchronous
 writes and fullfsync where supported. Read transactions use query-only
-mode. Write transactions use `BEGIN IMMEDIATE`. Lock contention is an
-explicit failure. The adapter owns the entire database. It accepts exactly one schema
+mode. Write transactions use `BEGIN IMMEDIATE`. Lock contention normally
+fails immediately. An ordinary `SQLITE_BUSY` on `COMMIT` can mean a
+reader still holds the rollback journal's shared lock. Only while the same
+connection remains in that transaction, the adapter retries just
+`COMMIT` up to 32 times with a one millisecond sleep between attempts.
+It checks a 32 ms monotonic budget before and after each sleep. Scheduling
+and the final disk synchronization can take longer. Extended errors,
+automatic rollback and exhausted retries follow the usual failure path.
+There is no global busy timeout or replay of caller writes.
+
+The adapter owns the entire database. It accepts exactly one schema
 object, `CREATE TABLE rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT`.
 Open acquires a writer lock for creation and exact schema validation.
 Incompatible tables, other objects and triggers cause rollback. The
@@ -124,7 +133,8 @@ rollback discards the entire transaction.
 After `make storage-sqlite`, run
 `python3 -B verification/storage/transactions.py`. This compiles the
 native adapter and uses a temporary database per optimization level.
-Checks include two competing writers, a reader blocking commit, rollback
+Checks include two competing writers, reader release, commit timeout,
+rollback denial, automatic rollback, rollback
 after a duplicate insert, read-only refusal, binary values, insufficient
 space and reopen. The signed ballot fixtures use Node.js with the
 public test identities in `verification/validator/edkeys.py`.
