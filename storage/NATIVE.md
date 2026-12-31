@@ -400,3 +400,26 @@ empty range and an invalid parent fails. The borrowed positions include
 retired versions so the caller still checks block and state availability
 individually. Release `versions` with `@version.release` to invalidate
 the entire view. Rebuild both permutations on recovery.
+
+## Split publication
+
+Use a dedicated full-mode instance for `@segment.open`. Reserve 34-byte
+physical keys starting with 00 00 for signed bytes and 00 01 for state,
+followed by the signed hash. Keep the RXE1 descriptor at B plus hash.
+Use the adapter consistently for all ordinary logical operations. Keep
+the underlying handle private to recovery and retention. The adapter
+refuses logical access to both physical namespaces and rejects record
+replacement. All three inserts, ancestry, acceptance order, time and
+catalog changes commit under one tip. A failed insert poisons the write.
+
+Reserve independent descriptor, wire and state scratch, decoder entries
+and ordering space for the largest complete record. An ordinary snapshot
+requires both payloads and reproduces the original RXB1 checksum before
+the existing decoder rechecks the commitment. Single-payload consumers
+check the exact trusted hash and root with `@extent.parts` and use
+`@segment.payload` for the requested digest.
+
+Run `python3 -B verification/storage/segments.py DIRECTORY --level 3`
+on the same capture inputs as the offline migration check. Repeat at
+level 0 and add `--full` for Full. The probe repeats each import and
+recovers every snapshot in reverse order after reopening the files.
