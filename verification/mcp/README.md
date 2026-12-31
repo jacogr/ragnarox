@@ -81,6 +81,10 @@ bytes. It requires the peer to close after 29–45 seconds, with unchanged
 byte counts for at least 20 seconds. During that interval an independent
 SDK session must observe finalized progress. A new SDK session verifies
 the observed headers and a bounded state comparison after eviction.
+Every finalized header through reconnect must belong to that path and
+finalized slots must never decrease, including outside the pressure
+interval. Run `"$PY" -B verification/mcp/test_pressure.py` to replay the
+ordering checks without starting a node.
 These are client observations of the 30-second service timeout. They
 cannot identify individual server syscalls. The driver uses Unix
 `FIONREAD` and assumes an advancing local Tiny network.

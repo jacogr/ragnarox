@@ -67,6 +67,24 @@ async def fill(sock, healthy):
     raise AssertionError("request limit reached without eviction")
 
 
+def verify_finality(report, current, path):
+    """Check all ordered observations and select the interval under pressure."""
+    observed = [s["heads"] for s in report["samples"]] + [current]
+    assert all(h["genesis"] == current["genesis"] for h in observed)
+    headers = [h["finalized"] for h in observed]
+    assert all(a["slot"] <= b["slot"] for a, b in zip(headers, headers[1:])), "finality rollback"
+    assert path[0] == headers[-1] and path[-1] == headers[0]
+    assert all(header in path for header in headers)
+    last = report["blocked"][-1]
+    start = last["elapsed"] - last["stable"]
+    # Require progress strictly inside the final unchanged queue interval.
+    heads = [s["heads"] for s in report["samples"] if start < s["elapsed"] < last["elapsed"]]
+    assert len(heads) >= 2
+    old, new = heads[0]["finalized"], heads[-1]["finalized"]
+    assert old["slot"] < new["slot"]
+    return old, new
+
+
 async def pressure(binary, directory):
     """Reconnect after eviction and verify the exact observed finalized path."""
     path = directory / "mcp.sock"
@@ -81,18 +99,11 @@ async def pressure(binary, directory):
         sock.setblocking(False)
         async with connect(binary, directory) as healthy:
             report = await fill(sock, healthy)
-    last = report["blocked"][-1]
-    start = last["elapsed"] - last["stable"]
-    # Require progress strictly inside the final unchanged queue interval.
-    heads = [s["heads"] for s in report["samples"] if start < s["elapsed"] < last["elapsed"]]
-    assert len(heads) >= 2
-    old, new = heads[0]["finalized"], heads[-1]["finalized"]
-    assert old["slot"] < new["slot"]
     async with connect(binary, directory) as fresh:
         current = await query(fresh, "heads", {})
-        assert all(h["genesis"] == current["genesis"] for h in heads)
-        path = await lineage(fresh, current["finalized"], old["slot"])
-        assert path[-1] == old and all(h["finalized"] in path for h in heads)
+        first = report["samples"][0]["heads"]["finalized"]
+        path = await lineage(fresh, current["finalized"], first["slot"])
+        old, new = verify_finality(report, current, path)
         report.update(reconnected=current, path=path, page=await changes(fresh, old, new))
     return report
 
