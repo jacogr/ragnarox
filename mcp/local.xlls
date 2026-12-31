@@ -1,0 +1,180 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local pathname sockets only. The node holds the data directory writer lock
+; throughout startup, stale socket recovery and shutdown.
+&import <sys/un.h> { %SockaddrUn, &SunPathOffset, &SunPathCapacity }
+&import <sys/socket.h> { @socket, @bind, @listen, @connect, @send, &AF_UNIX, &SOCK_STREAM }
+&import <sys/stat.h> { %Stat, @lstat, &S_IFMT, &S_IFDIR, &S_IFSOCK, @chmod, @umask }
+&import <fcntl.h> { @fcntl, &F_SETFL, &F_SETFD, &FD_CLOEXEC, &O_NONBLOCK }
+&import <unistd.h> { @geteuid, @close, @unlink }
+&import <errno.h> { @errno_location, &ENOENT, &ECONNREFUSED, &EINTR, &EAGAIN, &EWOULDBLOCK }
+&import <string.h> { @memcpy }
+&import <lib:slice> { %Bytes }
+&import <lib:str> { @str.find_byte }
+
+%LocalPath = &struct { addr: %SockaddrUn, length: i32 }
+
+&cfg(os = "darwin") {
+	&import <sys/socket.h> { @setsockopt, &SOL_SOCKET, &SO_NOSIGPIPE }
+	; Darwin also carries the supplied length inside the address.
+	define private void @local.length(&ref %LocalPath ~path) {
+		~path/addr/sun_len = trunc i32 ~path/length to i8
+		&ret
+	}
+	; Widen Darwin mode_t before applying the common masks.
+	define private i32 @local.mode(&const %Stat ~info) { &ret zext i16 ~info/mode to i32 }
+	; A disconnected reader must never terminate the validator.
+	define private i1 @local.signal(i32 %fd) {
+		~on: i32 = 1
+		&ret icmp eq i32 &(@setsockopt(%fd, &SOL_SOCKET, &SO_NOSIGPIPE, &addr(~on), 4)), 0
+	}
+	; Darwin suppresses SIGPIPE on the configured descriptor.
+	define i64 @local.send(i32 %fd, ptr(&const i8) %data, i64 %n) {
+		&ret @send(%fd, %data, %n, 0)
+	}
+}
+&cfg(os = "linux") {
+	&import <sys/socket.h> { &MSG_NOSIGNAL }
+	; Linux takes the length only through bind and connect.
+	define private void @local.length(&ref %LocalPath ~path) { &ret }
+	; Linux mode_t already matches the common masks.
+	define private i32 @local.mode(&const %Stat ~info) { &ret ~info/mode }
+	; Linux applies the signal policy at each send.
+	define private i1 @local.signal(i32 %fd) { &ret true }
+	; A disconnected reader reports an ordinary write failure.
+	define i64 @local.send(i32 %fd, ptr(&const i8) %data, i64 %n) {
+		&ret @send(%fd, %data, %n, &MSG_NOSIGNAL)
+	}
+}
+
+; Sample errno before any other libc call can overwrite it.
+define private i32 @local.error() {
+	%slot = @errno_location()
+	&ret %slot[]
+}
+
+; Return to the caller loop on interruption or backpressure.
+define i1 @local.retry() {
+	%e = @local.error()
+	&ret or i1 &(icmp eq i32 %e, &EINTR), &(or i1 &(icmp eq i32 %e, &EAGAIN), &(icmp eq i32 %e, &EWOULDBLOCK))
+}
+
+; Every descriptor here is freshly opened or accepted by this module.
+define i1 @local.configure(i32 %fd) {
+	%flags = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 &F_SETFL, i32 &O_NONBLOCK)
+	&try icmp eq i32 %flags, 0
+	%exec = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 &F_SETFD, i32 &FD_CLOEXEC)
+	&try icmp eq i32 %exec, 0
+	&ret @local.signal(%fd)
+}
+
+; Reject links, other owners and paths accessible by group or world.
+define private i1 @local.private(&const %Stat ~info, i32 %kind) {
+	&try icmp eq i32 ~info/uid, &(@geteuid())
+	%mode = @local.mode(~info)
+	&try icmp eq i32 &(and i32 %mode, &S_IFMT), %kind
+	&ret icmp eq i32 &(and i32 %mode, 63), 0
+}
+
+; Build the address in caller storage with room for its terminating zero.
+define i1 @local.path(%Bytes %dir, &ref %LocalPath ~path) {
+	&try icmp ugt i64 %dir/len, 1
+	&try icmp ult i64 %dir/len, &SunPathCapacity
+	&try icmp eq i8 %dir/data[0], '/'
+	&try icmp ne i8 %dir/data[&(sub i64 %dir/len, 1)], '/'
+	&try icmp eq i64 &(@str.find_byte(%dir, 0)), -1
+	%size = add i64 %dir/len, 10
+	&try icmp ule i64 %size, &SunPathCapacity
+	~path = zeroinitializer
+	@memcpy(&addr(~path/addr/sun_path[0]), %dir/data, %dir/len)
+	~info: %Stat
+	&try icmp eq i32 &(@lstat(&addr(~path/addr/sun_path[0]), &addr(~info))), 0
+	&try @local.private(~info, &S_IFDIR)
+	@memcpy(&addr(~path/addr/sun_path[%dir/len]), &z"/mcp.sock", 10)
+	~path/addr/sun_family = &AF_UNIX
+	~path/length = trunc i64 &(add i64 %size, &SunPathOffset) to i32
+	@local.length(~path)
+	&ret true
+}
+
+; Never unlink a replacement regular file, symlink or foreign endpoint.
+define i1 @local.remove(&const %LocalPath ~path) {
+	%name = &addr(~path/addr/sun_path[0])
+	~info: %Stat
+	&try icmp eq i32 &(@lstat(%name, &addr(~info))), 0
+	&try @local.private(~info, &S_IFSOCK)
+	&ret icmp eq i32 &(@unlink(%name)), 0
+}
+
+; Only an owner-private socket refusing a nonblocking connection is stale.
+define private i1 @local.clear(&const %LocalPath ~path) {
+	~info: %Stat
+	; Refuse lookup errors other than a missing entry.
+	&if icmp ne i32 &(@lstat(&addr(~path/addr/sun_path[0]), &addr(~info))), 0 {
+		&ret icmp eq i32 &(@local.error()), &ENOENT
+	}
+	&try @local.private(~info, &S_IFSOCK)
+	%probe = @socket(&AF_UNIX, &SOCK_STREAM, 0)
+	&try icmp sge i32 %probe, 0
+	&defer @close(%probe)
+	&try @local.configure(%probe)
+	&try icmp ne i32 &(@connect(%probe, &addr(~path/addr), ~path/length)), 0
+	&try icmp eq i32 &(@local.error()), &ECONNREFUSED
+	&ret @local.remove(~path)
+}
+
+; Restrict creation before the pathname becomes visible. Restore the process
+; mask immediately while still in single-threaded startup.
+define private i1 @local.bind(i32 %fd, &const %LocalPath ~path) {
+	%old = @umask(127)
+	%rc = @bind(%fd, &addr(~path/addr), ~path/length)
+	@umask(%old)
+	&try icmp eq i32 %rc, 0
+	; Clean up only the socket this call successfully bound.
+	&if icmp ne i32 &(@chmod(&addr(~path/addr/sun_path[0]), 384)), 0 {
+		@local.remove(~path)
+		&ret false
+	}
+	; A failed listener must not strand an unusable entry.
+	&if icmp ne i32 &(@listen(%fd, 8)), 0 {
+		@local.remove(~path)
+		&ret false
+	}
+	&ret true
+}
+
+; Transfer the listening descriptor only after the endpoint is usable.
+define ?i32 @local.listen(&const %LocalPath ~path) {
+	; A live or ambiguous endpoint belongs to someone else.
+	&if !@local.clear(~path) { &ret(none) }
+	%fd = @socket(&AF_UNIX, &SOCK_STREAM, 0)
+	; No descriptor was acquired on socket failure.
+	&if icmp slt i32 %fd, 0 { &ret(none) }
+	; Complete setup before returning ownership to the node.
+	&if @local.configure(%fd) {
+		; Transfer the descriptor only after the listen queue exists.
+		&if @local.bind(%fd, ~path) { &ret %fd }
+	}
+	@close(%fd)
+	&ret(none)
+}
+
+; Only the dedicated stdio command connects. No validator turn waits for I/O.
+define ?i32 @local.connect(&const %LocalPath ~path) {
+	~info: %Stat
+	; Refuse missing, linked and non-private service paths.
+	&if icmp ne i32 &(@lstat(&addr(~path/addr/sun_path[0]), &addr(~info))), 0 { &ret(none) }
+	; Connect only to a socket owned by this effective user.
+	&if !@local.private(~info, &S_IFSOCK) { &ret(none) }
+	%fd = @socket(&AF_UNIX, &SOCK_STREAM, 0)
+	; No descriptor was acquired on socket failure.
+	&if icmp slt i32 %fd, 0 { &ret(none) }
+	; Refuse a full backlog instead of waiting indefinitely.
+	&if @local.configure(%fd) {
+		; Transfer ownership only for a completed local connection.
+		&if icmp eq i32 &(@connect(%fd, &addr(~path/addr), ~path/length)), 0 { &ret %fd }
+	}
+	@close(%fd)
+	&ret(none)
+}
