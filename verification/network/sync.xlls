@@ -1,0 +1,116 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Synchronization across locally authenticated Tiny snapshots.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { @reader.from }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept, @chain.target }
+&import <rx-network:up0> { @up0.leaves, @up0.write, @up0.read, @up0.handshake, @up0.hint }
+&import <rx-network:blocks> { %BlockQuery, @blocks.query, @blocks.request, @blocks.reply, @blocks.read }
+
+; Each accepted row contains wire, signed header, posterior root, sealer and accumulation.
+define i1 @rx_sync(ptr(&const %Bytes) %fields, i64 %count, i64 %anchor, i64 %tip,
+		i8 %mode, &const %Bytes ~body, ptr(i8) %out, &ref i64 ~length) {
+	&try icmp ne i64 %count, 0
+	&try icmp ule i64 %count, 32
+	&try icmp ult i64 %anchor, %count
+	&try icmp ult i64 %tip, %count
+	~entries: [32 x %ChainEntry]
+	~wires: [32 x %Bytes]
+	~wires[0] = %fields[0]
+	~chain = &try(success) @chain.start(@config.tiny(), %fields[1], %fields[2], @slice.from(&addr(~entries[0]), 32))
+	~i: i64 = 1
+	; This is strictly local accepted history from the node's STF.
+	&while icmp ult i64 ~i, %count {
+		%base = mul i64 ~i, 5
+		~wires[~i] = %fields[%base]
+		~block: %AcceptedBlock
+		~block/header = %fields[&(add i64 %base, 1)]
+		~block/root = %fields[&(add i64 %base, 2)]
+		~block/sealer = %fields[&(add i64 %base, 3)]
+		~block/accumulated = %fields[&(add i64 %base, 4)]
+		%index = &try(success) @chain.accept(~chain, ~block)
+		&try icmp eq i64 %index, ~i
+		~i = add i64 ~i, 1
+	}
+	~chain/finalized = %anchor
+	%dst = @slice.from(%out, ~length)
+	; Provide all leaves in the initial handshake.
+	&if icmp eq i8 %mode, 0 {
+		~marks: [32 x i8]
+		%hello = &try(success) @up0.leaves(~chain, @slice.from(&addr(~marks[0]), 32), %dst)
+		~length = %hello/len
+		&ret true
+	}
+	; Advertise a new accepted header.
+	&if icmp eq i8 %mode, 1 {
+		%notice = &try(success) @up0.write(~chain, %tip, %dst)
+		~length = %notice/len
+		&ret true
+	}
+	; Ask for the next page from a known local parent.
+	&if icmp eq i8 %mode, 2 {
+		%target = &try(success) @chain.target(~chain, %tip)
+		~q: %BlockQuery = zeroinitializer
+		~q/start = %target/hash
+		~q/maximum = 16
+		%req = &try(success) @blocks.request(~q, %dst)
+		~length = %req/len
+		&ret true
+	}
+	; Serve only from the selected local archive.
+	&try icmp eq i8 %mode, 3
+	%query = &try(success) @blocks.query(~body)
+	~path: [16 x i64]
+	%reply = &try(success) @blocks.reply(~chain, %tip, %query, @slice.from(&addr(~wires[0]), %count),
+		@slice.from(&addr(~path[0]), 16), %dst)
+	~length = %reply/len
+	&ret true
+}
+
+; Parse the remote hint. The finality claim remains informational.
+define i1 @rx_hint(i1 %handshake, &const %Bytes ~body, &ref [32 x i8] ~hash) {
+	; Before the late fork this fixture has at most one descendant leaf.
+	&if %handshake {
+		%hello = &try(success) @up0.handshake(~body, 1)
+		~tip = %hello/anchor
+		; An anchor alone describes a peer with no unfinalized descendants.
+		&if icmp ne i64 %hello/entries/len, 0 {
+			~r = @reader.from(%hello/entries)
+			~tip = &try(success) @up0.hint(~r)
+		}
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~hash[0]), ptr ~tip/hash/data, i64 32, i1 false)
+		&ret true
+	}
+	%notice = &try(success) @up0.read(@config.tiny(), ~body)
+	@blake2b.256(%notice/header, ~hash)
+	&ret true
+}
+
+; Expose verified framing only. Each view is imported by the receiving STF.
+define i1 @rx_page(&const %Bytes ~request, &const %Bytes ~body, ptr(%Bytes) %out, &ref i64 ~count) {
+	%q = &try(success) @blocks.query(~request)
+	~p: [256 x %Preimage]
+	~g: [2 x %Guarantee]
+	~d: [32 x %WorkDigest]
+	~a: [6 x %Assurance]
+	~v: [16 x %Verdict]
+	~slots: %BlockSlots
+	~slots/preimages = @slice.from(&addr(~p[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~g[0]), 2)
+	~slots/digests = @slice.from(&addr(~d[0]), 32)
+	~slots/assurances = @slice.from(&addr(~a[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~v[0]), 16)
+	%rows = &try(success) @blocks.read(@config.tiny(), %q, ~body, ~slots, @slice.from(%out, ~count))
+	~count = %rows/len
+	&ret true
+}
