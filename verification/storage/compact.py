@@ -74,6 +74,7 @@ def pinned(lib, src, capacity, count):
     try:
         wrap(lib, reader, True, capacity, count)
         yield reader
+    # Release the old descriptor independently of the source writer.
     finally:
         # Closing the writer must never be needed to release this reader.
         if not lib.rx_old_close(pin):
@@ -119,10 +120,12 @@ def exercise(lib, directory, records, src, dst):
                     # Only a native snapshot refusal is expected.
                     try:
                         transaction(lib, b, parts[i], True, True)
+                    # Reject unexpected snapshot errors instead of counting them as retirement.
                     except ValueError as exc:
                         # Any verification mismatch is a distinct failure.
                         if not str(exc).endswith("snapshot failed"):
                             raise
+                    # A successful read would expose retired payload bytes.
                     else:
                         raise ValueError("retired snapshot readable")
                     transaction(lib, old, parts[i], True, True)
