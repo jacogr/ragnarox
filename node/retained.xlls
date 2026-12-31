@@ -1,0 +1,78 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-chain:history> { %Chain }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:sqlite> { @sqlite.seek }
+&import <rx-storage:heads> { @storage.heads }
+&import <rx-finality:session> { @session.open }
+&import <rx-finality:apply> { %DecisionSpace, %FinalityInputs }
+&import <rx-finality:delayed> { @delayed.apply }
+&import <rx-node:manifests> { %ManifestRange, @manifest.range, @manifest.round }
+
+%RoundCursor = &struct { revision: i64, set: i64, after: i64 }
+%RestoreStatus = &enum i8 { Exhausted, Visited, Committed, Handoff, Stale }
+
+; Close the read transaction before evaluating a potential write.
+define private ?i64 @retained.seek(&const %Store ~s, i64 %set, i64 %after) {
+	~range: %ManifestRange
+	; Build both bounds before opening the transaction.
+	&if !@manifest.range(%set, %after, ~range) { &ret(none) }
+	%lower = @slice.from<&const i8>(&addr(~range/lower[0]), ~range/low)
+	%upper = @slice.from<&const i8>(&addr(~range/upper[0]), ~range/high)
+	~key: [17 x i8]
+	; Never join a caller transaction.
+	&if !@store.begin(~s, false) { &ret(none) }
+	; A ranked orphan exceeds the manifest buffer and fails the seek.
+	&if %hit = @sqlite.seek(~s, %lower, %upper, @slice.from(&addr(~key[0]), 17)) {
+		; Neither a hit nor exhaustion survives a failed read transaction.
+		&if !@store.finish(~s, true) { &ret(none) }
+		; Zero uniquely represents the end of this set.
+		&if !%hit/found { &ret 0 }
+		&ret &try @manifest.round(%hit/value, %set)
+	}
+	%ignored = @store.finish(~s, false)
+	&ret(none)
+}
+
+; One serialized writer, one manifest per call. Start with a zero cursor
+; after replay and signer drain. Restart after stale work or handoff.
+define ?%RestoreStatus @retained.restore(&const %Chain ~chain, &const %Store ~s, %FinalityInputs %input,
+		&ref %RoundCursor ~cursor, &ref %DecisionSpace ~space, %Slice(i8) %packet) {
+	%revision = %input/heads/revision
+	; A fresh input cannot silently resume an older pass.
+	&if icmp ne i64 ~cursor/revision, 0 {
+		; Later insertions may sort before the saved key.
+		&if icmp ne i64 ~cursor/revision, %revision { &ret &RestoreStatus::Stale }
+	; A first call must start at the beginning of the set.
+	} &else &if icmp ne i64 &(or i64 ~cursor/set, ~cursor/after), 0 { &ret(none) }
+	%live = &try @storage.heads(~chain/config, ~s, ~space/journal/session/progress/heads)
+	; A caller can also supply stale heads with a matching old cursor.
+	&if icmp ne i64 %live/revision, %revision { &ret &RestoreStatus::Stale }
+	; Authenticate the exact heads and electorate even on an empty range.
+	%session = &try @session.open(~chain, ~s, %input/heads, %input/history, %input/changes, ~space/journal/session)
+	%set = %session/context/set/id
+	; No old-set cursor can establish exhaustion in the next electorate.
+	&if and i1 &(icmp ne i64 ~cursor/revision, 0), &(icmp ne i64 ~cursor/set, %set) { &ret &RestoreStatus::Stale }
+	%round = &try @retained.seek(~s, %set, ~cursor/after)
+	; Keep the revision even for an empty pass so later inserts invalidate it.
+	&if icmp eq i64 %round, 0 {
+		~cursor/revision = %revision
+		~cursor/set = %set
+		&ret &RestoreStatus::Exhausted
+	}
+	%result = &try @delayed.apply(~chain, ~s, %input, %set, %round, ~space, %packet)
+	; Publish the cursor only after a definite result. Errors remain retryable.
+	~cursor/revision = %revision
+	~cursor/set = %set
+	~cursor/after = %round
+	; The old revision makes a reused handoff cursor stale.
+	&if icmp eq i8 %result, 2 { &ret &RestoreStatus::Handoff }
+	; A same-set commit increments the catalog once without inserting ballots.
+	&if icmp eq i8 %result, 1 {
+		~cursor/revision = add i64 %revision, 1
+		&ret &RestoreStatus::Committed
+	}
+	&ret &RestoreStatus::Visited
+}

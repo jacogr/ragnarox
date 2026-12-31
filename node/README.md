@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -296,3 +296,41 @@ node keeps eight disjoint head buffers, space for 24 retained ballots
 genesis link. Live snapshot and block paths use 4096-byte link space
 or larger. These bounds describe Tiny and do not extend the accepted
 slot range or authorize any new headers.
+
+## Restoring retained rounds
+
+The standalone `@retained.restore` helper visits at most one SQLite
+ballot manifest per call. The live driver does not schedule it yet.
+Use a single serialized writer after replay, signer drain and release.
+Supply fresh, disjoint decision inputs and scratch as described in
+[applying evidence](../finality/APPLY.md). Initialize a zero
+`%RoundCursor` for one store and keep it private to the pass.
+
+The bounds use the exact active set prefix and unsigned byte order.
+Round IDs are little-endian, so round 256 precedes round 1. Each seek
+starts just beyond the previous round and its children. A partial key
+or ranked row encountered in place of a manifest fails the pass. Each
+earlier round goes through the normal ballot reader and proof checks.
+Current and future manifest visits only advance discovery. A pass
+does not validate every child row or grant permission to sign.
+
+* `Visited` consumes one manifest without a decision.
+* `Committed` advances the anchor in the same set. Refresh the heads
+  and in-memory state before continuing at the next catalog revision.
+* `Handoff` ends this pass. Reload the new authority and signing identity
+  before starting a fresh pass with a zero cursor.
+* `Exhausted` means the authenticated range has no further manifest at
+  this revision. A later write can insert an earlier key.
+* `Stale` leaves the cursor unchanged. Reload the catalog and start over.
+* `none` leaves the failed manifest unconsumed. Resolve any uncertain
+  write by reading durable state before retrying.
+
+With a stable set and no unrelated writes, N manifests take N + 1 calls
+including exhaustion. The cost of a commit includes journal replay.
+Repeated writes can invalidate a pass indefinitely. No signing deadline
+or transport backpressure policy follows from this bound.
+
+After `make storage-sqlite`, run `python3 -B verification/node/retained.py`
+for both optimization levels. The signed backlog fixture places the
+eligible proof last and measures the time through exhaustion separately
+from the following signing reservation. Times exclude initial reopen.
