@@ -1,0 +1,163 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 137 carries an entire column, but only its outer trace.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-merkle:node> { %MerkleDigest, @merkle.hash }
+&import <rx-work:layout> { %ShardLayout, @distribution.layout }
+&import <rx-work:distribution> { %Distribution, %AuditProof, %AuditShard, %SegmentShard, @distribution.audit }
+&import <rx-work:recovery> { @recovery.audit.proof }
+&import <rx-assurance:column> { %Column, %CustodyRow, %CustodyTarget, @column.index, @column.start, @column.audit, @column.row }
+&import <rx-network:shard> { %ShardTrace, @shard.owner, @shard.request.read, @shard.trace.read, @shard.trace.write }
+
+%ColumnReply = &struct { bundle: %Bytes, segments: %Bytes, justification: %Bytes }
+
+; Validate the geometry from the assignment independently of the sender.
+define private ?%ShardLayout @ce137.layout(&const %CustodyTarget ~target) {
+	%spec = ~target/spec
+	%s = &try @distribution.layout(~target/cfg, %spec/shards, %spec/length, %spec/segments)
+	; Reject a truncated set of rows, including missing proof pages.
+	&if icmp ne i64 ~target/rows, %s/rows { &ret(none) }
+	&ret %s
+}
+
+; Authorize the peer externally as an assurer for this guarantor. Supply
+; the live distribution for the requested report and disjoint output spans.
+define ?%ColumnReply @ce137.reply(&const %CustodyTarget ~target, %Bytes %peer, %Bytes %request,
+		&const %Distribution ~dist, %Slice(i8) %segments, %Slice(i8) %proof) {
+	; Match both the root and the assigned index before selecting any data.
+	&if !@shard.request.read(~target, %peer, %request) { &ret(none) }
+	%s = &try @ce137.layout(~target)
+	; The selected distribution must use exactly this historical population.
+	&if icmp ne i64 ~dist/layout/validators, %s/validators { &ret(none) }
+	; Require the committed number of rows before walking the matrix.
+	&if icmp ne i64 ~dist/segments/len, %s/segmentBytes { &ret(none) }
+	; A matching width alone does not establish a matching commitment.
+	&if !@str.equal(~target/spec/erasure/bytes, ~dist/spec/erasure/bytes) { &ret(none) }
+	; Match every field of the accepted availability specification. Different
+	; payload lengths can occupy an identical padded shard geometry.
+	&if icmp ne i64 ~target/spec/length, ~dist/spec/length { &ret(none) }
+	; Bind the declared population independently of the layout.
+	&if icmp ne i64 ~target/spec/shards, ~dist/spec/shards { &ret(none) }
+	; Count exports without the proof pages.
+	&if icmp ne i64 ~target/spec/segments, ~dist/spec/segments { &ret(none) }
+	; Reject a different work package under the same geometry.
+	&if !@str.equal(~target/spec/package/bytes, ~dist/spec/package/bytes) { &ret(none) }
+	; The export commitment belongs to this report too.
+	&if !@str.equal(~target/spec/root/bytes, ~dist/spec/root/bytes) { &ret(none) }
+	%index = &try @column.index(~target)
+	~trace: %AuditProof
+	%audit = &try @distribution.audit(~dist, %index, ~trace)
+	; Validate the complete outer proof before emitting its tagged nodes.
+	&if !@recovery.audit.proof(~target/cfg, ~target/spec, %index, %audit) { &ret(none) }
+	~path: %Writer = @writer.from(%proof)
+	; Unlike CE 138 the recipient calculates the segment column root.
+	&if !@shard.trace.write(~path, %audit/path) { &ret(none) }
+	~w: %Writer = @writer.from(%segments)
+	~i: i64 = 0
+	; Transpose only this recipient's cells, in export then proof-page order.
+	&while icmp ult i64 ~i, %s/rows {
+		%cell = add i64 &(mul i64 ~i, %s/validators), %index
+		%chunk = &try @slice.sub(~dist/segments, &(mul i64 %cell, %s/segmentWidth), %s/segmentWidth)
+		; An undersized staging buffer must never yield a partial response.
+		&if !@bytes.write.fixed(~w, %s/segmentWidth, %chunk) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~out: %ColumnReply
+	~out/bundle = %audit/chunk/data
+	~out/segments = @slice.from<&const i8>(%segments/data, ~w/pos)
+	~out/justification = @slice.from<&const i8>(%proof/data, ~path/pos)
+	&ret ~out
+}
+
+; One slot per row. Every interior digest belongs to its unique split
+; between adjacent rows. Neither digests nor paths borrow the call stack.
+%RowTrace = &struct { digest: %MerkleDigest, path: [12 x %Bytes], depth: i64 }
+%ColumnTrace = &struct {
+	outer: %ShardTrace, inner: %Slice(%RowTrace), rows: %Slice(%CustodyRow),
+	audit: %MerkleDigest, empty: %MerkleDigest
+}
+
+; A nonempty export set always includes a page, so the top level either
+; has no rows or at least two. Only subtree singletons return raw chunks.
+define private ?%Bytes @ce137.tree(%Bytes %data, i64 %width, %Slice(%RowTrace) %slots,
+		i64 %first, i64 %n, i64 %depth, %Slice(i8) %scratch) {
+	; A leaf records the actual depth of its own well-balanced path.
+	&if icmp eq i64 %n, 1 {
+		%slots/data[%first]/depth = %depth
+		&ret &try @slice.sub(%data, &(mul i64 %first, %width), %width)
+	}
+	; At most 3120 rows require at most twelve siblings per row.
+	&if icmp uge i64 %depth, 12 { &ret(none) }
+	%right = lshr i64 %n, 1
+	%left = sub i64 %n, %right
+	%split = add i64 %first, %left
+	%next = add i64 %depth, 1
+	%a = &try @ce137.tree(%data, %width, %slots, %first, %left, %next, %scratch)
+	%b = &try @ce137.tree(%data, %width, %slots, %split, %right, %next, %scratch)
+	~i = %first
+	%end = add i64 %first, %n
+	; Share each sibling across the opposite half without rehashing any subtree.
+	&while icmp ult i64 ~i, %end {
+		%slots/data[~i]/path[%depth] = %a
+		; The left half needs the right sibling.
+		&if icmp ult i64 ~i, %split { %slots/data[~i]/path[%depth] = %b }
+		~i = add i64 ~i, 1
+	}
+	; Persist each digest within the caller's arena before returning a view.
+	&if !@merkle.hash(@blake2b.256, &s"node", %a, %b, %scratch, %slots/data[%split]/digest) { &ret(none) }
+	&ret @slice.from<&const i8>(&addr(%slots/data[%split]/digest[0]), 32)
+}
+
+; Supply the authenticated local identity and three complete bodies from
+; an authorized guarantor. The column borrows the reply and the trace arena.
+define ?%Column @ce137.read(&const %CustodyTarget ~target, %Bytes %local, %ColumnReply %reply, &ref %ColumnTrace ~space) {
+	%index = &try @shard.owner(~target, %local)
+	%s = &try @ce137.layout(~target)
+	; Reject the wrong bundle width before constructing the column tree.
+	&if icmp ne i64 %reply/bundle/len, %s/auditWidth { &ret(none) }
+	; Require exactly one cell per export and proof page.
+	&if icmp ne i64 %reply/segments/len, &(mul i64 %s/rows, %s/segmentWidth) { &ret(none) }
+	~r: %Reader = @reader.from(%reply/justification)
+	~audit: %AuditShard
+	~audit/chunk/index = %index
+	~audit/chunk/data = %reply/bundle
+	~audit/path = &try @shard.trace.read(~r, %s/validators, %index, ~space/outer)
+	; A CE 138 tail is never valid on this stream.
+	&if !@reader.empty(~r) { &ret(none) }
+	~col = &try @column.start(~target, ~space/rows)
+	%slots = &try @slice.sub(~space/inner, 0, %s/rows)
+	; The empty segment matrix has a zero root and no inner paths.
+	&if icmp eq i64 %s/rows, 0 {
+		~space/empty = zeroinitializer
+		~audit/segments = @slice.from<&const i8>(&addr(~space/empty[0]), 32)
+	; Hash all received rows and materialize their paths in shared storage.
+	} &else {
+		~buf: [2740 x i8]
+		~audit/segments = &try @ce137.tree(%reply/segments, %s/segmentWidth, %slots, 0, %s/rows, 0,
+			&(@slice.from(&addr(~buf[0]), 2740)))
+	}
+	; Check the reconstructed column commitment against the accepted root.
+	&if !@column.audit(~col, ~audit) { &ret(none) }
+	@blake2b.256(%reply/bundle, ~space/audit)
+	~row: %SegmentShard
+	~row/chunk/index = %index
+	~row/root = ~audit/segments
+	~row/outer = ~audit/path
+	~row/audit = @slice.from<&const i8>(&addr(~space/audit[0]), 32)
+	~i: i64 = 0
+	; Use normal custody admission on every reconstructed path.
+	&while icmp ult i64 ~i, %s/rows {
+		~row/chunk/data = &try @slice.sub(%reply/segments, &(mul i64 ~i, %s/segmentWidth), %s/segmentWidth)
+		~row/inner = @slice.from<&const %Bytes>(&addr(%slots/data[~i]/path[0]), %slots/data[~i]/depth)
+		; An invalid row invalidates the entire provisional receipt.
+		&if !@column.row(~col, ~i, ~row) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret ~col
+}
