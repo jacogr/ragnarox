@@ -239,11 +239,15 @@ def retained(before, after):
 
 def check(directory, level, before=None, trace=None):
     """Audit stopped directories only, independently of any running process."""
-    rows = read_stopped(directory)
+    prior = read_stopped(before) if before is not None else None
+    return checked(read_stopped(directory), level, prior, trace)
+
+
+def checked(rows, level, prior, trace):
+    """Use one frozen row set for replay and cross-owner comparisons."""
     summary = inspect(rows, level, True)
     # The earlier archive may have stopped before slot three arrived.
-    if before is not None:
-        prior = read_stopped(before)
+    if prior is not None:
         old = inspect(prior, level, True)
         compare(old, summary)
         retained(prior, rows)

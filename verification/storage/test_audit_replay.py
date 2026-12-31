@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import audit_replay as audit
+from audit_panel import outcome
 
 
 def seal(data):
@@ -114,6 +115,31 @@ class AuditReplay(unittest.TestCase):
             audit.reservations(pending, KEYS[0], {240: BODY})
         with self.assertRaisesRegex(ValueError, "missing"):
             audit.reservations({}, KEYS[0], {240: BODY})
+
+    def test_pending_owner(self):
+        """The sixth validator may finalize with an unresolved signing intent."""
+        result = dict(owner=5, duties=list(range(5)), positives=list(range(5)), negatives=[],
+                      signing={240: "pending", 145: "absent"}, best=audit.TARGET.hex(),
+                      finalized=audit.TARGET.hex(), quorum_revision=40, first_observed_selection=41,
+                      first_observed_final=55, final_revision=55)
+        outcome("pending", result, bytes(32))
+        with self.assertRaisesRegex(ValueError, "signing state"):
+            outcome("pending", dict(result, signing={240: "complete", 145: "absent"}), bytes(32))
+        with self.assertRaisesRegex(ValueError, "decision order"):
+            outcome("pending", dict(result, first_observed_selection=55), bytes(32))
+
+    def test_unavailable_work(self):
+        """A missing or mismatched bundle cannot support either judgment sign."""
+        parent = bytes(32)
+        result = dict(owner=0, duties=list(range(6)), positives=[], negatives=[],
+                      signing={240: "complete", 145: "absent"}, best=parent.hex(),
+                      finalized=parent.hex(), quorum_revision=None, first_observed_selection=None,
+                      first_observed_final=None, final_revision=None)
+        # Both controls yield the same stopped evidence.
+        for case in ("missing", "mismatch"):
+            outcome(case, result, parent)
+            with self.assertRaisesRegex(ValueError, "judgment set"):
+                outcome(case, dict(result, negatives=[2]), parent)
 
     def test_threshold(self):
         """No announcement or four-voter subset establishes a ready tranche."""

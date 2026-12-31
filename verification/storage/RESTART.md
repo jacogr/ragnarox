@@ -127,3 +127,22 @@ signing in this fixture is limited to positive direct evaluation.
 The output identifies the first durable finality decision separately
 from observations of selection and finality. Run the ordinary panel
 checks as well to compare ballots and finality across owners.
+
+For the four [RXJ1 scenarios](../../node/AUDIT.md#six-independent-owners),
+wait for the online driver to finish and stop all six nodes. From the
+repository root, use the matching output directories and repeat at
+level 0. The offline checks do not read the driver's report.
+
+```sh
+for scenario in absent pending missing mismatch; do
+  python3 -B verification/storage/audit_panel.py "build/${scenario}611" --case "$scenario" --level 3
+done
+```
+
+The panel compares the signed bodies across owners, verifies each
+local signing state and checks the sampled selection and finality
+order. It compares all rows on validator 5 across the interrupted
+signing restart. Missing and altered work both leave six announcements
+without judgments or a selected release. Their identical outcomes do
+not identify which input the controller supplied. Use the single-owner
+check for partial traces and other fixtures with the same release.
