@@ -1,0 +1,60 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from, @writer.byte, @writer.le64 }
+&import <lib:reader> { @reader.from, @reader.byte, @reader.le64 }
+
+%ManifestRange = &struct { lower: [17 x i8], upper: [9 x i8], low: i64, high: i64 }
+
+; Increment the raw BLOB prefix and discard carried bytes. Padding with
+; zeroes would skip a malformed short key equal to the successor itself.
+define private i64 @manifest.successor(ptr(i8) %key, i64 %length) {
+	~n = %length
+	; The leading L guarantees a nonempty successor even for all-ones IDs.
+	&while icmp ugt i64 ~n, 0 {
+		%last = sub i64 ~n, 1
+		%key[%last] = add i8 %key[%last], 1
+		; Retain the first increment that did not wrap.
+		&if icmp ne i8 %key[%last], 0 { &ret ~n }
+		~n = %last
+	}
+	&ret 0
+}
+
+; Zero starts at the nine-byte set prefix. Otherwise skip exactly the
+; previous manifest and its ranked children, in byte order.
+define i1 @manifest.range(i64 %set, i64 %after, &ref %ManifestRange ~out) {
+	~lo = @writer.from(@slice.from(&addr(~out/lower[0]), 17))
+	~hi = @writer.from(@slice.from(&addr(~out/upper[0]), 9))
+	&try @writer.byte(~lo, 76)
+	&try @writer.le64(~lo, %set)
+	&try @writer.byte(~hi, 76)
+	&try @writer.le64(~hi, %set)
+	~out/high = @manifest.successor(&addr(~out/upper[0]), 9)
+	~out/low = 9
+	; The maximum round advances directly to the exclusive set bound.
+	&if icmp ne i64 %after, 0 {
+		&try @writer.le64(~lo, %after)
+		~out/low = @manifest.successor(&addr(~out/lower[0]), 17)
+	}
+	&ret true
+}
+
+; The first key in a round must be the manifest. A ranked row without
+; that prefix is evidence of missing storage, never an empty round.
+define ?i64 @manifest.round(%Bytes %key, i64 %set) {
+	; Only a complete manifest has the exact width.
+	&if icmp ne i64 %key/len, 17 { &ret(none) }
+	~r = @reader.from(%key)
+	%tag = &try @reader.byte(~r)
+	%id = &try @reader.le64(~r)
+	%round = &try @reader.le64(~r)
+	; Stay in the ballot namespace.
+	&if icmp ne i8 %tag, 76 { &ret(none) }
+	; Never mix elections with overlapping round numbers.
+	&if icmp ne i64 %id, %set { &ret(none) }
+	; Zero is the start sentinel.
+	&if icmp eq i64 %round, 0 { &ret(none) }
+	&ret %round
+}
