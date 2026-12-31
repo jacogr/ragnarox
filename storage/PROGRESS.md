@@ -20,6 +20,13 @@ Every successful decision advances the catalog revision once.
 | Commit | Strict descendant, unchanged round or handoff | RXGJ1 |
 | Catchup | Same or later anchor, skip to the successor of a later round or handoff | RXGC1 |
 
+Start requires both F and RXGF to be absent under the same writer
+lock. A surviving selector without a pointer or a pointer without a
+selector indicates damage. Stop and recover the original database.
+Never initialize over a previously active database. Loss of both
+records cannot be distinguished from first use by checking these two
+keys alone.
+
 A handoff changes the anchor and activates the next set at round one.
 An unchanged set retains its exact authority digest. Once active,
 ordinary `@storage.select` can still update the best head and eligibility

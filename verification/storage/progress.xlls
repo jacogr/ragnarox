@@ -16,6 +16,16 @@
 
 ; Verify rollback, stale reads and recovery of a two-step handoff chain.
 define i1 @rx_progress(ptr(&const i8) %file, i64 %length) {
+	&ret @progress.fixture(%file, %length, false)
+}
+
+; Leave both heads at their initialized decision for partial-state tests.
+define i1 @rx_progress_seed(ptr(&const i8) %file, i64 %length) {
+	&ret @progress.fixture(%file, %length, true)
+}
+
+; Exercise initialization alone or the complete progression sequence.
+define private i1 @progress.fixture(ptr(&const i8) %file, i64 %length, i1 %seed) {
 	%path = @slice.from<&const i8>(%file, %length)
 	%cfg = @config.tiny()
 	~db = &try(success) @sqlite.open(%path)
@@ -60,6 +70,8 @@ define i1 @rx_progress(ptr(&const i8) %file, i64 %length) {
 	&try(none) @progress.current(%cfg, ~db, %ready, ~write)
 	%start = &try(success) @storage.heads(%cfg, ~db, ~read)
 	&try !@storage.progress(%cfg, ~db, %start, %start, ~active, &ProgressKind::Start, zeroinitializer, ~write)
+	; The host closes, damages a single key and reopens at genesis.
+	&if %seed { &ret @sqlite.close(~db) }
 	~active/round = 2
 	&try @storage.progress(%cfg, ~db, %start, %start, ~active, &ProgressKind::Next, zeroinitializer, ~write)
 	%next = &try(success) @storage.heads(%cfg, ~db, ~read)
@@ -132,6 +144,46 @@ define i64 @rx_progress_read(ptr(&const i8) %file, i64 %length) {
 			}
 		}
 		; A leaked transaction is a setup failure.
+		&if !@sqlite.close(~db) { &ret -1 }
+		&ret ~status
+	}
+	&ret -1
+}
+
+; Return a distinct error on setup, unexpected success or revision change.
+define i64 @rx_progress_retry(ptr(&const i8) %file, i64 %length, i64 %set, i64 %round) {
+	%path = @slice.from<&const i8>(%file, %length)
+	%cfg = @config.tiny()
+	~tmp: [1600 x i8]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[0]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~space: %ProgressSpace
+	~space/heads/best = @slice.from(&addr(~tmp[800]), 400)
+	~space/heads/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	~row: [234 x i8]
+	~space/row = @slice.from(&addr(~row[0]), 234)
+	; The rest of the database remains intact.
+	&if %store = @sqlite.open(%path) {
+		~db = %store
+		~status: i64 = -1
+		; Require a new read of the catalog after reopening.
+		&if %heads = @storage.heads(%cfg, ~db, ~read) {
+			~a: %ActiveRound
+			~a/genesis = %heads/finalized/hash
+			~a/authority = %heads/finalized/root
+			~a/set = %set
+			~a/round = %round
+			; The proposed handoff has a different authority commitment.
+			&if icmp ne i64 %set, 0 { ~a/authority = %heads/best/root }
+			%ok = @storage.progress(%cfg, ~db, %heads, %heads, ~a, &ProgressKind::Start, zeroinitializer, ~space)
+			; Refusal must preserve revision five.
+			&if %after = @storage.heads(%cfg, ~db, ~read) {
+				; The host also compares the entire file to its damaged baseline.
+				&if icmp eq i64 %after/revision, 5 { ~status = zext i1 %ok to i64 }
+			}
+		}
+		; Detect any leaked transaction.
 		&if !@sqlite.close(~db) { &ret -1 }
 		&ret ~status
 	}

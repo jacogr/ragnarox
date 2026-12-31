@@ -74,6 +74,31 @@ def incompatible(image, out, level):
             raise ValueError(f"{level} accepted or changed fixture {index}")
 
 
+def progress_partial(image, out):
+    """Retry every start transition with exactly one surviving control row."""
+    seed = image.rx_progress_seed
+    seed.argtypes = [c.c_char_p, c.c_uint64]
+    seed.restype = c.c_bool
+    retry = image.rx_progress_retry
+    retry.argtypes = [c.c_char_p, c.c_uint64, c.c_uint64, c.c_uint64]
+    retry.restype = c.c_int64
+    # Delete one of the two records from an otherwise valid initialization.
+    for key in (b"RXGF", b"F"):
+        file = out / (key.decode() + ".sqlite")
+        path = bytes(file)
+        # Establish the trusted genesis and selector before damaging one row.
+        if not seed(path, len(path) + 1):
+            raise ValueError("cannot initialize journal")
+        ballots.damage(image, path, f"DELETE FROM rx WHERE k=x'{key.hex()}'")
+        damaged = file.read_bytes()
+        # The latter two requests would be valid selector transitions in isolation.
+        for election, number in ((0, 1), (0, 2), (1, 1)):
+            status = retry(path, len(path) + 1, election, number)
+            # Preserve the catalog, immutable row and surviving control bytes.
+            if status != 0 or file.read_bytes() != damaged:
+                raise ValueError(f"reinitialized without {key} at {election}/{number}")
+
+
 def progress_damage(image, path):
     """Distinguish a missing selector or corrupt tip from catalog failure."""
     read = image.rx_progress_read
@@ -116,6 +141,7 @@ def exercise(source, symbol):
                 raise ValueError(f"{level} failed {source}")
             # Check journal consistency independently of catalog integrity.
             if symbol == "rx_progress":
+                progress_partial(image, out)
                 progress_damage(image, path)
             # Reuse the eligible fork left by the history fixture.
             if symbol == "rx_history":
