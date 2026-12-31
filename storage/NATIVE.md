@@ -106,8 +106,8 @@ Compare against SQLite with the same transactions and durability scope.
 
 ## Experimental RXT1 header
 
-The fixed 213 bytes contain the following fields in order. All digests
-use BLAKE2b-256. The profile digest and expected instance identity come
+The fixed 213 bytes contain the following fields in order. Header and payload
+checksums use BLAKE2b-256. The profile digest and expected instance identity come
 from the caller. The codec checks framing and integrity. Mutation validity
 and filesystem ordering require the higher layers described above.
 
@@ -360,3 +360,31 @@ using disjoint scratch. Missing or evicted evidence returns unknown.
 Eviction appends a marker and does not erase the header, affect another
 key or reclaim old bytes. Run `python3 -B verification/storage/light.py
 --level 3` and repeat at level 0 to check real reopen and mode isolation.
+
+## Offline SQLite copy
+
+Keep the SQLite owner stopped and retain a backup. Supply an existing
+SQLite adapter and a fresh locked full-mode destination with an independent
+instance ID. The profile field here is SHA-256 over the 48 little-endian
+parameter bytes following RXM1. The source catalog must match the supplied
+configuration and genesis. Hold one SQLite read transaction through both
+scans. Copy every key and value in BLOB order in one synchronous native
+commit, including unknown namespaces and signing evidence. Reserve one
+operation per row, 213 header bytes and 17 framing bytes per key/value
+pair in addition to the data. This prototype needs the entire copy in RAM.
+
+Reopen from the log under the same lock with the committed tip as the
+minimum generation. Compare the recovered operations byte for byte with
+the second scan. Quarantine a failed destination even if its tip advanced.
+A successful copy proves byte equality within the snapshot. It cannot
+establish source validity or signing authority. Keep SQLite authoritative.
+Before any separately reviewed cutover, audit recovered ancestry, roots,
+heads and safety records against independent trusted evidence. Never run
+two signers or revert to an older signing history.
+
+Run the offline admission probe's prepare function to retain an input
+directory containing records.json, then run
+`python3 -B verification/storage/migration.py DIRECTORY --level 3`.
+Repeat with level 0 and use `--full` for the generated Full cases. The
+probe retries with short buffers, rejects a second copy, checks the
+SQLite file digest and recovers every signed snapshot by path.
