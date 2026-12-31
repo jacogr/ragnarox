@@ -259,9 +259,10 @@ python3 -B verification/storage/checkpoint.py build/vectors --stride 32
 python3 -B verification/storage/checkpoint.py build/vectors --stride 128
 ```
 
-The first posterior in each family is a complete map. Thereafter every
-Nth posterior is complete for stride N. Other records use the baseline
-change payload. Each record has an eight-byte ordinal key. The pinned
+For stride N, each family stores complete maps at posterior steps 1,
+1 + N, 1 + 2N and so on. The schedule restarts at step 1 for each family
+and excludes genesis. Other records use the baseline change payload.
+Each record has an eight-byte ordinal key. The pinned
 native SQLite adapter opens, commits one record and closes for each step.
 The workload omits block bodies, fork indexes, signing records, trie pages
 and pruning. It does not measure the complete RXB1 admission path.

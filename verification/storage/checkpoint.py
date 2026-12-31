@@ -28,9 +28,11 @@ def written():
     """Sample process-attributed storage writes, returning None when unavailable."""
     # Linux accounts bytes sent to the storage layer separately from write calls.
     if sys.platform == "linux":
+        # Read the current process's cumulative write_bytes counter for the store phase.
         try:
             counters = dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())
             return int(counters["write_bytes"])
+        # Restricted /proc or a missing or malformed field must not look like a measured zero.
         except (OSError, KeyError, ValueError):
             return None
     # Darwin sys/resource.h rusage_info_v2 ends in the two disk I/O counters.
