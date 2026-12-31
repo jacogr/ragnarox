@@ -1,0 +1,85 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Applying GRANDPA evidence
+
+Use one serialized local writer as described in [external signing](SIGNING.md).
+Complete or time out the signing attempt, drain intake and decide on
+publication before any progression. Keep the chain, verified audit
+views and [authority history](AUTHORITY.md) immutable throughout a
+decision. Pass heads read into separate storage at the exact revision.
+Use disjoint working buffers except where explicitly allowed below.
+
+## Start and restore
+
+Initialize a new trusted genesis only once with `@decision.start`.
+Supply the complete accepted prefix and an eligible selection. On
+restart, rebuild that prefix from admitted transitions and state maps,
+locate the exact stored finalized anchor and call `@finality.replay`.
+Refuse activation on failure.
+
+Replay walks [journal](../storage/PROGRESS.md) links from newest to
+oldest. For each adjacent pair it reconstructs the predecessor's set
+on the accepted branch and checks the successor's proof under that
+set. It compares the ordered authority digest, both finalized commitments,
+the round movement and retained ballots. The walk must terminate at
+genesis in set zero, round one. A historical commit is independently
+verified without requiring a current local signing step. A newly unsafe
+union stops replay. Historical validation cannot authorize fresh signing.
+
+Live operation repeats this same walk at the exact heads revision before
+each signing request, after draining the queue before publication, and
+before ordinary progression, delayed or current commits and catch-up.
+A late ballot can affect a link older than both live rounds. A failed
+walk blocks these actions without rolling back the anchor. Continue
+retaining authenticated evidence and inspecting the selector while halted.
+This conservative check costs a full journal walk per decision.
+
+## Deliver, evaluate and apply
+
+1. Deliver signed RXGV1 prevotes and precommits using `@admission.vote`.
+   Hold unknown headers outside the round until their transitions are
+   available. During a signing window use the bounded queue instead.
+2. Use `@admission.packet` on received RXGJ1 or RXGC1 evidence under
+   the current trusted context. It authenticates the complete packet,
+   then retains each statement. A failed write may leave an authenticated
+   prefix. Refresh heads and retry the whole packet. Repeated delivery
+   is idempotent. Local statements omitted by the sender remain available.
+3. Re-read heads after admission. `@decision.apply` requires durable
+   coverage of every position and target, or an already retained
+   equivocation pair. It verifies the packet again and checks the union
+   of known offenders across phases. Early commits remain deferred.
+   A later complete catch-up may replace missing local steps. A local
+   producer uses `@proof.build` on the safe common candidate and follows
+   the same independent verification path.
+4. For ordinary progression call `@decision.next`. Supply the local
+   voter and the two accepted target indices as lookup hints. Both
+   signed completions and the corresponding retained statements must
+   match. The current and previous views are recomputed.
+5. The pre-transition strict audit view must permit the candidate and
+   the entire unfinalized suffix. Recompute the best head on the new
+   branch, then commit heads, cursor, journal and any handoff together.
+   A boundary starts the new set at round one. Reload heads after success
+   and after uncertain transaction outcomes. No call modifies the
+   supplied in-memory anchor.
+
+## Memory and tests
+
+Allocate separate ballot recovery and proof buffers. For catch-up, each
+proof list must also fit its local messages after the decoded descriptors.
+A conservative bound per phase is n + f + 2n. Allow the largest signed
+header length plus 152 bytes in the separate RXGV1 expansion buffer.
+The proof verifier and round tallies may share sequential message scratch.
+Use two disjoint journal buffers sized for the largest retained decision
+when replaying.
+
+Run `make storage-sqlite` then
+`XLLC="$PWD/build/xllc" python3 -B verification/finality/live.py`.
+Five public Tiny voters use separate SQLite databases on a structural
+fork after block admission. They exchange released signed messages
+in different orders with duplicates, build identical proofs and reopen
+on the same handoff. Other cases cover delayed commits, early proofs,
+catch-up after timeout, local-only conflicting evidence, reopened halts
+and signing with overlapping identities after a key reorder.

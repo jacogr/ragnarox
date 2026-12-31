@@ -2,14 +2,15 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Persist authenticated in-scope GRANDPA evidence before decision making.
-&import <lib:slice> { %Bytes }
+&import <lib:slice> { %Bytes, %Slice }
 &import <lib:str> { @str.equal }
 &import <rx-chain:history> { %Chain, @chain.find, @chain.target }
 &import <rx-storage:backend> { %Store }
-&import <rx-storage:heads> { %Heads }
+&import <rx-storage:heads> { %Heads, @heads.match, @storage.heads }
 &import <rx-storage:ballots> { %BallotSpace, @storage.ballot }
-&import <rx-finality:vote> { @finality.decode }
-&import <rx-finality:proof> { %ProofContext, @proof.allowed }
+&import <rx-finality:vote> { %SignedVote, @finality.decode, @finality.encode }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:proof> { %ProofContext, %ProofSpace, %FinalityProof, @proof.allowed, @proof.commit, @proof.catchup }
 
 ; Defer unknown headers outside the durable round. A different root for
 ; a known header remains valuable signed evidence within that round.
@@ -30,4 +31,82 @@ define i1 @admission.vote(&const %Chain ~chain, &const %Store ~s, %Heads %expect
 		%Bytes %wire, &ref %BallotSpace ~space) {
 	&try @admission.valid(~chain, %context, %wire)
 	&ret @storage.ballot(~chain/config, ~s, %expected, %context/set, %wire, ~space)
+}
+
+; Determine whether the immutable retained list already records a target
+; or a complete conflicting pair for this specific phase and identity.
+define private i1 @admission.known(%Slice(%SignedVote) %retained, %SignedVote %item) {
+	~i: i64 = 0
+	~seen: i1 = false
+	; Storage recovery authenticates each row and enforces pair distinction.
+	&while icmp ult i64 ~i, %retained/len {
+		%v = %retained/data[~i]
+		; Compare statements for one voter only.
+		&if icmp eq i64 %v/voter, %item/voter {
+			; Once both signatures are retained, surplus targets add no weight.
+			&if ~seen { &ret true }
+			; A retransmission carries no new evidence.
+			&if @finality.same(%v/vote/target, %item/vote/target) { &ret true }
+			~seen = true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; All packet contributions must have been durably admitted at this
+; revision. A crash or competing delivery requires fresh recovery.
+define i1 @admission.covered(%Slice(%SignedVote) %retained, %Slice(%SignedVote) %packet) {
+	~i: i64 = 0
+	; Do not omit dissenting votes or the other half of a signed pair.
+	&while icmp ult i64 ~i, %packet/len {
+		&try @admission.known(%retained, %packet/data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Validate the complete packet before retaining its first statement.
+; A later crash can leave a valid prefix. Repeating delivery is idempotent.
+define ?%FinalityProof @admission.decode(&const %Chain ~chain, %ProofContext %context, %Bytes %wire,
+		i1 %catchup, %ProofSpace %space) {
+	; Catch-up includes two independently verified phase lists.
+	&if %catchup {
+		%jump = &try @proof.catchup(~chain, %context, %wire, %space)
+		&ret %jump
+	}
+	%commit = &try @proof.commit(~chain, %context, %wire, %space)
+	&ret %commit
+}
+
+; Expand each authenticated item into the full RXGV1 envelope. The
+; single writer refreshes the exact decision revision between inserts.
+define private i1 @admission.list(&const %Chain ~chain, &const %Store ~s, %ProofContext %context,
+		%Slice(%SignedVote) %items, %Slice(i8) %buffer, &ref %BallotSpace ~space, &ref %Heads ~expected) {
+	~i: i64 = 0
+	; Each insertion commits independently and can safely be retried.
+	&while icmp ult i64 ~i, %items/len {
+		%wire = &try(success) @finality.encode(~chain/config, %context/set, %items/data[~i], %buffer)
+		&try @storage.ballot(~chain/config, ~s, ~expected, %context/set, %wire, ~space)
+		%fresh = &try(success) @storage.heads(~chain/config, ~s, ~space/heads)
+		; Only a distinct statement increments the catalog revision.
+		&if icmp ne i64 %fresh/revision, ~expected/revision {
+			&try icmp ne i64 ~expected/revision, -1
+			&try icmp eq i64 %fresh/revision, &(add i64 ~expected/revision, 1)
+			~expected/revision = %fresh/revision
+		}
+		&try @heads.match(%fresh, ~expected)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Admit a complete proof before checking local safety. The caller must
+; refresh the session after this call even if only a prefix was retained.
+define i1 @admission.packet(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
+		%Bytes %wire, i1 %catchup, %ProofSpace %proof, %Slice(i8) %buffer, &ref %BallotSpace ~space) {
+	%verified = &try(success) @admission.decode(~chain, %context, %wire, %catchup, %proof)
+	~expected = %heads
+	&try @admission.list(~chain, ~s, %context, %verified/prevotes, %buffer, ~space, ~expected)
+	&ret @admission.list(~chain, ~s, %context, %verified/precommits, %buffer, ~space, ~expected)
 }

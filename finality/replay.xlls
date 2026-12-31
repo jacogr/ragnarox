@@ -1,0 +1,105 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify each immutable link against the electorate at its predecessor.
+&import <lib:slice> { %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { %Chain, @chain.find, @chain.target, @chain.ancestor }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-storage:progress> { %Progress, &ProgressKind::Start, &ProgressKind::Next, &ProgressKind::Catchup,
+	&ProgressKind::Commit, @progress.current, @progress.previous }
+&import <rx-storage:ballots> { @storage.ballots }
+&import <rx-finality:authority> { %Authority, @authority.context, @authority.digest }
+&import <rx-finality:proof> { %ProofContext, %ProofSpace }
+&import <rx-finality:session> { %SessionSpace }
+&import <rx-finality:admission> { @admission.decode, @admission.covered }
+&import <rx-finality:round> { @round.observe, @round.catchup }
+
+%ReplaySpace = &struct { session: %SessionSpace, proof: %ProofSpace, alternate: %Slice(i8) }
+
+; Bind the claimed cursor and exact root to the independently recomputed
+; assignment on the supplied finalized branch.
+define private i1 @replay.identity(&const %Chain ~chain, %ProofContext %context, %Progress %item, %Slice(i8) %scratch) {
+	%anchor = &try(success) @chain.target(~chain, ~chain/finalized)
+	&try @str.equal(%item/hash, %anchor/hash)
+	&try @str.equal(%item/root, %anchor/root)
+	&try @str.equal(%item/active/genesis, %context/set/genesis)
+	&try icmp eq i64 %item/active/set, %context/set/id
+	~id: [32 x i8]
+	&try @authority.digest(~chain, %context, %scratch, ~id)
+	&ret @str.equal(%item/active/authority, &(@slice.from<&const i8>(&addr(~id[0]), 32)))
+}
+
+; Reverify persisted compact evidence under the old set, including the
+; handoff block itself. Additional local votes can reveal an unsafe union.
+define private i1 @replay.link(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
+		i64 %cursor, %Progress %item, i64 %target, &ref %ReplaySpace ~space) {
+	&try @chain.ancestor(~chain, ~chain/finalized, %target)
+	; An ordinary step keeps both set and anchor.
+	&if icmp eq i8 %item/kind, &ProgressKind::Next {
+		&try icmp eq i64 ~chain/finalized, %target
+		&try icmp ne i64 %cursor, -1
+		&try icmp eq i64 %item/active/round, &(add i64 %cursor, 1)
+		%retained = &try(success) @storage.ballots(~chain/config, ~s, %heads, %context/set, %cursor, ~space/session/ballots)
+		%ordinary = &try(success) @round.observe(~chain, %context, %cursor, %retained/votes, %retained/commits, ~space/session/work)
+		&try !%ordinary/view/unsafe
+		&ret %ordinary/view/completable
+	}
+	%jump = icmp eq i8 %item/kind, &ProgressKind::Catchup
+	%proof = &try(success) @admission.decode(~chain, %context, %item/wire, %jump, ~space/proof)
+	&try icmp eq i64 %proof/target, %target
+	%local = &try(success) @storage.ballots(~chain/config, ~s, %heads, %context/set, %proof/round, ~space/session/ballots)
+	&try @admission.covered(%local/votes, %proof/prevotes)
+	&try @admission.covered(%local/commits, %proof/precommits)
+	%combined = &try(success) @round.observe(~chain, %context, %proof/round, %local/votes, %local/commits, ~space/session/work)
+	&try !%combined/view/unsafe
+	~next = %cursor
+	; Completion is determined by the evidence that justified the jump.
+	&if %jump {
+		%verified = &try(success) @round.catchup(~chain, %context, %cursor, %item/wire, zeroinitializer, ~space/proof, ~space/session/work)
+		~next = %verified/next
+	; A commit can be delayed but cannot come from a future round.
+	} &else {
+		&try icmp eq i8 %item/kind, &ProgressKind::Commit
+		&try icmp ule i64 %proof/round, %cursor
+		&try icmp ne i64 %target, ~chain/finalized
+	}
+	; Handoff resets the cursor exactly once.
+	&if icmp ne i64 %context/set/id, %item/active/set {
+		&try icmp ne i64 %context/set/id, -1
+		&try icmp eq i64 %item/active/set, &(add i64 %context/set/id, 1)
+		&try %context/changes/data[%target]
+		~next = 1
+	}
+	&ret icmp eq i64 %item/active/round, ~next
+}
+
+; The caller supplies accepted chain history rebuilt from verified state
+; maps and a current heads snapshot. Alternate two nonoverlapping rows.
+define i1 @finality.replay(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space) {
+	~view = ~chain
+	~context = &try(success) @authority.context(~view, %history, %changes)
+	~item = &try(success) @progress.current(~chain/config, ~s, %heads, ~space/session/progress)
+	~free = ~space/alternate
+	~used = ~space/session/progress/row
+	&try @replay.identity(~view, ~context, ~item, ~space/session/scratch)
+	; Journal revisions strictly decrease even when round or anchor is unchanged.
+	&while icmp ne i64 ~item/previous/revision, 0 {
+		%previous = &try(success) @progress.previous(~s, ~item/previous, ~free)
+		%target = add i64 ~view/finalized, 0
+		~view/finalized = &try(success) @chain.find(~view, %previous/hash)
+		~context = &try(success) @authority.context(~view, %history, %changes)
+		&try @replay.identity(~view, ~context, %previous, ~space/session/scratch)
+		&try @replay.link(~view, ~s, %heads, ~context, %previous/active/round, ~item, %target, ~space)
+		~item = %previous
+		%swap = ~used
+		~used = ~free
+		~free = %swap
+	}
+	&try icmp eq i8 ~item/kind, &ProgressKind::Start
+	&try icmp eq i64 ~view/finalized, 0
+	&try icmp eq i64 ~item/active/set, 0
+	&ret icmp eq i64 ~item/active/round, 1
+}
