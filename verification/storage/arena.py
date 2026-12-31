@@ -105,6 +105,7 @@ def measure(lib, directory, family, totals, full_times, edit_times):
     cells = (Cell * CAPACITY)()
     used, parent, live, retained = SIZE(), 0, set(), []
     previous, prior = {}, bytes(32)
+    payload = 0
 
     def versions():
         """Yield genesis followed by every verified posterior in order."""
@@ -121,6 +122,15 @@ def measure(lib, directory, family, totals, full_times, edit_times):
         entries = verify.array([(k, rows.get(k, b"")) for k in keys])
         edits = (Change * len(keys))(*(Change(row, k not in rows) for row, k in zip(entries, keys)))
         retained.append(entries)
+        added = sum(len(rows[k]) for k in keys if k in rows)
+        payload += added
+        # The host retains all put buffers, including values replaced later.
+        if step:
+            totals["put_payload_bytes"] += added
+            totals["retired_payload_bytes"] += sum(len(previous[k]) for k in keys if k in previous)
+        # Genesis contributes to retention but is outside the update timings.
+        else:
+            totals["genesis_payload_bytes"] += added
         all_rows = verify.array(sorted(rows.items()))
         order = (SIZE * len(rows))()
         out = SIZE()
@@ -168,6 +178,9 @@ def measure(lib, directory, family, totals, full_times, edit_times):
         else:
             totals["genesis_cells"] += len(current)
         live, parent, previous, prior = current, out.value, rows, root
+    totals["retained_payload_bytes"] += payload
+    totals["final_payload_bytes"] += sum(map(len, previous.values()))
+    totals["peak_family_payload_bytes"] = max(totals["peak_family_payload_bytes"], payload)
     totals["retained_cells"] += used.value - 1
     totals["final_live_cells"] += len(live)
     totals["peak_used_cells"] = max(totals["peak_used_cells"], used.value)

@@ -526,3 +526,8 @@ held for history. Reuse counts references across transitions. Exclude
 borrowed value buffers, failed scratch writes, host objects and resident
 memory overhead from cell accounting. These are native in-memory sizes,
 independent of modeled packed records and measured SQLite write traffic.
+
+Report host-retained payload lengths separately for genesis, new puts,
+retirements and the final reachable maps. Count every put in full even
+if the host interns equal byte strings. The arena owns no value buffers.
+These logical payload lengths exclude allocator overhead and cell bytes.
