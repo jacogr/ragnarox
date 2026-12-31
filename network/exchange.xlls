@@ -14,7 +14,7 @@
 %NetworkTransfer = &struct {
 	channel: %Channel, stream: %Stream, phase: %NetworkPhase, limit: %FrameLimit,
 	expires: i64, size: i64, token: i64, request: [2048 x i8], requestSize: i64, revision: i64,
-	proof: [31812 x i8], proofSize: i64, follow: i64
+	extra: [31812 x i8], extraSize: i64, follow: i64, trace: [398 x i8], traceSize: i64
 }
 %NetworkBuffer = &alias [262149 x i8]
 
@@ -24,6 +24,8 @@ define i64 @network.exchange.width(i8 %kind) {
 	&if icmp eq i8 %kind, 128 { &ret 37 }
 	; State queries include both interval endpoints.
 	&if icmp eq i8 %kind, 129 { &ret 98 }
+	; An erasure root and the original owner's little-endian shard index.
+	&if icmp eq i8 %kind, 137 { &ret 34 }
 	; Tiny publications fit six judgments with three credentials each.
 	&if icmp eq i8 %kind, 145 { &ret 2048 }
 	; Bundle queries carry only the erasure root.
@@ -41,6 +43,11 @@ define private void @network.exchange.receive(&ref %NetworkTransfer ~t) {
 	; A judgment receives a bare FIN only after remote admission.
 	&if and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 145) {
 		~t/limit = zeroinitializer
+	}
+	; A complete column includes both the segment frame and outer proof.
+	&if and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 137) {
+		~t/limit/messages = 3
+		~t/limit/bytes = 294358
 	}
 	; A response starts with the smaller witness before the pair data.
 	&if and i1 %state, ~t/channel/opener {
@@ -89,26 +96,56 @@ define i1 @network.exchange.page(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~
 	~limit/bytes = 293960
 	%wire = &try(success) @frame.write(129, false, %pairs, ~limit, @slice.from(&addr(~buffer[0]), 262149))
 	~limit/maximum = 31808
-	&try @channel.stage(~t/channel, %proof, ~limit, @slice.from(&addr(~t/proof[0]), 31812))
+	&try @channel.stage(~t/channel, %proof, ~limit, @slice.from(&addr(~t/extra[0]), 31812))
 	~t/follow = %wire/len
+	~t/phase = &NetworkPhase::Send
+	&ret true
+}
+
+; Stage all three column frames before the first byte can be sent.
+define i1 @network.exchange.column(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer,
+		%Bytes %bundle, %Bytes %segments, %Bytes %trace) {
+	&try !~t/channel/opener
+	&try icmp eq i8 ~t/channel/kind, 137
+	&try icmp ne i64 %bundle/len, 0
+	~limit: %FrameLimit
+	~limit/messages = 3
+	~limit/bytes = 294358
+	~limit/maximum = 394
+	%last = &try(success) @frame.write(137, false, %trace, ~limit, @slice.from(&addr(~t/trace[0]), 398))
+	~limit/maximum = 31808
+	%middle = &try(success) @frame.write(137, false, %segments, ~limit, @slice.from(&addr(~t/extra[0]), 31812))
+	~limit/maximum = 262144
+	&try @channel.stage(~t/channel, %bundle, ~limit, @slice.from(&addr(~buffer[0]), 262149))
+	~t/extraSize = %middle/len
+	~t/traceSize = %last/len
 	~t/phase = &NetworkPhase::Send
 	&ret true
 }
 
 ; Preserve the entire completed receive buffer until the clean peer FIN.
 define private i1 @network.exchange.input(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, &ref %Endpoint ~ep) {
-	%proof = and i1 ~t/channel/opener, &(icmp eq i64 ~t/stream/replies, 2)
+	%extra = and i1 ~t/channel/opener, &(icmp eq i64 ~t/stream/replies, 2)
+	%column = and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 137)
+	%trace = and i1 %column, &(icmp eq i64 ~t/stream/replies, 1)
 	~dst = @slice.from(&addr(~buffer[0]), 262144)
-	; Keep partial proof bytes disjoint from the subsequent pairs.
-	&if %proof { ~dst = @slice.from(&addr(~t/proof[0]), 31808) }
+	; A final justification cannot overwrite the bundle or segment data.
+	&if %trace { ~dst = @slice.from(&addr(~t/trace[0]), 394) }
+	; The middle column frame shares storage with the state witness.
+	&if %extra { ~dst = @slice.from(&addr(~t/extra[0]), 31808) }
 	%step = &try(success) @channel.receive(~ep, ~t/channel, ~t/limit, ~dst)
 	; A partial frame remains private to this exchange.
 	&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
 	; Charge and retain the accepted body length through completion.
 	&if icmp eq i8 %step, &ChannelStep::Size {
-		; Retain the witness length separately across the second prefix.
-		&if %proof {
-			~t/proofSize = ~t/channel/input/size
+		; Preserve each separate extent until the peer has finished.
+		&if %trace {
+			~t/traceSize = ~t/channel/input/size
+			&ret true
+		}
+		; Both the state proof and column segments occupy the extra buffer.
+		&if %extra {
+			~t/extraSize = ~t/channel/input/size
 			&ret true
 		}
 		~t/size = ~t/channel/input/size
@@ -118,8 +155,11 @@ define private i1 @network.exchange.input(&ref %NetworkTransfer ~t, &ref %Networ
 	; A complete message alone does not permit delivery.
 	&if icmp eq i8 %step, &ChannelStep::Message {
 		&try @stream.message(~t/stream, %request, 0)
-		; Only a complete witness unlocks the larger frame.
-		&if %proof { ~t/limit/maximum = 262144 }
+		; The first column frame unlocks the segments, then the trace.
+		&if %column {
+			~t/limit/maximum = select i1 %extra, i64 394, i64 31808
+		; A complete state witness unlocks the larger pair frame.
+		} &else &if %extra { ~t/limit/maximum = 262144 }
 		&ret true
 	}
 	&try icmp eq i8 %step, &ChannelStep::Fin
@@ -134,13 +174,27 @@ define i1 @network.exchange.poll(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~
 	; Handle every accepted byte once, even under send backpressure.
 	&if icmp eq i8 ~t/phase, &NetworkPhase::Send {
 		~wire = @slice.from<&const i8>(&addr(~buffer[0]), 262149)
-		; A pending second frame means the proof is still being sent.
-		&if icmp ne i64 ~t/follow, 0 { ~wire = @slice.from<&const i8>(&addr(~t/proof[0]), 31812) }
+		%column = and i1 &(xor i1 ~t/channel/opener, true), &(icmp eq i8 ~t/channel/kind, 137)
+		; Each remaining message retains its own offset across backpressure.
+		&if %column {
+			; The second message is mandatory even when no segments are exported.
+			&if icmp eq i64 ~t/stream/replies, 2 { ~wire = @slice.from<&const i8>(&addr(~t/extra[0]), 31812) }
+			; The tagged proof is the last message before FIN.
+			&if icmp eq i64 ~t/stream/replies, 1 { ~wire = @slice.from<&const i8>(&addr(~t/trace[0]), 398) }
+		}
+		; State replies begin with the witness before the pair frame.
+		&if icmp ne i64 ~t/follow, 0 { ~wire = @slice.from<&const i8>(&addr(~t/extra[0]), 31812) }
 		%step = &try(success) @channel.send(~ep, ~t/channel, ~wire)
 		; Retain the unaccepted suffix on this handle.
 		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
 		&try icmp eq i8 %step, &ChannelStep::Message
 		&try @stream.message(~t/stream, ~t/channel/opener, 0)
+		; Move to the next complete column frame without issuing a second write.
+		&if and i1 %column, &(icmp ne i64 ~t/stream/replies, 0) {
+			~t/channel/length = select i1 &(icmp eq i64 ~t/stream/replies, 2), i64 ~t/extraSize, i64 ~t/traceSize
+			~t/channel/offset = 0
+			&ret true
+		}
 		; Send the pair frame on its own turn, including its empty prefix.
 		&if icmp ne i64 ~t/follow, 0 {
 			~t/channel/length = ~t/follow

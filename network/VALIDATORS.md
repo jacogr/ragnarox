@@ -202,6 +202,19 @@ describes the separate checks for execution and custody.
 
 ## CE 137 distribution
 
+Derive both roles with `@ce137.target` from the admitted assignment,
+assurer roster and original signer roster. Use `@network.session.audit`
+with kind 137. For the zero-export branch, `@ce137.distribute` rebuilds
+the distribution from the checked package and bundle. Stage all three
+frames with `@network.session.column`, including the empty middle frame.
+
+After FIN, call `@ce137.attach` with the exact request, retained parent
+and a monotonic custody clock. Before signing or releasing an assurance,
+call `@ce137.reopen` with that same origin. A committed absence returns
+false and allows retrieval. Only true authorizes using the returned view.
+On any error, withhold the assurance. The view borrows the storage scratch
+and must be consumed before it is reused.
+
 The authenticated assurer sends the shared request and finishes.
 Select an authorized guarantor and historical distribution separately.
 The reply has exactly [three messages](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L523-L555)

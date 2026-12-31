@@ -1,0 +1,72 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Match the original signing rotation separately from the assurers who
+; hold the distribution. No transaction or owner pointer crosses a poll.
+&import <lib:slice> { %Bytes, %Slice }
+&import <rx-types:config> { %Config }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-assurance:column> { %CustodyTarget, @column.target }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, @custody.holds }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:custody> { %CustodyChange, %CustodySpace, @storage.custody, @storage.custody.load, &CustodyAction::Attach }
+&import <rx-network:validator> { @network.validator }
+&import <rx-network:shard> { @shard.request.read }
+&import <rx-network:shardcolumn> { %ColumnReply, %ColumnTrace, @ce137.read, @ce137.reply }
+&import <rx-network:retrieval> { @network.guarantor }
+&import <rx-erasure:field> { %ErasureField }
+&import <rx-work:distribution> { %DistributionSpace, @distribution.build }
+
+; Both peers derive the same target from a verified posterior assignment.
+define ?%CustodyTarget @ce137.target(%Config %cfg, &const %Assignment ~prior, i64 %core,
+		%Slice(%ValidatorKey) %active, %Slice(%ValidatorKey) %signers, %Bytes %owner, %Bytes %server, %Slice(i8) %scratch) {
+	; The selected guarantor must have signed this specific assignment.
+	&if !@network.guarantor(%cfg, ~prior, %signers, %server) { &ret(none) }
+	%index = &try @network.validator(%cfg, %active, %owner)
+	&ret &try @column.target(%cfg, ~prior, %core, %active, %index, %owner, %scratch)
+}
+
+; Rebuild the distribution for a package with no exported segments.
+; The returned column borrows the caller's erasure and proof storage.
+define ?%ColumnReply @ce137.distribute(&const %CustodyTarget ~target, %Bytes %owner,
+		%Bytes %request, %Bytes %package, %Bytes %bundle, &const %ErasureField ~field,
+		&ref %DistributionSpace ~space, %Slice(i8) %proof) {
+	; Reject the wrong requester or an incomplete package before encoding.
+	&if icmp ne i64 ~target/spec/segments, 0 { &ret(none) }
+	; Check the unpadded length before distribution.
+	&if icmp ne i64 ~target/spec/length, %bundle/len { &ret(none) }
+	; Bind both request fields to the historical owner.
+	&if !@shard.request.read(~target, %owner, %request) { &ret(none) }
+	~dist = &try @distribution.build(~target/cfg, ~field, ~target/validators/len, %package, %bundle, zeroinitializer, ~space)
+	&ret &try @ce137.reply(~target, %owner, %request, ~dist, zeroinitializer, %proof)
+}
+
+; Attach only a fully received column to its authenticated origin.
+define i1 @ce137.attach(&const %Store ~db, &const %CustodyTarget ~target,
+		%Bytes %origin, %Bytes %request, %ColumnReply %reply, &const %CustodyClock ~clock,
+		&ref %ColumnTrace ~trace, &ref %CustodySpace ~space) {
+	&try icmp ult i64 ~target/validator, ~target/validators/len
+	%owner = ~target/validators/data[~target/validator]/ed/bytes
+	&try @shard.request.read(~target, %owner, %request)
+	~change: %CustodyChange = zeroinitializer
+	~change/action = &CustodyAction::Attach
+	~change/origin = %origin
+	~change/delivery = &try(success) @ce137.read(~target, %owner, %reply, ~trace)
+	~store = &try(success) @storage.custody(~db, ~target, ~change, ~clock, ~space)
+	&ret @custody.holds(~store, ~target, %origin, ~clock)
+}
+
+; Read back the committed proof before each signing operation. The result
+; borrows the supplied storage until its next use.
+define ?i1 @ce137.reopen(&const %Store ~db, &const %CustodyTarget ~target, %Bytes %origin,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out) {
+	~candidate: %Custody
+	%found = &try @storage.custody.load(~db, ~target, ~clock, ~space, ~candidate)
+	; Only a committed double miss can authorize a fresh fetch.
+	&if !%found { &ret false }
+	; A previous attachment for a different fork cannot authorize signing.
+	&if !@custody.holds(~candidate, ~target, %origin, ~clock) { &ret(none) }
+	~out = ~candidate
+	&ret true
+}

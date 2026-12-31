@@ -19,20 +19,21 @@
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
 &import <rx-types:item> { %WorkItem }
 &import <rx-work:bundle> { %BundleSpace }
+&import <rx-network:custody> { @ce137.target, @ce137.distribute, @ce137.attach, @ce137.reopen }
 &import <rx-network:retrieval> { @ce147.bundle }
 &import <rx-erasure:shards> { %IndexedChunk, @erasure.originals }
 &import <rx-work:recovery> { %RecoverySpace, @recovery.bundle }
-&import <rx-work:distribution> { %AuditShard, %DistributionSpace, %ShardPair, @distribution.build }
+&import <rx-work:distribution> { %AuditShard, %DistributionSpace, %ShardPair }
 &import <rx-network:validator> { @network.validator }
 &import <rx-network:shard> { %ShardTrace, @shard.request.read, @shard.request.write }
-&import <rx-network:shardcolumn> { %ColumnReply, %ColumnTrace, @ce137.reply, @ce137.read }
+&import <rx-network:shardcolumn> { %ColumnReply, %ColumnTrace }
 &import <rx-network:shardaudit> { %AuditReply, @ce138.reply, @ce138.read }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
 &import <rx-types:assurance> { %Assurance, @assurances.stage }
 &import <rx-assurance:issue> { %Assurer, %AssuranceSpace, @assurance.request, @assurance.accept }
 &import <rx-network:assurance> { @ce141.write }
 &import <rx-network:inbox> { %AssuranceInbox, %AssuranceData, @inbox.assurance, @inbox.collect }
-&import <rx-storage:custody> { %CustodyChange, %CustodySpace, @storage.custody, &CustodyAction::Read, &CustodyAction::Attach }
+&import <rx-storage:custody> { %CustodyChange, %CustodySpace, @storage.custody, &CustodyAction::Read }
 
 %Snapshot = &struct {
 	head: %AssuranceHead, active: [1023 x %ValidatorKey], assigned: [341 x %Assignment], items: [1 x %WorkDigest]
@@ -98,9 +99,8 @@ define private i1 @serve.column(&const %CustodyTarget ~t, %Bytes %peer, %Bytes %
 	~space/audit = @slice.from(&addr(~audit[0]), 2046)
 	~space/pairs = @slice.from(&addr(~pairs[0]), 1023)
 	~space/leaves = @slice.from(&addr(~leaves[0]), 1023)
-	~d = &try(success) @distribution.build(~t/cfg, ~field, ~t/validators/len, %bundle, %bundle, zeroinitializer, ~space)
 	~proof: [512 x i8]
-	%result = &try(success) @ce137.reply(~t, %peer, %request, ~d, zeroinitializer, &(@slice.from(&addr(~proof[0]), 512)))
+	%result = &try(success) @ce137.distribute(~t, %peer, %request, %bundle, %bundle, ~field, ~space, &(@slice.from(&addr(~proof[0]), 512)))
 	&try icmp eq i64 %result/segments/len, 0
 	&ret @reply(%result/bundle, %result/justification, ~w)
 }
@@ -108,15 +108,21 @@ define private i1 @serve.column(&const %CustodyTarget ~t, %Bytes %peer, %Bytes %
 %Storage = &struct { data: [4096 x i8], paths: [10 x %Bytes], obligations: [2 x %Obligation],
 	before: [256 x i8], after: [256 x i8] }
 
-; Close every operation before exposing a view into caller-owned storage.
-define private ?%Custody @restore(%Bytes %file, &const %CustodyTarget ~t, &const %CustodyChange ~change,
-		&const %CustodyClock ~clock, &ref %Storage ~buf) {
+; Each open uses caller-owned storage valid through the next decision.
+define private %CustodySpace @space(&ref %Storage ~buf) {
 	~space: %CustodySpace = zeroinitializer
 	~space/column/paths = @slice.from(&addr(~buf/paths[0]), 10)
 	~space/obligations = @slice.from(&addr(~buf/obligations[0]), 2)
 	~space/data = @slice.from(&addr(~buf/data[0]), 4096)
 	~space/before = @slice.from(&addr(~buf/before[0]), 256)
 	~space/after = @slice.from(&addr(~buf/after[0]), 256)
+	&ret ~space
+}
+
+; Close every operation before exposing a view into caller-owned storage.
+define private ?%Custody @restore(%Bytes %file, &const %CustodyTarget ~t, &const %CustodyChange ~change,
+		&const %CustodyClock ~clock, &ref %Storage ~buf) {
+	~space = @space(~buf)
 	~db = &try @sqlite.open(%file)
 	; Release the transaction before returning the recovered view.
 	&if %v = @storage.custody(~db, ~t, ~change, ~clock, ~space) {
@@ -143,13 +149,18 @@ define private ?i64 @delivery(i1 %full, i8 %action, ptr(&const %Bytes) %args, pt
 	~owner = %local
 	; The CE 137 responder and CE 138 initiator address the peer's column.
 	&if or i1 &(icmp eq i8 %action, 1), &(icmp eq i8 %action, 3) { ~owner = %peer }
-	~t = &try @target(~s, ~owner)
+	~t: %CustodyTarget
+	; CE 137 always binds the distributing party to the original guarantee.
+	&if icmp ult i8 %action, 3 {
+		~server = %peer
+		; Only the response is distributed by this node.
+		&if icmp eq i8 %action, 1 { ~server = %local }
+		~report: [512 x i8]
+		~t = &try @ce137.target(~s/head/cfg, ~s/assigned[1], 1, ~s/head/active, ~s/head/active,
+			~owner, ~server, @slice.from(&addr(~report[0]), 512))
+	; Audit shards are served by historical column owners.
+	} &else { ~t = &try @target(~s, ~owner) }
 	~w: %Writer = @writer.from(@slice.from(%out, 1024))
-	; Require the remote guarantor on both request and response.
-	&if or i1 &(icmp eq i8 %action, 0), &(icmp eq i8 %action, 2) {
-		; Only a member of this guarantee can distribute the work.
-		&if !@guarantor(~s, %remote) { &ret 0 }
-	}
 	; Both requests name the erasure root and historical owner position.
 	&if or i1 &(icmp eq i8 %action, 0), &(icmp eq i8 %action, 3) {
 		%body = &try @shard.request.write(~t, ~owner, &(@slice.from(%out, 1024)))
@@ -157,8 +168,6 @@ define private ?i64 @delivery(i1 %full, i8 %action, ptr(&const %Bytes) %args, pt
 	}
 	; Derive both reply bodies from the actual guarantor bundle.
 	&if icmp eq i8 %action, 1 {
-		; The local producer must have signed this report.
-		&if !@guarantor(~s, %me) { &ret 0 }
 		; Never emit a partial response.
 		&if !@serve.column(~t, %peer, %args[6], %args[7], ~w) { &ret 0 }
 		&ret ~w/pos
@@ -169,17 +178,18 @@ define private ?i64 @delivery(i1 %full, i8 %action, ptr(&const %Bytes) %args, pt
 	~change: %CustodyChange = zeroinitializer
 	; Commit the entire column only after FIN and proof verification.
 	&if icmp eq i8 %action, 2 {
-		; Bind the reply to its exact outstanding request.
-		&if !@shard.request.read(~t, %local, %args[6]) { &ret 0 }
 		~reply: %ColumnReply
 		~reply/bundle = %args[7]
 		~reply/segments = %args[8]
 		~reply/justification = %args[9]
 		~trace: %ColumnTrace = zeroinitializer
-		~change/delivery = &try @ce137.read(~t, %local, ~reply, ~trace)
-		~change/action = &CustodyAction::Attach
-		~change/origin = ~s/head/parent/bytes
-		%attached = &try @restore(%args[3], ~t, ~change, ~clock, ~buf)
+		~scratch = @space(~buf)
+		~db = &try @sqlite.open(%args[3])
+		%ok = @ce137.attach(~db, ~t, ~s/head/parent/bytes, %args[6], ~reply, ~clock, ~trace, ~scratch)
+		; Close even on rejection and withhold uncertain outcomes.
+		&if !@sqlite.close(~db) { &ret(none) }
+		; Reject a bad proof without admitting the response.
+		&if !%ok { &ret(none) }
 		&ret 1
 	}
 	; Reopen custody rather than serving from the original response.
@@ -212,9 +222,18 @@ define i1 @rx_issue(i1 %full, ptr(&const %Bytes) %args, ptr(i8) %out) {
 	~clock: %CustodyClock
 	~clock/last = 18
 	~buf: %Storage
-	~change: %CustodyChange = zeroinitializer
-	~change/action = &CustodyAction::Read
-	~store = &try(success) @restore(%args[3], ~t, ~change, ~clock, ~buf)
+	~scratchStore = @space(~buf)
+	~db = &try(success) @sqlite.open(%args[3])
+	~store: %Custody
+	; A missing or unreadable column cannot authorize either signing step.
+	&if %found = @ce137.reopen(~db, ~t, ~s/head/parent/bytes, ~clock, ~scratchStore, ~store) {
+		&try @sqlite.close(~db)
+		&try %found
+	; Release the database even on a failed custody read.
+	} &else {
+		%closed = @sqlite.close(~db)
+		&ret false
+	}
 	~origins: [341 x %Bytes] = zeroinitializer
 	~origins[1] = ~s/head/parent/bytes
 	~local: %Assurer
