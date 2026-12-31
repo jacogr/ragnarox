@@ -361,6 +361,16 @@ eligibility. Archive retention is indefinite, including closed fork
 records. It confers no right to serve expired exports or completed
 audit chunks. Physical pruning is deferred.
 
+Use `@storage.custody.load` when a caller must distinguish absence
+from failure. Supply fresh scratch disjoint from the output. A committed
+lookup returns false only when both C and D are missing. It persists
+the verified time even on absence. True publishes a verified view,
+including expired or closed archives. A partial pair, malformed row,
+insufficient scratch, invalid clock or uncertain transaction returns
+none. Only true updates the output. Never reuse views backed by the
+scratch after another attempt. The original `Read` still rolls back on
+absence and returns none.
+
 The C and D keys each append the same BLAKE2b-256 identity. Its
 preimage is RXC2, core count, epoch length and assignment slot (u32),
 core, validator index, original validator count and assigned shard

@@ -6,15 +6,47 @@
 &import <rx-types:config> { @config.tiny, @config.full }
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
 &import <rx-assurance:column> { %Column, %CustodyRow, %CustodyTarget, @column.legacy, @column.complete }
-&import <rx-assurance:retention> { %Obligation, %CustodyClock, @custody.holds, @custody.row, @custody.audit }
+&import <rx-assurance:retention> { %Custody, %Obligation, %CustodyClock, @custody.holds, @custody.row, @custody.audit }
 &import <rx-assurance-tests:column> { @column.case }
 &import <rx-storage:column> { %ColumnSpace, @archive.pack, @archive.unpack }
-&import <rx-storage:backend> { @store.begin, @store.finish }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
 &import <rx-storage:time> { @time.write }
 &import <rx-storage:catalog> { %Catalog, @catalog.write, @catalog.seal }
 &import <rx-storage:custody> { %CustodySpace, %CustodyChange,
-	&CustodyAction::Read, &CustodyAction::Attach, &CustodyAction::Split, &CustodyAction::Audited, @storage.custody }
+	&CustodyAction::Read, &CustodyAction::Attach, &CustodyAction::Split, &CustodyAction::Audited, @storage.custody, @storage.custody.load }
+
+declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
+
+; Make a successful SQLite commit look uncertain to the caller.
+define private i1 @custody.uncertain(ptr %db, i1 %commit) {
+	&try %commit
+	~sql: %Bytes = &s"COMMIT\00"
+	%rc = call i32 @sqlite3_exec(ptr %db, ptr ~sql/data, ptr null, ptr null, ptr null)
+	&ret false
+}
+
+; Mutate only the disposable fixture, outside the load transaction.
+define private i1 @custody.sql(&const %Store ~db, %Bytes %sql) {
+	%rc = call i32 @sqlite3_exec(ptr ~db/ctx, ptr %sql/data, ptr null, ptr null, ptr null)
+	&ret icmp eq i32 %rc, 0
+}
+
+; Each broken pair must roll back its clock and leave the sentinel intact.
+define private i1 @custody.broken(&const %Store ~db, &const %CustodyTarget ~t, &ref %CustodySpace ~space, %Bytes %sql) {
+	&try @custody.sql(~db, %sql)
+	~clock: %CustodyClock
+	~clock/last = 2419400
+	~out: %Custody = zeroinitializer
+	~out/until = 42
+	&try(none) @storage.custody.load(~db, ~t, ~clock, ~space, ~out)
+	&try icmp eq i64 ~out/until, 42
+	&try @custody.sql(~db, &s"INSERT OR REPLACE INTO rx SELECT * FROM saved\00")
+	~clock/last = 2419303
+	%present = &try(success) @storage.custody.load(~db, ~t, ~clock, ~space, ~out)
+	&try %present
+	&ret icmp eq i64 ~out/until, 2419301
+}
 
 ; Exercise the archive with independent row and proof descriptors.
 define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %CustodyTarget ~reordered,
@@ -74,6 +106,25 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~change/origin = %one
 	~change/delivery = ~col
 	~clock: %CustodyClock
+	; Old Read still rolls back on absence. Load commits absence and time.
+	~out: %Custody = zeroinitializer
+	~out/until = 42
+	~read: %CustodyChange = zeroinitializer
+	~read/action = &CustodyAction::Read
+	~clock/last = 500
+	&try(none) @storage.custody(~db, ~t, ~read, ~clock, ~storage)
+	~clock/last = 75
+	%missing = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	&try !%missing
+	&try icmp eq i64 ~out/until, 42
+	~clock/last = 74
+	&try(none) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	; A lost commit reply cannot report even a double miss.
+	~lost = ~db
+	~lost/end = @custody.uncertain
+	~clock/last = 76
+	&try(none) @storage.custody.load(~lost, ~t, ~clock, ~storage, ~out)
+	&try icmp eq i64 ~out/until, 42
 	; An incomplete first delivery cannot create a duty or advance time.
 	~clock/last = 300
 	~change/delivery/received = false
@@ -127,6 +178,11 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	&try @sqlite.close(~db)
 	~db = &try(success) @sqlite.open(%path)
 	~clock/last = 2419301
+	; Expired exports still leave a readable audit obligation.
+	%expiredFound = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	&try %expiredFound
+	&try(none) @custody.row(~out, 2, ~clock)
+	&try(success) @custody.audit(~out)
 	~expired = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try(none) @custody.row(~expired, 2, ~clock)
 	&try(success) @custody.audit(~expired)
@@ -149,6 +205,24 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	&try icmp eq i64 ~replayed/until, 2419301
 	&try(none) @custody.audit(~replayed)
 	&try(none) @custody.row(~replayed, 0, ~clock)
+	; A closed archive remains present. Failed reads never replace the view.
+	%closed = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	&try %closed
+	&try(none) @custody.audit(~out)
+	~out/until = 42
+	~short = ~storage
+	~short/data/len = 1
+	&try(none) @storage.custody.load(~db, ~t, ~clock, ~short, ~out)
+	~lost = ~db
+	~lost/end = @custody.uncertain
+	&try(none) @storage.custody.load(~lost, ~t, ~clock, ~storage, ~out)
+	&try icmp eq i64 ~out/until, 42
+	; Preserve the original pair for each independent corruption exercise.
+	&try @custody.sql(~db, &s"CREATE TEMP TABLE saved AS SELECT * FROM rx WHERE substr(k,1,1) IN (x'43',x'44')\00")
+	&try @custody.broken(~db, ~t, ~storage, &s"DELETE FROM rx WHERE substr(k,1,1)=x'43'\00")
+	&try @custody.broken(~db, ~t, ~storage, &s"DELETE FROM rx WHERE substr(k,1,1)=x'44'\00")
+	&try @custody.broken(~db, ~t, ~storage, &s"UPDATE rx SET v=x'00' WHERE substr(k,1,1)=x'43'\00")
+	&try @custody.broken(~db, ~t, ~storage, &s"UPDATE rx SET v=x'00' WHERE substr(k,1,1)=x'44'\00")
 	&ret @sqlite.close(~db)
 }
 
