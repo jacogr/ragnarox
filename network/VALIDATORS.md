@@ -254,3 +254,28 @@ and resumes from the restored map and headers. It compares the
 executed report identity with the signed guarantee. This exercise
 covers one configured branch. Peer delivery and custody require
 the separate loopback driver.
+
+## Local delivery callbacks
+
+After preparing the [report branch](#signed-report-branch), run
+`python3 -B verification/network/delivery.py`. This callback test
+uses one signed Tiny replay and six distinct SQLite files at each
+optimization level. It delivers complete messages without a transport.
+The separate loopback driver supplies authenticated peer keys, checks
+the profile, frames each body and reports both FIN events.
+
+Use one application per node. Call `imported` after the transition
+and durable restore. Slots one and two establish the local package
+and signed assignment. Use `produced` on guarantors zero and three.
+On this branch a CE 137 reply includes an empty segment frame. After
+checking the reply against its request, store the complete verified
+column with an obligation for the slot-two parent. Reopen custody
+before requesting and releasing each CE 141 statement. The configured
+slot-three author collects the five ordered rows.
+
+The simulated clock is fixed at second 18. The slot-three child
+retires the assurance inbox while keeping the parent assignment for
+CE 138. Validator five reconstructs the original package from three
+distinct parity columns served from fresh database reads. This
+fixture has no exports, resizing or authorization changes. It does
+not schedule retention expiry.
