@@ -208,12 +208,9 @@ sockaddr_in6 address(uint16_t port) {
   addr.sin6_port = htons(port);
   return addr;
 }
-int send_packet(void *user, const Byte *bytes, size_t n, const Byte *,
-                const Byte *peer, uint16_t port) {
+int send_packet(void *user, const Byte *bytes, size_t n, uint16_t port) {
   auto &ctx = *static_cast<Context *>(user);
   auto addr = address(port);
-  if (memcmp(peer, &addr.sin6_addr, 16))
-    return EINVAL;
   auto sent = sendto(ctx.node->fd, bytes, n, 0,
                      reinterpret_cast<sockaddr *>(&addr), sizeof addr);
   if (sent < 0)
@@ -224,9 +221,25 @@ int send_packet(void *user, const Byte *bytes, size_t n, const Byte *,
 int verify(void *user, const Byte *der, size_t n) {
   auto &ctx = *static_cast<Context *>(user);
   auto it = ctx.node->pins.find(Bytes(reinterpret_cast<const char *>(der), n));
-  return it != ctx.node->pins.end() &&
-         (ctx.expected.empty() || ctx.expected == it->second);
+  if (it == ctx.node->pins.end() ||
+      (!ctx.expected.empty() && ctx.expected != it->second))
+    return 0;
+  // Validate time and TLS purpose against only the exact, prevalidated
+  // self-signed leaf. Never consult ambient trust roots.
+  const Byte *pos = der;
+  bssl::UniquePtr<X509> leaf(d2i_X509(nullptr, &pos, n));
+  bssl::UniquePtr<X509_STORE> roots(X509_STORE_new());
+  bssl::UniquePtr<X509_STORE_CTX> check(X509_STORE_CTX_new());
+  const int purpose =
+      ctx.expected.empty() ? X509_PURPOSE_SSL_CLIENT : X509_PURPOSE_SSL_SERVER;
+  return leaf && pos == der + n && roots && check &&
+         X509_STORE_add_cert(roots.get(), leaf.get()) == 1 &&
+         X509_STORE_CTX_init(check.get(), roots.get(), leaf.get(), nullptr) ==
+             1 &&
+         X509_STORE_CTX_set_purpose(check.get(), purpose) == 1 &&
+         X509_verify_cert(check.get()) == 1;
 }
+
 // Assign the oldest waiting reservation once, before TLS processing. A
 // replacement in the same slot receives a different monotonically allocated ID.
 uint64_t claim_accept(void *user) {

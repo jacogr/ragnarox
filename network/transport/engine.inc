@@ -19,8 +19,6 @@
 
 #include "absl/log/globals.h"
 #include "absl/log/initialize.h"
-#include "absl/log/log.h"
-#include "openssl/pem.h"
 #include "openssl/pool.h"
 #include "openssl/ssl.h"
 #include "quiche/common/simple_buffer_allocator.h"
@@ -52,10 +50,7 @@ typedef int (*rq_verify_cb)(void *, const uint8_t *, size_t);
 typedef void (*rq_stream_cb)(void *, void *, int);
 /* The synchronous UDP callback returns zero for a complete send or a positive
  * errno. */
-/* A null local address leaves source selection to the bound socket and routing
- * table. */
-typedef int (*rq_send_cb)(void *, const uint8_t *, size_t, const uint8_t *local,
-                          const uint8_t *peer, uint16_t peer_port);
+typedef int (*rq_send_cb)(void *, const uint8_t *, size_t, uint16_t peer_port);
 // Admission belongs to one outstanding Accept, even if TLS finishes out of
 // order.
 constexpr unsigned IncomingLimit = 32;
@@ -221,34 +216,12 @@ class CryptoHelper final : public QuicCryptoServerStreamBase::Helper {
   }
 };
 
-// Canonical copied IP metadata uses the same IPv4-mapped representation as
-// caller.
-void CopyIp(const QuicIpAddress &ip, uint8_t bytes[16]) {
-  std::memset(bytes, 0, 16);
-  const std::string packed = ip.ToPackedString();
-  if (packed.size() == 4) {
-    bytes[10] = bytes[11] = 255;
-    std::memcpy(bytes + 12, packed.data(), 4);
-  } else if (packed.size() == 16) {
-    std::memcpy(bytes, packed.data(), 16);
-  }
-}
-QuicSocketAddress SocketAddress(const uint8_t bytes[16], uint16_t port,
-                                bool ipv6) {
-  QuicIpAddress ip;
-  ip.FromPackedString(reinterpret_cast<const char *>(bytes + (ipv6 ? 0 : 12)),
-                      ipv6 ? 16 : 4);
-  return QuicSocketAddress(ip, port);
-}
-
 // One monotonic owner identity per endpoint, on the shared dispatcher thread.
 thread_local uint64_t next_owner = 0;
 std::once_flag logging;
 } // namespace
 
-// All callback records are scalar or owned by this stable endpoint. Session and
-// stream destruction run before these records and before the caller's caller
-// owner.
+// Callback storage outlives every session and stream in this owner.
 struct rq_transport {
   bool server = false;
   Clock clock;
@@ -336,8 +309,8 @@ class Writer final : public QuicPacketWriter {
 public:
   explicit Writer(rq_transport *owner) : owner_(owner) {}
   WriteResult WritePacket(const char *bytes, size_t length,
-                          const QuicIpAddress &self,
-                          const QuicSocketAddress &peer, PerPacketOptions *,
+                          const QuicIpAddress &, const QuicSocketAddress &peer,
+                          PerPacketOptions *,
                           const QuicPacketWriterParams &) override {
     if (length > DatagramCapacity)
       return WriteResult(WRITE_STATUS_MSG_TOO_BIG, EMSGSIZE);
@@ -345,20 +318,13 @@ public:
       blocked_ = true;
       return WriteResult(WRITE_STATUS_BLOCKED, EAGAIN);
     }
-    uint8_t address[16], source[16];
-    CopyIp(peer.host(), address);
-    // Some sends have no concrete local IP. Wildcard listeners use it when
-    // available.
-    const bool have_source = self.IsInitialized() &&
-                             self != QuicIpAddress::Any4() &&
-                             self != QuicIpAddress::Any6();
-    if (have_source)
-      CopyIp(self, source);
+    if (peer.host() != QuicIpAddress::Loopback6())
+      return WriteResult(WRITE_STATUS_ERROR, EINVAL);
     ++attempts_; // Hard errors also consume bounded work on shared and
                  // time-wait writers.
-    const int error = owner_->send(
-        owner_->user, reinterpret_cast<const uint8_t *>(bytes), length,
-        have_source ? source : nullptr, address, peer.port());
+    const int error =
+        owner_->send(owner_->user, reinterpret_cast<const uint8_t *>(bytes),
+                     length, peer.port());
     if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) {
       blocked_ = true;
       return WriteResult(WRITE_STATUS_BLOCKED, error);
@@ -829,10 +795,9 @@ void rq_transport::Process() {
   if (client && client->connection()->connected() && !writer->IsWriteBlocked())
     client->connection()->OnCanWrite();
   alarms->Process();
-  const std::vector<Session *> snapshot(sessions.begin(), sessions.end());
-  for (auto *session : snapshot) {
-    if (!sessions.count(session))
-      continue;
+  // Advance before closing since retirement may remove the current session.
+  for (auto it = sessions.begin(); it != sessions.end();) {
+    auto *session = *it++;
     if (session->close_pending && session->connection()->connected())
       session->connection()->CloseConnection(
           QUIC_NO_ERROR, "local close",
@@ -888,9 +853,7 @@ make_engine(bool server, uint16_t port, const std::string &cert,
   owner->generations.resize(owner->peer_capacity, 0);
   owner->peer_closing.resize(owner->peer_capacity, false);
   owner->alpns = names;
-  uint8_t loopback[16]{};
-  loopback[15] = 1;
-  owner->local = SocketAddress(loopback, port, true);
+  owner->local = QuicSocketAddress(QuicIpAddress::Loopback6(), port);
   constexpr unsigned window = 262144, connection_window = 8 * window;
   owner->config.SetInitialStreamFlowControlWindowToSend(window);
   owner->config.SetInitialMaxStreamDataBytesIncomingBidirectionalToSend(window);
@@ -959,15 +922,14 @@ make_engine(bool server, uint16_t port, const std::string &cert,
 }
 // Create a client session and generation; let the public TLS stream start the
 // handshake.
-int rq_connect_address(rq_transport *owner, const uint8_t *address,
-                       uint16_t port) try {
-  if (!owner || !address || !port || owner->server || owner->client ||
+int rq_connect(rq_transport *owner, uint16_t port) {
+  if (!owner || !port || owner->server || owner->client ||
       owner->next_generation == UINT64_MAX)
     return 0;
   owner->status = 0;
   uint8_t id[8];
   QuicRandom::GetInstance()->RandBytes(id, sizeof(id));
-  const auto remote = SocketAddress(address, port, true);
+  const auto remote = QuicSocketAddress(QuicIpAddress::Loopback6(), port);
   auto connection = std::make_unique<QuicConnection>(
       QuicConnectionId(reinterpret_cast<const char *>(id), sizeof(id)),
       owner->local, remote, owner->client_helper.get(), owner->alarms,
@@ -976,8 +938,7 @@ int rq_connect_address(rq_transport *owner, const uint8_t *address,
       owner->cid_generator);
   // Start IPv6 on the minimum path size. QUICHE can probe for larger
   // packets once the path supports them.
-  if (remote.host().Normalized().IsIPv6())
-    connection->SetMaxPacketLength(Ipv6InitialPacketCapacity);
+  connection->SetMaxPacketLength(Ipv6InitialPacketCapacity);
   // Give each outgoing link its own eight-byte routing ID on the shared socket.
   QuicRandom::GetInstance()->RandBytes(id, sizeof(id));
   connection->set_client_connection_id(
@@ -990,52 +951,22 @@ int rq_connect_address(rq_transport *owner, const uint8_t *address,
   owner->generations[0] = ++owner->next_generation;
   owner->client->Start();
   return 1;
-} catch (const std::exception &error) {
-  ABSL_LOG(ERROR) << "rq_connect_address failed: " << error.what();
-  return 0;
 }
-// Dial the profile family loopback endpoint through the common address path.
-int rq_connect(rq_transport *owner, uint16_t port) {
-  if (!owner)
-    return 0;
-  uint8_t address[16]{};
-  address[15] = 1;
-  return rq_connect_address(owner, address, port);
-}
-// Dispatch one borrowed datagram synchronously with the receiving endpoint's
-// concrete IP.
-static void ProcessDatagram(rq_transport *owner, const uint8_t *bytes,
-                            size_t length, const QuicSocketAddress &local,
-                            const QuicSocketAddress &remote) {
+
+// Exactly one borrowed datagram from the caller's loopback socket.
+void rq_packet_in(rq_transport *owner, const uint8_t *bytes, size_t length,
+                  uint16_t port) {
+  if (!length || length > DatagramCapacity || !port)
+    return;
+  const QuicSocketAddress remote(QuicIpAddress::Loopback6(), port);
   const QuicReceivedPacket packet(reinterpret_cast<const char *>(bytes), length,
                                   owner->clock.Now(), false);
   if (owner->dispatcher)
-    owner->dispatcher->ProcessPacket(local, remote, packet);
+    owner->dispatcher->ProcessPacket(owner->local, remote, packet);
   else if (owner->client && owner->client->connection()->connected())
-    owner->client->connection()->ProcessUdpPacket(local, remote, packet);
+    owner->client->connection()->ProcessUdpPacket(owner->local, remote, packet);
 }
 
-// Fixed bind addresses need no per-packet interface metadata.
-int rq_packet_in_address(rq_transport *owner, const uint8_t *bytes,
-                         size_t length, const uint8_t *source,
-                         uint16_t port) try {
-  if (!owner || !bytes || !source || !length || length > DatagramCapacity)
-    return -1;
-  const auto remote = SocketAddress(source, port, true);
-  ProcessDatagram(owner, bytes, length, owner->local, remote);
-  return 0;
-} catch (const std::exception &error) {
-  ABSL_LOG(ERROR) << "rq_packet_in_address failed: " << error.what();
-  return -1;
-}
-int rq_packet_in(rq_transport *owner, const uint8_t *bytes, size_t length,
-                 uint16_t port) {
-  if (!owner)
-    return -1;
-  uint8_t address[16]{};
-  address[15] = 1;
-  return rq_packet_in_address(owner, bytes, length, address, port);
-}
 int rq_peer_at(rq_transport *owner, unsigned slot, rq_peer_ref *result) {
   if (!owner || !result || slot >= owner->peer_capacity ||
       !owner->peers[slot] || owner->peer_closing[slot] ||
@@ -1052,7 +983,7 @@ int rq_close_peer(rq_transport *owner, const rq_peer_ref *peer) {
   session->RequestClose();
   return 1;
 }
-int64_t rq_stream_read(void *pointer, uint8_t *bytes, size_t length) try {
+int64_t rq_stream_read(void *pointer, uint8_t *bytes, size_t length) {
   auto *handle = static_cast<Handle *>(pointer);
   if (!handle)
     return -1;
@@ -1066,13 +997,9 @@ int64_t rq_stream_read(void *pointer, uint8_t *bytes, size_t length) try {
                  (handle->stream && handle->stream->Reader()->IsClosed())
              ? 0
              : -2;
-} catch (const std::exception &error) {
-  ABSL_LOG(ERROR) << "rq_stream_read failed: " << error.what();
-  return -1;
 }
 // Accept at most one bounded chunk while QUICHE has send-buffer capacity.
-int64_t rq_stream_write(void *pointer, const uint8_t *bytes,
-                        size_t length) try {
+int64_t rq_stream_write(void *pointer, const uint8_t *bytes, size_t length) {
   auto *handle = static_cast<Handle *>(pointer);
   if (!handle || !handle->stream || handle->write_done)
     return -1;
@@ -1083,9 +1010,6 @@ int64_t rq_stream_write(void *pointer, const uint8_t *bytes,
       absl::string_view(reinterpret_cast<const char *>(bytes), accepted), false,
       nullptr);
   return static_cast<int64_t>(accepted);
-} catch (const std::exception &error) {
-  ABSL_LOG(ERROR) << "rq_stream_write failed: " << error.what();
-  return -1;
 }
 bool rq_stream_fin(void *pointer) {
   auto *handle = static_cast<Handle *>(pointer);
