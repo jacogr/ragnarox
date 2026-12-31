@@ -10,10 +10,11 @@
 &import <rx-node:genesis> { %Start }
 &import <rx-node:rosters> { @rosters.start, @node.now }
 &import <rx-finality:vote> { @finality.decode }
-&import <rx-network:session> { &NetworkDecision::Defer, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-network:session> { &NetworkDecision::Defer, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-node:report> { %Delivery }
 &import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
 &import <rx-node:produce> { @fixture.check }
-&import <rx-node:localchain> { %Branch, @branch.direct, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
+&import <rx-node:localchain> { %Branch, @branch.issue, @branch.statement, @branch.direct, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
 &import <rx-node:loopback> { %Loopback, @loopback.start, @loopback.step, @loopback.stop }
 &import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
 &import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
@@ -32,13 +33,13 @@
 &import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <time.h> { @time }
 &import <rx-network:manager> { %Manager, @manager.step }
-&import <rx-network:evidence> { %EvidenceSession, @evidence.step, @evidence.ack }
+&import <rx-network:evidence> { %EvidenceSession, @evidence.generation, @evidence.ticket, @evidence.pending, @evidence.accepted, @evidence.send, @evidence.step, @evidence.ack }
 
 ; RXL1 carries two disjoint loopback port sets and the exact six public
 ; identity records produced by verification/network/identities.py.
 
 %Driver = &struct {
-	bundle: %Bytes, auditing: i1,
+	bundle: %Bytes, auditing: i1, journal: i1,
 	evidence: %EvidenceSession, delayed: [6 x i64], targets: [6 x [32 x i8]], retries: [6 x i64], due: [6 x i64],
 	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
 	grid: %Loopback
@@ -85,8 +86,10 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 	; An explicit fixture may supply signed extrinsics, never headers or verdicts.
 	&if !@reader.empty(~r) {
 		%profile = &try(success) @reader.take(~r, 4)
-		~net/auditing = @str.equal(%profile, &s"RXA1")
+		~net/journal = @str.equal(%profile, &s"RXJ1")
+		~net/auditing = or i1 ~net/journal, &(@str.equal(%profile, &s"RXA1"))
 		~net/branch/online = ~net/auditing
+		~net/branch/journal = ~net/journal
 		&try or i1 ~net/auditing, &(@str.equal(%profile, &s"RXP1"))
 		%g = &try(success) @reader.le16(~r)
 		&try icmp ne i16 %g, 0
@@ -263,6 +266,20 @@ define private void @node.request(&ref %Driver ~net, i64 %now) {
 
 ; Transfer complete transport events into caller-owned storage.
 define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
+	; CE 145 requests are authenticated one-way publications.
+	&if and i1 ~net/journal, &(icmp eq i8 %e/kind, 145) {
+		%jam = &try(success) @driver.seconds(~net/epoch)
+		~accepted: i1 = false
+		; A response confirms receipt without providing a new signed statement.
+		&if %e/response {
+			~accepted = @node.receipt(~net, %e)
+		; Verify the incoming publication against local history.
+		} &else {
+			~accepted = &try(success) @branch.statement(~net/branch, ~net/grid/chain, %jam, %e/peer, %e/kind, %e/body)
+		}
+		%ack = select i1 ~accepted, i8 &NetworkDecision::Accept, i8 &NetworkDecision::Reject
+		&ret @network.session.ack(~net/grid/session, %e/token, %ack)
+	}
 	; Dispatch direct retrieval separately from block synchronization.
 	&if icmp eq i8 %e/kind, 147 { &ret @node.bundle(~net, %e) }
 	; CE 128 replies carry complete admitted signed blocks.
@@ -349,6 +366,15 @@ define private i1 @node.ingest(&ref %Driver ~net, i64 %seconds) {
 	&ret @trail.committed(~net/walk, ~net/grid/chain)
 }
 
+; Defer proof application while the imported report tip awaits audit selection.
+define private i1 @driver.pending(&const %Driver ~net) {
+	&try ~net/journal
+	&try icmp ugt i64 ~net/grid/chain/count, 1
+	%tip = sub i64 ~net/grid/chain/count, 1
+	&try icmp ne i64 ~net/branch/best, %tip
+	&ret icmp ne i64 ~net/branch/reports[&(sub i64 %tip, 1)]/wire/len, 0
+}
+
 ; Drive at most one signed transition and one peer event per pass.
 define ?i64 @driver.step(&ref %Driver ~net) {
 	; The listener-only case never signs or updates the archive.
@@ -417,6 +443,10 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 			; Never process a proof against an incomplete suffix.
 			&if ~net/walk/active {
 				~decision = &NetworkDecision::Defer
+			; A proof for the release can arrive before the signed audit evidence.
+			; Leave the token on the bounded transport lane until selection.
+			} &else &if @driver.pending(~net) {
+				~decision = &NetworkDecision::Defer
 			; Refresh the immutable view only after a verified advancing proof.
 			} &else &if @vote.jump(~net/branch/live, ~net/grid/chain, %local/body) {
 				~decision = &NetworkDecision::Accept
@@ -424,7 +454,17 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 				&if !@branch.heads(~net/branch) { &ret(none) }
 				; Rebuild announcements against the new finalized anchor.
 				&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+			; An authenticated packet can commit ballots before the decision is eligible.
+			} &else {
+				; Even a refused jump can have advanced the catalog.
+				&if !@branch.heads(~net/branch) { &ret(none) }
 			}
+		; Initial duty packets travel only on the separate evidence profile.
+		} &else &if and i1 ~net/journal, &(icmp eq i8 %local/kind, 240) {
+			%jam = &try @driver.seconds(~net/epoch)
+			%accepted = &try @branch.statement(~net/branch, ~net/grid/chain, %jam, %local/peer, %local/kind, %local/body)
+			; Delivery succeeds only after durable admission or a verified duplicate.
+			&if %accepted { ~decision = &NetworkDecision::Accept }
 		; Deferred ballots remain owned by the evidence session.
 		} &else &if icmp ne i8 ~decision, &NetworkDecision::Defer {
 			; Unknown kinds and ballots without an admitted target fail closed.
@@ -495,7 +535,19 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 	; Keep pumping both transports until the post-import evidence pass ends.
 	&if icmp ne i64 ~net/drain, 0 { &ret 0 }
 	; Keep the pending-only profile free of retrieval work.
-	&if ~net/auditing { @node.request(~net, %now) }
+	&if ~net/auditing {
+		@node.request(~net, %now)
+	}
+	; Keep the direct retrieval control separate from signed observation.
+	&if ~net/journal {
+		; A recovery-only process cannot authorize local audit signatures.
+		&cfg(define != "node_recovery_only") {
+			; A failed local publication ends the writer session.
+			&if !@branch.issue(~net/branch, ~net/grid/chain, %seconds) { &ret(none) }
+		}
+		; Retry deliveries only from the committed log.
+		&if !@node.relay(~net, %now) { &ret(none) }
+	}
 	; Finish the staged suffix before issuing local votes against its prefix.
 	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {
 		%old = add i64 ~net/grid/chain/finalized, 0
@@ -511,4 +563,112 @@ define ?i64 @driver.step(&ref %Driver ~net) {
 	}
 	%next = call i64 @llvm.umin.i64(i64 %event/deadline, i64 %local/deadline)
 	&ret sub i64 %next, %now
+}
+
+
+; A receipt suppresses retransmission only on this connection.
+define private i1 @node.receipt(&ref %Driver ~net, %NetworkEvent %e) {
+	&try icmp eq i64 %e/body/len, 0
+	%connection = @network.session.generation(~net/grid/session, %e/peer)
+	&try icmp ne i64 %connection, 0
+	~k: i64 = 0
+	; Match the authenticated connection and full retained publication.
+	&while icmp ult i64 ~k, 6 {
+		; Only a configured peer can acknowledge a publication.
+		&if @str.equal(~net/grid/keys[~k], %e/peer) {
+			~i: i64 = 0
+			; The same report can appear on more than one branch.
+			&while icmp ult i64 &(add i64 ~i, 1), ~net/grid/chain/count {
+				%vote = ~net/branch/reports[~i]/evidence/ownVote
+				; Skip empty logs and incomplete local work.
+				&if icmp ult i64 %vote, ~net/branch/reports[~i]/evidence/log/tail/count {
+					%body = ~net/branch/reports[~i]/evidence/log/events[%vote]/body
+					; A receipt never becomes an audit statement.
+					&if and i1 &(icmp eq i64 ~net/branch/reports[~i]/delivery[~k]/remote, %connection), &(@str.equal(%body, %e/request)) {
+						~net/branch/reports[~i]/delivery[~k]/acknowledged = true
+						&ret true
+					}
+				}
+				~i = add i64 ~i, 1
+			}
+		}
+		~k = add i64 ~k, 1
+	}
+	&ret false
+}
+
+; Match the announcement ticket before the next ballot can reuse its lane.
+define private i1 @node.claim(&ref %EvidenceSession ~s, %Bytes %peer, &ref %Delivery ~q, %Bytes %body, i64 %now) {
+	%generation = @evidence.generation(~s, %peer)
+	; Wait until both ends reconcile the authenticated parent.
+	&if icmp eq i64 %generation, 0 { &ret true }
+	; A fresh connection may be a restarted owner missing prior evidence.
+	&if icmp ne i64 ~q/local, %generation {
+		~q/local = %generation
+		~q/ticket = 0
+		~q/confirmed = false
+	}
+	; Never preempt an in-flight vote or proof.
+	&if or i1 ~q/confirmed, &(@evidence.pending(~s, %peer)) { &ret true }
+	; A failed or rejected send can be retried after the peer imports.
+	&if icmp ne i64 ~q/ticket, 0 {
+		~q/confirmed = @evidence.accepted(~s, %peer, ~q/ticket)
+		~q/ticket = 0
+		~q/retry = add i64 %now, 500
+		&ret true
+	}
+	; Bound retries independently for each peer.
+	&if icmp ult i64 %now, ~q/retry { &ret true }
+	; Bind the exact outgoing ticket before returning to the pump.
+	&if @evidence.send(~s, %peer, 240, %body) {
+		~q/ticket = @evidence.ticket(~s, %peer)
+		&try icmp ne i64 ~q/ticket, 0
+	}
+	&ret true
+}
+
+; Retransmit completed local statements from stable authenticated storage.
+define private i1 @node.relay(&ref %Driver ~net, i64 %now) {
+	~i: i64 = 0
+	; Skip genesis and unreleased assignments.
+	&while icmp ult i64 &(add i64 ~i, 1), ~net/grid/chain/count {
+		; Only the explicit release has statements.
+		&if icmp ne i64 ~net/branch/reports[~i]/wire/len, 0 {
+			%duty = ~net/branch/reports[~i]/evidence/ownDuty
+			%vote = ~net/branch/reports[~i]/evidence/ownVote
+			%n = ~net/branch/reports[~i]/evidence/log/tail/count
+			~k: i64 = 0
+			; Each peer has an independent delivery cursor.
+			&while icmp ult i64 ~k, 6 {
+				; Local statements are already durable.
+				&if icmp ne i8 &(trunc i64 ~k to i8), ~net/branch/position {
+					%peer = ~net/grid/keys[~k]
+					; Missing duties have no transferable packet.
+					&if icmp ult i64 %duty, %n {
+						%packet = ~net/branch/reports[~i]/evidence/log/events[%duty]/body
+						&try @node.claim(~net/evidence, %peer, ~net/branch/reports[~i]/delivery[~k], %packet, %now)
+					}
+					; Resend after reconnect or an unconfirmed attempt.
+					&if icmp ult i64 %vote, %n {
+						%remote = @network.session.generation(~net/grid/session, %peer)
+						%fresh = icmp ne i64 %remote, ~net/branch/reports[~i]/delivery[~k]/remote
+						%retry = and i1 &(xor i1 ~net/branch/reports[~i]/delivery[~k]/acknowledged, true), &(icmp uge i64 %now, ~net/branch/reports[~i]/delivery[~k]/next)
+						; Only this authenticated connection can acknowledge the request.
+						&if and i1 &(icmp ne i64 %remote, 0), &(or i1 %fresh, %retry) {
+							%body = ~net/branch/reports[~i]/evidence/log/events[%vote]/body
+							; A busy lane does not consume an attempt.
+							&if @network.session.audit(~net/grid/session, %peer, 145, %body) {
+								~net/branch/reports[~i]/delivery[~k]/remote = %remote
+								~net/branch/reports[~i]/delivery[~k]/acknowledged = false
+								~net/branch/reports[~i]/delivery[~k]/next = add i64 %now, 500
+							}
+						}
+					}
+				}
+				~k = add i64 ~k, 1
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
 }

@@ -4,6 +4,14 @@
 &import <rx-node:report> { %Retained, @retained.open }
 &import <rx-node:execution> { %Execution, @execution.direct }
 &import <rx-chain:history> { @chain.ancestor }
+&import <rx-node:localduty> { %Duty, @duty.issue, @duty.judge }
+&import <rx-node:statements> { @statements.restore, @statements.open, @statements.admit }
+&import <rx-node:auditlog> { %AuditRow }
+&import <lib:writer> { @writer.from, @writer.le64 }
+&import <unistd.h> { @write }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-node:auditlog> { %AuditTail, @auditlog.tail }
+&import <rx-storage:backend> { @store.begin, @store.finish }
 &import <lib:slice> { %Bytes, @slice.from, @slice.sub }
 &import <lib:reader> { @reader.from }
 &import <lib:memory/arena> { %Arena, @arena.destroy }
@@ -33,7 +41,7 @@
 ; Retain the exact admitted public Tiny records in stable, process-owned storage.
 
 %Branch = &struct {
-	live: %Live, online: i1, reports: [64 x %Retained], execution: %Execution,
+	live: %Live, online: i1, journal: i1, traced: i64, reports: [64 x %Retained], execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
 	records: [65 x [65536 x i8]], wires: [65 x %Bytes], observations: [64 x %ChainAudit],
 	slots: [64 x [2 x %Candidate]], validators: [6 x %ValidatorKey],
@@ -47,6 +55,30 @@ define i1 @branch.heads(&ref %Branch ~b) {
 	~b/read/best = @slice.from(&addr(~b/bestBuf[0]), 4096)
 	~b/read/finalized = @slice.from(&addr(~b/finalBuf[0]), 4096)
 	~b/heads = &try(success) @storage.heads(@config.tiny(), ~b/db, ~b/read)
+	; Expose the head transition sequence only in the verification image.
+	&cfg(define = "node_audit_trace") {
+		; The fixed three-block fixture starts tracing at release import.
+		&if and i1 &(icmp ne i64 ~b/traced, ~b/heads/revision), &(icmp eq i64 ~b/live/chain/count, 4) {
+			%target = &try(success) @chain.target(~b/live/chain, 3)
+			~end: %AuditTail
+			&try @store.begin(~b/db, false)
+			%ok = @auditlog.tail(~b/db, %target/hash, ~end)
+			&try @store.finish(~b/db, %ok)
+			&try %ok
+			%now = &try(success) @node.now()
+			~buf: [152 x i8]
+			~w = @writer.from(@slice.from(&addr(~buf[0]), 152))
+			&try @writer.le64(~w, %now)
+			&try @writer.le64(~w, ~b/heads/revision)
+			&try @writer.le64(~w, ~end/count)
+			&try @bytes.write.fixed(~w, 32, ~b/heads/best/hash)
+			&try @bytes.write.fixed(~w, 32, ~b/heads/finalized/hash)
+			&try @bytes.write.fixed(~w, 32, %target/hash)
+			&try @bytes.write.fixed(~w, 32, %target/root)
+			&try icmp eq i64 &(@write(2, &addr(~buf[0]), 152)), 152
+			~b/traced = ~b/heads/revision
+		}
+	}
 	&ret true
 }
 
@@ -89,6 +121,10 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &co
 	~b/observations[%i]/view = @observations.start(~audit, zeroinitializer, zeroinitializer)
 	~b/observations[%i]/local/header = @slice.from<&const i8>(&addr(~b/observations[%i]/view/block/hash[0]), 32)
 	~b/observations[%i]/local/validator = zext i8 ~b/position to i64
+	; Only a digest matched to the actual accumulation can trigger disregard.
+	&if icmp ne i64 ~b/reports[%i]/wire/len, 0 {
+		~b/observations[%i]/local/accumulated/has[~b/reports[%i]/core] = true
+	}
 	&ret true
 }
 
@@ -164,6 +200,7 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain, &const %Sn
 	~b/live/snapshot/audits = @slice.from(&addr(~b/observations[0]), %index)
 	; Select once after replay has checked every stored entry.
 	&if ~b/replaying { &ret true }
+	&try @branch.read.audit(~b, &(sub i64 %i, 1), %seconds)
 	&ret @branch.select(~b, ~chain, %seconds)
 }
 
@@ -277,6 +314,33 @@ define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 		&try %ok
 	}
 	~b/replaying = false
+	~at: i64 = 0
+	; Recover signed evidence before evaluating any durable finality decision.
+	&while icmp ult i64 &(add i64 ~at, 1), ~chain/count {
+		&try @branch.read.audit(~b, ~at, %seconds)
+		~at = add i64 ~at, 1
+	}
+	~at = 0
+	; A completed judgment must be journaled on at least one matching fork.
+	&while icmp ult i64 &(add i64 ~at, 1), ~chain/count {
+		; Only a retained release owns a signing scope.
+		&if and i1 ~b/journal, &(icmp ne i64 ~b/reports[~at]/wire/len, 0) {
+			~released: i1 = false
+			~other: i64 = 0
+			; The signed report bytes are independent of block and roster position.
+			&while icmp ult i64 &(add i64 ~other, 1), ~chain/count {
+				; Each matching local row was already verified against its reservation.
+				&if and i1 &(icmp ne i64 ~b/reports[~other]/evidence/ownVote, -1), &(@str.equal(~b/reports[~at]/wire, ~b/reports[~other]/wire)) {
+					~released = true
+					&break
+				}
+				~other = add i64 ~other, 1
+			}
+			&try @statements.restore(~b/reports[~at]/evidence, ~b/observations[~at]/view, ~b/db, ~b/heads/revision,
+				&(zext i8 ~b/position to i64), ~b/reports[~at]/core, ~released)
+		}
+		~at = add i64 ~at, 1
+	}
 	&try @vote.restore(~b/live, ~chain)
 	; A later imported sibling can have a lower slot than the previous entry.
 	~i: i64 = 0
@@ -300,4 +364,94 @@ define i1 @branch.direct(&ref %Branch ~b, &const %Chain ~chain, i64 %i, %Bytes %
 	~snapshot = &try(success) @branch.parent(~b, ~chain, %lookup)
 	&ret @execution.direct(~b/reports[%i], ~b/observations[%i]/view/block, ~snapshot, %request, %body,
 		~b/production/validation, ~b/execution)
+}
+
+; Reconstruct observations from the stable, fully authenticated prefix.
+define private i1 @branch.read.audit(&ref %Branch ~b, i64 %i, i64 %seconds) {
+	; Older pending-only fixtures never import local audit decisions.
+	&if !~b/journal { &ret true }
+	; Empty blocks have no journal.
+	&if icmp eq i64 ~b/reports[%i]/wire/len, 0 { &ret true }
+	&try @branch.heads(~b)
+	&try @statements.open(~b/reports[%i]/evidence, ~b/observations[%i]/view, ~b/db, ~b/heads/revision,
+		&(zext i8 ~b/position to i64), ~b/reports[%i]/core, ~b/reports[%i]/support, %seconds)
+	~b/observations[%i]/local/now = %seconds
+	&ret true
+}
+
+; Commit local duties separately from a later successful direct evaluation.
+define i1 @branch.issue(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
+	~i: i64 = 0
+	; Issue at most one new statement during a turn.
+	&while icmp ult i64 &(add i64 ~i, 1), ~chain/count {
+		; Only the single admitted release can create work.
+		&if icmp ne i64 ~b/reports[~i]/wire/len, 0 {
+			~d: %Duty
+			~d/index = zext i8 ~b/position to i64
+			~d/core = ~b/reports[~i]/core
+			~d/support = ~b/reports[~i]/support
+			~d/seconds = %seconds
+			~d/revision = ~b/heads/revision
+			; The initial draw is independent of evidence retrieval.
+			&if !~b/reports[~i]/attempted {
+				&try @branch.read.audit(~b, ~i, %seconds)
+				~d/revision = ~b/heads/revision
+				~b/reports[~i]/attempted = true
+				; A completed, journaled signature requires no callback.
+				&if icmp eq i64 ~b/reports[~i]/evidence/ownDuty, -1 {
+					&try @duty.issue(~b/reports[~i]/evidence, ~b/observations[~i]/view, ~b/db, ~d)
+					&try @branch.read.audit(~b, ~i, %seconds)
+				}
+				&ret true
+			}
+			; Only a complete duty and a successful evaluation can authorize a vote.
+			&if and i1 ~b/reports[~i]/valid, &(xor i1 ~b/reports[~i]/judged, true) {
+				~b/reports[~i]/judged = true
+				; A pending duty has no authority to judge.
+				&if icmp eq i64 ~b/reports[~i]/evidence/ownDuty, -1 { &ret true }
+				; A completed judgment cannot be signed again.
+				&if icmp ne i64 ~b/reports[~i]/evidence/ownVote, -1 { &ret true }
+				&try @duty.judge(~b/reports[~i]/evidence, ~b/observations[~i]/view, ~b/db, ~d, ~b/reports[~i]/result)
+				&try @branch.read.audit(~b, ~i, %seconds)
+				&ret @branch.select(~b, ~chain, %seconds)
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Admit a signed announcement or judgment using only locally matched history.
+define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, %Bytes %peer, i8 %kind, %Bytes %body) {
+	~i: i64 = 0
+	; Consider every admitted non-genesis block.
+	&while icmp ult i64 &(add i64 ~i, 1), ~chain/count {
+		; Only the matched release has an authenticated report.
+		&if icmp ne i64 ~b/reports[~i]/wire/len, 0 {
+			~row: %AuditRow
+			~row/revision = add i64 ~b/heads/revision, 1
+			~row/seconds = %seconds
+			~row/peer = %peer
+			~row/kind = %kind
+			~row/body = %body
+			%ok = &try @statements.admit(~b/reports[~i]/evidence, ~b/observations[~i]/view, ~b/db, ~b/heads/revision,
+				~b/reports[~i]/core, ~b/reports[~i]/support, ~row, null)
+			; A positive result includes verified duplicates.
+			&if %ok {
+				%old = add i64 ~b/heads/revision, 0
+				; Read the revision before testing for a new event.
+				&if !@branch.heads(~b) { &ret(none) }
+				; Skip replay on idempotent redelivery.
+				&if icmp ne i64 %old, ~b/heads/revision {
+					; Rebuild the observation view from durable bytes.
+					&if !@branch.read.audit(~b, ~i, %seconds) { &ret(none) }
+					; Apply strict selection before the next vote.
+					&if !@branch.select(~b, ~chain, %seconds) { &ret(none) }
+				}
+				&ret true
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
 }
