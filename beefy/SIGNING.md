@@ -21,7 +21,10 @@ An authenticated local cursor determines which block is next.
    or copies it. No transaction stays open across external I/O.
 2. Defer revision-changing writes during the bounded callback. Use
    `@gate.enqueue` for buffered deliveries and apply backpressure on
-   either item or byte capacity. Do not start a parallel signer.
+   either item or byte capacity. A zeroed gate alone has zero capacity.
+   Assign caller-owned `gate.items` and `gate.data` before enqueueing
+   and keep both buffers live through drain. Do not start a parallel
+   signer.
 3. Call `@beefy.record` on the same stream with the token and current
    monotonic time. A wrong token leaves the actual window open. The
    matching callback closes it even on failure. Use an empty response
@@ -36,6 +39,16 @@ An authenticated local cursor determines which block is next.
    signature under that block's posterior roster. It can recover the
    same completion at a later revision. Consume or copy the output
    before reusing the chain, snapshot, validator or row buffers.
+
+For local publication, call `@beefy.release` in `rx-beefy:release`
+after draining, with fresh heads and a disjoint 290-byte destination.
+It performs the same readback, derives the roster commitment from that
+replay and rechecks the heads revision after verifying the staged
+[individual packet](EVIDENCE.md). Only success writes the destination.
+The readback result now also borrows its validator descriptors and
+their backing snapshot bytes. Keep them immutable through use.
+Repeated release returns the same evidence without another provider
+call. A new block with the same message still needs its own reservation.
 
 ## Recovery and local binding
 

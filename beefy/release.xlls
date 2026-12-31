@@ -1,0 +1,45 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local issuance always passes through a fresh completed reservation read.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:heads> { @storage.heads, @heads.match }
+&import <rx-chain:history> { %Chain, @chain.target }
+&import <rx-storage:backend> { %Store }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-beefy:signing> { %BeefyInput, %BeefySigner, %BeefySigningSpace, @beefy.read }
+&import <rx-beefy:aggregate> { %GroupContext }
+&import <rx-beefy:evidence> { %BeefyEvidence, @beefy.publish }
+
+; Take the target, message, position, signature and roster from one replay.
+; Recheck the stored association even when two blocks share a message.
+define i1 @beefy.release(&const %Chain ~chain, &const %Store ~s, %BeefyInput %input,
+		&const %BeefySigner ~local, &ref %BeefySigningSpace ~space, %Slice(i8) %dst, &ref %Bytes ~wire) {
+	&try icmp uge i64 %dst/len, 290
+	%signed = &try(success) @beefy.read(~chain, ~s, %input, ~local, ~space)
+	%genesis = &try(success) @chain.target(~chain, 0)
+	~ctx: %GroupContext = zeroinitializer
+	~ctx/config = ~chain/config
+	~ctx/genesis = %genesis/hash
+	~block: %BeefyPosterior
+	~block/target = %signed/target
+	~block/validators = %signed/validators
+	~block/message = %signed/message
+	&try icmp ult i64 %signed/position, 1023
+	~slot: i16 = trunc i64 %signed/position to i16
+	~item: %BeefyEvidence = zeroinitializer
+	~item/positions = @slice.from<&const i16>(&addr(~slot), 1)
+	~item/signature = %signed/signature
+	; A concurrent writer may advance the journal during packet verification.
+	~packet: [290 x i8]
+	~verified: %Bytes
+	&try @beefy.publish(~ctx, ~block, ~item, zeroinitializer, @slice.from(&addr(~packet[0]), 290), ~verified)
+	%live = &try(success) @storage.heads(~chain/config, ~s, ~space/imports/journal/session/progress/heads)
+	&try @heads.match(%live, %input/heads)
+	~w = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 290, ~verified)
+	~wire = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret true
+}
