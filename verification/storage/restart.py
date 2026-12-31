@@ -97,13 +97,13 @@ def descends(history, child, ancestor):
     return True
 
 
-def inspect(rows, level="3", require_votes=False):
+def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS):
     """Verify all accepted versions and produce a portable commitment summary."""
     catalog = sealed(rows[b"M"])
     require(len(catalog) == 173 and catalog[:52] == b"RXM1" + PROFILE, "Tiny catalog")
     count, revision, observed = struct.unpack_from("<QQQ", catalog, 52)
     require(0 < count <= len(rows) and count + observed <= revision and catalog[172] < 2, "counters")
-    require(catalog[76:108] == GENESIS, "trusted genesis")
+    require(catalog[76:108] == expected_genesis, "trusted genesis")
     best, final = catalog[108:140].hex(), catalog[140:172].hex()
     clock = sealed(rows[b"T"])
     require(len(clock) == 8, "custody clock")
@@ -125,7 +125,7 @@ def inspect(rows, level="3", require_votes=False):
         parent = header[:32].hex()
         # The public Tiny anchor authenticates the initial validator roster.
         if i == 0:
-            require(target == GENESIS and header[32:64] == root and slot == 0, "anchor")
+            require(target == expected_genesis and header[32:64] == root and slot == 0, "anchor")
             prefix = b"RXN1"
             positions = [j for j in range(6) if digest(prefix + bytes([j]) + raw) == rows[b"RXN1"]]
             require(len(positions) == 1, "node identity")
@@ -144,7 +144,7 @@ def inspect(rows, level="3", require_votes=False):
     # Reject orphaned or extra immutable records even when all referenced rows exist.
     for tag, size in ((b"I", 9), (b"B", 33), (b"H", 33)):
         require(sum(len(k) == size and k.startswith(tag) for k in rows) == count, "archive coverage")
-    safety = audit(rows, headers, wires, GENESIS, position, roster, revision, final, level, require_votes)
+    safety = audit(rows, headers, wires, expected_genesis, position, roster, revision, final, level, require_votes)
     return dict(position=position, revision=revision, observed=observed, clock=int.from_bytes(clock, "little"),
                 best=best, finalized=final, history=history, safety=safety)
 

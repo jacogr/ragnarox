@@ -194,3 +194,49 @@ With slot 12 finalized, the manager must still wait until slot 13 for
 the one-slot grace period. A stale epoch-zero target must fail. This
 checks the manager's announcement obligation offline. It does not
 exercise finality voting, live stream reconciliation or peer discovery.
+
+## Live public Tiny epoch change
+
+Use the same prepared checkout as the offline test, including the public
+Tiny signing archive. This separate image accepts only the epoch test
+genesis. It starts at slot 11, accepts empty bodies through slot 12 and
+never authorizes a later slot. The active electorate remains unchanged.
+The fixture exercises a pending roster permutation within the same six
+public identities. Run it within the second epoch. The manager refuses a
+late bootstrap into a different epoch without its finalized snapshot.
+
+```sh
+set -e
+for level in 0 3; do
+  tools/native-xllc build node/main.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid --emit=obj -o build/node-public-tiny.o
+  bash network/transport/build.sh node public-tiny
+  cp build/ragnarox build/grid$level
+  tools/native-xllc build node/main.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_epoch_pause --emit=obj -o build/node-public-tiny.o
+  bash network/transport/build.sh node public-tiny
+  cp build/ragnarox build/pause$level
+  python3 -B verification/node/epochgrid.py build/grid$level build/eg$level --level $level
+  python3 -B verification/node/epochgrid.py build/grid$level build/pg$level --level $level --paused build/pause$level
+done
+```
+
+The six owners select and finalize through their normal signed votes.
+The optional pause suppresses voting after selection of slot 12. All
+six stop after grace, reopen on the standard epoch image and then vote.
+Both runs stop and reopen once more after finality. Only the local clock,
+process lifetimes and initial public configuration come from the harness.
+
+The driver compares its replayed finality target with the durable head
+before reading one snapshot. Both listener policies must validate before
+either is installed. The manager requires slot-12 finality and at least
+slot 13. Only the standard listener opens UP 0 streams. Eighteen directed
+greetings cover the initial grid, and the changed grid adds eight. On
+restart after finality all 26 are required under the restored policy.
+
+Each session has a separate stderr trace of little-endian u64 pairs.
+A first word of 0 or 1 identifies the policy epoch of an authenticated
+greeting and the second gives the peer identity. Tags 3 and 4 count
+prevote and precommit signer calls with the message length. A slot of
+13 through 23 records activation and its durable revision. The offline
+check compares the activation with the signed finality journal, matches
+every local vote reservation to its exact target and rejects repeated
+signing after finality. These records observe application events only.

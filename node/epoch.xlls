@@ -1,0 +1,63 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One signed epoch change for the isolated public Tiny fixture.
+&import <unistd.h> { @write }
+&import <lib:slice> { %Bytes }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { @chain.target }
+&import <rx-node:localchain> { %Branch, @branch.parent, @branch.heads }
+&import <rx-node:loopback> { %Loopback }
+&import <rx-node:rosters> { %RosterView, @rosters.read }
+&import <rx-network:manager> { %Manager, @manager.transition }
+
+; Record authenticated UP 0 greetings by stable public identity.
+define i1 @epoch.greeting(&const %Loopback ~grid, %Bytes %peer) {
+	~i: i64 = 0
+	; No other public keys are configured in this fixture.
+	&while icmp ult i64 ~i, 6 {
+		; Distinguish the old and new policy in the same process session.
+		&if @str.equal(~grid/keys[~i], %peer) {
+			~event: [2 x i64]
+			~event[0] = zext i32 ~grid/session/manager/epoch to i64
+			~event[1] = ~i
+			&ret icmp eq i64 &(@write(2, &addr(~event[0]), 16)), 16
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; The only eligible transition in this profile is a finalized slot twelve.
+define i1 @epoch.update(&ref %Loopback ~grid, &ref %Manager ~local, &ref %Branch ~branch, i64 %seconds, i64 %now) {
+	&try icmp eq i32 ~grid/session/manager/epoch, ~local/epoch
+	; An applied epoch is immutable in this bounded run.
+	&if icmp eq i32 ~local/epoch, 1 { &ret true }
+	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
+	; One slot of grace is mandatory even after immediate finality.
+	&if icmp ult i32 %slot, 13 { &ret true }
+	%index = add i64 ~grid/chain/finalized, 0
+	; Selection alone cannot authorize an update.
+	&if icmp ne i32 ~grid/chain/entries/data[%index]/slot, 12 { &ret true }
+	%target = &try(success) @chain.target(~grid/chain, %index)
+	&try @branch.heads(~branch)
+	&try ~branch/heads/eligible
+	&try @str.equal(%target/hash, ~branch/heads/finalized/hash)
+	&try @str.equal(%target/root, ~branch/heads/finalized/root)
+	&try @str.equal(%target/header, ~branch/heads/finalized/header)
+	~snapshot = &try(success) @branch.parent(~branch, ~grid/chain, %index)
+	~view: %RosterView
+	~standard = ~grid/session/manager
+	~evidence = ~local
+	; Both copies must validate the same pinned snapshot before publication.
+	&try @rosters.read(~view, ~snapshot/block, ~grid/keys, ~grid/ports, 0)
+	&try @manager.transition(~standard, ~view/sets, ~grid/chain, 1, %slot, %index, %now)
+	&try @rosters.read(~view, ~snapshot/block, ~grid/keys, ~grid/ports, 6)
+	&try @manager.transition(~evidence, ~view/sets, ~grid/chain, 1, %slot, %index, %now)
+	~grid/session/manager = ~standard
+	~local = ~evidence
+	~event: [2 x i64]
+	~event[0] = zext i32 %slot to i64
+	~event[1] = ~branch/heads/revision
+	&ret icmp eq i64 &(@write(2, &addr(~event[0]), 16)), 16
+}

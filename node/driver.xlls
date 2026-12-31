@@ -49,6 +49,10 @@
 }
 ; Keep the shared driver type without reserving traversal buffers in ordinary images.
 &cfg(define != "node_state_probe") { %StateProbe = &alias i8 }
+; The bounded second-epoch experiment uses a distinct pinned genesis.
+&cfg(define = "node_epoch_grid") {
+	&import <rx-node:epoch> { @epoch.update, @epoch.greeting }
+}
 
 ; RXL1 carries two disjoint loopback port sets and the exact six public
 ; identity records produced by verification/network/identities.py.
@@ -114,6 +118,8 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 	~r = @reader.from(%clock)
 	~net/epoch = &try(success) @reader.le64(~r)
 	&try icmp sgt i64 ~net/epoch, 0
+	; The epoch experiment accepts a clock alone and always authors empty bodies.
+	&cfg(define = "node_epoch_grid") { &try @reader.empty(~r) }
 	; An explicit fixture may supply signed extrinsics, never headers or verdicts.
 	&if !@reader.empty(~r) {
 		%profile = &try(success) @reader.take(~r, 4)
@@ -153,6 +159,11 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 	&try @branch.restore(~net/branch, ~net/grid/chain, %seconds)
 	&try @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65))
 	&try @rosters.start(~net/evidence/manager, ~start, ~net/grid/keys, ~net/grid/ports, 6)
+	; Recover the selected grid before pumping either endpoint after restart.
+	&cfg(define = "node_epoch_grid") {
+		%now = &try(success) @node.now()
+		&try @epoch.update(~net/grid, ~net/evidence/manager, ~net/branch, %seconds, %now)
+	}
 	; Reserve every inbound slot before either socket has been pumped.
 	&try @node.reserve.links(~net/grid/session/manager, ~net/grid/standard)
 	&ret @node.reserve.links(~net/evidence/manager, ~net/grid/local)
@@ -485,6 +496,8 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 			%tag = select i1 ~net/walk/active, i64 2, i64 1
 			&try @stall.note(~net, %tag, %e/peer, %tips/anchor/hash)
 		}
+		; Only successfully decoded peer greetings contribute to the test trace.
+		&cfg(define = "node_epoch_grid") { &try @epoch.greeting(~net/grid, %e/peer) }
 		@node.hint(~net, %tips/anchor/hash, %e/peer)
 		~r = @reader.from(%tips/entries)
 		; Hints are exact hash-slot pairs.
@@ -565,6 +578,12 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 	&try @link.control(~net/grid/standard, &NetOp::Pump, 0, 0)
 	&try @link.control(~net/grid/local, &NetOp::Pump, 0, 0)
 	%now = &try @node.now()
+	; Apply both policies together before consuming any event this turn.
+	&cfg(define = "node_epoch_grid") {
+		%elapsed = &try @driver.seconds(~net/epoch)
+		; Stop on inconsistent durable evidence before processing a peer.
+		&if !@epoch.update(~net/grid, ~net/evidence/manager, ~net/branch, %elapsed, %now) { &ret(none) }
+	}
 	%local = &try @evidence.step(~net/evidence, ~net/grid/local, %now, 30)
 	; Each evidence step either delivers one peer token or scans the entire
 	; round. A bounded pass lets deferred proofs run before new local votes.
@@ -772,6 +791,14 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 		}
 		; Retry deliveries only from the committed log.
 		&if !@node.relay(~net, %now) { &ret(none) }
+	}
+	; Restrict the pre-vote outage to the pinned epoch experiment.
+	&cfg(define = "node_epoch_grid") {
+		; An opt-in outage stops before any boundary ballot is reserved.
+		&cfg(define = "node_epoch_pause") {
+			; Continue serving peers after persisting the selected slot-twelve head.
+			&if icmp eq i32 ~net/grid/chain/entries/data[~net/branch/best]/slot, 12 { &ret 1 }
+		}
 	}
 	; Finish the staged suffix before issuing local votes against its prefix.
 	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {

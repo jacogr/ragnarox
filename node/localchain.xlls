@@ -85,7 +85,7 @@ define i1 @branch.heads(&ref %Branch ~b) {
 }
 
 ; Read the complete selected parent before signing or validating another block.
-define private ?%Snapshot @branch.parent(&ref %Branch ~b, &const %Chain ~chain, i64 %index) {
+define ?%Snapshot @branch.parent(&ref %Branch ~b, &const %Chain ~chain, i64 %index) {
 	%target = &try @chain.target(~chain, %index)
 	~s: %SnapshotSpace
 	~s/raw = @slice.from(&addr(~b/parent[0]), 65536)
@@ -97,10 +97,18 @@ define private ?%Snapshot @branch.parent(&ref %Branch ~b, &const %Chain ~chain, 
 	&ret &try @storage.snapshot(~chain/config, ~b/db, %target/hash, %target/root, 24, ~s)
 }
 
-; Limit the first public harness to the initial fallback epoch and track newly available reports independently.
+; Only the isolated empty-body fixture can import the first slot of epoch one.
+define private i1 @branch.supported(i32 %slot) {
+	; The epoch fixture stops before its pending keys can become active.
+	&cfg(define = "node_epoch_grid") { &ret icmp ule i32 %slot, 12 }
+	; Other profiles retain their original initial-epoch limit.
+	&cfg(define != "node_epoch_grid") { &ret icmp ult i32 %slot, 12 }
+}
+
+; The prior and posterior active roster is fixed through this fixture's last block.
 define private i1 @branch.audit(&ref %Branch ~b, &const %Snapshot ~snapshot, &const %StoredBlock ~block,
 		i64 %i, &ref %Arena ~arena) {
-	&try icmp ult i32 ~block/slot/value, 12
+	&try @branch.supported(~block/slot/value)
 	~input: %Derivation
 	&try @node.inputs(~snapshot, ~b/production/validation, ~input)
 	%cfg = @config.tiny()
@@ -268,8 +276,8 @@ define i1 @branch.start(&ref %Branch ~b, &const %Store ~db, i8 %index, &const %C
 ; Offer the local key once for each elapsed fallback slot.
 define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
-	; Stay in the initial epoch for public Tiny.
-	&if icmp uge i32 %slot, 12 { &ret true }
+	; Never reserve a slot beyond the selected fixture.
+	&if !@branch.supported(%slot) { &ret true }
 	; The pending-only report case ends with the assurance release.
 	&if and i1 &(icmp ne i64 ~b/production/guarantee/len, 0), &(icmp ugt i32 %slot, 3) { &ret true }
 	; A completed or skipped slot never triggers a second signing attempt.
@@ -302,8 +310,17 @@ define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i6
 	&if icmp uge i64 ~chain/count, 65 { &ret false }
 	; A bad candidate ends this walk. Local failures after admission stop the owner.
 	&if ~block = @node.validate(~parent, %wire, %slot, ~b/production/validation, ~arena, ~phase) {
-		; Only the first fallback epoch has a fixed validator assignment.
-		&if icmp uge i32 ~block/slot/value, 12 { &ret false }
+		; Enforce the same bound on remote import and replay.
+		&if !@branch.supported(~block/slot/value) { &ret false }
+		; Only seven canonical empty counts are allowed after the header.
+		&cfg(define = "node_epoch_grid") {
+			%length = ~block/target/header/len
+			; Never admit a longer body, even if its first counts are empty.
+			&if icmp ne i64 %wire/len, &(add i64 %length, 7) { &ret false }
+			%body = &try @slice.sub(%wire, %length, 7)
+			; Require all seven counts to be zero.
+			&if !@str.equal(%body, &s"\00\00\00\00\00\00\00") { &ret false }
+		}
 		; The custody panel binds a single immutable assignment before accepting its release.
 		&if ~b/columns/enabled {
 			; The signed three-slot scenario has exactly one block per slot.
