@@ -19,22 +19,27 @@ def replay(slots, reconnect=2, times=(7, 8, 9, 10)):
 
 
 class PressureFinality(unittest.TestCase):
+    # Repeated observations are valid, and a direct child may skip slot 1.
     def test_equal_slots_and_progress(self):
         old, new = replay([0, 0, 2, 2])
         self.assertEqual((old["slot"], new["slot"]), (0, 2))
 
+    # Returning to genesis violates finality even on a single ancestry path.
     def test_rollback_on_same_path(self):
         with self.assertRaisesRegex(AssertionError, "finality rollback"):
             replay([0, 2, 0, 2])
 
+    # A fresh connection must retain the last observed finalized slot or advance.
     def test_rollback_at_reconnect(self):
         with self.assertRaisesRegex(AssertionError, "finality rollback"):
             replay([0, 0, 2, 2], reconnect=0)
 
+    # Check ordering even before the socket queues stabilize.
     def test_rollback_outside_stable_window(self):
         with self.assertRaisesRegex(AssertionError, "finality rollback"):
             replay([2, 0, 0, 2], times=(1, 3, 7, 10))
 
+    # An earlier advance cannot establish progress during sustained pressure.
     def test_progress_only_before_pressure(self):
         with self.assertRaises(AssertionError):
             replay([0, 2, 2, 2], times=(1, 3, 7, 10))
