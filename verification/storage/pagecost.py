@@ -22,9 +22,9 @@ from payload import sweep, traces, verify
 PATH_BYTES = 249 * 64
 
 
-def bridge(out, level):
+def bridge(out, level, source=HERE / "pagecost.xlls"):
     """Bind the two opaque handles and their matched batch operations."""
-    lib = verify.build_library(out, HERE / "pagecost.xlls", [], level=level)
+    lib = verify.build_library(out, source, [], level=level)
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_index_size.restype = lib.rx_view_size.restype = size
     lib.rx_view_open.argtypes = [ptr, ptr, ptr, ptr, size, ptr]

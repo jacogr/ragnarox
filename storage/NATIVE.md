@@ -460,3 +460,21 @@ process clock brackets the two wall clock reads and the native bridge
 call. It includes user and system time charged to the calling process.
 It excludes host preparation, result verification, fixture generation
 and time blocked waiting for durability. Report wall latency separately.
+
+## Range proof comparison
+
+Run `python3 -B verification/storage/ranges.py DIRECTORY --level 3`
+on the Tiny and Full signed capture directories and repeat with level 0.
+The probe samples the anchor, middle and last versions per family. It
+requests inclusive windows of 1, 8 and 32 entries at the start, middle
+and tail, clipping to the available map. Each request allows the entire
+interval. The native CE 129 producer uses the pinned flat map. Its
+consumer verifies the reply against the same target. Independently
+check every encoded key and value and compare the proof to both grouped
+boundary paths with their common prefix emitted once. The path oracle
+also checks each complete node against the reference heap.
+
+The two timers cover different work. One measures grouped endpoint
+paths including the repeated start and end for a singleton. The other
+measures the flat producer plus verifier, including value encoding and
+commitment checks. Neither includes opening the view or network I/O.
