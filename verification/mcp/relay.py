@@ -60,6 +60,7 @@ def verify(source):
             for closed in ((0,), (1,), (0, 1)):
                 def close_standard(fds=closed):
                     """Close only the child descriptors after pipe setup."""
+                    # Preserve the other pipe in each single-descriptor case.
                     for fd in fds:
                         os.close(fd)
 
