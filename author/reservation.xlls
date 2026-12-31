@@ -1,0 +1,70 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Bind the exact canonical signing request to the selected storage revision.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:header> { @header.unsigned.write }
+&import <rx-author:assembly> { %Assembly, %SealRequest, @author.sealed }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-storage:reservation> { %Reservation }
+&import <rx-storage:proposal> { %ProposalIntent, %ProposalSpace, @storage.proposal, @storage.proposal.complete }
+
+; The digest borrows the retained request. Rebuild the unsigned header from
+; the assembly to reject a swapped request, key, slot or parent.
+define private ?%ProposalIntent @intent(%Heads %expected, %Assembly %a, &const %SealRequest ~request) {
+	; A preserved finalized anchor need not itself be eligible for authoring.
+	&if !%expected/eligible { &ret(none) }
+	; Require the selected header identity and its posterior state together.
+	&if !@str.equal(%expected/best/hash, %a/header/parent/bytes) { &ret(none) }
+	; The parent field of a header alone cannot authenticate its state.
+	&if !@str.equal(%expected/best/root, %a/header/state/bytes) { &ret(none) }
+	; A reservation always uses the public key at the signed author position.
+	&if icmp uge i64 %a/header/author, %a/active/len { &ret(none) }
+	; Never let substituted signer metadata open a second reservation.
+	&if !@str.equal(%a/signer/key, %a/active/data[%a/header/author]/bander/bytes) { &ret(none) }
+	~header = %a/header
+	~header/vrf = ~request/header/vrf
+	~bytes: [87040 x i8]
+	~scratch: [87040 x i8]
+	~w = @writer.from(@slice.from(&addr(~bytes[0]), 87040))
+	; Fail before reserving any slot if the message cannot be reconstructed.
+	&if !@header.unsigned.write(~w, %a/cfg, ~header, @slice.from(&addr(~scratch[0]), 87040)) { &ret(none) }
+	%message = @slice.from<&const i8>(&addr(~bytes[0]), ~w/pos)
+	; The signer must receive these exact bytes.
+	&if !@str.equal(%message, ~request/message) { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(%message, ~digest)
+	~out: %ProposalIntent
+	~out/signer = %a/signer/key
+	~out/slot = ~header/slot
+	~out/digest = @slice.from<&const i8>(&addr(~request/digest[0]), 32)
+	; Check all digest bytes independently of provider metadata.
+	&if !@str.equal(~out/digest, @slice.from<&const i8>(&addr(~digest[0]), 32)) { &ret(none) }
+	&ret ~out
+}
+
+; Only Acquired authorizes exactly one external signing invocation.
+; Pending, refusal, replay and any error never authorize another call.
+define ?%Reservation @author.reserve(&const %Store ~store, %Heads %expected, %Assembly %a,
+		&const %SealRequest ~request, &ref %ProposalSpace ~space) {
+	%intent = &try @intent(%expected, %a, ~request)
+	&ret &try @storage.proposal(%a/cfg, ~store, %expected, %intent, ~space)
+}
+
+; Pass the exact block accepted by ordinary signed import in a private
+; snapshot. Recheck the seal and bytes before recording the proposal.
+define ?%Bytes @author.complete(&const %Store ~store, %Heads %expected, %Assembly %a,
+		&const %SealRequest ~request, %Bytes %seal, %Bytes %accepted, &ref %ProposalSpace ~space,
+		&ref [87040 x i8] ~temp, %Slice(i8) %dst) {
+	%intent = &try @intent(%expected, %a, ~request)
+	%wire = &try @author.sealed(%a, ~request, %seal, ~temp, %dst)
+	; Bind completion to the accepted transition, including the entire body.
+	&if !@str.equal(%accepted, %wire) { &ret(none) }
+	; A stale selection or uncertain completion cannot release the bytes.
+	&if !@storage.proposal.complete(%a/cfg, ~store, %expected, %intent, %wire, ~space) { &ret(none) }
+	&ret %wire
+}

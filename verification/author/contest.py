@@ -74,6 +74,10 @@ def exercise(fn, engine, n, epoch, keys, ed, ring, tickets):
     for i in range(1, epoch + 1, cap):
         slot += 1
         step(engine, slot, authors[slot], tickets[i:i + cap])
+    initial = b"".join(output + wire[:1] for output, wire, _ in tickets[1:])
+    # Require the entire first contest before displacing its worst ticket.
+    if not engine.state[key(4)].endswith(initial):
+        raise ValueError("contest did not fill")
     slot += 1
     step(engine, slot, authors[slot], tickets[:1])
     winners = [output + wire[:1] for output, wire, _ in tickets[:-1]]

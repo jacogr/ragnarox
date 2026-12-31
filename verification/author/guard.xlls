@@ -1,0 +1,82 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify one step of signing with an independently reopened SQLite connection.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.le64 }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:proposal> { %ProposalSpace }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Pending, &ReservationStatus::Complete }
+&import <rx-author:assembly> { %Assembly, %SealRequest }
+&import <rx-author:reservation> { @author.reserve, @author.complete }
+
+; Return one byte for acquired or pending, exact signed bytes for a completed
+; request and zero bytes for every refusal, stale view or backend error.
+define private ?i64 @guard.run(&const %Store ~s, %Assembly %a, &const %SealRequest ~request,
+		i64 %phase, %Bytes %seal, %Bytes %accepted, i64 %revision, ptr(i8) %dst) {
+	~links: [4 x [87500 x i8]]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~links[0][0]), 87500)
+	~read/finalized = @slice.from(&addr(~links[1][0]), 87500)
+	%expected = &try @storage.heads(%a/cfg, ~s, ~read)
+	; The selected revision was pinned before requesting the first VRF proof.
+	&if icmp ne i64 %expected/revision, %revision { &ret(none) }
+	~row: [131249 x i8]
+	~space: %ProposalSpace
+	~space/heads/best = @slice.from(&addr(~links[2][0]), 87500)
+	~space/heads/finalized = @slice.from(&addr(~links[3][0]), 87500)
+	~space/row = @slice.from(&addr(~row[0]), 131249)
+	; A changed digest must fail before acquiring the real slot.
+	&if icmp eq i64 %phase, 7 {
+		~changed: %SealRequest = ~request
+		~changed/digest[0] = xor i8 ~changed/digest[0], 1
+		; Even a pending or refused response would mean the guard delegated.
+		&if %unexpected = @author.reserve(~s, %expected, %a, ~changed, ~space) { &ret 1 }
+		&ret 0
+	}
+	; Protect the signer call with a committed reservation.
+	&if icmp eq i64 %phase, 5 {
+		%r = &try @author.reserve(~s, %expected, %a, ~request, ~space)
+		; Only this response allows a new signature.
+		&if icmp eq i8 %r/status, &ReservationStatus::Acquired {
+			%dst[0] = 1
+			&ret 1
+		}
+		; An outstanding call remains unavailable across reopen.
+		&if icmp eq i8 %r/status, &ReservationStatus::Pending {
+			%dst[0] = 2
+			&ret 1
+		}
+		; Return cached bytes only after a completed reservation.
+		&if icmp ne i8 %r/status, &ReservationStatus::Complete { &ret(none) }
+		~w = @writer.from(@slice.from(%dst, 131072))
+		; Never truncate a recovered proposal.
+		&if !@bytes.write.fixed(~w, %r/signed/len, %r/signed) { &ret(none) }
+		&ret ~w/pos
+	}
+	~temp: [87040 x i8]
+	%wire = &try @author.complete(~s, %expected, %a, ~request, %seal, %accepted, ~space, ~temp, @slice.from(%dst, 131072))
+	&ret %wire/len
+}
+
+; Inputs append a terminated database path, revision and accepted wire.
+define i64 @guard.step(%Assembly %a, &const %SealRequest ~request, i64 %phase, ptr(&const %Bytes) %f, ptr(i8) %dst) {
+	~r: %Reader = @reader.from(%f[16])
+	; A malformed revision cannot authorize a signature.
+	&if %revision = @reader.le64(~r) {
+		; Open for this step only.
+		&if %db = @sqlite.open(%f[15]) {
+			~s = %db
+			~size: i64 = 0
+			; Fail closed after any rejected operation.
+			&if %n = @guard.run(~s, %a, ~request, %phase, %f[14], %f[17], %revision, %dst) { ~size = %n }
+			; Do not expose a result if the handle could not be released.
+			&if @sqlite.close(~s) { &ret ~size }
+		}
+	}
+	&ret 0
+}
