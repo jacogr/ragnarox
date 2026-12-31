@@ -107,13 +107,12 @@ any partial byte progress internally.
   identifies connection loss. Neither can stand in for a FIN.
 
 After building the [shared fixture](transport/ABI.md), run the signed
-CE 141 bridge from the repository root with the same target directory.
-Use the local shared library extension on macOS.
+CE 141 bridge from the repository root.
 
 ```sh
 XLLC="$PWD/build/xllc" python3 -B verification/network/live.py \
-  "$CARGO_TARGET_DIR/release/librx_transport.so" \
-  "$CARGO_TARGET_DIR/release/examples/identities"
+  "$PWD/build/network/librx_transport.so" \
+  "$PWD/verification/network/identities.py"
 ```
 
 This fixture runs two IPv6 loopback endpoints in one process. It checks
@@ -142,10 +141,10 @@ from that connection. A successful empty reply is an empty tuple. The
 scheduler tests use opaque payloads to exercise I/O independently of
 application validation, including a 768,000-byte body, an empty body
 and a resumed UP stream. Build the [shared adapter](transport/ABI.md)
-first, adjusting the library extension as above.
+first.
 
 ```sh
 XLLC="$PWD/build/xllc" python3 -B verification/network/pair.py \
-  "$CARGO_TARGET_DIR/release/librx_transport.so" \
-  "$CARGO_TARGET_DIR/release/examples/identities"
+  "$PWD/build/network/librx_transport.so" \
+  "$PWD/verification/network/identities.py"
 ```

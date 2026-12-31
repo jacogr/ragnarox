@@ -54,7 +54,7 @@ def digest(path):
 def linked(out, adapter, bounded, counts):
     """Build the same native framing and endpoint bridge for each run."""
     roots = ["-I", "fixture=verification/network"]
-    # Leave ordinary Quinn independent of optional wait hooks.
+    # Keep zero-wait sampling independent of optional wait hooks.
     if bounded:
         roots.append("-Dsample_wait")
     # Keep counters out of the measured executable.

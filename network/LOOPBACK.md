@@ -7,20 +7,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 Prepare the [signed replay inputs](../storage/README.md) in
 `build/conformance` and initialize the [optional adapter](transport/README.md).
-Use only public test identities. From the repository root on Linux run
-the following commands. On macOS replace the shared library suffix
-`.so` with `.dylib`.
+Use only public test identities. Run from the repository root on Linux or macOS.
 
 ```sh
 make setup
 make storage-sqlite
 CARGO_TARGET_DIR="$PWD/build/bls" cargo build --release --locked --manifest-path lib/crypto/bls/Cargo.toml --lib --example public
-export CARGO_TARGET_DIR="$PWD/build/network473/target"
-cargo build --manifest-path network/transport/Cargo.toml --release --locked --lib --example identities
-unset CARGO_TARGET_DIR
+make network-transport
 export XLLC="$PWD/build/xllc"
-export RX_ADAPTER="$PWD/build/network473/target/release/librx_transport.so"
-export RX_IDENTITIES="$PWD/build/network473/target/release/examples/identities"
+export RX_ADAPTER="$PWD/build/network/librx_transport.so"
+export RX_IDENTITIES="$PWD/verification/network/identities.py"
 python3 -B verification/network/mesh.py "$RX_ADAPTER" "$RX_IDENTITIES"
 ```
 

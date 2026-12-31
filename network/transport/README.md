@@ -5,11 +5,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Optional loopback QUIC adapter
 
-This is the initial local test transport for [#473](https://github.com/jacogr/ragnarox/issues/473).
-Quinn and Tokio are temporary, private implementation dependencies.
-[#527](https://github.com/jacogr/ragnarox/issues/527) tracks replacement
-and conformance. The first increment exercises authenticated connections
-inside the adapter. The pull driver adds bounded bidirectional streams.
+[Google QUICHE](https://github.com/google/quiche) supplies QUIC and
+BoringSSL for the [local multi-node harness](../LOOPBACK.md). The
+[transport comparison](https://github.com/jacogr/ragnarox/issues/527)
+records the alternatives and measurements. QUICHE lets the client
+drive I/O directly and leaves room to reuse its HTTP support later.
 See the [local ABI and conformance fixture](ABI.md) for xllc callers.
 
 ## Ownership
@@ -17,8 +17,8 @@ See the [local ABI and conformance fixture](ABI.md) for xllc callers.
 The xllc client selects allowed protocols, determines roles, owns the
 node lifecycle and interprets stream kinds, length prefixes, messages
 and chain state. The adapter handles TLS negotiation and transport I/O.
-Keep Rust runtime and provider types inside this optional build. The
-client boundary uses opaque handles, plain events, bounded byte
+The C++ types stay inside this optional build. The client boundary
+uses opaque handles, plain events, bounded byte
 transfers, explicit backpressure and shutdown.
 
 ## Local identity and trust
@@ -34,36 +34,46 @@ Anyone can recreate these identities. Never use them outside a local test.
   public key and the sole DNS alternative name. Derive the name from
   the key by emitting ASCII `e` and 52 low-five-bit-first digits from
   the little-endian integer. The final digit uses just the high bit.
-* Both directions require normal rustls certificate verification against
-  configured test roots. Compare the authenticated leaf byte for byte
-  with the validated pins before returning a link. Outbound admission
-  also checks the intended peer. These local pin restrictions narrow
-  the accepted peers beyond the network specification.
+* Check the self-signature and validity interval of each configured leaf.
+  Both directions require proof of key possession and an exact match
+  against a configured leaf. Outbound admission also checks the intended
+  peer. These local pin restrictions narrow the accepted peers beyond
+  the network specification.
 * Require a negotiated ALPN from the supplied list. Dial with just one
   protocol. The negotiated index and authenticated peer identify the
   connection. Neither field grants an on-chain role.
 
 ## Reproduce
 
-From the repository root with Rust, a C toolchain and local UDP access:
+From the repository root on macOS or Linux, use Git, curl, shasum,
+Clang with C++20 support and the platform build tools. Verification
+also needs Python 3, Node.js and IPv6 loopback UDP access.
 
 ```sh
-git submodule update --init --checkout vendor/quinn
-export CARGO_TARGET_DIR="$PWD/build/network473/target"
-cargo test --locked --manifest-path network/transport/Cargo.toml
-cargo test --release --locked --manifest-path network/transport/Cargo.toml
+make network-transport
+make verify-network-transport
 ```
 
-[Quinn](https://github.com/quinn-rs/quinn/tree/8192ed399a26a6e8f0aba43d10ec8badaa5b905e)
-is pinned with quinn-proto 0.11.19. Cargo locks the other dependencies,
-including rustls with AWS-LC and test-only rcgen. The upstream protocol
-crate emits a deprecation warning for rustls `read_hs`. This limited
-harness makes no production deployment or public interoperability claim.
+The [build script](build.sh) initializes the pinned `vendor/quiche`
+submodule, checks the SHA-256 of Bazel 8.2.1 and stages the upstream
+archive under `build/network/`. It adds our [target](target.bazel)
+to the staged package to access QUICHE's private core target. The
+upstream checkout stays untouched. The first build downloads and
+compiles dependencies. Set `JOBS` to change the default of four jobs.
+Both platforms produce `build/network/librx_transport.so`. The
+verification target builds it as needed and runs the ABI and stream
+checks at both optimization levels. Ordinary PR checks skip this build.
 
 ## Pull driver
 
-`pull.rs` keeps a private current-thread runtime per endpoint. There is
-no background worker pool. Start a link or bidirectional stream once
+Each endpoint owns a nonblocking IPv6 UDP socket. The calling thread
+drives QUICHE, including timers and callbacks. For endpoints with
+multiple configured peers we request a 4 MiB receive buffer to absorb
+simultaneous flights. The OS may cap or refuse the request. Linux
+reports the effective buffer including its accounting overhead.
+No system limits change. See the [socket measurements](https://github.com/jacogr/ragnarox/issues/527#issuecomment-8254354612).
+
+Start a link or bidirectional stream once
 and retain its handle. Poll the handle to progress that same request.
 A connection event identifies the peer, local index in the immutable
 ALPN list and initiator. A stream event reports the full QUIC stream
@@ -73,8 +83,9 @@ Call `pump(0)` to advance socket and timer tasks without sleeping.
 A positive argument permits a single endpoint-wide timer wait of up to
 1,000 milliseconds plus scheduler overhead. Allocate that wait once per
 iteration. Poll all handles without adding a wait per peer. Polls must
-continue on both endpoints. Handshake and accept timeouts are separate
-from the pump budget.
+continue on both endpoints. The five-second accept and handshake
+deadlines are separate from the pump budget. Each connection allows
+32 bidirectional streams per direction and no unidirectional streams.
 
 * Pending transfers consume zero bytes. Data reports a positive prefix
   count up to 16,384. Keep the unaccepted send suffix and offer it
@@ -96,9 +107,8 @@ from the pump budget.
   handle invalidates it and cancels pending work. Closing a link also
   invalidates its streams. Release finished stream handles explicitly.
   Reset or stop unwanted transfers before dropping their handles.
-* Dropping the driver closes the endpoint and allows up to 100 ms for
-  shutdown before releasing the private runtime. The caller must retire
-  every handle from that endpoint.
+* Shutdown releases the socket and endpoint on the owning thread.
+  Retire every handle from that endpoint.
 
 ## Offline sampler
 

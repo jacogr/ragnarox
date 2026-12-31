@@ -5,21 +5,21 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Offline transport sampling
 
-Build the pinned adapter and the public identity generator as in
+Build the pinned adapter as in
 [Shared fixture](ABI.md#shared-fixture). Run the conformance checks first.
 Use one process per adapter and sample mode on an otherwise idle
 machine. The only traffic is IPv6 loopback.
 
 ```sh
-export RX_ADAPTER="$CARGO_TARGET_DIR/release/librx_transport.so"
-export RX_IDENTITIES="$CARGO_TARGET_DIR/release/examples/identities"
+export RX_ADAPTER="$PWD/build/network/librx_transport.so"
+export RX_IDENTITIES="$PWD/verification/network/identities.py"
 python3 -B verification/network/sample.py "$RX_ADAPTER" "$RX_IDENTITIES" \
-  --links 5 --rounds 30 >build/quinn.json
+  --links 5 --rounds 30 >build/quiche.json
 python3 -B verification/network/sample.py "$RX_ADAPTER" "$RX_IDENTITIES" \
-  --links 5 --rounds 5 --counts >build/quinn-counts.json
+  --links 5 --rounds 5 --counts >build/quiche-counts.json
 ```
 
-On macOS use the matching `.dylib`. Supply only trusted local builds.
+Supply only trusted local builds.
 Use the same identities, links and rounds across providers. The native
 bridge checks the loaded provider image against the requested file.
 It accepts 1 through 64 peers subject to provider limits. The driver

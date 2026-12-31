@@ -49,3 +49,11 @@ endif
 .PHONY: storage-sqlite
 storage-sqlite:
 	python3 -B tools/storage_sqlite.py
+
+.PHONY: network-transport verify-network-transport
+network-transport:
+	bash network/transport/build.sh
+
+verify-network-transport: setup network-transport
+	XLLC="$(XLLC)" python3 -B verification/network/adapter.py build/network/librx_transport.so verification/network/identities.py
+	XLLC="$(XLLC)" python3 -B verification/network/cross.py build/network/librx_transport.so verification/network/identities.py

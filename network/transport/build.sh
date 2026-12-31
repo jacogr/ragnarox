@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Build the Google QUICHE loopback adapter from the repository root.
+set -euo pipefail
+src=$(cd "$(dirname "$0")" && pwd)
+root="$PWD/build/network"
+git submodule update --init --checkout vendor/quiche
+pin=$(git rev-parse :vendor/quiche)
+vendor="$PWD/vendor/quiche"
+platform=$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)
+platform=${platform/aarch64/arm64}
+case $platform in
+    darwin-arm64) sha=22ff65b05869f6160e5157b1b425a14a62085d71d8baef571f462b8fe5a703a3 ;;
+    darwin-x86_64) sha=366842d097b7aaf8dba4fff2c3ae333e48b28a9d2b440981183aa4afd8a4bf9f ;;
+    linux-arm64) sha=1f50df607751a56ace7775872ffb5dff4c15c25c11a2df30b7b0035ef53a9937 ;;
+    linux-x86_64) sha=7ff2b6a675b59a791d007c526977d5262ade8fa52efc8e0d1ff9e18859909fc0 ;;
+    *) exit 2 ;;
+esac
+mkdir -p "$root"
+cd "$root"
+bazel=bazel-8.2.1-$platform
+if [[ ! -f $bazel ]]; then
+    curl -fsSL --retry 3 "https://releases.bazel.build/8.2.1/release/$bazel" -o "$bazel.tmp"
+    mv "$bazel.tmp" "$bazel"
+fi
+echo "$sha  $bazel" | shasum -a 256 -c -
+chmod +x "$bazel"
+# Keep the upstream checkout pristine. Restage the pinned package on every
+# build so the local target is appended exactly once, including after repins.
+source_dir="source-$pin"
+mkdir -p "$source_dir/quiche/rx"
+git -C "$vendor" archive "$pin" | tar -xf - -C "$source_dir"
+cd "$source_dir"
+darwin=False
+if [[ $platform == darwin-* ]]; then darwin=True; fi
+echo "RX_DARWIN = $darwin" >> quiche/BUILD.bazel
+cat "$src/target.bazel" >> quiche/BUILD.bazel
+cp "$src"/{adapter.cc,engine.inc,exports.map,clock_local.h} quiche/rx/
+flags=()
+if [[ $platform == darwin-* ]]; then
+    sdk=$(xcrun --show-sdk-path)
+    flags+=(--macos_minimum_os="$(sw_vers -productVersion | cut -d. -f1-2)"
+        --repo_env=BAZEL_COPTS="-isysroot:$sdk:-isystem:$sdk"
+        --repo_env=BAZEL_CXXOPTS="-std=c++20:-isysroot:$sdk:-isystem:$sdk"
+        --repo_env=BAZEL_LINKOPTS="-Wl,-syslibroot,$sdk")
+fi
+"$root/$bazel" --nosystem_rc --nohome_rc --output_user_root="$root/cache" build \
+    --jobs="${JOBS:-4}" --local_resources=memory=4096 --repository_cache="$root/repositories" --disk_cache="$root/objects" \
+    --repo_env=BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 --repo_env=CC="$(command -v "${CC:-clang}")" \
+    --repo_env=CXX="$(command -v "${CXX:-clang++}")" --@com_google_googleurl//build_config:system_icu=0 \
+    -c opt "${flags[@]}" //quiche:librx_transport.so
+cp bazel-bin/quiche/librx_transport.so "$root/librx_transport.so.tmp"
+cd "$root"
+lib=librx_transport.so
+mv "$lib.tmp" "$lib"
+if [[ $platform == darwin-* ]]; then
+    install_name_tool -id "$root/$lib" "$lib"
+    codesign -fs - "$lib"
+    otool -L "$lib" | tee "$lib.deps"
+    nm -gU "$lib" > "$lib.symbols"
+else
+    ldd "$lib" | tee "$lib.deps"
+    nm -D --defined-only "$lib" > "$lib.symbols"
+fi
+if grep -E 'not found|lib(ssl|crypto)[.]' "$lib.deps"; then exit 1; fi
+for symbol in net_bind net_call net_shutdown fd; do
+    grep -E " _?rx_$symbol$" "$lib.symbols"
+done
+shasum -a 256 "$lib" | tee "$lib.sha256"
