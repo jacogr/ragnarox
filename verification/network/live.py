@@ -4,6 +4,7 @@
 """Drive signed CE 141 through two real endpoints and the xllc frame parser."""
 
 import argparse
+from contextlib import ExitStack
 import ctypes as c
 from pathlib import Path
 import tempfile
@@ -14,16 +15,14 @@ from inbox import assurance
 
 def check(image, live, sender, receiver, body, full, valid):
     """Use a fresh link for each admission or rejection."""
-    a = Endpoint(image, sender, [receiver])
-    b = Endpoint(image, receiver, [sender])
-    # Pass only the destination key and unframed bytes to the fixture.
-    try:
+    # Register teardown immediately so either bind can fail independently.
+    with ExitStack() as stack:
+        a = Endpoint(image, sender, [receiver])
+        stack.callback(a.shutdown)
+        b = Endpoint(image, receiver, [sender])
+        stack.callback(b.shutdown)
         require(live(c.byref(a.owner), c.byref(b.owner), c.byref(view(receiver[0])),
                      c.byref(view(body)), full, valid), f"CE 141 full={full} valid={valid}")
-    # Release both endpoints even if an intermediate protocol check fails.
-    finally:
-        b.shutdown()
-        a.shutdown()
 
 
 def main():
