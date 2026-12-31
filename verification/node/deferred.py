@@ -68,8 +68,9 @@ def exercise(image, path):
     v.send(new)
     v.close()
     with closing(sqlite3.connect(path)) as db:
+        # Select only signed ballot rows for the complete little-endian set ID.
         rows = [value for key, value in db.execute("select k,v from rx")
-                if len(key) == 20 and key.startswith(b"L") and key[1] == 1]
+                if len(key) == 20 and key.startswith(b"L") and key[1:9] == (1).to_bytes(8, "little")]
     require(rows == [new], "expected exactly one original ballot after reopen")
 
 
