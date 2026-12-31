@@ -1,0 +1,78 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One irreversible acquisition per signing identity. No callback runs
+; until the transaction that returned Acquired has durably committed.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.remaining }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:backend> { %Store, @store.read, @store.write }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+
+%ReservationStatus = &enum i8 { Refused, Acquired, Pending, Complete, Absent }
+%Reservation = &struct { status: %ReservationStatus, signed: %Bytes }
+
+; Echo the key and fixed-width binding in the checksummed record.
+define private i1 @reservation.write(&const %Store ~s, %Bytes %key, %Bytes %binding, %Bytes %signed, %Slice(i8) %row, i1 %replace) {
+	~w: %Writer = @writer.from(%row)
+	&try @bytes.write.fixed(~w, 4, &s"RXR1")
+	&try @bytes.write.fixed(~w, %key/len, %key)
+	&try @bytes.write.fixed(~w, %binding/len, %binding)
+	&try @bytes.write.fixed(~w, %signed/len, %signed)
+	&try @catalog.seal(~w)
+	&ret @store.write(~s, %key, &(@slice.from<&const i8>(%row/data, ~w/pos)), %replace)
+}
+
+; Interpret a different binding as a refusal without exposing its contents.
+define private i1 @reservation.decode(%Bytes %key, %Bytes %binding, %Bytes %value, &ref %Reservation ~out) {
+	%payload = &try(success) @catalog.payload(%value)
+	~r: %Reader = @reader.from(%payload)
+	%magic = &try(success) @reader.take(~r, 4)
+	&try @str.equal(%magic, &s"RXR1")
+	%stored = &try(success) @reader.take(~r, %key/len)
+	&try @str.equal(%key, %stored)
+	%intent = &try(success) @reader.take(~r, %binding/len)
+	; The same signing identity may never authorize an alternative intent.
+	&if !@str.equal(%intent, %binding) {
+		~out/status = &ReservationStatus::Refused
+		&ret true
+	}
+	%n = @reader.remaining(~r)
+	; A pending row remains closed even after process failure.
+	&if icmp eq i64 %n, 0 {
+		~out/status = &ReservationStatus::Pending
+		&ret true
+	}
+	~out/status = &ReservationStatus::Complete
+	~out/signed = &try(success) @reader.take(~r, %n)
+	&ret true
+}
+
+; The caller holds a transaction and checks the role-specific context.
+define i1 @reservation.lookup(&const %Store ~s, %Bytes %key, %Bytes %binding, %Slice(i8) %row, i1 %acquire, &ref %Reservation ~out) {
+	~out = zeroinitializer
+	%found = &try(success) @store.read(~s, %key, %row)
+	; An existing record can never result in Acquired.
+	&if %found/found { &ret @reservation.decode(%key, %binding, %found/value, ~out) }
+	; A read never creates a new signing right.
+	&if !%acquire {
+		~out/status = &ReservationStatus::Absent
+		&ret true
+	}
+	&try @reservation.write(~s, %key, %binding, zeroinitializer, %row, false)
+	~out/status = &ReservationStatus::Acquired
+	&ret true
+}
+
+; Complete a pending reservation once, allowing only an exact retry.
+define i1 @reservation.complete(&const %Store ~s, %Bytes %key, %Bytes %binding, %Bytes %signed, %Slice(i8) %row) {
+	&try icmp ne i64 %signed/len, 0
+	~out: %Reservation
+	&try @reservation.lookup(~s, %key, %binding, %row, false, ~out)
+	; Never replace an already completed response.
+	&if icmp eq i8 ~out/status, &ReservationStatus::Complete { &ret @str.equal(~out/signed, %signed) }
+	&try icmp eq i8 ~out/status, &ReservationStatus::Pending
+	&ret @reservation.write(~s, %key, %binding, %signed, %row, true)
+}
