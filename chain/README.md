@@ -93,3 +93,29 @@ Run `tools/native-xllc test tests/chain/selection.xlls -O0` and repeat at
 
 The [signed fork integration](../verification/chain/README.md) exercises
 Tiny and Full transitions with independent state root checks.
+
+## Pinned local reads
+
+Call `@query.read` from `<rx-chain:query>` between commits with the validated
+genesis hash and unmodified `%Heads` from `@storage.heads`. Keep that input
+storage disjoint from the output. The query checks the catalog profile,
+genesis, revision, eligibility and both complete targets in one read
+transaction. It returns an owned page after the transaction ends.
+
+Pass an empty hash and zero depth for heads. For a branch, supply a 32-byte
+signed header hash and a depth of 1 through 16 including the target. Each
+result identifies its header, slot, parent and posterior root. When `more`
+is true, the last parent is the next selector. Keep the same pin for
+pagination. Only the finalized field identifies the node's finality anchor.
+Best and other retained blocks are local observations. No proof of finality
+is inferred from slot order.
+
+Only `Ready` publishes a page. `Invalid` rejects malformed selectors, `Busy`
+means a read session could not start, and `Stale` requires a fresh pin.
+`Unknown` covers an absent target, including history that may have been
+pruned. `Unavailable` includes a broken ancestry edge, incompatible genesis,
+failed read or finish, or a link exceeding the 4096-byte Tiny buffer.
+No failed lookup falls back to the current head.
+
+Run `make storage-sqlite` and `python3 -B verification/mcp/query.py` for the
+fork, revision change, nested transaction and reopen checks at both levels.
