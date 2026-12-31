@@ -41,6 +41,7 @@ class Application:
             raise ValueError("unconfigured test identity")
         self.lib, self.full, self.index = lib, n == 1023, index
         self.local = ed25519(1, b"", first=index)[0]
+        self.author = ed25519(1, b"", first=3)[0]
         self.file = bytes(db.resolve()) + bytes(1)
         self.head = self.assignment = ()
         self.bundle = b""
@@ -110,7 +111,7 @@ class Application:
     def request(self, kind, peer):
         """Prepare exact request bodies before the dispatcher adds framing."""
         # Assurances flow to the scheduled author.
-        if kind == 141:
+        if kind == 141 and peer == self.author:
             return (self._issue(),)
         # Prepare a single request from the historical owner position.
         if kind in (137, 138):
@@ -150,7 +151,7 @@ class Application:
         # A complete assurance has no reply body.
         if kind == 141:
             # Keep the first accepted body across conflicting deliveries.
-            if self._collect((peer, body)) is None:
+            if self.local != self.author or self._collect((peer, body)) is None:
                 return None
             self.transcript.setdefault(bytes(peer), bytes(body))
             return ()
@@ -194,4 +195,4 @@ class Application:
             if len(self.shards) == (342 if self.full else 3):
                 self.recovered = out.raw
             return True
-        return kind == 141 and not replies
+        return kind == 141 and peer == self.author and not replies
