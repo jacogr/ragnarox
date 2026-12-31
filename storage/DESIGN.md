@@ -423,3 +423,44 @@ nanoseconds. The page counters sum logical trie page visits over all
 requests. The comparison excludes image construction, admission, SQLite,
 I/O, output allocation and wire framing. It describes resident data with
 no CPU-cache flush.
+
+## Matched historical reads
+
+After `make storage-sqlite`, run each arm separately at both optimization
+levels. Use the same host, pinned corpus and build for a comparison.
+
+```sh
+python3 -B verification/storage/pagehistory.py build/vectors --level 3 --pages
+python3 -B verification/storage/pagehistory.py build/vectors --level 3 --stride 1
+python3 -B verification/storage/pagehistory.py build/vectors --level 3 --stride 32
+```
+
+All arms use the checkpoint experiment's pinned SQLite writer, transaction
+settings, one commit per ordinal and final close. The writer remains at
+-O3. The selected level controls native image building and read admission.
+The page arm stores full images with a benchmark-only envelope containing
+the root, group count, external count and page byte length. It measures
+checked source admission plus full building in `checked_build_ns`, excluding
+host preparation, capacity prediction and envelope assembly. Commit timing
+is separate from construction. The flat arms store the original checkpoint
+and change payloads. Compare process-attributed writes to the common
+`logical_delta_bytes` denominator. Process peak memory includes reference
+generation, snapshots and Python data structures.
+
+Each run reopens the closed database once with host SQLite, verifies all
+stored payload digests, then shuffles the 1,000 targets with the same seed.
+`ready_ns` starts before lookup and ends when the pinned view is usable.
+It includes host decoding or replay, buffer preparation and admission.
+`admission_ns` covers the final handle construction including scratch
+allocation and native verification. The page index checks all group links
+and external digests. The flat view checks order and rebuilds the root.
+Neither timer includes the initial session reopen, digest preflight or
+release. This is a warmed historical read workload.
+
+The page arm also compares complete reference group records and external
+values against each immediate parent, including genesis. It reports
+unrounded changed group bytes, whole pages after next-fit packing, changed
+external record bytes and retirement counts. These logical estimates omit
+retirement traffic, indexing and publication. Only the complete images
+are actually written to SQLite. This experiment does not implement a
+durable incremental writer.
