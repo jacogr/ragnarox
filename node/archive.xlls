@@ -1,0 +1,83 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; The caller holds the writer lock across initialization, recovery and shutdown.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.write, @store.read }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-storage:time> { @time.advance }
+&import <rx-node:genesis> { %Start, %GenesisRows }
+
+; Publish the binding last. An interrupted init cannot be resumed as a valid node.
+define i1 @node.initialize(&const %Store ~db, &const %Start ~start) {
+	~entries: [32 x %Entry]
+	~order: [32 x i64]
+	~raw: [65536 x i8]
+	~link: [512 x i8]
+	~space: %StoreSpace
+	~space/map/entries = @slice.from(&addr(~entries[0]), 32)
+	~space/map/order = @slice.from(&addr(~order[0]), 32)
+	~space/raw = @slice.from(&addr(~raw[0]), 65536)
+	~space/link = @slice.from(&addr(~link[0]), 512)
+	&try @storage.import(@config.tiny(), ~db, ~start/block, ~space)
+	&try @store.begin(~db, true)
+	%binding = @slice.from<&const i8>(&addr(~start/binding[0]), 32)
+	%ok = @store.write(~db, &s"RXN1", %binding, false)
+	&ret @store.finish(~db, %ok)
+}
+
+; Validate the immutable position binding and genesis custody clock together.
+define private i1 @node.bound(&const %Store ~db, &const %Start ~start) {
+	~buf: [32 x i8]
+	%row = &try(success) @store.read(~db, &s"RXN1", @slice.from(&addr(~buf[0]), 32))
+	&try %row/found
+	&try @str.equal(%row/value, @slice.from<&const i8>(&addr(~start/binding[0]), 32))
+	; A genesis-only clock must exist at zero. This read transaction cannot advance it.
+	&ret @time.advance(~db, 0)
+}
+
+; The first milestone supports exactly the initial catalog. Later revisions
+; need full signed replay and safety recovery before they can become ready.
+define i1 @node.recover(&const %Store ~db, &const %Start ~start) {
+	&try @store.begin(~db, false)
+	%ok = @node.bound(~db, ~start)
+	&try @store.finish(~db, %ok)
+	%cfg = @config.tiny()
+	~best: [512 x i8]
+	~final: [512 x i8]
+	~heads: %HeadsSpace
+	~heads/best = @slice.from(&addr(~best[0]), 512)
+	~heads/finalized = @slice.from(&addr(~final[0]), 512)
+	%h = &try(success) @storage.heads(%cfg, ~db, ~heads)
+	&try %h/eligible
+	&try icmp eq i64 %h/revision, 1
+	%hash = ~start/block/target/hash
+	&try @str.equal(%h/best/hash, %hash)
+	&try @str.equal(%h/finalized/hash, %hash)
+	~link: [512 x i8]
+	~index: %HistorySpace
+	~index/link = @slice.from(&addr(~link[0]), 512)
+	%first = &try(success) @storage.history(%cfg, ~db, %h/revision, 0, ~index)
+	&try icmp eq i64 %first/count, 1
+	&try @str.equal(%first/target/hash, %hash)
+	~entries: [32 x %Entry]
+	~order: [32 x i64]
+	~raw: [65536 x i8]
+	~rows: %GenesisRows
+	~headers: [1 x %Bytes]
+	~read: %SnapshotSpace
+	~read/map/entries = @slice.from(&addr(~entries[0]), 32)
+	~read/map/order = @slice.from(&addr(~order[0]), 32)
+	~read/raw = @slice.from(&addr(~raw[0]), 65536)
+	~read/slots = @slice.from(&addr(~rows[0]), 32)
+	~read/links = @slice.from(&addr(~link[0]), 512)
+	~read/headers = @slice.from(&addr(~headers[0]), 1)
+	%view = &try(success) @storage.snapshot(%cfg, ~db, %hash, ~start/block/target/root, 1, ~read)
+	&ret @str.equal(%view/block/wire, ~start/block/wire)
+}

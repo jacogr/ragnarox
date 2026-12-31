@@ -1,0 +1,179 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One long-lived process owns the archive and all local work.
+&import <fcntl.h> { @open, &O_RDONLY, &O_DIRECTORY, &O_RDWR, &O_CREAT, &O_EXCL, &O_CLOEXEC, &O_NOFOLLOW, &O_NONBLOCK }
+&import <unistd.h> { @read, @write, @close }
+&import <string.h> { @strlen, @strcmp }
+&import <signal.h> { @signal, &SIGINT, &SIGTERM }
+&import <time.h> { %Timespec }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:backend> { %Store }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-node:archive> { @node.initialize, @node.recover }
+
+declare i32 @flock(i32, i32)
+declare i32 @nanosleep(ptr(%Timespec), ptr)
+@stop = private global i32 0
+
+; Signal context only sets a sig_atomic_t flag. Cleanup runs on the owner.
+define private void @interrupt(i32 %number) {
+	store volatile i32 1, ptr @stop
+	&ret
+}
+
+; Reject SIG_ERR on either installation before opening the writable archive.
+define private i1 @listen() {
+	%a = @signal(&SIGINT, @interrupt)
+	&try icmp ne i64 &(ptrtoint ptr %a to i64), -1
+	%b = @signal(&SIGTERM, @interrupt)
+	&ret icmp ne i64 &(ptrtoint ptr %b to i64), -1
+}
+
+; Consume exactly one bounded configuration. One spare byte detects overflow.
+define private ?%Bytes @load(i32 %fd, %Slice(i8) %buf) {
+	~n: i64 = 0
+	; Short reads do not imply end of file.
+	&while icmp ult i64 ~n, %buf/len {
+		%got = @read(%fd, &addr(%buf/data[~n]), &(sub i64 %buf/len, ~n))
+		; EOF leaves no unexamined suffix.
+		&if icmp eq i64 %got, 0 { &ret @slice.from<&const i8>(%buf/data, ~n) }
+		; Negative results are failures.
+		&if icmp slt i64 %got, 0 { &ret(none) }
+		~n = add i64 ~n, %got
+	}
+	&ret(none)
+}
+
+; Do not keep the configuration descriptor across startup.
+define private ?%Bytes @configuration(ptr(&const i8) %name, %Slice(i8) %buf) {
+	%flags = or i32 &O_CLOEXEC, &(or i32 &O_NONBLOCK, &O_NOFOLLOW)
+	%fd = call i32 (ptr, i32, ...) @open(ptr %name, i32 %flags)
+	; The file must already exist.
+	&if icmp slt i32 %fd, 0 { &ret(none) }
+	; Release the descriptor even after a short or oversized input.
+	&if %input = @load(%fd, %buf) {
+		; A descriptor failure invalidates the entire input.
+		&if icmp ne i32 &(@close(%fd)), 0 { &ret(none) }
+		&ret %input
+	}
+	%ignored = @close(%fd)
+	&ret(none)
+}
+
+; Require the caller's explicit absolute data directory. SQLite consumes the NUL.
+define private ?%Bytes @database(ptr(&const i8) %dir, %Slice(i8) %buf) {
+	%len = @strlen(%dir)
+	; Exclude empty paths and the filesystem root.
+	&if icmp ult i64 %len, 2 { &ret(none) }
+	; A relative path must never silently select another archive.
+	&if icmp ne i8 %dir[0], 47 { &ret(none) }
+	~w = @writer.from(%buf)
+	; Bound both pieces before passing the complete path to the OS.
+	&if !@bytes.write.fixed(~w, %len, @slice.from<&const i8>(%dir, %len)) { &ret(none) }
+	; Include exactly one trailing NUL.
+	&if !@bytes.write.fixed(~w, 13, &s"/node.sqlite\00") { &ret(none) }
+	&ret @slice.from<&const i8>(%buf/data, ~w/pos)
+}
+
+; Only the explicit init operation may create the database name.
+define private i32 @archive(%Bytes %path, i1 %init) {
+	%flags = or i32 &O_RDWR, &(or i32 &O_CLOEXEC, &(or i32 &O_NOFOLLOW, &O_NONBLOCK))
+	; Exclusive creation forbids replacing a previous or interrupted chain.
+	&if %init {
+		%create = or i32 %flags, &(or i32 &O_CREAT, &O_EXCL)
+		&ret call i32 (ptr, i32, ...) @open(ptr %path/data, i32 %create, i32 384)
+	}
+	&ret call i32 (ptr, i32, ...) @open(ptr %path/data, i32 %flags)
+}
+
+; A ready line means startup checks passed and this process owns the writer.
+define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init) {
+	; Init and run both verify the committed rows.
+	&if %init { &try @node.initialize(~db, ~start) }
+	&try @node.recover(~db, ~start)
+	; Initialization is a one-shot operation.
+	&if %init { &ret true }
+	&try icmp eq i64 &(@write(1, &z"ready\0A", 6)), 6
+	~delay: %Timespec = zeroinitializer
+	~delay/tv_nsec = 50000000
+	; Bound shutdown latency even when a signal arrives just before sleep.
+	&while true {
+		%stopping = load volatile i32, ptr @stop
+		; No further work is scheduled after cancellation.
+		&if icmp ne i32 %stopping, 0 { &ret true }
+		%wait = @nanosleep(&addr(~delay), null)
+		; Only a stop signal may interrupt the idle wait.
+		&if icmp ne i32 %wait, 0 {
+			%cancelled = load volatile i32, ptr @stop
+			&ret icmp ne i32 %cancelled, 0
+		}
+	}
+	&ret false
+}
+
+; Require an existing SQLite header on run. Never turn a truncated file
+; into a newly initialized database as a side effect of reopening it.
+define private i1 @existing(i32 %fd) {
+	~header: [16 x i8]
+	&try icmp eq i64 &(@read(%fd, &addr(~header[0]), 16)), 16
+	&ret @str.equal(@slice.from<&const i8>(&addr(~header[0]), 16), &s"SQLite format 3\00")
+}
+
+; Lock the directory, leaving SQLite its own file locking protocol.
+; LOCK_EX | LOCK_NB is shared by the Darwin and Linux targets.
+define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init) {
+	&try icmp eq i32 &(@flock(%fd, 6)), 0
+	%file = @archive(%path, %init)
+	&try icmp sge i32 %file, 0
+	~valid = %init
+	; Do not create a missing database during recovery.
+	&if !%init { ~valid = @existing(%file) }
+	&try icmp eq i32 &(@close(%file)), 0
+	&try ~valid
+	~db = &try(success) @sqlite.open(%path)
+	%ok = @serve(~db, ~start, %init)
+	&try @sqlite.close(~db)
+	&ret %ok
+}
+
+; Hold all borrowed configuration storage until the database has closed.
+define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init) {
+	~file: [65537 x i8]
+	~rows: %GenesisRows
+	%input = &try(success) @configuration(%name, @slice.from(&addr(~file[0]), 65537))
+	~start = &try(success) @node.config(%input, ~rows)
+	~buf: [4096 x i8]
+	%path = &try(success) @database(%dir, @slice.from(&addr(~buf[0]), 4096))
+	&try @listen()
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%fd = call i32 (ptr, i32, ...) @open(ptr %dir, i32 %flags)
+	&try icmp sge i32 %fd, 0
+	%ok = @locked(%fd, %path, ~start, %init)
+	&try icmp eq i32 &(@close(%fd)), 0
+	&ret %ok
+}
+
+; Report successful completion only after all owned descriptors are closed.
+define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
+	; Never infer the startup mode from an existing file.
+	&if icmp eq i32 %argc, 4 {
+		%init = icmp eq i32 &(@strcmp(%argv[1], &z"init")), 0
+		%run = icmp eq i32 &(@strcmp(%argv[1], &z"run")), 0
+		; Only explicitly recognized modes may touch the archive.
+		&if or i1 %init, %run {
+			; The ready signal is distinct from clean process exit.
+			&if @launch(%argv[2], %argv[3], %init) { &ret 0 }
+			~error: %Bytes = &s"node startup, operation or shutdown failed\0A"
+			%ignored = @write(2, ~error/data, ~error/len)
+			&ret 1
+		}
+	}
+	~usage: %Bytes = &s"usage: ragnarox init|run DATA_DIR CONFIG\0A"
+	%wrote = @write(2, ~usage/data, ~usage/len)
+	&ret 2
+}
