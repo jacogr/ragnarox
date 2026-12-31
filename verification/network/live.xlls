@@ -1,0 +1,166 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Two separately bound endpoints. Each round pumps both runtimes and
+; advances only already-started operations. Bound all waits in the fixture.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-network:transport> { %Endpoint, %NetEvent, &NetOp::Accept, &NetOp::Open,
+	&NetOp::Incoming, &NetOp::Reset, &NetOp::Close, &NetOp::Pump, &NetOp::Port,
+	&NetStatus::Pending }
+&import <rx-network:link> { @link.control, @link.dial, @link.poll, @link.stream }
+&import <rx-network:channel> { %Channel, @channel.start, @channel.stage, &Step::Pending, &Step::Kind, &Step::Size,
+	&Step::Message, &Step::Fin, &Step::Aborted }
+&import <rx-network:io> { @channel.finish, @channel.send, @channel.receive }
+&import <rx-network:streams> { %Stream, @stream.start, @stream.message, @stream.fin,
+	@stream.abort, &Exchange::Complete, &Exchange::Rejected }
+&import <rx-network:framing> { %FrameLimit }
+&import <fixture:inbox> { @fixture.assurance }
+
+; A single scheduling round progresses both endpoints without sleeping.
+define private i1 @live.pump(&ref %Endpoint ~a, &ref %Endpoint ~b) {
+	&try(success) @link.control(~a, &NetOp::Pump, 0, 0)
+	&try(success) @link.control(~b, &NetOp::Pump, 0, 0)
+	&ret true
+}
+
+; Match the actual connection metadata before interpreting any stream.
+define private ?%NetEvent @live.connect(&ref %Endpoint ~a, &ref %Endpoint ~b, i64 %dial, i64 %accept, %Bytes %target) {
+	~i: i64 = 0
+	; Refuse a stalled or misconfigured test instead of spinning indefinitely.
+	&while icmp ult i64 ~i, 200000 {
+		~i = add i64 ~i, 1
+		; Both peers need progress even after one handshake completes.
+		&if !@live.pump(~a, ~b) { &ret(none) }
+		~x = &try @link.poll(~a, %dial)
+		~y = &try @link.poll(~b, %accept)
+		; The two handshake directions can complete in either order.
+		&if icmp eq i64 ~x/status, &NetStatus::Pending { &continue }
+		; Keep waiting on the same accept handle.
+		&if icmp eq i64 ~y/status, &NetStatus::Pending { &continue }
+		; Both advertise the ordinary profile at index zero.
+		&if icmp ne i64 &(or i64 ~x/value, ~y/value), 0 { &ret(none) }
+		; Verify local and remote roles independently.
+		&if icmp ne i64 ~x/initiator, 1 { &ret(none) }
+		; The receiver must have accepted the inbound link.
+		&if icmp ne i64 ~y/initiator, 0 { &ret(none) }
+		; The caller selects the receiver but never supplies the sender identity.
+		&if !@str.equal(%target, &(@slice.from<&const i8>(&addr(~x/peer[0]), 32))) { &ret(none) }
+		&ret ~y
+	}
+	&ret(none)
+}
+
+; Reject a bad signature by resetting the response half instead of FIN.
+define private i1 @live.request(&ref %Endpoint ~a, &ref %Endpoint ~b, i64 %dial, i64 %accept, %Bytes %peer, %Bytes %body, i1 %full, i1 %valid) {
+	%tx = &try(success) @link.control(~a, &NetOp::Open, %dial, 0)
+	%rx = &try(success) @link.control(~b, &NetOp::Incoming, %accept, 0)
+	~sender = @channel.start(%tx, true, 141)
+	~receiver = @channel.start(%rx, false, 0)
+	~out = &try(success) @stream.start(false, 141)
+	~in: %Stream = zeroinitializer
+	~limit: %FrameLimit = zeroinitializer
+	~limit/maximum = select i1 %full, i64 139, i64 97
+	~limit/messages = 1
+	~limit/bytes = add i64 ~limit/maximum, 4
+	~incoming = ~limit
+	~wire: [144 x i8] = zeroinitializer
+	~data: [139 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~data[0]), 139)
+	&try @channel.stage(~sender, %body, ~limit, &(@slice.from(&addr(~wire[0]), 144)))
+	%send = @slice.from<&const i8>(&addr(~wire[0]), 144)
+	~sent: i1 = false
+	~replied: i1 = false
+	~i: i64 = 0
+	; Wait independently for stream visibility, message transfer and FIN.
+	&while icmp ult i64 ~i, 200000 {
+		~i = add i64 ~i, 1
+		&try @live.pump(~a, ~b)
+		; Do not submit a second copy of an already accepted message.
+		&if !~sent {
+			%x = &try(success) @link.stream(~a, %tx)
+			; The sender needs a stream before offering its first bytes.
+			&if icmp eq i64 %x/status, &NetStatus::Pending { &continue }
+			%write = &try(success) @channel.send(~a, ~sender, %send)
+			; The short assurance fits within the stream window.
+			&if icmp eq i8 %write, &Step::Pending { &continue }
+			&try icmp eq i8 %write, &Step::Message
+			&try @stream.message(~out, true, 0)
+			&try @channel.finish(~a, ~sender)
+			&try @stream.fin(~out, true)
+			~sent = true
+		}
+		; The responder must see a clean request FIN before admission.
+		&if !~replied {
+			%y = &try(success) @link.stream(~b, %rx)
+			; A peer stream is invisible until the first bytes arrive.
+			&if icmp eq i64 %y/status, &NetStatus::Pending { &continue }
+			%read = &try(success) @channel.receive(~b, ~receiver, ~incoming, %dst)
+			; A pending read preserves the current parser state.
+			&if icmp eq i8 %read, &Step::Pending { &continue }
+			; Authorize only CE 141 on this test stream.
+			&if icmp eq i8 %read, &Step::Kind {
+				&try icmp eq i8 ~receiver/kind, 141
+				~in = &try(success) @stream.start(false, ~receiver/kind)
+				&continue
+			}
+			; Use the local profile's exact body size.
+			&if icmp eq i8 %read, &Step::Size {
+				&try icmp eq i64 ~receiver/input/size, ~incoming/maximum
+				&continue
+			}
+			; A complete body still needs its request FIN.
+			&if icmp eq i8 %read, &Step::Message {
+				&try @stream.message(~in, true, 0)
+				&continue
+			}
+			&try icmp eq i8 %read, &Step::Fin
+			&try @stream.fin(~in, true)
+			%received = @slice.from<&const i8>(&addr(~data[0]), ~incoming/maximum)
+			%accepted = @fixture.assurance(%full, %peer, %received)
+			&try icmp eq i1 %accepted, %valid
+			; Only a validated assurance earns a clean reply FIN.
+			&if %accepted {
+				&try @channel.finish(~b, ~receiver)
+				&try @stream.fin(~in, false)
+			; A failed body is rejected even when transport delivery succeeded.
+			} &else {
+				&try(success) @link.control(~b, &NetOp::Reset, %rx, 1)
+				&try @stream.abort(~in, false, false)
+			}
+			~replied = true
+		}
+		%reply = &try(success) @channel.receive(~a, ~sender, ~limit, %dst)
+		; Transport receipt does not decide the application outcome.
+		&if icmp eq i8 %reply, &Step::Pending { &continue }
+		; Distinguish an empty successful reply from peer rejection.
+		&if %valid {
+			&try icmp eq i8 %reply, &Step::Fin
+			&try @stream.fin(~out, false)
+			&try icmp eq i8 ~out/status, &Exchange::Complete
+		; A reset cannot count as a successful response.
+		} &else {
+			&try icmp eq i8 %reply, &Step::Aborted
+			&try @stream.abort(~out, false, false)
+			&try icmp eq i8 ~out/status, &Exchange::Rejected
+		}
+		&try icmp eq i8 ~out/status, ~in/status
+		&try(success) @link.control(~a, &NetOp::Close, %tx, 0)
+		&try(success) @link.control(~b, &NetOp::Close, %rx, 0)
+		&ret true
+	}
+	&ret false
+}
+
+; Exercise one complete request on its own mutually authenticated link.
+define i1 @rx_live(&ref %Endpoint ~a, &ref %Endpoint ~b, &const %Bytes ~target, &const %Bytes ~body, i1 %full, i1 %valid) {
+	%port = &try(success) @link.control(~b, &NetOp::Port, 0, 0)
+	%accept = &try(success) @link.control(~b, &NetOp::Accept, 0, 0)
+	%dial = &try(success) @link.dial(~a, %port, 0, ~target)
+	~remote = &try(success) @live.connect(~a, ~b, %dial, %accept, ~target)
+	%peer = @slice.from<&const i8>(&addr(~remote/peer[0]), 32)
+	&try @live.request(~a, ~b, %dial, %accept, %peer, ~body, %full, %valid)
+	&try(success) @link.control(~a, &NetOp::Close, %dial, 0)
+	&try(success) @link.control(~b, &NetOp::Close, %accept, 0)
+	&ret true
+}
