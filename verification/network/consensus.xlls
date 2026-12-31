@@ -1,0 +1,209 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Recover the Tiny snapshots from one node's own durable store.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:staterecord> { %StateEntry, @state.lookup }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %Heads, @storage.heads, @storage.select }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-chain:history> { %Chain, %AcceptedBlock, @chain.start, @chain.accept, @chain.target, @chain.find }
+&import <rx-chain:selection> { @chain.select, @chain.latest }
+&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.append }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay }
+&import <rx-finality:apply> { %DecisionSpace, %FinalityInputs, @decision.start }
+&import <rx-live:live> { %Live, @live.buffers, @live.refresh }
+&import <fixture:observations> { %Observed, @fixture.observed }
+
+%Finalized = &struct {
+	chain: %Chain, db: %Store, heads: %Heads, history: %Slice(%Authority),
+	changes: %Slice(i1), journal: %ReplaySpace
+}
+%Consensus = &struct {
+	live: %Live, evidence: %Observed, raw: [5 x [65536 x i8]], bans: [8 x %Bytes]
+}
+
+; Size all retained SQLite records and vote workspaces together.
+define i64 @rx_consensus_size() {
+	&ret &sizeof(%Consensus)
+}
+
+; Borrow only refreshed heads with a matching verified journal.
+define i1 @fixture.finalized(&ref %Consensus ~node, &ref %Finalized ~out) {
+	&try !~node/live/local/gate/waiting
+	&try @live.refresh(~node/live)
+	~out/chain = ~node/live/chain
+	~out/db = ~node/live/db
+	~out/heads = ~node/live/snapshot/heads
+	~out/history = @slice.from(&addr(~node/live/sets[0]), ~out/chain/count)
+	~out/changes = @slice.from(&addr(~node/live/flags[0]), ~out/chain/count)
+	~out/journal = ~node/live/journal
+	&ret @finality.replay(~out/chain, ~out/db, ~out/heads, ~out/history, ~out/changes, ~out/journal)
+}
+
+; Rebuild authorities from complete root-checked posteriors. All referenced
+; bytes remain in per-block storage for the lifetime of the coordinator.
+define private i1 @fixture.history(&ref %Consensus ~node, ptr(&const %Bytes) %fields,
+		i64 %count, ptr(&const %Bytes) %audit) {
+	~entries: [32 x %Entry]
+	~order: [32 x i64]
+	~rows: [32 x %StateEntry]
+	~links: [4096 x i8]
+	~headers: [5 x %Bytes]
+	~space: %SnapshotSpace
+	~space/map/entries = @slice.from(&addr(~entries[0]), 32)
+	~space/map/order = @slice.from(&addr(~order[0]), 32)
+	~space/slots = @slice.from(&addr(~rows[0]), 32)
+	~space/links = @slice.from(&addr(~links[0]), 4096)
+	~space/headers = @slice.from(&addr(~headers[0]), 5)
+	~work: %AuthoritySpace
+	~work/map = ~space/map
+	~work/validators = @slice.from(&addr(~node/live/validators[0]), 6)
+	%cfg = @config.tiny()
+	%before = &try(success) @storage.heads(%cfg, ~node/live/db, ~node/live/heads)
+	~history: %HistorySpace
+	~history/link = ~space/links
+	~i: i64 = 0
+	; Preserve parent-first order across independent SQLite snapshots.
+	&while icmp ult i64 ~i, %count {
+		%at = mul i64 ~i, 3
+		%row = &try(success) @storage.history(%cfg, ~node/live/db, %before/revision, ~i, ~history)
+		&try icmp eq i64 %row/count, %count
+		&try @str.equal(%row/target/hash, %fields[%at])
+		&try @str.equal(%row/target/root, %fields[&(add i64 %at, 1)])
+		~space/raw = @slice.from(&addr(~node/raw[~i][0]), 65536)
+		%view = &try(success) @storage.snapshot(%cfg, ~node/live/db, %fields[%at],
+			%fields[&(add i64 %at, 1)], 1, ~space)
+		&try @str.equal(%view/block/wire, %fields[&(add i64 %at, 2)])
+		%target = %view/block/target
+		&try icmp eq i64 &(zext i32 %view/block/slot/value to i64), ~i
+		~key: %StateKey
+		; Bind the observation inputs to the parent actually in the archive.
+		&if icmp eq i64 ~i, 2 {
+			&try @str.equal(%target/hash, %audit[0])
+			&try @str.equal(%target/root, %audit[3])
+			@state.key.component(8, ~key)
+			%keys = &try(success) @state.lookup(%view/block/state, ~key)
+			&try @str.equal(%keys, %audit[1])
+			@state.key.component(10, ~key)
+			%assignments = &try(success) @state.lookup(%view/block/state, ~key)
+			&try @str.equal(%assignments, %audit[2])
+		}
+		; Use the exact imported block, schedule item and posterior seed.
+		&if icmp eq i64 ~i, 3 {
+			&try @str.equal(%view/block/wire, %audit[4])
+			&try @str.equal(%view/block/sealer, %audit[5])
+			@state.key.component(6, ~key)
+			%entropy = &try(success) @state.lookup(%view/block/state, ~key)
+			%seed = &try(success) @slice.sub(%entropy, 96, 32)
+			&try @str.equal(%seed, %audit[6])
+		}
+		; Initialize exactly the configured genesis.
+		&if icmp eq i64 ~i, 0 {
+			~node/live/chain = &try(success) @chain.start(%cfg, %target/header, %target/root,
+				@slice.from(&addr(~node/live/entries[0]), 5))
+		; Reconstruct every later accepted header with its original facts.
+		} &else {
+			~block: %AcceptedBlock
+			~block/header = %target/header
+			~block/root = %target/root
+			~block/sealer = %view/block/sealer
+			~block/accumulated = %view/block/accumulated
+			%index = &try(success) @chain.accept(~node/live/chain, ~block)
+			&try icmp eq i64 %index, ~i
+			%j = sub i64 ~i, 1
+			%parent = select i1 &(icmp eq i64 ~i, 4), i64 0, i64 %j
+			&try icmp eq i64 ~node/live/entries[~i]/parent, %parent
+			; The only available report in this fixture is on entry three.
+			&if icmp ne i64 ~i, 3 {
+				&try icmp eq i64 ~block/accumulated/len, 0
+				~node/live/logs[%j]/view/block/slot = %view/block/slot/value
+				~node/live/logs[%j]/view/block/hash = ~node/live/entries[~i]/hash
+				~node/live/logs[%j]/view/block/validators = @slice.from(&addr(~node/live/validators[0]), 6)
+				~node/live/logs[%j]/view/block/reports = @slice.from(&addr(~node/live/reports[%j][0]), 2)
+				~node/live/logs[%j]/local/header = @slice.from<&const i8>(&addr(~node/live/entries[~i]/hash[0]), 32)
+				~node/live/logs[%j]/local/now = 30
+			}
+		}
+		~work/keys = @slice.from(&addr(~node/live/keys[~i][0]), 6)
+		&try @authority.append(~node/live/chain, ~i, %target, %view/block/state, ~work,
+			&(@slice.from(&addr(~node/live/sets[0]), %count)), &(@slice.from(&addr(~node/live/flags[0]), %count)))
+		~i = add i64 ~i, 1
+	}
+	%after = &try(success) @storage.heads(%cfg, ~node/live/db, ~node/live/heads)
+	&ret icmp eq i64 %before/revision, %after/revision
+}
+
+; Start once after strict audited selection. Reopen never seeds a new selector.
+define private i1 @fixture.start(&ref %Live ~f, i1 %start) {
+	%cfg = @config.tiny()
+	%old = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
+	~f/chain/finalized = &try(success) @chain.find(~f/chain, %old/finalized/hash)
+	%selection = &try(success) @chain.select(~f/chain, ~f/snapshot/audits, true, ~f/sign/selection)
+	%tip = &try(success) @chain.latest(~f/chain, %selection)
+	&try icmp eq i64 %tip, 3
+	; Both the initial import and the late fork require fresh selection.
+	~choice = %old
+	~choice/eligible = true
+	~choice/best = &try(success) @chain.target(~f/chain, %tip)
+	&try @storage.select(%cfg, ~f/db, %old, ~choice, ~f/journal/session/progress/heads)
+	; Only a new database may establish the initial round here.
+	&if %start {
+		~input: %FinalityInputs
+		~input/heads = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
+		~input/history = @slice.from(&addr(~f/sets[0]), ~f/chain/count)
+		~input/changes = @slice.from(&addr(~f/flags[0]), ~f/chain/count)
+		~input/audits = ~f/snapshot/audits
+		~decision: %DecisionSpace = zeroinitializer
+		~decision/journal = ~f/journal
+		~decision/signer = ~f/sign
+		&try @decision.start(~f/chain, ~f/db, ~input, ~decision)
+	}
+	&ret true
+}
+
+; Rebuild from the open database and replay every recorded decision.
+define private i1 @fixture.restore(&ref %Consensus ~node, ptr(&const %Bytes) %fields,
+		i64 %count, ptr(&const %Bytes) %audit, i1 %start) {
+	&try @fixture.history(~node, %fields, %count, %audit)
+	~out: %Finalized
+	; An import invalidates eligibility. Verify the journal before restoring
+	; best at the current revision, leaving the finalized identity untouched.
+	&if !%start {
+		&try @fixture.finalized(~node, ~out)
+	}
+	&try @fixture.start(~node/live, %start)
+	&ret @fixture.finalized(~node, ~out)
+}
+
+; Compare the durable identities including exact header bytes and map roots.
+define i1 @rx_consensus_heads(&ref %Consensus ~node) {
+	~out: %Finalized
+	&try @fixture.finalized(~node, ~out)
+	%tip = &try(success) @chain.target(~out/chain, 3)
+	&try ~out/heads/eligible
+	&try @finality.same(%tip, ~out/heads/best)
+	&ret @finality.same(%tip, ~out/heads/finalized)
+}
+
+; The caller holds all supplied evidence immutable until close.
+define i1 @rx_consensus(&ref %Consensus ~node, &const %Bytes ~path, ptr(&const %Bytes) %fields,
+		i64 %count, ptr(&const %Bytes) %audit, i64 %n, i1 %start) {
+	&try or i1 &(icmp eq i64 %count, 4), &(icmp eq i64 %count, 5)
+	@live.buffers(~node/live)
+	~node/live/snapshot/audits/len = sub i64 %count, 1
+	~node/live/sign/selection/bans = @slice.from(&addr(~node/bans[0]), 8)
+	&try @fixture.observed(@slice.from<&const %Bytes>(%audit, %n), ~node/evidence, ~node/live/logs[2])
+	~node/live/db = &try(success) @sqlite.open(~path)
+	; A failed reconstruction must release its database before returning.
+	&if @fixture.restore(~node, %fields, %count, %audit, %start) { &ret true }
+	%closed = @sqlite.close(~node/live/db)
+	&ret false
+}

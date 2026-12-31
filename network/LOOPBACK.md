@@ -68,3 +68,37 @@ construct its transition. The final slot-three root is
 This schedule covers one Tiny branch, a single report and deterministic
 message ordering. The separate Full fixture exercises signed replay.
 The runner does not simulate process crashes, discovery or Internet peers.
+
+## Local finality, catch-up and fork recovery
+
+After the same setup, run the extended schedule with
+
+```sh
+python3 -B verification/network/consensus.py "$RX_ADAPTER" "$RX_IDENTITIES"
+```
+
+This includes the entire mesh exercise. Each node reconstructs its
+chain and authorities from all indexed SQLite snapshots at a single
+revision. It compares the ordered signed wires, header hashes and
+posterior roots with its local accepted history and binds the audit
+inputs to the actual slot-two state and slot-three import. The only
+available report in this fixed fixture is at slot three. The empty
+audit views for the other slots depend on that fixture layout.
+
+The local profile carries CE 241 votes, CE 242 justifications and
+CE 243 catch-up proofs. Five peers sign both phases of round one,
+compare independently built justifications and finalize slot three.
+The sixth peer skips those votes and the next round. It rejects a
+damaged round-two catch-up signature while still on genesis, then
+adopts the valid two-phase proof. All six must reach round three
+in set zero with the same eligible best and finalized header and root.
+
+Close all coordinators. Peer zero serves a signed slot-four sibling
+on an isolated branch from genesis. The other five fetch it via UP 0
+and CE 128. Compare every independently executed sibling map and
+root. Import invalidates eligibility. Fresh coordinators reconstruct
+the complete fork, replay the journal, run strict selection and restore
+eligibility without moving finality. Verify both stored targets and
+the round again. The restart retains the local accepted wire list and
+audit transcript in the test process. SQLite holds the posteriors,
+heads, signer records and decision journal.
