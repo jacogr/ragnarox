@@ -1,0 +1,229 @@
+# Copyright (c) 2026 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Independent Tiny fork and public-key signing coordinator fixtures."""
+
+import ctypes as c
+from functools import cache
+from hashlib import blake2b
+from pathlib import Path
+import struct
+import tempfile
+
+from vote import ROOT, views, message, build_library
+from edkeys import ed25519
+
+HERE = Path(__file__).resolve().parent
+
+
+def digest(data):
+    """Hash exact header or state bytes independently of the native code."""
+    return blake2b(data, digest_size=32).digest()
+
+
+KEYS = ed25519(6, b"")[0]
+CHAPTERS = []
+ROOTS = []
+HEADERS = []
+# The changed electorate swaps two positions, retaining all six identities.
+for slot, parent in enumerate((0, 0, 0, 1, 3)):
+    positions = range(6) if slot < 3 else (0, 2, 1, 3, 4, 5)
+    chapter = bytes([6]) + b"".join(bytes(32) + KEYS[i*32:i*32+32] + bytes(272) for i in positions)
+    CHAPTERS.append(chapter)
+    ROOTS.append(digest(bytes([192, 8]) + bytes(30) + digest(chapter)))
+    prefix = digest(HEADERS[parent]) + ROOTS[parent] if slot else bytes(64)
+    HEADERS.append(prefix + bytes(32) + struct.pack("<I", slot) + bytes(197))
+FIELDS = views(*(v for i, h in enumerate(HEADERS)
+                 for v in (h + (bytes(8) if i else b""), ROOTS[i], CHAPTERS[i])))
+
+
+@cache
+def signed(voter, phase=1, target=3, *, number=1, election=0, alternate=False):
+    """Produce one signed statement from a public test identity."""
+    key = (0, 2, 1, 3, 4, 5)[voter] if election else voter
+    raw = message(digest(HEADERS[0]), election, number, phase, voter,
+                  HEADERS[target], bytes(32) if alternate else ROOTS[target])
+    return raw + ed25519(1, raw, first=key)[1]
+
+
+class Output(c.Structure):
+    """Preserve embedded zeros when borrowing returned payloads."""
+
+    _fields_ = [("data", c.c_void_p), ("length", c.c_uint64)]
+
+    def read(self):
+        """Copy the exact result before another native call."""
+        return c.string_at(self.data, self.length)
+
+
+def bind(image):
+    """Bind the opaque native coordinator fixture once per image."""
+    ptr, size, data = c.c_void_p, c.c_uint64, c.c_char_p
+    image.rx_live_size.restype = size
+    # Keep signing and delivery independent.
+    for name, result, args in (
+        ("open", c.c_bool, [data, size, ptr, c.c_bool]),
+        ("close", c.c_bool, []),
+        ("vote", c.c_bool, [data, size]),
+        ("begin", c.c_int64, [size, c.c_uint8, size, ptr]),
+        ("record", c.c_bool, [size, size, data, size]),
+        ("release", c.c_int64, [size, ptr]),
+    ):
+        fn = getattr(image, "rx_live_" + name)
+        fn.argtypes = [ptr, *args]
+        fn.restype = result
+
+
+def require(ok, label):
+    """Keep checks enabled under optimized Python."""
+    # Report the exact rejected operation.
+    if not ok:
+        raise ValueError(label)
+
+
+class Voter:
+    """One local writer with its own volatile queue and durable store."""
+
+    def __init__(self, image, path, start=True):
+        """Keep all backing storage alive through the session."""
+        self.lib = image
+        self.path = bytes(path)
+        self.obj = (c.c_uint64 * ((image.rx_live_size() + 7) // 8))()
+        require(image.rx_live_open(self.obj, self.path, len(self.path)+1, FIELDS, start), "open")
+        self.output = Output()
+
+    def close(self):
+        """Drop all in-memory decisions and queued bytes."""
+        require(self.lib.rx_live_close(self.obj), "close")
+
+    def reopen(self):
+        """Rebuild the fixture with a fresh SQLite connection and cursor."""
+        self.close()
+        return Voter(self.lib, self.path, False)
+
+    def send(self, wire, expected=True):
+        """Queue during signing and otherwise retain immediately."""
+        require(self.lib.rx_live_vote(self.obj, wire, len(wire)) == expected, "delivery")
+
+    def begin(self, voter, phase=1, target=3, *, refused=False, election=0, number=1):
+        """Verify the exact message returned by a successful reservation."""
+        token = self.lib.rx_live_begin(self.obj, voter, phase, target, c.byref(self.output))
+        # A refusal must be explicit, never a setup error.
+        if refused:
+            require(token == 0, "unexpected signing right")
+            return
+        self.wire = signed(voter, phase, target, election=election, number=number)
+        require(token > 0 and self.output.read() == self.wire[:-64], "request")
+        self.token = token
+        self.target = target
+
+    def record(self, now=11, *, valid=True, expected=True):
+        """Return a supplied signature before, at or after the deadline."""
+        reply = self.wire[-64:] if valid else bytes(64)
+        require(self.lib.rx_live_record(self.obj, self.token, now, reply, 64) == expected, "response")
+
+    def release(self, expected=True):
+        """Drain the queue and compare the exact released envelope."""
+        result = self.lib.rx_live_release(self.obj, self.target, c.byref(self.output))
+        require(result == int(expected), "release status")
+        # A suppressed response must not be used by the caller.
+        if expected:
+            require(self.output.read() == self.wire, "released wire")
+
+
+def exercise(image, directory):
+    """Separate pending, completed, unsafe and racing databases."""
+    v = Voter(image, directory / "normal")
+    v.begin(0)
+    v.send(signed(1, target=4), False)
+    v.send(signed(1, phase=0), False)
+    v.send(signed(1)[:-1], False)
+    v.send(signed(1))
+    v.record()
+    v.release()
+    v.release(False)
+    v = v.reopen()
+    v.begin(0, refused=True)
+    v.send(signed(0))
+    # A quorum is necessary before precommit.
+    v.begin(0, 2, refused=True)
+    # Exercise delayed and repeated delivery before selecting the GHOST.
+    for voter in (4, 3, 2, 4):
+        v.send(signed(voter))
+    v.begin(0, 2)
+    v.record()
+    v.release()
+    v.close()
+
+    v = Voter(image, directory / "suppressed")
+    v.begin(0)
+    v.record()
+    # Simulate a crash after response verification but before release.
+    v = v.reopen()
+    # Five peer votes cannot stand in for our own released prevote.
+    for voter in range(1, 6):
+        v.send(signed(voter))
+    v.begin(0, 2, refused=True)
+    v.begin(1, refused=True)
+    v.close()
+
+    v = Voter(image, directory / "unsafe")
+    v.begin(0)
+    # Different double voters in each phase must suppress publication.
+    for phase in (1, 2):
+        v.send(signed(phase, phase))
+        v.send(signed(phase, phase, alternate=True))
+    v.record()
+    v.release(False)
+    v = v.reopen()
+    v.begin(4, refused=True)
+    v.close()
+
+    v = Voter(image, directory / "timeout")
+    v.begin(0)
+    v.send(signed(2))
+    v.record(15, expected=False)
+    v.record(16, expected=False)
+    v.release(False)
+    v = v.reopen()
+    v.begin(0, refused=True)
+    v.begin(1)
+    v.record(valid=False, expected=False)
+    v = v.reopen()
+    v.begin(1, refused=True)
+    v.begin(3)
+    v = v.reopen()
+    v.begin(3, refused=True)
+    v.close()
+
+    v = Voter(image, directory / "race")
+    v.begin(0)
+    other = Voter(image, v.path, False)
+    other.send(signed(1))
+    other.close()
+    v.record(expected=False)
+    v = v.reopen()
+    v.begin(0, refused=True)
+    v.close()
+
+
+def main():
+    """Run the same externally signed cases at both levels."""
+    names = ("finality", "storage", "chain", "types", "codecs", "audit", "stf",
+             "work", "assurance", "guarantee", "erasure", "merkle", "pvm", "lib/crypto")
+    imports = [arg for path in names for arg in ("-I", f"rx-{Path(path).name}={path}")]
+    imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
+    # Use only the pinned SQLite object and fresh databases under build.
+    for level in ("-O0", "-O3"):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            out = Path(directory)
+            image = build_library(out, HERE / "live.xlls", imports, level=level,
+                                  libraries=(ROOT / "build/storage/sqlite3.o",))
+            bind(image)
+            exercise(image, out)
+            print(level, "coordinator passed", flush=True)
+
+
+# Imports only define the public fixture.
+if __name__ == "__main__":
+    main()

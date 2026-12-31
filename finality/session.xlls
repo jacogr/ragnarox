@@ -1,0 +1,51 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Read decisions against a single immutable chain and exact heads revision.
+&import <lib:slice> { %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { %Chain, @chain.target }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-storage:ballots> { %BallotSpace, @storage.ballots }
+&import <rx-storage:progress> { %ProgressSpace, @progress.current }
+&import <rx-finality:authority> { %Authority, @authority.context, @authority.digest }
+&import <rx-finality:proof> { %ProofContext }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:round> { %RoundView, %RoundSpace, @round.observe }
+
+%VoterSession = &struct { heads: %Heads, context: %ProofContext, round: i64 }
+%SessionSpace = &struct {
+	progress: %ProgressSpace, ballots: %BallotSpace, work: %RoundSpace, scratch: %Slice(i8)
+}
+
+; Recompute the authorized assignment before trusting a recovered cursor.
+define ?%VoterSession @session.open(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %SessionSpace ~space) {
+	~out: %VoterSession
+	~out/heads = %heads
+	~out/context = &try @authority.context(~chain, %history, %changes)
+	%anchor = &try @chain.target(~chain, ~chain/finalized)
+	; The recovered map must describe the exact finalized block.
+	&if !@finality.same(%anchor, %heads/finalized) { &ret(none) }
+	%progress = &try @progress.current(~chain/config, ~s, %heads, ~space/progress)
+	; Reject a different chain even when signing keys overlap.
+	&if !@str.equal(%progress/active/genesis, ~out/context/set/genesis) { &ret(none) }
+	; Require the finalized set number as well as ordered public keys.
+	&if icmp ne i64 %progress/active/set, ~out/context/set/id { &ret(none) }
+	~id: [32 x i8]
+	; Include both commitments at the change anchor.
+	&if !@authority.digest(~chain, ~out/context, ~space/scratch, ~id) { &ret(none) }
+	; Never infer authorization from a matching numeric cursor alone.
+	&if !@str.equal(%progress/active/authority, &(@slice.from<&const i8>(&addr(~id[0]), 32))) { &ret(none) }
+	~out/round = %progress/active/round
+	&ret ~out
+}
+
+; Recover and reauthenticate both phases at the exact supplied revision.
+define ?%RoundView @session.view(&const %Chain ~chain, &const %Store ~s, %VoterSession %session,
+		i64 %round, &ref %SessionSpace ~space) {
+	%items = &try @storage.ballots(~chain/config, ~s, %session/heads, %session/context/set, %round, ~space/ballots)
+	%observed = &try @round.observe(~chain, %session/context, %round, %items/votes, %items/commits, ~space/work)
+	&ret %observed/view
+}

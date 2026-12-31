@@ -1,0 +1,191 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Just-in-time external signing requests for the local GRANDPA voter.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-finality:gate> { %SigningGate, @gate.open, @gate.close }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-chain:history> { %Chain, @chain.target, @chain.find }
+&import <rx-chain:selection> { %ChainAudit, %SelectionSpace }
+&import <rx-finality:authority> { @authority.digest }
+&import <rx-finality:proof> { %ProofContext, @proof.allowed }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:steps> { %RoundState, @step.target }
+&import <rx-finality:vote> { %SignedVote, @finality.message, @finality.verify }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:heads> { %Heads, @heads.read, @heads.match }
+&import <rx-storage:catalog> { %Catalog }
+&import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Complete }
+&import <rx-storage:votes> { %ActiveRound, %VoteIntent, %VoteSpace, @votes.current, @storage.vote, @storage.vote.read, @storage.vote.complete }
+
+%VotingSnapshot = &struct {
+	voter: i64, phase: i8, heads: %Heads, context: %ProofContext, state: %RoundState, audits: %Slice(%ChainAudit), proposal: %SignedVote
+}
+%SigningSpace = &struct {
+	store: %VoteSpace, selection: %SelectionSpace, message: %Slice(i8), scratch: %Slice(i8),
+	authority: [32 x i8], digest: [32 x i8]
+}
+%VoteRequest = &struct { signer: %Bytes, message: %Bytes, token: i64 }
+%SigningSession = &struct {
+	gate: %SigningGate, token: i64, voter: i64, phase: i8, target: i64,
+	set: i64, round: i64, revision: i64, recorded: i1
+}
+
+; Derive both digests anew from authenticated inputs. The message and
+; digests borrow distinct storage and cannot alias a signer response.
+define private i1 @signing.intent(&const %Chain ~chain, %ProofContext %context, %SignedVote %item,
+		&ref %SigningSpace ~space, &ref %VoteIntent ~intent, &ref %Bytes ~message) {
+	~message = &try(success) @finality.message(~chain/config, %context/set, %item/vote, %item/voter, ~space/message)
+	&try @authority.digest(~chain, %context, ~space/scratch, ~space/authority)
+	@blake2b.256(~message, ~space/digest)
+	~intent/signer = %context/set/keys/data[%item/voter]/bytes
+	~intent/active/genesis = %context/set/genesis
+	~intent/active/set = %context/set/id
+	~intent/active/round = %item/vote/round
+	~intent/active/authority = @slice.from<&const i8>(&addr(~space/authority[0]), 32)
+	~intent/phase = %item/vote/phase
+	~intent/digest = @slice.from<&const i8>(&addr(~space/digest[0]), 32)
+	&ret true
+}
+
+; Match the caller's accepted chain to both heads before selecting a vote.
+define private i1 @signing.prepare(&const %Chain ~chain, %VotingSnapshot %snapshot, i64 %voter, i8 %phase,
+		&ref %SigningSpace ~space, &ref %SignedVote ~item, &ref %VoteIntent ~intent, &ref %Bytes ~message) {
+	&try icmp eq i64 %snapshot/voter, %voter
+	&try icmp eq i8 %snapshot/phase, %phase
+	&try %snapshot/heads/eligible
+	&try icmp ule i64 ~chain/count, ~chain/entries/len
+	%anchor = &try(success) @chain.target(~chain, ~chain/finalized)
+	&try @finality.same(%anchor, %snapshot/heads/finalized)
+	%best = &try(success) @chain.find(~chain, %snapshot/heads/best/hash)
+	%head = &try(success) @chain.target(~chain, %best)
+	&try @finality.same(%head, %snapshot/heads/best)
+	%at = &try(success) @step.target(~chain, %snapshot/context, %snapshot/state, %voter, %phase,
+		%snapshot/proposal, ~space/scratch, %snapshot/audits, ~space/selection)
+	~item/voter = %voter
+	~item/vote/phase = %phase
+	~item/vote/round = %snapshot/state/round
+	~item/vote/target = &try(success) @chain.target(~chain, %at)
+	&ret @signing.intent(~chain, %snapshot/context, ~item, ~space, ~intent, ~message)
+}
+
+; Only a fresh committed acquisition returns a message for the signer.
+define ?%VoteRequest @signing.reserve(&const %Chain ~chain, &const %Store ~s, %VotingSnapshot %snapshot,
+		i64 %voter, i8 %phase, i64 %now, i64 %timeout, &ref %SigningSession ~session, &ref %SigningSpace ~space) {
+	; A recorded response requires a publication decision before reuse.
+	&if ~session/recorded { &ret(none) }
+	; Require a new process-local callback identity.
+	&if icmp eq i64 ~session/token, -1 { &ret(none) }
+	~item: %SignedVote = zeroinitializer
+	~intent: %VoteIntent
+	~request: %VoteRequest
+	; Refuse ineligible, stale or incomplete inputs before acquisition.
+	&if !@signing.prepare(~chain, %snapshot, %voter, %phase, ~space, ~item, ~intent, ~request/message) { &ret(none) }
+	%position = &try @chain.find(~chain, ~item/vote/target/hash)
+	; Enter only when the previous queue has drained.
+	&if !@gate.open(~session/gate, %now, %timeout) { &ret(none) }
+	; No open database transaction survives this call.
+	&if %result = @storage.vote(~chain/config, ~s, %snapshot/heads, ~intent, ~space/store) {
+		; Historical and uncertain records cannot authorize new requests.
+		&if icmp eq i8 %result/status, &ReservationStatus::Acquired {
+			~session/voter = %voter
+			~session/phase = %phase
+			~session/target = %position
+			~session/set = %snapshot/context/set/id
+			~session/round = %snapshot/state/round
+			~session/revision = %snapshot/heads/revision
+			~session/token = add i64 ~session/token, 1
+			~request/token = ~session/token
+			~request/signer = ~intent/signer
+			&ret ~request
+		}
+	}
+	~session/gate/waiting = false
+	&ret(none)
+}
+
+; Close on timeout or a missing callback with an empty response. A
+; successful completion only records the signature. Drain intake next.
+define i1 @signing.record(&const %Chain ~chain, &const %Store ~s, %VotingSnapshot %snapshot,
+		i64 %token, i64 %now, %Bytes %response, &ref %SigningSession ~session, &ref %SigningSpace ~space) {
+	&try icmp eq i64 %token, ~session/token
+	&try @gate.close(~session/gate, %now)
+	&try icmp eq i64 %response/len, 64
+	&try icmp eq i64 %snapshot/heads/revision, ~session/revision
+	&try icmp eq i64 %snapshot/context/set/id, ~session/set
+	&try icmp eq i64 %snapshot/state/round, ~session/round
+	~item: %SignedVote = zeroinitializer
+	~intent: %VoteIntent
+	~message: %Bytes
+	&try @signing.prepare(~chain, %snapshot, ~session/voter, ~session/phase, ~space, ~item, ~intent, ~message)
+	~item/signature = %response
+	&try @finality.verify(~chain/config, %snapshot/context/set, ~item, ~space/message)
+	&try @storage.vote.complete(~chain/config, ~s, %snapshot/heads, ~intent, %response, ~space/store)
+	~session/recorded = true
+	&ret true
+}
+
+; Verify a stored completed step against an exact accepted target after
+; restart. Historical evidence alone never grants signing authority.
+define i1 @signing.completed(&const %Chain ~chain, &const %Store ~s, %ProofContext %context, i64 %round,
+		i64 %voter, i8 %phase, i64 %target, &ref %SigningSpace ~space) {
+	&try @proof.allowed(~chain, %context, %target)
+	~item: %SignedVote = zeroinitializer
+	~item/voter = %voter
+	~item/vote/phase = %phase
+	~item/vote/round = %round
+	~item/vote/target = &try(success) @chain.target(~chain, %target)
+	~intent: %VoteIntent
+	~message: %Bytes
+	&try @signing.intent(~chain, %context, ~item, ~space, ~intent, ~message)
+	%stored = &try(success) @storage.vote.read(~chain/config, ~s, zeroinitializer, ~intent, ~space/store)
+	&try icmp eq i8 %stored/status, &ReservationStatus::Complete
+	~item/signature = %stored/signed
+	&ret @finality.verify(~chain/config, %context/set, ~item, ~space/message)
+}
+
+; Take a single publication decision after the coordinator has drained
+; its bounded queue and reconstructed a fresh snapshot for this phase.
+define ?%SignedVote @signing.release(&const %Chain ~chain, &const %Store ~s, %VotingSnapshot %snapshot,
+		&ref %SigningSession ~session, &ref %SigningSpace ~space) {
+	; A prior successful callback is mandatory.
+	&if !~session/recorded { &ret(none) }
+	; During a drain retain the opportunity to decide after the last write.
+	&if icmp ne i64 ~session/gate/queued, 0 { &ret(none) }
+	~session/recorded = false
+	; Never transfer a reply to a later electorate, even for the same key.
+	&if icmp ne i64 ~session/set, %snapshot/context/set/id { &ret(none) }
+	; Suppress stale phases after a round jump.
+	&if icmp ne i64 ~session/round, %snapshot/state/round { &ret(none) }
+	~item: %SignedVote = zeroinitializer
+	~intent: %VoteIntent
+	~message: %Bytes
+	; The selected target must still be safe, timely and eligible.
+	&if !@signing.prepare(~chain, %snapshot, ~session/voter, ~session/phase, ~space, ~item, ~intent, ~message) { &ret(none) }
+	%target = &try @chain.target(~chain, ~session/target)
+	; Do not expose a valid signature for a superseded target.
+	&if !@finality.same(%target, ~item/vote/target) { &ret(none) }
+	%stored = &try @storage.vote.read(~chain/config, ~s, %snapshot/heads, ~intent, ~space/store)
+	; Verify the stored signature before checking live authority.
+	&if icmp ne i8 %stored/status, &ReservationStatus::Complete { &ret(none) }
+	~item/signature = %stored/signed
+	; Storage integrity does not substitute for external authentication.
+	&if !@finality.verify(~chain/config, %snapshot/context/set, ~item, ~space/message) { &ret(none) }
+	; Compare heads and selector again after the historical read.
+	&if !@signing.live(~chain, ~s, %snapshot/heads, ~intent/active, ~space/store) { &ret(none) }
+	&ret ~item
+}
+
+; A read transaction checks the release decision without acquiring a vote.
+define private i1 @signing.live(&const %Chain ~chain, &const %Store ~s, %Heads %expected,
+		%ActiveRound %active, &ref %VoteSpace ~space) {
+	&try @store.begin(~s, false)
+	~m: %Catalog
+	~heads: %Heads
+	~ok: i1 = @heads.read(~chain/config, ~s, ~space/heads, ~m, ~heads)
+	; Withhold the message after any competing revision.
+	&if ~ok { ~ok = @heads.match(~heads, %expected) }
+	; The exact current round and key assignment must still be active.
+	&if ~ok { ~ok = @votes.current(~s, %active) }
+	&ret @store.finish(~s, ~ok)
+}
