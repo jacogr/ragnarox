@@ -30,7 +30,7 @@ def bridge(path, adapter, level):
     # Carry every token at full width through the borrowed-event ABI.
     for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*7),
                        ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
-                       ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
+                       ("begin", [ptr, U]), ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
                        ("apply", [ptr, U, ptr, U]), ("complete", [ptr]), ("ack", [ptr, U, c.c_uint8])):
         fn = getattr(lib, "rx_" + name)
         fn.argtypes = args
@@ -260,9 +260,12 @@ def pages(lib, nodes):
 # Interrupt a traversal, invalidate a second and restart to verified completion.
 def state_pages(lib, a, b, target):
     storage = U * ((lib.rx_sync_size() + 7) // 8)
-    # Discard each partial owner before beginning the next traversal.
-    for revisions in ((17,), (17, 18), (17, 17, 17)):
-        cursor = storage()
+    # Keep one partial owner solely to challenge a later continuation token.
+    replacement = storage()
+    require(lib.rx_begin(replacement, 18), "replacement traversal")
+    # Advance revision 18 once so its second query matches the later revision 17 continuation.
+    for revisions in ((18,), (17,), (17, 18), (17, 17, 17)):
+        cursor = replacement if revisions == (18,) else storage()
         # Two separate rows and a final empty suffix establish full coverage.
         for index, rev in enumerate(revisions):
             require(lib.rx_state(a.owner, target, cursor), "state query")
@@ -287,9 +290,27 @@ def state_pages(lib, a, b, target):
                 require(len(reply[5]) == (32, 35, 0)[index], "pair extent")
                 token = reply[1]
                 require(not lib.rx_ack(a.owner, token, ACCEPT), "unchecked state acceptance")
-                require(lib.rx_apply(a.owner, token, cursor, rev) == (rev == 17), "revision")
-                # Reject stale state and ensure every successful token is spent.
-                require(lib.rx_ack(a.owner, token, REJECT) == (rev != 17), "spent state token")
+                # A replacement cursor produces the same first wire at a different revision.
+                if index == 0 and rev == 17:
+                    fresh = storage()
+                    require(lib.rx_begin(fresh, 18), "replacement cursor")
+                    before = bytes(fresh)
+                    require(not lib.rx_apply(a.owner, token, fresh, 18), "replacement revision")
+                    require(not lib.rx_apply(a.owner, token, fresh, 17), "replacement cursor")
+                    require(bytes(fresh) == before, "replacement cursor changed")
+                if index == 1:
+                    # Even a partially staged replacement must remain byte-for-byte unchanged.
+                    before = bytes(replacement)
+                    require(not lib.rx_apply(a.owner, token, replacement, 18), "replacement continuation")
+                    require(bytes(replacement) == before, "replacement staging changed")
+                # Only the original revision can consume the retained token.
+                current = rev == revisions[0]
+                before = bytes(cursor)
+                require(lib.rx_apply(a.owner, token, cursor, rev) == current, "revision")
+                # A stale local target must not invalidate the original cursor either.
+                if not current:
+                    require(bytes(cursor) == before, "stale target changed staging")
+                require(lib.rx_ack(a.owner, token, REJECT) == (not current), "spent state token")
                 require(lib.rx_complete(cursor) == (index == 2), "publication")
                 break
             # Retire the transfer before requesting the next range.

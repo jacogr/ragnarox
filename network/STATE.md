@@ -117,7 +117,9 @@ supplies a trusted root.
 ## Live Tiny pages
 
 Use `@network.session.state` with the selected peer and active traversal.
-It copies the 98-byte query into the same outgoing slot as CE 128. On
+It retains the 98-byte query and its local revision in the outgoing slot
+shared with CE 128. Only the query goes on the wire. A revision mismatch
+leaves the token available for rejection and the supplied cursor untouched. On
 kind 129 the responder calls `@network.session.serve` with a pinned view
 matching the requested hash. Release the view after the call. The session
 retains separate frames for the witness (up to 497 nodes or 31,808 bytes)
