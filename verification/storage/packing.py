@@ -51,7 +51,11 @@ def tree(rows):
         nodes[index] = node
         return blake2b(node, digest_size=32).digest()
 
-    return visit(0, len(items), 1), nodes
+    # Break the recursive closure cycle promptly so earlier maps do not
+    # accumulate in worker RSS while later versions are being measured.
+    root = visit(0, len(items), 1)
+    del visit
+    return root, nodes
 
 
 def pack(groups):
