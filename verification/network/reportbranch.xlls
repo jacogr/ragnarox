@@ -1,0 +1,163 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local report-branch producer. Decode the actual slot-one posterior.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.le16 }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty }
+&import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, @guarantee.prepare }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-pvm:memory> { %Page }
+&import <rx-stf:history> { @history.correct }
+&import <rx-stf:reportrotation> { @reports.rotation }
+&import <rx-stf:prior> { %PriorSpace, @prior.read }
+&import <rx-stf:services> { @services.init }
+&import <rx-stf:reportcontext> { %ReportAncestor, %ReportAccount }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:item> { %WorkItem }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:stateactivity> { %ValidatorStats, %CoreStats, %ServiceStats }
+&import <rx-types:stateauth> { %AuthPool }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statework> { %Assignment, %ReadySlot }
+&import <rx-work:distribution> { %ShardPair }
+&import <rx-work:offline> { %OfflineSpace }
+
+%Buffers = &struct {
+	items: [1 x %WorkItem], pages: [2 x %Page], output: [36 x i8], args: [36 x i8],
+	variable: [38 x i8], padded: [684 x i8], audit: [2046 x i8], pairs: [1023 x %ShardPair],
+	leaves: [1023 x %Bytes], report: [512 x i8]
+}
+
+; Bind a distinct set of pages, descriptors and output buffers for each role.
+define private void @space(&ref %OfflineSpace ~s, &ref %Buffers ~b) {
+	~s/bundle/items = @slice.from(&addr(~b/items[0]), 1)
+	~s/work/auth/pages = @slice.from(&addr(~b/pages[0]), 2)
+	~s/work/auth/output = @slice.from(&addr(~b/output[0]), 36)
+	~s/work/refine/pages = ~s/work/auth/pages
+	~s/work/refine/output = ~s/work/auth/output
+	~s/work/refine/args = @slice.from(&addr(~b/args[0]), 36)
+	~s/outputs/variable = @slice.from(&addr(~b/variable[0]), 38)
+	~s/distribution/padded = @slice.from(&addr(~b/padded[0]), 684)
+	~s/distribution/audit = @slice.from(&addr(~b/audit[0]), 2046)
+	~s/distribution/pairs = @slice.from(&addr(~b/pairs[0]), 1023)
+	~s/distribution/leaves = @slice.from(&addr(~b/leaves[0]), 1023)
+	~s/report = @slice.from(&addr(~b/report[0]), 512)
+	&ret
+}
+
+; Sixteen chapter values followed by three service key/value pairs,
+; parent header hash, independently committed state and work package.
+define i1 @rx_produce(i1 %full, ptr(&const %Bytes) %args, ptr(i8) %out) {
+	~head: %GuaranteeHead = zeroinitializer
+	~head/config = @config.tiny()
+	~head/epoch/period = 4
+	; Use the profile selected by the configured chain.
+	&if %full {
+		~head/config = @config.full()
+		~head/epoch/period = 10
+	}
+	~rows: [3 x %StateEntry]
+	~i: i64 = 0
+	; Supply the account, its public code and the availability history.
+	&while icmp ult i64 ~i, 3 {
+		%at = add i64 16, &(mul i64 ~i, 2)
+		%key = %args[%at]
+		&try icmp eq i64 %key/len, 31
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~rows[~i]/key[0]), ptr %key/data, i64 31, i1 false)
+		~rows[~i]/value = %args[&(add i64 %at, 1)]
+		~i = add i64 ~i, 1
+	}
+	~pools: [341 x %AuthPool]
+	~blocks: [1 x %RecentBlock]
+	~peaks: [1 x %Peak]
+	~pending: [1023 x %ValidatorKey]
+	~active: [1023 x %ValidatorKey]
+	~previous: [1023 x %ValidatorKey]
+	~staging: [1023 x %ValidatorKey]
+	~assign: [341 x %Assignment]
+	~current: [1023 x %ValidatorStats]
+	~old: [1023 x %ValidatorStats]
+	~cores: [341 x %CoreStats]
+	~stats: [1 x %ServiceStats]
+	~ready: [600 x %ReadySlot]
+	~done: [600 x %Bytes]
+	~accounts: [1 x %ReportAccount]
+	~p: %PriorSpace = zeroinitializer
+	~p/pools = @slice.from(&addr(~pools[0]), 341)
+	~p/blocks = @slice.from(&addr(~blocks[0]), 1)
+	~p/peaks = @slice.from(&addr(~peaks[0]), 1)
+	~p/pending = @slice.from(&addr(~pending[0]), 1023)
+	~p/active = @slice.from(&addr(~active[0]), 1023)
+	~p/previous = @slice.from(&addr(~previous[0]), 1023)
+	~p/staging = @slice.from(&addr(~staging[0]), 1023)
+	~p/assignments = @slice.from(&addr(~assign[0]), 341)
+	~p/activity/current = @slice.from(&addr(~current[0]), 1023)
+	~p/activity/previous = @slice.from(&addr(~old[0]), 1023)
+	~p/activity/cores = @slice.from(&addr(~cores[0]), 341)
+	~p/activity/services = @slice.from(&addr(~stats[0]), 1)
+	~p/ready = @slice.from(&addr(~ready[0]), 600)
+	~p/history = @slice.from(&addr(~done[0]), 600)
+	~p/accounts = @slice.from(&addr(~accounts[0]), 1)
+	%extra = @slice.from<&const %StateEntry>(&addr(~rows[0]), 3)
+	%chapters = @slice.from<&const %Bytes>(%args, 16)
+	%prior = &try(success) @prior.read(~head/config, %chapters, %extra, ~p)
+	&try icmp eq i32 %prior/slot/value, 1
+	&try icmp eq i64 %prior/context/history/blocks/len, 1
+	~head/hash/bytes = %args[22]
+	&try @str.equal(~head/hash/bytes, ~blocks[0]/header/bytes)
+	~head/epoch/slot/value = 2
+	~head/epoch/entropy = %prior/entropy
+	~head/epoch/active = %prior/active
+	~head/epoch/previous = %prior/previous
+	~head/offenders = %prior/sets/offenders
+	~head/context = %prior/context
+	~head/context/horizon = select i1 %full, i32 14400, i32 24
+	~link: %ReportAncestor
+	~link/header = ~head/hash
+	~link/slot = %prior/slot
+	~link/state/bytes = %args[23]
+	~corrected: %RecentBlock
+	~head/context/history = &try(success) @history.correct(%prior/context/history, ~link/state, &(@slice.from(&addr(~corrected), 1)))
+	~head/context/retained = @slice.from(&addr(~link), 1)
+	~history: %HistoricalView
+	~history/anchor = ~link
+	~history/services = @services.init(%extra, zeroinitializer, zeroinitializer)
+	~d: %GuaranteeDuty = zeroinitializer
+	~d/head = ~head/hash
+	~d/slot = ~head/epoch/slot
+	~d/signed = ~d/slot
+	~d/core/value = 1
+	~input: %Proposal = zeroinitializer
+	~input/wire = %args[24]
+	~field: %ErasureField
+	@erasure.init(~field)
+	~producer: %Buffers
+	~bundle: [265 x i8]
+	~s: %CandidateSpace = zeroinitializer
+	~s/bundle = @slice.from(&addr(~bundle[0]), 265)
+	@space(~s/offline, ~producer)
+	~rotation: [1023 x i16]
+	%assigned = &try(success) @reports.rotation(~head/config, ~head/epoch, false, &(@slice.from(&addr(~rotation[0]), 1023)))
+	~i = 0
+	; Only a member of the actual slot-two rotation can prepare this work.
+	&while icmp ult i64 ~i, %prior/active/len {
+		&if icmp eq i16 ~rotation[~i], 1 {
+			~d/validator = ~i
+			~candidate = &try(success) @guarantee.prepare(~head, ~d, ~history, ~field, ~input, ~s)
+			&try icmp uge i64 ~candidate/team/count, 2
+			&try @str.equal(~candidate/bundle, ~input/wire)
+			~w: %Writer = @writer.from(@slice.from(%out, 435))
+			&try @bytes.write.fixed(~w, 431, ~candidate/made/wire)
+			&try @writer.le16(~w, &(trunc i64 ~candidate/team/members[0]/index to i16))
+			&ret @writer.le16(~w, &(trunc i64 ~candidate/team/members[1]/index to i16))
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
