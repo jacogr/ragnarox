@@ -1,0 +1,145 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; The Python driver opens a fresh session per delivery and per round read.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:ballots> { %BallotSpace, %BallotHash, @storage.ballot, @storage.ballots }
+&import <rx-finality:vote> { %Electorate, %SignedVote, @finality.encode }
+
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-chain:history> { %ChainEntry, @chain.start }
+&import <rx-finality:proof> { %ProofContext }
+&import <rx-finality:support> { %VoteWeight }
+&import <rx-finality:tally> { %VotePair }
+&import <rx-finality:round> { %RoundMessages, %RoundSpace, @round.observe }
+
+; Reconstruct the round against the actual stored anchor. Each of the two
+; voters signed conflicting posterior roots in a different phase.
+define private i1 @halt(&const %Store ~db, i64 %revision, %Electorate %set, %RoundMessages %messages) {
+	~link: [400 x i8]
+	~history: %HistorySpace
+	~history/link = @slice.from(&addr(~link[0]), 400)
+	%cfg = @config.tiny()
+	%first = &try(success) @storage.history(%cfg, ~db, %revision, 0, ~history)
+	~entry: %ChainEntry
+	~chain = &try(success) @chain.start(%cfg, %first/target/header, %first/target/root, @slice.from(&addr(~entry), 1))
+	~change: i1 = false
+	~context: %ProofContext = zeroinitializer
+	~context/set = %set
+	~context/changes = @slice.from<&const i1>(&addr(~change), 1)
+	~pairs: [12 x %VotePair]
+	~weights: [2 x %VoteWeight]
+	~scratch: [385 x i8]
+	~work: %RoundSpace
+	~work/votes/voters = @slice.from(&addr(~pairs[0]), 6)
+	~work/commits/voters = @slice.from(&addr(~pairs[6]), 6)
+	~work/votes/weights = @slice.from(&addr(~weights[0]), 1)
+	~work/commits/weights = @slice.from(&addr(~weights[1]), 1)
+	~work/votes/scratch = @slice.from(&addr(~scratch[0]), 385)
+	~work/commits/scratch = ~work/votes/scratch
+	%e = &try(success) @round.observe(~chain, ~context, 9, %messages/votes, %messages/commits, ~work)
+	&try icmp eq i64 %e/offenders, 2
+	&try icmp eq i64 %e/view/candidate, -1
+	&ret %e/view/unsafe
+}
+
+; Return the starting revision on success. A zero result is a refusal.
+define private ?i64 @exercise(&const %Store ~db, i64 %round, i64 %votes, i64 %commits, i64 %cap, i1 %stale, ptr(&const %Bytes) %fields) {
+	%cfg = @config.tiny()
+	~tmp: [1600 x i8]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[0]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~h = &try @storage.heads(%cfg, ~db, ~read)
+	; A changed expected revision must fail even with identical targets.
+	&if %stale { ~h/revision = sub i64 ~h/revision, 1 }
+	~keys: [6 x %Ed25519Key]
+	~i: i64 = 0
+	; Keep the electorate independent from all received votes.
+	&while icmp ult i64 ~i, 6 {
+		%offset = mul i64 ~i, 32
+		~keys[~i]/bytes = @slice.from<&const i8>(&addr(%fields[0]/data[%offset]), 32)
+		~i = add i64 ~i, 1
+	}
+	~set: %Electorate
+	~set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), 6)
+	~set/id = 17
+	~set/genesis = %fields[1]
+	~row: [449 x i8]
+	~space: %BallotSpace = zeroinitializer
+	~space/heads/best = @slice.from(&addr(~tmp[800]), 400)
+	~space/heads/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	~space/row = @slice.from(&addr(~row[0]), 449)
+	; Round zero selects delivery of a single wire.
+	&if icmp eq i64 %round, 0 {
+		; Only a committed delivery succeeds.
+		&if !@storage.ballot(%cfg, ~db, ~h, ~set, %fields[2], ~space) { &ret(none) }
+		&ret ~h/revision
+	}
+	~items: [24 x %SignedVote]
+	~hashes: [24 x %BallotHash]
+	~bytes: [10776 x i8]
+	~space/messages/votes = @slice.from(&addr(~items[0]), 12)
+	~space/messages/commits = @slice.from(&addr(~items[12]), 12)
+	~space/bytes = @slice.from(&addr(~bytes[0]), %cap)
+	~space/hashes = @slice.from(&addr(~hashes[0]), 24)
+	%result = &try @storage.ballots(%cfg, ~db, ~h, ~set, %round, ~space)
+	; Compare both lengths before indexing the expected wires.
+	&if icmp ne i64 %result/votes/len, %votes { &ret -1 }
+	; A missing precommit changes the round outcome.
+	&if icmp ne i64 %result/commits/len, %commits { &ret -1 }
+	~i = 0
+	; Re-encode after the full read to detect overwritten hashes or wires.
+	&while icmp ult i64 ~i, &(add i64 %votes, %commits) {
+		~item: %SignedVote
+		; The fixture lists prevotes first.
+		&if icmp ult i64 ~i, %votes {
+			~item = %result/votes/data[~i]
+		; Precommits have a separate backing slice.
+		} &else {
+			%j = sub i64 ~i, %votes
+			~item = %result/commits/data[%j]
+		}
+		; A failed re-encoding after a successful read is a test failure.
+		&if %wire = @finality.encode(%cfg, ~set, ~item, ~space/row) {
+			%at = add i64 ~i, 2
+			; Require exact signature and posterior root bytes.
+			&if !@str.equal(%wire, %fields[%at]) { &ret -1 }
+		; Distinguish invalid output from a refused read.
+		} &else {
+			&ret -1
+		}
+		~i = add i64 ~i, 1
+	}
+	; The split pairs in round nine must still halt adoption after reopening.
+	&if and i1 &(icmp eq i64 %round, 9), &(icmp ne i64 %votes, 0) {
+		; An inconclusive reconstruction must fail the fixture.
+		&if !@halt(~db, ~h/revision, ~set, %result) { &ret -1 }
+	}
+	&ret ~h/revision
+}
+
+; Reject malformed bridge capacities before opening a native handle.
+define i64 @rx_ballots(ptr(&const i8) %file, i64 %length, i64 %round, i64 %votes, i64 %commits, i64 %cap,
+		i1 %stale, ptr(&const %Bytes) %fields) {
+	; Six independent Tiny keys and bounded output storage are required.
+	&if icmp ne i64 %fields[0]/len, 192 { &ret 0 }
+	; Avoid extending the local byte array.
+	&if icmp ugt i64 %cap, 10776 { &ret 0 }
+	; Always close after a refusal, including corrupt data tests.
+	&if %s = @sqlite.open(@slice.from<&const i8>(%file, %length)) {
+		~db = %s
+		~rev: i64 = 0
+		; Preserve failure on rejected messages and reads.
+		&if %ok = @exercise(~db, %round, %votes, %commits, %cap, %stale, %fields) { ~rev = %ok }
+		; Require a clean close before reporting success.
+		&if @sqlite.close(~db) { &ret ~rev }
+	}
+	&ret 0
+}
