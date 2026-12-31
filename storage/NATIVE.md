@@ -297,3 +297,21 @@ payload and advertised availability. A retired state can coexist with
 an available block and conversely. An advertised payload still needs
 a checked read. A missing live extent is an error. Releasing the handle
 expires all borrowed metadata, independent of other generations.
+
+## Bounded read-only replay
+
+`@bounded.open` reconstructs one verified generation under the same
+admission lock using a caller-bounded operation index, copied key bytes
+and one transaction scratch buffer. It rechecks every header, operation
+and payload before admitting the pin. The scratch buffer expires on
+return. The descriptor, keys and index remain live through close.
+A reader uses its own file position and rechecks the digest of each
+requested value after copying it from disk. Read damage fences the pin.
+
+Run `python3 -B verification/storage/bounded.py --level 3` and repeat
+at level 0. Check independent old and new pins, short scratch, corruption
+after admission and rejection after close. The descriptor remains safe
+when the writer appends and removes only unpublished tails. Physical
+compaction or in-place reclamation requires independent pin coordination.
+This experiment still uses a full resident writer and linear reverse
+key search. Index cost grows with retained operations.
