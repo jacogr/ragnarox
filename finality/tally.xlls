@@ -1,0 +1,134 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Authenticate a single phase, preserving signed evidence independently
+; of the order in which the corresponding blocks are imported.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.find, @chain.target }
+&import <rx-finality:vote> { %Electorate, %SignedVote, @voter.valid, @voter.enabled, @finality.verify }
+&import <rx-finality:support> { %Participation, %VoteWeight, %PhaseSupport, @finality.support }
+
+; Indices borrow the immutable authenticated input, with -1 for absence.
+%VotePair = &struct { first: i64, second: i64, block: i64 }
+%PhaseSpace = &struct { voters: %Slice(%VotePair), weights: %Slice(%VoteWeight), scratch: %Slice(i8) }
+%PhaseTally = &struct { voters: %Slice(%VotePair), counts: %Participation, result: %PhaseSupport }
+
+; Equal signed headers with different posterior state are different votes.
+define i1 @finality.same(%ChainTarget %a, %ChainTarget %b) {
+	&try @str.equal(%a/hash, %b/hash)
+	&try @str.equal(%a/root, %b/root)
+	&ret @str.equal(%a/header, %b/header)
+}
+
+; Verify even repeated or excess messages. Retain at most one pair per
+; voter for proof of equivocation within this exact phase and round.
+define private i1 @observe(%Slice(&const %SignedVote) %items, i64 %i, %Slice(%VotePair) %voters) {
+	%v = %items/data[%i]/voter
+	&try icmp ult i64 %v, %voters/len
+	%prior = add i64 %voters/data[%v]/first, 0
+	; No other evidence is needed after a distinct pair.
+	&if icmp ne i64 %voters/data[%v]/second, -1 { &ret true }
+	; Preserve the first authenticated statement for comparison.
+	&if icmp eq i64 %prior, -1 {
+		%voters/data[%v]/first = %i
+	; Retransmission or a new signature for the same target has no weight.
+	} &else {
+		; Compare both identities before treating this as equivocation.
+		&if !@finality.same(%items/data[%prior]/vote/target, %items/data[%i]/vote/target) {
+			%voters/data[%v]/second = %i
+		}
+	}
+	&ret true
+}
+
+; Resolve a singleton only through an accepted signed header and its exact
+; posterior root. A missing transition never supplies positive support.
+define private ?i64 @resolve(&const %Chain ~chain, %ChainTarget %target) {
+	%index = &try @chain.find(~chain, %target/hash)
+	%actual = &try @chain.target(~chain, %index)
+	; Never silently reinterpret a disagreement about state as our own root.
+	&if !@finality.same(%actual, %target) { &ret(none) }
+	&ret %index
+}
+
+; Supply an authenticated electorate and a chain of accepted transitions.
+; Results borrow the input evidence and caller-owned descriptor storage.
+define ?%PhaseTally @finality.tally(&const %Chain ~chain, %Electorate %set, i64 %round, i8 %phase,
+		%Slice(&const %SignedVote) %items, %PhaseSpace %space) {
+	%n = %set/keys/len
+	; The denominator includes all positions, even disabled ones.
+	&if !@voter.valid(~chain/config, %set) { &ret(none) }
+	; Require an accepted genesis before reading its hash.
+	&if icmp eq i64 ~chain/count, 0 { &ret(none) }
+	; The public slice can hold unused entries beyond the accepted prefix.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	%genesis = &try @chain.target(~chain, 0)
+	; Never mix signatures from independent chains.
+	&if !@str.equal(%set/genesis, %genesis/hash) { &ret(none) }
+	; Round zero describes the initial finalized anchor only.
+	&if icmp eq i64 %round, 0 { &ret(none) }
+	; Primary proposals are advisory and cannot contribute to a quorum.
+	&if icmp ult i8 %phase, 1 { &ret(none) }
+	; Only prevotes and precommits have separate tallies.
+	&if icmp ugt i8 %phase, 2 { &ret(none) }
+	~out: %PhaseTally = zeroinitializer
+	~out/counts/positions = %n
+	~out/voters = &try @slice.sub(%space/voters, 0, %n)
+	%weights = &try @slice.sub(%space/weights, 0, ~chain/count)
+	~i: i64 = 0
+	; Never let a previous invocation supply evidence or missing positions.
+	&while icmp ult i64 ~i, %n {
+		~out/voters/data[~i]/first = -1
+		~out/voters/data[~i]/second = -1
+		~out/voters/data[~i]/block = -1
+		; Only an enabled key can supply additional potential votes.
+		&if @voter.enabled(%set, ~i) { ~out/counts/enabled = add i64 ~out/counts/enabled, 1 }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Fail the batch on any bad signature, even after quorum.
+	&while icmp ult i64 ~i, %items/len {
+		%item = %items/data[~i]
+		; An old round cannot attest to this one.
+		&if icmp ne i64 %item/vote/round, %round { &ret(none) }
+		; Crossing phases is neither agreement nor equivocation.
+		&if icmp ne i8 %item/vote/phase, %phase { &ret(none) }
+		; Validate target, registered key, envelope and signature together.
+		&if !@finality.verify(~chain/config, %set, %item, %space/scratch) { &ret(none) }
+		; Record only authenticated indices.
+		&if !@observe(%items, ~i, ~out/voters) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each block begins with no direct singleton votes.
+	&while icmp ult i64 ~i, ~chain/count {
+		%weights/data[~i]/direct = 0
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each voter now contributes to at most one category.
+	&while icmp ult i64 ~i, %n {
+		%pair = ~out/voters/data[~i]
+		; A verified pair counts once everywhere, even before ancestry arrives.
+		&if icmp ne i64 %pair/second, -1 {
+			~out/counts/equivocations = add i64 ~out/counts/equivocations, 1
+		; Only a single signed statement needs block resolution.
+		} &else {
+			; Never dereference the absence sentinel.
+			&if icmp ne i64 %pair/first, -1 {
+				; Direct support belongs to the exact target.
+				&if %at = @resolve(~chain, %items/data[%pair/first]/vote/target) {
+					~out/voters/data[~i]/block = %at
+					%weights/data[%at]/direct = add i64 %weights/data[%at]/direct, 1
+				; Preserve unresolved evidence for later re-evaluation.
+				} &else {
+					~out/counts/unresolved = add i64 ~out/counts/unresolved, 1
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~out/result = &try @finality.support(~chain, ~out/counts, %weights)
+	&ret ~out
+}

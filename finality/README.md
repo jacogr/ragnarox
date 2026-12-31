@@ -85,3 +85,6 @@ at `-O3`. Run `python3 -B verification/finality/vote.py` with Node.js
 to check independently constructed messages using public test keys.
 The structural headers in these codec tests are synthetic. They test
 framing and signatures separately from block admission.
+
+See [phase support](SUPPORT.md) for verified vote accounting, unresolved
+targets and the fixed-denominator quorum rule.
