@@ -31,7 +31,7 @@ def bridge(path, adapter, level):
     for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*9),
                        ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
                        ("column", [ptr, U, ptr, ptr, ptr]), ("shard", [ptr, ptr, ptr]),
-                       ("publish", [ptr, ptr, ptr]), ("bundle", [ptr, ptr, ptr]), ("answer", [ptr, U, ptr]),
+                       ("publish", [ptr, ptr, c.c_uint8, ptr]), ("bundle", [ptr, ptr, ptr]), ("answer", [ptr, U, ptr]),
                        ("begin", [ptr, U]), ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
                        ("apply", [ptr, U, ptr, U]), ("complete", [ptr]), ("ack", [ptr, U, c.c_uint8])):
         fn = getattr(lib, "rx_" + name)
@@ -54,7 +54,7 @@ def poll(lib, node, now, budget, common=False):
         require(peer.size == 32 and body.size <= 262144, "borrowed span")
         # A requester must receive the same query it sent alongside the checked response.
         if common:
-            require(request.size <= {145: 2048, 129: 98}.get(kind.value, 37), "retained request")
+            require(request.size <= {145: 2048, 141: 97, 129: 98}.get(kind.value, 37), "retained request")
             event = (c.string_at(peer.data, peer.size), token.value, kind.value, response.value,
                     c.string_at(request.data, request.size), c.string_at(body.data, body.size))
             # A column needs all three messages, including its empty segment frame.
@@ -261,7 +261,8 @@ def pages(lib, nodes):
     require(sent, "missing wrong-parent response")
     state_pages(lib, a, b, target)
     bundles(lib, a, b, target)
-    judgments(lib, a, b, target)
+    publications(lib, a, b, target, 145)
+    publications(lib, a, b, target, 141)
     columns(lib, a, b, target)
     # Withhold the other endpoint until the new request expires.
     require(lib.rx_fetch(a.owner, target), "retry after malformed page")
@@ -302,12 +303,13 @@ def columns(lib, a, b, target):
 
 
 # Preserve an identical publication across a remote refusal and a successful retry.
-def judgments(lib, a, b, target):
-    require(not lib.rx_publish(a.owner, target, c.byref(view(b""))), "empty judgment")
-    require(not lib.rx_publish(a.owner, target, c.byref(view(bytes(2049)))), "long judgment")
+def publications(lib, a, b, target, kind):
+    size, limit = (97, 97) if kind == 141 else (103, 2048)
+    require(not lib.rx_publish(a.owner, target, kind, c.byref(view(bytes(96 if kind == 141 else 0)))), "empty publication")
+    require(not lib.rx_publish(a.owner, target, kind, c.byref(view(bytes(limit + 1)))), "long publication")
     # The maximum-size synthetic batch also exercises partial transport operations.
-    for body, decision in ((bytes(103), REJECT), (bytes(103), ACCEPT), (bytes(range(256))*8, ACCEPT)):
-        require(lib.rx_publish(a.owner, target, c.byref(view(body))), "publication")
+    for body, decision in ((bytes(size), REJECT), (bytes(size), ACCEPT), ((bytes(range(256))*8)[:limit], ACCEPT)):
+        require(lib.rx_publish(a.owner, target, kind, c.byref(view(body))), "publication")
         require(not lib.rx_fetch(a.owner, target), "publication slot")
         deadline = time.monotonic() + 10
         held = None
@@ -318,25 +320,25 @@ def judgments(lib, a, b, target):
             incoming = poll(lib, b, 5500, 50, True)
             # Bind the decision to the expected peer and exact request.
             if incoming:
-                require(not decided and incoming[0] == a.key and incoming[2:] == (145, False, b"", body), "judgment")
+                require(not decided and incoming[0] == a.key and incoming[2:] == (kind, False, b"", body), "publication")
                 token = incoming[1]
                 # Defer once, checking both the original token and payload on redelivery.
                 if held is None:
                     held = token
-                    require(lib.rx_ack(b.owner, token, DEFER), "defer judgment")
+                    require(lib.rx_ack(b.owner, token, DEFER), "defer publication")
                 # Only the original token may resolve a deferral.
                 else:
-                    require(held == token and lib.rx_ack(b.owner, token, decision), "judgment decision")
+                    require(held == token and lib.rx_ack(b.owner, token, decision), "publication decision")
                     require(not lib.rx_ack(b.owner, token, decision), "spent decision")
                     decided = True
             response = poll(lib, a, 5500, 50, True)
             # A refusal must retire without a response event.
             if response:
                 require(decided and not confirmed and decision == ACCEPT, "unexpected FIN")
-                require(response[0] == b.key and response[2:] == (145, True, body, b""), "receipt")
+                require(response[0] == b.key and response[2:] == (kind, True, body, b""), "receipt")
                 require(lib.rx_ack(a.owner, response[1], ACCEPT), "receipt release")
                 confirmed = True
-        require(decided and confirmed == (decision == ACCEPT), "judgment result")
+        require(decided and confirmed == (decision == ACCEPT), "publication result")
 
 
 # Check exact transport bytes, shared slots and reset on an unavailable bundle.
@@ -539,7 +541,7 @@ def main():
                 nodes.append(node)
             exercise(lib, nodes)
             pages(lib, nodes)
-            print(level, "UP 0, CE 128, CE 129, CE 137, CE 145 and CE 147 sessions passed", flush=True)
+            print(level, "UP 0, CE 128, CE 129, CE 137, CE 141, CE 145 and CE 147 sessions passed", flush=True)
 
 
 # Do not open listeners on import.

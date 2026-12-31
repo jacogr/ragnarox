@@ -262,6 +262,11 @@ using segment shards from assurers.
 
 ## Receiving CE 141
 
+Publish the exact 97-byte Tiny statement with `@network.session.audit`
+and kind 141. Check the historical parent, attester and signed body before
+accepting delivery. Keep the durable reservation through reconnects until
+the matching FIN receipt. A receipt records transport completion only.
+
 Use one zero-initialized `%AssuranceInbox` per immutable
 `%AssuranceHead`. Assign the head and disjoint, stable `items` and
 `storage` arrays. Allocate one `%Assurance` and one `%AssuranceData`
