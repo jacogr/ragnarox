@@ -301,6 +301,7 @@ def consecutive(lib, a, b, other, query, wire):
                 # Recovered announcement streams may share this link.
                 if request and request[2] == 0:
                     require(lib.rx_ack(other.owner, request[1], ACCEPT), "parallel greeting")
+                # Serve the independent fetch while the original request remains deferred.
                 elif request:
                     require(request[0] == a.key and request[2:] == (128, False, b"", query), "parallel request")
                     require(lib.rx_reply(other.owner, request[1], c.byref(view(wire))), "parallel reply")
