@@ -183,3 +183,45 @@ This checks protocol delivery in one test process. The independent
 genesis replay and the audited coordinator use separate SQLite archives.
 It does not demonstrate process restart or generate signatures for a
 live node. Those checks belong to the standalone node exercise.
+
+## Replay captured Tiny audit shards
+
+Follow the [Tiny recovery instructions](../node/AUDIT.md#recovery-from-three-distinct-assurers)
+to build the diagnostic node with public test identities and run the
+[shard panel](../verification/node/shardpanel.py). Keep its stopped
+output directory intact. The verifier can replay the same capture at
+both optimization levels.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/network/receipts.py build/shard611 --level 0
+python3 -B verification/network/receipts.py build/shard611 --level 3
+```
+
+The verifier checks owner five's stopped, partial and final archives
+with the [storage verifier](../verification/storage/audit_replay.py).
+It compares the binary event log with the recorded CE 138 request,
+chunk and justification bytes and the sampled heads. It uses the
+original core-one assignment and the five signed assurances to bind
+each reported peer key to its historical position.
+
+The controller records each launch before starting the process.
+The verifier checks both sessions against those timestamps. The
+original replies must be acquired again after restart in either order. Only the
+three responses from the last process supply the reconstructed bundle.
+An independent Python decoder checks the tagged Merkle paths and uses
+direct polynomial interpolation. The native decoder uses the same
+captured inputs. Both must recover the canonical 265 bytes in every
+arrival order. Partial sets must withhold output. Duplicate positions,
+changed identities, malformed bodies and altered proofs must fail.
+
+Finally, the verifier uses the slot-one services and commitments to
+execute the recovered package again. It checks the resulting signing
+message and the exact recorded judgment without generating a signature.
+The JSON output includes the judgment revision and the time before the
+first guarantor restart in milliseconds. The journal revision of the
+fifth distinct valid positive must precede observed selection. Selection
+and finality revisions come from head samples and can lag the changes.
+The replay checks application events and their association with public
+peer identities. The panel supplies transport authentication. Keep these
+tests outside normal CI.
