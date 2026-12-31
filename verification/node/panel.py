@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "verification/storage"))
 from restart import agreement, compare, inspect, read_stopped, summary
 
 
-def prepare(binary, configs, runtime):
+def prepare(binary, configs, runtime, *, epoch_offset=10):
     """Populate a new self-contained directory before starting the slot clock."""
     runtime.mkdir(mode=0o700)
     image = runtime / "ragnarox"
@@ -38,7 +38,7 @@ def prepare(binary, configs, runtime):
         once([image, "init", data, config], 0)
         commands.append([image, "run", data, config, "--loopback", overlay, "--mcp"])
     ports, payload = layout()
-    epoch = int(time.time()) + 10
+    epoch = int(time.time()) + epoch_offset
     overlay.write_bytes(payload + epoch.to_bytes(8, "little"))
     print(runtime, epoch, ports, flush=True)
     return commands, epoch
