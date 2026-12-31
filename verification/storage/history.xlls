@@ -23,6 +23,8 @@
 &import <rx-storage:proposal> { %ProposalIntent, %ProposalSpace, @storage.proposal, @storage.proposal.read, @storage.proposal.complete }
 &import <rx-storage:reservation> { &ReservationStatus::Acquired, &ReservationStatus::Refused, &ReservationStatus::Pending, &ReservationStatus::Complete, &ReservationStatus::Absent }
 
+&import <rx-storage:evidence> { %StoredEvidence, %EvidenceSpace, &EvidenceKind::Judgment, &EvidenceKind::Ban, @storage.observe, @storage.observed, @storage.evidence }
+
 declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
 
 ; Simulate losing the commit acknowledgement after durable acquisition.
@@ -261,6 +263,83 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	%changed = &try(success) @storage.heads(%cfg, ~db, ~read)
 	%locked = &try(success) @storage.proposal(%cfg, ~db, %changed, ~p, ~sign)
 	&try icmp eq i8 %locked/status, &ReservationStatus::Refused
+	; Test admitted observations independently of signature admission.
+	~e: %StoredEvidence
+	~e/block = ~b/block/target/hash
+	~e/kind = &EvidenceKind::Judgment
+	~e/data = &s"positive"
+	~e/received = 700
+	~inputs: %EvidenceSpace
+	~inputs/link = ~write/best
+	~inputs/row = ~space/raw
+	%empty = &try(success) @storage.observed(%cfg, ~db, %changed/revision)
+	&try icmp eq i64 %empty, 0
+	; An unaccepted block and an empty observation cannot enter the log.
+	~unknown = ~e
+	~unknown/block = ~p/signer
+	&try !@storage.observe(%cfg, ~db, ~unknown, ~inputs)
+	~unknown = ~e
+	~unknown/data = zeroinitializer
+	&try !@storage.observe(%cfg, ~db, ~unknown, ~inputs)
+	; A short write after clock advancement rolls back both changes.
+	~inputs/row/len = 89
+	&try !@storage.observe(%cfg, ~db, ~e, ~inputs)
+	~inputs/row = ~space/raw
+	~e/received = 650
+	&try @storage.observe(%cfg, ~db, ~e, ~inputs)
+	&try @sqlite.close(~db)
+	~db = &try(success) @sqlite.open(%path)
+	~other/slot/value = 8
+	%denied = &try(success) @storage.proposal(%cfg, ~db, %changed, ~other, ~sign)
+	&try icmp eq i8 %denied/status, &ReservationStatus::Refused
+	&try(none) @storage.observed(%cfg, ~db, %changed/revision)
+	&try(none) @storage.evidence(%cfg, ~db, %changed/revision, 0, ~inputs)
+	%invalid = &try(success) @storage.heads(%cfg, ~db, ~read)
+	&try !%invalid/eligible
+	&try @str.equal(%invalid/finalized/hash, ~a/block/target/hash)
+	; Replaying an observation cannot move the first receipt or invalidate again.
+	~e/received = 710
+	&try @storage.observe(%cfg, ~db, ~e, ~inputs)
+	%first = &try(success) @storage.evidence(%cfg, ~db, %invalid/revision, 0, ~inputs)
+	&try icmp eq i64 %first/received, 650
+	&try @str.equal(%first/data, ~e/data)
+	&try @str.equal(%first/block, ~e/block)
+	&try icmp eq i8 %first/kind, &EvidenceKind::Judgment
+	~e/data = &s"negative"
+	~e/received = 649
+	&try !@storage.observe(%cfg, ~db, ~e, ~inputs)
+	~e/received = 650
+	&try @storage.observe(%cfg, ~db, ~e, ~inputs)
+	~e/block = ~a/block/target/hash
+	&try @storage.observe(%cfg, ~db, ~e, ~inputs)
+	%latest = &try(success) @storage.heads(%cfg, ~db, ~read)
+	%observed = &try(success) @storage.observed(%cfg, ~db, %latest/revision)
+	&try icmp eq i64 %observed, 3
+	%second = &try(success) @storage.evidence(%cfg, ~db, %latest/revision, 1, ~inputs)
+	&try @str.equal(%second/data, ~e/data)
+	&try @str.equal(%second/block, ~b/block/target/hash)
+	&try(none) @storage.evidence(%cfg, ~db, %latest/revision, 3, ~inputs)
+	; A later ban on the selected block must disable a new signing request.
+	~choice = %latest
+	~choice/eligible = true
+	&try @storage.select(%cfg, ~db, %latest, ~choice, ~write)
+	%allowed = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~e/kind = &EvidenceKind::Ban
+	~e/block = %allowed/best/hash
+	~e/received = 651
+	&try @storage.observe(%cfg, ~db, ~e, ~inputs)
+	%ban = &try(success) @storage.proposal(%cfg, ~db, %allowed, ~other, ~sign)
+	&try icmp eq i8 %ban/status, &ReservationStatus::Refused
+	%banned = &try(success) @storage.heads(%cfg, ~db, ~read)
+	&try !%banned/eligible
+	%last = &try(success) @storage.evidence(%cfg, ~db, %banned/revision, 3, ~inputs)
+	&try icmp eq i8 %last/kind, &EvidenceKind::Ban
+	&try @str.equal(%last/block, %banned/best/hash)
+	; Reuse a distinct eligible head for the subsequent race.
+	~choice = %banned
+	~choice/eligible = true
+	~choice/best = ~a/block/target
+	&try @storage.select(%cfg, ~db, %banned, ~choice, ~write)
 	~view: %SnapshotSpace
 	~view/map = ~space/map
 	~view/raw = ~space/raw

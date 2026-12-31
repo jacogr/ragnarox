@@ -1,0 +1,173 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Retain accepted local audit inputs and all authenticated peer evidence.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.byte, @reader.le64, @reader.remaining, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:catalog> { %Catalog, %CatalogBytes, @catalog.read, @catalog.write, @catalog.seal, @catalog.payload }
+&import <rx-storage:link> { @link.read, @link.key }
+&import <rx-storage:time> { @time.advance }
+
+%EvidenceKind = &enum i8 { Announcement, Judgment, Readiness, Dispute, Ban }
+%StoredEvidence = &struct { block: %Bytes, kind: %EvidenceKind, data: %Bytes, received: i64 }
+%EvidenceSpace = &struct { link: %Slice(i8), row: %Slice(i8) }
+
+; Use acceptance order for replay, including equal timestamps.
+define private i1 @evidence.key(i64 %index, &ref [9 x i8] ~key) {
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 9))
+	&try @writer.byte(~w, 69)
+	&ret @writer.le64(~w, %index)
+}
+
+; Read exactly one checksummed observation and verify the referenced header.
+define private i1 @evidence.read(%Config %cfg, &const %Store ~s, i64 %index, &ref %EvidenceSpace ~space, &ref %StoredEvidence ~out) {
+	~k: [9 x i8]
+	&try @evidence.key(%index, ~k)
+	%key = @slice.from<&const i8>(&addr(~k[0]), 9)
+	%row = &try(success) @store.read(~s, %key, ~space/row)
+	&try %row/found
+	%payload = &try(success) @catalog.payload(%row/value)
+	~r: %Reader = @reader.from(%payload)
+	%stored = &try(success) @reader.take(~r, 9)
+	&try @str.equal(%stored, %key)
+	~out/received = &try(success) @reader.le64(~r)
+	~out/block = &try(success) @reader.take(~r, 32)
+	%kind = &try(success) @reader.byte(~r)
+	~out/kind = add i8 %kind, 0
+	&try icmp ule i8 ~out/kind, &EvidenceKind::Ban
+	~out/data = &try(success) @reader.take(~r, &(@reader.remaining(~r)))
+	&try icmp ne i64 ~out/data/len, 0
+	%block = &try(success) @link.read(%cfg, ~s, ~out/block, ~space/link)
+	&ret true
+}
+
+; Omit the ordinal and receipt time when identifying a signed statement.
+define private i1 @evidence.identity(%Bytes %payload, &ref [33 x i8] ~key) {
+	&try icmp ugt i64 %payload/len, 50
+	~digest: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(&addr(%payload/data[17]), &(sub i64 %payload/len, 17)), ~digest)
+	&ret @link.key(74, &(@slice.from<&const i8>(&addr(~digest[0]), 32)), ~key)
+}
+
+; Verify the reverse lookup independently of the chronological record.
+define private i1 @evidence.ordinal(%Bytes %key, %Bytes %row, &ref i64 ~index) {
+	%payload = &try(success) @catalog.payload(%row)
+	~r: %Reader = @reader.from(%payload)
+	%stored = &try(success) @reader.take(~r, 33)
+	&try @str.equal(%stored, %key)
+	~index = &try(success) @reader.le64(~r)
+	&ret @reader.empty(~r)
+}
+
+; Match the original row on duplicate delivery without changing its timestamp.
+define private i1 @evidence.duplicate(%Config %cfg, &const %Store ~s, %StoredEvidence %e, %Bytes %key, %Bytes %row, i64 %count, &ref %EvidenceSpace ~space) {
+	~ordinal: i64
+	&try @evidence.ordinal(%key, %row, ~ordinal)
+	&try icmp ult i64 ~ordinal, %count
+	~prior: %StoredEvidence
+	&try @evidence.read(%cfg, ~s, ~ordinal, ~space, ~prior)
+	&try icmp eq i8 ~prior/kind, %e/kind
+	&try @str.equal(~prior/block, %e/block)
+	&ret @str.equal(~prior/data, %e/data)
+}
+
+; A different statement survives even when it contradicts a prior observation.
+define private i1 @evidence.append(%Config %cfg, &const %Store ~s, %StoredEvidence %e, &ref %EvidenceSpace ~space) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	&try icmp ne i64 ~m/count, 0
+	&try icmp ne i64 %e/data/len, 0
+	&try icmp ule i8 %e/kind, &EvidenceKind::Ban
+	~k: [9 x i8]
+	&try @evidence.key(~m/observed, ~k)
+	%key = @slice.from<&const i8>(&addr(~k[0]), 9)
+	~w: %Writer = @writer.from(~space/row)
+	&try @bytes.write.fixed(~w, 9, %key)
+	&try @writer.le64(~w, %e/received)
+	&try @bytes.write.fixed(~w, 32, %e/block)
+	&try @writer.byte(~w, &(add i8 %e/kind, 0))
+	&try @bytes.write.fixed(~w, %e/data/len, %e/data)
+	~j: [33 x i8]
+	&try @evidence.identity(&(@slice.from<&const i8>(~space/row/data, ~w/pos)), ~j)
+	%id = @slice.from<&const i8>(&addr(~j[0]), 33)
+	~index: [73 x i8]
+	%tmp = @slice.from<i8>(&addr(~index[0]), 73)
+	%old = &try(success) @store.read(~s, %id, %tmp)
+	; Never advance the revision on an exact retry.
+	&if %old/found { &ret @evidence.duplicate(%cfg, ~s, %e, %id, %old/value, ~m/observed, ~space) }
+	%block = &try(success) @link.read(%cfg, ~s, %e/block, ~space/link)
+	&try @time.advance(~s, %e/received)
+	&try @catalog.seal(~w)
+	&try @store.write(~s, %key, &(@slice.from<&const i8>(~space/row/data, ~w/pos)), false)
+	~w = @writer.from(%tmp)
+	&try @bytes.write.fixed(~w, 33, %id)
+	&try @writer.le64(~w, ~m/observed)
+	&try @catalog.seal(~w)
+	&try @store.write(~s, %id, &(@slice.from<&const i8>(%tmp/data, ~w/pos)), false)
+	&try icmp ne i64 ~m/observed, -1
+	~m/observed = add i64 ~m/observed, 1
+	~m/eligible = false
+	&ret @catalog.write(%cfg, ~s, ~m)
+}
+
+; Admission is external. Invalidate the current selection with every new input.
+define i1 @storage.observe(%Config %cfg, &const %Store ~s, %StoredEvidence %e, &ref %EvidenceSpace ~space) {
+	&try @store.begin(~s, true)
+	%ok = @evidence.append(%cfg, ~s, %e, ~space)
+	&ret @store.finish(~s, %ok)
+}
+
+; Read the length separately so an empty log needs no sentinel record.
+define ?i64 @storage.observed(%Config %cfg, &const %Store ~s, i64 %revision) {
+	; Observe a stable catalog for the supplied heads.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~buf: %CatalogBytes
+	~m: %Catalog = zeroinitializer
+	%ok = @catalog.read(%cfg, ~s, ~buf, ~m)
+	; Revision zero cannot identify a retained chain.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	; Require a genesis before replay.
+	&if icmp eq i64 ~m/count, 0 { &ret(none) }
+	; A changed view requires restarting the replay.
+	&if icmp ne i64 ~m/revision, %revision { &ret(none) }
+	&ret ~m/observed
+}
+
+; Match the revision used to recover the accepted blocks.
+define private i1 @evidence.at(%Config %cfg, &const %Store ~s, i64 %revision, i64 %index, &ref %EvidenceSpace ~space, &ref %StoredEvidence ~out) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	&try icmp eq i64 ~m/revision, %revision
+	&try icmp ult i64 %index, ~m/observed
+	&try @evidence.read(%cfg, ~s, %index, ~space, ~out)
+	; The decoded record fixes the exact payload length.
+	~j: [33 x i8]
+	%length = add i64 ~out/data/len, 50
+	&try @evidence.identity(&(@slice.from<&const i8>(~space/row/data, %length)), ~j)
+	%id = @slice.from<&const i8>(&addr(~j[0]), 33)
+	~row: [73 x i8]
+	%stored = &try(success) @store.read(~s, %id, &(@slice.from<i8>(&addr(~row[0]), 73)))
+	&try %stored/found
+	~ordinal: i64
+	&try @evidence.ordinal(%id, %stored/value, ~ordinal)
+	&ret icmp eq i64 ~ordinal, %index
+}
+
+; Reauthenticate returned evidence in its historical context before use.
+define ?%StoredEvidence @storage.evidence(%Config %cfg, &const %Store ~s, i64 %revision, i64 %index, &ref %EvidenceSpace ~space) {
+	; Never join a caller's in-progress change.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~out: %StoredEvidence
+	%ok = @evidence.at(%cfg, ~s, %revision, %index, ~space, ~out)
+	; Do not expose partial observations on failure.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
