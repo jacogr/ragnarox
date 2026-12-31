@@ -1,0 +1,139 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Test storage after the independent role checks, using opaque proof bytes.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:votes> { %ActiveRound }
+&import <rx-storage:progress> { %ProgressSpace, @storage.progress, @progress.current, @progress.previous,
+	&ProgressKind::Start, &ProgressKind::Next, &ProgressKind::Commit, &ProgressKind::Catchup }
+&import <rx-storage-tests:history> { %Fixture, @fixture.make }
+
+; Verify rollback, stale reads and recovery of a two-step handoff chain.
+define i1 @rx_progress(ptr(&const i8) %file, i64 %length) {
+	%path = @slice.from<&const i8>(%file, %length)
+	%cfg = @config.tiny()
+	~db = &try(success) @sqlite.open(%path)
+	~raw: [1024 x i8]
+	~links: [1200 x i8]
+	~entry: %Entry
+	~order: i64
+	~space: %StoreSpace
+	~space/raw = @slice.from(&addr(~raw[0]), 1024)
+	~space/link = @slice.from(&addr(~links[0]), 1200)
+	~space/map/entries = @slice.from(&addr(~entry), 1)
+	~space/map/order = @slice.from(&addr(~order), 1)
+	~g: %Fixture
+	~a: %Fixture
+	~b: %Fixture
+	&try @fixture.make(~g, zeroinitializer, zeroinitializer, 0, &s"genesis", ~space)
+	&try @fixture.make(~a, ~g/block/target/hash, ~g/block/target/root, 1, &s"left", ~space)
+	&try @fixture.make(~b, ~g/block/target/hash, ~g/block/target/root, 2, &s"right", ~space)
+	&try @storage.import(%cfg, ~db, ~g/block, ~space)
+	&try @storage.import(%cfg, ~db, ~a/block, ~space)
+	&try @storage.import(%cfg, ~db, ~b/block, ~space)
+	~tmp: [1600 x i8]
+	~write: %ProgressSpace
+	~write/heads/best = @slice.from(&addr(~tmp[0]), 400)
+	~write/heads/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~write/row = ~space/raw
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[800]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	%initial = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~choice = %initial
+	~choice/eligible = true
+	~choice/best = ~a/block/target
+	&try @storage.select(%cfg, ~db, %initial, ~choice, ~write/heads)
+	%ready = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~active: %ActiveRound = zeroinitializer
+	~active/genesis = ~g/block/target/hash
+	~active/round = 1
+	~active/authority = ~g/block/target/root
+	&try(none) @progress.current(%cfg, ~db, %ready, ~write)
+	&try @storage.progress(%cfg, ~db, %ready, %ready, ~active, &ProgressKind::Start, zeroinitializer, ~write)
+	&try(none) @progress.current(%cfg, ~db, %ready, ~write)
+	%start = &try(success) @storage.heads(%cfg, ~db, ~read)
+	&try !@storage.progress(%cfg, ~db, %start, %start, ~active, &ProgressKind::Start, zeroinitializer, ~write)
+	~active/round = 2
+	&try @storage.progress(%cfg, ~db, %start, %start, ~active, &ProgressKind::Next, zeroinitializer, ~write)
+	%next = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~active/round = 5
+	&try !@storage.progress(%cfg, ~db, %next, %next, ~active, &ProgressKind::Next, zeroinitializer, ~write)
+	&try @storage.progress(%cfg, ~db, %next, %next, ~active, &ProgressKind::Catchup, &s"jump", ~write)
+	%jump = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~choice = %jump
+	~choice/finalized = ~a/block/target
+	; A selection-only update cannot bypass a journaled finalization.
+	&try !@storage.select(%cfg, ~db, %jump, ~choice, ~write/heads)
+	~active/set = 1
+	~active/round = 1
+	~active/authority = ~a/block/target/root
+	; An incompatible best branch fails after staging selector and journal.
+	~choice/best = ~b/block/target
+	&try !@storage.progress(%cfg, ~db, %jump, ~choice, ~active, &ProgressKind::Commit, &s"fork", ~write)
+	%unchanged = &try(success) @progress.current(%cfg, ~db, %jump, ~write)
+	&try icmp eq i64 %unchanged/active/set, 0
+	&try icmp eq i64 %unchanged/active/round, 5
+	~choice/best = ~a/block/target
+	&try @storage.progress(%cfg, ~db, %jump, ~choice, ~active, &ProgressKind::Commit, &s"proof", ~write)
+	&try @sqlite.close(~db)
+	~again = &try(success) @sqlite.open(%path)
+	%live = &try(success) @storage.heads(%cfg, ~again, ~read)
+	&try @str.equal(%live/finalized/hash, ~a/block/target/hash)
+	%tip = &try(success) @progress.current(%cfg, ~again, %live, ~write)
+	&try icmp eq i64 %tip/active/set, 1
+	&try icmp eq i64 %tip/active/round, 1
+	&try @str.equal(%tip/wire, &s"proof")
+	; An incorrect predecessor digest cannot select an unrelated valid row.
+	~wrong = %tip/previous
+	~wrong/digest = ~g/block/target/root
+	&try(none) @progress.previous(~again, ~wrong, ~space/link)
+	%prior = &try(success) @progress.previous(~again, %tip/previous, ~space/link)
+	&try @str.equal(%prior/wire, &s"jump")
+	%second = &try(success) @progress.previous(~again, %prior/previous, ~space/raw)
+	&try icmp eq i8 %second/kind, &ProgressKind::Next
+	%first = &try(success) @progress.previous(~again, %second/previous, ~space/link)
+	&try icmp eq i8 %first/kind, &ProgressKind::Start
+	&try icmp eq i64 %first/previous/revision, 0
+	&ret @sqlite.close(~again)
+}
+
+; Distinguish session setup failure from a failed journal read.
+define i64 @rx_progress_read(ptr(&const i8) %file, i64 %length) {
+	%path = @slice.from<&const i8>(%file, %length)
+	%cfg = @config.tiny()
+	~tmp: [1600 x i8]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[0]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~space: %ProgressSpace
+	~space/heads/best = @slice.from(&addr(~tmp[800]), 400)
+	~space/heads/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	~row: [234 x i8]
+	~space/row = @slice.from(&addr(~row[0]), 234)
+	; The database must still open after targeted damage.
+	&if %store = @sqlite.open(%path) {
+		~db = %store
+		~status: i64 = -1
+		; Require the original intact catalog and head links.
+		&if %heads = @storage.heads(%cfg, ~db, ~read) {
+			~status = 0
+			; The correct, undamaged journal must expose the expected proof.
+			&if %last = @progress.current(%cfg, ~db, %heads, ~space) {
+				~status = 1
+				; The fixture has exactly one final commitment.
+				&if !@str.equal(%last/wire, &s"proof") { ~status = -1 }
+			}
+		}
+		; A leaked transaction is a setup failure.
+		&if !@sqlite.close(~db) { &ret -1 }
+		&ret ~status
+	}
+	&ret -1
+}

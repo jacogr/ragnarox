@@ -74,6 +74,29 @@ def incompatible(image, out, level):
             raise ValueError(f"{level} accepted or changed fixture {index}")
 
 
+def progress_damage(image, path):
+    """Distinguish a missing selector or corrupt tip from catalog failure."""
+    read = image.rx_progress_read
+    read.argtypes = [c.c_char_p, c.c_uint64]
+    read.restype = c.c_int64
+    file = Path(path.decode())
+    clean = file.read_bytes()
+    # Target the mutable selector, pointer and latest immutable decision.
+    for sql in ("DELETE FROM rx WHERE k=x'46'",
+                "DELETE FROM rx WHERE k=x'52584746'",
+                "UPDATE rx SET v=zeroblob(length(v)) WHERE k=x'52584746'",
+                "UPDATE rx SET v=zeroblob(length(v)) WHERE k="
+                "(SELECT CAST(x'5258474a'||substr(v,5,8) AS BLOB) FROM rx WHERE k=x'52584746')"):
+        ballots.damage(image, path, sql)
+        # Reopening must succeed and the journal must fail.
+        if read(path, len(path) + 1) != 0:
+            raise ValueError(f"journal corruption accepted after {sql}")
+        file.write_bytes(clean)
+        # Restore the positive control for every independent case.
+        if read(path, len(path) + 1) != 1:
+            raise ValueError("intact journal refused")
+
+
 def exercise(source, symbol):
     """Run one native fixture with a fresh database for each level."""
     # Keep the two optimization levels independent.
@@ -91,6 +114,9 @@ def exercise(source, symbol):
             # Include the single terminating byte supplied by ctypes.
             if not run(path, len(path) + 1):
                 raise ValueError(f"{level} failed {source}")
+            # Check journal consistency independently of catalog integrity.
+            if symbol == "rx_progress":
+                progress_damage(image, path)
             # Reuse the eligible fork left by the history fixture.
             if symbol == "rx_history":
                 race.compete(image, path)
@@ -125,6 +151,7 @@ def main():
     """Exercise native contention, rollback, binary values and reopen."""
     exercise("transactions.xlls", "rx_transactions")
     exercise("history.xlls", "rx_history")
+    exercise("progress.xlls", "rx_progress")
     custody()
 
 

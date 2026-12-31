@@ -1,0 +1,225 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local replay journal for already verified finality decisions. The
+; authority selector, journal and heads share a single write transaction.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.byte, @reader.le64, @reader.remaining, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:catalog> { %Catalog, @catalog.read, @catalog.write, @catalog.payload, @catalog.seal }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @heads.apply, @heads.read, @heads.match }
+&import <rx-storage:votes> { %ActiveRound, @votes.activate, @votes.current }
+
+%ProgressKind = &enum i8 { Start, Next, Commit, Catchup }
+%ProgressRef = &struct { revision: i64, digest: %Bytes }
+%Progress = &struct {
+	previous: %ProgressRef, active: %ActiveRound, hash: %Bytes, root: %Bytes,
+	kind: %ProgressKind, wire: %Bytes
+}
+%ProgressSpace = &struct { heads: %HeadsSpace, row: %Slice(i8) }
+
+; Use the publication revision as a unique immutable address.
+define private i1 @progress.key(i64 %revision, &ref [12 x i8] ~key) {
+	~w = @writer.from(@slice.from<i8>(&addr(~key[0]), 12))
+	&try @bytes.write.fixed(~w, 4, &s"RXGJ")
+	&ret @writer.le64(~w, %revision)
+}
+
+; The sole mutable journal row points to a sealed record.
+define private i1 @progress.tip(&const %Store ~s, %Slice(i8) %dst, &ref %ProgressRef ~out) {
+	%row = &try(success) @store.read(~s, &s"RXGF", %dst)
+	; Absence is allowed only for first activation.
+	&if !%row/found {
+		~out = zeroinitializer
+		&ret true
+	}
+	%payload = &try(success) @catalog.payload(%row/value)
+	~r = @reader.from(%payload)
+	%magic = &try(success) @reader.take(~r, 4)
+	&try @str.equal(%magic, &s"RXGF")
+	~out/revision = &try(success) @reader.le64(~r)
+	&try icmp ne i64 ~out/revision, 0
+	~out/digest = &try(success) @reader.take(~r, 32)
+	&ret @reader.empty(~r)
+}
+
+; Read one link by authenticated revision and digest, newest first.
+define private i1 @progress.load(&const %Store ~s, %ProgressRef %ref, %Slice(i8) %dst, &ref %Progress ~out) {
+	~key: [12 x i8]
+	&try @progress.key(%ref/revision, ~key)
+	%id = @slice.from<&const i8>(&addr(~key[0]), 12)
+	%row = &try(success) @store.read(~s, %id, %dst)
+	&try %row/found
+	%payload = &try(success) @catalog.payload(%row/value)
+	%seal = @slice.from<&const i8>(&addr(%row/value/data[%payload/len]), 32)
+	&try @str.equal(%seal, %ref/digest)
+	~r = @reader.from(%payload)
+	%stored = &try(success) @reader.take(~r, 12)
+	&try @str.equal(%stored, %id)
+	~out/previous/revision = &try(success) @reader.le64(~r)
+	&try icmp ult i64 ~out/previous/revision, %ref/revision
+	~out/previous/digest = &try(success) @reader.take(~r, 32)
+	~out/active/genesis = &try(success) @reader.take(~r, 32)
+	~out/active/set = &try(success) @reader.le64(~r)
+	~out/active/round = &try(success) @reader.le64(~r)
+	&try icmp ne i64 ~out/active/round, 0
+	~out/active/authority = &try(success) @reader.take(~r, 32)
+	~out/hash = &try(success) @reader.take(~r, 32)
+	~out/root = &try(success) @reader.take(~r, 32)
+	%kind = &try(success) @reader.byte(~r)
+	&try icmp ule i8 %kind, &ProgressKind::Catchup
+	~out/kind = add i8 %kind, 0
+	~out/wire = &try(success) @reader.take(~r, &(@reader.remaining(~r)))
+	&try icmp eq i1 &(icmp eq i8 %kind, &ProgressKind::Start), &(icmp eq i64 ~out/previous/revision, 0)
+	&ret icmp eq i1 &(icmp uge i8 %kind, &ProgressKind::Commit), &(icmp ne i64 ~out/wire/len, 0)
+}
+
+; Match the active decision against the exact catalog and selector.
+define private i1 @progress.live(%Config %cfg, &const %Store ~s, %Heads %expected, &ref %ProgressSpace ~space,
+		&ref %ProgressRef ~tip, &ref %Progress ~prior, &ref %Catalog ~m) {
+	~heads: %Heads
+	&try @heads.read(%cfg, ~s, ~space/heads, ~m, ~heads)
+	&try @heads.match(~heads, %expected)
+	&try icmp ule i64 ~tip/revision, ~m/revision
+	&try @progress.load(~s, ~tip, ~space/row, ~prior)
+	&try @str.equal(~prior/active/genesis, ~m/genesis)
+	&try @str.equal(~prior/hash, ~heads/finalized/hash)
+	&try @str.equal(~prior/root, ~heads/finalized/root)
+	&ret @votes.current(~s, ~prior/active)
+}
+
+; Read the active selector and latest decision in a single snapshot.
+define ?%Progress @progress.current(%Config %cfg, &const %Store ~s, %Heads %expected, &ref %ProgressSpace ~space) {
+	; Never disturb an unrelated transaction.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~buf: [76 x i8]
+	~tip: %ProgressRef
+	~prior: %Progress
+	~m: %Catalog
+	~ok: i1 = @progress.tip(~s, @slice.from(&addr(~buf[0]), 76), ~tip)
+	; Refuse missing or inconsistent decisions.
+	&if ~ok { ~ok = @progress.live(%cfg, ~s, %expected, ~space, ~tip, ~prior, ~m) }
+	; Discard all outputs on failure.
+	&if !@store.finish(~s, ~ok) { &ret(none) }
+	&ret ~prior
+}
+
+; Immutable predecessors can be fetched after the current read transaction.
+define ?%Progress @progress.previous(&const %Store ~s, %ProgressRef %ref, %Slice(i8) %dst) {
+	; A zero revision terminates the replay chain.
+	&if icmp eq i64 %ref/revision, 0 { &ret(none) }
+	; An unavailable store is distinct from a valid predecessor.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~item: %Progress
+	%ok = @progress.load(~s, %ref, %dst, ~item)
+	; Never accept a missing or corrupted predecessor.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~item
+}
+
+; Append the decision before replacing the sole mutable pointer.
+define private i1 @progress.append(&const %Store ~s, %ProgressRef %tip, %Heads %chosen,
+		%ActiveRound %active, %ProgressKind %kind, %Bytes %wire, %Slice(i8) %dst) {
+	&try icmp ne i64 %chosen/revision, -1
+	%revision = add i64 %chosen/revision, 1
+	~key: [12 x i8]
+	&try @progress.key(%revision, ~key)
+	%id = @slice.from<&const i8>(&addr(~key[0]), 12)
+	~w = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 12, %id)
+	&try @writer.le64(~w, %tip/revision)
+	&try @bytes.write.fixed(~w, 32, %tip/digest)
+	&try @bytes.write.fixed(~w, 32, %active/genesis)
+	&try @writer.le64(~w, %active/set)
+	&try @writer.le64(~w, %active/round)
+	&try @bytes.write.fixed(~w, 32, %active/authority)
+	&try @bytes.write.fixed(~w, 32, %chosen/finalized/hash)
+	&try @bytes.write.fixed(~w, 32, %chosen/finalized/root)
+	&try @writer.byte(~w, &(add i8 %kind, 0))
+	; Only commits and catch-up carry a compact justification.
+	&if icmp ne i64 %wire/len, 0 { &try @bytes.write.fixed(~w, %wire/len, %wire) }
+	%offset = add i64 ~w/pos, 0
+	&try @catalog.seal(~w)
+	&try @store.write(~s, %id, &(@slice.from<&const i8>(%dst/data, ~w/pos)), false)
+	~buf: [76 x i8]
+	~head = @writer.from(@slice.from<i8>(&addr(~buf[0]), 76))
+	&try @bytes.write.fixed(~head, 4, &s"RXGF")
+	&try @writer.le64(~head, %revision)
+	&try @bytes.write.fixed(~head, 32, &(@slice.from<&const i8>(&addr(%dst/data[%offset]), 32)))
+	&try @catalog.seal(~head)
+	&ret @store.write(~s, &s"RXGF", &(@slice.from<&const i8>(&addr(~buf[0]), 76)), &(icmp ne i64 %tip/revision, 0))
+}
+
+; Validate the numeric cursor transition independently of proof admission.
+define private i1 @progress.move(&const %Store ~s, %ActiveRound %old, %ActiveRound %active, %ProgressKind %kind, i1 %changed) {
+	; A handoff needs a newly finalized anchor. Activation checks consecutive
+	; set numbers, the same chain, a fresh authority and round one.
+	&if icmp ne i64 %old/set, %active/set {
+		&try %changed
+		&try icmp uge i8 %kind, &ProgressKind::Commit
+		&ret @votes.activate(~s, %active)
+	}
+	; A plain commit cannot move the round cursor within an electorate.
+	&if icmp eq i8 %kind, &ProgressKind::Commit {
+		&try %changed
+		&ret @votes.current(~s, %active)
+	}
+	&try icmp ugt i64 %active/round, %old/round
+	%distance = sub i64 %active/round, %old/round
+	; Ordinary progression moves one round and keeps the anchor.
+	&if icmp eq i8 %kind, &ProgressKind::Next {
+		&try !%changed
+		&try icmp eq i64 %distance, 1
+	; A verified later round justifies skipping at least two positions.
+	} &else {
+		&try icmp eq i8 %kind, &ProgressKind::Catchup
+		&try icmp uge i64 %distance, 2
+	}
+	&ret @votes.activate(~s, %active)
+}
+
+; Compare the old decision, selector and revision under the writer lock.
+define private i1 @progress.write(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen,
+		%ActiveRound %active, %ProgressKind %kind, %Bytes %wire, &ref %ProgressSpace ~space) {
+	&try %expected/eligible
+	&try %chosen/eligible
+	&try icmp ule i8 %kind, &ProgressKind::Catchup
+	&try icmp eq i1 &(icmp uge i8 %kind, &ProgressKind::Commit), &(icmp ne i64 %wire/len, 0)
+	~buf: [76 x i8]
+	~tip: %ProgressRef
+	&try @progress.tip(~s, @slice.from(&addr(~buf[0]), 76), ~tip)
+	~m: %Catalog
+	~zero: [32 x i8] = zeroinitializer
+	; First activation is only possible on trusted genesis.
+	&if icmp eq i8 %kind, &ProgressKind::Start {
+		&try icmp eq i64 ~tip/revision, 0
+		~tip/digest = @slice.from<&const i8>(&addr(~zero[0]), 32)
+		&try @catalog.read(%cfg, ~s, ~space/heads/catalog, ~m)
+		&try icmp ne i64 ~m/count, 0
+		&try @str.equal(~m/genesis, %active/genesis)
+		&try @str.equal(%expected/finalized/hash, %active/genesis)
+		&try @str.equal(%chosen/finalized/hash, %active/genesis)
+		&try @votes.activate(~s, %active)
+	; Every later decision requires a consistent predecessor.
+	} &else {
+		~prior: %Progress
+		&try @progress.live(%cfg, ~s, %expected, ~space, ~tip, ~prior, ~m)
+		%same = @str.equal(%expected/finalized/hash, %chosen/finalized/hash)
+		&try @progress.move(~s, ~prior/active, %active, %kind, &(xor i1 %same, true))
+	}
+	&try @progress.append(~s, ~tip, %chosen, %active, %kind, %wire, ~space/row)
+	&ret @heads.apply(%cfg, ~s, %expected, %chosen, ~space/heads)
+}
+
+; The caller supplies verified evidence and the exact chosen heads. A
+; failed or uncertain publication requires readback before further action.
+define i1 @storage.progress(%Config %cfg, &const %Store ~s, %Heads %expected, %Heads %chosen,
+		%ActiveRound %active, %ProgressKind %kind, %Bytes %wire, &ref %ProgressSpace ~space) {
+	&try @store.begin(~s, true)
+	%ok = @progress.write(%cfg, ~s, %expected, %chosen, %active, %kind, %wire, ~space)
+	&ret @store.finish(~s, %ok)
+}
