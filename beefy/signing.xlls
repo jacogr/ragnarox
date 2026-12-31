@@ -1,0 +1,162 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One serialized external signing stream per local writer. The immutable
+; reservation names a block and position even when messages repeat.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { @writer.from, @writer.le16 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-crypto:bls> { @bls.verify }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.target }
+&import <rx-finality:authority> { %Authority }
+&import <rx-finality:gate> { %SigningGate, @gate.open, @gate.close }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:heads> { %Heads, @heads.read, @heads.match, @storage.heads }
+&import <rx-storage:catalog> { %Catalog }
+&import <rx-storage:reservation> { %Reservation, @reservation.lookup, @reservation.complete,
+	&ReservationStatus::Acquired, &ReservationStatus::Complete, &ReservationStatus::Pending }
+&import <rx-beefy:imports> { %ImportSpace, @beefy.next }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+
+%BeefyInput = &struct {
+	heads: %Heads, history: %Slice(%Authority), changes: %Slice(i1), after: %ChainTarget,
+	position: i64, signer: %Bytes
+}
+%BeefyIdentity = &struct { key: [71 x i8], binding: [217 x i8] }
+%BeefySigner = &struct { gate: %SigningGate, token: i64, revision: i64, pending: %BeefyIdentity }
+%BeefySigningSpace = &struct { imports: %ImportSpace, row: %Slice(i8) }
+%BeefyRequest = &struct { token: i64, signer: %Bytes, message: %Bytes }
+%BeefySigned = &struct { target: %ChainTarget, position: i64, signer: %Bytes, message: [41 x i8], signature: %Bytes }
+
+; Rebuild from the finalized path at every boundary. The configured
+; public key must match the exact activated position on this block.
+define private i1 @beefy.identity(&const %Chain ~chain, &const %Store ~s, %BeefyInput %input,
+		&ref %ImportSpace ~space, &ref %BeefyPosterior ~post, &ref %BeefyIdentity ~id) {
+	%present = &try(success) @beefy.next(~chain, ~s, %input/heads, %input/history, %input/changes, %input/after, ~space, ~post)
+	&try %present
+	&try icmp ult i64 %input/position, ~post/validators/len
+	%key = ~post/validators/data[%input/position]/bls/bytes
+	&try @str.equal(%key, %input/signer)
+	~null: [144 x i8] = zeroinitializer
+	&try !@str.equal(%key, &(@slice.from<&const i8>(&addr(~null[0]), 144)))
+	%genesis = &try(success) @chain.target(~chain, 0)
+	~k = @writer.from(@slice.from(&addr(~id/key[0]), 71))
+	&try @bytes.write.fixed(~k, 5, &s"RXBS1")
+	&try @bytes.write.fixed(~k, 32, %genesis/hash)
+	&try @bytes.write.fixed(~k, 32, ~post/target/hash)
+	&try @writer.le16(~k, &(trunc i64 %input/position to i16))
+	~b = @writer.from(@slice.from(&addr(~id/binding[0]), 217))
+	&try @bytes.write.fixed(~b, 32, ~post/target/root)
+	&try @bytes.write.fixed(~b, 144, %key)
+	&ret @bytes.write.fixed(~b, 41, &(@slice.from<&const i8>(&addr(~post/message[0]), 41)))
+}
+
+; Inside the transaction recheck the revision and both heads. No signer
+; or cryptographic callback runs under the transaction.
+define private i1 @beefy.check(&const %Chain ~chain, &const %Store ~s, %Heads %heads, &const %BeefyIdentity ~id,
+		i1 %write, %Bytes %reply, &ref %BeefySigningSpace ~space, &ref %Reservation ~out) {
+	~live: %Heads
+	~catalog: %Catalog
+	&try @heads.read(~chain/config, ~s, ~space/imports/journal/session/progress/heads, ~catalog, ~live)
+	&try @heads.match(~live, %heads)
+	&try @str.equal(~catalog/genesis, &(@slice.from<&const i8>(&addr(~id/key[5]), 32)))
+	%key = @slice.from<&const i8>(&addr(~id/key[0]), 71)
+	%binding = @slice.from<&const i8>(&addr(~id/binding[0]), 217)
+	; Only a verified reply may consume an existing pending row.
+	&if icmp ne i64 %reply/len, 0 {
+		&try %write
+		&try @reservation.lookup(~s, %key, %binding, ~space/row, false, ~out)
+		&try icmp eq i8 ~out/status, &ReservationStatus::Pending
+		&ret @reservation.complete(~s, %key, %binding, %reply, ~space/row)
+	}
+	&ret @reservation.lookup(~s, %key, %binding, ~space/row, %write, ~out)
+}
+
+; A failed or uncertain commit never exposes a new signing right.
+define private i1 @beefy.transaction(&const %Chain ~chain, &const %Store ~s, %Heads %heads, &const %BeefyIdentity ~id,
+		i1 %write, %Bytes %reply, &ref %BeefySigningSpace ~space, &ref %Reservation ~out) {
+	&try icmp uge i64 ~space/row/len, 436
+	&try @store.begin(~s, %write)
+	%ok = @beefy.check(~chain, ~s, %heads, ~id, %write, %reply, ~space, ~out)
+	&ret @store.finish(~s, %ok)
+}
+
+; A request borrows the session's immutable bytes through callback or timeout.
+define ?%BeefyRequest @beefy.reserve(&const %Chain ~chain, &const %Store ~s, %BeefyInput %input,
+		i64 %now, i64 %timeout, &ref %BeefySigner ~local, &ref %BeefySigningSpace ~space) {
+	; Never permit callback identities to wrap.
+	&if icmp eq i64 ~local/token, -1 { &ret(none) }
+	; Wait until preceding intake has drained before reusing any buffers.
+	&if !@gate.open(~local/gate, %now, %timeout) { &ret(none) }
+	~post: %BeefyPosterior
+	~r: %Reservation
+	~ok = @beefy.identity(~chain, ~s, %input, ~space/imports, ~post, ~local/pending)
+	; Acquire only after fresh finality and roster checks.
+	&if ~ok {
+		~ok = @beefy.transaction(~chain, ~s, %input/heads, ~local/pending, true, zeroinitializer, ~space, ~r)
+	}
+	; A previous attempt remains closed even if nothing was returned.
+	&if ~ok { ~ok = icmp eq i8 ~r/status, &ReservationStatus::Acquired }
+	; No callback will follow a failed acquisition.
+	&if !~ok {
+		~local/gate/waiting = false
+		&ret(none)
+	}
+	~local/token = add i64 ~local/token, 1
+	~local/revision = %input/heads/revision
+	~request: %BeefyRequest
+	~request/token = ~local/token
+	~request/signer = @slice.from<&const i8>(&addr(~local/pending/binding[32]), 144)
+	~request/message = @slice.from<&const i8>(&addr(~local/pending/binding[176]), 41)
+	&ret ~request
+}
+
+; Use an empty reply on timeout. A stale token leaves the actual request
+; outstanding. Only the matching channel may close the signing window.
+define i1 @beefy.record(&const %Chain ~chain, &const %Store ~s, %BeefyInput %input,
+		i64 %token, i64 %now, %Bytes %reply, &ref %BeefySigner ~local, &ref %BeefySigningSpace ~space) {
+	&try icmp eq i64 %token, ~local/token
+	&try @gate.close(~local/gate, %now)
+	&try icmp eq i64 %reply/len, 112
+	&try icmp eq i64 %input/heads/revision, ~local/revision
+	~post: %BeefyPosterior
+	~id: %BeefyIdentity
+	&try @beefy.identity(~chain, ~s, %input, ~space/imports, ~post, ~id)
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~local/pending/key[0]), 71)), &(@slice.from<&const i8>(&addr(~id/key[0]), 71)))
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~local/pending/binding[0]), 217)), &(@slice.from<&const i8>(&addr(~id/binding[0]), 217)))
+	&try @bls.verify(%input/signer, &(@slice.from<&const i8>(&addr(~post/message[0]), 41)), %reply)
+	~r: %Reservation
+	&ret @beefy.transaction(~chain, ~s, %input/heads, ~id, true, %reply, ~space, ~r)
+}
+
+; Recheck even a recovered signature after draining all revision-changing
+; inputs. Readback grants no new signing right.
+define ?%BeefySigned @beefy.read(&const %Chain ~chain, &const %Store ~s, %BeefyInput %input,
+		&const %BeefySigner ~local, &ref %BeefySigningSpace ~space) {
+	; Keep completed work private until the provider and queue are idle.
+	&if ~local/gate/waiting { &ret(none) }
+	; A queued historical conflict could invalidate the journal.
+	&if icmp ne i64 ~local/gate/queued, 0 { &ret(none) }
+	~post: %BeefyPosterior
+	~id: %BeefyIdentity
+	; Refuse a stale, unfinalized or unsafe association.
+	&if !@beefy.identity(~chain, ~s, %input, ~space/imports, ~post, ~id) { &ret(none) }
+	~r: %Reservation
+	; Never create or complete a reservation during readback.
+	&if !@beefy.transaction(~chain, ~s, %input/heads, ~id, false, zeroinitializer, ~space, ~r) { &ret(none) }
+	; Interrupted requests remain pending.
+	&if icmp ne i8 ~r/status, &ReservationStatus::Complete { &ret(none) }
+	; The row checksum cannot authenticate a signature.
+	&if !@bls.verify(%input/signer, &(@slice.from<&const i8>(&addr(~post/message[0]), 41)), ~r/signed) { &ret(none) }
+	%live = &try @storage.heads(~chain/config, ~s, ~space/imports/journal/session/progress/heads)
+	; Recheck the revision after provider verification.
+	&if !@heads.match(%live, %input/heads) { &ret(none) }
+	~out: %BeefySigned
+	~out/target = ~post/target
+	~out/position = %input/position
+	~out/signer = ~post/validators/data[%input/position]/bls/bytes
+	~out/message = ~post/message
+	~out/signature = ~r/signed
+	&ret ~out
+}

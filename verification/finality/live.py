@@ -35,24 +35,33 @@ PEAKS = [bytes(32), BELT, bytes([2])*32, BELT, bytes([4])*32]
 CHAPTERS = []
 ROOTS = []
 HEADERS = []
-# The changed electorate swaps two positions, retaining all six identities.
-for slot, parent in enumerate((0, 0, 0, 1, 3)):
-    positions = range(6) if slot < 3 else (0, 2, 1, 3, 4, 5)
-    roster = [bytes([16*slot + i + 1])*144 for i in positions]
-    ROSTERS.append(b"".join(roster))
-    chapter = bytes([6]) + b"".join(bytes(32) + KEYS[i*32:i*32+32] + bls + bytes(128)
-                                    for i, bls in zip(positions, roster))
-    CHAPTERS.append(chapter)
-    prefix = digest(HEADERS[parent]) + ROOTS[parent] if slot else bytes(64)
-    HEADERS.append(prefix + bytes(32) + struct.pack("<I", slot) + bytes(197))
-    # Slots one and three have equal superpeaks with different belts and keys.
-    belt = b"\x02\x01" + bytes(range(32)) + b"\x01" + bytes(range(32, 64)) if slot == 3 else b"\x01\x01" + PEAKS[slot]
-    record = digest(HEADERS[-1]) + PEAKS[slot] + bytes(32) + struct.pack("<I", slot) + bytes(1)
-    history = b"\x01" + record + belt if slot else bytes(2)
-    HISTORIES.append(history)
-    ROOTS.append(commitment([(bytes([3]) + bytes(30), history), (bytes([8]) + bytes(30), chapter)]))
-FIELDS = views(*(v for i, h in enumerate(HEADERS)
-                 for v in (h + (bytes(8) if i else b""), ROOTS[i], CHAPTERS[i], HISTORIES[i])))
+
+
+def configure(key):
+    """Build fresh independent roots and votes for a supplied BLS key source."""
+    global FIELDS
+    signed.cache_clear()
+    # Retain no targets or roster views from a prior fixture.
+    for values in (HEADERS, ROOTS, CHAPTERS, ROSTERS, HISTORIES):
+        values.clear()
+    # The changed electorate swaps two positions, retaining all six identities.
+    for slot, parent in enumerate((0, 0, 0, 1, 3)):
+        positions = range(6) if slot < 3 else (0, 2, 1, 3, 4, 5)
+        roster = [key(slot, i) for i in positions]
+        ROSTERS.append(b"".join(roster))
+        chapter = bytes([6]) + b"".join(bytes(32) + KEYS[i*32:i*32+32] + bls + bytes(128)
+                                        for i, bls in zip(positions, roster))
+        CHAPTERS.append(chapter)
+        prefix = digest(HEADERS[parent]) + ROOTS[parent] if slot else bytes(64)
+        HEADERS.append(prefix + bytes(32) + struct.pack("<I", slot) + bytes(197))
+        # Slots one and three have equal superpeaks with different belts and keys.
+        belt = b"\x02\x01" + bytes(range(32)) + b"\x01" + bytes(range(32, 64)) if slot == 3 else b"\x01\x01" + PEAKS[slot]
+        record = digest(HEADERS[-1]) + PEAKS[slot] + bytes(32) + struct.pack("<I", slot) + bytes(1)
+        history = b"\x01" + record + belt if slot else bytes(2)
+        HISTORIES.append(history)
+        ROOTS.append(commitment([(bytes([3]) + bytes(30), history), (bytes([8]) + bytes(30), chapter)]))
+    FIELDS = views(*(v for i, h in enumerate(HEADERS)
+                     for v in (h + (bytes(8) if i else b""), ROOTS[i], CHAPTERS[i], HISTORIES[i])))
 
 
 @cache
@@ -62,6 +71,9 @@ def signed(voter, phase=1, target=3, *, number=1, election=0, alternate=False):
     raw = message(digest(HEADERS[0]), election, number, phase, voter,
                   HEADERS[target], bytes(32) if alternate else ROOTS[target])
     return raw + ed25519(1, raw, first=key)[1]
+
+
+configure(lambda slot, index: bytes([16*slot + index + 1])*144)
 
 
 class Output(c.Structure):

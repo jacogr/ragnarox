@@ -1,0 +1,122 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Optional native provider alongside the signed SQLite finality fixture.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:root> { %Entry }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-storage:heads> { @storage.heads }
+&import <rx-chain:history> { @chain.target, @chain.find }
+&import <rx-finality:gate> { @gate.enqueue, @gate.front, @gate.consume }
+&import <rx-beefy:signing> { %BeefyInput, %BeefySigner, %BeefySigningSpace, @beefy.reserve, @beefy.record, @beefy.read }
+&import <rx-live:live> { %Live, @rx_live_vote }
+
+%Local = &struct {
+	signer: %BeefySigner, items: [4 x %Bytes], intake: [2048 x i8], row: [436 x i8]
+}
+
+; One zeroed provider session per open database.
+define i64 @rx_sign_size() {
+	&ret &sizeof(%Local)
+}
+
+; Serialize unrelated deliveries during a pending callback.
+define i1 @rx_sign_queue(&ref %Local ~local, ptr(&const i8) %data, i64 %length) {
+	&ret @gate.enqueue(~local/signer/gate, &(@slice.from<&const i8>(%data, %length)))
+}
+
+; Admit only authenticated fixture votes before exposing any signed bytes.
+define i1 @rx_sign_drain(&ref %Live ~f, &ref %Local ~local) {
+	; The fixture supplies only valid signed envelopes for deferred delivery.
+	&while icmp ne i64 ~local/signer/gate/queued, 0 {
+		%wire = &try(success) @gate.front(~local/signer/gate)
+		&try @rx_live_vote(~f, %wire/data, %wire/len)
+		&try @gate.consume(~local/signer/gate)
+	}
+	&ret true
+}
+
+; Compare the prepared and recovered bytes with the external test signer.
+define i64 @rx_sign(&ref %Live ~f, &ref %Local ~local, i8 %mode, i64 %cursor, i64 %position,
+		ptr(&const %Bytes) %fields, i64 %token, i64 %now) {
+	~input: %BeefyInput
+	; Fixture errors have a distinct status from a signing refusal.
+	&if %heads = @storage.heads(~f/chain/config, ~f/db, ~f/heads) {
+		~input/heads = %heads
+	; Never treat failed setup as an expected refusal.
+	} &else { &ret -1 }
+	; Keep the in-memory anchor aligned with the durable view.
+	&if %at = @chain.find(~f/chain, ~input/heads/finalized/hash) {
+		~f/chain/finalized = %at
+	; Reject a missing anchor.
+	} &else { &ret -1 }
+	; Use the exact processed predecessor as cursor.
+	&if %after = @chain.target(~f/chain, %cursor) {
+		~input/after = %after
+	; Missing fixture targets are programming errors.
+	} &else { &ret -1 }
+	~input/history = @slice.from(&addr(~f/sets[0]), 5)
+	~input/changes = @slice.from(&addr(~f/flags[0]), 5)
+	~input/position = %position
+	~input/signer = %fields[0]
+	~local/signer/gate/items = @slice.from(&addr(~local/items[0]), 4)
+	~local/signer/gate/data = @slice.from(&addr(~local/intake[0]), 2048)
+	~indices: [5 x i64]
+	~raw: [4096 x i8]
+	~links: [512 x i8]
+	~rows: [2 x %StateEntry]
+	~entries: [2 x %Entry]
+	~order: [2 x i64]
+	~blocks: [8 x %RecentBlock]
+	~peaks: [2 x %Peak]
+	~validators: [6 x %ValidatorKey]
+	~space: %BeefySigningSpace = zeroinitializer
+	~space/imports/journal = ~f/journal
+	~space/imports/indices = @slice.from(&addr(~indices[0]), 5)
+	~space/imports/snapshot/raw = @slice.from(&addr(~raw[0]), 4096)
+	~space/imports/snapshot/links = @slice.from(&addr(~links[0]), 512)
+	~space/imports/snapshot/slots = @slice.from(&addr(~rows[0]), 2)
+	~space/imports/snapshot/map/entries = @slice.from(&addr(~entries[0]), 2)
+	~space/imports/snapshot/map/order = @slice.from(&addr(~order[0]), 2)
+	~space/imports/posterior/map = ~space/imports/snapshot/map
+	~space/imports/posterior/blocks = @slice.from(&addr(~blocks[0]), 8)
+	~space/imports/posterior/peaks = @slice.from(&addr(~peaks[0]), 2)
+	~space/imports/posterior/validators = @slice.from(&addr(~validators[0]), 6)
+	~space/row = @slice.from(&addr(~local/row[0]), 436)
+	; Return the token only after comparing both external request fields.
+	&if icmp eq i8 %mode, 0 {
+		; Negative status prevents mismatched bytes from passing a refusal case.
+		&if %request = @beefy.reserve(~f/chain, ~f/db, ~input, %now, 5, ~local/signer, ~space) {
+			; The signer public key must match the test identity.
+			&if !@str.equal(%request/signer, %fields[0]) { &ret -1 }
+			; Independently compare every byte of the message.
+			&if !@str.equal(%request/message, %fields[1]) { &ret -1 }
+			&ret %request/token
+		}
+		&ret 0
+	}
+	; Return a signature exactly once to the matching pending callback.
+	&if icmp eq i8 %mode, 1 {
+		%ok = @beefy.record(~f/chain, ~f/db, ~input, %token, %now, %fields[2], ~local/signer, ~space)
+		&ret zext i1 %ok to i64
+	}
+	; Compare the recovered association separately from the verified signature.
+	&if %signed = @beefy.read(~f/chain, ~f/db, ~input, ~local/signer, ~space) {
+		; A repeated message must still select the expected header.
+		&if !@str.equal(%signed/target/hash, %fields[3]) { &ret -1 }
+		; The posterior must match the independent trie.
+		&if !@str.equal(%signed/target/root, %fields[4]) { &ret -1 }
+		; Signing positions are independent of GRANDPA key changes.
+		&if icmp ne i64 %signed/position, %position { &ret -1 }
+		; Check exact public key and cached response.
+		&if !@str.equal(%signed/signer, %fields[0]) { &ret -1 }
+		; Verify the stored signature was returned unchanged.
+		&if !@str.equal(%signed/signature, %fields[2]) { &ret -1 }
+		&ret 1
+	}
+	&ret 0
+}
