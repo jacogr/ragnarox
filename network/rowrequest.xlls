@@ -1,0 +1,129 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 139 and CE 140 share a request and packed first reply.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-work:layout> { %ShardLayout, @distribution.layout }
+&import <rx-assurance:column> { %CustodyTarget }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, @custody.row }
+&import <rx-network:shard> { @shard.owner }
+
+%RowKey = &struct { erasure: %Bytes, index: i64, row: i64 }
+
+; Resolve the historical target separately for each root. The owner
+; is the authenticated remote assurer or the local serving identity.
+define ?%ShardLayout @row.match(&const %CustodyTarget ~target, %Bytes %owner, %RowKey %key) {
+	%index = &try @shard.owner(~target, %owner)
+	; The shard number is distinct from the validator index.
+	&if icmp ne i64 %key/index, %index { &ret(none) }
+	; Require the original erasure commitment.
+	&if icmp ne i64 %key/erasure/len, 32 { &ret(none) }
+	; Match every group to accepted history.
+	&if !@str.equal(~target/spec/erasure/bytes, %key/erasure) { &ret(none) }
+	%spec = ~target/spec
+	%s = &try @distribution.layout(~target/cfg, %spec/shards, %spec/length, %spec/segments)
+	; Include proof pages in the row count.
+	&if icmp ne i64 %s/rows, ~target/rows { &ret(none) }
+	; Reject the first non-existent page even if the request fits u16.
+	&if icmp uge i64 %key/row, %s/rows { &ret(none) }
+	&ret %s
+}
+
+; Flatten the request into lookup order, retaining every occurrence.
+define ?%Slice(%RowKey) @row.requests(%Bytes %body, %Slice(%RowKey) %slots) {
+	; At most 6144 singleton groups of 37 bytes each.
+	&if icmp ugt i64 %body/len, 227328 { &ret(none) }
+	~r: %Reader = @reader.from(%body)
+	~used: i64 = 0
+	; Each root and shard pair prefixes a counted list.
+	&while !@reader.empty(~r) {
+		%root = &try @reader.take(~r, 32)
+		%index = &try @fixed.read(~r, 2)
+		; No supported profile admits a larger shard index.
+		&if icmp uge i64 %index, 1023 { &ret(none) }
+		%n = &try @natural.read(~r)
+		; Empty groups cannot request a row.
+		&if icmp eq i64 %n, 0 { &ret(none) }
+		; Reject excess requests across groups before adding the count.
+		&if icmp ugt i64 %n, &(sub i64 6144, ~used) { &ret(none) }
+		%group = &try @slice.sub(%slots, ~used, %n)
+		~i: i64 = 0
+		; The final 48 possible rows are proof pages.
+		&while icmp ult i64 ~i, %n {
+			%row = &try @fixed.read(~r, 2)
+			; The accepted source report imposes a tighter bound at lookup.
+			&if icmp uge i64 %row, 3120 { &ret(none) }
+			%group/data[~i]/erasure = %root
+			%group/data[~i]/index = %index
+			%group/data[~i]/row = %row
+			~i = add i64 ~i, 1
+		}
+		~used = add i64 ~used, %n
+	}
+	; Require at least one request.
+	&if icmp eq i64 ~used, 0 { &ret(none) }
+	&ret &try @slice.sub(%slots, 0, ~used)
+}
+
+; Encode contiguous groups without changing lookup order.
+define ?%Bytes @row.query(%Slice(%RowKey) %keys, %Slice(i8) %dst) {
+	; Require a nonempty bounded batch.
+	&if icmp eq i64 %keys/len, 0 { &ret(none) }
+	; Apply the aggregate limit even when roots differ.
+	&if icmp ugt i64 %keys/len, 6144 { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	~i: i64 = 0
+	; Count consecutive occurrences sharing this root and index.
+	&while icmp ult i64 ~i, %keys/len {
+		%key = %keys/data[~i]
+		; Validate the index before emitting the group.
+		&if icmp uge i64 %key/index, 1023 { &ret(none) }
+		; Require a complete erasure root.
+		&if !@bytes.write.fixed(~w, 32, %key/erasure) { &ret(none) }
+		; Emit only a complete little-endian index.
+		&if !@fixed.write(~w, 2, %key/index) { &ret(none) }
+		~end: i64 = add i64 ~i, 1
+		; A change to either coordinate begins a new group.
+		&while icmp ult i64 ~end, %keys/len {
+			; Another shard of the same root needs a separate prefix.
+			&if icmp ne i64 %keys/data[~end]/index, %key/index { &break }
+			; Identical indices can occur under unrelated roots.
+			&if !@str.equal(%keys/data[~end]/erasure, %key/erasure) { &break }
+			~end = add i64 ~end, 1
+		}
+		; Only this count uses a GP natural encoding.
+		&if !@natural.write(~w, &(sub i64 ~end, ~i)) { &ret(none) }
+		; Send one row index per request.
+		&while icmp ult i64 ~i, ~end {
+			%row = %keys/data[~i]/row
+			; The largest population of rows includes proof pages.
+			&if icmp uge i64 %row, 3120 { &ret(none) }
+			; Fail on a partial final index.
+			&if !@fixed.write(~w, 2, %row) { &ret(none) }
+			~i = add i64 ~i, 1
+		}
+	}
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Append one verified cell to the common first reply. Send the staged
+; message only once all requested rows from all stores have succeeded.
+define i1 @row.append(&const %Custody ~store, &const %CustodyClock ~clock, %Bytes %local,
+		%RowKey %key, &ref %Writer ~w) {
+	%s = &try(success) @row.match(~store/column/target, %local, %key)
+	%cell = &try(success) @custody.row(~store, %key/row, ~clock)
+	&ret @bytes.write.fixed(~w, %s/segmentWidth, %cell/chunk/data)
+}
+
+; CE 139 cells have no proof. After consuming all cells, require an
+; empty reader. Authenticate reconstructed imports against their roots.
+define ?%Bytes @row.unproven(&const %CustodyTarget ~target, %Bytes %peer, %RowKey %key, &ref %Reader ~r) {
+	%s = &try @row.match(~target, %peer, %key)
+	&ret &try @reader.take(~r, %s/segmentWidth)
+}

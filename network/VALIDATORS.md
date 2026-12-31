@@ -57,6 +57,28 @@ authenticated connection key for a remote owner and the configured
 identity for a local owner. Check the other party's role separately.
 A local policy may throttle or decline non-validator audit requests.
 
+## CE 139 and CE 140 segment shards
+
+Use the [segment shard protocol](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L600-L652).
+`@row.query` and `@row.requests` preserve the order of up to 6,144
+requests across all roots and shard indices. Row indices include
+proof pages. Match each group to its historical custody target and
+authenticated owner. A validator position may map to a different
+shard index.
+
+Use `@row.append` for each occurrence in a single packed body. Discard
+the entire staged response on failure. For CE 139 consume the packed
+reply with `@row.unproven` and require an empty reader at the end.
+The cells still need reconstruction and verification against the
+import commitments. Retry inconsistent reconstructions with CE 140.
+
+For CE 140 follow the packed body with one separate `@ce140.proof`
+message per occurrence, including repeats. `@ce140.read` checks the
+outer proof, bundle digest and inner path against the original erasure
+root. Allocate separate proof storage per retained shard. Keep the
+request and all reply bodies alive. Require the exact message count,
+an exhausted packed reader and clean completion before publishing.
+
 ## CE 138 audit shard
 
 After a single request and its FIN, the responder sends exactly two
