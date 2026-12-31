@@ -424,6 +424,11 @@ requests. The comparison excludes image construction, admission, SQLite,
 I/O, output allocation and wire framing. It describes resident data with
 no CPU-cache flush.
 
+The resident harness independently packs reference prefixes, maps each
+raw path to distinct pages and checks every native count outside timing.
+Before the sweep it injects a zero visit count for a known singleton hit
+in both modes and requires each mismatch to fail.
+
 ## Matched historical reads
 
 After `make storage-sqlite`, run each arm separately at both optimization

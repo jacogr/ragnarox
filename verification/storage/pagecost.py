@@ -169,8 +169,48 @@ def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
                 totals[label + "_pages"] += sum(pages)
 
 
+def reject_bad_counts(codec, lib):
+    """Inject one bad counter after a successful native call in each mode."""
+    key = bytes(31)
+    rows = {key: b"present"}
+    root, nodes, items, count, pages, values = image(codec, "counter", rows)
+    identity = sha256(b"counter").digest()
+
+    class Fault:
+        """Forward native calls and corrupt just one reported visit."""
+
+        rx_view_batch = staticmethod(lib.rx_view_batch)
+
+        @staticmethod
+        def rx_index_batch(index, keys, n, proof, result, sizes, visits):
+            """Preserve native results except for the selected visit count."""
+            ok = lib.rx_index_batch(index, keys, n, proof, result, sizes, visits)
+            # Inject after the native call so its initialization cannot hide the error.
+            if ok and proof == selected:
+                visits[0] = 0
+            return ok
+
+    with flat(lib, identity, root, items) as view:
+        with indexed(lib, codec, identity, root, count, 0, pages, values) as index:
+            # Exercise the repeated point vector and single path vector independently.
+            for selected in (False, True):
+                label = "path" if selected else "point"
+                # Require the specific count error rather than any failed call.
+                try:
+                    batches(Fault, view, index, [key], rows, nodes, False, defaultdict(list), Counter())
+                # Only a mismatch in the intended operation proves detection.
+                except ValueError as error:
+                    # Propagate unrelated verification failures.
+                    if str(error) != f"grouped {label} page count mismatch":
+                        raise
+                # A normal return means the altered counter went unchecked.
+                else:
+                    raise ValueError(f"accepted incorrect {label} page count")
+
+
 def measure(directory, codec, lib):
     """Time one matched pair of batches for every authenticated posterior."""
+    reject_bad_counts(codec, lib)
     times = defaultdict(list)
     totals = Counter()
     # Keep trace family order fixed while alternating implementations per target.
