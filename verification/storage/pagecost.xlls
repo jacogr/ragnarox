@@ -1,0 +1,105 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Benchmarks hold both handles across timed requests. Keep their layouts private.
+&import <lib:slice> { @slice.from }
+&import <rx-trie:node> { %Identity, %Key, %Node }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View, @view.open, @view.release, @view.at, @view.range }
+&import <rx-storage:path> { @view.path }
+&import <rx-storage:pages> { %PageImage }
+&import <rx-storage:pageindex> { %PageIndex, %PageLink, @index.open, @index.release }
+&import <rx-storage:pageread> { @index.get, @index.path }
+
+; Request exactly the native handle size, with alignment provided by the host.
+define i64 @rx_index_size() {
+	%end = getelementptr %PageIndex, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; Flat map handle for matching reads on the same reconstructed version.
+define i64 @rx_view_size() {
+	%end = getelementptr %View, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; The host pins both image buffers and the two directories through release.
+define i1 @rx_index_open(ptr(%PageIndex) %dst, ptr(&const %Identity) %hash, ptr(&const %Identity) %root,
+		ptr(%PageLink) %links, i64 %count, ptr(%Entry) %values, i64 %n,
+		ptr(&const i8) %pages, i64 %p, ptr(&const i8) %external, i64 %v) {
+	~image: %PageImage
+	~image/pages = @slice.from<&const i8>(%pages, %p)
+	~image/values = @slice.from<&const i8>(%external, %v)
+	%groups = @slice.from(%links, %count)
+	%long = @slice.from(%values, %n)
+	&ret @index.open(%hash[0], %root[0], ~image, %groups, %long, %dst[0])
+}
+
+; The host pins sorted rows and all values until release.
+define i1 @rx_view_open(ptr(%View) %dst, ptr(&const %Identity) %hash, ptr(&const %Identity) %root,
+		ptr(&const %Entry) %rows, i64 %count, ptr(i64) %order) {
+	%entries = @slice.from<&const %Entry>(%rows, %count)
+	&ret @view.open(%hash[0], %root[0], %entries, &(@slice.from(%order, %count)), %dst[0])
+}
+
+; Alternate real and absent keys. Return lengths to keep every read observable.
+define i1 @rx_index_batch(ptr(&const %PageIndex) %src, ptr(&const %Key) %keys, i64 %n,
+		i1 %proof, ptr(%Node) %nodes, ptr(i64) %sizes, ptr(i64) %pages) {
+	~i: i64 = 0
+	; Use separate path destinations to preserve all bytes for comparison.
+	&while icmp ult i64 ~i, %n {
+		; Point reads borrow the value without copying its payload.
+		&if !%proof {
+			%hit = &try(success) @index.get(%src[0], %keys[~i])
+			%sizes[~i] = select i1 %hit/found, i64 %hit/value/len, i64 -1
+			%pages[~i] = %hit/pages
+		; Path reads include all raw nodes through the terminal decision.
+		} &else {
+			%at = mul i64 ~i, 249
+			%path = @slice.from(&addr(%nodes[%at]), 249)
+			%result = &try(success) @index.path(%src[0], %keys[~i], %path)
+			%sizes[~i] = %result/nodes
+			%pages[~i] = %result/pages
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Use the same keys, capacities and returned lengths for full-map reads.
+define i1 @rx_view_batch(ptr(&const %View) %src, ptr(&const %Key) %keys, i64 %n,
+		i1 %proof, ptr(%Node) %nodes, ptr(i64) %sizes) {
+	~i: i64 = 0
+	; The host owns all input and output buffers.
+	&while icmp ult i64 ~i, %n {
+		; Singleton bounds distinguish absence from an empty value.
+		&if !%proof {
+			%span = &try(success) @view.range(%src[0], %keys[~i], %keys[~i])
+			%sizes[~i] = -1
+			; Never fetch the next key for an empty range.
+			&if icmp ne i64 %span/first, %span/past {
+				%row = &try(success) @view.at(%src[0], %span/first)
+				%sizes[~i] = %row/value/len
+			}
+		; The flat reference rebuilds siblings from the original entries.
+		} &else {
+			%at = mul i64 ~i, 249
+			%path = @slice.from(&addr(%nodes[%at]), 249)
+			%sizes[~i] = &try(success) @view.path(%src[0], %keys[~i], %path)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; The host releases both pins before reusing any borrowed storage.
+define void @rx_index_release(ptr(%PageIndex) %src) {
+	@index.release(%src[0])
+	&ret
+}
+
+; Release the independent flat view.
+define void @rx_view_release(ptr(%View) %src) {
+	@view.release(%src[0])
+	&ret
+}

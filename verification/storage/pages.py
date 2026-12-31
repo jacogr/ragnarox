@@ -66,7 +66,7 @@ def reference_path(nodes, key):
     return bytes(path)
 
 
-def check(lib, label, rows, expected=None):
+def image(lib, label, rows, expected=None):
     """Round-trip each reference group, then compare the complete native image."""
     root, nodes = tree(rows)
     # Trace labels carry independently authenticated posterior roots.
@@ -99,6 +99,12 @@ def check(lib, label, rows, expected=None):
     # Native construction must succeed with the exact reference capacities.
     if not ok or actual.raw != pages or external.raw != values:
         raise ValueError(f"{label}: native image mismatch")
+    return root, nodes, items, count, actual, external
+
+
+def check(lib, label, rows, expected=None):
+    """Check all reads against the independently rebuilt image."""
+    root, nodes, items, count, actual, external = image(lib, label, rows, expected)
     links = (c.c_uint64 * ((count * lib.rx_link_size() + 7) // 8))()
     directory = (verify.Entry * sum(len(v) > 32 for _, v in items))()
     sample = sha256(label.encode()).digest()
@@ -112,7 +118,7 @@ def check(lib, label, rows, expected=None):
     # Verify lookup and path bytes after the view used for construction expired.
     if not ok:
         raise ValueError(f"{label}: indexed read mismatch")
-    return Counter(steps=1, groups=count, nodes=len(nodes), pages=len(pages) // PAGE, values=len(values),
+    return Counter(steps=1, groups=count, nodes=len(nodes), pages=len(actual) // PAGE, values=len(external),
                    lookups=len(items), present_paths=int(key in rows), absent_paths=int(key not in rows))
 
 
