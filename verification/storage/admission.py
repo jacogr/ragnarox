@@ -17,7 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 
 from durable import Fact, Output, Span, replay
 from matched import BUILD, PROFILE, latency, library, opened, restore, sweep, tree, verify, written
@@ -128,7 +128,7 @@ def bridge(out, level, source=Path(__file__).with_suffix(".xlls")):
     return lib
 
 
-def transaction(lib, run, parts, full, read):
+def transaction(lib, run, parts, full, read, cpu=None):
     """Time the real import or snapshot call with disjoint caller scratch."""
     wire, state, sealer, accumulated, *headers = parts
     rows = {}
@@ -149,12 +149,17 @@ def transaction(lib, run, parts, full, read):
         ancestry, facts = (Fact * depth)(), (Fact * 3)()
         args += (ancestry, depth, facts)
         call = lib.rx_snapshot
+    process = process_time_ns()
     start = perf_counter_ns()
     ok = call(*args)
     elapsed = perf_counter_ns() - start
+    consumed = process_time_ns() - process
     # Fail before consuming any unchecked output lengths.
     if not ok:
         raise ValueError(f"{digest.hex()} {'snapshot' if read else 'admission'} failed")
+    # Exclude host allocation and result checks from process CPU totals.
+    if cpu is not None:
+        cpu.append(consumed)
     # Compare each stored map, proof of ancestry, original wire and transition facts.
     if read:
         actual = {bytes(r.key): c.string_at(r.data, r.length) for r in values}
@@ -166,7 +171,7 @@ def transaction(lib, run, parts, full, read):
     return elapsed
 
 
-def family_run(lib, native, full, directory, records, times):
+def family_run(lib, native, full, directory, records, times, cpu):
     """Preserve exactly the same accepted versions in both stores."""
     header = load(directory, 0, records[0])[0]
     identity = os.urandom(32) + blake2b(header, digest_size=32).digest() + (FULL if full else PROFILE) + bytes(1)
@@ -180,8 +185,9 @@ def family_run(lib, native, full, directory, records, times):
             # Genesis is retained and charged separately from signed imports.
             for index, record in enumerate(records):
                 parts = load(directory, index, record)
-                elapsed = transaction(lib, run, parts, full, False)
-                times["admit" if index else "genesis"].append(elapsed)
+                phase = "admit" if index else "genesis"
+                elapsed = transaction(lib, run, parts, full, False, cpu[phase])
+                times[phase].append(elapsed)
         after = written()
         writes = None if before is None or after is None or after < before else after - before
         files = sum(p.stat().st_size for p in db.rglob("*") if p.is_file())
@@ -191,8 +197,9 @@ def family_run(lib, native, full, directory, records, times):
             # Reopen once and verify every retained version including genesis.
             for index in order:
                 parts = load(directory, index, records[index])
-                elapsed = transaction(lib, run, parts, full, True)
-                times["snapshot" if index else "genesis_snapshot"].append(elapsed)
+                phase = "snapshot" if index else "genesis_snapshot"
+                elapsed = transaction(lib, run, parts, full, True, cpu[phase])
+                times[phase].append(elapsed)
     return dict(targets=len(records) - 1, file_bytes=files, writes=writes,
                 block_bytes=sum(sizes[0] for sizes, _ in records[1:]))
 
@@ -200,10 +207,11 @@ def family_run(lib, native, full, directory, records, times):
 def worker(directory, level, arm, full):
     """Run a single store in an isolated measurement process."""
     times = defaultdict(list)
+    cpu = defaultdict(list)
     manifest = json.loads((directory / "records.json").read_text())
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         lib = bridge(Path(tmp), level)
-        families = {f: family_run(lib, arm == "native", full, directory / f, records, times)
+        families = {f: family_run(lib, arm == "native", full, directory / f, records, times, cpu)
                     for f, records in manifest.items()}
     totals = {}
     # Missing counters must stay unavailable rather than becoming zero.
@@ -213,6 +221,7 @@ def worker(directory, level, arm, full):
     timings = {k: dict(total=sum(v), count=len(v), **latency(v)) for k, v in times.items()}
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return dict(arm=arm, level=level, full=full, platform=sys.platform, timings_ns=timings, totals=totals,
+                process_cpu_ns={k: sum(v) for k, v in cpu.items()},
                 peak_rss_bytes=rss if sys.platform == "darwin" else rss * 1024, families=families, failures=0)
 
 

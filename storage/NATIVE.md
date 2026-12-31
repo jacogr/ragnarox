@@ -451,3 +451,12 @@ on the generated Full inputs and repeat with level 0. The independent
 bounded reader keeps the old file descriptor through publication and
 candidate recovery. The probe checks all retained operations, the two
 retired payload markers, audit history, stale generation and reuse.
+
+## Admission CPU
+
+The signed admission worker reports process CPU nanoseconds for genesis,
+signed import, genesis snapshot and ordinary snapshot separately. The
+process clock brackets the two wall clock reads and the native bridge
+call. It includes user and system time charged to the calling process.
+It excludes host preparation, result verification, fixture generation
+and time blocked waiting for durability. Report wall latency separately.
