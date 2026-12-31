@@ -10,7 +10,7 @@ Quinn and Tokio are temporary, private implementation dependencies.
 [#527](https://github.com/jacogr/ragnarox/issues/527) tracks replacement
 and conformance. The first increment exercises authenticated connections
 inside the adapter. The pull driver adds bounded bidirectional streams.
-The foreign caller interface follows separately.
+See the [local ABI and conformance fixture](ABI.md) for xllc callers.
 
 ## Ownership
 
@@ -18,7 +18,7 @@ The xllc client selects allowed protocols, determines roles, owns the
 node lifecycle and interprets stream kinds, length prefixes, messages
 and chain state. The adapter handles TLS negotiation and transport I/O.
 Keep Rust runtime and provider types inside this optional build. The
-client boundary will use opaque handles, plain events, bounded byte
+client boundary uses opaque handles, plain events, bounded byte
 transfers, explicit backpressure and shutdown.
 
 ## Local identity and trust

@@ -3,6 +3,7 @@
 
 //! Loopback QUIC transport for the local JAM test harness.
 
+mod abi;
 mod identity;
 pub mod pull;
 pub use identity::{Key, Peer, name};
