@@ -1,0 +1,80 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Construct a standalone justification from retained precommits. The
+; caller separately checks round safety across both voting phases.
+&import <lib:slice> { %Bytes, %Slice, @slice.sub }
+&import <rx-chain:history> { %Chain, @chain.ancestor }
+&import <rx-finality:vote> { %SignedVote }
+&import <rx-finality:tally> { %PhaseSpace, %PhaseTally, @finality.tally }
+&import <rx-finality:proof> { %ProofContext, %ProofSpace, %FinalityProof, @proof.allowed, @proof.less, @proof.encode }
+&import <rx-finality:round> { @round.scoped }
+
+; The tally supplies the first two distinct authenticated targets. Keep
+; both in canonical order even when only one is on the claimed branch.
+define private i1 @build.pair(%SignedVote %a, %SignedVote %b, %Slice(%SignedVote) %slots, &ref i64 ~used) {
+	&try icmp uge i64 &(sub i64 %slots/len, ~used), 2
+	%next = add i64 ~used, 1
+	; Sort by header hash, then by posterior root for a shared header.
+	&if @proof.less(%a/vote/target, %b/vote/target) {
+		%slots/data[~used] = %a
+		%slots/data[%next] = %b
+	; Arrival order has no effect on the pair encoding.
+	} &else {
+		%slots/data[~used] = %b
+		%slots/data[%next] = %a
+	}
+	~used = add i64 %next, 1
+	&ret true
+}
+
+; Visit each position exactly once. Omit dissent and unresolved singleton
+; roots even if the remaining positions independently supply a quorum.
+define private ?%Slice(%SignedVote) @build.select(&const %Chain ~chain, i64 %target, %PhaseTally %tally,
+		%Slice(%SignedVote) %items, %Slice(%SignedVote) %slots) {
+	~used: i64 = 0
+	~i: i64 = 0
+	; The authenticated position table gives canonical voter order.
+	&while icmp ult i64 ~i, %tally/voters/len {
+		%pair = %tally/voters/data[~i]
+		; Both signed statements are needed to prove equivocation.
+		&if icmp ne i64 %pair/second, -1 {
+			; Do not split a pair when space runs out.
+			&if !@build.pair(%items/data[%pair/first], %items/data[%pair/second], %slots, ~used) { &ret(none) }
+		; An absent or unresolved vote has no block index.
+		} &else {
+			; Only a resolved singleton can support an ancestor.
+			&if icmp ne i64 %pair/block, -1 {
+				; A sibling vote is valid evidence outside this justification.
+				&if @chain.ancestor(~chain, %target, %pair/block) {
+					; A shorter prefix would discard a supporting position.
+					&if icmp uge i64 ~used, %slots/len { &ret(none) }
+					%slots/data[~used] = %items/data[%pair/first]
+					~used = add i64 ~used, 1
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret &try @slice.sub(%slots, 0, ~used)
+}
+
+; Reauthenticate the entire input before selecting supporting entries,
+; including duplicates, dissenting positions and excess statements.
+define ?%Bytes @proof.build(&const %Chain ~chain, %ProofContext %context, i64 %round, i64 %target,
+		%Slice(%SignedVote) %commits, %PhaseSpace %phase, %ProofSpace %space, %Slice(i8) %dst) {
+	; Verify the named branch before indexing the tally.
+	&if !@proof.allowed(~chain, %context, %target) { &ret(none) }
+	%tally = &try @finality.tally(~chain, %context/set, %round, 2, %commits, %phase)
+	; Never curate away excess equivocations to make a smaller proof.
+	&if %tally/result/unsafe { &ret(none) }
+	; Require a known, in-scope header even for an omitted singleton.
+	&if !@round.scoped(~chain, %context, %commits) { &ret(none) }
+	; Possible future support cannot justify finalization.
+	&if icmp ult i64 %tally/result/weights/data[%target]/support, %tally/result/quorum { &ret(none) }
+	~proof: %FinalityProof = zeroinitializer
+	~proof/round = %round
+	~proof/target = %target
+	~proof/precommits = &try @build.select(~chain, %target, %tally, %commits, %space/precommits)
+	&ret &try @proof.encode(~chain, %context, ~proof, false, %space/scratch, %dst)
+}

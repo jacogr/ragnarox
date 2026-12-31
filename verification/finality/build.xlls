@@ -1,0 +1,109 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Construct a standalone justification from unordered, untrusted descriptors.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.le16, @reader.empty }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-chain:history> { %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept }
+&import <rx-finality:vote> { %SignedVote }
+&import <rx-finality:proof> { %ProofContext, %ProofSpace, @proof.commit }
+&import <rx-finality:support> { %VoteWeight }
+&import <rx-finality:tally> { %VotePair, %PhaseSpace }
+&import <rx-finality:build> { @proof.build }
+
+; The Python driver supplies one header plus the compact fields for
+; each retained descriptor. A setup failure must never count as refusal.
+define private ?i64 @build.check(i64 %n, i64 %count, i64 %limit, i64 %cap, i64 %boundary, ptr(&const %Bytes) %fields) {
+	~cfg = @config.tiny()
+	; Cover both threshold geometries.
+	&if icmp eq i64 %n, 1023 { ~cfg = @config.full() }
+	~keys: [1023 x %Ed25519Key]
+	~i: i64 = 0
+	; Key positions correspond to the independent public test identities.
+	&while icmp ult i64 ~i, %n {
+		%offset = mul i64 ~i, 32
+		~keys[~i]/bytes = @slice.from<&const i8>(&addr(%fields[0]/data[%offset]), 32)
+		~i = add i64 ~i, 1
+	}
+	~entries: [4 x %ChainEntry]
+	~chain = &try @chain.start(~cfg, %fields[2], %fields[3], @slice.from(&addr(~entries[0]), 4))
+	~i = 1
+	; Use the same signed branch fixture as the independent proof decoder.
+	&while icmp ult i64 ~i, 4 {
+		~b: %AcceptedBlock = zeroinitializer
+		%at = add i64 2, &(mul i64 ~i, 2)
+		~b/header = %fields[%at]
+		~b/root = %fields[&(add i64 %at, 1)]
+		~b/sealer = %fields[1]
+		%index = &try @chain.accept(~chain, ~b)
+		; Require the same stable target indices as the driver.
+		&if icmp ne i64 %index, ~i { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~changes: [4 x i1] = zeroinitializer
+	; A change in the branch can disqualify even a discarded vote.
+	&if icmp ult i64 %boundary, 4 { ~changes[%boundary] = true }
+	~context: %ProofContext = zeroinitializer
+	~context/set/genesis = %fields[1]
+	~context/set/id = 19
+	~context/set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), %n)
+	~context/changes = @slice.from<&const i1>(&addr(~changes[0]), 4)
+	~items: [1024 x %SignedVote]
+	~i = 0
+	; Leave signature checks to the builder, even for discarded items.
+	&while icmp ult i64 ~i, %count {
+		~r = @reader.from(%fields[&(add i64 11, ~i)])
+		%voter = &try @reader.le16(~r)
+		~items[~i]/voter = zext i16 %voter to i64
+		~items[~i]/vote/round = 7
+		~items[~i]/vote/phase = 2
+		~items[~i]/vote/target/hash = &try @reader.take(~r, 32)
+		~items[~i]/vote/target/root = &try @reader.take(~r, 32)
+		~items[~i]/signature = &try @reader.take(~r, 64)
+		~items[~i]/vote/target/header = &try @reader.take(~r, 297)
+		; A malformed fixture envelope is a driver failure.
+		&if !@reader.empty(~r) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~voters: [1023 x %VotePair]
+	~weights: [4 x %VoteWeight]
+	~scratch: [385 x i8]
+	~phase: %PhaseSpace
+	~phase/voters = @slice.from(&addr(~voters[0]), 1023)
+	~phase/weights = @slice.from(&addr(~weights[0]), 4)
+	~phase/scratch = @slice.from(&addr(~scratch[0]), 385)
+	~selected: [1024 x %SignedVote]
+	~space: %ProofSpace = zeroinitializer
+	~space/precommits = @slice.from(&addr(~selected[0]), %limit)
+	~space/scratch = ~phase/scratch
+	~wire: [133303 x i8]
+	%input = @slice.from(&addr(~items[0]), %count)
+	; Independently decode, reverify and compare the entire encoded packet.
+	&if %result = @proof.build(~chain, ~context, 7, 1, %input, ~phase, ~space, @slice.from(&addr(~wire[0]), %cap)) {
+		; An unexpected packet must fail even in a rejection case.
+		&if !@str.equal(%result, %fields[10]) { &ret(none) }
+		%proof = &try @proof.commit(~chain, ~context, %result, ~space)
+		&ret %proof/support
+	}
+	&ret 0
+}
+
+; Reject invalid bridge dimensions independently of the builder result.
+define i64 @rx_build(i64 %n, i64 %count, i64 %limit, i64 %cap, i64 %boundary, ptr(&const %Bytes) %fields) {
+	; Bound all local arrays before interpreting public test inputs.
+	&if icmp ugt i64 %n, 1023 { &ret -1 }
+	; Require exact packed keys.
+	&if icmp ne i64 %fields[0]/len, &(mul i64 %n, 32) { &ret -1 }
+	; The input can contain more entries than the output.
+	&if icmp ugt i64 %count, 1024 { &ret -1 }
+	; Limit output descriptors separately.
+	&if icmp ugt i64 %limit, 1024 { &ret -1 }
+	; Bound the destination independently of the descriptor count.
+	&if icmp ugt i64 %cap, 133303 { &ret -1 }
+	; Zero is reserved for an actual proof builder refusal.
+	&if %out = @build.check(%n, %count, %limit, %cap, %boundary, %fields) { &ret %out }
+	&ret -1
+}
