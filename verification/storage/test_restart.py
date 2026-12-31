@@ -111,6 +111,48 @@ class Restart(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflict"):
             agreement(nodes)
 
+    def test_local_backing(self):
+        """One observed signature needs a completed response at its own address."""
+        nodes = [dict(inspect(self.rows), position=i) for i in range(6)]
+        suffix = struct.pack("<QQB", 0, 3, 1)
+        address = (self.signer + suffix).hex()
+        key = "47" + address
+        gap = {self.signer.hex(): [[0, 3, 1]]}
+        # A forwarded original can appear in both a proof and a peer ballot.
+        for i in (1, 2):
+            nodes[i]["safety"]["signed"][address] = "verified"
+        self.assertEqual(restart.backing(nodes), gap)
+        self.assertEqual(restart.missing(nodes), {})
+        votes = nodes[0]["safety"]["votes"]
+        votes[key] = ["binding", ""]
+        votes["47" + (self.signer + suffix[:-1] + bytes([2])).hex()] = ["other phase", "done"]
+        votes["47" + (bytes(32) + suffix).hex()] = ["other signer", "done"]
+        self.assertEqual(restart.backing(nodes), gap)
+        votes[key][1] = "done"
+        self.assertEqual(restart.backing(nodes), {})
+        self.assertTrue(restart.missing(nodes))
+
+    def test_unchanged_signing(self):
+        """Allow received evidence but refuse new reservations or signed responses."""
+        old = inspect(self.rows)
+        new = copy.deepcopy(old)
+        new["safety"]["signed"]["peer"] = "received"
+        restart.same_signing(old, new)
+        # Both proposal and vote changes are forbidden in proof-only recovery.
+        for name in ("votes", "proposals"):
+            edits = new["safety"][name]
+            edits["extra"] = ["bound", ""]
+            with self.assertRaisesRegex(ValueError, "changed local"):
+                restart.same_signing(old, new)
+            prior = copy.deepcopy(new)
+            edits["extra"][1] = "done"
+            with self.assertRaisesRegex(ValueError, "changed local"):
+                restart.same_signing(prior, new)
+            del edits["extra"]
+        new["safety"]["watermark"] = [0, 3, 1, 10, 0]
+        with self.assertRaisesRegex(ValueError, "watermark"):
+            restart.same_signing(old, new)
+
     def test_shortfall(self):
         """Detect a dropped prevote separately from a missing local signature."""
         nodes = [dict(inspect(self.rows), position=i) for i in range(6)]

@@ -59,3 +59,32 @@ replay STF, validate block seals, derive authority transitions or
 implement GRANDPA proof admission. It cannot detect evidence absent
 from every retained snapshot. A passing audit does not confer signing
 authority or establish network liveness.
+
+## Cold recovery without new local signing
+
+Use two stopped panels in position order. The earlier panel may have
+unequal finalized heads. The recovered panel must pass normal agreement.
+
+```sh
+python3 -B verification/storage/restart.py build/recovered --panel --level 3 \
+    --before build/stopped --require-votes --unchanged-signing --backing require
+```
+
+Repeat at level 0. The optional unchanged-signing check compares all
+local vote and proposal bindings, responses and the vote watermark
+against the earlier copy. It rejects even a new pending reservation.
+It cannot detect a callback that leaves no durable trace.
+
+Use `--backing report` to list verified votes in the recovered panel
+without matching completed local responses. The unbacked field groups
+[set, round, phase] by the signer's public key. It includes evidence
+from compact proofs. A pending binding does not count. The panel first
+rejects conflicting signatures at the same address. Use `--backing require`
+to reject any such gap. Both options leave the missing peer ballot
+report independent. A validator can catch up through a proof without
+receiving every skipped round's individual ballots.
+
+For example, restoring an earlier signer copy alongside later peers
+can leave signatures visible only on those peers. Even successful
+finality recovery cannot establish that the restored signing ledger
+is current. Never resume signing from such a copy.

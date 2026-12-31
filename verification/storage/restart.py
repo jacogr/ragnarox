@@ -216,6 +216,33 @@ def shortfalls(nodes):
     return result
 
 
+def backing(nodes):
+    """Match verified vote addresses to completed local responses across a panel."""
+    observed, completed = set(), set()
+    # Peer indexes and compact proofs can include signatures absent at the signer.
+    for node in nodes:
+        safety = node["safety"]
+        observed.update(safety["signed"])
+        # Remove only the G prefix, keeping the public key, set, round and phase.
+        for key, (_, response) in safety["votes"].items():
+            # A pending reservation has not durably recorded a response.
+            if response:
+                completed.add(key[2:])
+    gaps = {}
+    # Use the verified public key even if all its local vote rows are gone.
+    for address in sorted(observed - completed):
+        number, rnd, phase = struct.unpack("<QQB", bytes.fromhex(address[64:]))
+        gaps.setdefault(address[:64], []).append([number, rnd, phase])
+    return {key: sorted(items) for key, items in gaps.items()}
+
+
+def same_signing(old, new):
+    """Check that the node retained exactly its original local signing outcomes."""
+    # A new pending binding is a change even if no signature was released.
+    for field in ("votes", "proposals", "watermark"):
+        require(old["safety"][field] == new["safety"][field], "changed local " + field)
+
+
 def agreement(nodes):
     """Check all six public identities at their common hard-finalized target."""
     require(sorted(n["position"] for n in nodes) == list(range(6)), "six distinct positions required")
@@ -255,19 +282,40 @@ if __name__ == "__main__":
     parser.add_argument("--require-votes", action="store_true")
     parser.add_argument("--panel", action="store_true")
     parser.add_argument("--level", choices=("0", "3"), default="3")
+    parser.add_argument("--backing", choices=("report", "require"))
+    parser.add_argument("--unchanged-signing", action="store_true")
     args = parser.parse_args()
+    # Local backing needs the full roster, while a signing comparison needs a prefix.
+    if args.backing and not args.panel:
+        parser.error("--backing needs --panel")
+    # Refuse to silently skip a requested restart comparison.
+    if args.unchanged_signing and not args.before:
+        parser.error("--unchanged-signing needs --before")
     paths = [args.directory / str(i) for i in range(6)] if args.panel else [args.directory]
     snapshots = [inspect(read_stopped(p), args.level, args.require_votes) for p in paths]
     # Require panel directories to correspond to the node position, even on first capture.
     if args.panel:
         require([n["position"] for n in snapshots] == list(range(6)), "misplaced public identity")
     result = agreement(snapshots) if args.panel else summary(snapshots[0])
+    # Agreement has already rejected conflicting responses at a signing address.
+    if args.backing:
+        result["unbacked"] = backing(snapshots)
+        require(args.backing != "require" or not result["unbacked"], "observed vote without local response")
     # Compare only after independently validating every later archive.
     if args.before:
-        prior = json.loads(args.before.read_text())
+        # A cold start may begin with different finalized heads across positions.
+        if args.panel and args.before.is_dir():
+            prior = [inspect(read_stopped(args.before / str(i)), args.level, args.require_votes)
+                     for i in range(6)]
+        # Keep accepting trusted JSON summaries from the original checker.
+        else:
+            prior = json.loads(args.before.read_text())
         # Preserve the ordinal binding even if an operator swaps two directories.
         for old, new in zip(prior, snapshots, strict=True):
             compare(old, new)
+            # Proof-only recovery may learn remote signatures while signing nothing.
+            if args.unchanged_signing:
+                same_signing(old, new)
     # Keep the original checkpoint immutable for later comparisons.
     if args.save:
         with args.save.open("x") as out:
