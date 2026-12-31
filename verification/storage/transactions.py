@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Build the native storage checks without linking a system SQLite."""
@@ -30,11 +30,29 @@ def native(out, source, level):
                          libraries=(ROOT / "build/storage/sqlite3.o",))
 
 
-def incompatible(image, out, level):
-    """Use the linked SQLite object to create and inspect incompatible files."""
+def seed_archive(image, path, sql):
+    """Create an independent fixture with the same pinned SQLite library."""
     image.sqlite3_open.argtypes = [c.c_char_p, c.POINTER(c.c_void_p)]
     image.sqlite3_exec.argtypes = [c.c_void_p, c.c_char_p, c.c_void_p, c.c_void_p, c.c_void_p]
     image.sqlite3_close.argtypes = [c.c_void_p]
+    db = c.c_void_p()
+    # Do not mistake a setup failure for an expected refusal.
+    if image.sqlite3_open(path, c.byref(db)):
+        raise ValueError(f"cannot open fixture {path}")
+    # Execute the entire schema and data script before the adapter opens it.
+    try:
+        # A failed insert must not pass as an empty range.
+        if image.sqlite3_exec(db, sql.encode(), None, None, None):
+            raise ValueError(f"cannot populate fixture {path}")
+    # Always release the independent connection.
+    finally:
+        # Close before testing the adapter and comparing file contents.
+        if image.sqlite3_close(db):
+            raise ValueError(f"cannot close fixture {path}")
+
+
+def incompatible(image, out, level):
+    """Use the linked SQLite object to create and inspect incompatible files."""
     refuse = image.rx_refuse
     refuse.argtypes = [c.c_char_p, c.c_uint64]
     refuse.restype = c.c_bool
@@ -53,27 +71,30 @@ def incompatible(image, out, level):
     for index, schema in enumerate(cases):
         file = out / f"incompatible-{index}.sqlite"
         path = bytes(file)
-        db = c.c_void_p()
-        # A failed fixture must never count as a successful refusal.
-        if image.sqlite3_open(path, c.byref(db)):
-            raise ValueError(f"{level} cannot open fixture {index}")
-        # Seed the foreign schema with a row whose contents must survive refusal.
-        try:
-            # Populate the unrelated table too, so provisional creation must roll back.
-            table = "unrelated" if "unrelated" in schema else "rx"
-            sql = schema + f"; INSERT INTO {table} VALUES(x'61',x'62')"
-            # Verify that the exact SQLite engine accepts the foreign schema.
-            if image.sqlite3_exec(db, sql.encode(), None, None, None):
-                raise ValueError(f"{level} cannot populate fixture {index}")
-        # Release the fixture handle even if table creation or insertion failed.
-        finally:
-            # Close the setup connection before testing the adapter.
-            if image.sqlite3_close(db):
-                raise ValueError(f"{level} cannot close fixture {index}")
+        # Populate the unrelated table too, so provisional creation must roll back.
+        table = "unrelated" if "unrelated" in schema else "rx"
+        seed_archive(image, path, schema + f"; INSERT INTO {table} VALUES(x'61',x'62')")
         before = file.read_bytes()
         # A failed open must preserve both the schema and the original rows.
         if not refuse(path, len(path) + 1) or file.read_bytes() != before:
             raise ValueError(f"{level} accepted or changed fixture {index}")
+
+
+def seek_archive(image, out):
+    """Populate the original strict schema without calling the storage adapter."""
+    file = out / "seek.sqlite"
+    path = bytes(file)
+    seed_archive(image, path,
+                 "CREATE TABLE rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT;"
+                 "INSERT INTO rx VALUES (x'ff',x'01'),(x'4c00ff',x'02'),(x'4d',x'03'),"
+                 "(x'4c00',x'04'),(x'',x'05')")
+    before = file.read_bytes()
+    seek = image.rx_seek
+    seek.argtypes = [c.c_char_p, c.c_uint64]
+    seek.restype = c.c_bool
+    # Neither a successful read nor a failed read may modify existing storage.
+    if not seek(path, len(path) + 1) or file.read_bytes() != before:
+        raise ValueError("seek failed or changed the existing archive")
 
 
 def progress_partial(image, out):
@@ -134,6 +155,7 @@ def exercise(source, symbol):
             # Only the transaction fixture exports the schema refusal probe.
             if symbol == "rx_transactions":
                 incompatible(image, out, level)
+                seek_archive(image, out)
             run = getattr(image, symbol)
             run.argtypes = [c.c_char_p, c.c_uint64]
             run.restype = c.c_bool

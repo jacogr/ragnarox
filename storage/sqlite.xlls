@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Optional SQLite 3.55.0 adapter. See sqlite3.h in the generated build.
@@ -238,4 +238,38 @@ define i1 @sqlite.close(&ref %Store ~store) {
 	&try icmp eq i32 &(@sqlite3_close(~store/ctx)), 0
 	~store = zeroinitializer
 	&ret true
+}
+
+; Bind the optional exclusive end before the common single-column fetch.
+define private i1 @sql.range(ptr %stmt, %Bytes %lower, %Bytes %upper, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	; The unbounded statement has only one placeholder.
+	&if icmp ne i64 %upper/len, 0 { &try @sql.bind(%stmt, 2, %upper) }
+	&ret @sql.fetch(%stmt, %lower, %dst, ~out)
+}
+
+; Return the first key in unsigned BLOB order in [lower, upper). Empty upper
+; means no upper bound. The caller holds a transaction and disjoint buffers.
+; The returned value aliases dst. Absence and adapter failure are distinct.
+define ?%StoreFetch @sqlite.seek(&const %Store ~store, %Bytes %lower, %Bytes %upper, %Slice(i8) %dst) {
+	; Refuse a closed or unrelated store before using its backend context.
+	&if icmp eq ptr ~store/ctx, null { &ret(none) }
+	; Only this backend supplies a SQLite connection.
+	&if icmp ne ptr ~store/read, @sql.read { &ret(none) }
+	; Require the caller's snapshot, as for a point lookup.
+	&if icmp ne i32 &(@sqlite3_get_autocommit(~store/ctx)), 0 { &ret(none) }
+	~sql: %Bytes = &s"SELECT k FROM rx WHERE k>=?1 ORDER BY k LIMIT 1"
+	; Keep both bounds directly usable by the primary key search.
+	&if icmp ne i64 %upper/len, 0 {
+		~sql = &s"SELECT k FROM rx WHERE k>=?1 AND k<?2 ORDER BY k LIMIT 1"
+	}
+	~stmt: ptr = null
+	; No statement is owned on preparation failure.
+	&if icmp ne i32 &(@sqlite3_prepare_v2(~store/ctx, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0 { &ret(none) }
+	~out: %StoreFetch = zeroinitializer
+	%ok = @sql.range(~stmt, %lower, %upper, %dst, ~out)
+	; Release static bindings on all paths before publishing a result.
+	&if icmp ne i32 &(@sqlite3_finalize(~stmt)), 0 { &ret(none) }
+	; A short destination or failed step cannot mean end of range.
+	&if !%ok { &ret(none) }
+	&ret ~out
 }

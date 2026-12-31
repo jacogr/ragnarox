@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -119,6 +119,14 @@ It checks a 32 ms monotonic budget before and after each sleep. Scheduling
 and the final disk synchronization can take longer. Extended errors,
 automatic rollback and exhausted retries follow the usual failure path.
 There is no global busy timeout or replay of caller writes.
+
+Within a caller-owned transaction, `@sqlite.seek(store, lower, upper, dst)`
+copies the first key in unsigned byte order at or above `lower` and strictly
+below `upper`. An empty upper bound means no limit. The result uses the
+same absence and error conventions as `@store.read`. A hit borrows `dst`,
+which must be disjoint from both bounds. Treat the key as a lookup hint
+and verify the corresponding records before using them. The query uses
+the existing primary key and leaves no cursor open between calls.
 
 The adapter owns the entire database. It accepts exactly one schema
 object, `CREATE TABLE rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT`.
