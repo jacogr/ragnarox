@@ -20,13 +20,19 @@ from validate import exercise
 TRACE = struct.Struct("<QQQ32s32s32s32s")
 
 
-def schedule(args, wires, bundle):
+def schedule(args, wires, bundle, custody=False):
     """Supply signed extrinsics, then control process lifetimes only."""
     base = args.runtime
     commands, epoch = prepare(args.binary, args.configs, base)
     (base / "epoch").write_text(str(epoch))
     with (base / "layout").open("ab") as layout:
-        layout.write(b"RXJ1" + encode(wires)[4:])
+        # The custody case supplies only a signed guarantee and an empty assurance field.
+        if custody:
+            body = wires[1][297:]
+            layout.write(b"RXD1" + len(body).to_bytes(2, "little") + body + bytes(2))
+        # The direct audit cases start from a pre-signed release.
+        else:
+            layout.write(b"RXJ1" + encode(wires)[4:])
     # The missing-work control supplies neither guarantor.
     if args.case != "missing":
         # The altered file has the original size and a different digest.
@@ -48,7 +54,8 @@ def schedule(args, wires, bundle):
             # Require all listeners before the first block.
             for child in peers + [last]:
                 ready(child)
-            until(epoch + (16 if args.case == "absent" else 32), peers + [last])
+            stop = 16 if args.case == "absent" else 32
+            until(epoch + (10 if custody else stop), peers + [last])
         shutil.copytree(base / "5", base / "stopped")
         until(epoch + 40, peers)
         with owner(commands[5]) as last:
@@ -56,10 +63,10 @@ def schedule(args, wires, bundle):
             until(epoch + 68, peers + [last])
 
 
-def trace(path, target, root, parent, body_count, cleared):
+def trace(path, target, root, parent, body_count, cleared, anchor):
     """Check observable head transitions separately from the durable decision log."""
     rows = list(TRACE.iter_unpack(path.read_bytes()))
-    require(rows and rows[0][2:5] == (0, parent, parent), "missing initial retention")
+    require(rows and rows[0][2:5] == (0, parent, anchor), "missing initial retention")
     require(rows[-1][2] == body_count, "wrong final evidence count")
     prior = (0, 0, 0)
     selected = finalized = None
@@ -68,7 +75,7 @@ def trace(path, target, root, parent, body_count, cleared):
         require(now >= prior[0] and revision >= prior[1] and count >= prior[2], "trace regressed")
         prior = (now, revision, count)
         require((block, state) == (target, root), "wrong release")
-        require(best in (target, parent) and final in (parent, best), "unexpected head")
+        require(best in (target, parent) and final in (anchor, parent, best), "unexpected head")
         # Save the first revision at which each head moves.
         if best == target and selected is None:
             selected = revision
@@ -108,7 +115,7 @@ def reject_damage(base):
             require(process.returncode == 1 and not process.stdout, "damaged journal reached ready")
 
 
-def verify(args, wires, roots):
+def verify(args, wires, roots, custody=False):
     """Compare stopped signed histories with the independent reference."""
     base = args.runtime
     cleared = args.case in ("absent", "pending")
@@ -144,11 +151,12 @@ def verify(args, wires, roots):
         if common is None:
             common = bodies
         require(common == bodies, "different signed evidence")
-        observations.append(trace(base / f"{index}.err", hashes[3], roots[2], hashes[2], expected, cleared))
+        anchor = hashes[1] if custody and index == 5 else hashes[2]
+        observations.append(trace(base / f"{index}.err", hashes[3], roots[2], hashes[2], expected, cleared, anchor))
     compare(before, nodes[5])
     # Show that the five peers finalized before owner five even imported the release.
     if args.case == "absent":
-        require(len(before["history"]) == 3 and not any(k.startswith(b"NA") for k in old), "late stop")
+        require(len(before["history"]) == (2 if custody else 3) and not any(k.startswith(b"NA") for k in old), "late stop")
         reject_damage(base)
         # All first five owners must have finalized before the returning import.
         for index in range(5):

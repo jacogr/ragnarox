@@ -105,3 +105,45 @@ posterior root. The trace observes changes and does not participate in
 selection. `report.json` compares the signed branch, posterior roots and
 finality with the independent reference. Offline evidence verification
 can then use each closed SQLite directory separately.
+
+## Live Tiny availability
+
+The opt-in public Tiny profile `RXD1` supplies the slot-two guarantee
+and a zero-length assurance field. This fixed three-slot test uses one
+assignment on core one, the initial six validators, no epoch change and
+a package without exports. Each signed block extends the previous slot.
+Only the two original guarantors receive the work bundle.
+
+The active five owners obtain their own CE 137 columns over loopback.
+Each verifies the proof, commits the custody record and reopens it before
+requesting a CE 141 signature. The release author needs five verified
+assurances in canonical order. An owner that missed the traffic checks the
+signed release through the ordinary import path. Importing the batch does
+not add entries to that owner's direct inbox.
+
+| Key | Sealed payload before the 32-byte checksum |
+| --- | --- |
+| `NCS1` + signer + 141 + parent | Existing signing reservation bound to the exact assurance message. Completion includes the checked 97-byte body. |
+| `NCI1` + parent + position (u16) | `RXI1` + key + insertion revision (u64) + authenticated peer + exact 97-byte body |
+| `NCM1` + parent | `RXM1` + key + remote position mask (u8) + greatest insertion revision (u64) |
+
+The parent is the full slot-two header hash. A repeated direct statement
+keeps its first revision. Each new position and the updated mask commit
+together. Reopen checks every position against the prior roster, rejects
+holes or orphan receipts and verifies completed local signatures against
+retained custody. Only a timestamped custody profile may reopen a nonzero
+sealed custody clock. The supplied epoch must still match the archive.
+
+Build the diagnostic `build/online` image as above and use a new directory.
+
+```sh
+python3 -B verification/node/availability.py build/online build/public-tiny build/availability611
+```
+
+Validator 5 stops at +10 seconds and returns at +40. The other five
+must have finalized the exact reference release before its import on 5.
+The test checks twenty direct receipts, five local completions, six
+reopens from closed copies, and rejection of ten damaged inboxes in
+addition to the audit journal checks. Only the custody clock may advance
+during the isolated reopen. For an unoptimized run build at `-O0` and
+pass `--level 0` to the verifier.
