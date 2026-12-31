@@ -19,7 +19,7 @@ chooses the negotiated protocols and interprets all stream bytes.
 * `rx_net_call(owner*, command*, reply*) -> u8` completes a synchronous
   poll or control operation. One indicates a valid event including
   Pending. Zero indicates an error. On error discard the result and
-  any output bytes. A caught internal panic permits only shutdown.
+  any output bytes. A caught internal exception permits only shutdown.
 * `rx_net_shutdown(owner**)` clears the original slot, invalidates the
   endpoint and releases its resources. Never call with a retained copy.
   Never reuse any of its handles with a new endpoint.
@@ -38,7 +38,7 @@ distinct ALPN byte strings of 1–255 bytes each. An identity holds
 the raw 32-byte Ed25519 key followed by a certificate slice. Use the
 public self-signed DER fixtures only. Certificates and private key
 inputs are each bounded to 4,096 bytes. The local adapter uses each
-peer leaf as both a trust root and an exact pin. See [TLS](README.md).
+validated peer leaf as an exact pin. See [TLS](README.md).
 
 ## Commands and replies
 
@@ -82,32 +82,27 @@ the pending handle automatically.
 ## Shared fixture
 
 From the repository root, initialize the [optional adapter](README.md).
-On macOS use `.dylib` instead of `.so`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/build/network473/target"
-cargo build --manifest-path network/transport/Cargo.toml --release --locked --lib --example identities
-XLLC="$PWD/build/xllc" python3 -B verification/network/adapter.py \
-  "$CARGO_TARGET_DIR/release/librx_transport.so" \
-  "$CARGO_TARGET_DIR/release/examples/identities"
+make verify-network-transport
 ```
 
-The example accepts public positions from 0 through 1022. It emits
-three LE16-prefixed byte strings per position, in order of raw public
+The [fixture generator](../../verification/network/identities.py) accepts
+public positions from 0 through 1022. It emits three LE16-prefixed byte strings per position, in order of raw public
 key, test PKCS#8 key and test leaf DER. The bridge checks both
 optimization levels and can link a replacement shared library using
 the same input files. No real credentials or external peers are used.
 
 ## Cross-backend checks
 
-Build the pinned public identity generator and baseline as above.
+Build the pinned transport as above.
 Use a trusted local adapter build for each argument. The checks
 run on IPv6 loopback only. No endpoint reads production credentials.
 For the second command set `RX_OTHER` to the candidate library path.
 
 ```sh
-export RX_ADAPTER="$CARGO_TARGET_DIR/release/librx_transport.so"
-export RX_IDENTITIES="$CARGO_TARGET_DIR/release/examples/identities"
+export RX_ADAPTER="$PWD/build/network/librx_transport.so"
+export RX_IDENTITIES="$PWD/verification/network/identities.py"
 python3 -B verification/network/cross.py "$RX_ADAPTER" "$RX_IDENTITIES"
 python3 -B verification/network/cross.py "$RX_ADAPTER" "$RX_IDENTITIES" --candidate "$RX_OTHER"
 ```
@@ -134,3 +129,12 @@ must preserve writes on the other half. When the baseline cancels
 and the candidate lacks send-completion polling, the sender still
 has to return the peer code on Send. A partial result establishes
 only the listed checks and cannot qualify an adapter for replacement.
+
+## Bounded sampler waits
+
+The [optional sampler](SAMPLING.md) also uses `rx_arm()` and `rx_idle()`.
+Both take no arguments and return void. Arm before a sweep on the owning
+thread. If the sweep made no application progress, idle checks for
+intervening events and can wait up to one millisecond plus scheduling
+delay across that thread's endpoints. The adapter owns the sockets
+throughout. The xllc client only needs bind, call and shutdown.

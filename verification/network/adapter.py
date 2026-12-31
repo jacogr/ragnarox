@@ -5,6 +5,7 @@
 
 import argparse
 import ctypes as c
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,7 @@ ROOT = HERE.parents[1]
 sys.path[1:1] = [str(ROOT / "verification" / d) for d in ("trie", "validator")]
 from verify import build_library
 from edkeys import ed25519
+import identities
 
 U = c.c_uint64
 Key = c.c_ubyte * 32
@@ -160,11 +162,13 @@ def wait(left, right, action):
     raise TimeoutError("loopback progress")
 
 
-def exchange(left, right, a, b):
-    """Exercise ALPN mapping, stream identity and bounded partial transfers."""
+# Share handshake checks across both protocol choices and dial directions.
+def connect(left, right, a, b, protocol):
+    """Authenticate both ends with opposite local orderings of the ALPN list."""
     accept = right.ready(ACCEPT)
-    dial = left.ready(DIAL, right.port, 1, b[0])
+    dial = left.ready(DIAL, right.port, protocol, b[0])
 
+    # Wait for mutual authentication before allowing any stream operations.
     def both():
         """Poll each retained handshake at most once per cycle."""
         x, y = left.call(LINK, dial), right.call(LINK, accept)
@@ -173,10 +177,17 @@ def exchange(left, right, a, b):
             return Event(PENDING)
         require(x.status == y.status == CONNECTED, "connect")
         require((bytes(x.key), bytes(y.key)) == (b[0], a[0]), "authenticated identity")
-        require((x.initiator, y.initiator, x.value, y.value) == (1, 0, 1, 0), "ALPN mapping")
+        require((x.initiator, y.initiator, x.value, y.value) == (1, 0, protocol, 1 - protocol), "ALPN mapping")
         return x
 
     wait(left, right, both)
+    return dial, accept
+
+
+# Exercise independent streams while one receiver applies backpressure.
+def exchange(left, right, a, b):
+    """Exercise ALPN mapping, stream identity and bounded partial transfers."""
+    dial, accept = connect(left, right, a, b, 1)
     # Leave a stream unread until the sender experiences backpressure.
     blocked = left.ready(OPEN, dial)
     unread = right.ready(INCOMING, accept)
@@ -233,6 +244,8 @@ def exchange(left, right, a, b):
                     if expected == PENDING:
                         require(poll.value == 0, "progress before FIN")
                     left.ready(FINISH, outgoing)
+                    # A successful FIN consumes the right to finish this direction.
+                    require(left.call(FINISH, outgoing).status == ERROR, "duplicate FIN")
         # Stream identity becomes available with the first data.
         if other is None:
             e = right.call(STREAM, incoming)
@@ -327,34 +340,146 @@ def exchange(left, right, a, b):
     right.ready(CLOSE, accept)
 
 
+# Check certificate validation before any network handshake can obscure a bind failure.
+def invalid_pins(image, a, b):
+    """Reject malformed leaves even when the certificate carries the correct key."""
+    key, secret, cert = a
+    name = identities.dns(key)
+    require(name == b"ekech6otoji4lz6lk3olyd5wlstspwe4x5affrnm6udcda26bpdxa", "Tiny DNS")
+    require(identities.dns(bytes([255])*32) == b"e" + b"7"*51 + b"b", "DNS final bit")
+    # Change only the outer algorithm identifier to test agreement with the signed body.
+    scheme = cert.rindex(identities.ED25519) + len(identities.ED25519) - 1
+    leaves = [cert + b"\0", cert[:scheme] + b"\x71" + cert[scheme+1:]]
+    # Sign each altered SAN so a bad signature cannot mask a name check.
+    for names in ([], [b"localhost"], [name.upper()], [name, name]):
+        message = identities.body(key, 1, names)
+        leaves.append(identities.certificate(message, ed25519(1, message)[1]))
+    # Use the same accepting endpoint for every malformed peer certificate.
+    invalid = [config(b, [(key, secret, leaf)], PROTOCOLS) for leaf in leaves]
+    # Use a nonlocal claimed key to isolate the key/leaf mismatch.
+    invalid.extend([config(b, [(key, secret, b[2])], PROTOCOLS),
+                    config(a, [(b[0], b[1], b"bad DER")], PROTOCOLS),
+                    config(a, [b], (b"",)), config(a, [b], ())])
+    # None of these configurations may publish an endpoint.
+    for bad in invalid:
+        owner = c.c_void_p()
+        require(not image.rx_test_bind(c.byref(owner), c.byref(bad)), "invalid configuration")
+        require(not owner.value, "leaked endpoint")
+
+
+# Check local destination policy before starting a valid exchange.
+def invalid_dials(left, right, a, b):
+    """Refuse an unknown destination key or an out-of-range protocol index."""
+    # A lazy backend can defer validation until the first link poll.
+    for key, protocol in ((a[0], 0), (b[0], len(PROTOCOLS))):
+        event = left.call(DIAL, right.port, protocol, key)
+        # A published handle must be retired on the failed establishment.
+        if event.status == READY:
+            handle = event.value
+            event = wait(left, right, lambda: left.call(LINK, handle))
+            require(left.call(LINK, handle).status == ERROR, "stale invalid dial")
+        require(event.status == ERROR, "invalid dial accepted")
+
+
+# Exercise link exhaustion without requiring a second endpoint to complete a handshake.
+def pending_links(node):
+    """Pending accepts consume bounded slots and retired handles stay invalid."""
+    # Fill all 64 slots with distinct pending requests.
+    pending = [node.ready(ACCEPT) for _ in range(64)]
+    require(0 < pending[0] and pending == sorted(set(pending)), "link allocation")
+    require(node.call(LINK, pending[0]).status == PENDING, "idle accept")
+    require(node.call(ACCEPT).status == ERROR, "link capacity")
+    node.ready(CLOSE, pending[0])
+    replacement = node.ready(ACCEPT)
+    require(replacement > pending[-1], "recycled handle")
+    require(node.call(LINK, pending[0]).status == ERROR, "stale accept")
+    # Return every slot before testing a real inbound connection.
+    for handle in pending[1:] + [replacement]:
+        node.ready(CLOSE, handle)
+
+
+# Test stream ownership across slot reuse, cancellation and parent shutdown.
+def lifecycle(left, right, a, b):
+    """Abandon unpolled opens, then cancel both halves of a replacement stream."""
+    dial, accept = connect(left, right, a, b, 0)
+    # Exceed the channel table without giving the provider a chance to pump.
+    for _ in range(300):
+        stale = left.ready(OPEN, dial)
+        left.ready(CLOSE, stale)
+    tx = left.ready(OPEN, dial)
+    require(left.call(STREAM, stale).status == ERROR, "stale open")
+    require(left.call(CLOSE, stale).status == ERROR, "double close")
+    rx = right.ready(INCOMING, accept)
+    stream = wait(left, right, lambda: left.call(STREAM, tx))
+    require(stream.status == OPENED, "reopen")
+    written = wait(left, right, lambda: left.call(SEND, tx, src=b"x"))
+    require((written.status, written.value) == (DATA, 1), "replacement write")
+    peer = wait(left, right, lambda: right.call(STREAM, rx))
+    require((peer.status, peer.value) == (OPENED, stream.value), "replacement identity")
+    buf = (c.c_ubyte * 1)()
+    data = wait(left, right, lambda: right.call(RECEIVE, rx, dst=buf))
+    require((data.status, data.value, buf[0]) == (DATA, 1, ord("x")), "replacement read")
+    require(left.call(RECEIVE, tx, dst=buf).status == PENDING, "premature EOF")
+    left.ready(STOP, tx, 7)
+    left.ready(RESET, tx, 9)
+    reset = wait(left, right, lambda: right.call(RECEIVE, rx, dst=buf))
+    stopped = wait(left, right, lambda: right.call(SENT, rx))
+    require((reset.status, reset.value) == (RESET_BY_PEER, 9), "peer reset")
+    require((stopped.status, stopped.value) == (STOPPED, 7), "peer stop")
+    # Terminal events must survive reclamation of the underlying QUIC stream.
+    for _ in range(30):
+        left.ready(PUMP, 0, 1)
+        right.ready(PUMP, 0, 1)
+        require(left.call(SENT, tx).status == ERROR, "ack after reset")
+        require(left.call(RECEIVE, tx, dst=buf).status == ERROR, "EOF after stop")
+        reset = right.call(RECEIVE, rx, dst=buf)
+        stopped = right.call(SENT, rx)
+        require((reset.status, reset.value) == (RESET_BY_PEER, 9), "lost peer reset")
+        require((stopped.status, stopped.value) == (STOPPED, 7), "lost peer stop")
+    require(left.call(FINISH, tx).status == ERROR, "FIN after reset")
+    require(right.call(FINISH, rx).status == ERROR, "FIN after peer stop")
+    require(right.call(STOP, rx).status == ERROR, "stop after peer reset")
+    left.ready(CLOSE, dial)
+    require(left.call(STREAM, tx).status == ERROR, "orphan stream")
+
+    # Check that closing the local link reaches its peer after both halves terminate.
+    def closed():
+        """Wait for explicit peer closure independently of the stream reset."""
+        event = right.call(LINK, accept)
+        # Continue pumping only while the peer still reports a live link.
+        return Event(PENDING) if event.status == CONNECTED else event
+
+    require(wait(left, right, closed).status == CLOSED, "peer closure")
+    right.ready(CLOSE, accept)
+
+
 def main():
     """Run the same wire-independent fixture at both optimization levels."""
     parser = argparse.ArgumentParser()
     parser.add_argument("adapter", type=Path)
     parser.add_argument("identities", type=Path)
     options = parser.parse_args()
+    # Freeze all three framed fields at every position against c4f9d14's Rust example.
+    raw = subprocess.check_output([options.identities, *map(str, range(1023))])
+    require(sha256(raw).hexdigest() == "a696fff847084031132bb9d36d7979fe72c1fd6967a16cbb2d0b0a11048ff669",
+            "public fixture stream")
     a, b = fixtures(options.identities, [0, 1022])
     # Keep every generated object in an isolated build directory.
     for level in ("-O0", "-O3"):
         # Each bridge links one backend at one optimization level.
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
             image = library(Path(directory), options.adapter, level)
-            # Reject a key detached from its certificate before any I/O.
-            invalid = [config(a, [(a[0], b[1], b[2])], PROTOCOLS),
-                       config(a, [(b[0], b[1], b"bad DER")], PROTOCOLS),
-                       config(a, [b], (b"",)), config(a, [b], ())]
-            # None of these configurations may publish an endpoint.
-            for bad in invalid:
-                owner = c.c_void_p()
-                require(not image.rx_test_bind(c.byref(owner), c.byref(bad)), "invalid configuration")
-                require(not owner.value, "leaked endpoint")
+            invalid_pins(image, a, b)
             left = Endpoint(image, a, [b])
             right = Endpoint(image, b, [a], PROTOCOLS[::-1])
-            # Reuse both sockets across two complete connection lifetimes.
+            # Reuse both sockets across protocol changes and a reversal of roles.
             try:
+                invalid_dials(left, right, a, b)
+                pending_links(right)
+                lifecycle(left, right, a, b)
                 exchange(left, right, a, b)
                 exchange(right, left, b, a)
-            # Even an assertion failure must release both runtimes.
+            # Even an assertion failure must release both endpoints.
             finally:
                 right.shutdown()
                 left.shutdown()

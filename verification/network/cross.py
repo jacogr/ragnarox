@@ -9,7 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from adapter import (ACCEPT, CLOSED, DIAL, ERROR, LINK, PROTOCOLS, ROOT, SENT, STOP,
-                     Endpoint, exchange, fixtures, library, require, wait)
+                     Endpoint, ed25519, exchange, fixtures, library, require, wait)
+from identities import body, certificate, dns
 
 CAPABILITIES = {"sent": SENT, "stop": STOP}
 
@@ -22,12 +23,25 @@ def endpoint(stack, backend, own, peers, names):
     return node
 
 
+# Distinguish exact leaf pinning from a public key comparison.
+def reissued(record, index):
+    """Keep the signing key and canonical name while changing the leaf serial."""
+    key, secret, original = record
+    message = body(key, index + 2, [dns(key)])
+    public, signature = ed25519(1, message, first=index)
+    leaf = certificate(message, signature)
+    require(public == key and leaf != original, "reissued certificate")
+    return key, secret, leaf
+
+
 def refuse(client, server, identities, fault):
     """Vary exactly one of server identity, client identity and protocol."""
-    a, b, other = identities
+    a, b, other, new_a, new_b = identities
     offered = (b"jamnp-s/1/89abcdef",) if fault == "protocol" else PROTOCOLS
-    expected = other if fault == "server" else b
-    allowed = other if fault == "client" else a
+    # Replace one pin at a time with an unrelated key or a reissued leaf.
+    expected = {"server": other, "server leaf": new_b}.get(fault, b)
+    allowed = {"client": other, "client leaf": new_a}.get(fault, a)
+    checking_client = fault in ("client", "client leaf")
     with ExitStack() as stack:
         left = endpoint(stack, client, a, [expected], offered)
         right = endpoint(stack, server, b, [allowed], PROTOCOLS)
@@ -38,15 +52,19 @@ def refuse(client, server, identities, fault):
             """Drive both lazy handshake tasks even when checking only one result."""
             outbound = left.call(LINK, dial)
             inbound = right.call(LINK, accept)
-            return inbound if fault == "client" else outbound
+            # Check the endpoint responsible for authenticating the altered identity.
+            return inbound if checking_client else outbound
 
         event = wait(left, right, handshake)
         require(event.status in (ERROR, CLOSED), f"accepted wrong {fault}")
+        # The first terminal poll must retire the failed handshake handle.
+        verifier, handle = (right, accept) if checking_client else (left, dial)
+        require(verifier.call(LINK, handle).status == ERROR, f"retained failed {fault} handle")
 
 
 def pair(client, server, identities):
     """Reuse the sockets with reversed roles after a complete exchange."""
-    a, b, _ = identities
+    a, b = identities[:2]
     with ExitStack() as stack:
         left = endpoint(stack, client, a, [b], PROTOCOLS)
         right = endpoint(stack, server, b, [a], PROTOCOLS[::-1])
@@ -55,7 +73,7 @@ def pair(client, server, identities):
     # Check authentication and negotiation independently in both directions.
     for source, target in ((client, server), (server, client)):
         # Fresh endpoints isolate failed TLS state from every positive case.
-        for fault in ("client", "server", "protocol"):
+        for fault in ("client", "server", "client leaf", "server leaf", "protocol"):
             refuse(source, target, identities, fault)
 
 
@@ -74,6 +92,8 @@ def main():
     if args.candidate and args.baseline.samefile(args.candidate):
         parser.error("use distinct libraries or omit --candidate")
     identities = fixtures(args.identities, [0, 1022, 1])
+    # Reuse the same alternate leaves across directions and optimization levels.
+    identities.extend([reissued(identities[0], 0), reissued(identities[1], 1022)])
     missing = {CAPABILITIES[item] for item in args.unsupported}
     # Rebuild distinct bridges per optimization level and backend.
     for level in ("-O0", "-O3"):
