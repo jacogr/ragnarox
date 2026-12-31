@@ -119,3 +119,26 @@ No failed lookup falls back to the current head.
 
 Run `make storage-sqlite` and `python3 -B verification/mcp/query.py` for the
 fork, revision change, nested transaction and reopen checks at both levels.
+
+### State at exact targets
+
+`@query.state` in `<rx-chain:statequery>` takes the same node pin and an
+explicit target hash. Pass an empty second selector to read the single
+31-byte key `lo`. Inspect `rows[0].after.present` before using its byte
+offset and size. Present empty values have size zero. Only a verified
+full map can establish absence. Missing records or unsupported light
+evidence yield `Unavailable`.
+
+Supply two hashes to compare the inclusive interval from `lo` through
+`hi`, even across forks. Read `diff.count` rows with independent before
+and after presence flags. When `diff.more` is set, resume at `diff.next`
+inclusively with the same pin, targets and upper bound. Each page scans
+at most 32 keys, returns up to eight changes and charges 16384 bytes for
+keys and both values, including unchanged entries. A first row over
+budget yields `Unavailable` to avoid a cursor that cannot advance.
+
+The caller supplies separate scratch and output. Each complete Tiny record
+is limited to 131072 bytes and 256 entries. A point value is limited to
+16384 bytes. Each snapshot ends before comparison and the revision is
+checked again before publication. All returned offsets refer to the
+page's own byte array. Discard the page on any status other than `Ready`.

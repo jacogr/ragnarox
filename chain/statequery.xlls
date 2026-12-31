@@ -1,0 +1,153 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Full Tiny snapshots only. Missing evidence never proves an absent key.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { %Config }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:node> { %Key }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-storage:view> { %View, @view.less, @view.open, @view.release, @view.range, @view.at }
+&import <rx-storage:diff> { %Difference, %DiffPage, @view.diff }
+&import <rx-chain:query> { %QueryBlock, %QueryPage, %QueryStatus, @query.read,
+	&QueryStatus::Ready, &QueryStatus::Unavailable, &QueryStatus::Invalid }
+
+%QueryMap = &struct { raw: [131072 x i8], entries: [256 x %Entry] }
+%QuerySpace = &struct { left: %QueryMap, right: %QueryMap }
+%QueryValue = &struct { present: i1, offset: i64, size: i64 }
+%QueryChange = &struct { key: %Key, before: %QueryValue, after: %QueryValue }
+%StatePage = &struct {
+	chain: %QueryPage, other: %QueryBlock, diff: %DiffPage, rows: [8 x %QueryChange],
+	size: i64, bytes: [16384 x i8]
+}
+
+; Keep both maps disjoint. Only the caller's raw record and entries survive
+; this helper. The store transaction ends inside storage.snapshot.
+define private i1 @query.open(%Config %cfg, &const %Store ~s, &const %QueryBlock ~target,
+		&ref %QueryMap ~map, &ref %View ~view) {
+	~slots: [256 x %StateEntry]
+	~order: [256 x i64]
+	~links: [4096 x i8]
+	~space: %SnapshotSpace = zeroinitializer
+	~space/raw = @slice.from(&addr(~map/raw[0]), 131072)
+	~space/slots = @slice.from(&addr(~slots[0]), 256)
+	~space/map/entries = @slice.from(&addr(~map/entries[0]), 256)
+	~space/map/order = @slice.from(&addr(~order[0]), 256)
+	~space/links = @slice.from(&addr(~links[0]), 4096)
+	%hash = @slice.from<&const i8>(&addr(~target/hash[0]), 32)
+	%root = @slice.from<&const i8>(&addr(~target/root[0]), 32)
+	%snap = &try(success) @storage.snapshot(%cfg, ~s, %hash, %root, 0, ~space)
+	%entries = @slice.from<&const %Entry>(&addr(~map/entries[0]), %snap/block/state/len)
+	&ret @view.open(~target/hash, ~target/root, %entries, ~space/map/order, ~view)
+}
+
+; Copy bytes before releasing a view. An empty value still has presence.
+define private i1 @query.value(%Bytes %value, &ref %StatePage ~page, &ref %QueryValue ~out) {
+	&try icmp ule i64 %value/len, &(sub i64 16384, ~page/size)
+	~out/present = true
+	~out/offset = ~page/size
+	~out/size = %value/len
+	; Avoid forming a one-past-end pointer for a final empty value.
+	&if icmp ne i64 %value/len, 0 {
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~page/bytes[~page/size]), ptr %value/data, i64 %value/len, i1 false)
+		~page/size = add i64 ~page/size, %value/len
+	}
+	&ret true
+}
+
+; An empty interval establishes absence only on a verified complete map.
+define private i1 @query.lookup(&const %View ~view, &const %Key ~key, &ref %StatePage ~page) {
+	%range = &try(success) @view.range(~view, ~key, ~key)
+	~page/rows[0]/key = ~key
+	; A missing key leaves the presence flag clear.
+	&if icmp eq i64 %range/first, %range/past { &ret true }
+	%row = &try(success) @view.at(~view, %range/first)
+	~value: %QueryValue = zeroinitializer
+	&try @query.value(%row/value, ~page, ~value)
+	~page/rows[0]/after = ~value
+	&ret true
+}
+
+; Scan an inclusive key interval on two explicit targets, including siblings.
+define private i1 @query.changes(&const %View ~left, &const %View ~right,
+		&const %Key ~lo, &const %Key ~hi, &ref %StatePage ~page) {
+	~rows: [8 x %Difference]
+	~page/diff = &try(success) @view.diff(~left, ~right, ~lo, ~hi, 32, 16384, &(@slice.from(&addr(~rows[0]), 8)))
+	; A first row larger than the byte budget cannot produce a useful cursor.
+	&if ~page/diff/more { &try icmp ne i64 ~page/diff/scanned, 0 }
+	~i: i64 = 0
+	; Copy only changed rows, preserving independent before/after presence.
+	&while icmp ult i64 ~i, ~page/diff/count {
+		~change: %QueryChange = zeroinitializer
+		~change/key = ~rows[~i]/key
+		; Deletions and replacements carry the old value.
+		&if ~rows[~i]/had { &try @query.value(~rows[~i]/before, ~page, ~change/before) }
+		; Insertions and replacements carry the new value.
+		&if ~rows[~i]/has { &try @query.value(~rows[~i]/after, ~page, ~change/after) }
+		~page/rows[~i] = ~change
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; A single target reads exactly lo. A pair compares lo through hi.
+define private i1 @query.maps(%Config %cfg, &const %Store ~s, i1 %pair,
+		&const %Key ~lo, &const %Key ~hi, &ref %QuerySpace ~space, &ref %StatePage ~page) {
+	~a: %View
+	~b: %View
+	&try @query.open(%cfg, ~s, ~page/chain/blocks[0], ~space/left, ~a)
+	~ok: i1 = false
+	; Release the first view even if the second snapshot is unavailable.
+	&if %pair {
+		; Compare only once both roots have been verified.
+		&if @query.open(%cfg, ~s, ~page/other, ~space/right, ~b) {
+			~ok = @query.changes(~a, ~b, ~lo, ~hi, ~page)
+			@view.release(~b)
+		}
+	; A point lookup needs one map regardless of the total retained history.
+	} &else {
+		~ok = @query.lookup(~a, ~lo, ~page)
+	}
+	@view.release(~a)
+	&ret ~ok
+}
+
+; Recheck the node pin after all independent exact-root reads. Only Ready
+; publishes owned bytes. The caller supplies separate scratch and output.
+define %QueryStatus @query.state(%Config %cfg, &const %Store ~s, %Bytes %genesis, &const %Heads ~pin,
+		%Bytes %hash, %Bytes %other, &const %Key ~lo, &const %Key ~hi, &ref %QuerySpace ~space, &ref %StatePage ~out) {
+	~page: %StatePage
+	%size = add i64 &sizeof(%StatePage), 0
+	call void @llvm.memset.p0.i64(ptr &addr(~out), i8 0, i64 %size, i1 false)
+	call void @llvm.memset.p0.i64(ptr &addr(~page), i8 0, i64 %size, i1 false)
+	%pair = icmp ne i64 %other/len, 0
+	; A second selector must be a complete signed header identity.
+	&if %pair {
+		; Reject truncated hashes before opening the first read.
+		&if icmp ne i64 %other/len, 32 { &ret &QueryStatus::Invalid }
+		; A reversed interval is a malformed request.
+		&if @view.less(~hi, ~lo) { &ret &QueryStatus::Invalid }
+	}
+	%first = @query.read(%cfg, ~s, %genesis, ~pin, %hash, 1, ~page/chain)
+	; Never infer state from an unrecognized block.
+	&if icmp ne i8 %first, &QueryStatus::Ready { &ret %first }
+	~check: %QueryPage
+	; Resolve each side under the same expected revision before reading maps.
+	&if %pair {
+		%second = @query.read(%cfg, ~s, %genesis, ~pin, %other, 1, ~check)
+		; Refuse the entire comparison if the second target is missing.
+		&if icmp ne i8 %second, &QueryStatus::Ready { &ret %second }
+		~page/other = ~check/blocks[0]
+	}
+	; Missing records or insufficient workspace cannot establish absence.
+	&if !@query.maps(%cfg, ~s, %pair, ~lo, ~hi, ~space, ~page) { &ret &QueryStatus::Unavailable }
+	%last = @query.read(%cfg, ~s, %genesis, ~pin, zeroinitializer, 0, ~check)
+	; Suppress a result if the catalog changed between transactions.
+	&if icmp ne i8 %last, &QueryStatus::Ready { &ret %last }
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~out), ptr &addr(~page), i64 %size, i1 false)
+	&ret &QueryStatus::Ready
+}
