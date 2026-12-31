@@ -1,0 +1,68 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Enumerate every finalized import for consumers such as BEEFY.
+&import <lib:slice> { %Slice, @slice.from }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.find, @chain.target }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads, @heads.match, @storage.heads }
+&import <rx-finality:authority> { %Authority }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay }
+
+%FinalizedSegment = &struct { anchor: %ChainTarget, indices: %Slice(i64), revision: i64 }
+
+; Validate the whole path before writing any index. A cursor on another
+; fork must fail even when it precedes the anchor in insertion order.
+define private ?i64 @segment.length(&const %Chain ~chain, %ChainTarget %after) {
+	%cursor = &try @chain.find(~chain, %after/hash)
+	%actual = &try @chain.target(~chain, %cursor)
+	; The posterior and complete header are part of the cursor.
+	&if !@finality.same(%actual, %after) { &ret(none) }
+	~count: i64 = 0
+	~at = ~chain/finalized
+	; Every accepted parent precedes its child in the immutable prefix.
+	&while icmp ne i64 ~at, %cursor {
+		; Walking past the cursor excludes both siblings and descendants.
+		&if icmp ult i64 ~at, %cursor { &ret(none) }
+		%parent = ~chain/entries/data[~at]/parent
+		; Never loop on a malformed ancestry link.
+		&if icmp uge i64 %parent, ~at { &ret(none) }
+		~at = %parent
+		~count = add i64 ~count, 1
+	}
+	&ret ~count
+}
+
+; Start at the accepted genesis target. Return (after, anchor] in forward
+; order, borrowing the caller's disjoint slots and immutable chain.
+define ?%FinalizedSegment @finality.segment(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space,
+		%ChainTarget %after, %Slice(i64) %slots) {
+	; Bound all lookups to initialized entries.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	%anchor = &try @chain.target(~chain, ~chain/finalized)
+	; Match both the header and its exact posterior commitment.
+	&if !@finality.same(%anchor, %heads/finalized) { &ret(none) }
+	%count = &try @segment.length(~chain, %after)
+	; A short workspace must leave the entire output untouched.
+	&if icmp ugt i64 %count, %slots/len { &ret(none) }
+	; Even an empty segment requires a trusted finalized decision.
+	&if !@finality.replay(~chain, ~s, %heads, %history, %changes, ~space) { &ret(none) }
+	%fresh = &try @storage.heads(~chain/config, ~s, ~space/session/progress/heads)
+	; Reject a concurrent revision change during the journal walk.
+	&if !@heads.match(%fresh, %heads) { &ret(none) }
+	~at = ~chain/finalized
+	~remaining = %count
+	; Fill from the end so skipped ancestors precede the proof target.
+	&while icmp ne i64 ~remaining, 0 {
+		~remaining = sub i64 ~remaining, 1
+		%slots/data[~remaining] = ~at
+		~at = ~chain/entries/data[~at]/parent
+	}
+	~out: %FinalizedSegment
+	~out/anchor = %anchor
+	~out/indices = @slice.from(%slots/data, %count)
+	~out/revision = %heads/revision
+	&ret ~out
+}

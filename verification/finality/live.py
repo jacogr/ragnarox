@@ -65,6 +65,7 @@ def bind(image):
         ("open", c.c_bool, [data, size, ptr, c.c_bool]),
         ("build", c.c_bool, [ptr]),
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
+        ("segment", c.c_int64, [size, c.c_uint8, ptr, size]),
         ("status", c.c_bool, [size, size, size]),
         ("close", c.c_bool, []),
         ("vote", c.c_bool, [data, size]),
@@ -129,6 +130,14 @@ class Voter:
     def apply(self, mode, wire=b"", expected=True, voter=0):
         """Apply an ordinary step, standalone commit or catch-up."""
         require(self.lib.rx_live_apply(self.obj, mode, voter, wire, len(wire)) == int(expected), "application")
+
+    def segment(self, cursor, expected, capacity=5, fault=0):
+        """Check exact indices and untouched slots on refusal or short output."""
+        slots = (c.c_int64 * 5)(*([-7] * 5))
+        n = self.lib.rx_live_segment(self.obj, cursor, fault, slots, capacity)
+        require(n == (-1 if expected is None else len(expected)), "segment length")
+        indices = expected or []
+        require(list(slots) == indices + [-7] * (5 - len(indices)), "segment contents")
 
     def status(self, anchor, election, number):
         """Compare every public part of the durable selector."""
@@ -215,6 +224,7 @@ def finalize(image, directory):
 
     v = Voter(image, directory / "handoff")
     v.status(0, 0, 1)
+    v.segment(0, [], 0)
     # Refuse the new set before activation and votes beyond the first change.
     v.send(signed(0, target=4, election=1), False)
     v.send(signed(0, target=4), False)
@@ -240,6 +250,15 @@ def finalize(image, directory):
     v.apply(2, packet())
     v = v.reopen()
     v.status(3, 1, 1)
+    v.segment(0, [1, 3], 2)
+    v.segment(0, None, 1)
+    v.segment(1, [3])
+    v.segment(2, None)
+    v.segment(3, [], 0)
+    v.segment(4, None)
+    # Reject a different posterior, header, digest or revision.
+    for fault in range(1, 5):
+        v.segment(1, None, fault=fault)
     v.apply(2, packet(), False)
     v.send(signed(1, number=2), False)
     # A previously used key may sign under the new authority only.
@@ -327,6 +346,8 @@ def historical(image, directory):
             # A failed replay permits diagnostics without rollback or signing.
             if split:
                 v.status(1, 0, 10)
+                v.segment(0, None)
+                v.segment(1, None)
                 v.begin(4, number=10, refused=True)
                 v.close()
                 require(not image.rx_live_open(v.obj, v.path, len(v.path)+1, FIELDS, False), "unsafe restart")
@@ -335,6 +356,7 @@ def historical(image, directory):
             else:
                 v = v.reopen()
                 v.status(3, 1, 1)
+                v.segment(0, [1, 3])
             v.close()
 
     # Both local completions are present before a late historical conflict.

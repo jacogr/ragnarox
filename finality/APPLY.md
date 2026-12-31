@@ -83,3 +83,22 @@ in different orders with duplicates, build identical proofs and reopen
 on the same handoff. Other cases cover delayed commits, early proofs,
 catch-up after timeout, local-only conflicting evidence, reopened halts
 and signing with overlapping identities after a key reorder.
+
+## Consuming finalized imports
+
+Use `@finality.segment` in `rx-finality:segment` for the blocks covered
+by a decision, including ancestors between journal entries. Start with
+the accepted genesis target or resume from the last fully processed
+target. Pass an immutable accepted chain, separately backed current
+heads, the corresponding verified authority history, replay buffers
+and disjoint index slots. Even an empty result requires a successful
+journal replay and matching heads revision.
+
+The result borrows the exact finalized anchor from the chain and the
+indices from the supplied slots. It excludes the cursor and includes
+each subsequent ancestor through the anchor in forward order. Read
+each posterior at the returned revision and compare its full target
+before consuming it. Persist a cursor by target, never by transient
+index. Refresh and retry from the last completed target on a revision
+change. A missing or mismatched cursor, another fork, failed replay
+or insufficient capacity leaves all slots untouched.
