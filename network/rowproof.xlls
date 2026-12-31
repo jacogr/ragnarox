@@ -1,0 +1,85 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 140. Each requested row has its own justification message.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-merkle:node> { %MerkleDigest }
+&import <rx-merkle:balanced> { @balanced.reconstruct }
+&import <rx-work:distribution> { %SegmentShard }
+&import <rx-work:recovery> { @recovery.row.proof }
+&import <rx-assurance:column> { %CustodyTarget }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, @custody.row }
+&import <rx-network:shard> { %ShardTrace, @shard.trace.read, @shard.trace.write }
+&import <rx-network:rowrequest> { %RowKey, @row.match }
+
+%RowProof = &struct { outer: %ShardTrace, inner: [12 x %Bytes], root: %MerkleDigest }
+
+; Obtain each justification from the same immutable custody as the packed
+; reply. @custody.row authenticates every sibling and checks the deadline.
+define ?%Bytes @ce140.proof(&const %Custody ~store, &const %CustodyClock ~clock, %Bytes %local,
+		%RowKey %key, %Slice(i8) %dst) {
+	%s = &try @row.match(~store/column/target, %local, %key)
+	%cell = &try @custody.row(~store, %key/row, ~clock)
+	~w: %Writer = @writer.from(%dst)
+	; CE 137 supplies the complete outer prefix.
+	&if !@shard.trace.write(~w, %cell/outer) { &ret(none) }
+	; The next node is always a digest.
+	&if !@writer.byte(~w, 0) { &ret(none) }
+	; This is the bundle chunk hash, not the segment column root.
+	&if !@bytes.write.fixed(~w, 32, %cell/audit) { &ret(none) }
+	~i: i64 = 0
+	; Valid segment widths divide 4104 and cannot equal 32.
+	&while icmp ult i64 ~i, %cell/inner/len {
+		%node = %cell/inner/data[~i]
+		%leaf = icmp eq i64 %node/len, %s/segmentWidth
+		; Raw inner siblings have their own tag, distinct from outer pairs.
+		&if !@writer.byte(~w, &(select i1 %leaf, i8 2, i8 0)) { &ret(none) }
+		; The checked input path provides the exact node width.
+		&if !@bytes.write.fixed(~w, %node/len, %node) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; The receiver derives the omitted column root. Only a fully authenticated
+; shard advances the packed-data cursor. Retain the supplied proof arena.
+define ?%SegmentShard @ce140.read(&const %CustodyTarget ~target, %Bytes %peer, %RowKey %key,
+		&ref %Reader ~packed, %Bytes %body, &ref %RowProof ~space) {
+	%s = &try @row.match(~target, %peer, %key)
+	~trial = ~packed
+	~cell: %SegmentShard
+	~cell/chunk/index = %key/index
+	~cell/chunk/data = &try @reader.take(~trial, %s/segmentWidth)
+	~r: %Reader = @reader.from(%body)
+	~cell/outer = &try @shard.trace.read(~r, %s/validators, %key/index, ~space/outer)
+	%tag = &try @reader.byte(~r)
+	; At this position only the bundle chunk digest is admissible.
+	&if icmp ne i8 %tag, 0 { &ret(none) }
+	~cell/audit = &try @reader.take(~r, 32)
+	~n: i64 = 0
+	; The remainder is the top-down path to this export or proof page.
+	&while !@reader.empty(~r) {
+		; Reject excessive paths before indexing fixed arena slots.
+		&if icmp uge i64 ~n, 12 { &ret(none) }
+		%type = &try @reader.byte(~r)
+		%leaf = icmp eq i8 %type, 2
+		; No outer pair or unknown tag can occur below the bundle hash.
+		&if and i1 &(icmp ne i8 %type, 2), &(icmp ne i8 %type, 0) { &ret(none) }
+		~space/inner[~n] = &try @reader.take(~r, &(select i1 %leaf, i64 %s/segmentWidth, i64 32))
+		~n = add i64 ~n, 1
+	}
+	~cell/inner = @slice.from<&const %Bytes>(&addr(~space/inner[0]), ~n)
+	~buf: [2740 x i8]
+	%work = @slice.from(&addr(~buf[0]), 2740)
+	; The candidate digest alone cannot authenticate a response.
+	&if !@balanced.reconstruct(~cell/chunk/data, %key/row, %s/rows, ~cell/inner, @blake2b.256, %work, ~space/root) { &ret(none) }
+	~cell/root = @slice.from<&const i8>(&addr(~space/root[0]), 32)
+	; Reuse the complete custody checks, including inner sibling geometry.
+	&if !@recovery.row.proof(~target/cfg, ~target/spec, %key/index, %key/row, ~cell) { &ret(none) }
+	~packed = ~trial
+	&ret ~cell
+}

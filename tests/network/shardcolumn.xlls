@@ -1,7 +1,7 @@
 ; Copyright (c) 2026 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <rx-types:config> { %Config, @config.tiny, @config.full }
 &import <rx-types:keys> { %ValidatorKey }
@@ -11,6 +11,12 @@
 &import <rx-assurance:column> { %CustodyTarget, %CustodyRow, @column.complete }
 &import <rx-network:shard> { @shard.request.write }
 &import <rx-network:shardcolumn> { %RowTrace, %ColumnTrace, @ce137.reply, @ce137.read }
+
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-assurance:retention> { %CustodyClock, %Obligation, @custody.start, @custody.attach }
+&import <rx-network:rowrequest> { %RowKey, @row.requests, @row.query, @row.append, @row.unproven }
+&import <rx-network:rowproof> { %RowProof, @ce140.proof, @ce140.read }
 
 ; Use independent producer paths to check every recovered export and proof page.
 define private i1 @column.roundtrip(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %count) {
@@ -98,6 +104,10 @@ define private i1 @column.roundtrip(%Config %cfg, &const %ErasureField ~field, i
 	~col = &try(success) @ce137.read(~t, %owner, ~reply, ~receive)
 	&try @column.complete(~col)
 	&try icmp eq i64 ~col/audit/chunk/index, ~dist/layout/originals
+	~clock: %CustodyClock = zeroinitializer
+	~hold: %Obligation
+	~store = @custody.start(~col, &(@slice.from(&addr(~hold), 1)))
+	&try @custody.attach(~store, ~t, ~t/spec/package/bytes, ~clock)
 	~i = 0
 	; Compare cells and raw sibling widths at every depth.
 	&while icmp ult i64 ~i, ~t/rows {
@@ -106,6 +116,67 @@ define private i1 @column.roundtrip(%Config %cfg, &const %ErasureField ~field, i
 		%seen = ~col/rows/data[~i]/shard
 		&try @str.equal(%expected/chunk/data, %seen/chunk/data)
 		&try icmp eq i64 %expected/inner/len, %seen/inner/len
+		~key: %RowKey
+		~key/erasure = ~t/spec/erasure/bytes
+		~key/index = ~dist/layout/originals
+		~key/row = ~i
+		~buf: [1368 x i8]
+		~w: %Writer = @writer.from(@slice.from(&addr(~buf[0]), 1368))
+		&try !@row.append(~store, ~clock, %other, ~key, ~w)
+		&try @row.append(~store, ~clock, %owner, ~key, ~w)
+		%data = @slice.from<&const i8>(&addr(~buf[0]), ~w/pos)
+		~r: %Reader = @reader.from(%data)
+		~just: [4000 x i8]
+		%out = @slice.from(&addr(~just[0]), 4000)
+		~proofBody = &try(success) @ce140.proof(~store, ~clock, %owner, ~key, %out)
+		; Compare the proof message with the independently retained CE 137 trace.
+		%prefix = add i64 ~reply/justification/len, 0
+		&try @str.equal(&(&try(success) @slice.sub(~proofBody, 0, %prefix)), ~reply/justification)
+		&try icmp eq i8 ~just[%prefix], 0
+		&try @str.equal(&(&try(success) @slice.sub(~proofBody, &(add i64 %prefix, 1), 32)), %expected/audit)
+		~offset: i64 = add i64 %prefix, 33
+		~depth: i64 = 0
+		; Only a digest uses tag zero below the bundle hash.
+		&while icmp ult i64 ~depth, %expected/inner/len {
+			%node = %expected/inner/data[~depth]
+			%tagged = select i1 &(icmp eq i64 %node/len, 32), i8 0, i8 2
+			&try icmp eq i8 ~just[~offset], %tagged
+			~offset = add i64 ~offset, 1
+			&try @str.equal(&(&try(success) @slice.sub(~proofBody, ~offset, %node/len)), %node)
+			~offset = add i64 ~offset, %node/len
+			~depth = add i64 ~depth, 1
+		}
+		&try icmp eq i64 ~proofBody/len, ~offset
+		~ws: %RowProof
+		; Unproven cells can be read but never pass proof admission after damage.
+		~buf[0] = xor i8 ~buf[0], 1
+		&try(success) @row.unproven(~t, %owner, ~key, ~r)
+		&try @reader.empty(~r)
+		~r = @reader.from(%data)
+		&try(none) @ce140.read(~t, %owner, ~key, ~r, ~proofBody, ~ws)
+		~buf[0] = xor i8 ~buf[0], 1
+		; Reject the wrong responder or any tampering at either proof depth.
+		&try(none) @ce140.read(~t, %other, ~key, ~r, ~proofBody, ~ws)
+		~just[1] = xor i8 ~just[1], 1
+		&try(none) @ce140.read(~t, %owner, ~key, ~r, ~proofBody, ~ws)
+		~just[1] = xor i8 ~just[1], 1
+		%lastByte = sub i64 ~proofBody/len, 1
+		~just[%lastByte] = xor i8 ~just[%lastByte], 1
+		&try(none) @ce140.read(~t, %owner, ~key, ~r, ~proofBody, ~ws)
+		~just[%lastByte] = xor i8 ~just[%lastByte], 1
+		%tag = add i64 ~reply/justification/len, 33
+		%before = load i8, ptr &addr(~just[%tag])
+		~just[%tag] = 1
+		&try(none) @ce140.read(~t, %owner, ~key, ~r, ~proofBody, ~ws)
+		~just[%tag] = %before
+		&try icmp eq i64 ~r/pos, 0
+		%verified = &try(success) @ce140.read(~t, %owner, ~key, ~r, ~proofBody, ~ws)
+		&try @reader.empty(~r)
+		&try @str.equal(%verified/root, %expected/root)
+		&try @str.equal(%verified/chunk/data, %expected/chunk/data)
+		~clock/last = ~store/until
+		&try(none) @ce140.proof(~store, ~clock, %owner, ~key, %out)
+		~clock/last = 0
 		~j: i64 = 0
 		; Compare the original trace to the rebuilt co-path before reusing storage.
 		&while icmp ult i64 ~j, %expected/inner/len {
@@ -124,4 +195,57 @@ define private i1 @column.roundtrip(%Config %cfg, &const %ErasureField ~field, i
 	&try @column.roundtrip(@config.tiny(), ~field, 6, 1)
 	&try @column.roundtrip(@config.tiny(), ~field, 6, 2)
 	&try @column.roundtrip(@config.full(), ~field, 1023, 2)
+}
+
+; Splitting a request across shard indices must preserve the aggregate limit.
+&test "CE 139 and CE 140 limit row occurrences across all groups" {
+	~keys: [6145 x %RowKey]
+	~root: [32 x i8] = zeroinitializer
+	%a = @slice.from<&const i8>(&addr(~root[0]), 32)
+	~i: i64 = 0
+	; Two groups exercise the global count and preserve repeated indices.
+	&while icmp ult i64 ~i, 6145 {
+		~keys[~i]/erasure = %a
+		~keys[~i]/index = select i1 &(icmp ult i64 ~i, 3072), i64 0, i64 1022
+		~keys[~i]/row = urem i64 ~i, 3120
+		~i = add i64 ~i, 1
+	}
+	~buf: [12362 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 12362)
+	~batch = @slice.from(&addr(~keys[0]), 6145)
+	&try(none) @row.query(~batch, %dst)
+	~batch/len = 6144
+	~wire = &try @row.query(~batch, %dst)
+	&try icmp eq i64 ~wire/len, 12360
+	; The second group starts with LE16 shard 1022, natural 3072 and row 3072.
+	&try @str.equal(&(&try @slice.sub(~wire, 6212, 6)), &s"\FE\03\8C\00\00\0C")
+	~slots: [6145 x %RowKey]
+	~out = @slice.from(&addr(~slots[0]), 6143)
+	&try(none) @row.requests(~wire, ~out)
+	~out/len = 6145
+	%read = &try @row.requests(~wire, ~out)
+	&try icmp eq i64 %read/len, 6144
+	~i = 0
+	; Match every coordinate, including the first and last proof-page indices.
+	&while icmp ult i64 ~i, 6144 {
+		&try icmp eq i64 %read/data[~i]/index, ~keys[~i]/index
+		&try icmp eq i64 %read/data[~i]/row, ~keys[~i]/row
+		&try @str.equal(%read/data[~i]/erasure, %a)
+		~i = add i64 ~i, 1
+	}
+	~wire/len = 12359
+	&try(none) @row.requests(~wire, ~out)
+	; Increase the second GP natural from 3072 to 3073 and append a complete row.
+	&try icmp eq i8 ~buf[6214], 140
+	&try icmp eq i8 ~buf[6215], 0
+	~buf[6215] = 1
+	~buf[12360] = 0
+	~buf[12361] = 0
+	~wire/len = 12362
+	&try(none) @row.requests(~wire, ~out)
+	~keys[0]/row = 3120
+	&try(none) @row.query(~batch, %dst)
+	~keys[0]/row = 0
+	~keys[0]/index = 1023
+	&try(none) @row.query(~batch, %dst)
 }
