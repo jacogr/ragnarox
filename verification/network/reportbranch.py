@@ -120,10 +120,9 @@ def next_block(engine, n, slot, *, producer=None, assurances=None):
     # Require the preceding accepted slot, including slot-zero genesis.
     if int.from_bytes(parent[96:100], "little") != slot - 1:
         raise ValueError("unexpected parent slot")
-    raw = block(parent, engine.root, slot, CONTEXT)
     # The first block establishes an anchor with no extrinsics.
     if slot == 1:
-        return raw
+        return block(parent, engine.root, slot, CONTEXT)
     guarantees = available = hashes = bytes(1)
     # The extrinsic commitment substitutes the report digest for its body.
     if slot == 2:
@@ -150,8 +149,15 @@ def next_block(engine, n, slot, *, producer=None, assurances=None):
             raise ValueError("incorrect availability quorum")
         available = (b"\5" if n == 6 else b"\x82\xab") + b"".join(assurances)
     xt = digest(digest(bytes(1)) * 2 + digest(hashes) + digest(available) + digest(bytes(3)))
-    unsigned = raw[:64] + xt + raw[96:201]
-    signature, _ = proof(slot, CONTEXT, unsigned)
+    # Derive the entropy first, then seal only the completed header.
+    _, seal = proof(slot, CONTEXT)
+    vrf, _ = proof(slot, b"jam_entropy" + seal)
+    unsigned = (digest(parent) + engine.root + xt + slot.to_bytes(4, "little")
+                + bytes(2) + slot.to_bytes(2, "little") + vrf + bytes(1))
+    signature, output = proof(slot, CONTEXT, unsigned)
+    # Reject an inconsistent public prover response before publishing.
+    if output != seal:
+        raise ValueError("inconsistent fallback seal")
     return unsigned + signature + bytes(2) + guarantees + available + bytes(3)
 
 
