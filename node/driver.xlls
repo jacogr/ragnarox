@@ -1,0 +1,406 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-network:transport> { %Endpoint, &NetOp::Pump }
+&import <rx-network:link> { @link.control }
+&import <rx-node:genesis> { %Start }
+&import <rx-node:rosters> { @rosters.start, @node.now }
+&import <rx-finality:vote> { @finality.decode }
+&import <rx-network:session> { &NetworkDecision::Defer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-node:voter> { @vote.tick, @vote.incoming, @vote.jump }
+&import <rx-node:produce> { @fixture.check }
+&import <rx-node:localchain> { %Branch, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
+&import <rx-node:loopback> { %Loopback, @loopback.start, @loopback.step, @loopback.stop }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
+&import <rx-network:up0> { @up0.handshake, @up0.read, @up0.hint }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-node:path> { @node.path }
+&import <rx-network:blocks> { @blocks.request }
+&import <rx-chain:history> { @chain.find }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-types:guarantee> { %Guarantee }
+&import <rx-types:dispute> { %Verdict }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-types:digest> { %WorkDigest }
+&import <lib:reader> { @reader.from, @reader.le16, @reader.take, @reader.le64, @reader.empty }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <time.h> { @time }
+&import <rx-network:manager> { %Manager, @manager.step }
+&import <rx-network:evidence> { %EvidenceSession, @evidence.step, @evidence.ack }
+
+; RXL1 carries two disjoint loopback port sets and the exact six public
+; identity records produced by verification/network/identities.py.
+
+%Driver = &struct {
+	evidence: %EvidenceSession, delayed: [6 x i64], targets: [6 x [32 x i8]], retries: [6 x i64], due: [6 x i64],
+	resume: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
+	grid: %Loopback
+}
+
+; Translate wall time to a slot clock only for the explicit public fixture.
+define private ?i64 @driver.seconds(i64 %epoch) {
+	%unix = @time(null)
+	; A failed clock must never authorize a future slot.
+	&if icmp slt i64 %unix, 0 { &ret(none) }
+	; Network handshakes can run before the first slot starts.
+	&if icmp ult i64 %unix, %epoch { &ret 0 }
+	%elapsed = sub i64 %unix, %epoch
+	; Fail on time ranges beyond the u32 slot representation.
+	&if icmp uge i64 %elapsed, 25769803776 { &ret(none) }
+	&ret %elapsed
+}
+
+; Bind the fixture clock and extrinsics, leaving transport addresses replaceable.
+; Only the initial catalog can establish this immutable configuration.
+define private i1 @driver.bind(&const %Store ~db, i64 %revision, %Bytes %profile) {
+	~hash: [32 x i8]
+	@blake2b.256(%profile, ~hash)
+	%expected = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~buf: [32 x i8]
+	%prior = &try(success) @store.read(~db, &s"RXD1", @slice.from(&addr(~buf[0]), 32))
+	; A previous partial startup may already have established this profile.
+	&if %prior/found { &ret @str.equal(%expected, %prior/value) }
+	&try icmp eq i64 %revision, 1
+	&ret @store.write(~db, &s"RXD1", %expected, false)
+}
+
+; The public test profile opts in by appending an explicit genesis timestamp.
+define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, &const %Store ~db) {
+	; A plain RXL1 layout retains listener-only behavior.
+	&if icmp eq i64 %input/len, 2428 { &ret @loopback.start(~net/grid, ~start, %input, null) }
+	&try icmp uge i64 %input/len, 2436
+	%clock = &try(success) @slice.sub(%input, 2428, &(sub i64 %input/len, 2428))
+	~r = @reader.from(%clock)
+	~net/epoch = &try(success) @reader.le64(~r)
+	&try icmp sgt i64 ~net/epoch, 0
+	; An explicit fixture may supply signed extrinsics, never headers or verdicts.
+	&if !@reader.empty(~r) {
+		%profile = &try(success) @reader.take(~r, 4)
+		&try @str.equal(%profile, &s"RXP1")
+		%g = &try(success) @reader.le16(~r)
+		&try icmp ne i16 %g, 0
+		~net/branch/production/guarantee = &try(success) @reader.take(~r, &(zext i16 %g to i64))
+		%a = &try(success) @reader.le16(~r)
+		&try icmp ne i16 %a, 0
+		~net/branch/production/assurances = &try(success) @reader.take(~r, &(zext i16 %a to i64))
+		&try @reader.empty(~r)
+		&try @fixture.check(~net/branch/production)
+	}
+	%layout = &try(success) @slice.sub(%input, 0, 2428)
+	&try @loopback.start(~net/grid, ~start, %layout, &addr(~net/evidence))
+	&try @branch.start(~net/branch, ~db, ~start/index, ~net/grid/chain, ~start/block)
+	%seconds = &try(success) @driver.seconds(~net/epoch)
+	%rev = ~net/branch/heads/revision
+	&try @store.begin(~db, &(icmp eq i64 %rev, 1))
+	%bound = @driver.bind(~db, %rev, %clock)
+	&try @store.finish(~db, %bound)
+	&try @branch.restore(~net/branch, ~net/grid/chain, %seconds)
+	&try @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65))
+	&try @rosters.start(~net/evidence/manager, ~start, ~net/grid/keys, ~net/grid/ports, 6)
+	; Reserve every inbound slot before either socket has been pumped.
+	&try @node.reserve.links(~net/grid/session/manager, ~net/grid/standard)
+	&ret @node.reserve.links(~net/evidence/manager, ~net/grid/local)
+}
+
+; Close both listener profiles even if initialization failed halfway.
+define void @driver.stop(&ref %Driver ~net) {
+	@loopback.stop(~net/grid)
+	&ret
+}
+
+; Reserve incoming streams before the first dial.
+define private i1 @node.reserve.links(&ref %Manager ~m, &ref %Endpoint ~ep) {
+	%now = &try(success) @node.now()
+	&try(success) @manager.step(~m, ~ep, %now, ~m/count)
+	~i: i64 = 0
+	; Refuse readiness on any missing reservation or early dial.
+	&while icmp ult i64 ~i, ~m/count {
+		&try icmp ne i64 ~m/accepts[~i], 0
+		&try icmp eq i64 ~m/peers[~i]/dial, 0
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Copy both request and peer identity before transport can release a hint.
+define private i1 @node.fetch(&ref %Driver ~net) {
+	~q = &try(success) @trail.query(~net/walk)
+	; Exercise the actual continuation path with a one-block page ceiling.
+	&cfg(define = "node_sync_pause") { ~q/maximum = 1 }
+	&try(success) @blocks.request(~q, @slice.from(&addr(~net/asked[0]), 37))
+	&ret @network.session.fetch(~net/grid/session, @slice.from<&const i8>(&addr(~net/peer[0]), 32), ~q)
+}
+
+; A hint can prompt a fetch but never changes accepted history.
+define private void @node.hint(&ref %Driver ~net, %Bytes %hash, %Bytes %peer) {
+	; Bound this first driver to a single active reverse walk.
+	&if ~net/walk/active { &ret }
+	; Skip identities already present in accepted history.
+	&if @trail.begin(~net/walk, ~net/grid/chain, %hash) {
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~net/peer[0]), ptr %peer/data, i64 32, i1 false)
+		~net/attempts = 0
+		~net/retryAt = 0
+		; Retire an unavailable destination without waiting for a response.
+		&if !@node.fetch(~net) { ~net/walk = zeroinitializer }
+	}
+	&ret
+}
+
+; Match the original request and bound the incoming page.
+define private i1 @node.page(&ref %Driver ~net, %NetworkEvent %e) {
+	&try ~net/walk/active
+	&try !~net/walk/ready
+	&try @str.equal(%e/peer, @slice.from<&const i8>(&addr(~net/peer[0]), 32))
+	&try @str.equal(%e/request, @slice.from<&const i8>(&addr(~net/asked[0]), 37))
+	~p: [256 x %Preimage]
+	~g: [2 x %Guarantee]
+	~d: [32 x %WorkDigest]
+	~a: [6 x %Assurance]
+	~v: [16 x %Verdict]
+	~slots: %BlockSlots
+	~slots/preimages = @slice.from(&addr(~p[0]), 256)
+	~slots/guarantees = @slice.from(&addr(~g[0]), 2)
+	~slots/digests = @slice.from(&addr(~d[0]), 32)
+	~slots/assurances = @slice.from(&addr(~a[0]), 6)
+	~slots/verdicts = @slice.from(&addr(~v[0]), 16)
+	&ret @trail.page(~net/walk, ~net/grid/chain, %e/body, ~slots, @slice.from(&addr(~net/staging[0]), 262144))
+}
+
+; Transfer complete transport events into caller-owned storage.
+define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
+	; CE 128 replies carry complete admitted signed blocks.
+	&if icmp eq i8 %e/kind, 128 {
+		; Only durable entries are available to remote readers.
+		&if !%e/response {
+			%wires = @slice.from(&addr(~net/branch/wires[0]), ~net/grid/chain/count)
+			%views = @slice.from(&addr(~net/branch/observations[0]), &(sub i64 ~net/grid/chain/count, 1))
+			~read: %HeadsSpace
+			~buffer: [8192 x i8]
+			~read/best = @slice.from(&addr(~buffer[0]), 4096)
+			~read/finalized = @slice.from(&addr(~buffer[4096]), 4096)
+			%live = &try(success) @storage.heads(~net/grid/chain/config, ~net/branch/db, ~read)
+			; Resolve the authorized endpoint at the current committed revision.
+			&if %serve = @node.path(~net/grid/chain, %views, ~net/branch/heads, %live/revision, ~net/branch/best, %e/body) {
+				; The session retains complete encoded blocks before the callback ends.
+				&if @network.session.reply(~net/grid/session, %e/token, ~net/grid/chain, %serve, %wires) { &ret true }
+			}
+			&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject)
+		}
+		; Failed pages cannot become a trusted parent.
+		&if !@node.page(~net, %e) {
+			~net/walk = zeroinitializer
+			&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject)
+		}
+		&try @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Accept)
+		; The acknowledged fetch remains busy until a later service turn.
+		; A staged prefix gives the next missing parent its own retry budget.
+		~net/attempts = 0
+		~net/retryAt = 0
+		&ret true
+	}
+	; Never dispatch a different CE operation as a block announcement.
+	&if icmp ne i8 %e/kind, 0 { &ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject) }
+	; Handshakes can supply multiple leaves.
+	&if %e/hello {
+		%tips = &try(success) @up0.handshake(%e/body, 256)
+		@node.hint(~net, %tips/anchor/hash, %e/peer)
+		~r = @reader.from(%tips/entries)
+		; Hints are exact hash-slot pairs.
+		&while !@reader.empty(~r) {
+			%hint = &try(success) @up0.hint(~r)
+			@node.hint(~net, %hint/hash, %e/peer)
+		}
+	; A live announcement carries the signed header.
+	} &else {
+		%announcement = &try(success) @up0.read(~net/grid/chain/config, %e/body)
+		~hash: [32 x i8]
+		@blake2b.256(%announcement/header, ~hash)
+		@node.hint(~net, @slice.from<&const i8>(&addr(~hash[0]), 32), %e/peer)
+	}
+	&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Accept)
+}
+
+; Reverse the staged suffix into local parent-first signed transitions.
+define private i1 @node.ingest(&ref %Driver ~net, i64 %seconds) {
+	%raw = @slice.from<&const i8>(&addr(~net/staging[0]), ~net/walk/used)
+	; Finality can advance between the first and last pages of a walk.
+	&if %wire = @trail.block(~net/walk, ~net/grid/chain, %raw) {
+		%at = sub i64 ~net/walk/count, 1
+		%hash = @slice.from<&const i8>(&addr(~net/walk/entries[%at]/hash[0]), 32)
+		; An intervening proposal may already have admitted this exact block.
+		&if %known = @chain.find(~net/grid/chain, %hash) {
+			; Never let another body inherit an accepted header.
+			&if !@str.equal(%wire, ~net/branch/wires[%known]) {
+				~net/walk = zeroinitializer
+				&ret true
+			}
+		; Unknown blocks must go through the full signed transition.
+		} &else {
+			%parent = &try(success) @chain.find(~net/grid/chain, @slice.from<&const i8>(&addr(~net/walk/next[0]), 32))
+			%ok = &try(success) @branch.receive(~net/branch, ~net/grid/chain, %wire, %parent, %seconds)
+			; A malformed suffix cannot undo preceding accepted pages.
+			&if !%ok {
+				~net/walk = zeroinitializer
+				&ret true
+			}
+		}
+	; Retire an obsolete walk without interrupting unrelated sessions.
+	} &else {
+		~net/walk = zeroinitializer
+		&ret true
+	}
+	&ret @trail.committed(~net/walk, ~net/grid/chain)
+}
+
+; Drive at most one signed transition and one peer event per pass.
+define ?i64 @driver.step(&ref %Driver ~net) {
+	; The listener-only case never signs or updates the archive.
+	&if icmp eq i64 ~net/epoch, 0 { &ret &try @loopback.step(~net/grid) }
+	&try @link.control(~net/grid/standard, &NetOp::Pump, 0, 0)
+	&try @link.control(~net/grid/local, &NetOp::Pump, 0, 0)
+	%now = &try @node.now()
+	%local = &try @evidence.step(~net/evidence, ~net/grid/local, %now, 30)
+	; The local evidence sink refuses unsupported messages.
+	&if icmp ne i64 %local/token, 0 {
+		~decision = &NetworkDecision::Reject
+		; A signed ballot can refer to an unimported target.
+		&if icmp eq i8 %local/kind, 241 {
+			~k: i64 = 0
+			; The token is unique for this session and its body never changes.
+			&while icmp ult i64 ~k, 6 {
+				; Use the authenticated sender only for fetching missing history.
+				&if @str.equal(~net/grid/keys[~k], %local/peer) {
+					; Decode once per stable transport token.
+					&if icmp ne i64 ~net/delayed[~k], %local/token {
+						; Malformed statements do not authorize any fetch.
+						&if %vote = @finality.decode(~net/grid/chain/config, ~net/branch/live/sets[0]/set, %local/body, ~net/targets[~k]) {
+							~net/delayed[~k] = %local/token
+							~net/retries[~k] = 0
+							~net/due[~k] = %now
+						}
+					}
+					; Only this exact deferred message can reuse its target.
+					&if icmp eq i64 ~net/delayed[~k], %local/token {
+						%hash = @slice.from<&const i8>(&addr(~net/targets[~k][0]), 32)
+						; A known target can proceed to ordinary signature admission.
+						&if %known = @chain.find(~net/grid/chain, %hash) {
+							~net/delayed[~k] = 0
+						; Keep a missing target outside the voter.
+						} &else {
+							~decision = &NetworkDecision::Defer
+							; A scoped signed hint may trigger only a normal signed block request.
+							&if !~net/walk/active {
+								; Release the token after bounded retries, even for an unreachable target.
+								&if and i1 &(icmp uge i64 ~net/retries[~k], 3), &(icmp uge i64 %now, ~net/due[~k]) {
+									~net/delayed[~k] = 0
+									~decision = &NetworkDecision::Reject
+								}
+								; Limit retrieval attempts per deferred vote.
+								&if and i1 &(icmp ult i64 ~net/retries[~k], 3), &(icmp uge i64 %now, ~net/due[~k]) {
+									@node.hint(~net, %hash, %local/peer)
+									~net/retries[~k] = add i64 ~net/retries[~k], 1
+									~net/due[~k] = add i64 %now, 500
+								}
+							}
+						}
+					}
+					&break
+				}
+				~k = add i64 ~k, 1
+			}
+		}
+		; A pending walk can supply missing proof targets. Invalid or stale
+		; packets are rejected after the walk, allowing the lane to progress.
+		&if icmp eq i8 %local/kind, 243 {
+			; Never process a proof against an incomplete suffix.
+			&if ~net/walk/active {
+				~decision = &NetworkDecision::Defer
+			; Refresh the immutable view only after a verified advancing proof.
+			} &else &if @vote.jump(~net/branch/live, ~net/grid/chain, %local/body) {
+				~decision = &NetworkDecision::Accept
+				; The handoff can update both heads atomically.
+				&if !@branch.heads(~net/branch) { &ret(none) }
+				; Rebuild announcements against the new finalized anchor.
+				&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+			}
+		; Deferred ballots remain owned by the evidence session.
+		} &else &if icmp ne i8 ~decision, &NetworkDecision::Defer {
+			; Unknown kinds and ballots without an admitted target fail closed.
+			&if @vote.incoming(~net/branch/live, %local/kind, %local/body) {
+				~decision = &NetworkDecision::Accept
+				; A new ballot can advance the catalog revision.
+				&if !@branch.heads(~net/branch) { &ret(none) }
+			}
+		}
+		; Never process a second message before resolving this token.
+		&if !@evidence.ack(~net/evidence, %local/token, ~decision) { &ret(none) }
+	}
+	%seconds = &try @driver.seconds(~net/epoch)
+	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
+	%before = add i64 ~net/grid/chain/count, 0
+	%event = &try @network.session.step(~net/grid/session, ~net/grid/standard, %now, %slot, 60)
+	; Copy the event or resolve its token synchronously.
+	&if icmp ne i64 %event/token, 0 {
+		; A failed token operation stops the owner before the next dispatch.
+		&if !@node.delivery(~net, %event) { &ret(none) }
+	}
+	; A valid prefix needs another page. An unanswered initial hint does not.
+	&if and i1 ~net/walk/active, &(xor i1 ~net/walk/ready, true) {
+		%source = @slice.from<&const i8>(&addr(~net/peer[0]), 32)
+		; The transport must retire the previous stream before a new fetch.
+		&if !@network.session.pending(~net/grid/session, %source) {
+			%empty = icmp eq i64 ~net/walk/count, 0
+			; Never keep the single walk occupied after a lost hint or exhausted retries.
+			&if or i1 %empty, &(icmp uge i64 ~net/attempts, 3) {
+				~net/walk = zeroinitializer
+			; Retry at most three times for this exact parent on this peer.
+			} &else &if icmp uge i64 %now, ~net/retryAt {
+				~net/attempts = add i64 ~net/attempts, 1
+				~net/retryAt = add i64 %now, 500
+				%scheduled = @node.fetch(~net)
+			}
+		}
+	}
+	; A ready suffix has priority over local authoring.
+	&if and i1 ~net/walk/active, ~net/walk/ready {
+		; An opt-in test build stretches the interval between suffix imports.
+		&if icmp uge i64 %now, ~net/resume {
+			; Import at most one parent-first block per turn.
+			&if !@node.ingest(~net, %seconds) { &ret(none) }
+			&cfg(define = "node_sync_pause") {
+				; Keep both transports and observers running during the pause.
+				&if ~net/walk/active { ~net/resume = add i64 %now, 1500 }
+			}
+		}
+	; An idle importer can try the verified local schedule.
+	} &else {
+		; Let the local schedule determine the current slot author.
+		&if !@branch.author(~net/branch, ~net/grid/chain, %seconds) { &ret(none) }
+	}
+	; Forward only after signed validation and durable acceptance.
+	&if icmp ne i64 ~net/grid/chain/count, %before {
+		; Advertise only accepted history with refreshed leaves.
+		&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+		&try @network.session.announce(~net/grid/session, ~net/grid/chain, %before)
+	}
+	; Finish the staged suffix before issuing local votes against its prefix.
+	&if !&(and i1 ~net/walk/active, ~net/walk/ready) {
+		%old = add i64 ~net/grid/chain/finalized, 0
+		; Every decision uses the verified in-memory chain.
+		&if !@vote.tick(~net/branch/live, ~net/grid/chain, ~net/branch/best, ~net/evidence, %now) { &ret(none) }
+		; Reacquire the immutable view after any reservation or vote.
+		&if !@branch.heads(~net/branch) { &ret(none) }
+		; An advancing finalized anchor changes the handshake.
+		&if icmp ne i64 ~net/grid/chain/finalized, %old {
+			; Retain that anchor before dispatching another network event.
+			&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+		}
+	}
+	%next = call i64 @llvm.umin.i64(i64 %event/deadline, i64 %local/deadline)
+	&ret sub i64 %next, %now
+}

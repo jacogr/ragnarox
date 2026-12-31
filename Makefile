@@ -19,6 +19,8 @@ check-release: setup
 	done
 	# Verify the shared native node namespace without linking the transport.
 	XLLC="$(XLLC)" tools/native-xllc check verification/node/combined.xlls
+	# Compile the opt-in driver without running the wall-clock scenarios.
+	XLLC="$(XLLC)" tools/native-xllc check node/main.xlls -Dnode_public_tiny
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
 
 # Run the independent interpreter comparison separately from PR checks.
