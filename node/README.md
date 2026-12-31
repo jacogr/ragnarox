@@ -334,3 +334,44 @@ After `make storage-sqlite`, run `python3 -B verification/node/retained.py`
 for both optimization levels. The signed backlog fixture places the
 eligible proof last and measures the time through exhaustion separately
 from the following signing reservation. Times exclude initial reopen.
+
+## Forward coverage across revisions
+
+For one serialized writer with append-only ballot keys, `@forward.visit`
+can cover the manifests present at the start of a pass while later votes
+arrive. The live driver does not call it. Keep the stable revision API
+above for callers that require a single catalog revision.
+
+Start after replay and signer drain with a zero `%ForwardPass` private
+to that store. The first successful call fixes the authority set and
+the exclusive round ceiling. Each call needs fresh decision inputs,
+performs one bounded key lookup and closes the transaction before a
+possible commit. A stale snapshot or replaced set returns `Stale`.
+An operation failure returns `none`. Neither consumes the failed key.
+Resolve any uncertain write against durable state before retrying.
+
+* `Visited` advances the frontier, including for current and future keys.
+* `Committed` requires reloading the heads before the next visit.
+* `Handoff` ends the old pass. Reset the cursor and signing identity
+  under the new authority before continuing.
+* `Covered` ends a pass with the original ceiling. New keys and changed
+  ballots behind the frontier may still need evaluation.
+* `Extended` ends the pass after the active round advanced. Start a new
+  pass to reconsider previously skipped rounds under the new ceiling.
+
+Coverage alone cannot authorize a signature. Recheck affected earlier
+rounds under fresh heads before signing, including a decisive vote behind
+the frontier on the last turn. A caller must still enforce ordinary
+signing, replay and release checks.
+
+Suppose a pass starts with N manifests in the active set, including
+future rounds. If each nonterminal turn admits at most one new manifest
+and consumes two distinct keys, T such turns imply 2T <= N + T. The
+pass ends by turn N + 1 in an unchanged set without failed visits.
+This counts successful work only. A terminal turn may admit another
+local ballot after the pass ends. Repeated successful catch-ups can
+keep extending the ceiling and delay signing across completed passes.
+This bound gives neither a signing deadline nor a limit on replay cost.
+
+After `make storage-sqlite`, run `python3 -B verification/node/forward.py`
+for signed concurrent admissions, retry, late support and handoff cases.

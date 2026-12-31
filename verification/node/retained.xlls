@@ -4,28 +4,52 @@
 &import <lib:slice> { @slice.from }
 &import <rx-live:live> { %Live }
 &import <rx-finality:apply> { %FinalityInputs, %DecisionSpace }
-&import <rx-node:retained> { %RoundCursor, @retained.restore }
+&import <rx-node:retained> { %RoundCursor, @retained.restore, %ForwardPass, @forward.visit }
 
-; Use the last verified snapshot so the fixture can deliberately leave it stale.
-define i64 @rx_visit(&ref %Live ~f, &ref %RoundCursor ~cursor, i64 %capacity) {
+; Both passes consume the same verified snapshot after signer drain.
+define private i1 @fixture.inputs(&ref %Live ~f, &ref %FinalityInputs ~inputs, &ref %DecisionSpace ~space) {
 	; A callback, undrained statement or unpublished response owns the signer.
-	&if or i1 ~f/local/gate/waiting, ~f/local/recorded { &ret -2 }
+	&if or i1 ~f/local/gate/waiting, ~f/local/recorded { &ret false }
 	; Wait until every queued message has been processed.
-	&if icmp ne i64 ~f/local/gate/queued, 0 { &ret -2 }
-	~inputs: %FinalityInputs
+	&if icmp ne i64 ~f/local/gate/queued, 0 { &ret false }
 	~inputs/heads = ~f/snapshot/heads
 	~inputs/history = @slice.from(&addr(~f/sets[0]), 5)
 	~inputs/changes = @slice.from(&addr(~f/flags[0]), 5)
 	~inputs/audits = ~f/snapshot/audits
-	~space: %DecisionSpace
 	~space/journal = ~f/journal
 	~space/signer = ~f/sign
+	&ret true
+}
+
+; Use the last verified snapshot so the fixture can deliberately leave it stale.
+define i64 @rx_visit(&ref %Live ~f, &ref %RoundCursor ~cursor, i64 %capacity) {
+	~inputs: %FinalityInputs
+	~space: %DecisionSpace
+	; Refuse work until the signer releases its snapshot.
+	&if !@fixture.inputs(~f, ~inputs, ~space) { &ret -2 }
 	~packet: [4096 x i8]
 	; Never overstate the available proof buffer.
 	&if icmp ugt i64 %capacity, 4096 { &ret -1 }
 	%dst = @slice.from(&addr(~packet[0]), %capacity)
 	; Preserve distinct outcomes for exhaustion, visits, commits and stale work.
 	&if %result = @retained.restore(~f/chain, ~f/db, ~inputs, ~cursor, ~space, %dst) {
+		&ret zext i8 %result to i64
+	}
+	&ret -1
+}
+
+; One forward visit lets the controller schedule distinct network turns.
+define i64 @rx_forward(&ref %Live ~f, &ref %ForwardPass ~pass, i64 %capacity) {
+	~inputs: %FinalityInputs
+	~space: %DecisionSpace
+	; The same release requirement applies across catalog revisions.
+	&if !@fixture.inputs(~f, ~inputs, ~space) { &ret -2 }
+	~packet: [4096 x i8]
+	; Keep undersized packet tests within the physical buffer.
+	&if icmp ugt i64 %capacity, 4096 { &ret -1 }
+	%dst = @slice.from(&addr(~packet[0]), %capacity)
+	; Return the exact coverage or decision outcome to the controller.
+	&if %result = @forward.visit(~f/chain, ~f/db, ~inputs, ~pass, ~space, %dst) {
 		&ret zext i8 %result to i64
 	}
 	&ret -1
