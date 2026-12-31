@@ -37,9 +37,10 @@ def compete(image, path):
             child.wait()
             child.stdin.close()
             child.stdout.close()
-    # SQLite can reject a concurrent lock immediately. A later open must see pending.
-    if results.count(11) != 1 or not set(results) <= {11, 12, 255}:
-        raise ValueError(f"expected a single acquisition, got {results}")
+    # Every contender must observe the same durable decision. An error
+    # could conceal a failed read or commit even if another worker won.
+    if sorted(results) != [11, 12, 12, 12]:
+        raise ValueError(f"expected one acquisition and three pending results, got {results}")
     check = subprocess.run(args, input=b"", stdout=subprocess.PIPE, timeout=30)
     # A previous process may have signed even though no reply was recorded.
     if check.returncode != 12 or check.stdout != b"ready\n":
