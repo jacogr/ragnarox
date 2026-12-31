@@ -1,0 +1,55 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Compare a fresh full-mode instance against an independently decoded archive.
+&include "migration.xlls"
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { @store.begin, @store.read, @store.finish }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+
+; Require every row, including those outside the chain catalog.
+define i1 @rx_exact(ptr(%Run) %run, ptr(&const i8) %k, i64 %n, ptr(&const i8) %v, i64 %m, ptr(i8) %dst) {
+	&try @store.begin(%run[0]/store, false)
+	%row = &try(success) @store.read(%run[0]/store, &(@slice.from<&const i8>(%k, %n)), &(@slice.from<i8>(%dst, %m)))
+	&try @store.finish(%run[0]/store, true)
+	&try %row/found
+	&ret @str.equal(%row/value, &(@slice.from<&const i8>(%v, %m)))
+}
+
+; The fixture is Tiny and contains a single migration operation per source row.
+define i1 @rx_archive(ptr(%Run) %run, i64 %rows, i64 %revision, i1 %eligible,
+		ptr(&const %Bytes) %targets, i64 %count) {
+	&try %run[0]/native
+	&try icmp eq i64 %run[0]/session/index/count, %rows
+	%cfg = @config.tiny()
+	~best: [512 x i8]
+	~final: [512 x i8]
+	~space: %HeadsSpace
+	~space/best = @slice.from(&addr(~best[0]), 512)
+	~space/finalized = @slice.from(&addr(~final[0]), 512)
+	%heads = &try(success) @storage.heads(%cfg, %run[0]/store, ~space)
+	&try icmp eq i64 %heads/revision, %revision
+	&try icmp eq i1 %heads/eligible, %eligible
+	&try @str.equal(%heads/best/hash, %targets[0])
+	&try @str.equal(%heads/best/root, %targets[1])
+	&try @str.equal(%heads/finalized/hash, %targets[2])
+	&try @str.equal(%heads/finalized/root, %targets[3])
+	~link: [512 x i8]
+	~history: %HistorySpace
+	~history/link = @slice.from(&addr(~link[0]), 512)
+	~i: i64 = 0
+	; Check acceptance order independently of the chosen branch.
+	&while icmp ult i64 ~i, %count {
+		%item = &try(success) @storage.history(%cfg, %run[0]/store, %revision, ~i, ~history)
+		&try icmp eq i64 %item/count, %count
+		%at = add i64 4, &(mul i64 ~i, 2)
+		%root = add i64 %at, 1
+		&try @str.equal(%item/target/hash, %targets[%at])
+		&try @str.equal(%item/target/root, %targets[%root])
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}

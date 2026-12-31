@@ -508,3 +508,15 @@ exit. Recovery requires generation zero with no rows before rename or
 the complete node archive after rename. The parent compares the original
 SQLite file after every attempt. These process failures do not simulate
 loss of power or filesystem cache contents.
+
+For stopped public Tiny fixtures with retained blocks, run
+`python3 -B verification/storage/archivecopy.py PANEL/5 PANEL/stopped --level 3`
+and repeat at level 0. Supply only cleanly stopped archives. The restart
+verifier takes the directory lock and reads the SQLite image and rows
+together. Migration runs on a private duplicate. The check compares that
+duplicate with the input after the retries, then opens a new native
+session and compares every key and value, both heads, the history and
+each retained snapshot against the independently decoded source.
+This includes pending and completed signing records, evidence and custody
+deadlines when present. Byte equality does not establish signing authority
+or re-execute the transitions.

@@ -21,7 +21,7 @@ GENESIS = bytes.fromhex("a3911afe863a4743796d1c1cb162b49d3bc56a2c88bcab030432058
 PROFILE = struct.pack("<IIIQQQQI", 2, 12, 3, 50000000, 1000000000, 10000000, 20000000, 32)
 
 
-def read_stopped(directory):
+def read_stopped(directory, *, include_file=False):
     """Exclude the native owner before opening any database descriptor."""
     lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     # Do not let an audit hold a shared SQLite lock against a running writer.
@@ -37,13 +37,13 @@ def read_stopped(directory):
             require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity")
             rows = dict(conn.execute("SELECT k,v FROM main.rx"))
             require(all(isinstance(k, bytes) and isinstance(v, bytes) for k, v in rows.items()), "row types")
-            return rows
+            return (rows, db.read_bytes()) if include_file else rows
     # Close the SQLite connection before releasing directory ownership.
     finally:
         os.close(lock)
 
 
-def decode(raw, header, target, root, anchor):
+def record(raw, header, target, root, anchor):
     """Rebuild a complete ordered RXB1 map independently of the node reader."""
     body = sealed(raw)
     require(body[:76] == b"RXB1" + PROFILE[:8] + target + root, "block identity")
@@ -78,7 +78,12 @@ def decode(raw, header, target, root, anchor):
         state[key] = field()
         previous = key
     require(pos == len(body) and tree(state)[0] == root, "posterior commitment")
-    return state, wire
+    return state, wire, sealer, facts
+
+
+def decode(raw, header, target, root, anchor):
+    """Expose the map and wire to the ordinary checkpoint verifier."""
+    return record(raw, header, target, root, anchor)[:2]
 
 
 def descends(history, child, ancestor):
