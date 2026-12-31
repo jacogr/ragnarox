@@ -1,0 +1,108 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-stf:safrolekeys> { @safrole.null }
+&import <rx-finality:vote> { %Electorate, %SignedVote, @voter.valid, @voter.threshold, @voter.enabled,
+	@finality.message, @finality.verify, @finality.encode, @finality.decode }
+
+; The public test identity at validator zero uses seed 01 repeated 32 times.
+define private %Bytes @fixture.key() {
+	&ret &s"\8A\88\E3\DD\74\09\F1\95\FD\52\DB\2D\3C\BA\5D\72\CA\67\09\BF\1D\94\12\1B\F3\74\88\01\B4\0F\6F\5C"
+}
+
+&test "fixed voter positions retain null and duplicate slots in the denominator" {
+	&try icmp eq i64 &(@voter.threshold(0)), 0
+	&try icmp eq i64 &(@voter.threshold(6)), 5
+	&try icmp eq i64 &(@voter.threshold(1023)), 683
+	~keys: [6 x %Ed25519Key]
+	%nullKey = @safrole.null()
+	~i: i64 = 0
+	; Start with a correctly sized, entirely disabled set.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i] = %nullKey/ed
+		~i = add i64 ~i, 1
+	}
+	~set: %Electorate = zeroinitializer
+	~set/genesis = &s"0123456789abcdefghijklmnopqrstuv"
+	~set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), 6)
+	&try @voter.valid(@config.tiny(), ~set)
+	&try !@voter.enabled(~set, 0)
+	&try !@voter.enabled(~set, 6)
+	~keys[2]/bytes = @fixture.key()
+	~keys[5] = ~keys[2]
+	&try @voter.enabled(~set, 2)
+	&try !@voter.enabled(~set, 5)
+	~keys[3]/bytes/len = 31
+	&try !@voter.valid(@config.tiny(), ~set)
+	~set/keys/len = 3
+	&try !@voter.valid(@config.tiny(), ~set)
+}
+
+&test "RXGV1 external precommit binds the complete signed header, posterior root and election" {
+	%cfg = @config.tiny()
+	~keys: [6 x %Ed25519Key]
+	%nullKey = @safrole.null()
+	~i: i64 = 0
+	; The fixture leaves all but position zero disabled.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i] = %nullKey/ed
+		~i = add i64 ~i, 1
+	}
+	~keys[0]/bytes = @fixture.key()
+	~set: %Electorate
+	~set/genesis = &s"0123456789abcdefghijklmnopqrstuv"
+	~set/id = 17
+	~set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), 6)
+	~header: [298 x i8] = zeroinitializer
+	~root: [32 x i8] = zeroinitializer
+	~item: %SignedVote = zeroinitializer
+	~item/vote/phase = 2
+	~item/vote/round = 12
+	~item/vote/target/header = @slice.from<&const i8>(&addr(~header[0]), 297)
+	~item/vote/target/root = @slice.from<&const i8>(&addr(~root[0]), 32)
+	~item/vote/target/hash = &s"\0C\5F\F8\6F\C0\98\79\FF\87\3C\F9\5E\35\49\FF\2B\0E\BF\10\04\B5\53\D1\FE\44\D7\6B\E1\5B\1D\61\28"
+	; Generated independently with the Node Ed25519 provider.
+	~item/signature = &s"\88\DC\2B\9A\1B\B0\D1\F9\EF\C9\95\BC\19\CE\D9\1C\A1\94\A3\61\9D\E4\5A\D3\C4\59\12\8F\E2\1B\DC\FD\F9\3B\10\AC\E9\07\9B\86\FE\A0\BF\9E\14\CC\0B\B8\E1\8F\10\A0\F3\9F\F3\5C\09\9C\F8\D0\C3\E7\36\03"
+	~scratch: [385 x i8]
+	%space = @slice.from(&addr(~scratch[0]), 385)
+	&try @finality.verify(%cfg, ~set, ~item, %space)
+	&try !@finality.verify(%cfg, ~set, ~item, @slice.from(&addr(~scratch[0]), 384))
+	~data: [450 x i8] = zeroinitializer
+	&try(none) @finality.encode(%cfg, ~set, ~item, @slice.from(&addr(~data[0]), 448))
+	%wire = &try @finality.encode(%cfg, ~set, ~item, @slice.from(&addr(~data[0]), 449))
+	&try icmp eq i64 %wire/len, 449
+	~hash: [32 x i8]
+	%vote = &try @finality.decode(%cfg, ~set, %wire, ~hash)
+	&try @str.equal(%vote/vote/target/hash, ~item/vote/target/hash)
+	&try @finality.verify(%cfg, ~set, %vote, %space)
+	~i = 0
+	; Reject every truncated prefix as well as an extra byte.
+	&while icmp ult i64 ~i, 449 {
+		; Test one exact prefix without changing the backing bytes.
+		&try(none) @finality.decode(%cfg, ~set, @slice.from<&const i8>(&addr(~data[0]), ~i), ~hash)
+		~i = add i64 ~i, 1
+	}
+	&try(none) @finality.decode(%cfg, ~set, @slice.from<&const i8>(&addr(~data[0]), 450), ~hash)
+	~set/id = 18
+	&try(none) @finality.decode(%cfg, ~set, %wire, ~hash)
+	~set/id = 17
+	~root[31] = 1
+	&try(success) @finality.message(%cfg, ~set, ~item/vote, 0, %space)
+	&try !@finality.verify(%cfg, ~set, ~item, %space)
+	~root[31] = 0
+	~item/vote/target/header/len = 298
+	&try(none) @finality.message(%cfg, ~set, ~item/vote, 0, %space)
+	~item/vote/target/header/len = 297
+	~header[296] = 1
+	&try(none) @finality.message(%cfg, ~set, ~item/vote, 0, %space)
+	~header[296] = 0
+	~item/vote/phase = 3
+	&try(none) @finality.message(%cfg, ~set, ~item/vote, 0, %space)
+	~item/vote/phase = 2
+	~item/vote/round = 0
+	&try(none) @finality.message(%cfg, ~set, ~item/vote, 0, %space)
+}
