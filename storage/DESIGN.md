@@ -46,6 +46,53 @@ use xllc, upstream `lib:*` and project `rx-*` imports.
   writing. Share checked I/O and recovery primitives where contracts agree.
   Defer a general KV API until multiple consumers need it.
 
+## Exact historical queries (#561)
+
+The query layer obtains chain identity, best and finalized targets, slots
+and posterior roots from one pinned catalog generation. Resolve a request
+by exact signed header hash within that chain and profile. Check the
+posterior root against the catalog and any caller expectation before
+opening the view. Report observed heads and finality as of that generation.
+A head move cannot retarget an open read. Two siblings may share a root.
+
+The catalog resolver is future work. It must preserve the following
+distinctions independently of the transport.
+
+| Observation | Result |
+| --- | --- |
+| No local record of this hash | Unknown target |
+| Known target with recorded state retirement | Pruned state, even if the block survives |
+| Missing verified light coverage | Unknown value due to missing evidence |
+| Complete view lacks key or verified witness excludes it | Absent |
+| Present with zero length | Present empty value |
+| Requested root conflicts with catalog or continuation | Stale or mismatched target |
+| Pin budget exhausted | Busy |
+| Missing data still marked live, corruption or I/O error | Read failure |
+
+Keep retirement metadata if a pruned result must remain distinguishable.
+Never infer pruning solely from a failed read. Never substitute a newer
+target. Light coverage gaps cannot be compared as full maps.
+
+For two already resolved full views, [`@view.diff`](diff.xlls) compares
+the inclusive interval in key order. It reports old and new presence and
+borrowed values for each difference. This is a net comparison across any
+pair of versions, including forks. It cannot reveal intermediate edits
+that cancel out. It performs two range seeks, then charges each union key
+once and both values in full before comparison, including unchanged rows.
+The key limit, logical byte limit and caller's output capacity are
+independent. At most one extra candidate's key and lengths are inspected.
+The caller separately budgets serialization, lookup and view preparation.
+
+When `more` is set, `next` is the first unprocessed key, inclusive.
+An empty page can have more work. If `scanned` is zero with more work,
+report insufficient budget or increase the limit within policy. Retrying
+unchanged limits would stall. Bind continuation to chain, profile, both
+hashes and roots, direction and original bounds. Copy bounded results,
+release both pins before waiting on a client and reacquire by those
+identities for each continuation. On cancellation, timeout or failure,
+discard partial output and release the pins. No storage handle crosses
+the protocol boundary.
+
 ## Publication and recovery
 
 One writer checks the expected generation under exclusive ownership.

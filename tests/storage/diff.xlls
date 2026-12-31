@@ -1,0 +1,125 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity, %Key }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-storage:diff> { %Difference, @view.diff }
+
+; Pin a synthetic accepted target independently of head selection.
+define private i1 @diff.pin(%Slice(&const %Entry) %rows, i8 %id, &ref %View ~view) {
+	~scratch: [4 x i64]
+	%order = @slice.from(&addr(~scratch[0]), 4)
+	~hash: %Identity = zeroinitializer
+	~hash[0] = %id
+	~root: %Identity
+	&try @trie.root(%rows, %order, ~root)
+	&ret @view.open(~hash, ~root, %rows, %order, ~view)
+}
+
+&test "diff resumes after unchanged keys and distinguishes empty puts from deletes" {
+	~a: [3 x %Entry] = zeroinitializer
+	~b: [3 x %Entry] = zeroinitializer
+	~a[0]/value = &s"same"
+	~b[0]/value = &s"same"
+	~a[1]/key[30] = 1
+	~b[1]/key[30] = 2
+	~a[2]/key[30] = 3
+	~b[2]/key[30] = 3
+	~a[2]/value = &s"old"
+	~b[2]/value = &s"next"
+	~left: %View
+	~right: %View
+	&try @diff.pin(&(@slice.from<&const %Entry>(&addr(~a[0]), 3)), 1, ~left)
+	&try @diff.pin(&(@slice.from<&const %Entry>(&addr(~b[0]), 3)), 2, ~right)
+	~rows: [3 x %Difference]
+	%out = @slice.from(&addr(~rows[0]), 3)
+	~first = &try(success) @view.diff(~left, ~right, ~a[0]/key, ~a[2]/key, 1, 200, %out)
+	&try icmp eq i64 ~first/count, 0
+	&try icmp eq i64 ~first/scanned, 1
+	&try icmp eq i64 ~first/bytes, 39
+	&try ~first/more
+	&try icmp eq i8 ~first/next[30], 1
+	%two = @slice.from(&addr(~rows[0]), 2)
+	~middle = &try(success) @view.diff(~left, ~right, ~first/next, ~a[2]/key, 5, 200, %two)
+	&try icmp eq i64 ~middle/count, 2
+	&try icmp eq i64 ~middle/bytes, 62
+	&try ~middle/more
+	&try icmp eq i8 ~middle/next[30], 3
+	&try ~rows[0]/had
+	&try !~rows[0]/has
+	&try !~rows[1]/had
+	&try ~rows[1]/has
+	&try icmp eq i64 ~rows[1]/after/len, 0
+	~short = &try(success) @view.diff(~left, ~right, ~middle/next, ~a[2]/key, 1, 37, %out)
+	&try ~short/more
+	&try icmp eq i64 ~short/scanned, 0
+	&try icmp eq i8 ~short/next[30], 3
+	%last = &try(success) @view.diff(~left, ~right, ~short/next, ~a[2]/key, 1, 38, %out)
+	&try !%last/more
+	&try icmp eq i64 %last/count, 1
+	&try icmp eq i64 %last/bytes, 38
+	&try @str.equal(~rows[0]/before, &s"old")
+	&try @str.equal(~rows[0]/after, &s"next")
+	&try(none) @view.diff(~left, ~right, ~a[2]/key, ~a[0]/key, 5, 200, %out)
+	@view.release(~left)
+	&try(none) @view.diff(~left, ~right, ~a[0]/key, ~a[2]/key, 5, 200, %out)
+	@view.release(~right)
+}
+
+&test "diff handles exhausted sides and zero budgets without skipping keys" {
+	~one: %Entry = zeroinitializer
+	~one/key[30] = 1
+	~zero: %Key = zeroinitializer
+	~left: %View
+	~right: %View
+	&try @diff.pin(zeroinitializer, 1, ~left)
+	&try @diff.pin(&(@slice.from<&const %Entry>(&addr(~one), 1)), 2, ~right)
+	~row: %Difference
+	%out = @slice.from(&addr(~row), 1)
+	%empty = &try(success) @view.diff(~left, ~right, ~zero, ~zero, 0, 0, zeroinitializer)
+	&try !%empty/more
+	&try icmp eq i64 %empty/count, 0
+	~blocked = &try(success) @view.diff(~left, ~right, ~zero, ~one/key, 1, 31, zeroinitializer)
+	&try ~blocked/more
+	&try icmp eq i8 ~blocked/next[30], 1
+	%insert = &try(success) @view.diff(~left, ~right, ~zero, ~one/key, 1, 31, %out)
+	&try icmp eq i64 %insert/count, 1
+	&try !%insert/more
+	&try ~row/has
+	&try !~row/had
+	%delete = &try(success) @view.diff(~right, ~left, ~zero, ~one/key, 1, 31, %out)
+	&try icmp eq i64 %delete/count, 1
+	&try !%delete/more
+	&try ~row/had
+	&try !~row/has
+	@view.release(~right)
+	&try(none) @view.diff(~left, ~right, ~zero, ~zero, 1, 31, %out)
+	@view.release(~left)
+}
+
+&test "equal sibling roots retain distinct signed identities and charge unchanged values" {
+	~row: %Entry = zeroinitializer
+	~row/value = &s"abc"
+	%entries = @slice.from<&const %Entry>(&addr(~row), 1)
+	~left: %View
+	~right: %View
+	&try @diff.pin(%entries, 1, ~left)
+	&try @diff.pin(%entries, 2, ~right)
+	~result: %Difference
+	%out = @slice.from(&addr(~result), 1)
+	%short = &try(success) @view.diff(~left, ~right, ~row/key, ~row/key, 1, 36, %out)
+	&try %short/more
+	&try icmp eq i64 %short/scanned, 0
+	%page = &try(success) @view.diff(~left, ~right, ~row/key, ~row/key, 1, 37, %out)
+	&try !%page/more
+	&try icmp eq i64 %page/count, 0
+	&try icmp eq i64 %page/scanned, 1
+	&try icmp eq i64 %page/bytes, 37
+	&try icmp eq i8 ~left/hash[0], 1
+	&try icmp eq i8 ~right/hash[0], 2
+	@view.release(~right)
+	@view.release(~left)
+}

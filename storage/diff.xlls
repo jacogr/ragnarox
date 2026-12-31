@@ -1,0 +1,92 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Compare two pinned full views directly, including siblings. No head lookup.
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View, @view.range, @view.at, @view.less }
+
+%Difference = &struct { key: %Key, had: i1, before: %Bytes, has: i1, after: %Bytes }
+%DiffPage = &struct { count: i64, scanned: i64, bytes: i64, more: i1, next: %Key }
+
+; Select the smallest remaining key and consume both sides on equality.
+define private %Difference @diff.row(&const %Entry ~a, i1 %left, &const %Entry ~b, i1 %right) {
+	~row: %Difference = zeroinitializer
+	~row/had = %left
+	~row/has = %right
+	; Restrict the candidate to its actual side when the keys differ.
+	&if and i1 %left, %right {
+		~row/had = xor i1 &(@view.less(~b/key, ~a/key)), true
+		~row/has = xor i1 &(@view.less(~a/key, ~b/key)), true
+	}
+	; A deleted value can be present with zero bytes.
+	&if ~row/had {
+		~row/key = ~a/key
+		~row/before = ~a/value
+	}
+	; Equal keys identify the same row, including a replacement.
+	&if ~row/has {
+		~row/key = ~b/key
+		~row/after = ~b/value
+	}
+	&ret ~row
+}
+
+; Charge one key and both values, including unchanged rows. Check each
+; subtraction independently before adding lengths to the running total.
+define private i1 @diff.fits(&const %Difference ~row, i64 %remaining) {
+	&try icmp uge i64 %remaining, 31
+	%values = sub i64 %remaining, 31
+	&try icmp uge i64 %values, ~row/before/len
+	&ret icmp uge i64 &(sub i64 %values, ~row/before/len), ~row/after/len
+}
+
+; Compare an inclusive interval. Keep output disjoint from both views and
+; bounds. Borrow values until either view is released. Discard output on
+; failure. Resume at next inclusively on the same pair only when more is set.
+define ?%DiffPage @view.diff(&const %View ~before, &const %View ~after,
+		&const %Key ~lo, &const %Key ~hi, i64 %keys, i64 %bytes, %Slice(%Difference) %out) {
+	%a = &try @view.range(~before, ~lo, ~hi)
+	%b = &try @view.range(~after, ~lo, ~hi)
+	~i: i64 = %a/first
+	~j: i64 = %b/first
+	~page: %DiffPage = zeroinitializer
+	; At most one extra candidate is inspected to report a continuation.
+	&while or i1 &(icmp ult i64 ~i, %a/past), &(icmp ult i64 ~j, %b/past) {
+		%left = icmp ult i64 ~i, %a/past
+		%right = icmp ult i64 ~j, %b/past
+		~old: %Entry = zeroinitializer
+		~new: %Entry = zeroinitializer
+		; Never fetch the first excluded row on either side.
+		&if %left { ~old = &try @view.at(~before, ~i) }
+		; The right interval may end independently of the left.
+		&if %right { ~new = &try @view.at(~after, ~j) }
+		~row = @diff.row(~old, %left, ~new, %right)
+		%room = icmp ult i64 ~page/count, %out/len
+		%work = icmp ult i64 ~page/scanned, %keys
+		%fits = @diff.fits(~row, &(sub i64 %bytes, ~page/bytes))
+		; Stop before comparing any value bytes for an unbudgeted row.
+		&if !&(and i1 %fits, &(and i1 %room, %work)) {
+			~page/more = true
+			~page/next = ~row/key
+			&ret ~page
+		}
+		~page/scanned = add i64 ~page/scanned, 1
+		%size = add i64 ~row/before/len, ~row/after/len
+		~page/bytes = add i64 ~page/bytes, &(add i64 %size, 31)
+		; Move only cursors that contributed this key.
+		&if ~row/had { ~i = add i64 ~i, 1 }
+		; A replacement advances both cursors.
+		&if ~row/has { ~j = add i64 ~j, 1 }
+		; Only a key present on both sides can be unchanged.
+		&if and i1 ~row/had, ~row/has {
+			; Skip equal bytes after charging the comparison.
+			&if @str.equal(~row/before, ~row/after) { &continue }
+		}
+		%out/data[~page/count] = ~row
+		~page/count = add i64 ~page/count, 1
+	}
+	&ret ~page
+}
