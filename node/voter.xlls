@@ -3,6 +3,9 @@
 
 &import <lib:slice> { %Bytes, @slice.from }
 &import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-storage:progress> { @progress.current, @progress.previous, &ProgressKind::Next, &ProgressKind::Commit, &ProgressKind::Catchup }
+&import <rx-finality:round> { @round.catchup }
+&import <rx-finality:admission> { @admission.decode }
 &import <rx-storage:record> { %StoredBlock, %MapSpace }
 &import <rx-storage:backend> { %Store }
 &import <rx-storage:heads> { %HeadsSpace, @storage.heads }
@@ -388,7 +391,9 @@ define i1 @vote.tick(&ref %Live ~f, &ref %Chain ~chain, i64 %best, &ref %Evidenc
 	&if icmp ule i8 ~f/phase, 2 {
 		; Wait for an eligible extension before a fresh local vote.
 		&if icmp eq i64 %best, ~chain/finalized { &ret true }
-		&ret @vote.sign(~f)
+		; The recovery-only image may import signed history but cannot reserve a vote.
+		&cfg(define = "node_recovery_only") { &ret true }
+		&cfg(define != "node_recovery_only") { &ret @vote.sign(~f) }
 	}
 	~steps: %LocalSteps
 	~steps/voter = ~f/voter
@@ -481,12 +486,58 @@ define private i1 @vote.retain(&ref %Live ~f, %VotePair %pair, %SignedVote %item
 	&ret true
 }
 
+; Recover a serveable proof only after full journal replay. The current cursor
+; may have advanced past the finalizing round without changing the anchor.
+define private i1 @vote.recover.proof(&ref %Live ~f, %FinalityInputs %input) {
+	~f/latestSize = 0
+	; No earlier round can advance a peer from genesis.
+	&if icmp eq i64 ~f/chain/finalized, 0 { &ret true }
+	~item = &try(success) @progress.current(~f/chain/config, ~f/db, %input/heads, ~f/journal/session/progress)
+	~free = ~f/journal/alternate
+	~used = ~f/journal/session/progress/row
+	; Round-only links have no proof. Read their checked predecessors in disjoint buffers.
+	&while icmp eq i8 ~item/kind, &ProgressKind::Next {
+		~item = &try(success) @progress.previous(~f/db, ~item/previous, ~free)
+		%swap = ~used
+		~used = ~free
+		~free = %swap
+	}
+	%jump = icmp eq i8 ~item/kind, &ProgressKind::Catchup
+	&try or i1 %jump, &(icmp eq i8 ~item/kind, &ProgressKind::Commit)
+	%context = ~f/snapshot/context
+	%proof = &try(success) @admission.decode(~f/chain, %context, ~item/wire, %jump, ~f/journal/proof)
+	&try icmp eq i64 %proof/target, ~f/chain/finalized
+	; A receiver starts at round one and accepts only a strictly later round.
+	&if icmp ule i64 %proof/round, 1 { &ret true }
+	~wire = ~item/wire
+	; The compact local commit omits prevotes. Recover both signed phases
+	; from the exact finalized round, never from the active signing cursor.
+	&if !%jump {
+		%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, %input/heads, %context/set,
+			%proof/round, ~f/journal/session/ballots)
+		~packet = %proof
+		~packet/prevotes = %items/votes
+		~packet/precommits = %items/commits
+		~wire = &try(success) @proof.encode(~f/chain, %context, ~packet, true,
+			~f/journal/session/scratch, @slice.from(&addr(~f/packetBytes[0]), 4096))
+	}
+	; Require the exact safe, complete candidate under this verified electorate.
+	%verified = &try(success) @round.catchup(~f/chain, %context, 1, ~wire, zeroinitializer,
+		~f/journal/proof, ~f/journal/session/work)
+	&try icmp eq i64 %verified/view/candidate, ~f/chain/finalized
+	&try icmp ule i64 ~wire/len, 4096
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/latest[0]), ptr ~wire/data, i64 ~wire/len, i1 false)
+	~f/latestSize = ~wire/len
+	&ret true
+}
+
 ; Match the finalized anchor to a fully replayed branch before network I/O.
 define i1 @vote.restore(&ref %Live ~f, &ref %Chain ~chain) {
 	&try @live.refresh(~f)
 	~chain/finalized = ~f/chain/finalized
 	%input = &try(success) @vote.inputs(~f)
 	&try @finality.replay(~chain, ~f/db, %input/heads, %input/history, %input/changes, ~f/journal)
+	&try @vote.recover.proof(~f, %input)
 	~f/first = &try(success) @node.now()
 	~f/stamp = ~f/first
 	~f/phase = 1
