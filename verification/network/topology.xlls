@@ -1,0 +1,114 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Expose the network decisions to an independent loopback fixture.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.full, @config.tiny }
+&import <rx-network:up0> { @up0.handshake, @up0.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:peers> { @peers.transition, @peers.forward, %Rosters, %Relation, @peers.relation }
+&import <rx-network:connect> { %PeerLink, %Seats, @peers.loopback, @peers.seat,
+	@peers.due, @peers.install, @peers.retire, &Seat::Builder }
+
+; Construct ordered key sets without interpreting a peer-supplied index.
+define i1 @rx_relation(ptr(&const %Bytes) %keys, i64 %n, &const %Bytes ~a,
+		&const %Bytes ~b, ptr(i8) %result) {
+	&try icmp ule i64 %n, 1023
+	~keys: [3069 x %ValidatorKey]
+	~sets: %Rosters
+	~epoch: i64 = 0
+	; Fixture populations have equal length within each scenario.
+	&while icmp ult i64 ~epoch, 3 {
+		%base = mul i64 ~epoch, %n
+		~i: i64 = 0
+		; Retain the GP position even if a key also belongs to another epoch.
+		&while icmp ult i64 ~i, %n {
+			%at = add i64 %base, ~i
+			~keys[%at] = zeroinitializer
+			~keys[%at]/ed/bytes = %keys[%at]
+			~i = add i64 ~i, 1
+		}
+		~sets[~epoch] = @slice.from<&const %ValidatorKey>(&addr(~keys[%base]), %n)
+		~epoch = add i64 ~epoch, 1
+	}
+	%r = &try(success) @peers.relation(@config.full(), ~sets, ~a, ~b)
+	%result[0] = zext i1 %r/local to i8
+	%result[1] = zext i1 %r/remote to i8
+	%result[2] = zext i1 %r/preferred to i8
+	%result[3] = zext i1 %r/announce to i8
+	&ret true
+}
+
+; Match the actual listener before giving the harness a destination.
+define i64 @rx_destination(&const %Bytes ~metadata, i64 %port) {
+	; Refuse any discrepancy, including a port belonging to another peer.
+	&if %matched = @peers.loopback(~metadata, %port) { &ret %matched }
+	&ret i64 0
+}
+
+; Consume at most one guest reservation for a negotiated builder profile.
+define i1 @rx_builder(i1 %local, i1 %remote, i64 %protocol, &ref i64 ~remaining) {
+	~guest: %Relation = zeroinitializer
+	~guest/local = %local
+	~guest/remote = %remote
+	~free: %Seats = zeroinitializer
+	~free/builders = ~remaining
+	%seat = &try(success) @peers.seat(~guest, %protocol, ~free)
+	&try icmp eq i8 %seat, &Seat::Builder
+	~remaining = sub i64 ~remaining, 1
+	&ret true
+}
+
+; Test both local arrival orders with handles from two real connections.
+define i1 @rx_replacement(i1 %preferred, i64 %inbound, i64 %outbound) {
+	~r: %Relation = zeroinitializer
+	~r/local = true
+	~r/remote = true
+	~r/preferred = %preferred
+	~link: %PeerLink = zeroinitializer
+	&try icmp eq i1 &(@peers.due(~r, ~link, false, 0)), %preferred
+	&try @peers.due(~r, ~link, false, 5000)
+	&try(success = 0) @peers.install(~r, ~link, %outbound, true)
+	%lost = &try(success) @peers.install(~r, ~link, %inbound, false)
+	%expected = select i1 %preferred, i64 %inbound, i64 %outbound
+	&try icmp eq i64 %lost, %expected
+	&try !@peers.retire(~link, %lost)
+	&ret icmp eq i64 ~link/handle, &(select i1 %preferred, i64 %outbound, i64 %inbound)
+}
+
+; Gate an epoch-one snapshot on a synthetic accepted chain.
+define i1 @rx_transition(i32 %now, i64 %finalized) {
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~entries[1]/slot = 12
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~chain/count = 2
+	~chain/finalized = %finalized
+	&ret @peers.transition(~chain, 0, 1, %now, 1)
+}
+
+; Check a single accepted child against the recipient's resolved knowledge.
+define i1 @rx_forward(i1 %adjacent, i1 %known) {
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~chain/count = 2
+	~r: %Relation = zeroinitializer
+	~r/announce = %adjacent
+	~child: i64 = 1
+	%hints = @slice.from<&const i64>(&addr(~child), &(zext i1 %known to i64))
+	&ret @peers.forward(~r, ~chain, 1, %hints)
+}
+
+; The fixture starts with a single finalized anchor and no leaves.
+define i1 @rx_hint(i1 %hello, &const %Bytes ~body) {
+	; Every peer sends one handshake before either side announces.
+	&if %hello {
+		%leaves = &try(success) @up0.handshake(~body, 6)
+		&ret icmp eq i64 %leaves/entries/len, 0
+	}
+	&try(success) @up0.read(@config.tiny(), ~body)
+	&ret true
+}
