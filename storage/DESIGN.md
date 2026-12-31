@@ -150,3 +150,48 @@ Changes include only new or replaced entries followed by a natural deletion
 count and deleted keys. These logical sizes exclude physical record framing,
 indexes, trie nodes, journal traffic, compaction and synchronization costs.
 Measure actual writes separately before drawing conclusions about disk use.
+
+## Prefix packing experiment
+
+Run the offline model against the same pinned JSON traces as the payload
+baseline. No database or native build is needed.
+
+```sh
+python3 -B verification/storage/test_packing.py
+python3 -B verification/storage/packing.py build/vectors
+```
+
+The model independently rebuilds each v0.8.1 posterior root, checks it
+against the fixture and compares all 64-byte nodes by binary path. Compare
+positions even outside edited paths. Splitting a singleton can move the
+original leaf into a different group from the inserted key.
+
+The regression builds complete node maps bottom up from unique prefixes.
+It compares logical group contents, including vacated slots and retired
+groups, across splits and inverse deletions. A retired group does not
+imply a reusable physical page when other groups share that page.
+
+Group roots occur at depths divisible by the group height, starting at
+zero. A dense group has 2^height minus one slots. A sparse group charges
+64 bytes for a hypothetical header and 64 bytes per occupied slot. Pack
+changed surviving groups in depth then prefix order into 4,096-byte pages.
+Start a new page when a group does not fit. Close the last page at every
+transition. Count retired groups separately without charging a write.
+The full rewrite column applies the same packing to every posterior group.
+
+| Levels | Changed groups | Retired groups | Sparse bytes before rounding | Changed pages | Full rewrite pages |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 16,860 | 1,069 | 6,810,112 | 2,233 | 10,301 |
+| 5 | 11,258 | 928 | 7,463,616 | 2,407 | 10,288 |
+| 6 | 11,008 | 507 | 8,654,784 | 2,738 | 9,881 |
+
+The 1,000 Tiny transitions favor smaller groups for changed pages. Larger
+batches can reverse that ordering. For 512 replacements among 4,096
+deterministic high-entropy keys, the model needs 94, 90 and 99 pages
+respectively. With a fixed 24-byte prefix, those counts become 98, 131
+and 103. The script also varies the prefix and batch size independently.
+
+These counts exclude separate value bytes, indexes, allocation metadata,
+retirement records, durable publication and compaction. The model assumes
+groups can move freely. A layout decision also needs measured read costs,
+write traffic and reclamation with pinned versions.
