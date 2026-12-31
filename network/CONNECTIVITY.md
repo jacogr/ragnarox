@@ -212,18 +212,27 @@ make node-public-tiny
 ```
 
 Validator one defers an authenticated request from five without
-extending the five-second deadline. Both processes keep running. With
+extending the five-second deadline. Five stays online throughout. With
 no alternate, five must stay at slot two. In the fresh case, three
 joins after retirement and must supply a verified page that brings
 five to the same signed history and finalized slot eleven.
 
 In the early case, three must deliver its UP 0 anchor while the walk
-is busy. The test watches for another ten seconds after retirement.
-It distinguishes a retry on that same generation from no retry in
-the observation window. A later greeting or announcement would make
-this test inconclusive and fails the run. The controller checks all
-six histories and local signing records before and after each case.
-Three processes at most run concurrently.
+is busy. Five must retry once on that same generation at retirement,
+without another greeting or announcement, and finalize slot eleven.
+Two more cases stop a donor after the early anchor. Stopping validator one
+must trigger recovery before timeout. Stopping validator three must
+leave validator five at slot two without a retry.
+
+Only the first different authenticated source for the exact initial
+target can be retained. The retry checks current membership and
+connection generation and skips already known blocks. Success, an
+invalid response or a consumed attempt clears the candidate. A staged
+suffix still follows its original peer and bounded continuation policy.
+
+The controller observes for ten seconds after retirement, checks all
+six histories and verifies local signing records before and after each
+case. Three processes at most run concurrently.
 
 Each JSON result includes receiver events in order. Their fields are
 monotonic milliseconds, event number, local connection handle, peer

@@ -10,7 +10,7 @@
 &import <rx-node:genesis> { %Start }
 &import <rx-node:rosters> { @rosters.start, @node.now }
 &import <rx-finality:vote> { @finality.decode }
-&import <rx-network:session> { &NetworkDecision::Defer, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
+&import <rx-network:session> { &NetworkDecision::Defer, @network.session.block.deadline, @network.session.generation, @network.session.audit, @network.session.answer, @network.session.snapshot, @network.session.step, @network.session.ack, &NetworkDecision::Accept, %NetworkEvent, @network.session.announce, @network.session.fetch, @network.session.pending, @network.session.reply, &NetworkDecision::Reject }
 &import <rx-node:recover> { @recover.request, @recover.accept, @recover.serve }
 &import <rx-node:columns> { @columns.receive, @columns.incoming, @columns.tick }
 &import <rx-node:report> { %Delivery }
@@ -24,6 +24,7 @@
 &import <rx-node:localchain> { %Branch, @branch.issue, @branch.statement, @branch.evaluate, @branch.heads, @branch.author, @branch.receive, @branch.start, @branch.restore }
 &import <rx-node:loopback> { %Loopback, @loopback.start, @loopback.step, @loopback.stop }
 &import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-network:alternate> { %Alternate, @alternate.start, @alternate.offer, @alternate.take }
 &import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
 &import <rx-network:up0> { @up0.handshake, @up0.read, @up0.hint }
 &import <rx-storage:heads> { %HeadsSpace, @storage.heads }
@@ -55,7 +56,7 @@
 %Driver = &struct {
 	bundle: %Bytes, auditing: i1, journal: i1,
 	evidence: %EvidenceSession, delayed: [6 x i64], targets: [6 x [32 x i8]], retries: [6 x i64], due: [6 x i64],
-	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
+	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, alternate: %Alternate, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
 	grid: %Loopback, pages: %StateProbe
 }
 
@@ -214,17 +215,47 @@ define private i1 @node.fetch(&ref %Driver ~net) {
 
 ; A hint can prompt a fetch but never changes accepted history.
 define private void @node.hint(&ref %Driver ~net, %Bytes %hash, %Bytes %peer) {
-	; Bound this first driver to a single active reverse walk.
-	&if ~net/walk/active { &ret }
+	; Only the first outstanding request can retain a second source.
+	&if ~net/walk/active {
+		; Ignore hint churn after accepting a page or consuming the alternate.
+		&if icmp ne i64 ~net/alternate/original, 0 {
+			%source = @slice.from<&const i8>(&addr(~net/peer[0]), 32)
+			%generation = @network.session.generation(~net/grid/session, %peer)
+			%offered = @alternate.offer(~net/alternate, %source, %hash, %peer, %generation)
+		}
+		&ret
+	}
 	; Skip identities already present in accepted history.
 	&if @trail.begin(~net/walk, ~net/grid/chain, %hash) {
 		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~net/peer[0]), ptr %peer/data, i64 32, i1 false)
 		~net/attempts = 0
 		~net/retryAt = 0
 		; Retire an unavailable destination without waiting for a response.
-		&if !@node.fetch(~net) { ~net/walk = zeroinitializer }
+		&if !@node.fetch(~net) {
+			~net/walk = zeroinitializer
+		; Copy the deadline from the already queued request, never from a hint.
+		} &else {
+			%original = @network.session.generation(~net/grid/session, %peer)
+			%expires = @network.session.block.deadline(~net/grid/session, %peer)
+			@alternate.start(~net/alternate, ~net/walk, %original, %expires)
+		}
 	}
 	&ret
+}
+
+; A completed or failed retry consumes the only saved candidate. Never
+; disturb another transfer already occupying that candidate's request slot.
+define private i1 @node.alternate(&ref %Driver ~net, i64 %now, %Bytes %source) {
+	; An empty window also covers failed continuations and a spent retry.
+	&if icmp eq i64 ~net/alternate/generation, 0 {
+		~net/alternate = zeroinitializer
+		&ret false
+	}
+	%candidate = @slice.from<&const i8>(&addr(~net/alternate/peer[0]), 32)
+	%generation = @network.session.generation(~net/grid/session, %candidate)
+	%original = @network.session.generation(~net/grid/session, %source)
+	&try @alternate.take(~net/alternate, ~net/walk, ~net/grid/chain, %now, %original, %generation, ~net/peer)
+	&ret @node.fetch(~net)
 }
 
 ; Match the original request and bound the incoming page.
@@ -428,6 +459,8 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 			}
 			&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject)
 		}
+		; Any complete response ends the alternate window, even on validation failure.
+		~net/alternate = zeroinitializer
 		; Failed pages cannot become a trusted parent.
 		&if !@node.page(~net, %e) {
 			~net/walk = zeroinitializer
@@ -636,7 +669,7 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 		; A failed token operation stops the owner before the next dispatch.
 		&if !@node.delivery(~net, %event) { &ret(none) }
 	}
-	; A valid prefix needs another page. An unanswered initial hint does not.
+	; A valid prefix needs another page. Only an empty walk can change sources.
 	&if and i1 ~net/walk/active, &(xor i1 ~net/walk/ready, true) {
 		%source = @slice.from<&const i8>(&addr(~net/peer[0]), 32)
 		; The transport must retire the previous stream before a new fetch.
@@ -653,7 +686,8 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 						&if !@stall.note(~net, 4, %source, %target) { &ret(none) }
 					}
 				}
-				~net/walk = zeroinitializer
+				; Preserve the same target while issuing at most one fresh initial query.
+				&if !@node.alternate(~net, %now, %source) { ~net/walk = zeroinitializer }
 			; Retry at most three times for this exact parent on this peer.
 			} &else &if icmp uge i64 %now, ~net/retryAt {
 				~net/attempts = add i64 ~net/attempts, 1
