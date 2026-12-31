@@ -1,0 +1,94 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-trie:node> { %Identity, %Node }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-network:range> { %StateQuery }
+&import <rx-network:proof> { @ce129.verify }
+&import <rx-network:serve> { @ce129.serve }
+
+; The full answer uses three nodes, two empty values and both frame lengths.
+&test "CE 129 produces a pinned page and continues at the next key" {
+	~entries: [2 x %Entry] = zeroinitializer
+	~entries[1]/key[0] = 128
+	%rows = @slice.from<&const %Entry>(&addr(~entries[0]), 2)
+	~indices: [2 x i64]
+	%order = @slice.from(&addr(~indices[0]), 2)
+	~root: %Identity
+	&try @trie.root(%rows, %order, ~root)
+	~q: %StateQuery = zeroinitializer
+	~q/hash[31] = 1
+	~q/hi[0] = 128
+	~q/maximum = 264
+	~view: %View
+	&try @view.open(~q/hash, ~root, %rows, %order, ~view)
+	~nodes: [3 x %Node]
+	~buf: [64 x i8]
+	%proof = @slice.from(&addr(~nodes[0]), 3)
+	%body = @slice.from(&addr(~buf[0]), 64)
+	~out: [2 x %Entry]
+	%space = @slice.from(&addr(~out[0]), 2)
+	%all = &try(success) @ce129.serve(~q, ~view, %proof, %body)
+	&try icmp eq i64 %all/count, 2
+	&try icmp eq i64 %all/proof/len, 192
+	&try icmp eq i64 %all/pairs/len, 64
+	&try(success) @ce129.verify(~q, ~view/hash, ~root, %all/proof, %all/pairs, %space)
+	~q/maximum = 263
+	%first = &try(success) @ce129.serve(~q, ~view, %proof, %body)
+	&try icmp eq i64 %first/count, 1
+	&try icmp eq i64 %first/proof/len, 128
+	&try(success) @ce129.verify(~q, ~view/hash, ~root, %first/proof, %first/pairs, %space)
+	&try icmp eq i8 ~out[0]/key[0], 0
+	; Start at the successor of the last returned key.
+	~q/lo[30] = 1
+	~q/maximum = 0
+	%last = &try(success) @ce129.serve(~q, ~view, %proof, %body)
+	&try icmp eq i64 %last/count, 1
+	&try icmp eq i64 %last/proof/len, 192
+	&try(success) @ce129.verify(~q, ~view/hash, ~root, %last/proof, %last/pairs, %space)
+	&try icmp eq i8 ~out[0]/key[0], 128
+	&try(none) @ce129.serve(~q, ~view, @slice.from(&addr(~nodes[0]), 2), %body)
+	&try(none) @ce129.serve(~q, ~view, %proof, @slice.from(&addr(~buf[0]), 31))
+	~q/hash[31] = 2
+	&try(none) @ce129.serve(~q, ~view, %proof, %body)
+	~q/hash[31] = 1
+	@view.release(~view)
+	&try(none) @ce129.serve(~q, ~view, %proof, %body)
+}
+
+; Distinguish an empty root, an authenticated gap and a hidden subtree.
+&test "CE 129 refuses gaps that the start path cannot establish" {
+	~q: %StateQuery = zeroinitializer
+	~q/maximum = 8
+	~root: %Identity = zeroinitializer
+	~view: %View
+	&try @view.open(~q/hash, ~root, zeroinitializer, zeroinitializer, ~view)
+	%empty = &try(success) @ce129.serve(~q, ~view, zeroinitializer, zeroinitializer)
+	&try icmp eq i64 %empty/count, 0
+	~q/maximum = 7
+	&try(none) @ce129.serve(~q, ~view, zeroinitializer, zeroinitializer)
+	@view.release(~view)
+	~entries: [2 x %Entry] = zeroinitializer
+	~entries[1]/key[0] = 192
+	%rows = @slice.from<&const %Entry>(&addr(~entries[0]), 2)
+	~indices: [2 x i64]
+	%order = @slice.from(&addr(~indices[0]), 2)
+	&try @trie.root(%rows, %order, ~root)
+	&try @view.open(~q/hash, ~root, %rows, %order, ~view)
+	~nodes: [3 x %Node]
+	%proof = @slice.from(&addr(~nodes[0]), 3)
+	~q/lo[0] = 1
+	~q/hi[0] = 127
+	~q/maximum = 136
+	%gap = &try(success) @ce129.serve(~q, ~view, %proof, zeroinitializer)
+	&try icmp eq i64 %gap/count, 0
+	&try icmp eq i64 %gap/proof/len, 128
+	~q/maximum = 135
+	&try(none) @ce129.serve(~q, ~view, %proof, zeroinitializer)
+	~q/maximum = 1024
+	~q/hi[0] = 128
+	&try(none) @ce129.serve(~q, ~view, %proof, zeroinitializer)
+	@view.release(~view)
+}

@@ -1,0 +1,128 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Produce CE 129 pages from one pinned posterior. No disk format or
+; complete snapshot is visible here. Output and workspace are disjoint.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed, @bytes.write.variable }
+&import <rx-codecs:natural> { @natural.size }
+&import <rx-storage:view> { %View, @view.range, @view.at }
+&import <rx-storage:path> { @view.path }
+&import <rx-trie:node> { %Node, %Key }
+&import <rx-network:range> { %StateQuery, @ce129.fits }
+&import <rx-network:proof> { @ce129.verify }
+
+%StatePage = &struct { proof: %Bytes, pairs: %Bytes, count: i64 }
+
+; Keep the start path intact in the first part of the proof buffer.
+; Append the distinct suffix of the last returned key's path.
+define private ?i64 @suffix(&const %View ~view, &const %Key ~last, %Slice(%Node) %nodes, i64 %start) {
+	~path: [249 x %Node]
+	%len = &try @view.path(~view, ~last, @slice.from(&addr(~path[0]), 249))
+	~common: i64 = 0
+	; Two nonempty paths share at least the root.
+	&while and i1 &(icmp ult i64 ~common, %start), &(icmp ult i64 ~common, %len) {
+		%a = @slice.from<&const i8>(&addr(%nodes/data[~common][0]), 64)
+		%b = @slice.from<&const i8>(&addr(~path[~common][0]), 64)
+		; Both nodes at the divergence are needed.
+		&if !@str.equal(%a, %b) { &break }
+		~common = add i64 ~common, 1
+	}
+	; A changed root cannot be spliced onto this view.
+	&if icmp eq i64 ~common, 0 { &ret(none) }
+	~n = %start
+	; Capacity is a hard limit even on the first pair.
+	&while icmp ult i64 ~common, %len {
+		; Do not expose a partial path on short storage.
+		&if icmp uge i64 ~n, %nodes/len { &ret(none) }
+		%nodes/data[~n] = ~path[~common]
+		~common = add i64 ~common, 1
+		~n = add i64 ~n, 1
+	}
+	&ret ~n
+}
+
+; An empty authenticated trie can use a null node pointer.
+define private %Bytes @wire(%Slice(%Node) %nodes, i64 %count) {
+	; Never project the first node of an empty path.
+	&if icmp eq i64 %count, 0 { &ret zeroinitializer }
+	&ret @slice.from<&const i8>(&addr(%nodes/data[0][0]), &(mul i64 %count, 64))
+}
+
+; Discard both caller buffers on failure. A nonempty page proves only
+; through its final key, even if a later row could not fit local storage.
+define ?%StatePage @ce129.serve(&const %StateQuery ~q, &const %View ~view,
+		%Slice(%Node) %nodes, %Slice(i8) %body) {
+	%span = &try @view.range(~view, ~q/lo, ~q/hi)
+	%header = @slice.from<&const i8>(&addr(~q/hash[0]), 32)
+	; Never answer a request using a different posterior.
+	&if !@str.equal(%header, @slice.from<&const i8>(&addr(~view/hash[0]), 32)) { &ret(none) }
+	%start = &try @view.path(~view, ~q/lo, %nodes)
+	~page: %StatePage = zeroinitializer
+	~page/proof = @wire(%nodes, %start)
+	; The start path alone may leave a nonempty sibling unresolved.
+	&if icmp eq i64 %span/first, %span/past {
+		; Decline ambiguous gaps and oversized empty replies.
+		&if %empty = @ce129.verify(~q, ~view/hash, ~view/root, ~page/proof, zeroinitializer, zeroinitializer) {
+			&ret ~page
+		}
+		&ret(none)
+	}
+	~w = @writer.from(%body)
+	~safe: i64 = 0
+	~size: i64 = 0
+	~i = %span/first
+	; Scan the ordered view once. Use the start proof as a lower bound,
+	; keeping a fallback prefix that fits even the longest second path.
+	&while icmp ult i64 ~i, %span/past {
+		~row = &try @view.at(~view, ~i)
+		; Reject a value too long even for one LE32 frame.
+		&if icmp ugt i64 ~row/value/len, 4294967295 { &break }
+		%field = add i64 &(@natural.size(~row/value/len)), ~row/value/len
+		%next = add i64 ~w/pos, &(add i64 31, %field)
+		%n = add i64 ~page/count, 1
+		; The caller's storage cap always wins.
+		&if icmp ugt i64 %next, %body/len { &break }
+		; Once this lower bound fails no longer prefix can fit.
+		&if !@ce129.fits(~q/maximum, ~page/proof/len, %next, %n) { &break }
+		; Write each key exactly once.
+		&if !@bytes.write.fixed(~w, 31, @slice.from<&const i8>(&addr(~row/key[0]), 31)) { &ret(none) }
+		; A present empty value contributes its zero discriminator.
+		&if !@bytes.write.variable(~w, 4294967295, ~row/value) { &ret(none) }
+		~page/count = %n
+		~i = add i64 ~i, 1
+		%worst = add i64 %start, 248
+		%room = icmp ule i64 %worst, %nodes/len
+		%fits = @ce129.fits(~q/maximum, &(mul i64 %worst, 64), %next, %n)
+		; The first pair always gets a complete proof attempt.
+		&if or i1 &(icmp eq i64 %n, 1), &(and i1 %room, %fits) {
+			~safe = %n
+			~size = %next
+		}
+	}
+	; A local cap cannot turn a matching entry into an absence proof.
+	&if icmp eq i64 ~page/count, 0 { &ret(none) }
+	~length: i64 = add i64 ~w/pos, 0
+	; Try the longest candidate and at most one conservative fallback.
+	; Proof lengths can shrink, so encoded page size need not be monotone.
+	&while true {
+		%past = add i64 %span/first, ~page/count
+		~last = &try @view.at(~view, &(sub i64 %past, 1))
+		; Short node storage can still fit the fallback.
+		&if %count = @suffix(~view, ~last/key, %nodes, %start) {
+			~page/proof = @wire(%nodes, %count)
+			; The exact union, both bodies and both length words must fit.
+			&if @ce129.fits(~q/maximum, ~page/proof/len, ~length, ~page/count) {
+				~page/pairs = @slice.from<&const i8>(%body/data, ~length)
+				&ret ~page
+			}
+		}
+		; The fallback failed as well.
+		&if icmp eq i64 ~page/count, ~safe { &ret(none) }
+		~page/count = ~safe
+		~length = ~size
+	}
+	&ret(none)
+}
