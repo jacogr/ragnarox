@@ -23,6 +23,8 @@
 &import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty }
 &import <rx-guarantee:prepare> { %HistoricalView, %Proposal, %CandidateSpace, %GuaranteeCandidate, @guarantee.prepare }
 
+&import <rx-network:attestation> { @ce134.reply, @ce134.read }
+&import <rx-network:guarantee> { @ce135.check }
 &import <rx-guarantee:attest> { %SignatureBytes, %Attestation, %SignedGuarantee, @guarantee.sign, @guarantee.collect }
 &import <rx-types:digest> { %WorkDigest }
 &import <rx-types:keys> { %Ed25519Key }
@@ -230,6 +232,31 @@ define private i1 @fixture.offline(ptr %ctx, i64 %index, %Bytes %message, &ref %
 	%space = @slice.from(&addr(~dst[0]), 700)
 	~digests: [1 x %WorkDigest]
 	%slots = @slice.from(&addr(~digests[0]), 1)
+	; Independently reconstruct the remote duty and use the registered key.
+	~remote = ~candidate
+	~remote/duty/validator = 5
+	~response: [96 x i8]
+	%buffer = @slice.from(&addr(~response[0]), 96)
+	%peerKey = ~keys[5]/ed/bytes
+	&try(none) @ce134.reply(~head, ~candidate, %peerKey, ~votes[0], %buffer)
+	&try(none) @ce134.reply(~head, ~remote, %peerKey, ~votes[0], &(@slice.from(&addr(~response[0]), 95)))
+	~body = &try @ce134.reply(~head, ~remote, %peerKey, ~votes[0], %buffer)
+	; Match both components against the independent report digest and public fixture signature.
+	&try icmp eq i64 ~body/len, 96
+	&try @str.equal(&(&try @slice.sub(~body, 0, 32)), %digest)
+	&try @str.equal(&(&try @slice.sub(~body, 32, 64)), ~votes[0]/credential/signature/bytes)
+	&try(none) @ce134.read(~head, ~remote, %peerKey, ~body)
+	&try(none) @ce134.read(~head, ~candidate, ~keys[2]/ed/bytes, ~body)
+	~body/len = 95
+	&try(none) @ce134.read(~head, ~candidate, %peerKey, ~body)
+	~body/len = 96
+	~response[0] = xor i8 ~response[0], 1
+	&try(none) @ce134.read(~head, ~candidate, %peerKey, ~body)
+	~response[0] = xor i8 ~response[0], 1
+	~response[95] = xor i8 ~response[95], 1
+	&try(none) @ce134.read(~head, ~candidate, %peerKey, ~body)
+	~response[95] = xor i8 ~response[95], 1
+	~votes[0] = &try @ce134.read(~head, ~candidate, %peerKey, ~body)
 	%two = @slice.from<&const %Attestation>(&addr(~votes[0]), 2)
 	%three = @slice.from<&const %Attestation>(&addr(~votes[0]), 3)
 	; Short destination and insufficient credentials never publish a guarantee.
@@ -245,10 +272,33 @@ define private i1 @fixture.offline(ptr %ctx, i64 %index, %Bytes %message, &ref %
 	~result/reporters = @slice.from(&addr(~signers[0]), 3)
 	~scratch: [512 x i8]
 	%buf = @slice.from(&addr(~scratch[0]), 512)
+	; The guaranteed report carries no outer count or framing bytes.
+	&try icmp eq i64 ~signed/wire/len, 568
+	&try @str.equal(&(&try @slice.sub(~signed/wire, 0, 431)), ~candidate/made/wire)
+	&try @str.equal(&(&try @slice.sub(~signed/wire, 431, 7)), &s"\05\00\00\00\02\01\00")
+	&try @str.equal(&(&try @slice.sub(~signed/wire, 438, 64)), ~votes[1]/credential/signature/bytes)
+	&try @str.equal(&(&try @slice.sub(~signed/wire, 502, 2)), &s"\05\00")
+	&try @str.equal(&(&try @slice.sub(~signed/wire, 504, 64)), ~votes[0]/credential/signature/bytes)
+	; CE 135 admits an eligible third publisher without trusting the transport as a signature.
+	~otherDigest: %WorkDigest
+	%otherSlots = @slice.from(&addr(~otherDigest), 1)
+	%owner = ~keys[1]/ed/bytes
+	%third = ~keys[2]/ed/bytes
+	&try(success) @ce135.check(~head, %owner, ~signed/wire, %otherSlots, %buf)
+	&try(success) @ce135.check(~head, %third, ~signed/wire, %otherSlots, %buf)
+	&try(none) @ce135.check(~head, ~keys[3]/ed/bytes, ~signed/wire, %otherSlots, %buf)
+	&try(none) @ce135.check(~head, %owner, ~signed/wire, %otherSlots, zeroinitializer)
+	%extra = add i64 ~signed/wire/len, 1
+	&try(none) @ce135.check(~head, %owner, &(@slice.from<&const i8>(&addr(~dst[0]), %extra)), %otherSlots, %buf)
+	%tail = sub i64 ~signed/wire/len, 1
+	~dst[%tail] = xor i8 ~dst[%tail], 1
+	&try(none) @ce135.check(~head, %owner, ~signed/wire, %otherSlots, %buf)
+	~dst[%tail] = xor i8 ~dst[%tail], 1
 	%itemsIn = @slice.from(&addr(~signed/item), 1)
 	%pair = &try @reports.apply(~head/config, ~head/epoch, ~head/offenders, ~head/context, ~head/context/prior, %itemsIn, %buf, ~result)
 	&try icmp eq i64 %pair/reporters/len, 2
 	~signed = &try @guarantee.collect(~head, ~candidate, %three, %space, %slots)
+	&try(success) @ce135.check(~head, %owner, ~signed/wire, %otherSlots, %buf)
 	%all = &try @reports.apply(~head/config, ~head/epoch, ~head/offenders, ~head/context, ~head/context/prior, %itemsIn, %buf, ~result)
 	&try icmp eq i64 %all/reporters/len, 3
 	&try %all/assignments/data[1]/present

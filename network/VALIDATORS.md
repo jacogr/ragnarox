@@ -344,3 +344,31 @@ The runner also calls the receiving handler directly with altered
 fields, duplicate bodies, wrong stream kinds and truncated packets.
 Repeat after the competing branch and durable reopen, comparing
 the exact individual packets.
+
+## CE 134 replies and CE 135 guarantees
+
+Use the [pinned sharing and distribution rules](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L406-L486).
+For CE 134, keep each locally prepared candidate immutable until
+the response has been processed. The responder passes its own
+checked attestation and registered Ed25519 key to `@ce134.reply`.
+The requester supplies the authenticated responder key and its
+own candidate to `@ce134.read`. These operations verify the
+signing rotation, filtered assignment, original validator position
+and signature over the local report digest. The response is exactly
+the 32-byte report hash and 64-byte signature. Both the candidate
+and body must outlive the returned attestation.
+
+The GP signature covers `jam_guarantee` and the report digest.
+The remote packet carries no independent assertion of parent,
+slot or position. The local head and candidate provide that
+context. Collect two or three distinct verified attestations with
+`@guarantee.collect`.
+
+For CE 135, pass one encoded GP guarantee to `@ce135.check` at
+publication and on receipt. Use the publisher key in both directions.
+A third eligible guarantor may distribute a pair signed by the
+other two. Supply digest slots for the work items and disjoint
+report encoding scratch. Retain the input and digest slots with the
+returned guarantee. The caller schedules publication, chooses
+recipients across rotations, waits for additional signatures and
+rechecks the complete extrinsic during import.
