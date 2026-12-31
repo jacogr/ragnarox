@@ -1,0 +1,89 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper beefy.tex and recent_history.tex. Decode an accepted block's
+; posterior independently of the GRANDPA electorate and signing policy.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.empty }
+&import <lib:writer> { @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:header> { @header.read }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-types:staterecord> { %StateEntry, @state.lookup }
+&import <rx-types:statehistory> { %RecentBlock, @state.history.read }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-merkle:mmr> { %Peak, @mmr.superpeak }
+&import <rx-storage:record> { %MapSpace, @record.root }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.target }
+
+%BeefySpace = &struct {
+	map: %MapSpace, blocks: %Slice(%RecentBlock), peaks: %Slice(%Peak), validators: %Slice(%ValidatorKey)
+}
+%BeefyPosterior = &struct {
+	target: %ChainTarget, validators: %Slice(&const %ValidatorKey), message: [41 x i8]
+}
+
+; The caller supplies an accepted index. Only the finalized segment consumer
+; can authorize signing. Keep the chain, posterior bytes and validators live.
+define i1 @beefy.posterior(&const %Chain ~chain, i64 %index,
+		%Slice(&const %StateEntry) %state, %BeefySpace %space, &ref %BeefyPosterior ~result) {
+	&try icmp ne i64 %index, 0
+	&try icmp ule i64 ~chain/count, ~chain/entries/len
+	%target = &try(success) @chain.target(~chain, %index)
+	~digest: [32 x i8]
+	%bytes = @slice.from<&const i8>(&addr(~digest[0]), 32)
+	&try @record.root(%state, %space/map, ~digest)
+	&try @str.equal(%target/root, %bytes)
+	@blake2b.256(%target/header, ~digest)
+	&try @str.equal(%target/hash, %bytes)
+	~r = @reader.from(%target/header)
+	%header = &try(success) @header.read(~r, ~chain/config)
+	&try @reader.empty(~r)
+	&try icmp eq i32 %header/unsigned/slot/value, ~chain/entries/data[%index]/slot
+
+	; The newest record still has the placeholder corrected by its child.
+	~key: %StateKey
+	@state.key.component(3, ~key)
+	%recent = &try(success) @state.lookup(%state, ~key)
+	~r = @reader.from(%recent)
+	%history = &try(success) @state.history.read(~r, ~chain/config, %space/blocks, %space/peaks)
+	&try @reader.empty(~r)
+	&try icmp ne i64 %history/blocks/len, 0
+	%last = sub i64 %history/blocks/len, 1
+	%block = %history/blocks/data[%last]
+	&try @str.equal(%block/header/bytes, %target/hash)
+	&try icmp eq i32 %block/slot/value, %header/unsigned/slot/value
+	~digest = zeroinitializer
+	&try @str.equal(%block/state/bytes, %bytes)
+
+	; An append leaves at least one occupied height. A zero digest counts.
+	~occupied: i1 = false
+	~i: i64 = 0
+	; Trailing absent heights have no effect on the reconstructed belt.
+	&while icmp ult i64 ~i, %history/peaks/len {
+		~occupied = or i1 ~occupied, %history/peaks/data[~i]/present
+		~i = add i64 ~i, 1
+	}
+	&try ~occupied
+	%belt = @slice.from<&const %Peak>(%history/peaks/data, %history/peaks/len)
+	&try @mmr.superpeak(%belt, ~digest)
+	&try @str.equal(%block/superpeak/bytes, %bytes)
+
+	; The active BLS keys may change without any Ed25519 handoff.
+	@state.key.component(8, ~key)
+	%active = &try(success) @state.lookup(%state, ~key)
+	~r = @reader.from(%active)
+	%validators = &try(success) @state.validators.read(~r, ~chain/config, %space/validators)
+	&try @reader.empty(~r)
+	~out: %BeefyPosterior
+	~out/target = %target
+	~out/validators = @slice.from<&const %ValidatorKey>(%validators/data, %validators/len)
+	~w = @writer.from(@slice.from(&addr(~out/message[0]), 41))
+	&try @bytes.write.fixed(~w, 9, &s"jam_beefy")
+	&try @bytes.write.fixed(~w, 32, %bytes)
+	~result = ~out
+	&ret true
+}
