@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Compare public Tiny node checkpoints offline, after the owner has stopped."""
+
+import argparse
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+
+from packing import tree
+from payload import natural
+from restart_votes import audit, digest, preserve, require, sealed
+
+GENESIS = bytes.fromhex("a3911afe863a4743796d1c1cb162b49d3bc56a2c88bcab0304320588b84bedea")
+PROFILE = struct.pack("<IIIQQQQI", 2, 12, 3, 50000000, 1000000000, 10000000, 20000000, 32)
+
+
+def read_stopped(directory):
+    """Exclude the native owner before opening any database descriptor."""
+    lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # Do not let an audit hold a shared SQLite lock against a running writer.
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = directory / "node.sqlite"
+        require(db.is_file() and not db.is_symlink(), "missing regular archive")
+        # Never interpret a hot journal or skip uncheckpointed WAL contents.
+        for suffix in ("-journal", "-wal", "-shm"):
+            require(not os.path.lexists(str(db) + suffix), "archive needs owner recovery")
+        uri = db.absolute().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity")
+            rows = dict(conn.execute("SELECT k,v FROM main.rx"))
+            require(all(isinstance(k, bytes) and isinstance(v, bytes) for k, v in rows.items()), "row types")
+            return rows
+    # Close the SQLite connection before releasing directory ownership.
+    finally:
+        os.close(lock)
+
+
+def decode(raw, header, target, root, anchor):
+    """Rebuild a complete ordered RXB1 map independently of the node reader."""
+    body = sealed(raw)
+    require(body[:76] == b"RXB1" + PROFILE[:8] + target + root, "block identity")
+    pos = 76
+
+    def take(n):
+        """Refuse truncated spans without padding or allocating declared sizes."""
+        nonlocal pos
+        require(n <= len(body) - pos, "truncated block")
+        pos += n
+        return body[pos-n:pos]
+
+    def field():
+        """Require minimal Appendix C lengths before reading a value."""
+        first = take(1)[0]
+        width = 8 - (255 - first).bit_length()
+        suffix = take(width)
+        n = ((first & (127 >> width)) << (8 * width)) | int.from_bytes(suffix, "little")
+        require(natural(n) == bytes([first]) + suffix, "length encoding")
+        return take(n)
+
+    wire, sealer, facts = field(), field(), field()
+    require(wire.startswith(header) and (wire == header) == anchor, "wire header")
+    require((not sealer and not facts) if anchor else len(sealer) in (32, 33) and len(facts) % 32 == 0,
+            "transition facts")
+    count = int.from_bytes(take(8), "little")
+    state, previous = {}, b""
+    # Preserve exact key order, empty values and every long value.
+    for _ in range(count):
+        key = take(31)
+        require(key > previous, "state order")
+        state[key] = field()
+        previous = key
+    require(pos == len(body) and tree(state)[0] == root, "posterior commitment")
+    return state
+
+
+def descends(history, child, ancestor):
+    """Follow strictly older parents from a validated insertion sequence."""
+    # The genesis entry terminates every checked path.
+    while child != ancestor:
+        child = history[child]["parent"]
+        # The requested ancestor may be on another fork.
+        if child is None:
+            return False
+    return True
+
+
+def inspect(rows, level="3", require_votes=False):
+    """Verify all accepted versions and produce a portable commitment summary."""
+    catalog = sealed(rows[b"M"])
+    require(len(catalog) == 173 and catalog[:52] == b"RXM1" + PROFILE, "Tiny catalog")
+    count, revision, observed = struct.unpack_from("<QQQ", catalog, 52)
+    require(0 < count <= len(rows) and count + observed <= revision and catalog[172] < 2, "counters")
+    require(catalog[76:108] == GENESIS, "trusted genesis")
+    best, final = catalog[108:140].hex(), catalog[140:172].hex()
+    clock = sealed(rows[b"T"])
+    require(len(clock) == 8, "custody clock")
+    history, headers = {}, {}
+    # Recompute every retained commitment, including nonselected siblings.
+    for i in range(count):
+        key = b"I" + struct.pack("<Q", i)
+        entry = sealed(rows[key])
+        require(len(entry) == 41 and entry[:9] == key, "acceptance index")
+        target = entry[9:]
+        require(target.hex() not in history, "duplicate block")
+        link = sealed(rows[b"H" + target])
+        root, header = link[:32], link[64:]
+        require(len(header) >= 297 and digest(header) == target, "signed header")
+        raw = rows[b"B" + target]
+        require(link[32:64] == raw[-32:], "record checksum binding")
+        state = decode(raw, header, target, root, i == 0)
+        slot = int.from_bytes(header[96:100], "little")
+        parent = header[:32].hex()
+        # The public Tiny anchor authenticates the initial validator roster.
+        if i == 0:
+            require(target == GENESIS and header[32:64] == root and slot == 0, "anchor")
+            prefix = b"RXN1"
+            positions = [j for j in range(6) if digest(prefix + bytes([j]) + raw) == rows[b"RXN1"]]
+            require(len(positions) == 1, "node identity")
+            position = positions[0]
+            roster = state[bytes([8]) + bytes(30)]
+            require(len(roster) == 2017 and roster[0] == 6, "Tiny roster")
+            parent = None
+        # A child must bind its actual parent, never just a matching state root.
+        else:
+            require(parent in history and history[parent]["slot"] < slot, "parent order")
+            require(history[parent]["root"] == header[32:64].hex(), "prior commitment")
+        history[target.hex()] = dict(slot=slot, parent=parent, root=root.hex(), record=raw[-32:].hex())
+        headers[target] = header + root
+    require(best in history and final in history and descends(history, best, final), "head ancestry")
+    # Reject orphaned or extra immutable records even when all referenced rows exist.
+    for tag, size in ((b"I", 9), (b"B", 33), (b"H", 33)):
+        require(sum(len(k) == size and k.startswith(tag) for k in rows) == count, "archive coverage")
+    safety = audit(rows, headers, GENESIS, position, roster, revision, final, level, require_votes)
+    return dict(position=position, revision=revision, observed=observed, clock=int.from_bytes(clock, "little"),
+                best=best, finalized=final, history=history, safety=safety)
+
+
+def compare(old, new):
+    """Keep immutable records, previous finality and irreversible signing outcomes."""
+    require(old["position"] == new["position"], "different node")
+    # A best-head reorganization is legitimate, reverting finality is not.
+    for name in ("revision", "observed", "clock"):
+        require(old[name] <= new[name], "regressed " + name)
+    prior = list(old["history"].items())
+    require(list(new["history"].items())[:len(prior)] == prior, "old commitment or order changed")
+    require(descends(new["history"], new["finalized"], old["finalized"]), "reverted finality")
+    preserve(old["safety"], new["safety"])
+
+
+def missing(nodes):
+    """Report local completed votes absent from each peer's received ballot index."""
+    complete = {}
+    # G keys contain the signer, set, round and phase.
+    for node in nodes:
+        # Only completed prevotes and precommits belong in the peer manifest.
+        for address, (_, signature) in node["safety"]["votes"].items():
+            key = bytes.fromhex(address)
+            phase = key[49]
+            # Pending reservations and primary proposals are never gossiped as ballots.
+            if signature and phase in (1, 2):
+                slot = node["position"] + 6 * (phase - 1)
+                name = b"L" + key[33:49] + struct.pack("<HB", slot, 0)
+                complete[name.hex()] = [int.from_bytes(key[41:49], "little"), phase, node["position"]]
+    result = {}
+    # Preserve the receiving position even when its received set is empty.
+    for node in nodes:
+        absent = complete.keys() - node["safety"]["ballots"].keys()
+        # Omit peers with complete coverage.
+        if absent:
+            result[node["position"]] = sorted(complete[k] for k in absent)
+    return result
+
+
+def agreement(nodes):
+    """Check all six public identities at their common hard-finalized target."""
+    require(sorted(n["position"] for n in nodes) == list(range(6)), "six distinct positions required")
+    require(len({n["finalized"] for n in nodes}) == 1, "different finality")
+    first = nodes[0]
+    target = first["finalized"]
+    roots, signatures = {}, {}
+    total = 0
+    # Compare overlapping signed histories without requiring equal best heads.
+    for node in nodes:
+        total += node["safety"]["checked"]
+        # A given signed block must have one posterior on every machine.
+        for key, block in node["history"].items():
+            require(roots.setdefault(key, block) == block, "different signed record")
+        # Count independent sightings but reject two responses to the same vote.
+        for key, value in node["safety"]["signed"].items():
+            require(signatures.setdefault(key, value) == value, "cross-node signing conflict")
+    return dict(finalized=target, root=roots[target]["root"], slot=roots[target]["slot"],
+                best_slots=[n["history"][n["best"]]["slot"] for n in nodes],
+                checked_signatures=total, unique_votes=len(signatures), missing=missing(nodes))
+
+
+def summary(snapshot):
+    """Expose counts and commitments without printing raw archive records."""
+    return dict(position=snapshot["position"], revision=snapshot["revision"],
+                versions=len(snapshot["history"]), best=snapshot["best"],
+                finalized=snapshot["finalized"], votes=len(snapshot["safety"]["votes"]))
+
+
+# Never poll live nodes. The caller supplies one stopped directory or a full panel.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--save", type=Path)
+    parser.add_argument("--before", type=Path)
+    parser.add_argument("--require-votes", action="store_true")
+    parser.add_argument("--panel", action="store_true")
+    parser.add_argument("--level", choices=("0", "3"), default="3")
+    args = parser.parse_args()
+    paths = [args.directory / str(i) for i in range(6)] if args.panel else [args.directory]
+    snapshots = [inspect(read_stopped(p), args.level, args.require_votes) for p in paths]
+    # Require panel directories to correspond to the node position, even on first capture.
+    if args.panel:
+        require([n["position"] for n in snapshots] == list(range(6)), "misplaced public identity")
+    result = agreement(snapshots) if args.panel else summary(snapshots[0])
+    # Compare only after independently validating every later archive.
+    if args.before:
+        prior = json.loads(args.before.read_text())
+        # Preserve the ordinal binding even if an operator swaps two directories.
+        for old, new in zip(prior, snapshots, strict=True):
+            compare(old, new)
+    # Keep the original checkpoint immutable for later comparisons.
+    if args.save:
+        with args.save.open("x") as out:
+            json.dump(snapshots, out)
+    print(json.dumps(result))
