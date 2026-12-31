@@ -1,0 +1,152 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Versioned storage proposal (#550)
+
+SQLite and [RXB1](README.md) remain the working reference. This proposal
+defines observable behavior before choosing a file format. Native modules
+use xllc, upstream `lib:*` and project `rx-*` imports.
+
+## Read and write contracts
+
+- **trie-db** opens a posterior view by chain, profile and signed block
+  hash, checking the expected posterior root. The header itself commits to
+  the parent state. Siblings may share a root and still have different
+  ancestry. An unavailable version, a mismatched root and an I/O failure
+  must be distinguishable from a successful empty scan.
+- Pin one immutable version until explicit release. Seek the first
+  unsigned lexicographic 31-byte key at or above the lower bound. Iterate
+  through the inclusive upper bound without incrementing it. Reject inverted
+  bounds. A point read distinguishes present empty bytes from absence.
+  Borrowed entries and proof material expire on release. No cursor may
+  follow a new head during a scan.
+- For CE 129 (#547), expose paths on that same version for arbitrary keys,
+  including a missing start and the last key actually returned. Preserve
+  the terminal divergent leaf or empty subtree. The protocol layer selects
+  the response prefix, handles byte limits and the single-pair exception,
+  and defines wire proofs. Under the local empty-response policy, supply
+  only the start path. Require proof the whole interval is empty. A missing
+  start alone cannot exclude a hidden intersecting sibling. Decline if
+  incomplete or over budget.
+- Prepare sorted unique puts and deletions against an explicit parent.
+  Reject conflicting edits, validate the resulting commitment and preserve
+  parent and sibling views on failure. The [v0.8.1 trie](../trie/README.md)
+  is the oracle for every node and root. Keep full child identities available
+  when building paths because branch encoding masks a bit of the left child.
+- **block-db** appends exact signed bytes and transition facts. Index by
+  signed hash, parent and slot with multiple children per parent and
+  multiple hashes per slot. Canonical selection is versioned separately.
+  Index rebuilds use committed extents only.
+- **Light storage** opens under a distinct database identity, bound to
+  chain, profile, mode and schema. Retain trusted headers and verified
+  witnesses by root. Return present, proven absent or unknown. Eviction
+  can turn a known answer into unknown. Reject incompatible opens before
+  writing. Share checked I/O and recovery primitives where contracts agree.
+  Defer a general KV API until multiple consumers need it.
+
+## Publication and recovery
+
+One writer checks the expected generation under exclusive ownership.
+Stage immutable state, block extents, indexes, selected heads, hard finality,
+evidence and signing journal changes under one generation. A reservation
+must be durable before invoking a signer, and a verified completed signature must be
+durable before release. Either operation can publish a journal-only update
+referencing unchanged roots. Recheck conflicts on every retry.
+
+1. Write and validate all dependencies. Handle short writes. Flush data
+   and metadata to stable storage, including new directory entries.
+2. Publish one checksummed commit record binding the generation, prior
+   generation, identity and all referenced extents and roots. Preserve
+   previous data until publication is durable. Require a hard synchronization
+   barrier for the record and any namespace changes before visibility or
+   acknowledgement. Refuse durable mode where the host cannot provide it.
+3. On uncertain publication, fence writers and signing until reopen.
+   Recovery must distinguish an unpublished tail from damage to committed
+   data. Ignore only demonstrably unpublished bytes. Validate all committed
+   references before serving. Fail closed on ambiguity, corruption or missing
+   safety history. Rolling back an acknowledged signing decision is unsafe.
+   Checksums alone cannot detect malicious replacement or whole-store rollback.
+
+| Crash point | Required result after reopen |
+| --- | --- |
+| Before publication, including dependency sync | Prior generation, discard only proven staging data |
+| Commit write or barrier in flight | Entire prior or new generation if unambiguous, otherwise fence |
+| After durable commit, before acknowledgement | New generation, retry by checking durable intent |
+| After reservation, before verified completion | Keep reservation, prohibit conflicting signatures |
+| After completion, before release | Recover the verified signature for the same intent |
+| During reclamation | Preserve all reachable data and acknowledged safety history |
+
+Readers pin generations. The writer owns dirty pages privately. Cache only
+validated immutable pages keyed by store and immutable allocation identity.
+Charge pinned pages to a bounded budget and report exhaustion. Reclaim an
+extent only after a durable retirement decision and after all readers and
+retained versions referencing it have gone away, including across processes.
+
+## Retention and migration
+
+For a recent block window of W slots ending at finalized slot F, retain
+slots greater than F minus W and all newer forks, saturating at genesis
+when W exceeds F. Derive W for seven days from the profile slot duration.
+Archive mode retains every accepted block. State history has its own policy.
+Protect active heads, replay anchors, unresolved forks, finality dependencies,
+validator obligations, audit and dispute evidence regardless of age.
+Keep permanent safety records independently. Custody shards follow their
+own deadlines and holds. Reclamation follows the union of live references.
+
+Import a consistent SQLite snapshot into a fresh destination offline.
+Verify identity, block hashes, ancestry, roots, heads, finality, journals,
+evidence and obligations against the source after reopen. Abort on missing
+dependencies. Keep the source intact. Require separate cutover review and
+exclusive signing ownership. A stale source cannot resume signing after
+the destination advances without reconciling all safety records.
+
+## Experiments before layout selection
+
+The [merklization article](https://paragraph.com/@sovlabs/nearly-optimal-state-merklization)
+and [NOMT specification](https://github.com/thrumdev/nomt/blob/master/docs/nomt_specification.md)
+suggest grouping several binary levels by prefix and caching upper levels.
+Compare sparse and dense groups with separate large values against the
+same ordered changes on SQLite. Measure occupancy and path reads on long
+shared prefixes before choosing group depth. Follow the
+[storage notes](https://github.com/jacogr/ragnarok/blob/master/docs/design/state-storage.md)
+on separating commitments, physical layout and retained versions.
+
+Run Tiny and representative Full workloads at -O0 and -O3 outside PR checks.
+Include empty and missing values, 32/33-byte boundaries, many tiny edits,
+large values, random reads, range proofs and sibling forks. Compare full
+rebuilds and incremental roots at each step. Report CPU, peak memory, disk
+growth, physical bytes written per logical change and cold/warm latency
+distributions including sync. Inject crashes around every write and barrier,
+short writes, disk exhaustion, damaged records and failed sync. Reopen real
+files and check the whole generation, including signing safety. Exercise
+migration interruption, replay and pruning with pinned readers.
+
+## Tiny payload baseline
+
+Run the offline measurement from the repository root with a local
+[pinned vector checkout](https://github.com/jam-conformance/jam-test-vectors/tree/3044cc34256adc5fad4699935d04c24a41e7e5cd)
+containing all eight Tiny trace families.
+
+```sh
+python3 -B verification/storage/payload.py build/vectors
+```
+
+The script authenticates JSON and binary manifests, checks genesis and
+pre/post continuity, separates the signed block from both raw states and
+reapplies each map difference. It trusts pinned roots without executing
+blocks. Excluding genesis, the 1,000 steps yield 10,679 puts and 888 deletes.
+
+| Payload | Bytes |
+| --- | ---: |
+| Full posterior maps | 891,334,044 |
+| Changes | 10,075,235 |
+| Signed blocks | 6,809,939 |
+
+Both map estimates include the 32-byte posterior root and a natural entry
+count. Each entry has a 31-byte key, natural value length and value bytes.
+Changes include only new or replaced entries followed by a natural deletion
+count and deleted keys. These logical sizes exclude physical record framing,
+indexes, trie nodes, journal traffic, compaction and synchronization costs.
+Measure actual writes separately before drawing conclusions about disk use.

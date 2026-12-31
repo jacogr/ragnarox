@@ -5,6 +5,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Local storage
 
+See the [versioned storage proposal and Tiny payload baseline](DESIGN.md)
+for the planned experiments alongside SQLite.
+
 [Record encoding](record.xlls) is a local format. It takes the original
 accepted block and the full posterior state resulting from the signed
 transition. Only a trusted genesis may supply a bare signed header with
