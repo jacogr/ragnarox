@@ -148,3 +148,52 @@ XLLC="$PWD/build/xllc" python3 -B verification/network/pair.py \
   "$PWD/build/network/librx_transport.so" \
   "$PWD/verification/network/identities.py"
 ```
+
+## Tiny UP 0 sessions
+
+Allocate a zeroed [NetworkSession](session.xlls) in stable caller storage and
+initialize its embedded [manager](CONNECTIVITY.md) on the standard
+listener. Use a separate owner for local evidence. None of the following
+calls opens a database or retains a view into the node's accepted state.
+
+* Call `@network.session.snapshot` with the accepted chain and one scratch byte
+  per entry before the first step. Refresh it after every durable change
+  affecting finality or leaves. This copies the greeting for future streams.
+* Pump the endpoint once per caller pass. Call `@network.session.step` with the
+  monotonic time in milliseconds, local slot and work budget. Each turn
+  visits one manager operation or one establishment, write or read phase.
+  A nonzero budget alternates between link and stream work across calls.
+  A failed step invalidates the owner. Shut down the endpoint and discard
+  session storage. The slot is reserved for the node schedule.
+* A zero token carries only progress and an absolute wake deadline. For
+  a nonzero token, peer and body borrow the session until its next
+  mutation. Do not retain, modify or pass these views to another thread.
+  Copy anything the node needs before calling `@network.session.ack` with that
+  token. Accept releases a structurally valid hint. Reject retires its
+  stream on the next data turn. Defer retains the exact bytes for
+  redelivery under the same token until timeout or stream loss. Never
+  reenter the scheduler during a decision. A peer hint cannot authorize
+  a state change or replace local finality.
+* Only after signed import, execution and durable commit may the caller
+  use `@network.session.announce` with a known descendant index. The return
+  count covers idle, greeted grid streams that accepted a private copy.
+  Busy neighbours retain their pending bytes. Refresh the snapshot
+  separately so reconnects see all current leaves.
+
+Each peer has one UP 0 stream and at most one candidate. The initiator
+opens the stream. A replacement needs a greater client stream ID on
+the same link. Parent replacement invalidates the old stream and its
+token. The local body limit is 16 KiB, including up to 454 leaf hints
+in a greeting. Pending opens, incomplete greetings, partial messages,
+blocked writes and deferred decisions have five-second limits. A healthy
+idle stream can wait indefinitely. The transport remains caller-driven.
+
+After `make network-transport`, run the independent public fixture.
+
+```sh
+python3 -B verification/network/up.py build/network/librx_transport.so verification/network/identities.py
+```
+
+This checks all 18 directions of the six-validator grid. It uses
+synthetic headers to isolate the stream protocol, including malformed
+input, recovery, deferral, rejection and timeout. It performs no STF.

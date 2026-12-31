@@ -55,10 +55,10 @@ class Node:
     """Keep the live peer table independently of the implementation."""
 
     # Allocate stable storage and release the temporary pin map immediately.
-    def __init__(self, lib, endpoint, key, ports):
+    def __init__(self, lib, endpoint, key, ports, size=0):
         self.lib, self.ep, self.key, self.ports = lib, endpoint, key, ports
         self.links = {}
-        self.owner = (U * ((lib.rx_manager_size()+7)//8))()
+        self.owner = (U * (((size or lib.rx_manager_size())+7)//8))()
         pins = [Pin(view(k), port) for k, port in ports.items() if k != key]
         array = Pin * len(pins)
         # Reject ambiguous identities and endpoints without consuming the owner.

@@ -1,0 +1,61 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Reuse manager verification for public pins, synthetic ordered sets and epoch changes.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:transport> { %Endpoint }
+&import <rx-network:session> { %NetworkSession, %NetworkDecision, @network.session.snapshot, @network.session.announce,
+	@network.session.step, @network.session.ack }
+
+; The node allocates this state once and keeps it at the same address.
+define i64 @rx_session_size() {
+	&ret &sizeof(%NetworkSession)
+}
+
+; The shared fixture passes the owner address to the manager initializer.
+define i1 @rx_embedded(&ref %NetworkSession ~s) {
+	&ret icmp eq ptr &addr(~s), &addr(~s/manager)
+}
+
+; Supply a synthetic finalized anchor and no unfinalized leaves.
+define i1 @rx_snapshot(&ref %NetworkSession ~s) {
+	~entry: %ChainEntry = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entry), 1)
+	~chain/count = 1
+	~mark: i8
+	&ret @network.session.snapshot(~s, ~chain, @slice.from(&addr(~mark), 1))
+}
+
+; The caller controls the header bytes for both valid and malformed cases.
+define i64 @rx_announce(&ref %NetworkSession ~s, &const %Bytes ~header) {
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~entries[1]/header = ~header
+	~entries[1]/slot = 1
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~chain/count = 2
+	; Refuse a header which cannot fit the caller's bounded staging.
+	&if %count = @network.session.announce(~s, ~chain, 1) { &ret %count }
+	&ret i64 -1
+}
+
+; Flatten the borrowed event only until the next session mutation.
+define i1 @rx_next(&ref %NetworkSession ~s, &ref %Endpoint ~ep, i64 %now, i64 %budget,
+		&ref %Bytes ~peer, &ref %Bytes ~body, &ref i64 ~token, &ref i1 ~hello) {
+	%e = &try(success) @network.session.step(~s, ~ep, %now, 1, %budget)
+	~peer = %e/peer
+	~body = %e/body
+	~token = %e/token
+	~hello = %e/hello
+	&ret icmp eq i8 %e/kind, 0
+}
+
+; Pass decisions through the public token check.
+define i1 @rx_ack(&ref %NetworkSession ~s, i64 %token, %NetworkDecision %decision) {
+	&ret @network.session.ack(~s, %token, %decision)
+}
