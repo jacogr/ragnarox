@@ -11,6 +11,7 @@
 &import <rx-types:dispute> { %Verdict }
 &import <rx-types:assurance> { %Assurance }
 &import <rx-types:digest> { %WorkDigest }
+&import <rx-network:shardcolumn> { %ColumnReply }
 &import <rx-network:blocks> { %BlockQuery, @blocks.request, @blocks.query, @blocks.read, @blocks.reply }
 &import <rx-trie:node> { %Node }
 &import <rx-trie:root> { %Entry }
@@ -19,7 +20,7 @@
 &import <rx-network:range> { @ce129.request, @ce129.query }
 &import <rx-network:serve> { @ce129.serve }
 &import <rx-network:streams> { @stream.start }
-&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.width, @network.exchange.stage, @network.exchange.page,
+&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.width, @network.exchange.stage, @network.exchange.page, @network.exchange.column,
 	&NetworkPhase::Idle, &NetworkPhase::Finish, &NetworkPhase::Acknowledge, &NetworkPhase::Opening, &NetworkPhase::Done, &NetworkPhase::Deliver }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny }
@@ -36,7 +37,7 @@
 
 %NetworkDecision = &enum i8 { Accept, Defer, Reject }
 %NetworkEvent = &struct {
-	progress: i1, deadline: i64, token: i64, peer: %Bytes, kind: i8, hello: i1, body: %Bytes, response: i1, request: %Bytes
+	progress: i1, deadline: i64, token: i64, peer: %Bytes, kind: i8, hello: i1, body: %Bytes, response: i1, request: %Bytes, segments: %Bytes, proof: %Bytes
 }
 %NetworkNotice = &struct { bytes: [16384 x i8], size: i64 }
 %NetworkUp = &struct {
@@ -174,7 +175,10 @@ define i1 @network.session.audit(&ref %NetworkSession ~s, %Bytes %peer, i8 %kind
 	&if icmp eq i8 %kind, 145 {
 		&try icmp ne i64 %body/len, 0
 		&try icmp ule i64 %body/len, &(@network.exchange.width(%kind))
-	; Other audit requests currently name only the exact erasure root.
+	; A column is addressed by its erasure root and assigned index.
+	} &else &if icmp eq i8 %kind, 137 {
+		&try icmp eq i64 %body/len, 34
+	; A direct bundle request names only the exact erasure root.
 	} &else {
 		&try icmp eq i8 %kind, 147
 		&try icmp eq i64 %body/len, 32
@@ -197,6 +201,27 @@ define private i1 @network.session.current(&const %NetworkSession ~s, i64 %i, &c
 	&try and i1 %p/policy/local, %p/policy/remote
 	&try icmp ne i64 %p/link/handle, 0
 	&ret icmp eq i64 %p/link/handle, ~s/lanes[%i]/parent
+}
+
+; Release the guarantor's distribution after copying all three messages.
+define i1 @network.session.column(&ref %NetworkSession ~s, i64 %token, %ColumnReply %reply) {
+	&try icmp ne i64 %token, 0
+	~i: i64 = 0
+	; A response must belong to a live, unexpired request on this peer.
+	&while icmp ult i64 ~i, ~s/manager/count {
+		; A different kind cannot consume this token.
+		&if icmp eq i64 ~s/lanes[~i]/serve/token, %token {
+			&try @network.session.current(~s, ~i, ~s/lanes[~i]/serve)
+			&try icmp eq i8 ~s/lanes[~i]/serve/channel/kind, 137
+			&try @network.exchange.column(~s/lanes[~i]/serve, ~s/lanes[~i]/reply,
+				%reply/bundle, %reply/segments, %reply/justification)
+			~s/lanes[~i]/serve/token = 0
+			~s/lanes[~i]/serve/expires = add i64 ~s/manager/now, 5000
+			&ret true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret false
 }
 
 ; Copy a checked bundle before releasing the historical assignment.
@@ -263,7 +288,7 @@ define i1 @network.session.apply(&ref %NetworkSession ~s, i64 %token, &ref %Stat
 			&try icmp eq i64 ~s/lanes[~i]/fetch/revision, ~target/revision
 			&try icmp eq i64 ~s/lanes[~i]/fetch/revision, ~sync/target/revision
 			%request = @slice.from<&const i8>(&addr(~s/lanes[~i]/fetch/request[0]), 98)
-			%proof = @slice.from<&const i8>(&addr(~s/lanes[~i]/fetch/proof[0]), ~s/lanes[~i]/fetch/proofSize)
+			%proof = @slice.from<&const i8>(&addr(~s/lanes[~i]/fetch/extra[0]), ~s/lanes[~i]/fetch/extraSize)
 			%body = @slice.from<&const i8>(&addr(~s/lanes[~i]/page[0]), ~s/lanes[~i]/fetch/size)
 			&try @statesync.page(~sync, ~target, %request, %proof, %body, %rows, %staging)
 			~s/lanes[~i]/fetch/token = 0
@@ -356,6 +381,13 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 			&if icmp eq i8 ~t/channel/kind, 129 {
 				; Reject malformed requests before asking for a snapshot.
 				&if !~t/channel/opener { &try(success) @ce129.query(%body) }
+			; The owner checks the exact geometry and proof against history.
+			} &else &if icmp eq i8 ~t/channel/kind, 137 {
+				; The bundle shard must be present even for zero exported rows.
+				&if ~t/channel/opener {
+					&try icmp ne i64 %body/len, 0
+				; A shard request also carries the two-byte owner position.
+				} &else { &try icmp eq i64 %body/len, 34 }
 			; A successful publication returns only the original request and FIN.
 			} &else &if icmp eq i8 ~t/channel/kind, 145 {
 				&try icmp eq i1 ~t/channel/opener, &(icmp eq i64 %body/len, 0)
@@ -381,6 +413,11 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 		~out/token = ~t/token
 		~out/kind = ~t/channel/kind
 		~out/response = ~t/channel/opener
+		; Expose only complete column replies, including a zero-length segment frame.
+		&if and i1 ~t/channel/opener, &(icmp eq i8 ~t/channel/kind, 137) {
+			~out/segments = @slice.from<&const i8>(&addr(~t/extra[0]), ~t/extraSize)
+			~out/proof = @slice.from<&const i8>(&addr(~t/trace[0]), ~t/traceSize)
+		}
 		~out/request = %request
 		~out/body = %body
 		&ret true
@@ -427,7 +464,7 @@ define private i1 @network.session.decision(&ref %NetworkTransfer ~t, %NetworkDe
 		&ret true
 	}
 	%plain = or i1 &(icmp eq i8 ~t/channel/kind, 128), &(icmp eq i8 ~t/channel/kind, 147)
-	%response = and i1 ~t/channel/opener, %plain
+	%response = and i1 ~t/channel/opener, &(or i1 %plain, &(icmp eq i8 ~t/channel/kind, 137))
 	&try or i1 %response, &(icmp eq i8 %decision, &NetworkDecision::Reject)
 	~t/token = 0
 	~t/phase = &NetworkPhase::Done

@@ -39,6 +39,23 @@ define ?%WorkReport @ce136.report(%Config %cfg, %Bytes %request, %Bytes %wire, %
 	&ret %report
 }
 
+; Resolve the authenticated server against the original guarantee signers.
+define i1 @network.guarantor(%Config %cfg, &const %Assignment ~prior, %Slice(%ValidatorKey) %signers, %Bytes %server) {
+	&try ~prior/present
+	%index = &try(success) @network.validator(%cfg, %signers, %server)
+	%count = ~prior/guarantee/count
+	&try icmp uge i64 %count, 2
+	&try icmp ule i64 %count, 3
+	~i: i64 = 0
+	; Only credentials in the admitted prefix designate actual guarantors.
+	&while icmp ult i64 ~i, %count {
+		; Compare original positions, independent of transport order.
+		&if icmp eq i64 ~prior/guarantee/credentials[~i]/validator, %index { &ret true }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
 ; Use the prior assignment and the signer roster from its admitted guarantee.
 ; Return the canonical report in caller scratch for historical evaluation.
 define ?%Bytes @ce147.source(%Config %cfg, &const %AuditBlock ~block, i64 %core,
@@ -55,29 +72,16 @@ define ?%Bytes @ce147.source(%Config %cfg, &const %AuditBlock ~block, i64 %core,
 	&if !~block/reports/data[%core]/present { &ret(none) }
 	; A report assigned to a different core cannot satisfy this duty.
 	&if icmp ne i64 %core, ~prior/guarantee/report/core/value { &ret(none) }
-	%index = &try @network.validator(%cfg, %signers, %server)
-	%count = ~prior/guarantee/count
-	; Only credentials in the admitted prefix designate actual guarantors.
-	&if icmp ult i64 %count, 2 { &ret(none) }
-	; Stay within the three credential slots in the guarantee.
-	&if icmp ugt i64 %count, 3 { &ret(none) }
-	~i: i64 = 0
-	; Resolve by signer identity even if the current validator set has changed.
-	&while icmp ult i64 ~i, %count {
-		; Compare the entire canonical report before using the erasure root.
-		&if icmp eq i64 ~prior/guarantee/credentials[~i]/validator, %index {
-			~w = @writer.from(%scratch)
-			; Reject a partial encoding before hashing any scratch bytes.
-			&if !@report.stage(~w, %cfg, ~prior/guarantee/report) { &ret(none) }
-			%wire = @slice.from<&const i8>(%scratch/data, ~w/pos)
-			%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
-			; Bind the entire canonical report to the accepted duty digest.
-			&if !@retrieval.matches(%hash, %wire) { &ret(none) }
-			&ret %wire
-		}
-		~i = add i64 ~i, 1
-	}
-	&ret(none)
+	; Reconstruct the entire authenticated report before using the erasure root.
+	&if !@network.guarantor(%cfg, ~prior, %signers, %server) { &ret(none) }
+	~w = @writer.from(%scratch)
+	; Reject a partial encoding before hashing any scratch bytes.
+	&if !@report.stage(~w, %cfg, ~prior/guarantee/report) { &ret(none) }
+	%wire = @slice.from<&const i8>(%scratch/data, ~w/pos)
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+	; The same availability commitment cannot substitute for the full report.
+	&if !@retrieval.matches(%hash, %wire) { &ret(none) }
+	&ret %wire
 }
 
 ; Match the request to a previously authenticated report on both ends.

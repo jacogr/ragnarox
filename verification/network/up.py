@@ -28,8 +28,9 @@ def bridge(path, adapter, level):
     lib.rx_announce.argtypes = [ptr, ptr]
     lib.rx_announce.restype = U
     # Carry every token at full width through the borrowed-event ABI.
-    for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*7),
+    for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*9),
                        ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
+                       ("column", [ptr, U, ptr, ptr, ptr]), ("shard", [ptr, ptr, ptr]),
                        ("publish", [ptr, ptr, ptr]), ("bundle", [ptr, ptr, ptr]), ("answer", [ptr, U, ptr]),
                        ("begin", [ptr, U]), ("state", [ptr, ptr, ptr]), ("serve", [ptr, U]),
                        ("apply", [ptr, U, ptr, U]), ("complete", [ptr]), ("ack", [ptr, U, c.c_uint8])):
@@ -43,17 +44,25 @@ def bridge(path, adapter, level):
 def poll(lib, node, now, budget, common=False):
     peer, body, token, hello = View(), View(), U(), c.c_bool()
     kind, response, request = c.c_uint8(), c.c_bool(), View()
+    segments, proof = View(), View()
     node.ep.ready(PUMP)
     require(lib.rx_next(node.owner, c.byref(node.ep.owner), now, budget, c.byref(peer),
-                        c.byref(body), c.byref(token), c.byref(hello), c.byref(kind), c.byref(response), c.byref(request)), "session step")
+                        c.byref(body), c.byref(token), c.byref(hello), c.byref(kind), c.byref(response), c.byref(request),
+                        c.byref(segments), c.byref(proof)), "session step")
     # Most turns have only transport progress and no message.
     if token.value:
         require(peer.size == 32 and body.size <= 262144, "borrowed span")
         # A requester must receive the same query it sent alongside the checked response.
         if common:
             require(request.size <= {145: 2048, 129: 98}.get(kind.value, 37), "retained request")
-            return (c.string_at(peer.data, peer.size), token.value, kind.value, response.value,
+            event = (c.string_at(peer.data, peer.size), token.value, kind.value, response.value,
                     c.string_at(request.data, request.size), c.string_at(body.data, body.size))
+            # A column needs all three messages, including its empty segment frame.
+            if kind.value == 137 and response.value:
+                require(segments.size <= 31808 and proof.size <= 394, "column extent")
+                return event + (c.string_at(segments.data, segments.size), c.string_at(proof.data, proof.size))
+            require(not segments.size and not proof.size, "unexpected trailing frames")
+            return event
         require(kind.value == 0 and 0 < body.size <= 16384, "expected UP 0")
         return (c.string_at(peer.data, peer.size), token.value, hello.value, c.string_at(body.data, body.size))
 
@@ -253,11 +262,43 @@ def pages(lib, nodes):
     state_pages(lib, a, b, target)
     bundles(lib, a, b, target)
     judgments(lib, a, b, target)
+    columns(lib, a, b, target)
     # Withhold the other endpoint until the new request expires.
     require(lib.rx_fetch(a.owner, target), "retry after malformed page")
     require(not poll(lib, a, 5500, 50, True), "unexpected immediate page")
     require(not poll(lib, a, 10500, 50, True), "late page")
     require(not lib.rx_pending_page(a.owner, target), "fetch timeout")
+
+
+# Send opaque frames on real sockets. Check authenticated custody separately.
+def columns(lib, a, b, target):
+    request = bytes(range(34))
+    require(not lib.rx_shard(a.owner, target, c.byref(view(request[:-1]))), "short shard request")
+    # Include the no-export shape and independent transport limits.
+    for frames in ((bytes(90), b"", b"p"*99), (bytes(262144), b"s"*31808, b"t"*394)):
+        require(lib.rx_shard(a.owner, target, c.byref(view(request))), "column query")
+        deadline = time.monotonic() + 10
+        served = received = False
+        # The server must stage every frame before consumption of its token.
+        while lib.rx_pending_page(a.owner, target):
+            require(time.monotonic() < deadline, "column deadline")
+            incoming = poll(lib, b, 5500, 50, True)
+            # Bind the decision to the expected peer and exact request.
+            if incoming:
+                require(not served and incoming[0] == a.key and incoming[2:] == (137, False, b"", request), "request")
+                token = incoming[1]
+                # Refuse each invalid extent without sending any partial reply.
+                for bad in ((b"", b"", b""), (b"x", bytes(31809), b""), (b"x", b"", bytes(395))):
+                    require(not lib.rx_column(b.owner, token, *(c.byref(view(x)) for x in bad)), "column limit")
+                require(lib.rx_column(b.owner, token, *(c.byref(view(x)) for x in frames)), "column reply")
+                served = True
+            response = poll(lib, a, 5500, 50, True)
+            # All three bodies must remain intact until the caller decides.
+            if response:
+                require(not received and response[0] == b.key and response[2:] == (137, True, request, *frames), "frames")
+                require(lib.rx_ack(a.owner, response[1], ACCEPT), "column release")
+                received = True
+        require(served and received, "column delivery")
 
 
 # Preserve an identical publication across a remote refusal and a successful retry.
@@ -498,7 +539,7 @@ def main():
                 nodes.append(node)
             exercise(lib, nodes)
             pages(lib, nodes)
-            print(level, "UP 0, CE 128, CE 129, CE 145 and CE 147 sessions passed", flush=True)
+            print(level, "UP 0, CE 128, CE 129, CE 137, CE 145 and CE 147 sessions passed", flush=True)
 
 
 # Do not open listeners on import.
