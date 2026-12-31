@@ -12,6 +12,7 @@
 &import <rx-audit:observations> { %AuditReason, @observations.initial,
 	@observations.triggers, @observations.propose, @observations.later }
 
+&import <rx-network:announcement> { %AuditPacket, @rxaa.write, @rxaa.accept }
 &import <rx-audit:status> { %Perspective, %ReadyTranche, @audit.status, @audit.report }
 
 ; The Python caller supplies six validators, two report identities and
@@ -80,13 +81,28 @@ define i1 @rx_evidence(ptr(&const %Bytes) %args) {
 	&try %established/audited
 	&try %established/witnessed
 	~i = 0
+	~wire: [256 x i8]
+	%dst = @slice.from(&addr(~wire[0]), 256)
+	~reasons: [2 x %AuditReason]
+	~indices: [3 x i16]
+	%rs = @slice.from(&addr(~reasons[0]), 2)
+	%ws = @slice.from(&addr(~indices[0]), 3)
+	~packet: %AuditPacket = zeroinitializer
 	; Three signed commitments provide enough no-shows for every 16-bit draw.
 	&while icmp ult i64 ~i, 3 {
 		%proof = &try(success) @slice.sub(%args[2], &(mul i64 ~i, 96), 96)
 		%sig = &try(success) @slice.sub(%args[3], &(mul i64 ~i, 64), 64)
 		; One additional validator changes the previously covered set.
 		&if icmp eq i64 ~i, 1 { &try @observations.initial(~early, 36, ~i, %proof, %sig) }
-		&try @observations.initial(~view, 36, ~i, %proof, %sig)
+		~packet/validator = ~i
+		~packet/initial = %proof
+		~packet/signature = %sig
+		%first = &try(success) @rxaa.write(~view, 36, ~packet, %dst)
+		&try icmp eq i64 %first/len, 202
+		~wire[5] = xor i8 ~wire[5], 1
+		&try !@rxaa.accept(~view, 36, %first, %rs, %ws)
+		~wire[5] = xor i8 ~wire[5], 1
+		&try @rxaa.accept(~view, 36, %first, %rs, %ws)
 		&try @observations.initial(~view, 43, ~i, %proof, %sig)
 		~i = add i64 ~i, 1
 	}
@@ -136,6 +152,23 @@ define i1 @rx_evidence(ptr(&const %Bytes) %args) {
 	~proposed = &try(success) @observations.propose(~view, 44, 3, 1, %both)
 	&try ~proposed/cores/has[0]
 	&try ~proposed/cores/has[1]
+	; Capture the local observation before the delayed positive.
+	~packet = zeroinitializer
+	~packet/validator = 3
+	~packet/tranche = 1
+	~packet/reasons = %both
+	~packet/signature = %args[7]
+	~mixed = &try(success) @rxaa.write(~view, 44, ~packet, %dst)
+	&try icmp eq i64 ~mixed/len, 216
+	~mixed/len = 217
+	~wire[216] = 0
+	&try !@rxaa.accept(~view, 44, ~mixed, %rs, %ws)
+	~mixed/len = 216
+	&try !@rxaa.accept(~view, 44, ~mixed, %rs, zeroinitializer)
+	~wire[50] = 1
+	&try !@rxaa.accept(~view, 44, ~mixed, %rs, %ws)
+	~wire[50] = 2
+	&try icmp eq i64 ~view/announced, 3
 	; A negative-only duty needs its own signed statement.
 	&try !@observations.later(~view, 44, 3, 1, %negative, %args[7])
 	&try @observations.later(~view, 44, 3, 1, %negative, %args[6])
@@ -150,7 +183,7 @@ define i1 @rx_evidence(ptr(&const %Bytes) %args) {
 	&try !%before/committed
 	&try(none) @observations.propose(~view, 44, 3, 1, %both)
 	; The prior signed evidence remains valid for a delayed statement.
-	&try @observations.later(~view, 52, 3, 1, %both, %args[7])
+	&try @rxaa.accept(~view, 52, ~mixed, %rs, %ws)
 	&try @observations.later(~view, 52, 3, 1, %negative, %args[6])
 	; A signed empty statement cannot cancel an already announced duty.
 	&try @observations.later(~view, 52, 3, 1, zeroinitializer, %args[11])

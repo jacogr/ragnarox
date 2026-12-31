@@ -1,0 +1,140 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 145. Forwarding preserves the original signer and evidence.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty, @reader.take }
+&import <lib:writer> { %Writer }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { @report.read }
+&import <rx-audit:block> { %AuditBlock }
+&import <rx-audit:vote> { %Vote, @vote.verify }
+
+%Publication = &struct { epoch: i64, validator: i64, support: %Bytes, hash: %Bytes, signature: %Bytes }
+
+; Support uses the exact suffix of a previously accepted GP guarantee.
+; Reject malformed counts and noncanonical signer order before lookup.
+define private ?%Bytes @support(&ref %Reader ~r, %Bytes %body) {
+	%start = ~r/pos
+	&try @reader.take(~r, 4)
+	%count = &try @fixed.read(~r, 1)
+	; Both legal counts occupy one byte.
+	&if icmp ult i64 %count, 2 { &ret(none) }
+	; No fourth credential fits the guarantee schema.
+	&if icmp ugt i64 %count, 3 { &ret(none) }
+	~last: i64 = 0
+	~i: i64 = 0
+	; Each credential has a fixed index and a complete signature.
+	&while icmp ult i64 ~i, %count {
+		%index = &try @fixed.read(~r, 2)
+		; Zero is legal only for the first signer.
+		&if icmp ult i64 %index, ~last { &ret(none) }
+		~last = add i64 %index, 1
+		&try @reader.take(~r, 64)
+		~i = add i64 ~i, 1
+	}
+	&ret &try @slice.sub(%body, %start, &(sub i64 ~r/pos, %start))
+}
+
+; Select the exact credential suffix from a locally accepted guarantee.
+; Admission of the original block establishes the signatures and rotation.
+define ?%Bytes @ce145.support(%Config %cfg, &const %AuditBlock ~block, i64 %core, %Bytes %accepted) {
+	; Bound the full guarantee before decoding its report.
+	&if icmp ugt i64 %accepted/len, 65739 { &ret(none) }
+	; Require a locally identified availability event.
+	&if icmp uge i64 %core, ~block/reports/len { &ret(none) }
+	; An omitted candidate cannot have a supporting guarantee.
+	&if !~block/reports/data[%core]/present { &ret(none) }
+	~r: %Reader = @reader.from(%accepted)
+	~slots: [16 x %WorkDigest]
+	%report = &try @report.read(~r, %cfg, &(@slice.from(&addr(~slots[0]), 16)))
+	; Match both the core and the complete canonical report digest.
+	&if icmp ne i64 %report/core/value, %core { &ret(none) }
+	~digest: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(%accepted/data, ~r/pos), ~digest)
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+	; A later assignment of the same core cannot supply the evidence.
+	&if !@str.equal(%hash, &(@slice.from<&const i8>(&addr(~digest[0]), 32))) { &ret(none) }
+	%tail = &try @support(~r, %accepted)
+	; A list or another extrinsic cannot be mistaken for one guarantee.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret %tail
+}
+
+; The caller can lower the local batch limit via its slot array. All rows
+; remain untrusted until matched against their own availability history.
+define ?%Slice(%Publication) @ce145.read(%Bytes %body, %Slice(%Publication) %slots) {
+	~r: %Reader = @reader.from(%body)
+	~n: i64 = 0
+	; The enclosing frame delimits the batch without an item count.
+	&while !@reader.empty(~r) {
+		; Bound total work independently of the caller's arena.
+		&if icmp uge i64 ~n, 1023 { &ret(none) }
+		; Refuse a partial batch on capacity exhaustion.
+		&if icmp uge i64 ~n, %slots/len { &ret(none) }
+		~row: %Publication = zeroinitializer
+		~row/epoch = &try @fixed.read(~r, 4)
+		~row/validator = &try @fixed.read(~r, 2)
+		%valid = &try @fixed.read(~r, 1)
+		; There is no unknown or pending discriminator.
+		&if icmp ugt i64 %valid, 1 { &ret(none) }
+		; Only a negative judgment carries the guarantee suffix.
+		&if icmp eq i64 %valid, 0 { ~row/support = &try @support(~r, %body) }
+		~row/hash = &try @reader.take(~r, 32)
+		~row/signature = &try @reader.take(~r, 64)
+		%slots/data[~n] = ~row
+		~n = add i64 ~n, 1
+	}
+	; Require at least one judgment locally.
+	&if icmp eq i64 ~n, 0 { &ret(none) }
+	&ret &try @slice.sub(%slots, 0, ~n)
+}
+
+; Supply the epoch of the prior validator set, plus the exact slot and
+; credential bytes from the accepted guarantee for this candidate.
+define ?%Vote @ce145.verify(&const %AuditBlock ~block, i64 %epoch, i64 %core,
+		%Bytes %expected, %Publication %row) {
+	; Neither the epoch nor the guarantee is signed by the auditor.
+	&if icmp ne i64 %epoch, %row/epoch { &ret(none) }
+	; Select only a report in this block's available set.
+	&if icmp uge i64 %core, ~block/reports/len { &ret(none) }
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%core]/hash[0]), 32)
+	; Check the requested report even if the signature is valid locally.
+	&if !@str.equal(%hash, %row/hash) { &ret(none) }
+	~vote: %Vote
+	~vote/core = %core
+	~vote/validator = %row/validator
+	~vote/signature = %row/signature
+	~vote/valid = icmp eq i64 %row/support/len, 0
+	; Compare every supporting byte, including the slot and order.
+	&if !~vote/valid {
+		; Require the original guarantee associated with this report.
+		&if !@str.equal(%expected, %row/support) { &ret(none) }
+	}
+	; Resolve the original auditor independently of the forwarding peer.
+	&if !@vote.verify(~block, ~vote) { &ret(none) }
+	&ret ~vote
+}
+
+; Append one verified vote. Discard the whole output batch on failure.
+define i1 @ce145.write(&ref %Writer ~w, &const %AuditBlock ~block, i64 %epoch, %Vote %vote, %Bytes %expected) {
+	&try @vote.verify(~block, %vote)
+	&try @fixed.write(~w, 4, %epoch)
+	&try @fixed.write(~w, 2, %vote/validator)
+	&try @fixed.write(~w, 1, &(zext i1 %vote/valid to i64))
+	; Negative judgments carry the full accepted suffix exactly once.
+	&if !%vote/valid {
+		~r: %Reader = @reader.from(%expected)
+		&try(success) @support(~r, %expected)
+		&try @reader.empty(~r)
+		&try @bytes.write.fixed(~w, %expected/len, %expected)
+	}
+	%hash = @slice.from<&const i8>(&addr(~block/reports/data[%vote/core]/hash[0]), 32)
+	&try @bytes.write.fixed(~w, 32, %hash)
+	&ret @bytes.write.fixed(~w, 64, %vote/signature)
+}
