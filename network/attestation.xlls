@@ -1,0 +1,84 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 134 response. Only the hash and signature travel here.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-stf:reportrotation> { @reports.previous, @reports.rotation }
+&import <rx-guarantee:assignment> { %GuaranteeHead }
+&import <rx-guarantee:attest> { %Attestation }
+&import <rx-guarantee:prepare> { %GuaranteeCandidate, @guarantee.recheck }
+&import <rx-network:validator> { @network.validator }
+
+; Both endpoints derive the signer from the authenticated identity in
+; the signing rotation. The candidate must come from local preparation.
+define private ?i64 @ce134.signer(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate,
+		%Bytes %key, %Bytes %signature) {
+	~team = &try @guarantee.recheck(~head, ~candidate)
+	%old = &try @reports.previous(~head/epoch, ~candidate/duty/signed)
+	~cores: [1023 x i16]
+	%set = &try @reports.rotation(~head/config, ~head/epoch, %old, &(@slice.from(&addr(~cores[0]), 1023)))
+	%index = &try @network.validator(~head/config, %set/validators, %key)
+	~i: i64 = 0
+	; An active key alone need not have this duty.
+	&while icmp ult i64 ~i, ~team/count {
+		; Compare original indices after removing offenders.
+		&if icmp eq i64 ~team/members[~i]/index, %index {
+			; The preimage includes the jam_guarantee domain.
+			&if !@ed25519.verify(%key, ~candidate/message, %signature) { &ret(none) }
+			&ret %index
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret(none)
+}
+
+; The receiver of a package returns its own checked local attestation.
+define ?%Bytes @ce134.reply(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate,
+		%Bytes %local, %Attestation %item, %Slice(i8) %dst) {
+	%sig = %item/credential/signature/bytes
+	%v = &try @ce134.signer(~head, ~candidate, %local, %sig)
+	; Only send statements released by this local validator.
+	&if icmp ne i64 %v, ~candidate/duty/validator { &ret(none) }
+	; Require the signer's original credential index.
+	&if icmp ne i64 %v, %item/credential/validator { &ret(none) }
+	; Reject an outstanding signature from a different fork.
+	&if !@str.equal(%item/head/bytes, ~candidate/duty/head/bytes) { &ret(none) }
+	; Local signing metadata must refer to the current proposal.
+	&if icmp ne i32 %item/slot/value, ~candidate/duty/signed/value { &ret(none) }
+	; A delayed response may refer to another report on this head.
+	&if !@str.equal(%item/message, ~candidate/message) { &ret(none) }
+	%hash = &try @slice.sub(~candidate/message, 13, 32)
+	~w: %Writer = @writer.from(%dst)
+	; Omit the signing domain on this stream.
+	&if !@bytes.write.fixed(~w, 32, %hash) { &ret(none) }
+	; No other fields follow the signature.
+	&if !@bytes.write.fixed(~w, 64, %sig) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, 96)
+}
+
+; The requester associates the signed report with its own local context.
+; Neither the head nor the signing slot is attested by the sender.
+define ?%Attestation @ce134.read(&const %GuaranteeHead ~head, &const %GuaranteeCandidate ~candidate,
+		%Bytes %peer, %Bytes %body) {
+	; Reject partial signatures and extra bytes.
+	&if icmp ne i64 %body/len, 96 { &ret(none) }
+	%digest = &try @slice.sub(%body, 0, 32)
+	%expected = &try @slice.sub(~candidate/message, 13, 32)
+	; Verify the explicit digest independently of the signature.
+	&if !@str.equal(%digest, %expected) { &ret(none) }
+	%sig = &try @slice.sub(%body, 32, 64)
+	%v = &try @ce134.signer(~head, ~candidate, %peer, %sig)
+	; A looped-back response cannot count as another guarantor.
+	&if icmp eq i64 %v, ~candidate/duty/validator { &ret(none) }
+	~item: %Attestation
+	~item/head = ~candidate/duty/head
+	~item/slot = ~candidate/duty/signed
+	~item/message = ~candidate/message
+	~item/credential/validator = %v
+	~item/credential/signature/bytes = %sig
+	&ret ~item
+}

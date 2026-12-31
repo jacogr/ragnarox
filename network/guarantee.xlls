@@ -1,0 +1,51 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 135 distributes one signed GP guarantee without a list count.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-types:guarantee> { %Guarantee, @guarantee.wire.read }
+&import <rx-guarantee:assignment> { %GuaranteeHead, %GuaranteeDuty, @guarantee.assigned }
+&import <rx-stf:reportrotation> { @reports.previous, @reports.rotation }
+&import <rx-stf:reportcredentials> { @reports.credentials }
+&import <rx-stf:reportcontext> { @reports.context }
+&import <rx-network:validator> { @network.validator }
+
+; Require a current eligible publisher for this signing rotation. A third
+; guarantor may distribute a pair signed by the other two members.
+define private i1 @ce135.publisher(&const %GuaranteeHead ~head, %Bytes %publisher, &const %Guarantee ~g) {
+	%prior = &try(success) @reports.previous(~head/epoch, ~g/slot)
+	~cores: [1023 x i16]
+	%rotation = &try(success) @reports.rotation(~head/config, ~head/epoch, %prior, &(@slice.from(&addr(~cores[0]), 1023)))
+	~duty: %GuaranteeDuty
+	~duty/head = ~head/hash
+	~duty/slot = ~head/epoch/slot
+	~duty/signed = ~g/slot
+	~duty/core = ~g/report/core
+	~duty/validator = &try(success) @network.validator(~head/config, %rotation/validators, %publisher)
+	&try(success) @guarantee.assigned(~head, ~duty)
+	&ret true
+}
+
+; Both endpoints check the original body against a local head. Publication
+; sends the exact verified bytes. Admission borrows the body and digest slots.
+define ?%Guarantee @ce135.check(&const %GuaranteeHead ~head, %Bytes %publisher, %Bytes %body,
+		%Slice(%WorkDigest) %slots, %Slice(i8) %scratch) {
+	; Bound the entire report plus a slot, count and three credentials.
+	&if icmp ugt i64 %body/len, 65739 { &ret(none) }
+	~r: %Reader = @reader.from(%body)
+	~g = &try @guarantee.wire.read(~r, ~head/config, %slots)
+	; The single message cannot carry another guarantee or a trailing suffix.
+	&if !@reader.empty(~r) { &ret(none) }
+	; Network identity and block signatures have independent sources.
+	&if !@ce135.publisher(~head, %publisher, ~g) { &ret(none) }
+	%items = @slice.from(&addr(~g), 1)
+	~keys: [3 x %Ed25519Key]
+	%verified = &try @reports.credentials(~head/config, ~head/epoch, ~head/offenders, %items, %scratch,
+		&(@slice.from(&addr(~keys[0]), 3)))
+	; Use the same present vacancy and context policy as local preparation.
+	&if !@reports.context(~head/config, ~head/epoch/slot, ~head/context, ~head/context/prior, %items) { &ret(none) }
+	&ret ~g
+}
