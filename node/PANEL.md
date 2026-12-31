@@ -240,3 +240,12 @@ prevote and precommit signer calls with the message length. A slot of
 check compares the activation with the signed finality journal, matches
 every local vote reservation to its exact target and rejects repeated
 signing after finality. These records observe application events only.
+
+## Voting clock after catch-up
+
+The driver samples monotonic time again after catch-up. Run
+`python3 -B verification/node/timing.py` with the prepared SQLite object.
+The test supplies a fixed round origin and stops at the public signer
+callback. It checks the tick and direct reservation paths with a stale
+sample and offsets of 0, 399 and 400 ms. Only the last sample can reserve
+a prevote in this incomplete round.

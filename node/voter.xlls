@@ -89,6 +89,13 @@ define void @live.buffers(&ref %Live ~f) {
 	&ret
 }
 
+; A sample preceding the current round cannot supply elapsed voting time.
+define private i64 @vote.elapsed(&const %Live ~f) {
+	; Never turn a stale timestamp into a large unsigned duration.
+	&if icmp ult i64 ~f/stamp, ~f/first { &ret 0 }
+	&ret sub i64 ~f/stamp, ~f/first
+}
+
 ; Supply the complete local observations for the current heads.
 define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
 	~input: %VotingInputs = zeroinitializer
@@ -96,7 +103,7 @@ define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
 	~input/history = @slice.from(&addr(~f/sets[0]), 65)
 	~input/changes = @slice.from(&addr(~f/flags[0]), 65)
 	~input/audits = ~f/snapshot/audits
-	~input/elapsed = sub i64 ~f/stamp, ~f/first
+	~input/elapsed = @vote.elapsed(~f)
 	~input/bound = 200
 	~input/prevote = %prior
 	&ret ~input
@@ -112,7 +119,7 @@ define i1 @live.refresh(&ref %Live ~f) {
 	~f/snapshot/context = %session/context
 	~f/snapshot/state = zeroinitializer
 	~f/snapshot/state/round = %session/round
-	~f/snapshot/state/elapsed = sub i64 ~f/stamp, ~f/first
+	~f/snapshot/state/elapsed = @vote.elapsed(~f)
 	~f/snapshot/state/bound = 200
 	~f/snapshot/state/current = &try(success) @session.view(~f/chain, ~f/db, %session, %session/round, ~f/journal/session)
 	; Recalculate the previous estimate even after process restart.
@@ -136,6 +143,8 @@ define i1 @vote.admit(&ref %Live ~f, ptr(&const i8) %input, i64 %length) {
 
 ; The independent signer checks the exact request against its own bytes.
 define i64 @vote.begin(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior, &ref %Bytes ~out) {
+	; Even a completable round needs a current reservation timestamp.
+	&if icmp ult i64 ~f/stamp, ~f/first { &ret 0 }
 	; Avoid snapshot workspace reuse until the prior callback finishes.
 	&if ~f/local/gate/waiting { &ret 0 }
 	; A setup problem is never a successful refusal.
@@ -393,6 +402,8 @@ define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %Evide
 	; The bare genesis has no descendant to finalize.
 	&if icmp eq i64 ~chain/count, 1 { &ret true }
 	&try @vote.send(~f, ~s, %now)
+	; A regressed sample must not set the reservation clock or next deadline.
+	&if icmp ult i64 %now, ~f/first { &ret true }
 	; Keep sending queued evidence between decision ticks.
 	&if icmp ult i64 %now, ~f/tick { &ret true }
 	~f/tick = add i64 %now, 100
