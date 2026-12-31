@@ -15,7 +15,7 @@ always use LLVM `musttail`. Ordinary runs use xllc `-O3` without fusion
 and the locked Rust release profile. On both architectures the automatic
 workflow compares Ragnaröx with PolkaVM across all 22 workloads in the
 process-first, fresh admission and reused windows.
-Use `make bench-pvm PVM_FUSION=1` for an explicit fused run. Native x86-64
+Use `make bench-pvm PVM_FUSION=1` for an explicit fused run. Linux x86-64
 requires CPU and OS support for x86-64-v3. The [launcher](bench_compiler.py)
 passes `-march=x86-64-v3 -mtune=generic` to Clang for the bridge tests and
 objects. Cargo gets `-C target-cpu=x86-64-v3` for the same pass, retaining

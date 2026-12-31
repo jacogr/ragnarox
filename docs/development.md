@@ -12,18 +12,20 @@ Run `make check` from the repository root on Linux (glibc x86-64 or arm64) or ma
 development toolchain with [Clang supported by xllc](https://github.com/jacogr/xllc/blob/master/docs/distribution.md#host-requirements).
 Set `LLVM_BIN` to the directory containing Clang if needed.
 
-Native x86-64 builds require a CPU and operating system supporting
+Linux x86-64 builds require a CPU and operating system supporting
 **x86-64-v3**. The project selects `-march=x86-64-v3 -mtune=generic`
 through xllc. Darwin ARM64 uses compiler defaults.
 
 Native **Linux ARM64 requires Armv8.2-A plus SHA3 and SHA-512**.
-The wrapper passes `-march=armv8.2-a+sha3 -mtune=generic` to Clang.
+The [project configuration](../xllc.jsonc) supplies `-march=armv8.2-a+sha3 -mtune=generic` to Clang.
 This enables the Armv8.2-A baseline including CRC, LSE atomics and RDM,
 plus SHA-1, SHA-256, SHA3 and SHA-512. Selection is static. Binaries
 require a compatible execution host even when built elsewhere.
-An explicit target triple (including one in the source) or forwarded
-machine option such as `--clang-arg=-march=armv8-a` suppresses the native
-CPU defaults. Pass the same options to source inspection and builds.
+xllc selects the machine group for each root by its effective target,
+including explicit and source-declared triples. Darwin and WebAssembly
+keep compiler defaults. Explicit machine options replace the entire group.
+Pass the same options to inspection, expansion and compilation. Use
+`--no-config` with explicit imports to omit the project defaults.
 
 The [benchmark target settings](../verification/native_target.py) give
 source-built C shims the same Clang flags. Cargo applies
@@ -43,7 +45,7 @@ compiler without contacting the nightly service, run `make check XLLC=/path/to/x
 Use xllc with target feature guards such as
 `&cfg(feature = "__ARM_FEATURE_SHA512")`, command-line defines and
 `align 16` on typed callbacks and local frames. Use a nightly with project root
-discovery and `--no-config`. Setup checks the PVM
+discovery, `targets` and `--no-config`. Setup checks the PVM
 and Ed25519 bridges so older compilers that reject the SHA-512 feature
 guard fail before the full test run.
 Make, `tools/native-xllc` and direct xllc invocations default to one
@@ -94,8 +96,8 @@ each effective root. A named `-I` replaces that mapping and leaves the other
 roots available. Unnamed directories combine. Both layers must exist.
 Use `--no-config` and supply every required `-I` for an isolated build.
 These [xllc rules](https://github.com/jacogr/xllc/blob/master/docs/inputs.md#project-roots)
-also apply through the wrapper. Direct commands use the compiler's target
-defaults unless you pass machine flags explicitly.
+also apply through the wrapper. Use `inspect --json` to check the effective
+machine arguments and their origin under `settings.machine`.
 
 Ragnaröx modules use the `rx-` prefix. For example, `-I rx-codecs=codecs` makes
 `&import <rx-codecs:fixed> { @fixed.read }` available. The [wire types](../types/README.md)

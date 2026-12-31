@@ -14,7 +14,7 @@ import tempfile
 
 import bench
 from doom_init import LLVM, symbols
-from bench_compiler import FUSION, flags, fusion_enabled
+from bench_compiler import FUSION, flags, fusion_enabled, machine_args
 
 OUT = Path("build/verification/pvm/linked")
 COMPILER = Path("build/xllc")
@@ -60,7 +60,9 @@ def companion(source, scratch, clang_flags=(), *, fusion=None):
     if enabled:
         imports.append(FUSION)
     ir, named = scratch / "bridge.ll", scratch / "named.o"
-    subprocess.run([COMPILER, "expand", bridge, *imports, "-o", ir], check=True)
+    # Select the same feature guards even on a lower ISA sweep pass.
+    machine = machine_args(clang_flags)
+    subprocess.run([COMPILER, "expand", bridge, *imports, *machine, "-o", ir], check=True)
     subprocess.run([LLVM / "clang", "-O3", *clang_flags, "-Wa,-L", "-c", ir, "-o", named], check=True)
     return named
 

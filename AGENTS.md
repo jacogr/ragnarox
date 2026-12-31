@@ -41,8 +41,8 @@ roots there. A named `-I` overrides just that name. For a fully isolated
 root list, pass `--no-config` with explicit imports. Report missing roots
 or inspection gaps with the command and diagnostic.
 
-Use `tools/native-xllc` from the repository root to reproduce Make's
-native CPU flags and optional `PVM_FUSION` setting.
+The project sets Linux CPU defaults for both direct and wrapped commands.
+Use `tools/native-xllc` to reproduce Make's optional `PVM_FUSION` setting.
 
 ```sh
 build/xllc inspect stf/history.xlls --symbol @history.apply

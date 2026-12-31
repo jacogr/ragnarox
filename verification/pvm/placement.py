@@ -21,7 +21,7 @@ import guests
 import lazy_map as maps
 import linked
 from doom_init import LLVM, symbols
-from bench_compiler import flags as target_flags
+from bench_compiler import flags as target_flags, machine_args
 
 ARMS = ("default", "nop", "early", "direct-next")
 ALIGN = {"padded": 1, "align16": 16, "align32": 32}
@@ -174,7 +174,9 @@ def entries(source, builds, out, backend):
         compiler = builds[arm][source]["compiler"]
         args = compiler["xllc"]
         inputs = [a for a in args[2:args.index("--emit=obj")] if a != "-O3"]
-        subprocess.run([args[0], "expand", *inputs, "-o", ir], check=True)
+        # Forward the measured ISA during guard selection as well as assembly.
+        machine = machine_args(backend)
+        subprocess.run([args[0], "expand", *inputs, *machine, "-o", ir], check=True)
         subprocess.run([compiler["clang"][0], "-O3", *backend,
                         "-Wa,-L", "-c", ir, "-o", named], check=True)
         local, code, base, vma, text = inspect_named(dest, source, named, out)

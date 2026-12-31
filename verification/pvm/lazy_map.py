@@ -130,6 +130,9 @@ def check_dispatch_commands(data, previous=None):
             prefix = [tool, "build", str(bench.HERE / f"{src}.xlls"), *imports, *extra,
                       "-O3", *defines, "--emit=obj", "-o"]
             suffix = [*("--clang-arg=" + arg for arg in target), "--verbose"]
+            # Older default-ISA reports predate the explicit project opt-out.
+            if not target and "--no-config" in argv:
+                suffix.insert(0, "--no-config")
             if (len(argv) != len(prefix) + 1 + len(suffix) or argv[:len(prefix)] != prefix
                     or argv[-len(suffix):] != suffix
                     or Path(argv[len(prefix)]).name != f"{arm}-{src}.o"):

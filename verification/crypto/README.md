@@ -70,8 +70,8 @@ scratch space, and writes `summary.md` and `results.json` under
 architecture, toolchains, flags, input digests, counts, arm order,
 elapsed nanoseconds, medians and paired ratios. The benchmark binary
 is opt-in through the oracle manifest's `benchmark` feature and uses
-the same lockfile. The native bridge and C wrapper use O3. On x86-64,
-`tools/native-xllc` and the C wrapper use `-march=x86-64-v3 -mtune=generic`.
+the same lockfile. The native bridge and C wrapper use O3. On Linux x86-64,
+the project configuration and the C wrapper use `-march=x86-64-v3 -mtune=generic`.
 Cargo uses `-C target-cpu=x86-64-v3` for the release runner and its
 dependencies. Linux ARM64 uses the [shared Armv8.2-A and SHA3 target](../../docs/development.md). Darwin ARM64 uses compiler defaults. The installed libcrypto
 retains its own build settings and runtime dispatch. Its version and
