@@ -144,6 +144,9 @@ and compares a bounded change page at that checkpoint. It rechecks the
 first changed key against both complete maps. With `--progress`, the first
 validator must advance finality once before and once while a separate
 connection stops reading. The report records both observed intervals.
+The request count measures complete frames written to the relay pipe.
+Unread stdout alone cannot establish sustained socket backpressure or
+whether the node expired the connection during the observation.
 Use `--previous build/mcp-observation.json` for a later observation,
 writing the new output to a different file. Every participating process
 must then reproduce the exact earlier checkpoint and the same bounded

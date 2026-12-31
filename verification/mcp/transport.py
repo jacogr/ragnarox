@@ -63,7 +63,7 @@ async def fork(binary, directory):
 
 
 def exercise(binary, directory):
-    """Check interleaved clients, pipelining, cancellation and backpressure."""
+    """Check interleaved clients, pipelining, cancellation and unread replies."""
     path = directory / "mcp.sock"
     assert path.stat().st_mode & 0o777 == 0o600
     init = frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},
@@ -83,8 +83,10 @@ def exercise(binary, directory):
         sent = 0
         # Stop writing as soon as the stalled connection applies backpressure.
         while sent < len(flood):
+            # Send only the remaining bytes after a partial write.
             try:
                 sent += stalled.send(flood[sent:])
+            # Leave the unread peer connected while exercising the other client.
             except BlockingIOError:
                 break
         assert sent > 0
@@ -100,13 +102,17 @@ def exercise(binary, directory):
 
 
 async def moved(binary, directory, original):
-    """Observe a local fork choice under pressure, independent of finality."""
+    """Observe a local fork choice with unread stdout, independent of finality."""
     with stalled(binary, directory):
         async with connect(binary, directory) as client:
+            # Reject an early switch before the second reader stopped consuming replies.
+            baseline = await query(client, "heads", {})
+            assert baseline == original and baseline["revision"] == "4"
             # This structural fixture moves only the best pointer at tick 1500.
             while True:
                 heads = await query(client, "heads", {})
-                if heads["revision"] != original["revision"]:
+                # Stop at the first new pin to check the exact transition.
+                if heads["revision"] != baseline["revision"]:
                     break
                 await asyncio.sleep(0.05)
             assert heads["revision"] == "5"
@@ -139,14 +145,17 @@ def verify(source):
         # Verify stale socket recovery after an abrupt stop.
         for restart in (False, True):
             with subprocess.Popen(args, cwd=tmp, env=env) as proc:
+                # Exercise each listener only after a successful connection.
                 try:
                     deadline = time.monotonic() + 3
                     # A stale entry can exist before the new listener is live.
                     while True:
                         assert proc.poll() is None and time.monotonic() < deadline
+                        # Probe readiness without consuming the test session.
                         try:
                             with peer(path):
                                 break
+                        # Retry while the old socket is removed and the new one bound.
                         except (FileNotFoundError, ConnectionRefusedError):
                             time.sleep(0.01)
                     heads = exercise(binary, directory)
@@ -161,25 +170,29 @@ def verify(source):
                         proc.kill()
                         proc.wait(timeout=3)
                         assert path.exists()
+                # Clean up on both timeout and assertion failure.
                 finally:
                     # Reap a failed test process without leaving the listener live.
                     if proc.poll() is None:
                         proc.terminate()
         args[1] = "move"
         with subprocess.Popen(args, cwd=tmp, env=env) as proc:
+            # Observe the branch switch through the reopened service.
             try:
                 # The fresh process must expose the same pathname on reopen.
                 deadline = time.monotonic() + 3
+                # Wait for the move fixture to bind after clean shutdown.
                 while not path.exists():
                     assert proc.poll() is None and time.monotonic() < deadline
                     time.sleep(0.01)
                 asyncio.run(asyncio.wait_for(moved(binary, directory, original), 6))
                 assert proc.wait(timeout=12) == 0
+            # Release the fixture even if the SDK times out.
             finally:
                 # Do not let a failed assertion strand a test process.
                 if proc.poll() is None:
                     proc.terminate()
-        print(source.name, "native SDK, fork, cancellation, backpressure and restart passed")
+        print(source.name, "native SDK, fork, cancellation, unread replies and restart passed")
 
 
 # Compile fixtures independently so the client never needs a toolchain at runtime.

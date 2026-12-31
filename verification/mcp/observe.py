@@ -23,6 +23,7 @@ def stalled(binary, directory):
     command = [binary.resolve(), "mcp", directory.resolve()]
     with subprocess.Popen(command, env={"PATH": ""}, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        # Complete initialization before leaving discovery replies unread.
         try:
             init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                     "params": {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -37,20 +38,23 @@ def stalled(binary, directory):
             fd = proc.stdin.fileno()
             os.set_blocking(fd, False)
             sent = 0
-            # Bound the flood and stop when the unread output blocks the relay.
+            # Bound the burst independently of the size of the input pipe.
             for request_id in range(2, 4098):
                 frame = {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"}
+                # Submit a complete frame without waiting on the relay.
                 try:
                     line = (json.dumps(frame) + "\n").encode()
                     # A short pipe write must not become a malformed next request.
                     if os.write(fd, line) != len(line):
                         break
                     sent += 1
+                # A full input pipe ends the burst without counting another request.
                 except BlockingIOError:
                     break
             assert sent > 0 and select.select([proc.stdout], [], [], 4)[0]
             yield sent
             assert proc.poll() is None
+        # Ensure a failed handshake also releases the subprocess.
         finally:
             # Disconnect the stalled observer without draining queued replies.
             if proc.poll() is None:
@@ -58,7 +62,7 @@ def stalled(binary, directory):
 
 
 async def lineage(client, target, floor):
-    """Follow at most 256 links, stopping at or below the requested slot."""
+    """Inspect at most 256 blocks, stopping at or below the requested slot."""
     identity = target["hash"]
     chain = []
     # Every page has an explicit hash so moving heads cannot redirect the walk.
@@ -68,16 +72,19 @@ async def lineage(client, target, floor):
         # Verify the exact starting identity and all adjacent edges.
         for block in page["blocks"]:
             assert block["hash"] == identity
+            # Reject non-descending edges across page boundaries too.
             if chain:
                 assert block["slot"] < chain[-1]["slot"]
+            # Bind the first complete header to the supplied target.
             else:
                 assert block == target
             chain.append(block)
+            # Return the crossing header so callers can verify its exact identity.
             if block["slot"] <= floor:
                 return chain
             identity = block["parent"]
         assert page["more"], "ancestry ended before the requested checkpoint"
-    raise AssertionError("checkpoint exceeds the 256-link observation budget")
+    raise AssertionError("checkpoint exceeds the 256-block observation budget")
 
 
 async def changes(client, before, after):
@@ -89,6 +96,7 @@ async def changes(client, before, after):
     # Compare one returned change with independently selected exact snapshots.
     if page["changes"]:
         change = page["changes"][0]
+        # Validate each side against its own block, including absent values.
         for name, target in (("before", before), ("after", after)):
             point = await query(client, "state", {"hash": target["hash"], "key": change["key"]})
             assert point["target"] == target and point["evidence"] == "full"
@@ -182,7 +190,7 @@ async def observe(binary, directories, progress=False, sibling=None, previous=No
     if progress:
         timing["control"] = await advance(binary, directories[0])
     with stalled(binary, directories[0]) as queued:
-        # Require the affected node itself to advance with its reader blocked.
+        # Require the same node to advance while stdout goes unread.
         if progress:
             timing["stalled"] = await advance(binary, directories[0])
         current = await asyncio.gather(*(snapshot(binary, d) for d in directories))
