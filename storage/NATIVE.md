@@ -171,3 +171,17 @@ a synthetic immutable intent and replaceable head across reopen, a staged
 successor, a surplus tail, incompatible mode, stale and conflicting anchors,
 truncation and corruption. The synthetic rows do not exercise live signing.
 These tests use real barriers but do not simulate device power loss.
+
+## Publication failure exercise
+
+Run `python3 -B verification/storage/faults.py --level 3` and repeat at
+level 0. Only the scratch verification module redirects three calls in
+expanded IR to test shims. The harness requires an exact match for each
+site. It exercises nine events per replacement transaction, including
+the two initial reopen barriers. Inject an error and an immediate process
+exit at each event. Also test interruption, short progress and stalled
+writes on both log writes and the tip write. Reacquire the lock and check
+the selected head and immutable intent against the prior trusted anchor.
+A worker exit before directory sync leaves the replacement visible on
+the running host. This does not predict which namespace survives power
+loss. Device caches and media error behavior require separate testing.

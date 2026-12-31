@@ -1,0 +1,68 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification-only syscall substitutes. The host redirects three calls in
+; the expanded probe, leaving all normal production builds unchanged.
+&include "publication.xlls"
+&import <stdio.h> { @renameat }
+&import <unistd.h> { @write, @fsync, @_exit }
+&import <errno.h> { @errno_location, &EINTR }
+
+%Fault = &struct { at: i64, count: i64, mode: i32 }
+@fault = private global %Fault zeroinitializer
+
+; Count only within the next locked open and publication.
+define void @rx_arm(i64 %at, i32 %mode) {
+	~s: ptr(%Fault) = @fault
+	~s[0]/count = 0
+	~s[0]/at = %at
+	~s[0]/mode = %mode
+	&ret
+}
+
+; Mode 2 exits the worker immediately before the selected operation.
+define private i32 @fault.next() {
+	~s: ptr(%Fault) = @fault
+	~s[0]/count = add i64 ~s[0]/count, 1
+	; All unselected operations use real host calls.
+	&if icmp ne i64 ~s[0]/count, ~s[0]/at { &ret 0 }
+	; Skip normal unwinding and descriptor cleanup in the crash probe.
+	&if icmp eq i32 ~s[0]/mode, 2 { call void @_exit(i32 77) }
+	&ret ~s[0]/mode
+}
+
+; Fail, interrupt, shorten or make no progress on exactly one write.
+define i64 @fault.write(i32 %fd, ptr(&const i8) %src, i64 %n) {
+	%mode = @fault.next()
+	; Simulate a permanent write error.
+	&if icmp eq i32 %mode, 1 {
+		%slot = @errno_location()
+		%slot[0] = 5
+		&ret -1
+	}
+	; Interrupted operations must retry without skipping bytes.
+	&if icmp eq i32 %mode, 3 {
+		%slot2 = @errno_location()
+		%slot2[0] = &EINTR
+		&ret -1
+	}
+	; A real short write advances the file offset by one byte.
+	&if icmp eq i32 %mode, 4 { &ret @write(%fd, %src, 1) }
+	; Zero progress must terminate the transaction.
+	&if icmp eq i32 %mode, 5 { &ret 0 }
+	&ret @write(%fd, %src, %n)
+}
+
+; Leave any preceding file changes visible on an injected barrier failure.
+define i32 @fault.sync(i32 %fd) {
+	; The next real reopen will repeat the synchronization barriers.
+	&if icmp ne i32 &(@fault.next()), 0 { &ret -1 }
+	&ret @fsync(%fd)
+}
+
+; Refuse replacement before the namespace change.
+define i32 @fault.rename(i32 %a, ptr(&const i8) %src, i32 %b, ptr(&const i8) %dst) {
+	; A refused rename must leave the prior tip selected.
+	&if icmp ne i32 &(@fault.next()), 0 { &ret -1 }
+	&ret @renameat(%a, %src, %b, %dst)
+}
