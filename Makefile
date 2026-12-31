@@ -17,6 +17,8 @@ check-release: setup
 	for bridge in verification/stf/*.xlls; do \
 		XLLC="$(XLLC)" tools/native-xllc check "$$bridge" || exit 1; \
 	done
+	# Verify the shared native node namespace without linking the transport.
+	XLLC="$(XLLC)" tools/native-xllc check verification/node/combined.xlls
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
 
 # Run the independent interpreter comparison separately from PR checks.
