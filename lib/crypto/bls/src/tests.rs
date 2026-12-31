@@ -216,3 +216,50 @@ fn foreign_calls() {
         assert_eq!(rx_bls_possession(std::ptr::null(), pop), 0);
     }
 }
+
+// Exercise only the checked public foreign path with independent vectors.
+#[test]
+fn aggregate_boundary() {
+    use crate::aggregate::{rx_bls_check_group, rx_bls_combine};
+    let msg: [u8; 41] = preimage().try_into().unwrap();
+    let mut keys = Vec::new();
+    let mut shares = Vec::new();
+    // The local adapter groups each proof with its key.
+    for v in [&FIXTURE1, &FIXTURE2] {
+        let row = [&v[..144], &v[256..]].concat();
+        keys.extend_from_slice(&row);
+        shares.extend_from_slice(&row);
+        shares.extend_from_slice(&v[144..256]);
+    }
+    let mut out = [0; 48];
+    // SAFETY: slices supply all readable extents and output is independent.
+    unsafe {
+        assert_eq!(rx_bls_combine(&msg, shares.as_ptr(), 736, &mut out), 1);
+        assert_eq!(out, AGGREGATE);
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 512, &out), 1);
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 256, &out), 0);
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 511, &out), 0);
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 0, &out), 0);
+        let mut bad = out;
+        bad[47] ^= 1;
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 512, &bad), 0);
+        let mut altered = msg;
+        altered[40] ^= 1;
+        assert_eq!(rx_bls_check_group(&altered, keys.as_ptr(), 512, &out), 0);
+        let mut sentinel = [55; 48];
+        // Mutate the last possession proof and then only the last signature proof.
+        for offset in [623, 735] {
+            shares[offset] ^= 1;
+            assert_eq!(rx_bls_combine(&msg, shares.as_ptr(), 736, &mut sentinel), 0);
+            assert_eq!(sentinel, [55; 48]);
+            shares[offset] ^= 1;
+        }
+        keys[511] ^= 1;
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 512, &out), 0);
+        shares.copy_within(..368, 368);
+        assert_eq!(rx_bls_combine(&msg, shares.as_ptr(), 736, &mut sentinel), 0);
+        assert_eq!(sentinel, [55; 48]);
+        keys.copy_within(..256, 256);
+        assert_eq!(rx_bls_check_group(&msg, keys.as_ptr(), 512, &out), 0);
+    }
+}

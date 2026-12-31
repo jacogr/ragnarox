@@ -4,6 +4,8 @@
 //! Public BEEFY verification only. The caller authenticates the posterior,
 //! roster association and any enrollment manifest outside these primitives.
 
+mod aggregate;
+
 use ark_ff::Zero;
 use sha2::Sha256;
 use w3f_bls::{
@@ -37,29 +39,36 @@ fn message(bytes: &[u8]) -> Option<Message> {
     (data.len() == 32).then(|| Message::new(b"jam_beefy", data))
 }
 
+// Return the checked share so aggregate construction uses the very same point.
+fn share(key: &Key, msg: &Message, bytes: &[u8]) -> Option<Individual> {
+    let sig = decode::<Individual>(bytes)?;
+    (!sig.0.is_zero()
+        && Signature::<TinyBLS381>(sig.0).verify(msg, &key.to_bls_public_key())
+        && key.verify(msg, &sig))
+    .then_some(sig)
+}
+
 /// Verify both the basic signature under G2 and the proof under G1.
 /// Individual verification never grants aggregate enrollment.
 pub fn verify(public: &[u8], preimage: &[u8], signature: &[u8]) -> bool {
     // Reject malformed inputs before any pairing.
-    let (Some(key), Some(msg), Some(sig)) = (
-        key(public),
-        message(preimage),
-        decode::<Individual>(signature),
-    ) else {
+    let (Some(key), Some(msg)) = (key(public), message(preimage)) else {
         return false;
     };
-    !sig.0.is_zero()
-        && Signature::<TinyBLS381>(sig.0).verify(&msg, &key.to_bls_public_key())
-        && key.verify(&msg, &sig)
+    share(&key, &msg, signature).is_some()
+}
+
+// Keep the checked key available to the same-message aggregator.
+fn proven_key(public: &[u8], proof: &[u8]) -> Option<Key> {
+    let key = key(public)?;
+    let proof = decode::<Proof>(proof)?;
+    (!proof.0.0.is_zero() && ProofOfPossession::<TinyBLS381, Sha256, Key>::verify(&proof, &key))
+        .then_some(key)
 }
 
 /// Check possession of the supplied double key, independently of local identity.
 pub fn possession(public: &[u8], proof: &[u8]) -> bool {
-    // Reject malformed or incomplete proof material.
-    let (Some(key), Some(proof)) = (key(public), decode::<Proof>(proof)) else {
-        return false;
-    };
-    !proof.0.0.is_zero() && ProofOfPossession::<TinyBLS381, Sha256, Key>::verify(&proof, &key)
+    proven_key(public, proof).is_some()
 }
 
 #[cfg(test)]

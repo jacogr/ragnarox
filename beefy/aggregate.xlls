@@ -1,0 +1,67 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local coverage over an already reverified finalized import. The only
+; protocol message is the exact preimage in the supplied posterior.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-beefy:enrollment> { %Enrollment, @beefy.enroll }
+
+declare i8 @rx_bls_combine(ptr(&const i8), ptr(&const i8), i64, ptr(i8))
+declare i8 @rx_bls_check_group(ptr(&const i8), ptr(&const i8), i64, ptr(&const i8))
+
+%GroupSpace = &struct { proofs: %Slice(%Bytes), rows: %Slice(i8) }
+%GroupContext = &struct { config: %Config, genesis: %Bytes, enrollment: %Enrollment }
+
+; Resolve every signer from the authenticated C(8) and local enrollment.
+; An empty signature list requests detached verification.
+define private i1 @group.rows(%GroupContext %ctx, &const %BeefyPosterior ~block,
+		%Slice(&const i16) %positions, %Slice(&const %Bytes) %signatures,
+		%GroupSpace %space, &ref %Bytes ~rows) {
+	&try icmp ne i64 %positions/len, 0
+	&try icmp ule i64 %positions/len, ~block/validators/len
+	&try @beefy.enroll(%ctx/config, %ctx/genesis, ~block/validators, %ctx/enrollment, %space/proofs)
+	~w = @writer.from(%space/rows)
+	~i: i64 = 0
+	~next: i64 = 0
+	; Canonical position order also excludes duplicate submissions.
+	&while icmp ult i64 ~i, %positions/len {
+		%slot = zext i16 %positions/data[~i] to i64
+		&try icmp uge i64 %slot, ~next
+		&try icmp ult i64 %slot, ~block/validators/len
+		&try @bytes.write.fixed(~w, 144, ~block/validators/data[%slot]/bls/bytes)
+		&try @bytes.write.fixed(~w, 112, %space/proofs/data[%slot])
+		; Only construction supplies the matching individual double signatures.
+		&if icmp ne i64 %signatures/len, 0 {
+			&try @bytes.write.fixed(~w, 112, %signatures/data[~i])
+		}
+		~next = add i64 %slot, 1
+		~i = add i64 ~i, 1
+	}
+	~rows = @slice.from<&const i8>(%space/rows/data, ~w/pos)
+	&ret true
+}
+
+; Emit an aggregate only after checking every participant and share.
+define i1 @beefy.combine(%GroupContext %ctx, &const %BeefyPosterior ~block,
+		%Slice(&const i16) %positions, %Slice(&const %Bytes) %signatures,
+		%GroupSpace %space, &ref [48 x i8] ~out) {
+	&try icmp eq i64 %positions/len, %signatures/len
+	~rows: %Bytes
+	&try @group.rows(%ctx, ~block, %positions, %signatures, %space, ~rows)
+	%ok = @rx_bls_combine(&addr(~block/message[0]), ~rows/data, ~rows/len, &addr(~out[0]))
+	&ret icmp eq i8 %ok, 1
+}
+
+; Success reports coverage of exactly the supplied roster positions.
+define i1 @beefy.group(%GroupContext %ctx, &const %BeefyPosterior ~block,
+		%Slice(&const i16) %positions, %Bytes %aggregate, %GroupSpace %space) {
+	&try icmp eq i64 %aggregate/len, 48
+	~rows: %Bytes
+	&try @group.rows(%ctx, ~block, %positions, zeroinitializer, %space, ~rows)
+	%ok = @rx_bls_check_group(&addr(~block/message[0]), ~rows/data, ~rows/len, %aggregate/data)
+	&ret icmp eq i8 %ok, 1
+}

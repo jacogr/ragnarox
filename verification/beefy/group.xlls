@@ -1,0 +1,51 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-beefy:aggregate> { %GroupContext, %GroupSpace, @beefy.combine, @beefy.group }
+
+; Use independent Python vectors to construct a local posterior view.
+define i1 @rx_group(i1 %combine, i64 %n, i64 %count, i64 %bytes, ptr(&const i16) %indices,
+		ptr(&const %Bytes) %fields, &ref [48 x i8] ~out) {
+	&try icmp ule i64 %n, 1023
+	&try icmp ule i64 %count, 3
+	&try icmp ule i64 %bytes, 1104
+	&try icmp eq i64 %fields[3]/len, 41
+	~keys: [1023 x %ValidatorKey] = zeroinitializer
+	~proofs: [1023 x %Bytes]
+	~buf: [1104 x i8]
+	~space: %GroupSpace
+	~space/proofs = @slice.from(&addr(~proofs[0]), %n)
+	~space/rows = @slice.from(&addr(~buf[0]), %bytes)
+	~ctx: %GroupContext
+	~ctx/config = @config.tiny()
+	; The large fixture uses the last available position.
+	&if icmp ugt i64 %n, 6 { ~ctx/config = @config.full() }
+	~ctx/genesis = %fields[0]
+	~ctx/enrollment/pin = %fields[1]
+	~ctx/enrollment/manifest = %fields[2]
+	~block: %BeefyPosterior = zeroinitializer
+	~i: i64 = 0
+	; Keep the exact prefix visible to the verifier.
+	&while icmp ult i64 ~i, 41 {
+		~block/message[~i] = %fields[3]/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Populate every roster slot regardless of enrollment.
+	&while icmp ult i64 ~i, %n {
+		~keys[~i]/bls/bytes = %fields[&(add i64 ~i, 5)]
+		~i = add i64 ~i, 1
+	}
+	~block/validators = @slice.from<&const %ValidatorKey>(&addr(~keys[0]), %n)
+	%positions = @slice.from<&const i16>(%indices, %count)
+	; Only combination requires individual shares.
+	&if %combine {
+		%shares = @slice.from<&const %Bytes>(&addr(%fields[&(add i64 %n, 5)]), %count)
+		&ret @beefy.combine(~ctx, ~block, %positions, %shares, ~space, ~out)
+	}
+	&ret @beefy.group(~ctx, ~block, %positions, %fields[4], ~space)
+}
