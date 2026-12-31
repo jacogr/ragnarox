@@ -93,3 +93,6 @@ carry the left and right leaf digests in that order.
 tools/native-xllc test tests/work/bundle.xlls -O0
 tools/native-xllc test tests/work/bundle.xlls -O3
 ```
+
+See [assigned shard coordinates](AVAILABILITY.md#assigned-shard-coordinates)
+for proof generation and delivery checks.
