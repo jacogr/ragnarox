@@ -1,0 +1,106 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Experimental transaction chain. The tip duplicates the final log header.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <lib:endian> { @load.le64 }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:catalog> { @catalog.seal }
+&import <rx-trie:node> { %Identity }
+
+%StoreID = &struct { instance: %Identity, genesis: %Identity, profile: %Identity, light: i1 }
+%Tip = &alias [213 x i8]
+
+; Borrow the whole encoded header including the final checksum.
+define %Bytes @tip.bytes(&const %Tip ~tip) {
+	&ret @slice.from<&const i8>(&addr(~tip[0]), 213)
+}
+
+; Interpret only after verification, except for bounding replay.
+define i64 @tip.generation(&const %Tip ~tip) {
+	&ret @load.le64(&addr(~tip[101]))
+}
+
+; End is exclusive and includes all prior records.
+define i64 @tip.end(&const %Tip ~tip) {
+	&ret @load.le64(&addr(~tip[109]))
+}
+
+; Encode from trusted fields so recovery can compare all bytes at once.
+define private i1 @tip.encode(&const %StoreID ~id, i64 %generation, i64 %end,
+		%Bytes %previous, %Bytes %payload, &ref %Tip ~out) {
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~out[0]), 213))
+	&try @bytes.write.fixed(~w, 4, &s"RXT1")
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~id/instance[0]), 32)))
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~id/genesis[0]), 32)))
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~id/profile[0]), 32)))
+	&try @writer.byte(~w, &(zext i1 ~id/light to i8))
+	&try @writer.le64(~w, %generation)
+	&try @writer.le64(~w, %end)
+	&try @bytes.write.fixed(~w, 32, %previous)
+	~digest: %Identity
+	@blake2b.256(%payload, ~digest)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	&try @catalog.seal(~w)
+	&ret icmp eq i64 ~w/pos, 213
+}
+
+; Generation zero has no extent and is unique for the configured identity.
+define i1 @tip.initial(&const %StoreID ~id, &ref %Tip ~out) {
+	~zero: %Identity = zeroinitializer
+	%none = @slice.from<&const i8>(&addr(~zero[0]), 32)
+	&ret @tip.encode(~id, 0, 0, %none, zeroinitializer, ~out)
+}
+
+; Supply a verified parent and disjoint output. Keep offsets representable
+; by signed 64-bit host file operations.
+define i1 @tip.next(&const %StoreID ~id, &const %Tip ~parent, %Bytes %payload, &ref %Tip ~out) {
+	%generation = @tip.generation(~parent)
+	%end = @tip.end(~parent)
+	&try icmp ne i64 %generation, -1
+	&try icmp ne i64 %payload/len, 0
+	&try icmp ule i64 %end, 9223372036854775594
+	%start = add i64 %end, 213
+	&try icmp ule i64 %payload/len, &(sub i64 9223372036854775807, %start)
+	%previous = @slice.from<&const i8>(&addr(~parent[181]), 32)
+	&ret @tip.encode(~id, &(add i64 %generation, 1), &(add i64 %start, %payload/len), %previous, %payload, ~out)
+}
+
+; Rebuild from the external identity and check the exact trusted floor at
+; its generation. Supply the initial tip as floor on an unanchored open.
+; This validates framing only. Decode mutations before serving any reads.
+define i1 @tip.verify(&const %StoreID ~id, &const %Tip ~floor, %Bytes %tip, %Bytes %log, &ref %Tip ~out) {
+	&try icmp eq i64 %tip/len, 213
+	%limit = @load.le64(&addr(%tip/data[109]))
+	&try icmp ule i64 %limit, %log/len
+	%committed = &try(success) @slice.sub(%log, 0, %limit)
+	~current: %Tip
+	&try @tip.initial(~id, ~current)
+	%minimum = @tip.generation(~floor)
+	; Reconstruct every dependency. Bytes after the selected end are staging.
+	&while true {
+		; An older but conflicting prefix must also fence this store.
+		&if icmp eq i64 &(@tip.generation(~current)), %minimum {
+			&try @str.equal(&(@tip.bytes(~current)), &(@tip.bytes(~floor)))
+		}
+		%at = @tip.end(~current)
+		; The selected end must fall on a record boundary.
+		&if icmp eq i64 %at, %limit { &break }
+		%header = &try(success) @slice.sub(%committed, %at, 213)
+		%end = @load.le64(&addr(%header/data[109]))
+		%start = add i64 %at, 213
+		&try icmp ugt i64 %end, %start
+		%payload = &try(success) @slice.sub(%committed, %start, &(sub i64 %end, %start))
+		~next: %Tip
+		&try @tip.next(~id, ~current, %payload, ~next)
+		&try @str.equal(%header, &(@tip.bytes(~next)))
+		~current = ~next
+	}
+	&try icmp uge i64 &(@tip.generation(~current)), %minimum
+	&try @str.equal(%tip, &(@tip.bytes(~current)))
+	~out = ~current
+	&ret true
+}
