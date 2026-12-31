@@ -90,3 +90,30 @@ Run `tools/native-xllc test tests/finality/proof.xlls -O0` and repeat
 at `-O3`. Run `python3 -B verification/finality/proof.py` and
 `python3 -B verification/validator/test_edkeys.py` for independent
 framing, signed threshold cases and public provider checks.
+
+## Constructing a standalone commit
+
+Use `@proof.build` from `rx-finality:build` with the accepted chain,
+proof context, round, target index, retained precommits, phase space,
+proof space and a separate output buffer. This is a precommit-only
+operation. The caller must enforce round progression and the combined
+fault budget across both phases, reverify the returned justification,
+and check current local eligibility before acting on it.
+
+The builder authenticates all inputs, including surplus statements,
+and checks the exact signed header and electorate interval. It rejects
+a phase above its fault budget. It emits every supporting position in
+voter order. A singleton must match the accepted posterior root and
+support the target through ancestry. An alternate root alone contributes
+no support. An equivocator contributes once through its first two
+distinct targets, ordered by header hash then root. Additional statements
+do not replace the retained pair.
+
+Provide the [phase tally workspace](SUPPORT.md) and up to n + f
+disjoint precommit descriptors in proof space. The two message scratch
+slices may share a buffer. Keep the input descriptors, signed data and
+output separate. The result borrows only the output. Discard earlier
+tally indices and weights when reusing their workspace.
+
+Run `python3 -B verification/finality/build.py` for Tiny and Full
+thresholds, independent RXGJ1 byte comparisons and decoder replay.
