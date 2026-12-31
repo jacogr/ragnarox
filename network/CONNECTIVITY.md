@@ -81,3 +81,54 @@ bodies exercise structural parsing and routing. The fixture neither
 validates block signatures nor runs consensus. It uses public identity
 pins, fixed listener mappings and simulated elapsed slots. It does
 not discover peers or run a production connection manager.
+
+## Caller-driven Tiny manager
+
+[manager.xlls](manager.xlls) owns link handles for one standard listener.
+The node owns the zero-initialized `%Manager` and separate `%Endpoint`.
+Bind the endpoint with the standard protocol at index zero and the same
+public identity pins. Keep local evidence on its own endpoint. Neither
+endpoint requires a runtime helper process.
+
+1. Call `@manager.init` once with the local Ed25519 key and a distinct
+   `%PeerPin` key and loopback port per configured remote. It copies at
+   most 18 pins, enough for three disjoint Tiny validator sets.
+2. Call `@manager.start` with the selected durable epoch and ordered
+   previous, active and staging sets. Every remote in these sets needs
+   a pin and matching ::1 metadata. When the public genesis has empty
+   metadata, the node supplies a separate fixture view with the configured
+   listener bytes. Never rewrite a posterior or learn a port from a peer.
+   Calls consume the views synchronously. Key, position or destination
+   errors leave the prior policy intact.
+3. Pump the endpoint once with zero wait per caller pass. Pass monotonic
+   milliseconds and a turn budget to `@manager.step`. Each turn examines
+   one accept, live link or outbound operation. It can start, poll or
+   close one handle and close one displaced link. A call visits at most
+   one round (54 turns) and returns at most one copied change. Reuse
+   the cursor on the next pass. Idle wakeups are capped at 10 ms.
+   Unpublished outbound attempts expire after five seconds. Failed
+   attempts and lost links have a 250 ms local retry delay. A failed
+   step requires endpoint shutdown.
+4. Consume every `%PeerEvent` before advancing. Zero old and new handles
+   mean no change. Discard child state for a displaced old handle.
+   A nonzero handle identifies the current connection for the copied
+   peer key. Equal nonzero handles indicate a changed UP 0 obligation.
+   Use `@manager.disconnect` with the exact key and handle to retire a
+   misbehaving peer and discard its streams. A stale request fails.
+5. Call `@manager.transition` with the new pinned snapshot, accepted
+   chain and epoch block after grace and finalization. Policy changes
+   together and the scheduler reconciles live links on their next turns.
+   Continue to enforce current roles on each message. On process exit
+   shut down the endpoint and discard the manager, including pending work.
+
+Run the independent seven-listener exercise after `make network-transport`.
+
+```sh
+python3 -B verification/network/manager.py build/network/librx_transport.so verification/network/identities.py
+```
+
+The exercise uses public keys and synthetic accepted epochs. It checks
+bounded starts, a deliberately stalled listener, crossed dials, peer
+loss, reconnects, stale handles and a change of validator membership.
+It covers link scheduling only. The node remains responsible for
+validating the state that authorizes each roster.
