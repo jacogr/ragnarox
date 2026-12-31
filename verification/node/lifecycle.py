@@ -49,13 +49,26 @@ def running(command, stop):
                 child.kill()
 
 
+def rejected(command):
+    """Compare every directory entry and file byte across failed recovery."""
+    directory = command[2]
+
+    def contents():
+        """Include SQLite journals and any unexpected sibling files."""
+        return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+    before = contents()
+    once(command, 1)
+    require(contents() == before, ("failed startup changed data", command))
+
+
 def check(binary, configs, path):
     """Compare every initial row and independently damage each archive component."""
     own, other = (configs / f"{i}.rxn" for i in (0, 1))
     db = path / "node.sqlite"
     init = [binary, "init", path, own]
     run = [binary, "run", path, own]
-    once(run, 1)
+    rejected(run)
     require(not db.exists(), "run created database")
     bad = path / "bad.rxn"
     raw = own.read_bytes()
@@ -67,7 +80,7 @@ def check(binary, configs, path):
         require(not db.exists(), "invalid configuration created archive")
     once(init, 0)
     once(init, 1)
-    once(run[:-1] + [other], 1)
+    rejected(run[:-1] + [other])
     # A rejected second writer must leave the live process untouched.
     with running(run, signal.SIGTERM) as owner:
         once(run, 1)
@@ -90,10 +103,17 @@ def check(binary, configs, path):
         with closing(sqlite3.connect(copy)) as conn:
             conn.execute("DELETE FROM rx WHERE k=?", (key,))
             conn.commit()
-        once([binary, "run", damaged, own], 1)
+        rejected([binary, "run", damaged, own])
     copy.write_bytes(b"")
-    once([binary, "run", damaged, own], 1)
+    rejected([binary, "run", damaged, own])
     require(copy.stat().st_size == 0, "truncated database was initialized")
+    # A legitimate SQLite header alone is insufficient to identify an archive.
+    with closing(sqlite3.connect(copy)) as conn:
+        conn.execute("VACUUM")
+    empty = copy.read_bytes()
+    require(empty.startswith(b"SQLite format 3\0"), "missing test header")
+    rejected([binary, "run", damaged, own])
+    require(copy.read_bytes() == empty, "run changed schema-empty database")
     print("genesis, binding, writer exclusion, two stops and six missing rows passed")
 
 
