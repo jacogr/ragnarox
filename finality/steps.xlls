@@ -1,0 +1,211 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; GRANDPA section 3.1. The caller supplies a monotonic elapsed time,
+; authenticated evidence and the completed local signing steps.
+&import <lib:slice> { %Slice }
+&import <rx-chain:history> { %Chain, @chain.target, @chain.find, @chain.ancestor }
+&import <rx-chain:selection> { %ChainAudit, %SelectionSpace, @chain.select }
+&import <rx-finality:round> { %RoundView }
+&import <rx-finality:vote> { %SignedVote, @finality.verify, @voter.valid, @voter.enabled }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:proof> { %ProofContext, @proof.allowed }
+
+%RoundState = &struct {
+	round: i64, previous: %RoundView, current: %RoundView,
+	prevoted: i1, precommitted: i1, elapsed: i64, bound: i64
+}
+
+; Resolve the implicit initial estimate or a re-evaluated previous round.
+define private ?i64 @step.estimate(&const %Chain ~chain, %ProofContext %context, %RoundState %state) {
+	; The first round starts from the change anchor.
+	&if icmp eq i64 %state/round, 1 { &ret %context/base }
+	; Require a completed predecessor even after catch-up.
+	&if !%state/previous/completable { &ret(none) }
+	; Late evidence may invalidate the previous round.
+	&if %state/previous/unsafe { &ret(none) }
+	; The prior GHOST must belong to this set.
+	&if !@proof.allowed(~chain, %context, %state/previous/ghost) { &ret(none) }
+	; The estimate must lie on the same path.
+	&if !@chain.ancestor(~chain, %state/previous/estimate, %state/previous/ghost) { &ret(none) }
+	; A previous estimate cannot predate the change anchor.
+	&if icmp ult i64 %state/previous/estimate, %context/base { &ret(none) }
+	&ret %state/previous/estimate
+}
+
+; Ignore an invalid advisory primary message. A supplied proposal can
+; narrow the branch only inside the previous estimate-to-GHOST interval.
+define private i64 @step.branch(&const %Chain ~chain, %ProofContext %context, %RoundState %state,
+		i64 %estimate, %SignedVote %proposal, %Slice(i8) %scratch) {
+	; There is no previous GHOST for the initial round.
+	&if icmp eq i64 %state/round, 1 { &ret %estimate }
+	; A different round cannot affect this choice.
+	&if icmp ne i64 %proposal/vote/round, %state/round { &ret %estimate }
+	; Only a proposal is advisory.
+	&if icmp ne i8 %proposal/vote/phase, 0 { &ret %estimate }
+	%primary = urem i64 &(sub i64 %state/round, 1), %context/set/keys/len
+	; A disabled primary leaves the default branch unchanged.
+	&if icmp ne i64 %proposal/voter, %primary { &ret %estimate }
+	; Authenticate the exact target before using it as a constraint.
+	&if !@finality.verify(~chain/config, %context/set, %proposal, %scratch) { &ret %estimate }
+	; Resolve by hash and compare the posterior separately.
+	&if %index = @chain.find(~chain, %proposal/vote/target/hash) {
+		; Require strict descent from the prior estimate.
+		&if icmp ule i64 %index, %estimate { &ret %estimate }
+		; The prior GHOST already descends from the estimate.
+		&if !@chain.ancestor(~chain, %index, %state/previous/ghost) { &ret %estimate }
+		; Never constrain a vote to a mismatched posterior.
+		&if %actual = @chain.target(~chain, %index) {
+			; The proposal is now fully authenticated and in scope.
+			&if @finality.same(%actual, %proposal/vote/target) { &ret %index }
+		}
+	}
+	&ret %estimate
+}
+
+; Check every unfinalized ancestor using the strict audit snapshot.
+define private i1 @step.eligible(&const %Chain ~chain, %ProofContext %context, %SelectionSpace %space, i64 %index) {
+	&try @proof.allowed(~chain, %context, %index)
+	&try %space/ranks/data[%index]/viable
+	&try %space/ranks/data[%index]/audited
+	&ret @chain.ancestor(~chain, ~chain/finalized, %index)
+}
+
+; Rank the eligible subtree itself. A global winner may be on another
+; fork or beyond a pending change. Break ticket ties by the latest slot.
+define private ?i64 @step.best(&const %Chain ~chain, %ProofContext %context, %SelectionSpace %space, i64 %base) {
+	; The selected base lies in the current set interval.
+	&if !@proof.allowed(~chain, %context, %base) { &ret(none) }
+	~best: i64 = -1
+	~i: i64 = %base
+	; Reuse the now disposable tie array for one parent-first pass. A
+	; marker of one means this entry can extend the required branch.
+	&while icmp ult i64 ~i, ~chain/count {
+		%node = ~chain/entries/data[~i]
+		~inside: i1 = icmp eq i64 ~i, %base
+		; Only propagate a parent marker written during this pass.
+		&if icmp ugt i64 ~i, %base {
+			; The accepted prefix has strictly decreasing parent links.
+			&if icmp uge i64 %node/parent, %base {
+				~inside = icmp eq i64 %space/ties/data[%node/parent], 1
+			}
+		}
+		%changed = and i1 %context/changes/data[~i], &(icmp ne i64 ~i, %context/base)
+		%extend = and i1 ~inside, &(xor i1 %changed, true)
+		%space/ties/data[~i] = zext i1 %extend to i64
+		%rank = %space/ranks/data[~i]
+		; Strict viability includes finalized descent and every suffix audit.
+		&if and i1 ~inside, &(and i1 %rank/viable, %rank/audited) {
+			; The first eligible target becomes the provisional winner.
+			&if icmp eq i64 ~best, -1 {
+				~best = ~i
+			; Compare inclusive ticket totals before slots.
+			} &else {
+				%old = ~chain/entries/data[~best]
+				%more = icmp ugt i64 %node/tickets, %old/tickets
+				%tie = icmp eq i64 %node/tickets, %old/tickets
+				%later = icmp ugt i32 %node/slot, %old/slot
+				; Replace only for a better score or the local tie rule.
+				&if or i1 %more, &(and i1 %tie, %later) { ~best = ~i }
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	; Never fall back to an ineligible estimate.
+	&if icmp eq i64 ~best, -1 { &ret(none) }
+	&ret ~best
+}
+
+; Compute an unsigned request. A successful decision still needs a durable
+; reservation and a verified response before releasing the signed vote.
+define ?i64 @step.target(&const %Chain ~chain, %ProofContext %context, %RoundState %state, i64 %voter, i8 %phase,
+		%SignedVote %proposal, %Slice(i8) %scratch, %Slice(%ChainAudit) %audits, %SelectionSpace %space) {
+	; Refuse unauthenticated contexts and empty denominators.
+	&if !@voter.valid(~chain/config, %context/set) { &ret(none) }
+	; Require the exact authorized position even for a primary.
+	&if !@voter.enabled(%context/set, %voter) { &ret(none) }
+	; Round zero is reserved.
+	&if icmp eq i64 %state/round, 0 { &ret(none) }
+	; A completed precommit ends local signing for this round.
+	&if %state/precommitted { &ret(none) }
+	; Stop all local actions on combined fault evidence.
+	&if %state/current/unsafe { &ret(none) }
+	; Time units are caller-defined but the communication bound is positive.
+	&if icmp eq i64 %state/bound, 0 { &ret(none) }
+	; Check the active set and the current finalized branch.
+	&if !@proof.allowed(~chain, %context, ~chain/finalized) { &ret(none) }
+	; Only a new electorate may act after finalizing a change.
+	&if icmp ne i64 ~chain/finalized, %context/base {
+		; Require the handoff first.
+		&if %context/changes/data[~chain/finalized] { &ret(none) }
+	}
+	%estimate = &try @step.estimate(~chain, %context, %state)
+	%selection = &try @chain.select(~chain, %audits, true, %space)
+	; Contradictory finalized evidence halts the voter.
+	&if %selection/conflict { &ret(none) }
+	%ticks = udiv i64 %state/elapsed, %state/bound
+	; Precommit only the current GHOST descending from the previous estimate.
+	&if icmp eq i8 %phase, 2 {
+		; A durable local prevote must precede any precommit.
+		&if !%state/prevoted { &ret(none) }
+		; Completion permits an early step.
+		&if !%state/current/completable {
+			; Division avoids overflow for large timer bounds.
+			&if icmp ult i64 %ticks, 4 { &ret(none) }
+		}
+		%ghost = %state/current/ghost
+		; Missing or ineligible GHOSTs block precommit.
+		&if !@step.eligible(~chain, %context, %space, %ghost) { &ret(none) }
+		; Never switch to a competing estimate.
+		&if !@chain.ancestor(~chain, %estimate, %ghost) { &ret(none) }
+		&ret %ghost
+	}
+	; Primary and prevote steps are closed after a completed prevote.
+	&if %state/prevoted { &ret(none) }
+	; The designated primary broadcasts its own previous estimate.
+	&if icmp eq i8 %phase, 0 {
+		%primary = urem i64 &(sub i64 %state/round, 1), %context/set/keys/len
+		; Disabled positions are never replaced.
+		&if icmp ne i64 %primary, %voter { &ret(none) }
+		; Omit the optional proposal for a finalized estimate.
+		&if icmp eq i64 %estimate, ~chain/finalized { &ret(none) }
+		; The estimate must remain an eligible signing target.
+		&if !@step.eligible(~chain, %context, %space, %estimate) { &ret(none) }
+		&ret %estimate
+	}
+	; Only the prevote phase remains.
+	&if icmp ne i8 %phase, 1 { &ret(none) }
+	; A completed round permits an immediate prevote.
+	&if !%state/current/completable {
+		; Wait two communication bounds after entering the round.
+		&if icmp ult i64 %ticks, 2 { &ret(none) }
+	}
+	%base = @step.branch(~chain, %context, %state, %estimate, %proposal, %scratch)
+	%best = &try @step.best(~chain, %context, %space, %base)
+	&ret %best
+}
+
+; Advance one ordinary round only after both local steps and completion.
+; The caller persists the new cursor together with its previous evidence.
+define ?i64 @step.next(%RoundState %state) {
+	; Activation initializes the first round separately.
+	&if icmp eq i64 %state/round, 0 { &ret(none) }
+	; Wrap would reuse signing identities.
+	&if icmp eq i64 %state/round, -1 { &ret(none) }
+	; Halt after late equivocation evidence.
+	&if %state/previous/unsafe { &ret(none) }
+	; Require a safe predecessor after the first round.
+	&if icmp ne i64 %state/round, 1 {
+		; Retain the previous round view across restarts.
+		&if !%state/previous/completable { &ret(none) }
+	}
+	; Both steps require durable completion.
+	&if !%state/prevoted { &ret(none) }
+	; A pending precommit does not establish a completed step.
+	&if !%state/precommitted { &ret(none) }
+	; Do not advance on conflicting round evidence.
+	&if %state/current/unsafe { &ret(none) }
+	; A timer alone can never justify progression.
+	&if !%state/current/completable { &ret(none) }
+	&ret add i64 %state/round, 1
+}

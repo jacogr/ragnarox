@@ -1,0 +1,194 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.target }
+&import <rx-chain:selection> { %ChainRank, %ChainAudit, %SelectionSpace }
+&import <rx-finality:vote> { %SignedVote }
+&import <rx-finality:proof> { %ProofContext }
+&import <rx-finality:steps> { %RoundState, @step.target, @step.next }
+&import <rx-audit:vote> { %Vote }
+
+&test "phase deadlines, changing estimates, audit continuity and pending authority changes" {
+	; The two forks are 0-1-2 and 0-3. Entry 3 wins the ticket tie by slot.
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~entries: [4 x %ChainEntry] = zeroinitializer
+	~chain/entries = @slice.from(&addr(~entries[0]), 4)
+	~chain/count = 4
+	~entries[2]/parent = 1
+	~validators: [6 x %ValidatorKey] = zeroinitializer
+	~reports: [3 x [2 x %Candidate]] = zeroinitializer
+	~audits: [3 x %ChainAudit] = zeroinitializer
+	~ranks: [4 x %ChainRank]
+	~ties: [4 x i64]
+	~bans: [1 x %Bytes]
+	~space: %SelectionSpace
+	~space/ranks = @slice.from(&addr(~ranks[0]), 4)
+	~space/ties = @slice.from(&addr(~ties[0]), 4)
+	~space/bans = @slice.from(&addr(~bans[0]), 1)
+	%logs = @slice.from(&addr(~audits[0]), 3)
+	~i: i64 = 0
+	; Fixture views represent empty availability on accepted blocks.
+	&while icmp ult i64 ~i, 3 {
+		%n = add i64 ~i, 1
+		~entries[%n]/slot = trunc i64 %n to i32
+		~entries[%n]/hash[0] = trunc i64 %n to i8
+		~entries[%n]/tickets = 1
+		~audits[~i]/view/block/slot = ~entries[%n]/slot
+		~audits[~i]/view/block/hash = ~entries[%n]/hash
+		~audits[~i]/view/block/validators = @slice.from(&addr(~validators[0]), 6)
+		~audits[~i]/view/block/reports = @slice.from(&addr(~reports[~i][0]), 2)
+		~audits[~i]/local/header = @slice.from<&const i8>(&addr(~entries[%n]/hash[0]), 32)
+		~audits[~i]/local/now = 30
+		~i = add i64 ~i, 1
+	}
+	~keys: [6 x %Ed25519Key]
+	~keys[0]/bytes = &s"\8A\88\E3\DD\74\09\F1\95\FD\52\DB\2D\3C\BA\5D\72\CA\67\09\BF\1D\94\12\1B\F3\74\88\01\B4\0F\6F\5C"
+	~keys[1]/bytes = &s"\81\39\77\0E\A8\7D\17\5F\56\A3\54\66\C3\4C\7E\CC\CB\8D\8A\91\B4\EE\37\A2\5D\F6\0F\5B\8F\C9\B3\94"
+	~keys[2]/bytes = &s"\ED\49\28\C6\28\D1\C2\C6\EA\E9\03\38\90\59\95\61\29\59\27\3A\5C\63\F9\36\36\C1\46\14\AC\87\37\D1"
+	~keys[3]/bytes = &s"\CA\93\AC\17\05\18\70\71\D6\7B\83\C7\FF\0E\FE\81\08\E8\EC\45\30\57\5D\77\26\87\93\33\DB\DA\BE\7C"
+	~keys[4]/bytes = &s"\6E\7A\1C\DD\29\B0\B7\8F\D1\3A\F4\C5\59\8F\EF\F4\EF\2A\97\16\6E\3C\A6\F2\E4\FB\FC\CD\80\50\5B\F1"
+	~keys[5]/bytes = &s"\8A\87\5F\FF\1E\B3\84\51\57\7A\CD\5A\FE\E4\05\45\65\68\DD\7C\89\E0\90\86\3A\05\57\BC\7A\F4\9F\17"
+	~changes: [4 x i1] = zeroinitializer
+	~scope: %ProofContext = zeroinitializer
+	~scope/set/genesis = @slice.from<&const i8>(&addr(~entries[0]/hash[0]), 32)
+	~scope/set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), 6)
+	~scope/changes = @slice.from<&const i1>(&addr(~changes[0]), 4)
+	~state: %RoundState = zeroinitializer
+	~state/round = 1
+	~state/bound = 5
+	~state/elapsed = 9
+	~proposal: %SignedVote = zeroinitializer
+	~message: [385 x i8]
+	%buf = @slice.from(&addr(~message[0]), 385)
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 1, ~proposal, %buf, %logs, ~space)
+	~state/elapsed = 10
+	%initial = &try @step.target(~chain, ~scope, ~state, 0, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %initial, 3
+	; A previous estimate restricts the voter to its own branch.
+	~state/round = 2
+	~state/previous/completable = true
+	~state/previous/estimate = 1
+	~state/previous/ghost = 2
+	%restricted = &try @step.target(~chain, ~scope, ~state, 0, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %restricted, 2
+	; Only position one is primary in round two.
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 0, ~proposal, %buf, %logs, ~space)
+	%primary = &try @step.target(~chain, ~scope, ~state, 1, 0, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %primary, 1
+	; No vote can extend past a pending change.
+	~changes[1] = true
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 1, ~proposal, %buf, %logs, ~space)
+	~state/previous/ghost = 1
+	%limit = &try @step.target(~chain, ~scope, ~state, 0, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %limit, 1
+	~changes[1] = false
+	; Pending audit at an ancestor excludes the entire suffix.
+	~reports[0][0]/present = true
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 1, ~proposal, %buf, %logs, ~space)
+	~reports[0][0]/present = false
+	~state/elapsed = 20
+	~state/current/ghost = 2
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	~state/prevoted = true
+	~state/elapsed = 19
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	~state/elapsed = 20
+	%commit = &try @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %commit, 2
+	; A competing GHOST can become usable only after the estimate changes.
+	~state/current/ghost = 3
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	~state/previous/estimate = 0
+	~state/elapsed = 0
+	~state/current/completable = true
+	%early = &try @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %early, 3
+	~entries[3]/equivocation = true
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	~entries[3]/equivocation = false
+	~state/current/unsafe = true
+	&try(none) @step.target(~chain, ~scope, ~state, 0, 2, ~proposal, %buf, %logs, ~space)
+	; Public fixture from verification/finality/proof.py, set 19 round 7.
+	; A signed primary proposal for entry 2 overrides the tied sibling.
+	~state/current/unsafe = false
+	~state/prevoted = false
+	~state/round = 7
+	~state/previous/ghost = 2
+	~scope/set/id = 19
+	~genesis: [297 x i8] = zeroinitializer
+	@blake2b.256(@slice.from<&const i8>(&addr(~genesis[0]), 297), ~entries[0]/hash)
+	~header: [297 x i8] = zeroinitializer
+	~parent: %Bytes = &s"\7C\2C\64\6C\F7\95\22\2C\1F\01\DD\AD\CD\2A\FD\16\3F\5D\FC\95\77\A7\F5\B8\E5\1C\E4\03\F6\22\34\1F"
+	~i = 0
+	; Fixture header has a 32-byte parent hash and prior state commitment.
+	&while icmp ult i64 ~i, 32 {
+		~header[~i] = ~parent/data[~i]
+		~header[&(add i64 ~i, 32)] = 2
+		~i = add i64 ~i, 1
+	}
+	~header[96] = 2
+	~entries[2]/header = @slice.from<&const i8>(&addr(~header[0]), 297)
+	~entries[2]/root = &s"\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03\03"
+	@blake2b.256(~entries[2]/header, ~entries[2]/hash)
+	~audits[1]/view/block/hash = ~entries[2]/hash
+	~proposal/vote/target = &try @chain.target(~chain, 2)
+	~proposal/vote/round = 7
+	~proposal/signature = &s"\DC\8F\5B\0A\BB\0A\30\7E\74\05\67\2B\29\98\82\E7\71\5E\D6\9C\A0\81\71\D2\AE\EA\45\E6\02\59\A3\DF\D5\7F\9A\C2\C8\37\C3\72\E2\60\2C\A4\F7\94\81\FD\32\55\F0\11\1A\7C\63\AD\E5\BB\4A\4A\D4\EF\27\03"
+	%advised = &try @step.target(~chain, ~scope, ~state, 2, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %advised, 2
+	; A genuine signature from a different position has no primary privilege.
+	~proposal/voter = 1
+	~proposal/signature = &s"\3B\B3\42\6D\79\BB\42\A2\65\3A\3E\C0\65\60\FF\87\72\AD\30\D7\32\16\8D\38\9A\05\78\FF\67\5A\68\25\5C\34\C5\B6\E1\49\3D\02\8F\8D\FD\0C\B0\0D\75\C0\6E\DD\4E\BB\3D\0E\22\83\4E\3D\52\22\31\73\7D\08"
+	%ignored = &try @step.target(~chain, ~scope, ~state, 2, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %ignored, 3
+	~proposal/voter = 0
+	%invalid = &try @step.target(~chain, ~scope, ~state, 2, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %invalid, 3
+	; Two negatives among six make accumulation on the other fork forbidden.
+	~reports[0][1]/present = true
+	~reports[0][1]/hash[0] = 42
+	~entries[3]/accumulated = @slice.from<&const i8>(&addr(~reports[0][1]/hash[0]), 32)
+	~negative: [2 x %Vote] = zeroinitializer
+	~negative[0]/core = 1
+	~negative[1]/core = 1
+	~negative[1]/validator = 1
+	~audits[0]/view/votes = @slice.from(&addr(~negative[0]), 2)
+	~audits[0]/view/voted = 2
+	%clear = &try @step.target(~chain, ~scope, ~state, 2, 1, ~proposal, %buf, %logs, ~space)
+	&try icmp eq i64 %clear, 0
+	~state/prevoted = true
+	&try(none) @step.target(~chain, ~scope, ~state, 2, 2, ~proposal, %buf, %logs, ~space)
+	~chain/finalized = 3
+	&try(none) @step.target(~chain, ~scope, ~state, 2, 2, ~proposal, %buf, %logs, ~space)
+}
+
+&test "ordinary progression requires two completed steps and retained safe rounds" {
+	~state: %RoundState = zeroinitializer
+	~state/round = 1
+	~state/current/completable = true
+	&try(none) @step.next(~state)
+	~state/prevoted = true
+	&try(none) @step.next(~state)
+	~state/precommitted = true
+	%second = &try @step.next(~state)
+	&try icmp eq i64 %second, 2
+	~state/round = %second
+	&try(none) @step.next(~state)
+	~state/previous = ~state/current
+	~state/current/completable = false
+	&try(none) @step.next(~state)
+	~state/current/completable = true
+	~state/previous/unsafe = true
+	&try(none) @step.next(~state)
+	~state/previous/unsafe = false
+	%third = &try @step.next(~state)
+	&try icmp eq i64 %third, 3
+	~state/round = -1
+	&try(none) @step.next(~state)
+}
