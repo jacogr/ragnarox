@@ -1,0 +1,52 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Recover all retained forks in acceptance order at one catalog revision.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <rx-types:config> { %Config }
+&import <rx-chain:history> { %ChainTarget }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read }
+&import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read, @catalog.payload }
+&import <rx-storage:link> { @link.read }
+
+%HistorySpace = &struct { row: [73 x i8], link: %Slice(i8) }
+%HistoryItem = &struct { target: %ChainTarget, count: i64 }
+
+; A checksum binds each full signed identity to its insertion index.
+define private i1 @history.lookup(%Config %cfg, &const %Store ~s, i64 %revision, i64 %index, &ref %HistorySpace ~space, &ref %HistoryItem ~out) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	&try icmp eq i64 ~m/revision, %revision
+	&try icmp ult i64 %index, ~m/count
+	~key: [9 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 9))
+	&try @writer.byte(~w, 73)
+	&try @writer.le64(~w, %index)
+	%k = @slice.from<&const i8>(&addr(~key[0]), 9)
+	%row = &try(success) @store.read(~s, %k, &(@slice.from<i8>(&addr(~space/row[0]), 73)))
+	&try %row/found
+	%payload = &try(success) @catalog.payload(%row/value)
+	&try icmp eq i64 %payload/len, 41
+	&try @str.equal(%k, &(@slice.from<&const i8>(%payload/data, 9)))
+	%hash = @slice.from<&const i8>(&addr(%payload/data[9]), 32)
+	; Only index zero may identify the trusted anchor.
+	&try icmp eq i1 &(icmp eq i64 %index, 0), &(@str.equal(%hash, ~m/genesis))
+	%link = &try(success) @link.read(%cfg, ~s, %hash, ~space/link)
+	~out/target = %link/target
+	~out/count = ~m/count
+	&ret true
+}
+
+; Start at zero using the revision from heads. Restart on a stale read.
+define ?%HistoryItem @storage.history(%Config %cfg, &const %Store ~s, i64 %revision, i64 %index, &ref %HistorySpace ~space) {
+	; Observe the catalog and its target together.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~out: %HistoryItem
+	%ok = @history.lookup(%cfg, ~s, %revision, %index, ~space, ~out)
+	; Never present corruption or a stale revision as the end of the chain.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}
