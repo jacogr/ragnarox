@@ -154,3 +154,34 @@ Darwin additionally requires F_FULLFSYNC. A host that refuses a barrier
 cannot pass this probe. Check contention across tip replacement, missing
 files, invalid lengths and symlinks before adding a publication path.
 The private directory and its parent must be controlled by the owner.
+
+## Locked publication probe
+
+Run `python3 -B verification/storage/publication.py --level 3` and
+repeat at level 0. Open the stable lock with `@files.acquire_existing`,
+then use `@publication.open` on fresh storage. The exclusive lock stays
+held until the session and adapter are discarded and the files closed.
+Recovery checks the selected prefix and repeats log and directory barriers.
+Each nonempty commit rechecks the selected header before appending, syncs
+the complete log, then syncs and closes a staging tip before replacing
+the tip and syncing its directory.
+
+The host independently encodes every header and operation. It checks
+a synthetic immutable intent and replaceable head across reopen, a staged
+successor, a surplus tail, incompatible mode, stale and conflicting anchors,
+truncation and corruption. The synthetic rows do not exercise live signing.
+These tests use real barriers but do not simulate device power loss.
+
+## Publication failure exercise
+
+Run `python3 -B verification/storage/faults.py --level 3` and repeat at
+level 0. Only the scratch verification module redirects three calls in
+expanded IR to test shims. The harness requires an exact match for each
+site. It exercises nine events per replacement transaction, including
+the two initial reopen barriers. Inject an error and an immediate process
+exit at each event. Also test interruption, short progress and stalled
+writes on both log writes and the tip write. Reacquire the lock and check
+the selected head and immutable intent against the prior trusted anchor.
+A worker exit before directory sync leaves the replacement visible on
+the running host. This does not predict which namespace survives power
+loss. Device caches and media error behavior require separate testing.

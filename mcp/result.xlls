@@ -1,0 +1,180 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Serialize only owned query results. Chain bytes always travel as hex.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:buffer> { %Buffer, @buffer.append, @buffer.view }
+&import <lib:encoding/decimal> { @decimal.u64 }
+&import <lib:encoding/hex> { @hex.byte_lower }
+&import <lib:encoding/json> { %Json, @json.object, @json.end_object, @json.key,
+	@json.field.array, @json.end_array, @json.field.string, @json.field.unsigned,
+	@json.field.boolean, @json.field.null, @json.destroy }
+&import <rx-chain:query> { %QueryPage, %QueryBlock, %QueryStatus, &QueryStatus::Invalid,
+	&QueryStatus::Unknown, &QueryStatus::Busy, &QueryStatus::Stale, &QueryStatus::Ready }
+&import <rx-chain:statequery> { %StatePage, %QueryValue }
+&import <rx-mcp:arguments> { &Tool::Changes, &Tool::State }
+&import <rx-mcp:session> { %Request, @mcp.prefix }
+
+; Bound the largest encoded value by the point query byte limit.
+define private i1 @result.hex(&ref %Json ~j, %Bytes %name, ptr(&const i8) %data, i64 %n) {
+	&try icmp ule i64 %n, 16384
+	~hex: [32768 x i8]
+	~i: i64 = 0
+	; Two lowercase digits represent every octet, including embedded zero.
+	&while icmp ult i64 ~i, %n {
+		@hex.byte_lower(&addr(~hex[&(mul i64 ~i, 2)]), %data[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret @json.field.string(~j, %name, &(@slice.from<&const i8>(&addr(~hex[0]), &(mul i64 %n, 2))))
+}
+
+; Each target carries its own posterior root, distinct from its parent hash.
+define private i1 @result.block(&ref %Json ~j, &const %QueryBlock ~b) {
+	&try @json.object(~j)
+	&try @result.hex(~j, &s"hash", &addr(~b/hash[0]), 32)
+	&try @result.hex(~j, &s"parent", &addr(~b/parent[0]), 32)
+	&try @result.hex(~j, &s"posteriorRoot", &addr(~b/root[0]), 32)
+	&try @json.field.unsigned(~j, &s"slot", &(zext i32 ~b/slot to i64))
+	&ret @json.end_object(~j)
+}
+
+; Carry both heads on every success so a fork answer is reproducible.
+define private i1 @result.chain(&ref %Json ~j, &const %QueryPage ~page) {
+	&try @json.field.string(~j, &s"source", &s"local")
+	&try @result.hex(~j, &s"genesis", &addr(~page/genesis[0]), 32)
+	~digits: [20 x i8]
+	%first = @decimal.u64(~digits, ~page/revision)
+	&try @json.field.string(~j, &s"revision", &(@slice.from<&const i8>(&addr(~digits[%first]), &(sub i64 20, %first))))
+	&try @json.field.boolean(~j, &s"eligible", ~page/eligible)
+	&try @json.key(~j, &s"best")
+	&try @result.block(~j, ~page/best)
+	&try @json.key(~j, &s"finalized")
+	&try @result.block(~j, ~page/finalized)
+	&ret true
+}
+
+; An empty string is a present empty value. JSON null denotes verified absence.
+define private i1 @result.value(&ref %Json ~j, %Bytes %name, &const %StatePage ~page, &const %QueryValue ~v) {
+	; Missing evidence has already failed the entire query.
+	&if !~v/present { &ret @json.field.null(~j, %name) }
+	; Skip pointer formation for an empty suffix at the page boundary.
+	&if icmp eq i64 ~v/size, 0 { &ret @json.field.string(~j, %name, &s"") }
+	&try icmp ult i64 ~v/offset, 16384
+	&try icmp ule i64 ~v/size, &(sub i64 16384, ~v/offset)
+	&ret @result.hex(~j, %name, &addr(~page/bytes[~v/offset]), ~v/size)
+}
+
+; Identify both compared states and report the inclusive continuation key.
+define private i1 @result.changes(&ref %Json ~j, &const %StatePage ~page) {
+	&try @json.key(~j, &s"to")
+	&try @result.block(~j, ~page/other)
+	&try @json.field.unsigned(~j, &s"scanned", ~page/diff/scanned)
+	&try @json.field.array(~j, &s"changes")
+	~i: i64 = 0
+	; Serialize only changes, preserving independent presence on each side.
+	&while icmp ult i64 ~i, ~page/diff/count {
+		&try @json.object(~j)
+		&try @result.hex(~j, &s"key", &addr(~page/rows[~i]/key[0]), 31)
+		&try @result.value(~j, &s"before", ~page, ~page/rows[~i]/before)
+		&try @result.value(~j, &s"after", ~page, ~page/rows[~i]/after)
+		&try @json.end_object(~j)
+		~i = add i64 ~i, 1
+	}
+	&try @json.end_array(~j)
+	; An omitted cursor ends the comparison even when no rows changed.
+	&if ~page/diff/more { &try @result.hex(~j, &s"next", &addr(~page/diff/next[0]), 31) }
+	&ret true
+}
+
+; Expose the reason for an incomplete answer without publishing partial data.
+define private %Bytes @result.reason(%QueryStatus %status) {
+	; Busy is retryable on another node turn.
+	&if icmp eq i8 %status, &QueryStatus::Busy { &ret &s"busy" }
+	; A changed pin requires a fresh heads request.
+	&if icmp eq i8 %status, &QueryStatus::Stale { &ret &s"stale" }
+	; An absent row cannot distinguish pruning from an unseen block.
+	&if icmp eq i8 %status, &QueryStatus::Unknown { &ret &s"unknown_or_pruned" }
+	; Reversed intervals cannot be answered.
+	&if icmp eq i8 %status, &QueryStatus::Invalid { &ret &s"invalid" }
+	&ret &s"unavailable"
+}
+
+; Emit an object suitable for both structuredContent and text clients.
+define private i1 @result.payload(&ref %Json ~j, &const %Request ~req, %QueryStatus %status, &const %StatePage ~page) {
+	&try @json.object(~j)
+	; Failed reads cannot contribute any chain identities or values.
+	&if icmp ne i8 %status, &QueryStatus::Ready {
+		&try @json.field.string(~j, &s"error", &(@result.reason(%status)))
+		&ret @json.end_object(~j)
+	}
+	&try @result.chain(~j, ~page/chain)
+	; State tools share provenance from complete verified maps.
+	&if or i1 &(icmp eq i8 ~req/call/tool, &Tool::State), &(icmp eq i8 ~req/call/tool, &Tool::Changes) {
+		&try @json.field.string(~j, &s"evidence", &s"full")
+		; Point reads bind the key to one exact block.
+		&if icmp eq i8 ~req/call/tool, &Tool::State {
+			&try @json.key(~j, &s"target")
+			&try @result.block(~j, ~page/chain/blocks[0])
+			&try @result.hex(~j, &s"key", &addr(~page/rows[0]/key[0]), 31)
+			&try @result.value(~j, &s"value", ~page, ~page/rows[0]/after)
+		; A comparison can span two unrelated branches.
+		} &else {
+			&try @json.key(~j, &s"from")
+			&try @result.block(~j, ~page/chain/blocks[0])
+			&try @result.changes(~j, ~page)
+		}
+	; Heads alone have no ancestry array.
+	} &else &if icmp ne i64 ~page/chain/count, 0 {
+		&try @json.field.array(~j, &s"blocks")
+		~i: i64 = 0
+		; Preserve newest-first order from the exact selected hash.
+		&while icmp ult i64 ~i, ~page/chain/count {
+			&try @result.block(~j, ~page/chain/blocks[~i])
+			~i = add i64 ~i, 1
+		}
+		&try @json.end_array(~j)
+		&try @json.field.boolean(~j, &s"more", ~page/chain/more)
+	}
+	&ret @json.end_object(~j)
+}
+
+; Escape the payload as a text block for clients without structured results.
+define private i1 @result.wrap(&ref %Json ~j, %Bytes %payload, i1 %failed) {
+	&try @json.object(~j)
+	&try @json.field.boolean(~j, &s"isError", %failed)
+	&try @json.field.array(~j, &s"content")
+	&try @json.object(~j)
+	&try @json.field.string(~j, &s"type", &s"text")
+	&try @json.field.string(~j, &s"text", %payload)
+	&try @json.end_object(~j)
+	&try @json.end_array(~j)
+	&try @json.key(~j, &s"structuredContent")
+	&try @buffer.append(~j/buffer, %payload)
+	&ret @json.end_object(~j)
+}
+
+; Append the complete result object after the validated JSON-RPC ID.
+define private i1 @result.frame(&const %Request ~req, %Bytes %wrapper, &ref %Buffer ~out) {
+	&try @mcp.prefix(~req, ~out)
+	&try @buffer.append(~out, &s",\22result\22:")
+	&try @buffer.append(~out, %wrapper)
+	&ret @buffer.append(~out, &s"}")
+}
+
+; Free both temporary writers on all paths. The caller owns the final frame.
+define i1 @mcp.result(&const %Request ~req, %QueryStatus %status, &const %StatePage ~page, &ref %Buffer ~out) {
+	~payload: %Json = zeroinitializer
+	~wrapper: %Json = zeroinitializer
+	~out/len = 0
+	~ok: i1 = false
+	; Only a complete payload can be embedded as a raw JSON value.
+	&if @result.payload(~payload, ~req, %status, ~page) {
+		; Copy the reply only after both content forms are complete.
+		&if @result.wrap(~wrapper, &(@buffer.view(~payload/buffer)), &(icmp ne i8 %status, &QueryStatus::Ready)) {
+			~ok = @result.frame(~req, &(@buffer.view(~wrapper/buffer)), ~out)
+		}
+	}
+	@json.destroy(~wrapper)
+	@json.destroy(~payload)
+	&ret and i1 ~ok, &(icmp ule i64 ~out/len, 81920)
+}

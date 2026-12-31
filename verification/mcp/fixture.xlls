@@ -1,0 +1,104 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable SQLite fork for testing the same protocol and transport modules
+; used by the node. No simulated consensus or network progress.
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <string.h> { @strlen }
+&import <unistd.h> { @read, @write }
+&import <time.h> { %Timespec, @nanosleep }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-mcp:service> { %Service, @mcp.start, @mcp.step, @mcp.stop }
+&import <rx-mcp:stdio> { @mcp.stdio }
+&import <rx-mcp-tests:query> { @rx_query }
+
+; Open the fixture with the public read interfaces and run a finite schedule.
+define private i1 @fixture.run(%Bytes %dir, %Bytes %path, i1 %move, i1 %deadline) {
+	%cfg = @config.tiny()
+	~db = &try(success) @sqlite.open(%path)
+	&defer @sqlite.close(~db)
+	~buf: [24576 x i8]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~buf[0]), 4096)
+	~read/finalized = @slice.from(&addr(~buf[4096]), 4096)
+	~pin = &try(success) @storage.heads(%cfg, ~db, ~read)
+	~history: %HistorySpace
+	~history/link = @slice.from(&addr(~buf[8192]), 4096)
+	%anchor = &try(success) @storage.history(%cfg, ~db, ~pin/revision, 0, ~history)
+	~write: %HeadsSpace
+	~write/best = @slice.from(&addr(~buf[12288]), 4096)
+	~write/finalized = @slice.from(&addr(~buf[16384]), 4096)
+	; History rows borrow the index buffer as well as the link bytes.
+	~branch: %HistorySpace
+	~branch/link = @slice.from(&addr(~buf[20480]), 4096)
+	%left = &try(success) @storage.history(%cfg, ~db, ~pin/revision, 1, ~branch)
+	~svc: %Service
+	%size = add i64 &sizeof(%Service), 0
+	call void @llvm.memset.p0.i64(ptr &addr(~svc), i8 0, i64 %size, i1 false)
+	&try @mcp.start(~svc, %dir)
+	&defer @mcp.stop(~svc)
+	; The test driver queues frames before advancing each logical instant.
+	&if %deadline {
+		~now: i64 = 0
+		~signal: i8 = 0
+		; Exercise the accept instant, the last allowed ms and exact expiry.
+		&while icmp ule i64 ~now, 30000 {
+			&try icmp eq i64 &(@read(0, &addr(~signal), 1)), 1
+			~turn: i64 = 0
+			; Give all three clients enough turns to parse and flush at this time.
+			&while icmp ult i64 ~turn, 32 {
+				@mcp.step(~svc, ~now, %cfg, ~db, %anchor/target/hash, ~pin)
+				~turn = add i64 ~turn, 1
+			}
+			&try icmp eq i64 &(@write(1, &addr(~signal), 1)), 1
+			~now = select i1 &(icmp eq i64 ~now, 0), i64 29999, i64 &(add i64 ~now, 1)
+		}
+		; Keep the listener alive until the driver checks the surviving session.
+		&ret icmp eq i64 &(@read(0, &addr(~signal), 1)), 1
+	}
+	~delay: %Timespec = zeroinitializer
+	~delay/tv_nsec = 1000000
+	~tick: i64 = 0
+	; Use logical milliseconds so the final turn tests deadline cleanup.
+	&while icmp ult i64 ~tick, 5000 {
+		; Switch only the locally selected sibling. Finality stays at genesis.
+		&if and i1 %move, &(icmp eq i64 ~tick, 1500) {
+			~choice = ~pin
+			~choice/best = %left/target
+			&try @storage.select(%cfg, ~db, ~pin, ~choice, ~write)
+			~pin = &try(success) @storage.heads(%cfg, ~db, ~read)
+		}
+		@mcp.step(~svc, ~tick, %cfg, ~db, %anchor/target/hash, ~pin)
+		@nanosleep(&addr(~delay), null)
+		~tick = add i64 ~tick, 1
+	}
+	@mcp.step(~svc, 36000, %cfg, ~db, %anchor/target/hash, ~pin)
+	&ret true
+}
+
+; Match the node's mcp DATA_DIR entry point for independent SDK tests.
+define i32 @main(i32 %argc, ptr(ptr) %argv) {
+	; Refuse missing arguments before touching argv.
+	&if icmp slt i32 %argc, 3 { &ret 1 }
+	%mode = @slice.from<&const i8>(%argv[1], &(@strlen(%argv[1])))
+	%dir = @slice.from<&const i8>(%argv[2], &(@strlen(%argv[2])))
+	; The SDK launches the same native binary in stdio mode.
+	&if @str.equal(%mode, &s"mcp") { &ret @mcp.stdio(%dir) }
+	; Fixture initialization and restart both take a test database path.
+	&if icmp ne i32 %argc, 4 { &ret 1 }
+	%n = add i64 &(@strlen(%argv[3])), 1
+	; Only the first invocation creates the test fork.
+	&if @str.equal(%mode, &s"init") {
+		; Do not start a listener if the fork failed verification.
+		&if !@rx_query(%argv[3], %n) { &ret 1 }
+	}
+	; Return failure for an unavailable database or unsafe listener.
+	&if @fixture.run(%dir, &(@slice.from<&const i8>(%argv[3], %n)), &(@str.equal(%mode, &s"move")),
+		&(@str.equal(%mode, &s"deadline"))) { &ret 0 }
+	&ret 1
+}

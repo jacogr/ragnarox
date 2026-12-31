@@ -1,0 +1,82 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Publish through an exclusive session. All filesystem errors fence the
+; session until verified reopen. Staging names never authorize recovery.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <unistd.h> { @close, @lseek }
+&import <errno.h> { @errno_location, &ENOENT }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes, @tip.end }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:files> { %Files, @files.member, @files.tip }
+&import <rx-storage:fileio> { @file.write, @file.read, @file.sync }
+&import <rx-storage:session> { %JournalSession, %Publisher, @journal.session.open }
+
+&import <unistd.h> { @ftruncate, @unlinkat }
+&import <stdio.h> { @renameat }
+
+; Remove only the reserved staging name under exclusive ownership.
+define private i1 @publication.stage(i32 %dir, %Bytes %next) {
+	; A previous failed attempt may have left an unpublished candidate.
+	&if icmp ne i32 &(@unlinkat(%dir, &z"pending", 0)), 0 {
+		%slot = @errno_location()
+		&try icmp eq i32 %slot[0], &ENOENT
+	}
+	%fd = @files.member(%dir, &z"pending", true)
+	&try icmp sge i32 %fd, 0
+	%written = @file.write(%fd, %next)
+	%synced = @file.sync(%fd)
+	%closed = @close(%fd)
+	&try %written
+	&try %synced
+	&try icmp eq i32 %closed, 0
+	&try icmp eq i32 &(@renameat(%dir, &z"pending", %dir, &z"tip")), 0
+	&ret @file.sync(%dir)
+}
+
+; The session constructs the exact successor. Recheck the selected parent
+; before touching the uncommitted suffix.
+define private i1 @publication.commit(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~files: ptr(%Files) = getelementptr %Files, ptr %ctx, i64 0
+	~current: %Tip
+	&try @files.tip(~files[0], ~current)
+	&try @str.equal(%old, &(@tip.bytes(~current)))
+	%end = @tip.end(~current)
+	%fd = ~files[0]/log
+	%size = @lseek(%fd, 0, 2)
+	&try icmp sge i64 %size, %end
+	; Only bytes beyond the verified parent's end are disposable.
+	&if icmp ne i64 %size, %end { &try icmp eq i32 &(@ftruncate(%fd, %end)), 0 }
+	&try icmp eq i64 &(@lseek(%fd, %end, 0)), %end
+	&try @file.write(%fd, %next)
+	&try @file.write(%fd, %payload)
+	&try @file.sync(%fd)
+	&ret @publication.stage(~files[0]/dir, %next)
+}
+
+; Borrow already locked files and fresh disjoint scratch until disposal.
+; Reopen verifies the entire selected prefix and repeats barriers before
+; providing an adapter. No unpublished extension is copied into memory.
+define i1 @publication.open(&ref %Files ~files, &const %StoreID ~id, &const %Tip ~floor,
+		%Slice(i8) %log, %Slice(%JournalRow) %rows, %Slice(i8) %staging,
+		&ref %JournalSession ~session, &ref %Store ~store) {
+	~tip: %Tip
+	&try @files.tip(~files, ~tip)
+	%end = @tip.end(~tip)
+	&try icmp ule i64 %end, 9223372036854775807
+	%dst = &try(success) @slice.sub(%log, 0, %end)
+	&try icmp eq i64 &(@lseek(~files/log, 0, 0)), 0
+	&try @file.read(~files/log, %dst)
+	%bytes = @slice.from<&const i8>(%dst/data, %end)
+	~publisher: %Publisher
+	~publisher/ctx = bitcast ptr &addr(~files) to ptr
+	~publisher/commit = @publication.commit
+	~candidate: %Store
+	&try @journal.session.open(~id, ~floor, &(@tip.bytes(~tip)), %bytes, %rows, %staging, ~publisher, ~session, ~candidate)
+	&try @file.sync(~files/log)
+	&try @file.sync(~files/dir)
+	~store = ~candidate
+	&ret true
+}
