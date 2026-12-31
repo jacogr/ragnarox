@@ -1,0 +1,78 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-storage:retention> { %HistoryVersion, %HistoryPolicy, %HistoryPlan, @history.week, @history.plan }
+
+&test "independent windows honor finality, forks, replay routes, pins and archive" {
+	%week = &try(success) @history.week(6)
+	&try icmp eq i64 %week, 100800
+	%rounded = &try(success) @history.week(11)
+	&try icmp eq i64 %rounded, 54982
+	; Reject an unknown slot duration.
+	&if %bad = @history.week(0) { &try false }
+	~rows: [10 x %HistoryVersion] = zeroinitializer
+	~plan: [10 x %HistoryPlan]
+	%versions = @slice.from<&const %HistoryVersion>(&addr(~rows[0]), 10)
+	%out = @slice.from(&addr(~plan[0]), 10)
+	~i: i64 = 0
+	; Main chain through slot seven, followed by two competing children.
+	&while icmp ult i64 ~i, 10 {
+		~rows[~i]/slot = trunc i64 ~i to i32
+		~rows[~i]/stateLive = true
+		~rows[~i]/blockLive = true
+		; Genesis alone refers to itself.
+		&if icmp ne i64 ~i, 0 { ~rows[~i]/parent = sub i64 ~i, 1 }
+		~i = add i64 ~i, 1
+	}
+	~rows[8]/slot = 7
+	~rows[8]/parent = 6
+	~rows[9]/slot = 3
+	~rows[9]/parent = 2
+	~policy: %HistoryPolicy = zeroinitializer
+	~policy/blocks/slots = 3
+	~policy/states/slots = 1
+	&try @history.plan(%versions, 7, 6, ~policy, %out)
+	&try ~plan[0]/keepBlock
+	&try ~plan[0]/keepState
+	&try !~plan[3]/keepBlock
+	&try ~plan[4]/keepBlock
+	&try !~plan[4]/keepState
+	&try ~plan[6]/keepState
+	&try ~plan[8]/active
+	&try !~plan[9]/active
+	&try !~plan[9]/keepBlock
+	~rows[9]/unresolved = true
+	~rows[2]/anchor = true
+	~rows[3]/statePins = 1
+	&try @history.plan(%versions, 8, 6, ~policy, %out)
+	&try ~plan[9]/keepState
+	&try ~plan[2]/replay
+	&try !~plan[1]/replay
+	&try ~plan[3]/keepState
+	&try !~plan[3]/keepBlock
+	~rows[3]/statePins = 0
+	~rows[3]/blockPins = 1
+	~rows[2]/anchor = false
+	&try @history.plan(%versions, 8, 6, ~policy, %out)
+	&try ~plan[1]/keepState
+	&try ~plan[3]/keepBlock
+	&try !~plan[3]/keepState
+	~rows[3]/blockPins = 0
+	~policy/blocks/archive = true
+	&try @history.plan(%versions, 8, 6, ~policy, %out)
+	&try ~plan[3]/keepBlock
+	&try !~plan[3]/keepState
+	~rows[3]/dispute = true
+	&try @history.plan(%versions, 8, 6, ~policy, %out)
+	&try ~plan[3]/keepState
+	~rows[1]/stateLive = false
+	&try !@history.plan(%versions, 8, 6, ~policy, %out)
+	~rows[9]/unresolved = false
+	&try @history.plan(%versions, 8, 6, ~policy, %out)
+	&try !~plan[1]/keepState
+	&try !@history.plan(%versions, 9, 6, ~policy, %out)
+	&try !@history.plan(%versions, 7, 6, ~policy, zeroinitializer)
+	~rows[8]/parent = 8
+	&try !@history.plan(%versions, 7, 6, ~policy, %out)
+}

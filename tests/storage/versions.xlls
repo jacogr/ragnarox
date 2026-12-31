@@ -1,0 +1,65 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+; Signed replay includes the protocol availability type alongside the index.
+&import <rx-types:availability> { %Availability }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %StoreID }
+&import <rx-storage:retention> { %HistoryVersion }
+&import <rx-storage:versions> { %VersionID, %VersionIndex,
+	&VersionAvailability::Available, &VersionAvailability::Closed, &VersionAvailability::Unknown,
+	&VersionAvailability::Retired, &VersionAvailability::Mismatch,
+	@version.open, @version.resolve, @version.release }
+
+&test "exact hash lookup separates sibling retention from shared roots and advancing heads" {
+	~id: %StoreID = zeroinitializer
+	~ids: [3 x %VersionID] = zeroinitializer
+	~ids[0]/hash[31] = 8
+	~id/genesis = ~ids[0]/hash
+	~ids[1]/hash[31] = 9
+	~ids[2]/hash[31] = 1
+	~rows: [3 x %HistoryVersion] = zeroinitializer
+	~rows[1]/slot = 4
+	~rows[2]/slot = 4
+	~rows[1]/blockLive = true
+	~rows[2]/stateLive = true
+	~a: [3 x i64]
+	~b: [3 x i64]
+	%versions = @slice.from<&const %VersionID>(&addr(~ids[0]), 3)
+	%history = @slice.from<&const %HistoryVersion>(&addr(~rows[0]), 3)
+	%first = @slice.from(&addr(~a[0]), 3)
+	%second = @slice.from(&addr(~b[0]), 3)
+	~old: %VersionIndex
+	~new: %VersionIndex
+	&try @version.open(~id, 10, 1, 0, %versions, %history, %first, ~old)
+	&try @version.open(~id, 11, 2, 0, %versions, %history, %second, ~new)
+	&try icmp eq i64 ~old/best, 1
+	&try icmp eq i64 ~new/best, 2
+	%block = @version.resolve(~old, ~ids[1]/hash, ~ids[1]/root, false)
+	&try icmp eq i8 %block/status, &VersionAvailability::Available
+	&try icmp eq i64 %block/position, 1
+	%pruned = @version.resolve(~new, ~ids[1]/hash, ~ids[1]/root, true)
+	&try icmp eq i8 %pruned/status, &VersionAvailability::Retired
+	%state = @version.resolve(~old, ~ids[2]/hash, ~ids[2]/root, true)
+	&try icmp eq i64 %state/position, 2
+	%stale = @version.resolve(~old, ~ids[2]/hash, ~ids[1]/hash, true)
+	&try icmp eq i8 %stale/status, &VersionAvailability::Mismatch
+	~key: %Identity = zeroinitializer
+	~key[31] = 5
+	%miss = @version.resolve(~old, ~key, ~ids[1]/root, true)
+	&try icmp eq i8 %miss/status, &VersionAvailability::Unknown
+	@version.release(~old)
+	%closed = @version.resolve(~old, ~ids[1]/hash, ~ids[1]/root, false)
+	&try icmp eq i8 %closed/status, &VersionAvailability::Closed
+	@version.release(~new)
+	&try !@version.open(~id, 12, 1, 2, %versions, %history, %first, ~new)
+	~ids[2]/prior[0] = 1
+	&try !@version.open(~id, 12, 1, 0, %versions, %history, %first, ~new)
+	~ids[2]/prior[0] = 0
+	~ids[2]/hash = ~ids[1]/hash
+	&try !@version.open(~id, 12, 1, 0, %versions, %history, %first, ~new)
+	~ids[2]/hash[31] = 1
+	~id/light = true
+	&try !@version.open(~id, 12, 1, 0, %versions, %history, %first, ~new)
+}

@@ -1,0 +1,148 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One pinned catalog generation over verified signed identities and
+; independently retained payloads. Parent indices refer to insertion order.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %StoreID }
+&import <rx-storage:retention> { %HistoryVersion }
+
+%VersionID = &struct { hash: %Identity, root: %Identity, prior: %Identity }
+%VersionIndex = &struct {
+	id: %StoreID, generation: i64, best: i64, finalized: i64, live: i1,
+	ids: %Slice(&const %VersionID), history: %Slice(&const %HistoryVersion), order: %Slice(i64)
+}
+%VersionAvailability = &enum i8 { Closed, Unknown, Mismatch, Retired, Available }
+%Resolution = &struct { status: %VersionAvailability, position: i64 }
+
+; The full 32 bytes distinguish hashes with the same first 31 bytes.
+define private i1 @version.less(&const %Identity ~a, &const %Identity ~b) {
+	~i: i64 = 0
+	; Unsigned lexicographic order fixes the search permutation.
+	&while icmp ult i64 ~i, 32 {
+		; Only the first unequal byte determines order.
+		&if icmp ne i8 ~a[~i], ~b[~i] { &ret icmp ult i8 ~a[~i], ~b[~i] }
+		~i = add i64 ~i, 1
+	}
+	&ret false
+}
+
+; Match the complete root or signed hash without comparing structure padding.
+define private i1 @version.same(&const %Identity ~a, &const %Identity ~b) {
+	%x = @slice.from<&const i8>(&addr(~a[0]), 32)
+	&ret @str.equal(%x, &(@slice.from<&const i8>(&addr(~b[0]), 32)))
+}
+
+; Find the first hash at least as large as the requested target.
+define private i64 @version.lower(&const %VersionIndex ~index, &const %Identity ~hash, i64 %count) {
+	~lo: i64 = 0
+	~hi: i64 = %count
+	; Search only the initialized prefix during construction.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		%at = ~index/order/data[%mid]
+		; Discard only strictly smaller hashes.
+		&if @version.less(~index/ids/data[%at]/hash, ~hash) {
+			~lo = add i64 %mid, 1
+		; Equal hashes belong at the lower bound.
+		} &else {
+			~hi = %mid
+		}
+	}
+	&ret ~lo
+}
+
+; Pin immutable metadata from one already authenticated full-mode log.
+; Keep fresh permutation scratch disjoint from existing readers. The caller
+; has already checked each signed parent hash against its parent index.
+define i1 @version.open(&const %StoreID ~id, i64 %generation, i64 %best, i64 %finalized,
+		%Slice(&const %VersionID) %ids, %Slice(&const %HistoryVersion) %history,
+		%Slice(i64) %order, &ref %VersionIndex ~out) {
+	&try !~id/light
+	&try icmp eq i64 %ids/len, %history/len
+	&try icmp ult i64 %best, %ids/len
+	&try icmp ult i64 %finalized, %ids/len
+	&try icmp uge i64 %order/len, %ids/len
+	&try @version.same(~id/genesis, %ids/data[0]/hash)
+	&try icmp eq i64 %history/data[0]/parent, 0
+	~index: %VersionIndex = zeroinitializer
+	~index/id = ~id
+	~index/generation = %generation
+	~index/best = %best
+	~index/finalized = %finalized
+	~index/ids = %ids
+	~index/history = %history
+	~index/order = %order
+	~i: i64 = 0
+	; Populate a unique sorted permutation while validating ancestry.
+	&while icmp ult i64 ~i, %ids/len {
+		; Each transition is anchored to the parent's posterior.
+		&if icmp ne i64 ~i, 0 {
+			%parent = %history/data[~i]/parent
+			&try icmp ult i64 %parent, ~i
+			&try icmp ult i32 %history/data[%parent]/slot, %history/data[~i]/slot
+			&try @version.same(%ids/data[%parent]/root, %ids/data[~i]/prior)
+		}
+		%at = @version.lower(~index, %ids/data[~i]/hash, ~i)
+		; An exact duplicate is invalid even with an identical root.
+		&if icmp ult i64 %at, ~i {
+			%next = %order/data[%at]
+			&try @version.less(%ids/data[~i]/hash, %ids/data[%next]/hash)
+		}
+		~j: i64 = ~i
+		; Move the initialized suffix right one position.
+		&while icmp ugt i64 ~j, %at {
+			%prev = sub i64 ~j, 1
+			%order/data[~j] = %order/data[%prev]
+			~j = %prev
+		}
+		%order/data[%at] = ~i
+		~i = add i64 ~i, 1
+	}
+	~cursor: i64 = %best
+	; Reject a selected head outside the hard-finalized branch.
+	&while icmp ugt i64 ~cursor, %finalized {
+		~cursor = %history/data[~cursor]/parent
+	}
+	&try icmp eq i64 ~cursor, %finalized
+	~index/live = true
+	~out = ~index
+	&ret true
+}
+
+; VersionAvailability is metadata only. Missing bytes for an available position
+; must fail the subsequent read. Never substitute a different hash.
+define %Resolution @version.resolve(&const %VersionIndex ~index, &const %Identity ~hash,
+		&const %Identity ~root, i1 %state) {
+	~answer: %Resolution = zeroinitializer
+	~answer/position = -1
+	; No borrowed buffers can be accessed after release.
+	&if !~index/live { &ret ~answer }
+	~answer/status = &VersionAvailability::Unknown
+	%at = @version.lower(~index, ~hash, ~index/ids/len)
+	; The query sorts beyond every known block.
+	&if icmp eq i64 %at, ~index/ids/len { &ret ~answer }
+	%i = ~index/order/data[%at]
+	; A lower bound can name a different sibling.
+	&if !@version.same(~index/ids/data[%i]/hash, ~hash) { &ret ~answer }
+	~answer/status = &VersionAvailability::Mismatch
+	; Check exact root before interpreting retention.
+	&if !@version.same(~index/ids/data[%i]/root, ~root) { &ret ~answer }
+	%row = ~index/history/data[%i]
+	%live = select i1 %state, i1 %row/stateLive, i1 %row/blockLive
+	~answer/status = &VersionAvailability::Retired
+	; The catalog explicitly records the selected payload as live.
+	&if %live {
+		~answer/status = &VersionAvailability::Available
+		~answer/position = %i
+	}
+	&ret ~answer
+}
+
+; All aliases and metadata views expire together.
+define void @version.release(&ref %VersionIndex ~index) {
+	~index = zeroinitializer
+	&ret
+}
