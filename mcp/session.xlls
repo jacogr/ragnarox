@@ -78,6 +78,30 @@ define private i1 @session.init(%Bytes %params) {
 	&ret icmp eq i8 %build/data[0], 34
 }
 
+; Validate common parameters before any lifecycle change. Discovery never
+; issues cursors, so no client-supplied continuation can be valid.
+define private i1 @session.params(%Bytes %method, %Bytes %params, &ref %Object ~p) {
+	~p/count = 0
+	; Parameters are optional on ping, discovery and initialized.
+	&if icmp eq i64 %params/len, 0 { &ret true }
+	&try @rpc.object(%params, ~p)
+	%meta = @rpc.get(~p, &s"_meta")
+	; Metadata is an object even when no extension fields are understood.
+	&if icmp ne i64 %meta/len, 0 { &try icmp eq i8 %meta/data[0], '{' }
+	; The static tool set fits on one page.
+	&if @rpc.is(%method, &s"tools/list") {
+		%cursor = @rpc.get(~p, &s"cursor")
+		&try icmp eq i64 %cursor/len, 0
+	}
+	; A cancellation reason, when supplied, must be a string.
+	&if @rpc.is(%method, &s"notifications/cancelled") {
+		%reason = @rpc.get(~p, &s"reason")
+		; An omitted reason leaves the request ID sufficient.
+		&if icmp ne i64 %reason/len, 0 { &try icmp eq i8 %reason/data[0], 34 }
+	}
+	&ret true
+}
+
 ; Return a synchronous reply, a copied work item or a silent notification.
 define i1 @mcp.dispatch(&ref %Session ~s, %Bytes %line, &ref %Request ~req, &ref %Buffer ~out) {
 	~req = zeroinitializer
@@ -101,23 +125,25 @@ define i1 @mcp.dispatch(&ref %Session ~s, %Bytes %line, &ref %Request ~req, &ref
 	}
 	; A method is always a JSON string.
 	&if icmp ne i8 %method/data[0], 34 { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Invalid Request\22}}") }
+	~p: %Object
+	%valid = @session.params(%method, %params, ~p)
 	; Notifications never receive replies, even for an unknown method.
 	&if icmp eq i64 %id/len, 0 {
+		; Ignore malformed notifications without changing the session.
+		&if !%valid { &ret true }
 		; Only the negotiated connection may enter normal operation.
 		&if @rpc.is(%method, &s"notifications/initialized") { ~s/ready = ~s/initialized }
 		; Cancellation targets the current connection's outstanding request.
 		&if @rpc.is(%method, &s"notifications/cancelled") {
-			~cancel: %Object
-			; Ignore a malformed cancellation without disturbing pending work.
-			&if @rpc.object(%params, ~cancel) {
-				; Only a valid identifier can address queued work.
-				&if @session.id(@rpc.get(~cancel, &s"requestId"), ~req) { ~req/action = &Action::Cancel }
-			}
+			; Only a valid identifier can address queued work.
+			&if @session.id(@rpc.get(~p, &s"requestId"), ~req) { ~req/action = &Action::Cancel }
 		}
 		&ret true
 	}
 	; An invalid ID cannot be echoed back into the JSON stream.
 	&if !@session.id(%id, ~req) { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32600,\22message\22:\22Invalid Request\22}}") }
+	; Correlate invalid parameters with the validated request ID.
+	&if !%valid { &ret @session.reply(~req, ~out, &s",\22error\22:{\22code\22:-32602,\22message\22:\22Invalid params\22}}") }
 	; Ping is allowed even during initialization.
 	&if @rpc.is(%method, &s"ping") { &ret @session.reply(~req, ~out, &s",\22result\22:{}}") }
 	; Initialization is accepted once per connection.
