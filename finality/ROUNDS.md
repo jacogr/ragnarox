@@ -29,8 +29,10 @@ sets of evidence indices and suppresses all decisions. Phase tallies
 remain diagnostic only. This safeguard also applies to [catch-up
 proofs](PROOFS.md) that pass individual phase authentication.
 
-Every header must belong to the authorized interval. A mismatched
-posterior is useful only as part of signed equivocation evidence.
+Every header must belong to the authorized interval. An alternate
+posterior on a known header in the local log supplies potential weight
+only. A second distinct statement establishes equivocation. The compact
+packet still requires an exact posterior on every singleton.
 Retain pending evidence separately until missing blocks are available.
 
 `@round.evaluate` is the arithmetic step for matching tallies. Missing
@@ -76,4 +78,8 @@ commit for the current round waits until the precommit step has passed.
 A later cursor also suffices. A delayed justification still has to
 strictly extend the finalized branch under the active electorate. No
 local prevotes are required to authenticate this external evidence.
+Before applying the result, combine the decoded precommits with all
+locally retained votes for that round, check both phases using
+`@round.observe` and stop on failure or an unsafe union. The timing check
+alone cannot establish local safety.
 Use `@proof.commit` alone to validate and retain an early packet.

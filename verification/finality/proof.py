@@ -180,6 +180,28 @@ def exercise(check, n):
         earlier[position] = signed(position, 3, 1)
         local = proof(yes, earlier, head=2)
         expect(incoming, expected, cursor=6, catchup=True, retained=local)
+    # A local alternate root alone contributes only potential weight.
+    for phase in (1, 2):
+        raw = message(IDS[0], 19, 7, phase, 5, HEADERS[2], bytes(32))
+        single = raw + signed(5, 2, phase, bytes(32))[-64:]
+        expect(jump, 8, cursor=6, catchup=True, retained=single)
+        # A matching voter position in the packet now establishes a pair.
+        full = proof(post, pre, head=2)
+        expect(full, 8, cursor=6, catchup=True, retained=single)
+        expect(jump, 4, cursor=6, catchup=True, retained=single, reverse=True)
+        expect(full, 1, cursor=6, catchup=True, retained=single, reverse=True)
+        # A signed header absent from accepted history must be deferred.
+        unknown = HEADERS[2][:96] + struct.pack("<I", 9) + HEADERS[2][100:]
+        body = message(IDS[0], 19, 7, phase, 5, unknown, ROOTS[2])
+        expect(jump, cursor=6, catchup=True, retained=body + ed25519(1, body, first=5)[1])
+        # A different offender already exists in the other phase.
+        cross = proof(fork + post[5:], pre, head=2) if phase == 1 else proof(post, same + pre[5:], head=2)
+        expect(cross, 8, cursor=6, catchup=True)
+        expect(cross, cursor=6, catchup=True, retained=single)
+        # Reusing position zero in both phases remains within budget.
+        earlier = message(IDS[0], 19, 7, phase, 0, HEADERS[2], bytes(32))
+        shared = earlier + signed(0, 2, phase, bytes(32))[-64:]
+        expect(cross, 8, cursor=6, catchup=True, retained=shared)
     # One offender across both phases is within Tiny's fault budget.
     for voter, adopted, replay in ((0, 8, 11), (1, 0, 2)):
         double = sorted([signed(voter, 2, 1, bytes(32)), votes[voter]])
