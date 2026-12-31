@@ -60,8 +60,9 @@ Load the current heads and call `@progress.current` for that revision.
 This checks the tip against the active selector and finalized identity.
 Walk `@progress.previous` with each nonzero predecessor reference,
 alternating disjoint row buffers. Reject a missing row or digest mismatch.
-Rows borrow their buffers. Revalidate proofs against the authorized
-history in forward order before treating recovered decisions as trusted.
+Rows borrow their buffers. Check each successor against its predecessor's
+authorized history during [replay](../finality/APPLY.md) before trusting
+recovered decisions.
 Checksums detect damage. They cannot establish consensus or protect
 against restoring an obsolete database. After an uncertain commit,
 reload before making any further decision.

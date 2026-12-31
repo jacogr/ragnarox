@@ -63,6 +63,9 @@ def bind(image):
     # Keep signing and delivery independent.
     for name, result, args in (
         ("open", c.c_bool, [data, size, ptr, c.c_bool]),
+        ("build", c.c_bool, [ptr]),
+        ("apply", c.c_int64, [c.c_uint8, size, data, size]),
+        ("status", c.c_bool, [size, size, size]),
         ("close", c.c_bool, []),
         ("vote", c.c_bool, [data, size]),
         ("begin", c.c_int64, [size, c.c_uint8, size, ptr]),
@@ -105,9 +108,10 @@ class Voter:
         """Queue during signing and otherwise retain immediately."""
         require(self.lib.rx_live_vote(self.obj, wire, len(wire)) == expected, "delivery")
 
-    def begin(self, voter, phase=1, target=3, *, refused=False, election=0, number=1):
+    def begin(self, voter, phase=1, target=3, *, prior=None, refused=False, election=0, number=1):
         """Verify the exact message returned by a successful reservation."""
-        token = self.lib.rx_live_begin(self.obj, voter, phase, target, c.byref(self.output))
+        hint = target if prior is None else prior
+        token = self.lib.rx_live_begin(self.obj, voter, phase, hint, c.byref(self.output))
         # A refusal must be explicit, never a setup error.
         if refused:
             require(token == 0, "unexpected signing right")
@@ -115,20 +119,175 @@ class Voter:
         self.wire = signed(voter, phase, target, election=election, number=number)
         require(token > 0 and self.output.read() == self.wire[:-64], "request")
         self.token = token
-        self.target = target
+        self.prior = hint
 
     def record(self, now=11, *, valid=True, expected=True):
         """Return a supplied signature before, at or after the deadline."""
         reply = self.wire[-64:] if valid else bytes(64)
         require(self.lib.rx_live_record(self.obj, self.token, now, reply, 64) == expected, "response")
 
+    def apply(self, mode, wire=b"", expected=True, voter=0):
+        """Apply an ordinary step, standalone commit or catch-up."""
+        require(self.lib.rx_live_apply(self.obj, mode, voter, wire, len(wire)) == int(expected), "application")
+
+    def status(self, anchor, election, number):
+        """Compare every public part of the durable selector."""
+        require(self.lib.rx_live_status(self.obj, anchor, election, number), "cursor")
+
     def release(self, expected=True):
         """Drain the queue and compare the exact released envelope."""
-        result = self.lib.rx_live_release(self.obj, self.target, c.byref(self.output))
+        result = self.lib.rx_live_release(self.obj, self.prior, c.byref(self.output))
         require(result == int(expected), "release status")
         # A suppressed response must not be used by the caller.
         if expected:
             require(self.output.read() == self.wire, "released wire")
+
+
+def target(index):
+    """Frame the full signed identity and posterior for a compact proof."""
+    return digest(HEADERS[index]) + ROOTS[index]
+
+
+def packet(number=1, jump=False, head=3, pair=False):
+    """Encode independently signed compact evidence in position order."""
+    prefix = (b"RXGC1" if jump else b"RXGJ1") + digest(HEADERS[0])
+    prefix += struct.pack("<QQ", 0, number) + target(0) + target(head)
+    # Catch-up carries both phases.
+    for phase in ((1, 2) if jump else (2,)):
+        doubled = pair and phase == 2
+        prefix += struct.pack("<H", 5 + int(doubled))
+        # The alternate root sorts first among the two position-zero targets.
+        if doubled:
+            alternate = signed(0, phase, head, number=number, alternate=True)
+            prefix += bytes(2) + digest(HEADERS[head]) + bytes(32) + alternate[-64:]
+        # Each index signs the same block under its own domain.
+        for index in range(5):
+            prefix += struct.pack("<H", index) + target(head) + signed(index, phase, head, number=number)[-64:]
+    return prefix
+
+
+def network(image, directory):
+    """Five independent writers exchange only the released RXGV1 wires."""
+    voters = [Voter(image, directory / f"writer-{i}") for i in range(5)]
+    # Each signer waits for a verified previous step before precommitting.
+    for phase in (1, 2):
+        messages = []
+        # Every writer has a separate selector and reservation database.
+        for index, v in enumerate(voters):
+            v.begin(index, phase)
+            v.record()
+            v.release()
+            messages.append(v.output.read())
+        # Vary the delivery order and repeat one statement at each node.
+        for index, v in enumerate(voters):
+            order = messages[index:] + messages[:index]
+            # Deliver the full verified cohort to every observer.
+            for wire in reversed(order + order[:1]):
+                v.send(wire)
+    # All independent candidates must reproduce the same exact proof.
+    for v in voters:
+        require(image.rx_live_build(v.obj, c.byref(v.output)), "proof construction")
+        require(v.output.read() == packet(), "independent justification")
+    # All nodes independently check their own durable precommit step.
+    for index, v in enumerate(voters):
+        v.apply(2, packet(), voter=index)
+        voters[index] = v.reopen()
+        voters[index].status(3, 1, 1)
+    # No writer leaves a connection open.
+    for v in voters:
+        v.close()
+
+
+def finalize(image, directory):
+    """Drive signed commitments, a handoff, catch-up and retained halt."""
+    # Even matching signed votes cannot substitute for our local steps.
+    v = Voter(image, directory / "observer")
+    v.apply(4, packet())
+    v.apply(4, packet())
+    # Recover both full quorums without any local signing reservation.
+    for voter in range(5):
+        v.send(signed(voter))
+    v = v.reopen()
+    v.apply(1, expected=False)
+    v.apply(2, packet(), False)
+    v.status(0, 0, 1)
+    v.close()
+
+    v = Voter(image, directory / "handoff")
+    v.status(0, 0, 1)
+    # Refuse the new set before activation and votes beyond the first change.
+    v.send(signed(0, target=4, election=1), False)
+    v.send(signed(0, target=4), False)
+    v.apply(2, packet(), False)
+    # Reorder, duplicate and retain everything needed for proof recovery.
+    for voter in (4, 5, 3, 4, 2, 1):
+        v.send(signed(voter, 2))
+    v.apply(2, packet(), False)
+    v.begin(0)
+    v.record()
+    v.release()
+    # Build the prevote quorum after earlier precommits.
+    for voter in (2, 4, 0, 1, 3):
+        v.send(signed(voter))
+    v.begin(0, 2)
+    v.record()
+    v.release()
+    v.send(signed(0, 2))
+    v.apply(2, packet()[:-1], False)
+    v.apply(1)
+    v = v.reopen()
+    v.status(0, 0, 2)
+    v.apply(2, packet())
+    v = v.reopen()
+    v.status(3, 1, 1)
+    v.apply(2, packet(), False)
+    v.send(signed(1, number=2), False)
+    # A previously used key may sign under the new authority only.
+    v.begin(0, target=4, election=1)
+    v.record()
+    v.release()
+    v.begin(1, target=4, election=1)
+    v.record()
+    v.release()
+    v.close()
+
+    # A timed-out voter can catch up from a later complete round and sign again.
+    v = Voter(image, directory / "skip")
+    v.begin(0)
+    v.record(15, expected=False)
+    v.release(False)
+    # This candidate lies before the change, keeping the same set.
+    v.apply(5, packet(7, True, head=1)[:-1], False)
+    v.apply(5, packet(7, True, head=1))
+    v.apply(5, packet(7, True, head=1))
+    v = v.reopen()
+    v.apply(3, packet(7, True, head=1))
+    v = v.reopen()
+    v.status(1, 0, 8)
+    v.apply(3, packet(7, True, head=1), False)
+    v.begin(0, number=8)
+    v.record()
+    v.release()
+    v.close()
+
+    # With one offender in the packet's round, an extra local conflict
+    # changes the combined fault count after restart.
+    for split in (False, True):
+        v = Voter(image, directory / f"jump-{split}")
+        # Retain a single local conflicting prevote before the packet.
+        v.send(signed(int(split), 1, number=7, alternate=True))
+        v.apply(5, packet(7, True, pair=True))
+        v = v.reopen()
+        v.apply(3, packet(7, True, pair=True), not split)
+        v = v.reopen()
+        # Only the one-offender case may activate the new electorate.
+        if split:
+            v.status(0, 0, 1)
+        # Reopening must recover the handoff and its new cursor together.
+        else:
+            v.status(3, 1, 1)
+        v.apply(3, packet(7, True, pair=True), False)
+        v.close()
 
 
 def exercise(image, directory):
@@ -154,6 +313,24 @@ def exercise(image, directory):
     v.record()
     v.release()
     v.close()
+
+    # The local prevote can be deeper than the precommit GHOST.
+    for move in (False, True):
+        v = Voter(image, directory / f"ancestor-{move}")
+        v.begin(0)
+        v.record()
+        v.release()
+        v.send(signed(0))
+        # Four descendants leave the common ancestor as the only quorum.
+        for voter in range(1, 5):
+            v.send(signed(voter, target=3 if move and voter < 4 else 1))
+        v.begin(0, 2, target=1, prior=3)
+        # One more descendant moves the GHOST during signing.
+        if move:
+            v.send(signed(5))
+        v.record()
+        v.release(not move)
+        v.close()
 
     v = Voter(image, directory / "suppressed")
     v.begin(0)
@@ -221,6 +398,8 @@ def main():
                                   libraries=(ROOT / "build/storage/sqlite3.o",))
             bind(image)
             exercise(image, out)
+            finalize(image, out)
+            network(image, out)
             print(level, "coordinator passed", flush=True)
 
 

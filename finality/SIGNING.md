@@ -30,6 +30,9 @@ the accepted targets with `@signing.completed`.
    a monotonic timestamp and a positive timeout. Only a fresh committed
    reservation returns a public key and exact RXGV1 message. Send that
    pair to the external provider once. The result borrows caller buffers.
+   Keep the workspace immutable until the provider has consumed or copied
+   the bytes, including during failed reservation attempts. After a timeout
+   retire the old callback channel before reusing the workspace.
 3. Keep the snapshot and chain immutable until completing or abandoning
    this attempt. No database transaction spans the external call.
 

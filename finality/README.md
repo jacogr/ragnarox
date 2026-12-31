@@ -90,3 +90,7 @@ framing and signatures separately from block admission.
 
 See [phase support](SUPPORT.md) for verified vote accounting, unresolved
 targets and the fixed-denominator quorum rule.
+For the voting lifecycle see [round estimates](ROUNDS.md),
+[step timing](STEPS.md), [authority changes](AUTHORITY.md),
+[external signing](SIGNING.md), [compact proofs](PROOFS.md) and
+[durable application and replay](APPLY.md).

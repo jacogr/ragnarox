@@ -12,22 +12,22 @@
 &import <rx-storage:backend> { %Store }
 &import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
-&import <rx-storage:votes> { %ActiveRound }
-&import <rx-storage:progress> { %ProgressSpace, @storage.progress, &ProgressKind::Start }
-&import <rx-storage:ballots> { %BallotHash }
+&import <rx-storage:ballots> { %BallotHash, @storage.ballots }
 &import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept, @chain.target, @chain.find }
 &import <rx-chain:selection> { %ChainAudit, %ChainRank }
 &import <rx-audit:candidates> { %Candidate }
-&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.context, @authority.append, @authority.digest }
+&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.append }
 &import <rx-finality:session> { %SessionSpace, @session.open, @session.view }
 &import <rx-finality:coordinator> { %VotingInputs, @voting.snapshot, @voting.queue, @voting.drain }
-&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.reserve, @signing.record,
-	@signing.release, @signing.completed }
-&import <rx-finality:admission> { @admission.vote }
+&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.reserve, @signing.record, @signing.release }
+&import <rx-finality:admission> { @admission.vote, @admission.packet }
+&import <rx-finality:proof> { %ProofSpace }
 &import <rx-finality:vote> { %SignedVote, @finality.encode }
 &import <rx-finality:support> { %VoteWeight }
 &import <rx-finality:tally> { %VotePair }
-
+&import <rx-finality:build> { @proof.build }
+&import <rx-finality:apply> { %FinalityInputs, %LocalSteps, %DecisionSpace, @decision.start, @decision.next, @decision.apply }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay }
 
 %Live = &struct {
 	db: %Store, chain: %Chain, entries: [5 x %ChainEntry], sets: [5 x %Authority], flags: [5 x i1],
@@ -186,16 +186,27 @@ define i1 @rx_live_open(&ref %Live ~f, ptr(&const i8) %file, i64 %length, ptr(&c
 		~choice/best = &try(success) @chain.target(~f/chain, 4)
 		&try @storage.select(%cfg, ~f/db, %old, ~choice, ~f/store/progress/heads)
 		%ready = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
-		%context = &try(success) @authority.context(~f/chain, &(@slice.from(&addr(~f/sets[0]), 5)), &(@slice.from(&addr(~f/flags[0]), 5)))
-		~id: [32 x i8]
-		&try @authority.digest(~f/chain, %context, ~f/store/scratch, ~id)
-		~active: %ActiveRound = zeroinitializer
-		~active/genesis = %context/set/genesis
-		~active/round = 1
-		~active/authority = @slice.from<&const i8>(&addr(~id[0]), 32)
-		&try @storage.progress(%cfg, ~f/db, %ready, %ready, ~active, &ProgressKind::Start, zeroinitializer, ~f/store/progress)
+		~input: %FinalityInputs
+		~input/heads = %ready
+		~input/history = @slice.from(&addr(~f/sets[0]), 5)
+		~input/changes = @slice.from(&addr(~f/flags[0]), 5)
+		~input/audits = ~f/snapshot/audits
+		~decision: %DecisionSpace = zeroinitializer
+		~decision/session = ~f/store
+		~decision/signer = ~f/sign
+		&try @decision.start(~f/chain, ~f/db, ~input, ~decision)
 	}
-	&ret @live.refresh(~f)
+	&try @live.refresh(~f)
+	~previous: [4096 x i8]
+	~packet: [40 x %SignedVote]
+	~replay: %ReplaySpace
+	~replay/session = ~f/store
+	~replay/proof/prevotes = @slice.from(&addr(~packet[0]), 20)
+	~replay/proof/precommits = @slice.from(&addr(~packet[20]), 20)
+	~replay/proof/scratch = ~f/store/scratch
+	~replay/alternate = @slice.from(&addr(~previous[0]), 4096)
+	&ret @finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~replay)
 }
 
 ; Closing drops all volatile signing and message state.
@@ -266,4 +277,74 @@ define i64 @rx_live_release(&ref %Live ~f, i64 %prior, &ref %Bytes ~out) {
 		&ret -1
 	}
 	&ret 0
+}
+
+; Callers recover the resulting cursor and heads from SQLite after every attempt.
+define i64 @rx_live_apply(&ref %Live ~f, i8 %mode, i64 %voter, ptr(&const i8) %input, i64 %length) {
+	; No revision-changing operation may race a signing callback or drain.
+	&if ~f/local/gate/waiting { &ret 0 }
+	; Wait until all buffered evidence has been processed.
+	&if icmp ne i64 ~f/local/gate/queued, 0 { &ret 0 }
+	; A recorder must make the release decision first.
+	&if ~f/local/recorded { &ret 0 }
+	; Failure to refresh cannot count as a protocol refusal.
+	&if !@live.refresh(~f) { &ret -1 }
+	~inputs: %FinalityInputs
+	~inputs/heads = ~f/snapshot/heads
+	~inputs/history = @slice.from(&addr(~f/sets[0]), 5)
+	~inputs/changes = @slice.from(&addr(~f/flags[0]), 5)
+	~inputs/audits = ~f/snapshot/audits
+	~local: %LocalSteps = zeroinitializer
+	~local/voter = %voter
+	~local/prevote = 3
+	~local/precommit = 3
+	~votes: [40 x %SignedVote]
+	~space: %DecisionSpace
+	~space/session = ~f/store
+	~space/signer = ~f/sign
+	~space/proof/prevotes = @slice.from(&addr(~votes[0]), 20)
+	~space/proof/precommits = @slice.from(&addr(~votes[20]), 20)
+	~space/proof/scratch = ~f/store/scratch
+	; Mode one requests ordinary progression after two recorded steps.
+	&if icmp eq i8 %mode, 1 {
+		%advanced = @decision.next(~f/chain, ~f/db, ~inputs, ~local, ~space)
+		&ret zext i1 %advanced to i64
+	}
+	%wire = @slice.from<&const i8>(%input, %length)
+	; Packet admission authenticates all lists before the first durable write.
+	&if icmp uge i8 %mode, 4 {
+		%retain = @admission.packet(~f/chain, ~f/db, ~inputs/heads, ~f/snapshot/context, %wire,
+			&(icmp eq i8 %mode, 5), ~space/proof, &(@slice.from(&addr(~f/wire[0]), 512)), ~f/store/ballots)
+		&ret zext i1 %retain to i64
+	}
+	%jump = icmp eq i8 %mode, 3
+	%ok = @decision.apply(~f/chain, ~f/db, ~inputs, ~local, %wire, %jump, ~space)
+	&ret zext i1 %ok to i64
+}
+
+; Compare the durable anchor, active selector and round after reopening.
+define i1 @rx_live_status(&ref %Live ~f, i64 %anchor, i64 %set, i64 %round) {
+	&try @live.refresh(~f)
+	&try icmp eq i64 ~f/chain/finalized, %anchor
+	&try icmp eq i64 ~f/snapshot/context/set/id, %set
+	&ret icmp eq i64 ~f/snapshot/state/round, %round
+}
+
+; Build a local justification from a fresh safe candidate. The receiving
+; side still decodes and verifies it before applying the decision.
+define i1 @rx_live_build(&ref %Live ~f, &ref %Bytes ~output) {
+	&try @live.refresh(~f)
+	%context = ~f/snapshot/context
+	%round = ~f/snapshot/state/round
+	%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads, %context/set, %round, ~f/store/ballots)
+	%view = ~f/snapshot/state/current
+	&try !%view/unsafe
+	&try icmp ne i64 %view/candidate, -1
+	~buffer: [7 x %SignedVote]
+	~space: %ProofSpace = zeroinitializer
+	~space/precommits = @slice.from(&addr(~buffer[0]), 7)
+	~space/scratch = ~f/store/scratch
+	~output = &try(success) @proof.build(~f/chain, %context, %round, %view/candidate, %items/commits,
+		~f/store/work/commits, ~space, ~f/store/progress/row)
+	&ret true
 }
