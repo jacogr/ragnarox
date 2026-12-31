@@ -1,0 +1,122 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 148. Preserve the requested order, even for repeated imports.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-codecs:natural> { @natural.read, @natural.write }
+&import <rx-work:imports> { %SegmentKey, %VerifiedSegment }
+&import <rx-work:bundle> { @bundle.evidence }
+&import <rx-work:proofs> { %SegmentEvidence, @proofs.verify }
+
+%SegmentReply = &struct { data: %Bytes, paths: %Bytes }
+
+; Adjacent requests sharing a segments root use one counted group.
+define ?%Bytes @ce148.request(%Slice(&const %SegmentKey) %keys, %Slice(i8) %dst) {
+	; Empty streams would request no data.
+	&if icmp eq i64 %keys/len, 0 { &ret(none) }
+	; Bound the entire request across all roots.
+	&if icmp ugt i64 %keys/len, 3072 { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	~i: i64 = 0
+	; Each group starts with the complete root.
+	&while icmp ult i64 ~i, %keys/len {
+		%root = %keys/data[~i]/root/bytes
+		; Check root width before comparing adjacent keys.
+		&if !@bytes.write.fixed(~w, 32, %root) { &ret(none) }
+		~end: i64 = add i64 ~i, 1
+		; Stop at the next distinct root to preserve manifest order.
+		&while icmp ult i64 ~end, %keys/len {
+			; The next iteration will encode this root separately.
+			&if !@str.equal(%root, %keys/data[~end]/root/bytes) { &break }
+			~end = add i64 ~end, 1
+		}
+		; The natural counts segment indices, never bytes.
+		&if !@natural.write(~w, &(sub i64 ~end, ~i)) { &ret(none) }
+		; Send indices in occurrence order.
+		&while icmp ult i64 ~i, ~end {
+			%index = zext i16 %keys/data[~i]/index to i64
+			; Proof pages cannot be addressed as imports.
+			&if icmp uge i64 %index, 3072 { &ret(none) }
+			; Reject short output before publishing any request.
+			&if !@fixed.write(~w, 2, %index) { &ret(none) }
+			~i = add i64 ~i, 1
+		}
+	}
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Flatten groups for local lookup. The keys borrow the message roots.
+define ?%Slice(&const %SegmentKey) @ce148.keys(%Bytes %body, %Slice(%SegmentKey) %slots) {
+	; One singleton group per segment gives the largest possible body.
+	&if icmp ugt i64 %body/len, 107520 { &ret(none) }
+	~r: %Reader = @reader.from(%body)
+	~used: i64 = 0
+	; There is no outer count on a segment request.
+	&while !@reader.empty(~r) {
+		%root = &try @reader.take(~r, 32)
+		%n = &try @natural.read(~r)
+		; Reject empty groups to keep work proportional to the segment count.
+		&if icmp eq i64 %n, 0 { &ret(none) }
+		; Check before adding a peer-controlled count.
+		&if icmp ugt i64 %n, &(sub i64 3072, ~used) { &ret(none) }
+		%group = &try @slice.sub(%slots, ~used, %n)
+		~i: i64 = 0
+		; Decode each unaligned index explicitly.
+		&while icmp ult i64 ~i, %n {
+			%index = &try @fixed.read(~r, 2)
+			; Require a possible export index under the GP maximum.
+			&if icmp uge i64 %index, 3072 { &ret(none) }
+			%group/data[~i]/root/bytes = %root
+			%group/data[~i]/index = trunc i64 %index to i16
+			~i = add i64 ~i, 1
+		}
+		~used = add i64 ~used, %n
+	}
+	; Require one or more requested segments.
+	&if icmp eq i64 ~used, 0 { &ret(none) }
+	&ret @slice.from<&const %SegmentKey>(%slots/data, ~used)
+}
+
+; Verify server-side lookup results before sending either message.
+define ?%SegmentReply @ce148.reply(%Slice(&const %SegmentKey) %keys, %Slice(&const %SegmentEvidence) %rows,
+		%Slice(%VerifiedSegment) %slots, %Slice(i8) %data, %Slice(i8) %paths) {
+	; A response always has at least one requested segment.
+	&if icmp eq i64 %keys/len, 0 { &ret(none) }
+	&try @proofs.verify(%keys, %rows, %slots)
+	~a: %Writer = @writer.from(%data)
+	~b: %Writer = @writer.from(%paths)
+	~i: i64 = 0
+	; Keep payloads and their matching paths in separate frames.
+	&while icmp ult i64 ~i, %keys/len {
+		%row = %rows/data[~i]
+		; Fail on any omitted data or partial path.
+		&if !@bytes.write.fixed(~a, 4104, %row/data) { &ret(none) }
+		; Include an explicit zero for a singleton tree.
+		&if !@natural.write(~b, &(udiv i64 %row/path/len, 32)) { &ret(none) }
+		; Copy the root-to-leaf siblings unchanged.
+		&if !@bytes.write.fixed(~b, %row/path/len, %row/path) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~out: %SegmentReply
+	~out/data = @slice.from<&const i8>(%data/data, ~a/pos)
+	~out/paths = @slice.from<&const i8>(%paths/data, ~b/pos)
+	&ret ~out
+}
+
+; Match the two messages against the original manifest. Retain the paths
+; for later bundle construction only after the entire reply verifies.
+define ?%Slice(&const %VerifiedSegment) @ce148.read(%Slice(&const %SegmentKey) %keys, %SegmentReply %reply,
+		%Slice(%SegmentEvidence) %rows, %Slice(%VerifiedSegment) %slots) {
+	; An empty occurrence list never needs a request.
+	&if icmp eq i64 %keys/len, 0 { &ret(none) }
+	~r = @reader.from(%reply/paths)
+	%evidence = &try @bundle.evidence(%reply/data, ~r, %keys/len, %rows)
+	; Reject an extra proof before publishing any verified segment.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret &try @proofs.verify(%keys, %evidence, %slots)
+}
