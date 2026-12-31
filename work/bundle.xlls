@@ -47,7 +47,7 @@ define private i1 @bundle.check(%WorkPackage %pkg, %Slice(&const %Bytes) %xts) {
 }
 
 ; Delimit the unframed payload sequence with the decoded package's lengths.
-define private ?%Slice(&const %Bytes) @bundle.payloads(&ref %Reader ~r, %WorkPackage %pkg, %Slice(%Bytes) %slots) {
+define ?%Slice(&const %Bytes) @bundle.payloads(&ref %Reader ~r, %WorkPackage %pkg, %Slice(%Bytes) %slots) {
 	~i: i64 = 0
 	~next: i64 = 0
 	; Traverse every item even when it declares no external data.
@@ -63,7 +63,32 @@ define private ?%Slice(&const %Bytes) @bundle.payloads(&ref %Reader ~r, %WorkPac
 		}
 		~i = add i64 ~i, 1
 	}
-	&ret @slice.from<&const %Bytes>(%slots/data, ~next)
+	%payloads = @slice.from<&const %Bytes>(%slots/data, ~next)
+	; Reject substituted extrinsics before verifying any of the paths.
+	&if !@bundle.check(%pkg, %payloads) { &ret(none) }
+	&ret %payloads
+}
+
+; Read the segment matrix separately from the packed proof stream.
+; The caller binds the count to the decoded manifest and verifies each proof.
+define ?%Slice(&const %SegmentEvidence) @bundle.evidence(%Bytes %data, &ref %Reader ~r, i64 %count,
+		%Slice(%SegmentEvidence) %slots) {
+	; Bound the count before computing the matrix width.
+	&if icmp ugt i64 %count, 3072 { &ret(none) }
+	; Require one full segment per import, with no trailing bytes.
+	&if icmp ne i64 %data/len, &(mul i64 %count, 4104) { &ret(none) }
+	%rows = &try @slice.sub(%slots, 0, %count)
+	~i: i64 = 0
+	; Each depth is a one-byte natural followed by that many hashes.
+	&while icmp ult i64 ~i, %count {
+		%rows/data[~i]/data = &try @slice.sub(%data, &(mul i64 ~i, 4104), 4104)
+		%depth = zext i8 &(&try @reader.byte(~r)) to i64
+		; The largest segment tree has height twelve.
+		&if icmp ugt i64 %depth, 12 { &ret(none) }
+		%rows/data[~i]/path = &try @reader.take(~r, &(mul i64 %depth, 32))
+		~i = add i64 ~i, 1
+	}
+	&ret @slice.from<&const %SegmentEvidence>(%rows/data, %rows/len)
 }
 
 ; Parse the exact unpadded bundle. All returned bytes borrow the original
@@ -77,27 +102,10 @@ define ?%Bundle @bundle.read(%Bytes %wire, %Bytes %lookup, %BundleSpace %space) 
 	~bundle/wire = @slice.from<&const i8>(%wire/data, ~r/pos)
 	%keys = &try @imports.resolve(~bundle/package, %lookup, %space/keys)
 	~bundle/extrinsics = &try @bundle.payloads(~r, ~bundle/package, %space/extrinsics)
-	; Reject substituted extrinsics before verifying any of the paths.
-	&if !@bundle.check(~bundle/package, ~bundle/extrinsics) { &ret(none) }
-	%rows = &try @slice.sub(%space/evidence, 0, %keys/len)
-	~i: i64 = 0
-	; All fixed-size segments precede the first justification.
-	&while icmp ult i64 ~i, %keys/len {
-		%rows/data[~i]/data = &try @reader.take(~r, 4104)
-		~i = add i64 ~i, 1
-	}
-	~i = 0
-	; Each path counts hashes, so every legal prefix is a one-byte natural.
-	&while icmp ult i64 ~i, %keys/len {
-		%depth = zext i8 &(&try @reader.byte(~r)) to i64
-		; The largest segment tree has height twelve.
-		&if icmp ugt i64 %depth, 12 { &ret(none) }
-		%rows/data[~i]/path = &try @reader.take(~r, &(mul i64 %depth, 32))
-		~i = add i64 ~i, 1
-	}
+	%matrix = &try @reader.take(~r, &(mul i64 %keys/len, 4104))
+	%evidence = &try @bundle.evidence(%matrix, ~r, %keys/len, %space/evidence)
 	; Erasure padding must already have been removed.
 	&if icmp ne i64 ~r/pos, %wire/len { &ret(none) }
-	%evidence = @slice.from<&const %SegmentEvidence>(%rows/data, %rows/len)
 	~bundle/imports = &try @proofs.verify(%keys, %evidence, %space/verified)
 	&ret ~bundle
 }

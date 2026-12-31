@@ -372,3 +372,37 @@ report encoding scratch. Retain the input and digest slots with the
 returned guarantee. The caller schedules publication, chooses
 recipients across rotations, waits for additional signatures and
 rechecks the complete extrinsic during import.
+
+## Work-package submissions and sharing
+
+Follow the [pinned message order](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L351-L457).
+Keep empty bodies as separate messages. The `request` functions
+encode only the first body into disjoint caller storage. The
+transport supplies each length and both stream endings.
+
+| Kind | First body | Following bodies in order |
+| --- | --- | --- |
+| CE 133 | LE16 core, package | Concatenated extrinsics |
+| CE 146 | LE16 core, mappings | Package, extrinsics, imported segments, import proofs |
+| CE 134 | LE16 core, LE16 shard count, mappings | Exact prepared bundle |
+
+A mapping dictionary begins with the number of ordered 64-byte
+pairs. Each pair binds a work-package hash to a segments root.
+Resolve the required dictionary from local history, including
+the empty case. The configured guarantor restricts sharing to
+the active shard count for its target inclusion slot.
+
+Run `@ce133.start` on the first body or `@ce146.start` on the first
+two before reading large data. Both cap the package at 200 KiB,
+check assignment and historical context and execute authorization.
+Use the corresponding `finish` with that exact checked input.
+CE 133 leaves import acquisition to the guarantor. CE 146 verifies
+the supplied segments and proofs against the resolved roots.
+
+For CE 134 send the candidate bundle unchanged after preparing the
+local report. Run `@ce134.start` with the authenticated sender key,
+then use the returned mappings in `@ce134.finish`. Keep all bodies
+and decoding storage alive until local `@guarantee.prepare` with
+separate scratch completes. Compare the prepared bundle against
+the received bytes before signing. Neither initial authorization
+nor decoding alone grants permission to sign.
