@@ -339,3 +339,26 @@ reusing the group and order scratch cannot change it.
 This experiment rebuilds all groups. It does not publish to disk. A reader
 must validate the complete image against an independently supplied target
 before trusting lookups.
+
+## Reproducing the native page comparison
+
+Run the offline comparison from the repository root with the pinned trace
+directory used for the payload baseline.
+
+```sh
+python3 -B verification/storage/pages.py build/vectors --level 0
+python3 -B verification/storage/pages.py build/vectors --level 3
+```
+
+The Python reference checks every posterior against its pinned root,
+encodes each group from binary path strings and constructs the entire
+image independently of the native builder. The native codec must reproduce
+each reference record exactly. The builder receives exact capacities.
+Compare both output buffers byte for byte, including page slack. An empty
+map, a dense group and all 248 possible first differing key bits run before
+the corpus and are excluded from its totals.
+
+Across 1,000 posterior maps, each run covers 485,528 nodes in 120,445
+groups, 10,301 complete pages and 888,521,962 external record bytes.
+These are full rebuilds. The comparison measures neither incremental
+writes nor durable storage traffic.

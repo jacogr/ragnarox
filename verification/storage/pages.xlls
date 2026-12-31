@@ -1,0 +1,55 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline bridge. The host owns the arrays, disjoint scratch and exact outputs.
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-storage:group> { %Group, @group.decode, @group.encode }
+&import <rx-storage:pages> { %PageImage, %PageSpace, @pages.build }
+
+; Match entry stride before borrowing any host rows.
+define i64 @rx_page_entry_size() {
+	%end = getelementptr %Entry, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; Keep native group layout private to the implementation.
+define i64 @rx_group_size() {
+	%end = getelementptr %Group, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; Re-encode every independently generated record into a bounded buffer.
+define i1 @rx_group_roundtrip(ptr(&const i8) %data, i64 %n) {
+	~group: %Group
+	%raw = @slice.from<&const i8>(%data, %n)
+	&try @group.decode(%raw, ~group)
+	~buf: [1024 x i8]
+	%out = &try(success) @group.encode(~group, &(@slice.from(&addr(~buf[0]), 1024)))
+	&ret @str.equal(%out, %raw)
+}
+
+; Reuse order scratch after view admission. Full images must consume exactly
+; the predicted lengths, including final page padding and the last value.
+define i1 @rx_page_build(ptr(&const %Entry) %rows, i64 %count, ptr(&const %Identity) %root,
+		ptr(%Group) %groups, i64 %n, ptr(i64) %order, i64 %room,
+		ptr(i8) %pages, i64 %p, ptr(i8) %values, i64 %v) {
+	~space: %PageSpace
+	~space/groups = @slice.from(%groups, %n)
+	~space/order = @slice.from(%order, %room)
+	~space/pages = @slice.from(%pages, %p)
+	~space/values = @slice.from(%values, %v)
+	~view: %View
+	~hash: %Identity = zeroinitializer
+	%entries = @slice.from<&const %Entry>(%rows, %count)
+	&try @view.open(~hash, %root[0], %entries, ~space/order, ~view)
+	~image: %PageImage
+	%built = @pages.build(~view, ~space, ~image)
+	@view.release(~view)
+	&try %built
+	&try icmp eq i64 ~image/pages/len, %p
+	&ret icmp eq i64 ~image/values/len, %v
+}
