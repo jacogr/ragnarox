@@ -106,3 +106,33 @@ digest. The returned views borrow immutable input and caller scratch.
   [audit evaluation](../audit/evaluation.xlls) for execution and full
   report comparison. On failure use CE 138 recovery. A failed direct
   response alone cannot establish an invalid work report.
+
+## CE 137 distribution
+
+The authenticated assurer sends the shared request and finishes.
+Select an authorized guarantor and historical distribution separately.
+The reply has exactly [three messages](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L523-L555)
+followed by FIN. Use the accepted report and `@distribution.layout`
+to bound every message before allocation.
+
+1. The audit chunk occupies exactly `auditWidth` bytes.
+2. All export chunks followed by proof-page chunks occupy
+   `rows * segmentWidth` bytes. Empty exports still require this
+   second message, with an empty body.
+3. The tagged outer trace uses at most 394 bytes and ends before
+   the segment column root. The receiver reconstructs that root.
+
+Call `@ce137.reply` with the authorized recipient key, request,
+original verified distribution and separate staging buffers for
+the second and third messages. The first borrows the distribution.
+Hold every source until the transport consumes its bytes.
+
+Call `@ce137.read` with the local recipient identity. Provide one
+`%RowTrace` and one `%CustodyRow` per row. The receiver builds the
+balanced tree once, sharing sibling views between paths. Each split
+stores its digest in the first slot of the right child. Each row
+then passes through the ordinary custody proof verifier. Empty
+columns use a zero root. Keep the three messages, accepted target,
+`%ColumnTrace` and both slot arrays alive and immutable for the
+returned column. Discard all scratch after failure. Verify completion
+of both stream directions before [attaching custody](../storage/README.md#archival-availability).

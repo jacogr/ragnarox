@@ -1,0 +1,127 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-stf:refinedata> { %Segment }
+&import <rx-work:distribution> { %DistributionSpace, %ShardPair, %SegmentProof, @distribution.build, @distribution.segment }
+&import <rx-assurance:column> { %CustodyTarget, %CustodyRow, @column.complete }
+&import <rx-network:shard> { @shard.request.write }
+&import <rx-network:shardcolumn> { %RowTrace, %ColumnTrace, @ce137.reply, @ce137.read }
+
+; Use independent producer paths to check every recovered export and proof page.
+define private i1 @column.roundtrip(%Config %cfg, &const %ErasureField ~field, i64 %v, i64 %count) {
+	~input: [265 x i8] = zeroinitializer
+	~input[207] = 1
+	~input[260] = trunc i64 %count to i8
+	%wire = @slice.from<&const i8>(&addr(~input[0]), 265)
+	~segments: [2 x %Segment] = zeroinitializer
+	~segments[0]/bytes[0] = 1
+	~segments[1]/bytes[0] = 2
+	%exports = @slice.from<&const %Segment>(&addr(~segments[0]), %count)
+	~padded: [684 x i8]
+	~audit: [2046 x i8]
+	~rows: [36828 x i8]
+	~views: [3 x %Bytes]
+	~pairs: [1023 x %ShardPair]
+	~leaves: [1023 x %Bytes]
+	~space: %DistributionSpace
+	~space/padded = @slice.from(&addr(~padded[0]), 684)
+	~space/audit = @slice.from(&addr(~audit[0]), 2046)
+	~space/segments = @slice.from(&addr(~rows[0]), 36828)
+	~space/views = @slice.from(&addr(~views[0]), 3)
+	~space/pairs = @slice.from(&addr(~pairs[0]), %v)
+	~space/leaves = @slice.from(&addr(~leaves[0]), %v)
+	~dist = &try(success) @distribution.build(%cfg, ~field, %v, %wire, %wire, %exports, ~space)
+	~keys: [1023 x %ValidatorKey] = zeroinitializer
+	~labels: [1023 x [32 x i8]] = zeroinitializer
+	~i: i64 = 0
+	; Assign unique structural identities for the selected roster.
+	&while icmp ult i64 ~i, %v {
+		~labels[~i][0] = trunc i64 ~i to i8
+		~labels[~i][1] = trunc i64 &(lshr i64 ~i, 8) to i8
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~labels[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	~t: %CustodyTarget = zeroinitializer
+	~t/cfg = %cfg
+	~t/core = 1
+	~t/validators = @slice.from(&addr(~keys[0]), %v)
+	~t/spec = ~dist/spec
+	~t/rows = ~dist/layout/rows
+	%owner = ~keys[0]/ed/bytes
+	%other = ~keys[1]/ed/bytes
+	~request: [34 x i8]
+	%req = &try(success) @shard.request.write(~t, %owner, &(@slice.from(&addr(~request[0]), 34)))
+	~matrix: [4104 x i8]
+	~trace: [394 x i8]
+	%dst = @slice.from(&addr(~matrix[0]), 4104)
+	%proof = @slice.from(&addr(~trace[0]), 394)
+	&try(none) @ce137.reply(~t, %other, %req, ~dist, %dst, %proof)
+	; Preserve the outer root and padded geometry while changing the report.
+	~changed = ~t
+	~changed/spec/length = 266
+	&try(none) @ce137.reply(~changed, %owner, %req, ~dist, %dst, %proof)
+	~changed = ~t
+	~changed/spec/package = ~t/spec/erasure
+	&try(none) @ce137.reply(~changed, %owner, %req, ~dist, %dst, %proof)
+	~changed = ~t
+	~changed/spec/root = ~t/spec/erasure
+	&try(none) @ce137.reply(~changed, %owner, %req, ~dist, %dst, %proof)
+	~reply = &try(success) @ce137.reply(~t, %owner, %req, ~dist, %dst, %proof)
+	&try icmp eq i64 ~reply/segments/len, &(mul i64 ~t/rows, ~dist/layout/segmentWidth)
+	~inner: [3 x %RowTrace]
+	~slots: [3 x %CustodyRow]
+	~receive: %ColumnTrace
+	~receive/inner = @slice.from(&addr(~inner[0]), 3)
+	~receive/rows = @slice.from(&addr(~slots[0]), 3)
+	&try(none) @ce137.read(~t, %other, ~reply, ~receive)
+	~trace[1] = xor i8 ~trace[1], 1
+	&try(none) @ce137.read(~t, %owner, ~reply, ~receive)
+	~trace[1] = xor i8 ~trace[1], 1
+	; A missing or damaged proof page cannot be replaced with a shorter column.
+	&if icmp ne i64 ~t/rows, 0 {
+		%last = sub i64 ~reply/segments/len, 1
+		~reply/segments/len = %last
+		&try(none) @ce137.read(~t, %owner, ~reply, ~receive)
+		~reply/segments/len = add i64 %last, 1
+		~matrix[%last] = xor i8 ~matrix[%last], 1
+		&try(none) @ce137.read(~t, %owner, ~reply, ~receive)
+		~matrix[%last] = xor i8 ~matrix[%last], 1
+		~receive/inner/len = sub i64 ~t/rows, 1
+		&try(none) @ce137.read(~t, %owner, ~reply, ~receive)
+		~receive/inner/len = 3
+	}
+	~col = &try(success) @ce137.read(~t, %owner, ~reply, ~receive)
+	&try @column.complete(~col)
+	&try icmp eq i64 ~col/audit/chunk/index, ~dist/layout/originals
+	~i = 0
+	; Compare cells and raw sibling widths at every depth.
+	&while icmp ult i64 ~i, ~t/rows {
+		~path: %SegmentProof
+		%expected = &try(success) @distribution.segment(~dist, ~dist/layout/originals, ~i, ~space/views, ~path)
+		%seen = ~col/rows/data[~i]/shard
+		&try @str.equal(%expected/chunk/data, %seen/chunk/data)
+		&try icmp eq i64 %expected/inner/len, %seen/inner/len
+		~j: i64 = 0
+		; Compare the original trace to the rebuilt co-path before reusing storage.
+		&while icmp ult i64 ~j, %expected/inner/len {
+			&try @str.equal(%expected/inner/data[~j], %seen/inner/data[~j])
+			~j = add i64 ~j, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+&test "CE 137 authenticates every export and proof page before custody" {
+	~field: %ErasureField
+	@erasure.init(~field)
+	&try @column.roundtrip(@config.tiny(), ~field, 6, 0)
+	&try @column.roundtrip(@config.tiny(), ~field, 6, 1)
+	&try @column.roundtrip(@config.tiny(), ~field, 6, 2)
+	&try @column.roundtrip(@config.full(), ~field, 1023, 2)
+}
