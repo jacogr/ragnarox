@@ -1,0 +1,167 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local Tiny BEEFY distribution follows the durable finality journal.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-trie:root> { %Entry }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-chain:history> { @chain.target, @chain.find }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-beefy:imports> { @beefy.next }
+&import <rx-beefy:release> { @beefy.release }
+&import <rx-beefy:signing> { %BeefyInput, %BeefySigner, %BeefySigningSpace, @beefy.reserve, @beefy.record }
+&import <rx-beefy:aggregate> { %GroupContext, %GroupSpace, @beefy.combine }
+&import <rx-beefy:evidence> { %BeefyEvidence, @beefy.publish, @beefy.receive }
+&import <fixture:consensus> { %Consensus, %Finalized, @fixture.finalized }
+
+; Bound the public fixture to 32 blocks and 32 entries per map.
+%Work = &struct {
+	indices: [32 x i64], raw: [65536 x i8], links: [4096 x i8], rows: [32 x %StateEntry],
+	entries: [32 x %Entry], order: [32 x i64], blocks: [8 x %RecentBlock], peaks: [32 x %Peak],
+	validators: [6 x %ValidatorKey], row: [436 x i8]
+}
+
+; One caller-owned session for the serialized public provider.
+define i64 @rx_provider_size() {
+	&ret &sizeof(%BeefySigner)
+}
+
+; Every operation takes a fresh snapshot and uses a local predecessor hash.
+define private i1 @setup(&ref %Consensus ~node, &ref %Finalized ~f, ptr(&const %Bytes) %args,
+		&ref %Work ~b, &ref %BeefyInput ~input, &ref %BeefySigningSpace ~space) {
+	&try @fixture.finalized(~node, ~f)
+	&try icmp eq i32 ~f/chain/config/cores, 2
+	%genesis = &try(success) @chain.target(~f/chain, 0)
+	&try @str.equal(%genesis/hash, %args[0])
+	%cursor = &try(success) @chain.find(~f/chain, %args[1])
+	~input/after = &try(success) @chain.target(~f/chain, %cursor)
+	~input/heads = ~f/heads
+	~input/history = ~f/history
+	~input/changes = ~f/changes
+	~space/imports/journal = ~f/journal
+	~space/imports/indices = @slice.from(&addr(~b/indices[0]), 32)
+	~space/imports/snapshot/raw = @slice.from(&addr(~b/raw[0]), 65536)
+	~space/imports/snapshot/links = @slice.from(&addr(~b/links[0]), 4096)
+	~space/imports/snapshot/slots = @slice.from(&addr(~b/rows[0]), 32)
+	~space/imports/snapshot/map/entries = @slice.from(&addr(~b/entries[0]), 32)
+	~space/imports/snapshot/map/order = @slice.from(&addr(~b/order[0]), 32)
+	~space/imports/posterior/map = ~space/imports/snapshot/map
+	~space/imports/posterior/blocks = @slice.from(&addr(~b/blocks[0]), 8)
+	~space/imports/posterior/peaks = @slice.from(&addr(~b/peaks[0]), 32)
+	~space/imports/posterior/validators = @slice.from(&addr(~b/validators[0]), 6)
+	~space/row = @slice.from(&addr(~b/row[0]), 436)
+	&ret true
+}
+
+; Ask for the next finalized target. An empty segment is distinct from
+; invalid replay. Store only completed signatures and release by rereading.
+define i64 @rx_provider(&ref %Consensus ~node, &ref %BeefySigner ~local, i8 %op, i64 %position,
+		ptr(&const %Bytes) %args, i64 %token, i64 %now, ptr(i8) %out) {
+	~f: %Finalized
+	~b: %Work
+	~input: %BeefyInput = zeroinitializer
+	~s: %BeefySigningSpace = zeroinitializer
+	; Refuse a stale chain or journal.
+	&if !@setup(~node, ~f, %args, ~b, ~input, ~s) { &ret 0 }
+	~input/position = %position
+	~input/signer = %args[2]
+	%dst = @slice.from(%out, 290)
+	; Inspection still requires full journal and posterior verification.
+	&if icmp eq i8 %op, 0 {
+		~post: %BeefyPosterior
+		; Refuse failed imports independently of an empty segment.
+		&if %next = @beefy.next(~f/chain, ~f/db, ~input/heads, ~input/history, ~input/changes,
+				~input/after, ~s/imports, ~post) {
+			; The cursor is already at the durable tip.
+			&if !%next { &ret 1 }
+			~w = @writer.from(%dst)
+			; Publish only the validated target identity.
+			&if !@bytes.write.fixed(~w, 32, ~post/target/hash) { &ret 0 }
+			&ret 32
+		}
+		&ret 0
+	}
+	; Reserve once and copy the signed domain out of the volatile session.
+	&if icmp eq i8 %op, 1 {
+		; The public signer must be called only after acquisition succeeds.
+		&if %request = @beefy.reserve(~f/chain, ~f/db, ~input, %now, 5000, ~local, ~s) {
+			~msg = @writer.from(%dst)
+			; The Tiny local provider signs exactly 41 bytes.
+			&if !@bytes.write.fixed(~msg, 41, %request/message) { &ret 0 }
+			&ret %request/token
+		}
+		&ret 0
+	}
+	; Complete only the matching outstanding reservation.
+	&if icmp eq i8 %op, 2 {
+		%ok = @beefy.record(~f/chain, ~f/db, ~input, %token, %now, %args[3], ~local, ~s)
+		&ret zext i1 %ok to i64
+	}
+	; Recovery can release a finished reservation without another callback.
+	&if icmp ne i8 %op, 3 { &ret 0 }
+	~wire: %Bytes
+	; Publish only the packet reconstructed from this finalized position.
+	&if !@beefy.release(~f/chain, ~f/db, ~input, ~local, ~s, %dst, ~wire) { &ret 0 }
+	&ret ~wire/len
+}
+
+; Recheck the local posterior on both receipt and aggregation. A local
+; aggregate is always built from individual packets in position order.
+define i1 @rx_evidence(&ref %Consensus ~node, i8 %kind, ptr(&const %Bytes) %args, i64 %count, ptr(i8) %out) {
+	~f: %Finalized
+	~b: %Work
+	~input: %BeefyInput = zeroinitializer
+	~s: %BeefySigningSpace = zeroinitializer
+	&try @setup(~node, ~f, %args, ~b, ~input, ~s)
+	~post: %BeefyPosterior
+	%next = &try(success) @beefy.next(~f/chain, ~f/db, ~input/heads, ~input/history, ~input/changes,
+		~input/after, ~s/imports, ~post)
+	&try %next
+	~ctx: %GroupContext
+	~ctx/config = ~f/chain/config
+	~ctx/genesis = %args[0]
+	~ctx/enrollment/pin = %args[2]
+	~ctx/enrollment/manifest = %args[3]
+	~proofs: [6 x %Bytes]
+	~rows: [2208 x i8]
+	~space: %GroupSpace
+	~space/proofs = @slice.from(&addr(~proofs[0]), 6)
+	~space/rows = @slice.from(&addr(~rows[0]), 2208)
+	~indices: [6 x i16]
+	~positions: [6 x i16]
+	~signatures: [6 x %Bytes]
+	&try icmp uge i64 %count, 1
+	&try icmp ule i64 %count, 6
+	~i: i64 = 0
+	; Intake uses CE 244 or 245. Internal operation zero combines shares.
+	&while icmp ult i64 ~i, %count {
+		%body = %args[&(add i64 ~i, 4)]
+		~item: %BeefyEvidence
+		&try @beefy.receive(~ctx, ~post, %body, ~space, @slice.from(&addr(~indices[0]), 6), ~item)
+		; Never infer the stream kind from the packet.
+		&if icmp ne i8 %kind, 0 {
+			&try icmp eq i64 %count, 1
+			&try or i1 &(icmp eq i8 %kind, 244), &(icmp eq i8 %kind, 245)
+			&ret icmp eq i1 ~item/aggregate, &(icmp eq i8 %kind, 245)
+		}
+		&try !~item/aggregate
+		~positions[~i] = ~indices[0]
+		~signatures[~i] = ~item/signature
+		~i = add i64 ~i, 1
+	}
+	~group: %BeefyEvidence
+	~group/aggregate = true
+	~group/positions = @slice.from<&const i16>(&addr(~positions[0]), %count)
+	~aggregate: [48 x i8]
+	&try @beefy.combine(~ctx, ~post, ~group/positions, @slice.from<&const %Bytes>(&addr(~signatures[0]), %count),
+		~space, ~aggregate)
+	~group/signature = @slice.from<&const i8>(&addr(~aggregate[0]), 48)
+	~wire: %Bytes
+	&ret @beefy.publish(~ctx, ~post, ~group, ~space, @slice.from(%out, 236), ~wire)
+}
