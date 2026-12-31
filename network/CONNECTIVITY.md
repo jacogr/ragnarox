@@ -159,3 +159,37 @@ the selected child. No link may change during those two requests.
 A quiet startup can therefore overlap the first block with reconnects.
 Refresh snapshots on accepted changes and consume new greetings even
 if no announcement arrived.
+
+## Crossed dials in two standalone processes
+
+Generate the [public Tiny configurations](../node/README.md#build-and-exercise)
+and build a separate diagnostic listener for each optimization level.
+
+```sh
+for level in 0 3; do
+    tools/native-xllc build node/main.xlls -O"$level" -Dnode_cross --emit=obj -o build/node.o
+    bash network/transport/build.sh node
+    cp build/ragnarox "build/crossed-$level"
+    python3 -B verification/node/crossed.py "build/crossed-$level" build/public-tiny
+done
+make node
+```
+
+The controller starts validators zero and one with separate SQLite
+directories. After manager startup it waits through the five-second dial
+delay. Both owners must report an outstanding outbound handle before
+either pumps its socket. Only the diagnostic build reads scheduling
+commands from stdin and writes binary records around the ready line.
+
+The controller computes the preferred initiator from the two public
+keys. Both owners must receive UP 0 greetings on complementary roles.
+At least one must report closing the authenticated loser. Its peer can
+observe remote loss before polling that handshake. Handles are local
+to each process.
+
+Only then does each owner send a fresh CE 128 query for genesis. Each
+recipient checks the exact request on its retained generation before
+the listener rejects it as usual. This checks continued delivery on the
+winning link. Signed block import and fork choice use the separate
+[public signing panel](../node/PANEL.md). The ordinary six-node grid
+uses neither the barrier nor these probes.

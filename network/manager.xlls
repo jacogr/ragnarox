@@ -148,9 +148,22 @@ define private void @manager.publish(&ref %ManagedPeer ~p, i64 %old, &ref %PeerE
 	&ret
 }
 
+; Report only completed closes of an authenticated crossed pair.
+&cfg(define = "node_cross") {
+	&import <unistd.h> { @write }
+	; A zero tag distinguishes a completed close from an application delivery.
+	define private i1 @manager.closed(i64 %lost) {
+		~record: [2 x i64] = zeroinitializer
+		~record[1] = %lost
+		&ret icmp eq i64 &(@write(1, &addr(~record[0]), 16)), 16
+	}
+}
+
 ; Resolve a crossed connection only after matching the authenticated identity.
 define private i1 @manager.install(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %handle, i64 %expected,
 		&const %NetEvent ~event, &ref %PeerEvent ~out) {
+	; Distinguish an authenticated duplicate from other rejected candidates.
+	&cfg(define = "node_cross") { ~duplicate: i1 = false }
 	%key = @slice.from<&const i8>(&addr(~event/peer[0]), 32)
 	%outbound = icmp ult i64 %expected, ~m/count
 	; An inbound reservation is independent of the remote roster index.
@@ -168,14 +181,22 @@ define private i1 @manager.install(&ref %Manager ~m, &ref %Endpoint ~ep, i64 %ha
 				; Closing a displaced parent retires all of its children.
 				&if icmp ne i64 %lost, 0 {
 					&try(success) @link.control(~ep, &NetOp::Close, %lost, 0)
+					; A preferred challenger displaced the previous connection.
+					&cfg(define = "node_cross") { &try @manager.closed(%lost) }
 				}
 				@manager.publish(~m/peers[%i], %lost, ~out)
 				&ret true
 			}
+			; The incumbent retained the preferred connection.
+			&cfg(define = "node_cross") { ~duplicate = true }
 		}
 	}
 	; Release rejected and duplicate connections even if already authenticated.
 	&try(success) @link.control(~ep, &NetOp::Close, %handle, 0)
+	; Report success only after the provider has retired the losing parent.
+	&cfg(define = "node_cross") {
+		&if ~duplicate { &ret @manager.closed(%handle) }
+	}
 	&ret true
 }
 
