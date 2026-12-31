@@ -1,0 +1,94 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Import externally accepted blocks into an append-only fork history.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config }
+&import <rx-types:header> { @header.read }
+&import <rx-storage:time> { @time.write }
+&import <rx-storage:record> { %StoredBlock, %MapSpace, @record.encode }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
+&import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read, @catalog.write, @catalog.payload, @catalog.seal }
+&import <rx-storage:link> { @link.key, @link.fetch, @link.read, @link.decode, @link.write }
+
+%StoreSpace = &struct { map: %MapSpace, raw: %Slice(i8), link: %Slice(i8) }
+
+; Index accepted identities in insertion order for deterministic recovery.
+define private i1 @blocks.index(&const %Store ~s, i64 %count, %Bytes %hash) {
+	~key: [73 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 73))
+	&try @writer.byte(~w, 73)
+	&try @writer.le64(~w, %count)
+	&try @bytes.write.fixed(~w, 32, %hash)
+	&try @catalog.seal(~w)
+	%row = @slice.from<&const i8>(&addr(~key[0]), 73)
+	&ret @store.write(~s, &(@slice.from<&const i8>(&addr(~key[0]), 9)), %row, false)
+}
+
+; An identical retry must also find an intact complete record.
+define private i1 @blocks.duplicate(&const %Store ~s, %Bytes %key, %Bytes %digest, %Slice(i8) %raw) {
+	%row = &try(success) @store.read(~s, %key, %raw)
+	&try %row/found
+	%payload = &try(success) @catalog.payload(%row/value)
+	%actual = @slice.from<&const i8>(&addr(%row/value/data[%payload/len]), 32)
+	&ret @str.equal(%actual, %digest)
+}
+
+; Publish the block, link, index and selection invalidation together.
+define private i1 @blocks.append(%Config %cfg, &const %Store ~s, &const %StoredBlock ~b, %Bytes %record, &ref %StoreSpace ~space) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	%hash = ~b/target/hash
+	~k: [33 x i8]
+	&try @link.key(66, %hash, ~k)
+	%key = @slice.from<&const i8>(&addr(~k[0]), 33)
+	&try icmp uge i64 %record/len, 32
+	%digest = @slice.from<&const i8>(&addr(%record/data[&(sub i64 %record/len, 32)]), 32)
+	%row = &try(success) @link.fetch(~s, %hash, ~space/link)
+	; Replays leave revision, selected head and insertion order unchanged.
+	&if %row/found {
+		&try icmp ne i64 ~m/count, 0
+		%link = &try(success) @link.decode(%cfg, %hash, %row/value)
+		&try @str.equal(%link/target/root, ~b/target/root)
+		&try @str.equal(%link/digest, %digest)
+		&ret @blocks.duplicate(~s, %key, %link/digest, ~space/raw)
+	}
+	%genesis = icmp eq i64 ~b/wire/len, ~b/target/header/len
+	; Only a bare trusted genesis initializes both heads.
+	&if icmp eq i64 ~m/count, 0 {
+		&try %genesis
+		&try @time.write(~s, 0, false)
+		~m/genesis = %hash
+		~m/best = %hash
+		~m/finalized = %hash
+		~m/eligible = true
+	; Every transition extends a retained parent in the same profile.
+	} &else {
+		&try xor i1 %genesis, true
+		%parent = &try(success) @link.read(%cfg, ~s, ~b/parent, ~space/link)
+		&try icmp ult i32 %parent/slot, ~b/slot/value
+		~r: %Reader = @reader.from(~b/target/header)
+		%h = &try(success) @header.read(~r, %cfg)
+		&try @str.equal(%parent/target/root, %h/unsigned/state/bytes)
+		~m/eligible = false
+	}
+	&try icmp ne i64 ~m/count, -1
+	&try @store.write(~s, %key, %record, false)
+	&try @link.write(~s, ~b/target, %digest, ~space/link)
+	&try @blocks.index(~s, ~m/count, %hash)
+	~m/count = add i64 ~m/count, 1
+	&ret @catalog.write(%cfg, ~s, ~m)
+}
+
+; Compute the state commitment before acquiring the writer lock.
+define i1 @storage.import(%Config %cfg, &const %Store ~s, &const %StoredBlock ~b, &ref %StoreSpace ~space) {
+	%record = &try(success) @record.encode(%cfg, ~b, ~space/map, ~space/raw)
+	&try @store.begin(~s, true)
+	%ok = @blocks.append(%cfg, ~s, ~b, %record, ~space)
+	&ret @store.finish(~s, %ok)
+}

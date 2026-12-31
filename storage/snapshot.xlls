@@ -1,0 +1,71 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; A single read transaction supplies both posterior state and ancestry.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-storage:record> { %Snapshot, %MapSpace, @record.decode }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read }
+&import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read }
+&import <rx-storage:link> { @link.key, @link.read }
+
+%SnapshotSpace = &struct {
+	map: %MapSpace, raw: %Slice(i8), slots: %Slice(%StateEntry),
+	links: %Slice(i8), headers: %Slice(%Bytes)
+}
+
+; Retain the selected link and each successive ancestor in disjoint storage.
+define private i1 @snapshot.collect(%Config %cfg, &const %Store ~s, %Bytes %hash, %Bytes %root, i64 %depth, &ref %SnapshotSpace ~space, &ref %Snapshot ~out) {
+	~buf: %CatalogBytes
+	~m: %Catalog
+	&try @catalog.read(%cfg, ~s, ~buf, ~m)
+	&try icmp ne i64 ~m/count, 0
+	~key: [33 x i8]
+	&try @link.key(66, %hash, ~key)
+	%row = &try(success) @store.read(~s, &(@slice.from<&const i8>(&addr(~key[0]), 33)), ~space/raw)
+	&try %row/found
+	%b = &try(success) @record.decode(%cfg, %row/value, ~space/slots, ~space/map)
+	&try @str.equal(%b/target/hash, %hash)
+	&try @str.equal(%b/target/root, %root)
+	~out/block = %b
+	~current = &try(success) @link.read(%cfg, ~s, %hash, ~space/links)
+	&try @str.equal(~current/target/root, %root)
+	&try @str.equal(~current/target/header, %b/target/header)
+	%offset = sub i64 %row/value/len, 32
+	&try @str.equal(~current/digest, &(@slice.from<&const i8>(&addr(%row/value/data[%offset]), 32)))
+	~remaining = ~space/links
+	~n: i64 = 0
+	; Stop only at the requested depth or the trusted genesis identity.
+	&while icmp ult i64 ~n, %depth {
+		&try icmp ult i64 ~n, ~space/headers/len
+		&try icmp ult i64 ~n, ~m/count
+		~space/headers/data[~n] = ~current/target/header
+		~n = add i64 ~n, 1
+		; Avoid fetching one unused ancestor beyond the requested window.
+		&if icmp eq i64 ~n, %depth { &break }
+		; Genesis has no predecessor even if its parent bytes match a key.
+		&if @str.equal(~current/target/hash, ~m/genesis) { &break }
+		%used = add i64 ~current/target/header/len, 96
+		&try icmp ule i64 %used, ~remaining/len
+		~remaining = &try(success) @slice.sub(~remaining, %used, &(sub i64 ~remaining/len, %used))
+		%parent = &try(success) @link.read(%cfg, ~s, ~current/parent, ~remaining)
+		&try @str.equal(%parent/target/root, ~current/prior)
+		&try icmp ult i32 %parent/slot, ~current/slot
+		~current = %parent
+	}
+	~out/ancestry = @slice.from<&const %Bytes>(~space/headers/data, ~n)
+	&ret true
+}
+
+; All returned views borrow caller storage and survive database close.
+define ?%Snapshot @storage.snapshot(%Config %cfg, &const %Store ~s, %Bytes %hash, %Bytes %root, i64 %depth, &ref %SnapshotSpace ~space) {
+	; Do not disturb an already active transaction.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~out: %Snapshot = zeroinitializer
+	%ok = @snapshot.collect(%cfg, ~s, %hash, %root, %depth, ~space, ~out)
+	; Never publish a partial view on read or commit failure.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~out
+}

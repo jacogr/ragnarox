@@ -150,3 +150,53 @@ Use these views for `%StoredBlock.sealer` and `%StoredBlock.accumulated`.
 The storage read result is named `%StoreFetch` so clients can import the
 PVM and storage together. Existing callers that spell the old storage
 type `%Fetch` explicitly must update that name. Its layout is unchanged.
+
+## Accepted blocks and historical reads
+
+Use [blocks](blocks.xlls) after validating the block under the selected
+chain rules. The first call supplies the trusted genesis header with
+its complete posterior map and no extrinsic or sealer. Use a separate
+private database per chain and verify the configured genesis on recovery.
+A local checksum detects accidental damage. It cannot authenticate a
+database supplied by an untrusted party.
+
+`@storage.import` takes the accepted block and a disjoint `%StoreSpace`
+with trie workspace, space for its entire RXB1 encoding and a link
+buffer large enough for either the parent or child signed header plus
+96 bytes. The parent must already exist, have a smaller slot and have
+the posterior root named by the child. Importing an identical record
+again succeeds without changing the catalog. A changed record under the
+same signed hash fails. To check duplicates, compare the candidate's
+RXB1 digest with both the link and the independently rehashed block row.
+
+All rows below commit together. Integers use little endian. Digests
+use BLAKE2b-256. Namespaces are single ASCII bytes.
+
+| Key | Value |
+| --- | --- |
+| B + signed header hash | RXB1 complete record |
+| H + signed header hash | Posterior root, RXB1 digest, signed header, digest of preceding fields |
+| I + zero-based u64 index | Index key, signed header hash in acceptance order, digest of both |
+| M | RXM1 catalog |
+| T | Clock high-water mark in u64 JAM seconds and its digest, initialized at genesis |
+
+The 205-byte catalog starts with the four magic bytes and the eight
+`%Config` fields in declaration order and width. Three u64 fields store
+the block count, revision and signed evidence count. The 32-byte genesis,
+best and finalized hashes follow, then the one-byte eligibility flag and
+a digest over all preceding bytes.
+
+Genesis sets the block count and revision to one, starts with zero
+evidence records and sets both heads to genesis. A new block advances
+the block count and revision and clears eligibility until chain
+selection runs. A crash in this interval preserves the finalized
+identity and leaves authoring disabled. No fork data is deleted.
+
+[Snapshot](snapshot.xlls) reads one exact signed hash and posterior root
+under a single read transaction. Supply disjoint `%SnapshotSpace` buffers
+for the RXB1 bytes, decoded state slots, trie workspace, packed link
+rows and header views. Allow one link even at depth zero. For positive
+depth, reserve one link per returned header. The ancestry starts at
+the selected block and stops at genesis or the requested depth. The
+selected posterior map is the next transition's prior. All views remain
+valid after close until their caller buffers are reused.

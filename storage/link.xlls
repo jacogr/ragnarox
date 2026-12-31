@@ -1,0 +1,77 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Compact ancestry rows avoid copying every ancestor's full state.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:header> { @header.read }
+&import <rx-chain:history> { %ChainTarget }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.read, @store.write }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+
+%Link = &struct { target: %ChainTarget, parent: %Bytes, prior: %Bytes, slot: i32, digest: %Bytes }
+
+; A one-byte namespace separates header and complete block rows.
+define i1 @link.key(i8 %tag, %Bytes %hash, &ref [33 x i8] ~key) {
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~key[0]), 33))
+	&try @writer.byte(~w, %tag)
+	&ret @bytes.write.fixed(~w, 32, %hash)
+}
+
+; Read H || hash with absence preserved for first import.
+define ?%StoreFetch @link.fetch(&const %Store ~s, %Bytes %hash, %Slice(i8) %dst) {
+	~key: [33 x i8]
+	; Never look up a truncated identity.
+	&if !@link.key(72, %hash, ~key) { &ret(none) }
+	%result = &try @store.read(~s, &(@slice.from<&const i8>(&addr(~key[0]), 33)), %dst)
+	&ret %result
+}
+
+; The caller supplies the signed hash and a disjoint row buffer.
+define ?%Link @link.decode(%Config %cfg, %Bytes %hash, %Bytes %row) {
+	%payload = &try @catalog.payload(%row)
+	~r: %Reader = @reader.from(%payload)
+	~out: %Link = zeroinitializer
+	~out/target/hash = %hash
+	~out/target/root = &try @reader.take(~r, 32)
+	~out/digest = &try @reader.take(~r, 32)
+	%h = &try @header.read(~r, %cfg)
+	; Reject a second header or any other suffix.
+	&if !@reader.empty(~r) { &ret(none) }
+	~out/target/header = @slice.from<&const i8>(&addr(%payload/data[64]), &(sub i64 %payload/len, 64))
+	~id: [32 x i8]
+	@blake2b.256(~out/target/header, ~id)
+	; Bind the header to its database key independently of the checksum.
+	&if !@str.equal(%hash, &(@slice.from<&const i8>(&addr(~id[0]), 32))) { &ret(none) }
+	~out/parent = %h/unsigned/parent/bytes
+	~out/prior = %h/unsigned/state/bytes
+	~out/slot = %h/unsigned/slot/value
+	&ret ~out
+}
+
+; All referenced ancestors must exist in the same transaction.
+define ?%Link @link.read(%Config %cfg, &const %Store ~s, %Bytes %hash, %Slice(i8) %dst) {
+	%row = &try @link.fetch(~s, %hash, %dst)
+	; Missing ancestors are never interpreted as genesis.
+	&if !%row/found { &ret(none) }
+	%result = &try @link.decode(%cfg, %hash, %row/value)
+	&ret %result
+}
+
+; Commit the posterior and RXB1 checksum alongside the signed header.
+define i1 @link.write(&const %Store ~s, %ChainTarget %target, %Bytes %digest, %Slice(i8) %dst) {
+	~key: [33 x i8]
+	&try @link.key(72, %target/hash, ~key)
+	~w: %Writer = @writer.from(%dst)
+	&try @bytes.write.fixed(~w, 32, %target/root)
+	&try @bytes.write.fixed(~w, 32, %digest)
+	&try @bytes.write.fixed(~w, %target/header/len, %target/header)
+	&try @catalog.seal(~w)
+	%row = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret @store.write(~s, &(@slice.from<&const i8>(&addr(~key[0]), 33)), %row, false)
+}

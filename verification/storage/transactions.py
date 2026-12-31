@@ -91,6 +91,7 @@ def exercise(source, symbol):
 def main():
     """Exercise native contention, rollback, binary values and reopen."""
     exercise("transactions.xlls", "rx_transactions")
+    exercise("history.xlls", "rx_history")
 
 
 # Other storage fixtures reuse the same pinned build.

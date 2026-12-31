@@ -1,0 +1,34 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One persistent high-water mark protects every custody view on this chain.
+&import <lib:slice> { @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.le64, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.le64 }
+&import <rx-storage:backend> { %Store, @store.read, @store.write }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+
+; Initialize only with the first accepted genesis. Missing time on an
+; existing chain cannot silently reset the shared high-water mark.
+define i1 @time.write(&const %Store ~s, i64 %now, i1 %replace) {
+	~buf: [40 x i8]
+	~w: %Writer = @writer.from(@slice.from<i8>(&addr(~buf[0]), 40))
+	&try @writer.le64(~w, %now)
+	&try @catalog.seal(~w)
+	&ret @store.write(~s, &s"T", &(@slice.from<&const i8>(&addr(~buf[0]), 40)), %replace)
+}
+
+; Advance only inside a writer transaction and reject regression after reopen.
+define i1 @time.advance(&const %Store ~s, i64 %now) {
+	~buf: [40 x i8]
+	%row = &try(success) @store.read(~s, &s"T", &(@slice.from<i8>(&addr(~buf[0]), 40)))
+	&try %row/found
+	%payload = &try(success) @catalog.payload(%row/value)
+	~r: %Reader = @reader.from(%payload)
+	%last = &try(success) @reader.le64(~r)
+	&try @reader.empty(~r)
+	&try icmp uge i64 %now, %last
+	; Calls at one authenticated second share the durable mark.
+	&if icmp eq i64 %now, %last { &ret true }
+	&ret @time.write(~s, %now, true)
+}
