@@ -80,3 +80,45 @@ connection loss the issuer is immaterial. Complete means both halves
 finished in protocol order. Transport Acknowledged indicates receipt
 only. Neither status substitutes for checking application data or
 committing it to durable storage.
+
+## Live channel
+
+Use [link controls](link.xlls) to start each operation once. Poll
+`@link.poll` until Connected and bind the actual peer and ALPN index
+to the application context. Poll `@link.stream` until Stream, retaining
+the stream ID for replacement ordering. Give `@channel.start` the local
+handle. Supply the kind only for an outgoing stream.
+
+Each [I/O step](io.xlls) makes at most one transport call. Pump every
+endpoint once per round and let other streams advance when one returns
+Pending. Here Pending means a message is incomplete. The channel tracks
+any partial byte progress internally.
+
+* Stage each body into a disjoint caller buffer once. Keep the same
+  bytes until send returns Message. Finish only after the last send.
+* Receive exposes Kind before reading a length on an incoming stream.
+  Set the limit before the next poll. Size exposes the charged input
+  size. Retain the body buffer until Message and keep the size separately
+  because completion resets the parser. Zero-sized bodies still have
+  a distinct Message step. An empty response has only Fin.
+* A failed poll, Aborted or Lost retires the channel. The owner remains
+  responsible for resetting or stopping unwanted halves and closing
+  handles. Aborted identifies peer cancellation of a direction. Lost
+  identifies connection loss. Neither can stand in for a FIN.
+
+After building the [shared fixture](transport/ABI.md), run the signed
+CE 141 bridge from the repository root with the same target directory.
+Use the local shared library extension on macOS.
+
+```sh
+XLLC="$PWD/build/xllc" python3 -B verification/network/live.py \
+  "$CARGO_TARGET_DIR/release/librx_transport.so" \
+  "$CARGO_TARGET_DIR/release/examples/identities"
+```
+
+This fixture runs two IPv6 loopback endpoints in one process. It checks
+a signed body, changed signature and wrong authenticated sender for
+Tiny and Full. The receiver waits for request FIN before calling the
+inbox. Acceptance returns FIN and rejection resets the response half.
+This is a channel test with a fixed local head. It does not import a
+block or persist a chain.

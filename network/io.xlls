@@ -1,0 +1,158 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Poll at most one transport operation per step. The caller pumps the
+; endpoint once per round and owns the stream handle and all frame storage.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { @reader.from }
+&import <rx-network:transport> { %Endpoint, %NetCommand,
+	@transport.call, &NetOp::Send, &NetOp::Receive, &NetOp::Finish,
+	&NetStatus::Pending, &NetStatus::Data, &NetStatus::Reset, &NetStatus::Stopped,
+	&NetStatus::Closed, &NetStatus::Fin, &NetStatus::Ready }
+&import <rx-network:framing> { %FrameLimit, @frame.prefix, @frame.body, @frame.finish }
+
+&import <rx-network:channel> { %Channel, %Step, &Step::Pending, &Step::Kind, &Step::Size,
+	&Step::Message, &Step::Fin, &Step::Aborted, &Step::Lost }
+
+; The caller must pass the same immutable staged buffer on every poll.
+define private ?%Step @channel.write(&ref %Endpoint ~ep, &ref %Channel ~s, %Bytes %wire) {
+	; Never emit bytes after a terminal event.
+	&if ~s/finished { &ret(none) }
+	; Require a staged message and a valid offset.
+	&if icmp uge i64 ~s/offset, ~s/length { &ret(none) }
+	~cmd: %NetCommand = zeroinitializer
+	~cmd/op = &NetOp::Send
+	~cmd/handle = ~s/handle
+	%remaining = sub i64 ~s/length, ~s/offset
+	~cmd/input = &try @slice.sub(%wire, ~s/offset, %remaining)
+	%e = &try @transport.call(~ep, ~cmd)
+	; Backpressure leaves the pending suffix unchanged.
+	&if icmp eq i64 %e/status, &NetStatus::Pending { &ret &Step::Pending }
+	; Only a positive bounded count can consume the pending bytes.
+	&if icmp eq i64 %e/status, &NetStatus::Data {
+		; Zero cannot distinguish progress from a stalled transport.
+		&if icmp eq i64 %e/value, 0 { &ret(none) }
+		; Reject a backend count outside the offered slice.
+		&if icmp ugt i64 %e/value, %remaining { &ret(none) }
+		~s/offset = add i64 ~s/offset, %e/value
+		; Only the last accepted byte completes the send.
+		&if icmp ult i64 ~s/offset, ~s/length { &ret &Step::Pending }
+		~s/length = 0
+		&ret &Step::Message
+	}
+	; A peer stop differs from a lost connection.
+	&if icmp eq i64 %e/status, &NetStatus::Stopped { &ret &Step::Aborted }
+	; The parent can close at any point in the transfer.
+	&if icmp eq i64 %e/status, &NetStatus::Closed { &ret &Step::Lost }
+	&ret(none)
+}
+
+; FIN cannot overtake the kind or a partially written body.
+define i1 @channel.finish(&ref %Endpoint ~ep, &ref %Channel ~s) {
+	&try !~s/failed
+	&try !~s/finished
+	&try ~s/known
+	&try or i1 ~s/started, &(xor i1 ~s/opener, true)
+	&try icmp eq i64 ~s/length, 0
+	~cmd: %NetCommand = zeroinitializer
+	~cmd/op = &NetOp::Finish
+	~cmd/handle = ~s/handle
+	~s/failed = true
+	%e = &try(success) @transport.call(~ep, ~cmd)
+	&try icmp eq i64 %e/status, &NetStatus::Ready
+	~s/failed = false
+	~s/finished = true
+	&ret true
+}
+
+; Read only up to the next kind, length or body boundary. This leaves
+; coalesced bytes in the transport until the next application decision.
+; After Size, retain one full body buffer until Message. None is fatal.
+define private ?%Step @channel.read(&ref %Endpoint ~ep, &ref %Channel ~s, &ref %FrameLimit ~limit, %Slice(i8) %dst) {
+	; A direction that failed or observed FIN cannot read again.
+	&if ~s/input/ended { &ret(none) }
+	~count: i64 = 1
+	%body = icmp eq i64 ~s/input/used, 4
+	; An accepted prefix gives the exact remaining body size.
+	&if %body {
+		; Require space before consuming any bytes, even on continuation.
+		&if icmp ult i64 %dst/len, ~s/input/size { &ret(none) }
+		~count = sub i64 ~s/input/size, ~s/input/copied
+		; A zero-length body completes without another transport read.
+		&if icmp eq i64 ~count, 0 {
+			~empty = @reader.from(zeroinitializer)
+			%done = &try @frame.body(~s/input, ~empty, %dst)
+			; The empty body must have closed its frame.
+			&if !%done { &ret(none) }
+			&ret &Step::Message
+		}
+	; A known kind means the next bytes belong to the LE32 prefix.
+	} &else &if ~s/known {
+		~count = sub i64 4, ~s/input/used
+	}
+	~chunk: [16384 x i8] = zeroinitializer
+	%capacity = select i1 &(icmp ult i64 ~count, 16384), i64 ~count, i64 16384
+	~cmd: %NetCommand = zeroinitializer
+	~cmd/op = &NetOp::Receive
+	~cmd/handle = ~s/handle
+	~cmd/output = @slice.from(&addr(~chunk[0]), %capacity)
+	%e = &try @transport.call(~ep, ~cmd)
+	; Backpressure is independent of the current parse state.
+	&if icmp eq i64 %e/status, &NetStatus::Pending { &ret &Step::Pending }
+	; Require a known kind and no partial frame on FIN.
+	&if icmp eq i64 %e/status, &NetStatus::Fin {
+		; A stream cannot finish before identifying its protocol.
+		&if !~s/known { &ret(none) }
+		; A truncated frame invalidates the entire exchange.
+		&if !@frame.finish(~s/input) { &ret(none) }
+		&ret &Step::Fin
+	}
+	; A reset or lost connection cannot provide a body.
+	&if icmp ne i64 %e/status, &NetStatus::Data {
+		; Reset is an explicit decision by the sender.
+		&if icmp eq i64 %e/status, &NetStatus::Reset { &ret &Step::Aborted }
+		; Report link failure independently of cancellation.
+		&if icmp eq i64 %e/status, &NetStatus::Closed { &ret &Step::Lost }
+		&ret(none)
+	}
+	; No empty or out-of-range data events are valid.
+	&if icmp eq i64 %e/value, 0 { &ret(none) }
+	; The slice must cover only initialized returned bytes.
+	&if icmp ugt i64 %e/value, %capacity { &ret(none) }
+	; The application selects a handler and budget before reading lengths.
+	&if !~s/known {
+		~s/known = true
+		~s/kind = ~chunk[0]
+		&ret &Step::Kind
+	}
+	~r = @reader.from(@slice.from<&const i8>(&addr(~chunk[0]), %e/value))
+	; A bounded read never crosses into a second message.
+	&if %body {
+		%full = &try @frame.body(~s/input, ~r, %dst)
+		&ret select i1 %full, i8 &Step::Message, i8 &Step::Pending
+	}
+	%ready = &try @frame.prefix(~s/input, ~r, ~limit)
+	&ret select i1 %ready, i8 &Step::Size, i8 &Step::Pending
+}
+
+; Latch failure before polling so a failed call cannot be retried after
+; an unknown number of bytes crossed the transport boundary.
+define ?%Step @channel.send(&ref %Endpoint ~ep, &ref %Channel ~s, %Bytes %wire) {
+	; A previous terminal result disables both directions.
+	&if ~s/failed { &ret(none) }
+	~s/failed = true
+	%step = &try @channel.write(~ep, ~s, %wire)
+	~s/failed = or i1 &(icmp eq i8 %step, &Step::Aborted), &(icmp eq i8 %step, &Step::Lost)
+	&ret %step
+}
+
+; Surface the kind and charged size before reading into application storage.
+; Any refused length, invalid buffer or truncated FIN retires the channel.
+define ?%Step @channel.receive(&ref %Endpoint ~ep, &ref %Channel ~s, &ref %FrameLimit ~limit, %Slice(i8) %dst) {
+	; No stream can recover framing after a terminal error.
+	&if ~s/failed { &ret(none) }
+	~s/failed = true
+	%step = &try @channel.read(~ep, ~s, ~limit, %dst)
+	~s/failed = or i1 &(icmp eq i8 %step, &Step::Aborted), &(icmp eq i8 %step, &Step::Lost)
+	&ret %step
+}
