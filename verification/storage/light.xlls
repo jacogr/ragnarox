@@ -1,0 +1,82 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify one light cache through real creation, reopen and eviction.
+&import <lib:slice> { @slice.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-trie:node> { %Key, %Node, @trie.leaf, @trie.identity }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial }
+&import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:witness> { %LightTarget, %LightResult, &Coverage::Unknown, &Coverage::Present, &Coverage::Absent }
+&import <rx-storage:light> { %Light, @light.open, @light.put, @light.get, @light.evict }
+
+; Step zero writes verified evidence. Step one reopens and evicts a single
+; key. Step two checks durable unknown coverage and a surviving proof.
+define private i1 @exercise(&ref %Files ~files, &const %StoreID ~id, i64 %step) {
+	~db: %Light
+	~floor: %Tip
+	&try @tip.initial(~id, ~floor)
+	~log: [4096 x i8]
+	~rows: [8 x %JournalRow]
+	~space: [2048 x i8]
+	%bytes = @slice.from<i8>(&addr(~log[0]), 4096)
+	%index = @slice.from(&addr(~rows[0]), 8)
+	%arena = @slice.from<i8>(&addr(~space[0]), 2048)
+	%cfg = @config.tiny()
+	&try @light.open(~files, %cfg, ~id, ~floor, %bytes, %index, %arena, ~db)
+	~target: %LightTarget
+	~raw: [297 x i8] = zeroinitializer
+	%header = @slice.from<&const i8>(&addr(~raw[0]), 297)
+	@blake2b.256(%header, ~target/hash)
+	~key: %Key = zeroinitializer
+	~gap: %Key = zeroinitializer
+	~gap[30] = 1
+	~node: %Node
+	@trie.leaf(~key, zeroinitializer, ~node)
+	@trie.identity(~node, ~target/root)
+	%proof = @slice.from<&const i8>(&addr(~node[0]), 64)
+	~pair: [32 x i8] = zeroinitializer
+	%body = @slice.from<&const i8>(&addr(~pair[0]), 32)
+	~scratch: [512 x i8]
+	~metadata: [512 x i8]
+	%dst = @slice.from<i8>(&addr(~scratch[0]), 512)
+	%meta = @slice.from<i8>(&addr(~metadata[0]), 512)
+	~result: %LightResult
+	; No initial evidence, including a failed put, can prove absence.
+	&if icmp eq i64 %step, 0 {
+		&try !@light.put(~db, ~target, %header, ~key, %proof, zeroinitializer, %dst)
+		&try @light.get(~db, ~target, ~key, %meta, %dst, ~result)
+		&try icmp eq i8 ~result/coverage, &Coverage::Unknown
+		&try @light.put(~db, ~target, %header, ~key, %proof, %body, %dst)
+		&try @light.put(~db, ~target, %header, ~gap, %proof, zeroinitializer, %dst)
+	}
+	&try @light.get(~db, ~target, ~gap, %meta, %dst, ~result)
+	&try icmp eq i8 ~result/coverage, &Coverage::Absent
+	&try @light.get(~db, ~target, ~key, %meta, %dst, ~result)
+	; The prior eviction affects only the exact key.
+	&if icmp eq i64 %step, 2 {
+		&ret icmp eq i8 ~result/coverage, &Coverage::Unknown
+	}
+	&try icmp eq i8 ~result/coverage, &Coverage::Present
+	&try icmp eq i64 ~result/value/len, 0
+	; Reopen before exercising durable eviction.
+	&if icmp eq i64 %step, 1 { &try @light.evict(~db, ~target, ~key) }
+	~target/hash[0] = xor i8 ~target/hash[0], 1
+	&try @light.get(~db, ~target, ~gap, %meta, %dst, ~result)
+	&ret icmp eq i8 ~result/coverage, &Coverage::Unknown
+}
+
+; Each step owns a fresh descriptor set and disjoint decoder scratch.
+define i1 @rx_light(i32 %parent, i1 %light, i64 %step) {
+	~id: %StoreID = zeroinitializer
+	~id/light = %light
+	; A fourth probe deliberately tries opening the incompatible mode.
+	&if icmp eq i64 %step, 0 { &try @files.create(%parent, &s"db\00", ~id) }
+	~files: %Files
+	&try @files.acquire_existing(%parent, &s"db\00", ~files)
+	%ok = @exercise(~files, ~id, %step)
+	&try @files.close(~files)
+	&ret %ok
+}
