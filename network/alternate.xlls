@@ -1,0 +1,57 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One authenticated alternative for the first page of a single reverse walk.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-chain:history> { %Chain, @chain.find }
+&import <rx-network:catchup> { %Trail }
+
+%Alternate = &struct {
+	original: i64, expires: i64, target: [32 x i8], peer: [32 x i8], generation: i64
+}
+
+; Bind one window to the initial authenticated request. Continuations and
+; replacements do not open another window for the same walk.
+define void @alternate.start(&ref %Alternate ~a, &const %Trail ~walk, i64 %generation, i64 %expires) {
+	~a = zeroinitializer
+	~a/target = ~walk/next
+	~a/original = %generation
+	~a/expires = %expires
+	&ret
+}
+
+; Keep the first different peer only. Later hints cannot renew a deadline,
+; substitute a different target or silently rebind a replacement connection.
+define i1 @alternate.offer(&ref %Alternate ~a, %Bytes %source, %Bytes %hash, %Bytes %peer, i64 %generation) {
+	&try icmp ne i64 ~a/original, 0
+	&try icmp ne i64 ~a/expires, 0
+	&try icmp eq i64 ~a/generation, 0
+	&try icmp ne i64 %generation, 0
+	&try icmp eq i64 %peer/len, 32
+	&try !@str.equal(%source, %peer)
+	&try @str.equal(%hash, @slice.from<&const i8>(&addr(~a/target[0]), 32))
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~a/peer[0]), ptr %peer/data, i64 32, i1 false)
+	~a/generation = %generation
+	&ret true
+}
+
+; Consume even on failure. Call only once the primary request has retired.
+define i1 @alternate.take(&ref %Alternate ~a, &const %Trail ~walk, &const %Chain ~chain,
+		i64 %now, i64 %original, i64 %generation, &ref [32 x i8] ~source) {
+	%held = ~a
+	~a = zeroinitializer
+	&try icmp ne i64 %held/generation, 0
+	&try icmp eq i64 %generation, %held/generation
+	&try or i1 &(icmp uge i64 %now, %held/expires), &(icmp ne i64 %original, %held/original)
+	&try ~walk/active
+	&try !~walk/ready
+	&try icmp eq i64 ~walk/count, 0
+	%target = @slice.from<&const i8>(&addr(~walk/next[0]), 32)
+	~expected = %held/target
+	&try @str.equal(%target, @slice.from<&const i8>(&addr(~expected[0]), 32))
+	&try(none) @chain.find(~chain, %target)
+	~source = %held/peer
+	&ret true
+}

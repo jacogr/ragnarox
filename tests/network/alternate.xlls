@@ -1,0 +1,89 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:catchup> { %Trail }
+&import <rx-network:alternate> { %Alternate, @alternate.start, @alternate.offer, @alternate.take }
+
+; A hint must describe the same sealed target on another live connection.
+&test "CE 128 remembers only the first matching alternate until expiry" {
+	~walk: %Trail = zeroinitializer
+	~walk/active = true
+	~walk/next[0] = 9
+	~chain: %Chain = zeroinitializer
+	~a: %Alternate
+	~source: [32 x i8] = zeroinitializer
+	~peer: [32 x i8] = zeroinitializer
+	~peer[0] = 3
+	%first = @slice.from<&const i8>(&addr(~source[0]), 32)
+	%second = @slice.from<&const i8>(&addr(~peer[0]), 32)
+	%target = @slice.from<&const i8>(&addr(~walk/next[0]), 32)
+	; A missing session deadline cannot authorize a retry.
+	@alternate.start(~a, ~walk, 7, 0)
+	&try !@alternate.offer(~a, %first, %target, %second, 8)
+	@alternate.start(~a, ~walk, 7, 5010)
+	&try !@alternate.offer(~a, %first, %second, %second, 8)
+	&try !@alternate.offer(~a, %first, %target, %first, 7)
+	&try !@alternate.offer(~a, %first, %target, %second, 0)
+	&try @alternate.offer(~a, %first, %target, %second, 8)
+	&try !@alternate.offer(~a, %first, %target, %second, 8)
+	~peer[0] = 4
+	&try !@alternate.offer(~a, %first, %target, %second, 11)
+	&try icmp eq i64 ~a/expires, 5010
+	&try @alternate.take(~a, ~walk, ~chain, 5010, 7, 8, ~source)
+	&try icmp eq i8 ~source[0], 3
+	&try !@alternate.offer(~a, %first, %target, %second, 11)
+	&try !@alternate.take(~a, ~walk, ~chain, 5020, 7, 8, ~source)
+}
+
+; Revalidation applies equally to timeouts and early loss of the source.
+&test "CE 128 consumes stale alternatives and rechecks the active target" {
+	~walk: %Trail = zeroinitializer
+	~walk/active = true
+	~walk/next[0] = 9
+	~nodes: [1 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/entries = @slice.from(&addr(~nodes[0]), 1)
+	~nodes[0]/hash = ~walk/next
+	~a: %Alternate
+	~source: [32 x i8] = zeroinitializer
+	~peer: [32 x i8] = zeroinitializer
+	~peer[0] = 3
+	%first = @slice.from<&const i8>(&addr(~source[0]), 32)
+	%second = @slice.from<&const i8>(&addr(~peer[0]), 32)
+	%target = @slice.from<&const i8>(&addr(~walk/next[0]), 32)
+	@alternate.start(~a, ~walk, 7, 5010)
+	&try @alternate.offer(~a, %first, %target, %second, 8)
+	~trial = ~a
+	&try !@alternate.take(~trial, ~walk, ~chain, 5009, 7, 8, ~source)
+	~trial = ~a
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 10, ~source)
+	&try !@alternate.take(~trial, ~walk, ~chain, 5011, 7, 8, ~source)
+	~trial = ~a
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 0, ~source)
+	~trial = ~a
+	~chain/count = 1
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 8, ~source)
+	~chain/count = 0
+	~trial = ~a
+	~walk/next[0] = 8
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 8, ~source)
+	~walk/next[0] = 9
+	~trial = ~a
+	~walk/count = 1
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 8, ~source)
+	~walk/count = 0
+	; A cancelled or completed walk must not be reopened.
+	~trial = ~a
+	~walk/active = false
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 8, ~source)
+	~walk/active = true
+	~trial = ~a
+	~walk/ready = true
+	&try !@alternate.take(~trial, ~walk, ~chain, 5010, 7, 8, ~source)
+	~walk/ready = false
+	&try icmp eq i8 ~source[0], 0
+	&try @alternate.take(~a, ~walk, ~chain, 20, 0, 8, ~source)
+	&try icmp eq i8 ~source[0], 3
+}
