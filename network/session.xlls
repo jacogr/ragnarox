@@ -130,6 +130,14 @@ define private ?i64 @network.session.locate(&const %NetworkSession ~s, %Bytes %p
 	&ret(none)
 }
 
+; Observe an admitted connection without starting a stream. Compare
+; generations only within this endpoint's lifetime. Zero means unavailable.
+define i64 @network.session.generation(&const %NetworkSession ~s, %Bytes %peer) {
+	; The current roster and the reconciled lane must agree on the parent.
+	&if %i = @network.session.locate(~s, %peer) { &ret ~s/lanes[%i]/parent }
+	&ret i64 0
+}
+
 ; A reconnected peer cannot inherit a pending query from a displaced parent.
 define i1 @network.session.pending(&const %NetworkSession ~s, %Bytes %peer) {
 	%i = &try(success) @network.session.locate(~s, %peer)
@@ -168,13 +176,17 @@ define i1 @network.session.state(&ref %NetworkSession ~s, %Bytes %peer, &const %
 	&ret true
 }
 
-; Queue a bundle request or a signed judgment on the standard profile.
+; Request a column (CE 137) or bundle (CE 147), or publish a signed
+; assurance (CE 141) or judgment (CE 145) on the standard profile.
 ; The owner must retain the admitted assignment until validation or retry.
 define i1 @network.session.audit(&ref %NetworkSession ~s, %Bytes %peer, i8 %kind, %Bytes %body) {
 	; A judgment body is a nonempty bounded batch with no item count.
 	&if icmp eq i8 %kind, 145 {
 		&try icmp ne i64 %body/len, 0
 		&try icmp ule i64 %body/len, &(@network.exchange.width(%kind))
+	; An assurance carries exactly one Tiny statement.
+	} &else &if icmp eq i8 %kind, 141 {
+		&try icmp eq i64 %body/len, 97
 	; A column is addressed by its erasure root and assigned index.
 	} &else &if icmp eq i8 %kind, 137 {
 		&try icmp eq i64 %body/len, 34
@@ -388,6 +400,10 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 					&try icmp ne i64 %body/len, 0
 				; A shard request also carries the two-byte owner position.
 				} &else { &try icmp eq i64 %body/len, 34 }
+			; Only a clean empty FIN can confirm an outgoing assurance.
+			} &else &if icmp eq i8 ~t/channel/kind, 141 {
+				%width = select i1 ~t/channel/opener, i64 0, i64 97
+				&try icmp eq i64 %body/len, %width
 			; A successful publication returns only the original request and FIN.
 			} &else &if icmp eq i8 ~t/channel/kind, 145 {
 				&try icmp eq i1 ~t/channel/opener, &(icmp eq i64 %body/len, 0)
@@ -454,9 +470,9 @@ define private i1 @network.session.work(&ref %NetworkTransfer ~t, &ref %NetworkB
 define private i1 @network.session.decision(&ref %NetworkTransfer ~t, %NetworkDecision %decision) {
 	; A deferred event stays in delivery with the same absolute deadline.
 	&if icmp eq i8 %decision, &NetworkDecision::Defer { &ret true }
-	; Accepting a judgment authorizes the return FIN. Rejection closes
+	; Accepting a publication authorizes the return FIN. Rejection closes
 	; the stream without a receipt. The sender consumes only a clean FIN.
-	&if icmp eq i8 ~t/channel/kind, 145 {
+	&if or i1 &(icmp eq i8 ~t/channel/kind, 145), &(icmp eq i8 ~t/channel/kind, 141) {
 		%accept = icmp eq i8 %decision, &NetworkDecision::Accept
 		%reply = and i1 %accept, &(xor i1 ~t/channel/opener, true)
 		~t/token = 0

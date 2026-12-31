@@ -22,6 +22,8 @@ def extra(path, adapter, level):
     ptr = c.c_void_p
     lib.rx_generation.argtypes = [ptr, U]
     lib.rx_generation.restype = U
+    lib.rx_admitted.argtypes = [ptr, ptr]
+    lib.rx_admitted.restype = U
     # Keep both the token and the underlying handle at their native width.
     for name, args in (("refresh", [ptr]), ("sibling", [ptr, ptr]), ("selected", [ptr, U, ptr])):
         fn = getattr(lib, "rx_"+name)
@@ -41,6 +43,10 @@ def quiet(nodes, lib, probe, start, level):
              if i != j and (i//2 == j//2 or i%2 == j%2)}
     pins = [(n, i, peer) for n in nodes for i, peer in enumerate(k for k in n.ports if k != n.key)]
     original = {(n.key, k): n.links[k][0] for n, i, k in pins}
+    # The manager has connected, but the session has yet to reconcile any lane.
+    for n, i, k in pins:
+        require(not probe.rx_admitted(n.owner, c.byref(view(k))), "unreconciled parent")
+    disconnected = False
     losses, seen, again = {}, set(), set()
     idle = None
     # Keep servicing the provider while the entire grid is application-idle.
@@ -67,6 +73,15 @@ def quiet(nodes, lib, probe, start, level):
         for n, i, k in pins:
             key = n.key, k
             handle = probe.rx_generation(n.owner, i)
+            admitted = probe.rx_admitted(n.owner, c.byref(view(k)))
+            require(admitted in (0, handle), "stale session generation")
+            # A disconnected parent cannot identify a live session.
+            if not handle:
+                require(not admitted, "disconnected peer")
+                disconnected = True
+            # A live session keeps the same generation across stream operations.
+            if idle is not None and key not in losses and handle == original[key]:
+                require(admitted == handle, "unstable live generation")
             # Record the first lost generation even if replacement is immediate.
             if handle != original[key]:
                 require(idle is not None, "unstable startup")
@@ -81,9 +96,15 @@ def quiet(nodes, lib, probe, start, level):
         if idle is not None and t-idle >= 35000 and len(losses) == 30 and again == edges:
             current = {(n.key, k): probe.rx_generation(n.owner, i) for n, i, k in pins}
             # A partial mesh cannot prove recovery on non-grid links.
-            if all(current.values()):
+            if all(current.values()) and all(probe.rx_admitted(n.owner, c.byref(view(k))) == current[n.key, k]
+                                             for n, i, k in pins):
                 break
         time.sleep(0.005)
+    require(disconnected, "no disconnect observed")
+    # Include peers outside the greeting grid and keys absent from the roster.
+    for n, i, k in pins:
+        require(current[n.key, k] != original[n.key, k], "reused parent")
+        require(not probe.rx_admitted(n.owner, c.byref(view(n.key))), "self admitted")
     first = min(losses.values())
     require(first >= 27000, "premature loss")
     print(level, "first idle loss ms", first, "last", max(losses.values()), "renewed", len(again), flush=True)
