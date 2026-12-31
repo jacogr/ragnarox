@@ -1,0 +1,122 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Node, %Identity, @trie.identity, @trie.branch }
+&import <rx-trie:root> { %Entry }
+&import <rx-network:range> { %StateQuery }
+&import <rx-network:proof> { @ce129.verify }
+
+; Three keys start with 00, 40 and 80. The second leaf is interior and
+; contributes only its identity. The first and last leaves have empty values.
+define private void @fixture(&ref [5 x %Node] ~nodes, &ref %Identity ~root) {
+	~nodes = zeroinitializer
+	~nodes[2][0] = 128
+	~nodes[3][0] = 128
+	~nodes[3][1] = 128
+	~middle: %Node = zeroinitializer
+	~middle[0] = 129
+	~middle[1] = 64
+	~middle[32] = 9
+	~a: %Identity
+	~b: %Identity
+	@trie.identity(~nodes[2], ~a)
+	@trie.identity(~middle, ~b)
+	@trie.branch(~a, ~b, ~nodes[1])
+	@trie.identity(~nodes[1], ~a)
+	@trie.identity(~nodes[3], ~b)
+	@trie.branch(~a, ~b, ~nodes[0])
+	@trie.identity(~nodes[0], ~root)
+	~nodes[4] = ~nodes[3]
+	&ret
+}
+
+; Root independently calculated with Python hashlib.blake2b(digest_size=32).
+&test "CE 129 binds the header, posterior and every interior row" {
+	~nodes: [5 x %Node]
+	~root: %Identity
+	@fixture(~nodes, ~root)
+	&try @str.equal(@slice.from<&const i8>(&addr(~root[0]), 32), &s"\12\5E\11\75\CE\50\A8\D3\3F\A0\EB\96\AB\1A\B4\35\92\A5\B0\CA\95\60\BB\D9\EA\72\2E\59\5A\5B\95\FA")
+	~q: %StateQuery = zeroinitializer
+	~q/hi[0] = 255
+	~q/maximum = 361
+	~hash: %Identity = zeroinitializer
+	~buf: [97 x i8] = zeroinitializer
+	~buf[32] = 64
+	~buf[63] = 1
+	~buf[64] = 9
+	~buf[65] = 128
+	%body = @slice.from<&const i8>(&addr(~buf[0]), 97)
+	%proof = @slice.from<&const i8>(&addr(~nodes[0][0]), 256)
+	~space: [3 x %Entry]
+	%rows = @slice.from(&addr(~space[0]), 3)
+	%page = &try(success) @ce129.verify(~q, ~hash, ~root, %proof, %body, %rows)
+	&try icmp eq i64 %page/len, 3
+	&try icmp eq i8 %page/data[2]/key[0], 128
+	~hash[31] = 1
+	&try(none) @ce129.verify(~q, ~hash, ~root, %proof, %body, %rows)
+	~hash[31] = 0
+	~root[0] = xor i8 ~root[0], 128
+	&try(none) @ce129.verify(~q, ~hash, ~root, %proof, %body, %rows)
+	~root[0] = xor i8 ~root[0], 128
+	~buf[64] = 8
+	&try(none) @ce129.verify(~q, ~hash, ~root, %proof, %body, %rows)
+	; Omit the middle pair entirely while retaining both valid endpoints.
+	~buf[32] = 128
+	~buf[63] = 0
+	&try(none) @ce129.verify(~q, ~hash, ~root, %proof, @slice.from<&const i8>(&addr(~buf[0]), 64), %rows)
+}
+
+; Parent-before-child order permits interleaving the two sibling paths.
+&test "CE 129 requires exactly the union of both boundary paths" {
+	~nodes: [5 x %Node]
+	~root: %Identity
+	@fixture(~nodes, ~root)
+	~q: %StateQuery = zeroinitializer
+	~q/lo[0] = 32
+	~q/hi[0] = 128
+	~q/maximum = 1024
+	~buf: [65 x i8] = zeroinitializer
+	~buf[0] = 64
+	~buf[31] = 1
+	~buf[32] = 9
+	~buf[33] = 128
+	%body = @slice.from<&const i8>(&addr(~buf[0]), 65)
+	%proof = @slice.from<&const i8>(&addr(~nodes[0][0]), 256)
+	~space: [2 x %Entry]
+	%rows = @slice.from(&addr(~space[0]), 2)
+	&try(success) @ce129.verify(~q, ~q/hash, ~root, %proof, %body, %rows)
+	&try(none) @ce129.verify(~q, ~q/hash, ~root, @slice.from<&const i8>(&addr(~nodes[0][0]), 320), %body, %rows)
+	&try(none) @ce129.verify(~q, ~q/hash, ~root, @slice.from<&const i8>(&addr(~nodes[0][0]), 192), %body, %rows)
+	~nodes[3] = ~nodes[2]
+	~nodes[2] = ~nodes[1]
+	~nodes[1] = ~nodes[4]
+	&try(success) @ce129.verify(~q, ~q/hash, ~root, %proof, %body, %rows)
+	%parent = ~nodes[2]
+	~nodes[2] = ~nodes[3]
+	~nodes[3] = %parent
+	&try(none) @ce129.verify(~q, ~q/hash, ~root, %proof, %body, %rows)
+}
+
+; A start-path gap proves only the interval covered by that divergence.
+&test "CE 129 rejects empty pages hiding an intersecting sibling" {
+	~nodes: [5 x %Node]
+	~root: %Identity = zeroinitializer
+	~q: %StateQuery = zeroinitializer
+	~q/lo[0] = 32
+	~q/hi[0] = 63
+	~q/maximum = 200
+	&try(success) @ce129.verify(~q, ~q/hash, ~root, zeroinitializer, zeroinitializer, zeroinitializer)
+	@fixture(~nodes, ~root)
+	%proof = @slice.from<&const i8>(&addr(~nodes[0][0]), 192)
+	&try(success) @ce129.verify(~q, ~q/hash, ~root, %proof, zeroinitializer, zeroinitializer)
+	~q/maximum = 199
+	&try(none) @ce129.verify(~q, ~q/hash, ~root, %proof, zeroinitializer, zeroinitializer)
+	~q/maximum = 200
+	~q/hi[0] = 64
+	&try(none) @ce129.verify(~q, ~q/hash, ~root, %proof, zeroinitializer, zeroinitializer)
+	~q/lo[0] = 0
+	~q/hi[0] = 0
+	&try(none) @ce129.verify(~q, ~q/hash, ~root, %proof, zeroinitializer, zeroinitializer)
+}
