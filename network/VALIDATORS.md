@@ -44,3 +44,65 @@ public fixtures from `verification/validator/edkeys.py`. For each profile
 sign with `ed25519(1, message, first=V-1)`. The message is ASCII
 `jam_available` followed by Python hashlib BLAKE2b-256 over a zero
 parent and the fixed-width little-endian bitmap with only bit C-1 set.
+
+## Shard requests
+
+CE 137 and CE 138 requests consist of the erasure root and a little-endian u16
+[assigned index](../work/AVAILABILITY.md#assigned-shard-coordinates).
+Require 34 bytes. Select a current-format custody target from trusted
+history. Use `@shard.request.write` to prepare a request and
+`@shard.request.read` to compare it with that target before serving.
+The owner is the CE 137 requester or the CE 138 responder. Use the
+authenticated connection key for a remote owner and the configured
+identity for a local owner. Check the other party's role separately.
+A local policy may throttle or decline non-validator audit requests.
+
+## CE 138 audit shard
+
+After a single request and its FIN, the responder sends exactly two
+[JAMNP-S bodies](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L557-L582)
+and finishes. Require the exact audit width from `@distribution.layout`
+and cap the second body at 427 bytes before allocation. The latter is
+a top-down trace of at most ten tagged siblings. Each digest takes
+33 bytes including tag zero. A raw pair takes 65 bytes with tag one.
+Only subtrees of size two or three can contribute a raw sibling, so
+there are at most two. A final tag zero and segment column root follow.
+The empty column also has this final field.
+
+- Call `@ce138.reply` with freshly recovered custody and serialize
+  serving against changes. Keep the custody and justification buffer
+  alive through the last write. A completed audit cannot authorize a
+  reply once all holds are closed.
+- Call `@ce138.read` on both messages with the requested target and
+  authenticated responder. Keep both messages and a separate
+  `%ShardTrace` per response immutable through recovery. Use distinct verified
+  shards for [bundle recovery](../work/AVAILABILITY.md#audit-recovery).
+  Discard malformed replies and retry another eligible owner.
+
+## CE 136 and 147 retrieval
+
+These streams have one request body and one response body with
+clean FIN on each side. Check peer roles, local history and serving
+rights first. Pass the original request and the exact response to
+the same function at each end. The server checks its locally selected
+object before sending any bytes. The client supplies its own requested
+digest. The returned views borrow immutable input and caller scratch.
+
+- [CE 136](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L487-L505)
+  uses a 32-byte work-report hash. Prioritize auditors that reported
+  a negative judgment. Bound the reply to 65,536 bytes locally. This
+  accommodates the 49,152-byte output budget, at most 16 digest records
+  and all bounded metadata. `@ce136.report` checks the digest and
+  consumes one complete report under the specified profile. Provide
+  space for 16 work digests. Check the report against local history
+  before using any associated judgment.
+- [CE 147](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L580-L597)
+  uses a 32-byte erasure root. Require exactly the unpadded length
+  from the accepted report, at most 13,904,950 bytes. Use
+  `@ce147.bundle` with the report and [bundle scratch](../work/PROOFS.md).
+  The package digest covers only the prefix. Extrinsics and proven
+  imports follow. A direct response carries no erasure proof.
+  Supply the original bytes as `%AuditEvidence.direct` to
+  [audit evaluation](../audit/evaluation.xlls) for execution and full
+  report comparison. On failure use CE 138 recovery. A failed direct
+  response alone cannot establish an invalid work report.

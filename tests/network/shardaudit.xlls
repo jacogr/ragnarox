@@ -1,0 +1,120 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-assurance:column> { %CustodyTarget, @column.legacy, @column.start, @column.audit }
+&import <rx-assurance:retention> { %CustodyClock, %Obligation, @custody.start, @custody.attach, @custody.audited }
+&import <rx-network:shard> { %ShardTrace, @shard.request.read, @shard.request.write }
+&import <rx-network:shardaudit> { %AuditReply, @ce138.reply, @ce138.read }
+
+; Independent outer trace for the first validator on core one. Siblings
+; are zero strings with the GP widths. The segment column is empty.
+define private i1 @audit.case(%Config %cfg, i64 %v, i64 %index, %Bytes %root, i64 %depth, i64 %pairs) {
+	~keys: [1023 x %ValidatorKey] = zeroinitializer
+	~labels: [1023 x [32 x i8]] = zeroinitializer
+	~i: i64 = 0
+	; Stand in for a known historical roster with distinct structural identities.
+	&while icmp ult i64 ~i, %v {
+		~labels[~i][0] = trunc i64 ~i to i8
+		~labels[~i][1] = trunc i64 &(lshr i64 ~i, 8) to i8
+		~keys[~i]/ed/bytes = @slice.from<&const i8>(&addr(~labels[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	%owner = ~keys[0]/ed/bytes
+	%other = ~keys[1]/ed/bytes
+	~t: %CustodyTarget = zeroinitializer
+	~t/cfg = %cfg
+	~t/core = 1
+	~t/validators = @slice.from(&addr(~keys[0]), %v)
+	~t/spec/length = 1
+	~t/spec/shards = %v
+	~t/spec/root/bytes = %owner
+	~t/spec/package/bytes = %other
+	~t/spec/erasure/bytes = %root
+	~raw: [35 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~raw[0]), 34)
+	%req = &try(success) @shard.request.write(~t, %owner, %dst)
+	&try icmp eq i64 %req/len, 34
+	&try @str.equal(%root, &(@slice.from<&const i8>(&addr(~raw[0]), 32)))
+	&try icmp eq i8 ~raw[32], &(trunc i64 %index to i8)
+	&try icmp eq i8 ~raw[33], &(trunc i64 &(lshr i64 %index, 8) to i8)
+	&try @shard.request.read(~t, %owner, %req)
+	&try !@shard.request.read(~t, %other, %req)
+	&try !@shard.request.read(~t, %owner, &(@slice.from<&const i8>(&addr(~raw[0]), 35)))
+	~old = @column.legacy(~t)
+	&try(none) @shard.request.write(~old, %owner, %dst)
+	~raw[0] = xor i8 ~raw[0], 1
+	&try !@shard.request.read(~t, %owner, %req)
+	~raw[0] = xor i8 ~raw[0], 1
+	~raw[32] = 0
+	&try !@shard.request.read(~t, %owner, %req)
+	~raw[32] = trunc i64 %index to i8
+	~wire: [428 x i8] = zeroinitializer
+	~pos: i64 = mul i64 &(sub i64 %depth, %pairs), 33
+	~i = 0
+	; Adjacent raw pairs each carry a single tag followed by 64 bytes.
+	&while icmp ult i64 ~i, %pairs {
+		~wire[~pos] = 1
+		~pos = add i64 ~pos, 65
+		~i = add i64 ~i, 1
+	}
+	%len = add i64 ~pos, 33
+	~answer: %AuditReply
+	~answer/bundle = &s"AB"
+	~answer/justification = @slice.from<&const i8>(&addr(~wire[0]), %len)
+	~trace: %ShardTrace
+	~bad: %ShardTrace
+	&try(none) @ce138.read(~t, %other, ~answer, ~bad)
+	&try(none) @ce138.read(~old, %owner, ~answer, ~bad)
+	~answer/bundle = &s"AC"
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~answer/bundle = &s"A"
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~answer/bundle = &s"AB"
+	~wire[~pos] = 1
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~wire[~pos] = 0
+	~wire[0] = 2
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~wire[0] = 0
+	~wire[1] = 1
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~wire[1] = 0
+	~answer/justification/len = sub i64 %len, 1
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~answer/justification/len = add i64 %len, 1
+	&try(none) @ce138.read(~t, %owner, ~answer, ~bad)
+	~answer/justification/len = %len
+	%shard = &try(success) @ce138.read(~t, %owner, ~answer, ~trace)
+	&try icmp eq i64 %shard/chunk/index, %index
+	; Attach a verified column, then test the serving gate on both sides of completion.
+	~col = &try(success) @column.start(~t, zeroinitializer)
+	&try @column.audit(~col, %shard)
+	~duty: %Obligation
+	~store = @custody.start(~col, &(@slice.from(&addr(~duty), 1)))
+	~clock: %CustodyClock = zeroinitializer
+	~buf: [427 x i8]
+	%space = @slice.from(&addr(~buf[0]), %len)
+	&try(none) @ce138.reply(~t, %owner, %req, ~store, %space)
+	&try @custody.attach(~store, ~t, %root, ~clock)
+	~different = ~t
+	~different/slot = 1
+	&try(none) @ce138.reply(~different, %owner, %req, ~store, %space)
+	&try(none) @ce138.reply(~t, %other, %req, ~store, %space)
+	&try(none) @ce138.reply(~t, %owner, %req, ~store, &(@slice.from(&addr(~buf[0]), &(sub i64 %len, 1))))
+	%out = &try(success) @ce138.reply(~t, %owner, %req, ~store, %space)
+	&try @str.equal(%out/bundle, ~answer/bundle)
+	&try @str.equal(%out/justification, ~answer/justification)
+	&try @custody.audited(~store, %root)
+	&try(none) @ce138.reply(~t, %owner, %req, ~store, %space)
+	&ret true
+}
+
+; Python hashlib.blake2b with digest_size=32 over node || left || right.
+&test "CE 138 audit recovery binds both bodies and the authenticated historical owner" {
+	&try @audit.case(@config.tiny(), 6, 3, &s"\AF\A6\95\A7\C7\20\5B\C1\EC\29\63\C3\D4\E5\9A\B9\D9\CC\68\83\9E\C3\2F\02\65\E6\64\AC\6F\A3\36\A2", 3, 2)
+	&try @audit.case(@config.full(), 1023, 342, &s"\AF\4F\F4\6F\58\66\FB\AB\B6\89\E5\DF\A7\FD\A5\28\93\A0\1A\DC\24\BE\28\91\18\0E\D3\AD\2F\36\1C\57", 10, 1)
+}

@@ -1,0 +1,91 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S 0657635 CE 137 and 138. Select the historical target locally.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.byte, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-assurance:column> { %CustodyTarget, @column.index }
+&import <rx-network:validator> { @network.validator }
+
+; The owner is the CE 137 initiator or the CE 138 responder. Its key
+; is the authenticated remote identity or the configured local key.
+define ?i64 @shard.owner(&const %CustodyTarget ~target, %Bytes %owner) {
+	; Never relay a historical RXC1 coordinate on a standard stream.
+	&if ~target/legacy { &ret(none) }
+	%position = &try @network.validator(~target/cfg, ~target/validators, %owner)
+	; The selected assignment must belong to this exact historical signer.
+	&if icmp ne i64 %position, ~target/validator { &ret(none) }
+	&ret &try @column.index(~target)
+}
+
+; Compare the request to the authorized local assignment before serving.
+define i1 @shard.request.read(&const %CustodyTarget ~target, %Bytes %owner, %Bytes %body) {
+	~r: %Reader = @reader.from(%body)
+	%root = &try(success) @reader.take(~r, 32)
+	%index = &try(success) @fixed.read(~r, 2)
+	&try @reader.empty(~r)
+	&try @str.equal(%root, ~target/spec/erasure/bytes)
+	%expected = &try(success) @shard.owner(~target, %owner)
+	&ret icmp eq i64 %expected, %index
+}
+
+; Emit an erasure root and a little-endian shard index without a count.
+define ?%Bytes @shard.request.write(&const %CustodyTarget ~target, %Bytes %owner, %Slice(i8) %dst) {
+	%index = &try @shard.owner(~target, %owner)
+	~w: %Writer = @writer.from(%dst)
+	; The root is fixed width even when a caller constructs the target.
+	&if !@bytes.write.fixed(~w, 32, ~target/spec/erasure/bytes) { &ret(none) }
+	; Require space for the entire u16 field.
+	&if !@fixed.write(~w, 2, %index) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; At most ten opposite nodes from the root to one of 1023 leaves.
+%ShardTrace = &struct { nodes: [10 x %Bytes] }
+
+; Decode the outer path only. Its exact depth and required node tags
+; follow from the historical tree shape, leaving any suffix to the caller.
+define ?%Slice(&const %Bytes) @shard.trace.read(&ref %Reader ~r, i64 %count, i64 %index, &ref %ShardTrace ~space) {
+	; Bound the path scratch and reject impossible leaves.
+	&if icmp ugt i64 %count, 1023 { &ret(none) }
+	; This also rejects an empty tree.
+	&if icmp uge i64 %index, %count { &ret(none) }
+	~size = %count
+	~at = %index
+	~n: i64 = 0
+	; Follow the ceiling split used by the GP well-balanced tree.
+	&while icmp ugt i64 ~size, 1 {
+		%right = lshr i64 ~size, 1
+		%left = sub i64 ~size, %right
+		%first = icmp ult i64 ~at, %left
+		%other = select i1 %first, i64 %right, i64 %left
+		%raw = icmp eq i64 %other, 1
+		%tag = &try @reader.byte(~r)
+		; Raw pairs use tag one. A collapsed subtree always uses tag zero.
+		&if icmp ne i8 %tag, &(zext i1 %raw to i8) { &ret(none) }
+		~space/nodes[~n] = &try @reader.take(~r, &(select i1 %raw, i64 64, i64 32))
+		~at = sub i64 ~at, &(select i1 %first, i64 0, i64 %left)
+		~size = sub i64 ~size, %other
+		~n = add i64 ~n, 1
+	}
+	&ret @slice.from<&const %Bytes>(&addr(~space/nodes[0]), ~n)
+}
+
+; Stage a previously verified outer trace, preserving top-down order.
+define i1 @shard.trace.write(&ref %Writer ~w, %Slice(&const %Bytes) %path) {
+	&try icmp ule i64 %path/len, 10
+	~i: i64 = 0
+	; Each element has exactly one discriminator.
+	&while icmp ult i64 ~i, %path/len {
+		%node = %path/data[~i]
+		%raw = icmp eq i64 %node/len, 64
+		&try @writer.byte(~w, &(zext i1 %raw to i8))
+		&try @bytes.write.fixed(~w, &(select i1 %raw, i64 64, i64 32), %node)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}

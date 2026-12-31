@@ -1,0 +1,50 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 136 and 147. Each request is exactly the expected 32-byte
+; identifier. Each reply is one complete, unprefixed GP object.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { %Config }
+&import <rx-types:digest> { %WorkDigest }
+&import <rx-types:report> { %WorkReport, @report.read }
+&import <rx-work:bundle> { %Bundle, %BundleSpace, @bundle.read }
+
+; A request or context must supply the entire digest before any lookup.
+define private i1 @matches(%Bytes %hash, %Bytes %wire) {
+	&try icmp eq i64 %hash/len, 32
+	~digest: [32 x i8]
+	@blake2b.256(%wire, ~digest)
+	&ret @str.equal(%hash, @slice.from<&const i8>(&addr(~digest[0]), 32))
+}
+
+; Called by both endpoints. The server checks its locally selected report
+; before returning the original bytes. The client supplies its own target.
+define ?%WorkReport @ce136.report(%Config %cfg, %Bytes %request, %Bytes %wire, %Slice(%WorkDigest) %slots) {
+	; Bound the entire report before hashing even if framing was bypassed.
+	&if icmp ugt i64 %wire/len, 65536 { &ret(none) }
+	; Require the requested report hash, never the work-package digest.
+	&if !@matches(%request, %wire) { &ret(none) }
+	~r: %Reader = @reader.from(%wire)
+	%report = &try @report.read(~r, %cfg, %slots)
+	; The hash cannot legitimize a structurally invalid suffix.
+	&if !@reader.empty(~r) { &ret(none) }
+	&ret %report
+}
+
+; Match the request to a previously authenticated report on both ends.
+; The returned bundle still needs historical execution and report comparison.
+define ?%Bundle @ce147.bundle(&const %WorkReport ~report, %Bytes %request, %Bytes %wire, %BundleSpace %space) {
+	; CE 147 uses the erasure root even when the package hash is known.
+	&if icmp ne i64 %request/len, 32 { &ret(none) }
+	; The remote request cannot override the local commitment.
+	&if !@str.equal(%request, ~report/availability/erasure/bytes) { &ret(none) }
+	; Require the unpadded length from the original report.
+	&if icmp ne i64 %wire/len, ~report/availability/length { &ret(none) }
+	%bundle = &try @bundle.read(%wire, ~report/lookup, %space)
+	; The package hash covers only the canonical prefix before side data.
+	&if !@matches(~report/availability/package/bytes, %bundle/wire) { &ret(none) }
+	&ret %bundle
+}

@@ -1,0 +1,57 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 138. The final tagged digest is the segment column root.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.take, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-work:distribution> { %AuditShard }
+&import <rx-work:recovery> { @recovery.audit.proof }
+&import <rx-assurance:column> { %CustodyTarget, @column.same }
+&import <rx-assurance:retention> { %Custody, @custody.audit }
+&import <rx-network:shard> { %ShardTrace, @shard.owner, @shard.request.read, @shard.trace.read, @shard.trace.write }
+
+%AuditReply = &struct { bundle: %Bytes, justification: %Bytes }
+
+; Serve a fresh authorized custody view. The first message borrows the
+; store, while the second borrows the disjoint destination buffer.
+define ?%AuditReply @ce138.reply(&const %CustodyTarget ~target, %Bytes %local, %Bytes %request,
+		&const %Custody ~store, %Slice(i8) %dst) {
+	; A matching root alone does not establish a right to serve this column.
+	&if !@shard.request.read(~target, %local, %request) { &ret(none) }
+	; Require the selected report and original key ordering.
+	&if !@column.same(~target, ~store/column/target) { &ret(none) }
+	%shard = &try @custody.audit(~store)
+	~w: %Writer = @writer.from(%dst)
+	; Stage the complete outer path before appending the column root.
+	&if !@shard.trace.write(~w, %shard/path) { &ret(none) }
+	; A root is always one hash, including the zero root for empty exports.
+	&if !@writer.byte(~w, 0) { &ret(none) }
+	; Reject a truncated tail without exposing a partial reply.
+	&if !@bytes.write.fixed(~w, 32, %shard/segments) { &ret(none) }
+	~reply: %AuditReply
+	~reply/bundle = %shard/chunk/data
+	~reply/justification = @slice.from<&const i8>(%dst/data, ~w/pos)
+	&ret ~reply
+}
+
+; The index is absent from both reply messages. Bind to the requested
+; assignment and authenticated responder before threshold recovery.
+define ?%AuditShard @ce138.read(&const %CustodyTarget ~target, %Bytes %peer, %AuditReply %reply, &ref %ShardTrace ~space) {
+	%index = &try @shard.owner(~target, %peer)
+	~r: %Reader = @reader.from(%reply/justification)
+	~out: %AuditShard
+	~out/chunk/index = %index
+	~out/chunk/data = %reply/bundle
+	~out/path = &try @shard.trace.read(~r, ~target/spec/shards, %index, ~space)
+	%tag = &try @reader.byte(~r)
+	; Only a tagged digest may follow the outer path.
+	&if icmp ne i8 %tag, 0 { &ret(none) }
+	~out/segments = &try @reader.take(~r, 32)
+	; The two bodies contain exactly one shard and its justification.
+	&if !@reader.empty(~r) { &ret(none) }
+	; Validate widths, canonical empty roots and the entire erasure path.
+	&if !@recovery.audit.proof(~target/cfg, ~target/spec, %index, ~out) { &ret(none) }
+	&ret ~out
+}
