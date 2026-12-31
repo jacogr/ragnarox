@@ -97,3 +97,40 @@ three LE16-prefixed byte strings per position, in order of raw public
 key, test PKCS#8 key and test leaf DER. The bridge checks both
 optimization levels and can link a replacement shared library using
 the same input files. No real credentials or external peers are used.
+
+## Cross-backend checks
+
+Build the pinned public identity generator and baseline as above.
+Use a trusted local adapter build for each argument. The checks
+run on IPv6 loopback only. No endpoint reads production credentials.
+For the second command set `RX_OTHER` to the candidate library path.
+
+```sh
+export RX_ADAPTER="$CARGO_TARGET_DIR/release/librx_transport.so"
+export RX_IDENTITIES="$CARGO_TARGET_DIR/release/examples/identities"
+python3 -B verification/network/cross.py "$RX_ADAPTER" "$RX_IDENTITIES"
+python3 -B verification/network/cross.py "$RX_ADAPTER" "$RX_IDENTITIES" --candidate "$RX_OTHER"
+```
+
+The first command checks the baseline at both optimization levels.
+The second links a separate native bridge to each library. It runs
+baseline pairs, candidate pairs and mixed pairs with both endpoints
+taking turns to initiate connections. Use separate library builds
+with distinct loader identities. Two paths naming one file are
+rejected. All pairs use the same public identity records.
+
+Check both certificate directions, negotiated protocol indices,
+mismatched pins, disjoint protocols, reconnection, backpressure
+on an unread stream, delivery on another stream, FIN, reset codes,
+cancellation, preserved reverse writes and shutdown. Message
+framing and application validation have separate loopback tests.
+
+For an isolated capability probe, add `--unsupported sent` or
+`--unsupported stop` for the candidate only. These flags require
+an explicit error from the corresponding operation. A false ACK
+fails even when send completion is unavailable. Refused cancellation
+must leave the byte readable. Both successful and refused stops
+must preserve writes on the other half. When the baseline cancels
+and the candidate lacks send-completion polling, the sender still
+has to return the peer code on Send. A partial result establishes
+only the listed checks and cannot qualify an adapter for replacement.

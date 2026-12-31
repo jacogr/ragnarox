@@ -113,8 +113,10 @@ def config(own, peers, protocols):
 class Endpoint:
     """Expose one synchronous endpoint per independent adapter instance."""
 
-    def __init__(self, image, own, peers, protocols=PROTOCOLS):
+    def __init__(self, image, own, peers, protocols=PROTOCOLS, *, unsupported=frozenset()):
         """Bind an ephemeral IPv6 loopback port."""
+        require(set(unsupported) <= {SENT, STOP}, "unknown capability")
+        self.unsupported = frozenset(unsupported)
         self.image = image
         self.owner = c.c_void_p()
         cfg = config(own, peers, protocols)
@@ -223,6 +225,13 @@ def exchange(left, right, a, b):
                 sent += e.value
                 # Signal FIN once after the last accepted byte.
                 if sent == len(payload):
+                    # An open writing half cannot yet have a terminal acknowledgment.
+                    expected = ERROR if SENT in left.unsupported else PENDING
+                    poll = left.call(SENT, outgoing)
+                    require(poll.status == expected, "premature acknowledgment")
+                    # An unfinished transfer reports no progress on this poll.
+                    if expected == PENDING:
+                        require(poll.value == 0, "progress before FIN")
                     left.ready(FINISH, outgoing)
         # Stream identity becomes available with the first data.
         if other is None:
@@ -243,16 +252,27 @@ def exchange(left, right, a, b):
         require(e.status == DATA and 0 < e.value <= len(buf), "read prefix")
         recovered.extend(buf[:e.value])
     require(recovered == payload, "byte sequence")
-    require(wait(left, right, lambda: left.call(SENT, outgoing)).status == ACK, "delivery")
+    # A backend lacking acknowledgment must explicitly refuse the poll.
+    if SENT in left.unsupported:
+        require(left.call(SENT, outgoing).status == ERROR, "unsupported acknowledgment")
+    # Successful local transmission alone cannot imply peer delivery.
+    else:
+        require(wait(left, right, lambda: left.call(SENT, outgoing)).status == ACK, "delivery")
     left.ready(RESET, blocked, 19)
-    right.ready(STOP, unread, 20)
+    # Probe cancellation separately from the reset sent by the other endpoint.
+    if STOP in right.unsupported:
+        require(right.call(STOP, unread, 20).status == ERROR, "unsupported cancellation")
+    # Full adapters must consume the explicit application code.
+    else:
+        right.ready(STOP, unread, 20)
     left.ready(CLOSE, blocked)
     right.ready(CLOSE, unread)
     right.ready(RESET, incoming, 456)
     e = wait(left, right, lambda: left.call(RECEIVE, outgoing, dst=buf))
     require((e.status, e.value) == (RESET_BY_PEER, 456), "reset code")
     # Both sides must retain terminal states across extra polls.
-    require(left.call(RECEIVE, outgoing, dst=buf).status == RESET_BY_PEER, "lost reset")
+    again = left.call(RECEIVE, outgoing, dst=buf)
+    require((again.status, again.value) == (RESET_BY_PEER, 456), "lost reset")
     require(right.call(SENT, incoming).status == ERROR, "false acknowledgement")
     require(left.call(SEND, outgoing, src=b"!").status == ERROR, "post-FIN write")
     left.ready(CLOSE, outgoing)
@@ -261,14 +281,47 @@ def exchange(left, right, a, b):
     tx = right.ready(OPEN, accept)
     rx = left.ready(INCOMING, dial)
     require(wait(left, right, lambda: right.call(STREAM, tx)).status == OPENED, "reverse open")
-    require(wait(left, right, lambda: right.call(SEND, tx, src=b"q")).value == 1, "reverse write")
+    sent_back = wait(left, right, lambda: right.call(SEND, tx, src=b"q"))
+    require((sent_back.status, sent_back.value) == (DATA, 1), "reverse write")
     require(wait(left, right, lambda: left.call(STREAM, rx)).status == OPENED, "reverse accept")
     require(left.call(STOP, rx, 1 << 62).status == ERROR, "oversized stop code")
-    left.ready(STOP, rx, 7)
-    require(left.call(RECEIVE, rx, dst=buf).status == ERROR, "false FIN")
-    event = wait(left, right, lambda: right.call(SENT, tx))
-    require((event.status, event.value) == (STOPPED, 7), "stop code")
-    require(right.call(SENT, tx).status == STOPPED, "lost stop")
+    # Unsupported stop must leave the received byte available.
+    if STOP in left.unsupported:
+        require(left.call(STOP, rx, 7).status == ERROR, "unsupported stop")
+        data = wait(left, right, lambda: left.call(RECEIVE, rx, dst=buf))
+        require((data.status, data.value, buf[0]) == (DATA, 1, ord("q")), "discarded input")
+    # A successful stop terminates only this reading direction.
+    else:
+        left.ready(STOP, rx, 7)
+        require(left.call(RECEIVE, rx, dst=buf).status == ERROR, "false FIN")
+        # A partial implementation must not claim acknowledgment after a stop.
+        if SENT in right.unsupported:
+            require(right.call(SENT, tx).status == ERROR, "false stop acknowledgment")
+
+            def stopped():
+                """Allow in-flight writes until the peer stop reaches the sender."""
+                result = right.call(SEND, tx, src=b"q")
+                # A successful write can precede receipt of the cancellation.
+                if result.status == DATA:
+                    require(result.value == 1, "post-stop prefix")
+                    return Event(PENDING)
+                return result
+
+            event = wait(left, right, stopped)
+            require((event.status, event.value) == (STOPPED, 7), "stop on send")
+        # Preserve the exact cancellation code across repeated polls.
+        else:
+            event = wait(left, right, lambda: right.call(SENT, tx))
+            require((event.status, event.value) == (STOPPED, 7), "stop code")
+            again = right.call(SENT, tx)
+            require((again.status, again.value) == (STOPPED, 7), "lost stop")
+    # Both successful cancellation and explicit refusal must preserve writes.
+    written = wait(left, right, lambda: left.call(SEND, rx, src=b"r"))
+    require((written.status, written.value) == (DATA, 1), "reverse response")
+    left.ready(FINISH, rx)
+    data = wait(left, right, lambda: right.call(RECEIVE, tx, dst=buf))
+    require((data.status, data.value, buf[0]) == (DATA, 1, ord("r")), "lost reverse response")
+    require(wait(left, right, lambda: right.call(RECEIVE, tx, dst=buf)).status == FIN, "reverse FIN")
     left.ready(CLOSE, dial)
     require(left.call(STREAM, rx).status == ERROR, "stale child")
     right.ready(CLOSE, accept)
