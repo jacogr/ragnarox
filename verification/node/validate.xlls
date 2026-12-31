@@ -1,0 +1,55 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Replay a signed guarantee and five assurances through the native import path.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:memory/arena> { %Arena, @arena.destroy }
+&import <rx-node:genesis> { %GenesisRows, @node.config }
+&import <rx-node:validate> { %Validation, @node.validate }
+&import <rx-storage:record> { %Snapshot }
+
+; Each output retains its own rows and digests while later blocks borrow them.
+define i1 @rx_node_validate(ptr(&const %Bytes) %fields) {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	~rows: %GenesisRows
+	%start = &try(success) @node.config(%fields[0], ~rows)
+	~parent: %Snapshot = zeroinitializer
+	~parent/block = %start/block
+	~headers: [3 x %Bytes]
+	~slots: [3 x %Validation]
+	~i: i64 = 0
+	; Header links run newest first through the exact genesis.
+	&while icmp ult i64 ~i, 3 {
+		%at = sub i64 2, ~i
+		~headers[%at] = ~parent/block/target/header
+		%len = add i64 ~i, 1
+		~parent/ancestry = @slice.from<&const %Bytes>(&addr(~headers[%at]), %len)
+		%wire = %fields[%len]
+		~phase: i64 = 0
+		&try(none) @node.validate(~parent, %wire, &(trunc i64 ~i to i32), ~slots[~i], ~arena, ~phase)
+		; An altered seal must fail even with a current ceiling and exact parent.
+		&if icmp eq i64 ~i, 2 {
+			&try(none) @node.validate(~parent, %fields[8], 3, ~slots[~i], ~arena, ~phase)
+			&try icmp eq i64 ~phase, 4
+		}
+		%block = &try(success) @node.validate(~parent, %wire, &(trunc i64 %len to i32), ~slots[~i], ~arena, ~phase)
+		&try @str.equal(%block/target/root, %fields[&(add i64 ~i, 4)])
+		; Only the third block releases the prior assignment for core one.
+		&if icmp eq i64 ~i, 2 {
+			&try icmp eq i64 ~slots[~i]/derived/assignments/len, 2
+			&try ~slots[~i]/derived/assignments/data[1]/present
+			&try icmp eq i64 ~slots[~i]/derived/available/len, 1
+			&try icmp eq i64 ~slots[~i]/derived/available/data[0]/core/value, 1
+			&try @str.equal(%block/accumulated, %fields[7])
+		; Earlier blocks must not manufacture audit candidates.
+		} &else {
+			&try icmp eq i64 ~slots[~i]/derived/available/len, 0
+			&try icmp eq i64 %block/accumulated/len, 0
+		}
+		~parent/block = %block
+		~i = %len
+	}
+	&ret true
+}
