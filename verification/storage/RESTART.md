@@ -88,3 +88,61 @@ For example, restoring an earlier signer copy alongside later peers
 can leave signatures visible only on those peers. Even successful
 finality recovery cannot establish that the restored signing ledger
 is current. Never resume signing from such a copy.
+
+## Single-report Tiny audit replay
+
+Use the stopped public fixture with one assignment on core 1 in slot 2
+and its accumulated report in slot 3. Run this offline after the normal
+verification dependencies are built. It links the repository verifier
+with the offline Cargo build of the Bandersnatch library. Repeat with
+`--level 0` and on each of the six owner directories.
+
+```sh
+python3 -B verification/storage/test_audit_replay.py
+python3 -B verification/storage/audit_replay.py PANEL/5 --level 3
+python3 -B verification/storage/audit_replay.py PANEL/5 --level 3 --before PANEL/stopped --trace PANEL/5.err
+```
+
+The optional earlier copy must belong to the same owner. It may predate
+the release. A pending intent must stay pending across a stopped restart.
+The optional trace is the diagnostic binary stream of little-endian
+64-bit monotonic milliseconds, revision and evidence count followed by
+four 32-byte hashes for best, finalized, release and posterior. Omit
+this option for ordinary stderr. The replay verifies sampled counts and
+heads against the retained log. A null observation means unknown. A
+sample cannot establish the exact time of an intervening transition.
+
+The verifier checks the fixed signed target and posterior, retained
+ancestry, prior assignment and validator keys, seal, entropy proof,
+initial draws, core set signatures and distinct signed judgments. It
+binds the canonical report to the retained accumulation fact. This is
+evidence replay. It does not retrieve the bundle, repeat the service
+execution or prove that the local signer ran exactly once.
+
+Five positive judgments from distinct prior validators establish the
+quorum route. No ready tranche is assumed. The verifier counts both
+signs independently and reports mandatory escalation on any negative
+and disregard on two negatives for this accumulated report. Local
+signing in this fixture is limited to positive direct evaluation.
+The output identifies the first durable finality decision separately
+from observations of selection and finality. Run the ordinary panel
+checks as well to compare ballots and finality across owners.
+
+For the four [RXJ1 scenarios](../../node/AUDIT.md#six-independent-owners),
+wait for the online driver to finish and stop all six nodes. From the
+repository root, use the matching output directories and repeat at
+level 0. The offline checks do not read the driver's report.
+
+```sh
+for scenario in absent pending missing mismatch; do
+  python3 -B verification/storage/audit_panel.py "build/${scenario}611" --case "$scenario" --level 3
+done
+```
+
+The panel compares the signed bodies across owners, verifies each
+local signing state and checks the sampled selection and finality
+order. It compares all rows on validator 5 across the interrupted
+signing restart. Missing and altered work both leave six announcements
+without judgments or a selected release. Their identical outcomes do
+not identify which input the controller supplied. Use the single-owner
+check for partial traces and other fixtures with the same release.
