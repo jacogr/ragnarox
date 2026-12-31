@@ -15,7 +15,8 @@ import tempfile
 from time import perf_counter_ns
 
 from checkpoint import BUILD, latency
-from pages import HERE, image, native, reference_path
+from packing import PAGE
+from pages import HERE, image, native, records, reference_path
 from payload import sweep, traces, verify
 
 PATH_BYTES = 249 * 64
@@ -90,6 +91,28 @@ def samples(items, seed, pairs):
     return keys
 
 
+def expected_visits(nodes, keys, paths):
+    """Count distinct pages from independently packed prefixes on each path."""
+    offsets = {}
+    at = 0
+    # Repack whole reference records in canonical order.
+    for raw in records(nodes):
+        slack = -at % PAGE
+        # A group cannot straddle a page boundary.
+        if 0 < slack < len(raw):
+            at += slack
+        depth = raw[31]
+        offsets[depth, int.from_bytes(raw[:31], "big") >> (248 - depth)] = at // PAGE
+        at += len(raw)
+    visits = []
+    # Only groups with at least one node on the path were visited.
+    for key, path in zip(keys, paths):
+        bits = int.from_bytes(key, "big")
+        pages = {offsets[d, bits >> (248 - d)] for d in range(0, len(path) // 64, 4)}
+        visits.append(len(pages))
+    return visits
+
+
 def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
     """Measure native requests only and validate all returned data afterwards."""
     count = len(keys)
@@ -99,6 +122,7 @@ def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
     touched = (c.c_uint64 * count)()
     lengths = [len(rows[k]) if k in rows else 2**64 - 1 for k in keys]
     paths = [reference_path(nodes, key) for key in keys]
+    visits = expected_visits(nodes, keys, paths)
     # Use a larger point batch than path batch to reduce timer overhead.
     for proof in (False, True):
         label = "path" if proof else "point"
@@ -138,12 +162,55 @@ def batches(lib, view, index, keys, rows, nodes, reverse, times, totals):
                 raise ValueError(f"{name} point mismatch")
             # Count visits once per request, including repeated point probes.
             if grouped:
+                # Verify every count outside timing, including repeated point probes.
+                if list(pages) != visits * (1 if proof else 16):
+                    raise ValueError(f"{name} {label} page count mismatch")
                 totals[label + "_requests"] += n
                 totals[label + "_pages"] += sum(pages)
 
 
+def reject_bad_counts(codec, lib):
+    """Inject one bad counter after a successful native call in each mode."""
+    key = bytes(31)
+    rows = {key: b"present"}
+    root, nodes, items, count, pages, values = image(codec, "counter", rows)
+    identity = sha256(b"counter").digest()
+
+    class Fault:
+        """Forward native calls and corrupt just one reported visit."""
+
+        rx_view_batch = staticmethod(lib.rx_view_batch)
+
+        @staticmethod
+        def rx_index_batch(index, keys, n, proof, result, sizes, visits):
+            """Preserve native results except for the selected visit count."""
+            ok = lib.rx_index_batch(index, keys, n, proof, result, sizes, visits)
+            # Inject after the native call so its initialization cannot hide the error.
+            if ok and proof == selected:
+                visits[0] = 0
+            return ok
+
+    with flat(lib, identity, root, items) as view:
+        with indexed(lib, codec, identity, root, count, 0, pages, values) as index:
+            # Exercise the repeated point vector and single path vector independently.
+            for selected in (False, True):
+                label = "path" if selected else "point"
+                # Require the specific count error rather than any failed call.
+                try:
+                    batches(Fault, view, index, [key], rows, nodes, False, defaultdict(list), Counter())
+                # Only a mismatch in the intended operation proves detection.
+                except ValueError as error:
+                    # Propagate unrelated verification failures.
+                    if str(error) != f"grouped {label} page count mismatch":
+                        raise
+                # A normal return means the altered counter went unchecked.
+                else:
+                    raise ValueError(f"accepted incorrect {label} page count")
+
+
 def measure(directory, codec, lib):
     """Time one matched pair of batches for every authenticated posterior."""
+    reject_bad_counts(codec, lib)
     times = defaultdict(list)
     totals = Counter()
     # Keep trace family order fixed while alternating implementations per target.
