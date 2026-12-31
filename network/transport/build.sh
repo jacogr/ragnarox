@@ -60,9 +60,9 @@ cp "$src"/{adapter.cc,engine.inc,exports.map,clock_local.h} quiche/rx/
 
 # Stage native objects only for the standalone executable.
 if [[ $target == ragnarox ]]; then
-    # A standalone verification image must never replace the node executable.
     output=ragnarox
     object=node
+    # A standalone verification image must never replace the node executable.
     if [[ $1 == sign ]]; then
         output=sign
         object=sign

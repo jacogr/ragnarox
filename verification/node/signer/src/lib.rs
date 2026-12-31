@@ -58,6 +58,7 @@ pub unsafe extern "C" fn rx_public_thin(
         // Empty auxiliary input may have a null address.
         let data = if m == 0 {
             &[]
+        // Bind a nonempty signing message to the exact caller-provided bytes.
         } else {
             // SAFETY: nonempty auxiliary input is readable for m bytes.
             unsafe { slice::from_raw_parts(message, m) }
