@@ -2,6 +2,11 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Structural fork after block admission with exact Tiny active key chapters.
+&import <lib:str> { @str.equal }
+&import <rx-beefy:imports> { %ImportSpace, @beefy.next }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-merkle:mmr> { %Peak }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
@@ -88,11 +93,11 @@ define private void @live.buffers(&ref %Live ~f) {
 ; Populate each signed header and posterior map from independent fields.
 define private i1 @live.fork(&ref %Live ~f, ptr(&const %Bytes) %fields) {
 	%cfg = @config.tiny()
-	~entry: %Entry
-	~order: i64
+	~entry: [2 x %Entry]
+	~order: [2 x i64]
 	~space: %StoreSpace
-	~space/map/entries = @slice.from(&addr(~entry), 1)
-	~space/map/order = @slice.from(&addr(~order), 1)
+	~space/map/entries = @slice.from(&addr(~entry[0]), 2)
+	~space/map/order = @slice.from(&addr(~order[0]), 2)
 	~space/raw = ~f/journal/session/progress/row
 	~space/link = ~f/journal/session/ballots/row
 	~assignment: %AuthoritySpace
@@ -101,16 +106,18 @@ define private i1 @live.fork(&ref %Live ~f, ptr(&const %Bytes) %fields) {
 	~i: i64 = 0
 	; Blocks 1 and 2 are siblings. Block 3 changes keys and 4 extends it.
 	&while icmp ult i64 ~i, 5 {
-		%at = mul i64 ~i, 3
+		%at = mul i64 ~i, 4
 		~b: %StoredBlock = zeroinitializer
 		~b/wire = %fields[%at]
 		&try icmp uge i64 ~b/wire/len, 297
 		%header = @slice.from<&const i8>(~b/wire/data, 297)
 		%root = %fields[&(add i64 %at, 1)]
-		~row: %StateEntry = zeroinitializer
-		~row/key[0] = 8
-		~row/value = %fields[&(add i64 %at, 2)]
-		~b/state = @slice.from<&const %StateEntry>(&addr(~row), 1)
+		~row: [2 x %StateEntry] = zeroinitializer
+		~row[0]/key[0] = 3
+		~row[0]/value = %fields[&(add i64 %at, 3)]
+		~row[1]/key[0] = 8
+		~row[1]/value = %fields[&(add i64 %at, 2)]
+		~b/state = @slice.from<&const %StateEntry>(&addr(~row[0]), 2)
 		~b/parent = @slice.from<&const i8>(~b/wire/data, 32)
 		~b/slot/value = trunc i64 ~i to i32
 		; Initialize at the supplied trusted genesis only.
@@ -376,6 +383,79 @@ define i64 @rx_live_segment(&ref %Live ~f, i64 %cursor, i8 %fault, ptr(i64) %out
 		; The selected best head can extend the finalized handoff.
 		&if !@finality.same(%result/anchor, ~f/snapshot/heads/finalized) { &ret -2 }
 		&ret %result/indices/len
+	}
+	&ret -1
+}
+
+; Compare independent target, payload and roster fields.
+define private i1 @live.matches(&const %BeefyPosterior ~result, ptr(&const %Bytes) %fields) {
+	&try @str.equal(~result/target/header, %fields[0])
+	; Compare the hash independently of the borrowed header.
+	&try @str.equal(~result/target/hash, %fields[1])
+	; A header alone cannot identify its posterior.
+	&try @str.equal(~result/target/root, %fields[2])
+	; No byte outside the 41-byte message may be included.
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~result/message[0]), 41)), %fields[3])
+	; Include even the last key in the comparison.
+	&try icmp eq i64 ~result/validators/len, 6
+	~i: i64 = 0
+	; BLS fields vary independently of the Ed25519 voters.
+	&while icmp ult i64 ~i, 6 {
+		%key = @slice.from<&const i8>(&addr(%fields[4]/data[&(mul i64 ~i, 144)]), 144)
+		; The expected position is part of this fixture's local association.
+		&try @str.equal(~result/validators/data[~i]/bls/bytes, %key)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Compare the selected block's full posterior against independent fields.
+define i64 @rx_live_next(&ref %Live ~f, i64 %cursor, i8 %fault, ptr(&const %Bytes) %fields) {
+	; Setup errors must never count as a protocol refusal.
+	&if !@live.refresh(~f) { &ret -2 }
+	~after = ~f/snapshot/heads/finalized
+	; Require a cursor in the accepted prefix.
+	&if %known = @chain.target(~f/chain, %cursor) {
+		~after = %known
+	; An invalid fixture index is a test error.
+	} &else { &ret -2 }
+	~heads = ~f/snapshot/heads
+	~indices: [5 x i64]
+	~raw: [4096 x i8]
+	~links: [512 x i8]
+	~rows: [2 x %StateEntry]
+	~entries: [2 x %Entry]
+	~order: [2 x i64]
+	~blocks: [8 x %RecentBlock]
+	~peaks: [2 x %Peak]
+	~validators: [6 x %ValidatorKey]
+	~space: %ImportSpace = zeroinitializer
+	~space/journal = ~f/journal
+	~space/indices = @slice.from(&addr(~indices[0]), 5)
+	~space/snapshot/raw = @slice.from(&addr(~raw[0]), 4096)
+	~space/snapshot/links = @slice.from(&addr(~links[0]), 512)
+	~space/snapshot/slots = @slice.from(&addr(~rows[0]), 2)
+	~space/snapshot/map/entries = @slice.from(&addr(~entries[0]), 2)
+	~space/snapshot/map/order = @slice.from(&addr(~order[0]), 2)
+	~space/posterior/map = ~space/snapshot/map
+	~space/posterior/blocks = @slice.from(&addr(~blocks[0]), 8)
+	~space/posterior/peaks = @slice.from(&addr(~peaks[0]), 2)
+	~space/posterior/validators = @slice.from(&addr(~validators[0]), 6)
+	; The same heads with an older revision cannot authorize a read.
+	&if icmp eq i8 %fault, 1 { ~heads/revision = sub i64 ~heads/revision, 1 }
+	; Associate the same header with another posterior.
+	&if icmp eq i8 %fault, 2 { ~after/root = ~heads/finalized/root }
+	; Fail after the segment succeeds but before any posterior is available.
+	&if icmp eq i8 %fault, 3 { ~space/snapshot/raw/len = 1 }
+	~result: %BeefyPosterior
+	; An empty segment is distinct from a failed read.
+	&if %present = @beefy.next(~f/chain, ~f/db, ~heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~after, ~space, ~result) {
+		; An empty result has no views to consume.
+		&if !%present { &ret 0 }
+		; A wrong posterior must never count as a protocol refusal.
+		&if !@live.matches(~result, %fields) { &ret -2 }
+		&ret 1
 	}
 	&ret -1
 }

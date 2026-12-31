@@ -1,0 +1,41 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Read exactly the next finalized posterior after an authenticated cursor.
+&import <lib:slice> { %Slice }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.target }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads, @heads.match, @storage.heads }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+&import <rx-finality:authority> { %Authority }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:replay> { %ReplaySpace }
+&import <rx-finality:segment> { @finality.segment }
+&import <rx-beefy:posterior> { %BeefySpace, %BeefyPosterior, @beefy.posterior }
+
+%ImportSpace = &struct {
+	journal: %ReplaySpace, indices: %Slice(i64), snapshot: %SnapshotSpace, posterior: %BeefySpace
+}
+
+; None means refusal. False means caught up. Only true yields a result,
+; borrowing the chain, snapshot bytes and active validator descriptors.
+define ?i1 @beefy.next(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%Slice(%Authority) %history, %Slice(i1) %changes, %ChainTarget %after,
+		&ref %ImportSpace ~space, &ref %BeefyPosterior ~result) {
+	%segment = &try @finality.segment(~chain, ~s, %heads, %history, %changes, ~space/journal, %after, ~space/indices)
+	; Returning an empty result also requires the full journal check.
+	&if icmp eq i64 %segment/indices/len, 0 { &ret false }
+	%index = %segment/indices/data[0]
+	%target = &try @chain.target(~chain, %index)
+	%snapshot = &try @storage.snapshot(~chain/config, ~s, %target/hash, %target/root, 0, ~space/snapshot)
+	; Check the full identity even though lookup used both commitments.
+	&if !@finality.same(%snapshot/block/target, %target) { &ret(none) }
+	~out: %BeefyPosterior
+	; Reconstruct the signed bytes from this block's own activated keys and history.
+	&if !@beefy.posterior(~chain, %index, %snapshot/block/state, ~space/posterior, ~out) { &ret(none) }
+	%fresh = &try @storage.heads(~chain/config, ~s, ~space/journal/session/progress/heads)
+	; The snapshot and replay are separate reads. Reject intervening changes.
+	&if !@heads.match(%fresh, %heads) { &ret(none) }
+	~result = ~out
+	&ret true
+}
