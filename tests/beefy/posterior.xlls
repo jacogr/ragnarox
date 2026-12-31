@@ -1,0 +1,131 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-merkle:mmr> { %Peak }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { @record.root }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-beefy:posterior> { %BeefySpace, %BeefyPosterior, @beefy.posterior }
+
+&test "posterior binds the latest signed header, Keccak belt and active BLS slots" {
+	~chain: %Chain = zeroinitializer
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~chain/count = 2
+	~header: [297 x i8] = zeroinitializer
+	~header[96] = 7
+	~header[296] = 42
+	~entries[1]/slot = 7
+	~entries[1]/header = @slice.from<&const i8>(&addr(~header[0]), 297)
+	@blake2b.256(~entries[1]/header, ~entries[1]/hash)
+	~root: [32 x i8]
+	~entries[1]/root = @slice.from<&const i8>(&addr(~root[0]), 32)
+
+	~space: %BeefySpace
+	~trie: [2 x %Entry]
+	~order: [2 x i64]
+	~validators: [6 x %ValidatorKey]
+	~blocks: [2 x %RecentBlock]
+	~peaks: [2 x %Peak]
+	~space/map/entries = @slice.from(&addr(~trie[0]), 2)
+	~space/map/order = @slice.from(&addr(~order[0]), 2)
+	~space/validators = @slice.from(&addr(~validators[0]), 6)
+	~space/blocks = @slice.from(&addr(~blocks[0]), 2)
+	~space/peaks = @slice.from(&addr(~peaks[0]), 2)
+
+	; OpenSSL dgst -keccak-256 over ASCII peak followed by bytes 0..63.
+	~expected: %Bytes = &s"jam_beefy\EF\40\EC\5C\E7\16\7A\71\A5\66\97\75\7B\D4\CC\DE\C4\3E\B8\48\5D\09\92\8C\ED\27\29\76\C9\A7\B7\33"
+	~recent: [271 x i8] = zeroinitializer
+	~recent[0] = 2
+	~recent[198] = 7
+	~recent[203] = 2
+	~recent[204] = 1
+	~recent[237] = 1
+	~i: i64 = 0
+	; Two 101-byte records precede the two occupied peaks.
+	&while icmp ult i64 ~i, 32 {
+		~recent[&(add i64 ~i, 102)] = ~entries[1]/hash[~i]
+		~recent[&(add i64 ~i, 134)] = ~expected/data[&(add i64 ~i, 9)]
+		~recent[&(add i64 ~i, 205)] = trunc i64 ~i to i8
+		~recent[&(add i64 ~i, 238)] = trunc i64 &(add i64 ~i, 32) to i8
+		~i = add i64 ~i, 1
+	}
+	~active: [2018 x i8] = zeroinitializer
+	~active[0] = 6
+	~active[65] = 11
+	~active[401] = 12
+	~rows: [2 x %StateEntry] = zeroinitializer
+	~rows[0]/key[0] = 3
+	~rows[1]/key[0] = 8
+	~rows[0]/value = @slice.from<&const i8>(&addr(~recent[0]), 270)
+	~rows[1]/value = @slice.from<&const i8>(&addr(~active[0]), 2017)
+	%state = @slice.from<&const %StateEntry>(&addr(~rows[0]), 2)
+	&try @record.root(%state, ~space/map, ~root)
+	~out: %BeefyPosterior
+	&try !@beefy.posterior(~chain, 0, %state, ~space, ~out)
+	&try !@beefy.posterior(~chain, 2, %state, ~space, ~out)
+	&try @beefy.posterior(~chain, 1, %state, ~space, ~out)
+	%message = @slice.from<&const i8>(&addr(~out/message[0]), 41)
+	&try @str.equal(%message, ~expected)
+	&try icmp eq i64 ~out/validators/len, 6
+	&try icmp eq i8 ~out/validators/data[0]/bls/bytes/data[0], 11
+	&try icmp eq i8 ~out/validators/data[1]/bls/bytes/data[0], 12
+
+	; A changed BLS key needs a new root, even if all Ed25519 keys agree.
+	~active[65] = 13
+	&try !@beefy.posterior(~chain, 1, %state, ~space, ~out)
+	&try @record.root(%state, ~space/map, ~root)
+	&try @beefy.posterior(~chain, 1, %state, ~space, ~out)
+	&try icmp eq i8 ~out/validators/data[0]/bls/bytes/data[0], 13
+	&try @str.equal(%message, ~expected)
+	~header[296] = 43
+	&try !@beefy.posterior(~chain, 1, %state, ~space, ~out)
+	~header[296] = 42
+
+	; Recompute the trie to exercise semantic checks after root admission.
+	~offsets: [5 x i64] = [i64 102, i64 134, i64 166, i64 198, i64 269]
+	~i = 0
+	; Corrupt the identity, stored superpeak, placeholder, slot or upper peak.
+	&while icmp ult i64 ~i, 5 {
+		%pos = ~offsets[~i]
+		~recent[%pos] = xor i8 ~recent[%pos], 1
+		&try @record.root(%state, ~space/map, ~root)
+		&try !@beefy.posterior(~chain, 1, %state, ~space, ~out)
+		~recent[%pos] = xor i8 ~recent[%pos], 1
+		~i = add i64 ~i, 1
+	}
+	; Both chapters must consume the exact bytes committed to the trie.
+	~rows[0]/value/len = 271
+	&try @record.root(%state, ~space/map, ~root)
+	&try !@beefy.posterior(~chain, 1, %state, ~space, ~out)
+	~rows[0]/value/len = 270
+	~rows[1]/value/len = 2018
+	&try @record.root(%state, ~space/map, ~root)
+	&try !@beefy.posterior(~chain, 1, %state, ~space, ~out)
+
+	; A singleton all-zero peak is a real result. No occupied height is invalid.
+	~rows[1]/value/len = 2017
+	~recent[203] = 1
+	~i = 0
+	; Make the stored superpeak and first digest both zero.
+	&while icmp ult i64 ~i, 32 {
+		~recent[&(add i64 ~i, 134)] = 0
+		~recent[&(add i64 ~i, 205)] = 0
+		~i = add i64 ~i, 1
+	}
+	~rows[0]/value/len = 237
+	&try @record.root(%state, ~space/map, ~root)
+	&try @beefy.posterior(~chain, 1, %state, ~space, ~out)
+	~recent[204] = 0
+	~rows[0]/value/len = 205
+	&try @record.root(%state, ~space/map, ~root)
+	&try !@beefy.posterior(~chain, 1, %state, ~space, ~out)
+}
