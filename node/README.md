@@ -28,6 +28,11 @@ build/ragnarox init "$PWD/build/node-0" build/public-tiny/0.rxn
 build/ragnarox run "$PWD/build/node-0" build/public-tiny/0.rxn
 ```
 
+The lifecycle test copies just the executable and two supplied public
+configurations into a fresh runtime directory and clears the child's
+environment except for an empty `PATH`. The process needs no checkout,
+compiler or helper executable.
+
 Generate each configuration once. Choose one position from 0 through
 5 and a separate private, absolute directory for each node. Use only a
 local filesystem with directory locks. Keep the directory, its contents

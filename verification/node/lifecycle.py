@@ -25,14 +25,16 @@ def require(ok, message):
 
 def once(command, status):
     """Bound even a second writer that incorrectly enters the event loop."""
-    result = subprocess.run(command, capture_output=True, timeout=5)
+    result = subprocess.run(command, capture_output=True, timeout=5,
+                            cwd=command[0].parent, env={"PATH": ""})
     require(result.returncode == status and not result.stdout, (command, result))
 
 
 @contextmanager
 def running(command, stop):
     """Wait for validated readiness, then require a clean signal-driven stop."""
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, cwd=command[0].parent,
+                          env={"PATH": ""}) as child:
         # Keep a process handle even when a test inside the context fails.
         try:
             require(select.select([child.stdout], [], [], 5)[0], "no ready line")
@@ -102,7 +104,15 @@ def main():
     parser.add_argument("configs", type=Path)
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
-        check(options.binary.resolve(), options.configs.resolve(), Path(directory))
+        runtime = Path(directory)
+        binary = runtime / "ragnarox"
+        shutil.copy(options.binary, binary)
+        # Supply only the two public inputs needed to exercise identity binding.
+        for name in ("0.rxn", "1.rxn"):
+            shutil.copyfile(options.configs / name, runtime / name)
+        data = runtime / "data"
+        data.mkdir(mode=0o700)
+        check(binary, runtime, data)
 
 
 # No child process is started by imports.
