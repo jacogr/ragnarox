@@ -362,3 +362,23 @@ Across 1,000 posterior maps, each run covers 485,528 nodes in 120,445
 groups, 10,301 complete pages and 888,521,962 external record bytes.
 These are full rebuilds. The comparison measures neither incremental
 writes nor durable storage traffic.
+
+## Opening an experimental image
+
+[`@index.open`](pageindex.xlls) accepts a signed header hash and expected
+posterior root from the caller's trusted target, an immutable image, one
+link per group and one entry per external value. The caller authenticates
+the target itself. Two signed blocks can share the same state bytes.
+
+Opening checks page boundaries, zero slack, next-fit packing and external
+key order. Starting at the root, each bottom branch claims its children
+in depth and prefix order. Recompute the branch using the full child
+identities, including the masked bit on the left. Require all groups
+to be reachable, every long value to match its leaf and the root to
+match the target. An empty image has the zero root.
+
+Link and entry storage must be disjoint from each other, the inputs,
+the destination and any other live index. Failure preserves the output
+descriptor but invalidates scratch. On success keep both buffers and
+both directories immutable until `@index.release`. Neither the builder
+nor its working storage is needed for opening.

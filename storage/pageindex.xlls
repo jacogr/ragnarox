@@ -1,0 +1,232 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Checked, caller-owned directory for an immutable experimental image.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:endian> { @load.le16 }
+&import <lib:reader> { @reader.from, @reader.take, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <rx-codecs:bytes> { @bytes.read.variable }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:group> { %Group, @group.decode, @group.size }
+&import <rx-storage:pages> { %PageImage }
+&import <rx-storage:view> { @view.less }
+
+%PageLink = &struct { raw: %Bytes, first: i64, children: i16 }
+%PageIndex = &struct {
+	hash: %Identity, root: %Identity, groups: %Slice(&const %PageLink),
+	values: %Slice(&const %Entry), live: i1
+}
+
+; Frame aligned groups without trusting any node data. Defer node validation
+; to the link pass. Each page must have at least one group and minimal slack.
+define private ?i64 @index.frame(%Bytes %pages, %Slice(%PageLink) %links) {
+	; Require complete pages before using aligned offsets.
+	&if icmp ne i64 &(and i64 %pages/len, 4095), 0 { &ret(none) }
+	~pos: i64 = 0
+	~count: i64 = 0
+	~slack: i64 = 0
+	; Every header and record occupies a multiple of 64 bytes.
+	&while icmp ult i64 ~pos, %pages/len {
+		%free = sub i64 4096, &(and i64 ~pos, 4095)
+		%mask = @load.le16(&addr(%pages/data[&(add i64 ~pos, 32)]))
+		; Zero occupancy starts the unused tail of this page.
+		&if icmp eq i16 %mask, 0 {
+			; Never permit an entirely unused page.
+			&if icmp eq i64 %free, 4096 { &ret(none) }
+			~slack = %free
+			%end = add i64 ~pos, %free
+			; Unused page bytes must be canonical zeros.
+			&while icmp ult i64 ~pos, %end {
+				; Reject hidden records or data in slack.
+				&if icmp ne i8 %pages/data[~pos], 0 { &ret(none) }
+				~pos = add i64 ~pos, 1
+			}
+			&continue
+		}
+		%size = @group.size(%mask)
+		; A record cannot straddle a page or skip space where it would fit.
+		&if icmp ugt i64 %size, %free { &ret(none) }
+		; The previous page must have been too short for this record.
+		&if icmp ule i64 %size, ~slack { &ret(none) }
+		~slack = 0
+		; Bound caller-owned index space before writing the link.
+		&if icmp uge i64 ~count, %links/len { &ret(none) }
+		%links/data[~count] = zeroinitializer
+		%links/data[~count]/raw = &try @slice.sub(%pages, ~pos, %size)
+		~count = add i64 ~count, 1
+		~pos = add i64 ~pos, %size
+	}
+	&ret ~count
+}
+
+; The external stream owns only long values, in strict key order.
+define private ?i64 @index.values(%Bytes %raw, %Slice(%Entry) %values) {
+	~r = @reader.from(%raw)
+	~n: i64 = 0
+	; A trailing partial record fails before the index is exposed.
+	&while !@reader.empty(~r) {
+		; Reject a short caller directory.
+		&if icmp uge i64 ~n, %values/len { &ret(none) }
+		%key = &try @reader.take(~r, 31)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%values/data[~n]/key[0]), ptr %key/data, i64 31, i1 false)
+		; No duplicate or descending keys may hide behind a lookup.
+		&if icmp ne i64 ~n, 0 {
+			%prev = sub i64 ~n, 1
+			; Every predecessor must be strictly smaller.
+			&if !@view.less(%values/data[%prev]/key, %values/data[~n]/key) { &ret(none) }
+		}
+		%value = &try @bytes.read.variable(~r, -1)
+		; Embedded values cannot also have external records.
+		&if icmp ule i64 %value/len, 32 { &ret(none) }
+		%values/data[~n]/value = %value
+		~n = add i64 ~n, 1
+	}
+	&ret ~n
+}
+
+; Return a borrowed value only for an exact match in a sorted directory.
+define ?%Bytes @index.external(%Slice(&const %Entry) %values, &const %Key ~key) {
+	~lo: i64 = 0
+	~hi: i64 = %values/len
+	; Exclude the midpoint on every nonmatching comparison.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = add i64 ~lo, &(lshr i64 &(sub i64 ~hi, ~lo), 1)
+		; A smaller key cannot contribute the requested value.
+		&if @view.less(%values/data[%mid]/key, ~key) {
+			~lo = add i64 %mid, 1
+		; Distinguish an exact hit from an upper bound.
+		} &else {
+			; The first comparison already ruled out a smaller candidate.
+			&if !@view.less(~key, %values/data[%mid]/key) { &ret %values/data[%mid]/value }
+			~hi = %mid
+		}
+	}
+	&ret(none)
+}
+
+; Consume exactly the expected next group in breadth-first order, or
+; return zero for an absent child. The final count rejects leftover groups.
+define private void @index.child(%Slice(%PageLink) %links, &ref i64 ~next,
+		&const %Group ~g, i64 %nibble, &ref i16 ~children, &ref %Identity ~id, &ref i1 ~leaf) {
+	~id = zeroinitializer
+	~leaf = false
+	; No further records means all remaining children must be empty.
+	&if icmp eq i64 ~next, %links/len { &ret }
+	%raw = %links/data[~next]/raw
+	; A deeper prefix belongs to a later parent.
+	&if icmp ne i8 %raw/data[31], &(add i8 ~g/depth, 4) { &ret }
+	~key: %Key = ~g/prefix
+	%byte = zext i8 &(lshr i8 ~g/depth, 3) to i64
+	%shift = sub i8 4, &(and i8 ~g/depth, 4)
+	~key[%byte] = or i8 ~key[%byte], &(shl i8 &(trunc i64 %nibble to i8), %shift)
+	%prefix = @slice.from<&const i8>(%raw/data, 31)
+	; A different key may match the next nonempty child.
+	&if !@str.equal(%prefix, &(@slice.from<&const i8>(&addr(~key[0]), 31))) { &ret }
+	~node: %Node
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~node[0]), ptr &addr(%raw/data[64]), i64 64, i1 false)
+	@trie.identity(~node, ~id)
+	~leaf = icmp uge i8 ~node[0], 128
+	~children = or i16 ~children, &(shl i16 1, &(trunc i64 %nibble to i16))
+	~next = add i64 ~next, 1
+	&ret
+}
+
+; Rebuild each bottom branch from the full identities of its child groups.
+define private i1 @index.edge(%Slice(%PageLink) %links, &ref i64 ~next,
+		&const %Group ~g, i64 %slot, &ref i16 ~children) {
+	%first = shl i64 &(sub i64 %slot, 8), 1
+	%start = ~next
+	~left: %Identity
+	~right: %Identity
+	~a: i1
+	~b: i1
+	@index.child(%links, ~next, ~g, %first, ~children, ~left, ~a)
+	@index.child(%links, ~next, ~g, &(add i64 %first, 1), ~children, ~right, ~b)
+	%used = sub i64 ~next, %start
+	&try icmp ne i64 %used, 0
+	; A sole leaf would terminate the trie at this parent.
+	&if icmp eq i64 %used, 1 { &try !&(or i1 ~a, ~b) }
+	~node: %Node
+	@trie.branch(~left, ~right, ~node)
+	%raw = @slice.from<&const i8>(&addr(~g/nodes[%slot][0]), 64)
+	&ret @str.equal(%raw, &(@slice.from<&const i8>(&addr(~node[0]), 64)))
+}
+
+; Validate every reachable node, every external value and the target root.
+define private i1 @index.check(%Slice(%PageLink) %links, %Slice(&const %Entry) %values, &const %Identity ~root) {
+	~next: i64 = 0
+	~external: i64 = 0
+	~actual: %Identity = zeroinitializer
+	; Only a nonempty image starts with a root group.
+	&if icmp ne i64 %links/len, 0 { ~next = 1 }
+	~i: i64 = 0
+	; Child groups are claimed once, in depth then prefix order.
+	&while icmp ult i64 ~i, %links/len {
+		&try icmp ult i64 ~i, ~next
+		~g: %Group
+		&try @group.decode(%links/data[~i]/raw, ~g)
+		; The first group's root commits to the entire image.
+		&if icmp eq i64 ~i, 0 {
+			&try icmp eq i8 ~g/depth, 0
+			@trie.identity(~g/nodes[1], ~actual)
+		}
+		%links/data[~i]/first = ~next
+		~children: i16 = 0
+		~j: i64 = 1
+		; Validate the parts the local group decoder cannot see.
+		&while icmp ult i64 ~j, 16 {
+			%flag = shl i16 1, &(trunc i64 ~j to i16)
+			; Skip empty slots.
+			&if icmp ne i16 &(and i16 ~g/mask, %flag), 0 {
+				%tag = ~g/nodes[~j][0]
+				; Match every hashed leaf to its exact external value.
+				&if icmp eq i8 %tag, 192 {
+					~key: %Key
+					call void @llvm.memcpy.p0.p0.i64(ptr &addr(~key[0]), ptr &addr(~g/nodes[~j][1]), i64 31, i1 false)
+					%value = &try(success) @index.external(%values, ~key)
+					~leaf: %Node
+					@trie.leaf(~key, %value, ~leaf)
+					%raw = @slice.from<&const i8>(&addr(~g/nodes[~j][0]), 64)
+					&try @str.equal(%raw, &(@slice.from<&const i8>(&addr(~leaf[0]), 64)))
+					~external = add i64 ~external, 1
+				}
+				; A last-level branch always owns children in the next group level.
+				&if and i1 &(icmp uge i64 ~j, 8), &(icmp ult i8 %tag, 128) {
+					&try @index.edge(%links, ~next, ~g, ~j, ~children)
+				}
+			}
+			~j = add i64 ~j, 1
+		}
+		%links/data[~i]/children = ~children
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~external, %values/len
+	%expected = @slice.from<&const i8>(&addr(~root[0]), 32)
+	&ret @str.equal(%expected, &(@slice.from<&const i8>(&addr(~actual[0]), 32)))
+}
+
+; Pin the accepted hash/root pair and both immutable streams. Keep scratch
+; disjoint from all inputs and the destination, and pinned until release.
+define i1 @index.open(&const %Identity ~hash, &const %Identity ~root, %PageImage %image,
+		%Slice(%PageLink) %groups, %Slice(%Entry) %values, &ref %PageIndex ~out) {
+	%n = &try(success) @index.frame(%image/pages, %groups)
+	%m = &try(success) @index.values(%image/values, %values)
+	%links = @slice.from(%groups/data, %n)
+	%external = @slice.from<&const %Entry>(%values/data, %m)
+	&try @index.check(%links, %external, ~root)
+	~out/hash = ~hash
+	~out/root = ~root
+	~out/groups = @slice.from<&const %PageLink>(%groups/data, %n)
+	~out/values = %external
+	~out/live = true
+	&ret true
+}
+
+; All index aliases and borrowed results expire together.
+define void @index.release(&ref %PageIndex ~index) {
+	~index = zeroinitializer
+	&ret
+}

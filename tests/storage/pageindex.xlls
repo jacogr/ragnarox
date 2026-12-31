@@ -1,0 +1,120 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:view> { %View, @view.open, @view.release }
+&import <rx-storage:group> { %Group }
+&import <rx-storage:pages> { %PageImage, %PageSpace, @pages.build }
+&import <rx-storage:pageindex> { %PageIndex, %PageLink, @index.open, @index.release }
+
+&test "empty state cannot hide extra pages or external values" {
+	~hash: %Identity = zeroinitializer
+	~zero: %Identity = zeroinitializer
+	~index: %PageIndex
+	&try @index.open(~hash, ~zero, zeroinitializer, zeroinitializer, zeroinitializer, ~index)
+	&try ~index/live
+	&try icmp eq i64 ~index/groups/len, 0
+	@index.release(~index)
+	&try !~index/live
+	~page: [4096 x i8] = zeroinitializer
+	~image: %PageImage = zeroinitializer
+	~image/pages = @slice.from<&const i8>(&addr(~page[0]), 4096)
+	&try !@index.open(~hash, ~zero, ~image, zeroinitializer, zeroinitializer, ~index)
+	~image/pages = zeroinitializer
+	~page[31] = 33
+	~image/values = @slice.from<&const i8>(&addr(~page[0]), 65)
+	~slot: %Entry
+	%values = @slice.from(&addr(~slot), 1)
+	&try !@index.open(~hash, ~zero, ~image, zeroinitializer, %values, ~index)
+	~zero[1] = 1
+	&try !@index.open(~hash, ~zero, zeroinitializer, zeroinitializer, zeroinitializer, ~index)
+}
+
+&test "open binds child groups and external values to a pinned root" {
+	~rows: [2 x %Entry] = zeroinitializer
+	~rows[0]/value = &s"0123456789abcdefghijklmnopqrstuvw"
+	~rows[1]/key[0] = 16
+	~rows[1]/value = &s"0123456789abcdefghijklmnopqrstuvx"
+	~groups: [3 x %Group]
+	~indices: [3 x i64]
+	~pages: [4096 x i8]
+	~values: [130 x i8]
+	~space: %PageSpace
+	~space/groups = @slice.from(&addr(~groups[0]), 3)
+	~space/order = @slice.from(&addr(~indices[0]), 3)
+	~space/pages = @slice.from(&addr(~pages[0]), 4096)
+	~space/values = @slice.from(&addr(~values[0]), 130)
+	%entries = @slice.from<&const %Entry>(&addr(~rows[0]), 2)
+	~hash: %Identity = zeroinitializer
+	~hash[31] = 9
+	~root: %Identity
+	&try @trie.root(%entries, ~space/order, ~root)
+	~view: %View
+	&try @view.open(~hash, ~root, %entries, ~space/order, ~view)
+	~image: %PageImage
+	&try @pages.build(~view, ~space, ~image)
+	@view.release(~view)
+	~links: [3 x %PageLink]
+	~external: [2 x %Entry]
+	%dir = @slice.from(&addr(~links[0]), 3)
+	%long = @slice.from(&addr(~external[0]), 2)
+	~index: %PageIndex
+	&try @index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	&try icmp eq i8 ~index/hash[31], 9
+	&try icmp eq i64 ~index/groups/len, 3
+	&try icmp eq i64 ~index/groups/data[0]/first, 1
+	&try icmp eq i16 ~index/groups/data[0]/children, 3
+	&try icmp eq i64 ~index/values/len, 2
+	&try @str.equal(~index/values/data[1]/value, ~rows[1]/value)
+	@index.release(~index)
+	; Moving two valid children to an unnecessary second page must fail.
+	~split: [8192 x i8] = zeroinitializer
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~split[0]), ptr &addr(~pages[0]), i64 320, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~split[4096]), ptr &addr(~pages[320]), i64 256, i1 false)
+	~bad: %PageImage = ~image
+	~bad/pages = @slice.from<&const i8>(&addr(~split[0]), 8192)
+	&try !@index.open(~hash, ~root, ~bad, %dir, %long, ~index)
+	; A second copy of the last valid group is unreachable from the root.
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~split[320]), ptr &addr(~pages[320]), i64 256, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~split[576]), ptr &addr(~pages[448]), i64 128, i1 false)
+	~bad/pages/len = 4096
+	~extra: [4 x %PageLink]
+	&try !@index.open(~hash, ~root, ~bad, &(@slice.from(&addr(~extra[0]), 4)), %long, ~index)
+	; Both directories must cover every record.
+	%short = @slice.from(&addr(~links[0]), 2)
+	&try !@index.open(~hash, ~root, ~image, %short, %long, ~index)
+	&try !@index.open(~hash, ~root, ~image, %dir, &(@slice.from(&addr(~external[0]), 1)), ~index)
+	; Change only the independently supplied root.
+	&try !@index.open(~hash, ~hash, ~image, %dir, %long, ~index)
+	; Preserve the full group shape but corrupt a child digest.
+	~pages[447] = xor i8 ~pages[447], 1
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	~pages[447] = xor i8 ~pages[447], 1
+	; An unavailable final child cannot become an absent key.
+	~pages[480] = 0
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	~pages[480] = 2
+	~pages[4095] = 1
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	~pages[4095] = 0
+	~image/pages/len = 4095
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	~image/pages/len = 4096
+	; Reject duplicate external keys, stale payloads and partial final records.
+	~values[65] = 0
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	~values[65] = 16
+	~values[129] = xor i8 ~values[129], 1
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	~values[129] = xor i8 ~values[129], 1
+	~image/values/len = 129
+	&try !@index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	&try !~index/live
+	~image/values/len = 130
+	&try @index.open(~hash, ~root, ~image, %dir, %long, ~index)
+	@index.release(~index)
+}
