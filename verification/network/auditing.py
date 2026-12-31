@@ -69,7 +69,7 @@ class Auditing:
         elif slot == 3 and self.prior and self.prior[0] == header[:32] and engine.accumulated:
             guarantee = self.prior[2][2:-4]
             candidate = (*self.prior, wire, engine.sealer, engine.state[key(6)][96:], guarantee, self.local)
-            status = c.create_string_buffer(1)
+            status = c.create_string_buffer(2)
             # Refuse to expose an incomplete opening even to local selection.
             if not self.lib.rx_status(views(*candidate), len(candidate), status):
                 raise ValueError("invalid accepted audit opening")
@@ -86,11 +86,13 @@ class Auditing:
         if pair in self.pending:
             return True
         fields = self.fields() + pair
-        status = c.create_string_buffer(1)
+        status = c.create_string_buffer(2)
         # Reject malformed or unrelated statements without mutating the log.
         if not self.base or not self.lib.rx_status(views(*fields), len(fields), status):
             return False
-        self.pending[pair] = None
+        # A fresh encoding of a known statement must not fill another slot.
+        if status.raw[1] > len(self.pending):
+            self.pending[pair] = None
         self.audited = bool(status.raw[0])
         return True
 

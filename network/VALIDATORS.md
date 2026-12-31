@@ -279,3 +279,28 @@ CE 138. Validator five reconstructs the original package from three
 distinct parity columns served from fresh database reads. This
 fixture has no exports, resizing or authorization changes. It does
 not schedule retention expiry.
+
+## Tiny audit observations
+
+The same callback test continues through availability. Sequential
+imports supply the slot-one historical service map, slot-two assignment
+and slot-three signed block. The test rechecks the seal, entropy,
+credential bytes and assurance release before opening the initial
+tranche. A discontinuous import clears the historical context. A
+repeated notification of the selected head retains the observations.
+
+Validators zero through four fetch the bundle directly from a guarantor
+over CE 147. Validator five uses CE 138 recovery. Each judgment requires
+successful historical execution and a verified public signature. The
+local CE 240 carries the complete initial announcement. CE 145 carries
+one standard judgment. The transport authenticates the forwarder and
+selects the profile. The native verifier checks the original signer.
+
+Pass `observations()` to the chain selector while keeping its bytes
+alive for the call. Nine opening fields precede at most six distinct
+announcements and twelve signed votes, including conflicting signs.
+Replay each candidate addition before committing it. A duplicate
+does not consume another slot. The test checks the positive threshold
+on the fifth distinct vote. It exercises only the initial tranche
+in epoch zero with one available report. The observation log lives
+in memory and requires replay after restart.
