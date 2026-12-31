@@ -1,0 +1,97 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Checked operations over pinned transaction bytes. Preserve every version
+; in append order for now. Search newest first so upserts shadow old values.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.byte, @reader.take, @reader.le64, @reader.empty }
+&import <lib:writer> { %Writer, @writer.byte, @writer.le64 }
+&import <lib:endian> { @load.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.verify, @tip.end }
+
+%JournalRow = &struct { key: %Bytes, value: %Bytes }
+%Journal = &struct { rows: %Slice(%JournalRow), count: i64 }
+
+; A miss is the first unused position, never a valid row.
+define i64 @journal.find(&const %Journal ~index, %Bytes %key) {
+	~i: i64 = ~index/count
+	; Search the visible prefix including this writer's staged changes.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		; The newest operation wins.
+		&if @str.equal(~index/rows/data[~i]/key, %key) { &ret ~i }
+	}
+	&ret ~index/count
+}
+
+; Duplicate immutable inserts invalidate the entire transaction.
+define private i1 @journal.add(&ref %Journal ~index, %Bytes %key, %Bytes %value, i1 %replace) {
+	&try icmp ult i64 ~index/count, ~index/rows/len
+	; Upserts may also create a new key.
+	&if !%replace { &try icmp eq i64 &(@journal.find(~index, %key)), ~index/count }
+	~index/rows/data[~index/count]/key = %key
+	~index/rows/data[~index/count]/value = %value
+	~index/count = add i64 ~index/count, 1
+	&ret true
+}
+
+; Decode exactly one transaction. Reject any partial trailing operation.
+define private i1 @journal.decode(&ref %Journal ~index, %Bytes %payload) {
+	~r: %Reader = @reader.from(%payload)
+	&try icmp ne i64 %payload/len, 0
+	; Every iteration consumes at least a tag and two lengths.
+	&while !@reader.empty(~r) {
+		%tag = &try(success) @reader.byte(~r)
+		&try icmp ule i8 %tag, 1
+		%n = &try(success) @reader.le64(~r)
+		%key = &try(success) @reader.take(~r, %n)
+		%m = &try(success) @reader.le64(~r)
+		%value = &try(success) @reader.take(~r, %m)
+		&try @journal.add(~index, %key, %value, &(icmp eq i8 %tag, 1))
+	}
+	&ret true
+}
+
+; Use fresh disjoint scratch. The recovered rows borrow only the committed
+; log prefix. Discard scratch on failure and leave the prior pin untouched.
+define i1 @journal.open(&const %StoreID ~id, &const %Tip ~floor, %Bytes %tip, %Bytes %log,
+		%Slice(%JournalRow) %rows, &ref %Journal ~out, &ref %Tip ~head) {
+	~current: %Tip
+	&try @tip.verify(~id, ~floor, %tip, %log, ~current)
+	%limit = @tip.end(~current)
+	~index: %Journal = zeroinitializer
+	~index/rows = %rows
+	~at: i64 = 0
+	; Header boundaries and exact payloads were verified above.
+	&while icmp ult i64 ~at, %limit {
+		%next = @load.le64(&addr(%log/data[&(add i64 ~at, 109)]))
+		%start = add i64 ~at, 213
+		%payload = &try(success) @slice.sub(%log, %start, &(sub i64 %next, %start))
+		&try @journal.decode(~index, %payload)
+		~at = %next
+	}
+	~out = ~index
+	~head = ~current
+	&ret true
+}
+
+; Write both fields into disjoint caller-owned staging and retain only
+; those copies. On failure the visible index and writer position stand.
+define i1 @journal.put(&ref %Journal ~index, &ref %Writer ~w, %Bytes %key, %Bytes %value, i1 %replace) {
+	~trial: %Writer = ~w
+	&try @writer.byte(~trial, &(zext i1 %replace to i8))
+	&try @writer.le64(~trial, %key/len)
+	%k = ~trial/pos
+	&try @bytes.write.fixed(~trial, %key/len, %key)
+	&try @writer.le64(~trial, %value/len)
+	%v = ~trial/pos
+	&try @bytes.write.fixed(~trial, %value/len, %value)
+	%written = @slice.from<&const i8>(~trial/bytes/data, ~trial/pos)
+	%a = &try(success) @slice.sub(%written, %k, %key/len)
+	%b = &try(success) @slice.sub(%written, %v, %value/len)
+	&try @journal.add(~index, %a, %b, %replace)
+	~w = ~trial
+	&ret true
+}

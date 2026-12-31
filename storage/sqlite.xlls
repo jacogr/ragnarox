@@ -117,8 +117,11 @@ define private i1 @sql.write(ptr %db, %Bytes %key, %Bytes %value, i1 %replace) {
 
 ; Accept only this adapter's exact persistent schema, including the conflict
 ; policy, BLOB types and absence of triggers, views or secondary indexes.
-define private i1 @sql.schema(ptr %db) {
-	&try @sql.exec(%db, &s"CREATE TABLE IF NOT EXISTS rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT\00")
+define private i1 @sql.schema(ptr %db, i1 %create) {
+	; Recovery must never create a missing table.
+	&if %create {
+		&try @sql.exec(%db, &s"CREATE TABLE IF NOT EXISTS rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT\00")
+	}
 	~sql: %Bytes = &s"SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='rx' AND tbl_name='rx' AND sql='CREATE TABLE rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT' AND (SELECT count(*) FROM main.sqlite_schema)=1"
 	~stmt: ptr = null
 	&try icmp eq i32 &(@sqlite3_prepare_v2(%db, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0
@@ -128,16 +131,16 @@ define private i1 @sql.schema(ptr %db) {
 }
 
 ; Roll back provisional creation if this is an unrelated local database.
-define private i1 @sql.initialize(ptr %db) {
+define private i1 @sql.initialize(ptr %db, i1 %create) {
 	&try @sql.exec(%db, &s"PRAGMA synchronous=FULL; PRAGMA fullfsync=ON\00")
-	&try @sql.begin(%db, true)
-	%ok = @sql.schema(%db)
+	&try @sql.begin(%db, %create)
+	%ok = @sql.schema(%db, %create)
 	%finished = @sql.end(%db, %ok)
 	&ret and i1 %ok, %finished
 }
 
 ; Pass an absolute local path with exactly one terminal NUL byte.
-define ?%Store @sqlite.open(%Bytes %path) {
+define private ?%Store @sql.open(%Bytes %path, i1 %create) {
 	; Check the linked runtime before opening a file.
 	&if icmp ne i32 &(@sqlite3_libversion_number()), 3055000 { &ret(none) }
 	; Exclude empty paths and the filesystem root.
@@ -155,15 +158,18 @@ define ?%Store @sqlite.open(%Bytes %path) {
 		~i = add i64 ~i, 1
 	}
 	~db: ptr = null
-	; READWRITE | CREATE | FULLMUTEX | PRIVATECACHE | NOFOLLOW.
-	%rc = @sqlite3_open_v2(%path/data, &addr(~db), u0x01050006, null)
+	; READWRITE | FULLMUTEX | PRIVATECACHE | NOFOLLOW.
+	~flags: i32 = u0x01050002
+	; Only explicit initialization can create a database.
+	&if %create { ~flags = or i32 ~flags, 4 }
+	%rc = @sqlite3_open_v2(%path/data, &addr(~db), ~flags, null)
 	; Even a failed open can return an allocated connection handle.
 	&if icmp ne i32 %rc, 0 {
 		%closed = @sqlite3_close(~db)
 		&ret(none)
 	}
 	; Keep the schema independent of the stored protocol data.
-	&if !@sql.initialize(~db) {
+	&if !@sql.initialize(~db, %create) {
 		%failed = @sqlite3_close(~db)
 		&ret(none)
 	}
@@ -174,6 +180,16 @@ define ?%Store @sqlite.open(%Bytes %path) {
 	~s/write = @sql.write
 	~s/end = @sql.end
 	&ret ~s
+}
+
+; Open an archive, initializing the schema when absent.
+define ?%Store @sqlite.open(%Bytes %path) {
+	&ret &try @sql.open(%path, true)
+}
+
+; Require the existing file and exact schema before permitting writes.
+define ?%Store @sqlite.reopen(%Bytes %path) {
+	&ret &try @sql.open(%path, false)
 }
 
 ; Close only after finishing outstanding work. Invalidate all handle copies.

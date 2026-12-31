@@ -1,0 +1,45 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; RXN1 selects one of the six public identities at the trusted Tiny anchor.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock, %MapSpace, @record.decode }
+
+%Start = &struct { index: i8, binding: [32 x i8], block: %StoredBlock }
+%GenesisRows = &alias [32 x %StateEntry]
+
+; Decode the original public report branch without trusting a self-declared root.
+; Keep both the configuration bytes and the row slots alive until shutdown.
+define ?%Start @node.config(%Bytes %input, &ref %GenesisRows ~rows) {
+	%tag = &try @slice.sub(%input, 0, 4)
+	; Changing the profile requires an explicit new configuration version.
+	&if !@str.equal(%tag, &s"RXN1") { &ret(none) }
+	; Require a public position followed by a nonempty record.
+	&if icmp ule i64 %input/len, 5 { &ret(none) }
+	~out: %Start
+	~out/index = %input/data[4]
+	; This fixture never supplies operational identities.
+	&if icmp uge i8 ~out/index, 6 { &ret(none) }
+	%raw = &try @slice.sub(%input, 5, &(sub i64 %input/len, 5))
+	~entries: [32 x %Entry]
+	~order: [32 x i64]
+	~map: %MapSpace
+	~map/entries = @slice.from(&addr(~entries[0]), 32)
+	~map/order = @slice.from(&addr(~order[0]), 32)
+	~out/block = &try @record.decode(@config.tiny(), %raw, @slice.from(&addr(~rows[0]), 32), ~map)
+	; A trusted genesis is the bare header with its own posterior commitment.
+	&if !@str.equal(~out/block/wire, ~out/block/target/header) { &ret(none) }
+	%root = &try @slice.sub(~out/block/wire, 32, 32)
+	; RXB1 already recomputed the entire ordered trie.
+	&if !@str.equal(%root, ~out/block/target/root) { &ret(none) }
+	~expected: %Bytes = &s"\A3\91\1A\FE\86\3A\47\43\79\6D\1C\1C\B1\62\B4\9D\3B\C5\6A\2C\88\BC\AB\03\04\32\05\88\B8\4B\ED\EA"
+	; A different internally consistent chain must still fail closed.
+	&if !@str.equal(~out/block/target/hash, ~expected) { &ret(none) }
+	@blake2b.256(%input, ~out/binding)
+	&ret ~out
+}

@@ -57,3 +57,9 @@ network-transport:
 verify-network-transport: setup network-transport
 	XLLC="$(XLLC)" python3 -B verification/network/adapter.py build/network/librx_transport.so verification/network/identities.py
 	XLLC="$(XLLC)" python3 -B verification/network/cross.py build/network/librx_transport.so verification/network/identities.py
+
+# Build the opt-in public Tiny node separately from routine checks.
+.PHONY: node
+node: setup storage-sqlite
+	XLLC="$(XLLC)" tools/native-xllc build node/main.xlls -O3 --emit=obj -o build/node.o
+	$(CC) build/node.o build/storage/sqlite3.o -lpthread -ldl -lm -o build/ragnarox
