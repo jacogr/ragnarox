@@ -4,7 +4,7 @@
 """Verify native custody and direct assurance collection before the Tiny audit."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 from hashlib import blake2b
 from pathlib import Path
 import shutil
@@ -13,8 +13,8 @@ import subprocess
 import tempfile
 
 from online import schedule, verify
-from panel import ROOT, owner, read_stopped, ready, require
-from pending import ed25519
+from panel import ROOT, inspect, owner, prepare, read_stopped, ready, require, until
+from pending import ed25519, sources
 from validate import exercise
 
 
@@ -57,6 +57,26 @@ def direct(base, index, identities):
     require(summary[key] == payload + digest(payload), "unbound receipt summary")
 
 
+def refuse(base, index, key, value):
+    """Run a single mutation against an isolated copy with the original identity."""
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+        target = Path(directory) / str(index)
+        shutil.copytree(base / str(index), target)
+        with closing(sqlite3.connect(target / "node.sqlite")) as db:
+            # Exercise loss of both signing and observation records.
+            if value is None:
+                db.execute("DELETE FROM rx WHERE k=?", (key,))
+            # Keep the original key on semantic mutations.
+            else:
+                db.execute("UPDATE rx SET v=? WHERE k=?", (value, key))
+            require(db.total_changes == 1, "mutation did not change one row")
+            db.commit()
+        process = subprocess.run([base / "ragnarox", "run", target, base / f"{index}.rxn",
+                                  "--loopback", base / "layout", "--mcp"], cwd=directory,
+                                 env={"PATH": ""}, capture_output=True, timeout=10)
+        require(process.returncode == 1 and not process.stdout, ("damaged archive reached ready", index, key))
+
+
 def damage(base):
     """Require failure before readiness even where a changed record is resealed."""
     rows = read_stopped(base / "0")
@@ -75,21 +95,18 @@ def damage(base):
              change(a, 178, bytes([rows[a][178] ^ 1]))]
     # The original stopped set always stays immutable.
     for key, value in cases:
-        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
-            target = Path(directory) / "0"
-            shutil.copytree(base / "0", target)
-            with closing(sqlite3.connect(target / "node.sqlite")) as db:
-                # Missing rows exercise both directions of the mask relation.
-                if value is None:
-                    db.execute("DELETE FROM rx WHERE k=?", (key,))
-                # Keep the original key on semantic mutations.
-                else:
-                    db.execute("UPDATE rx SET v=? WHERE k=?", (value, key))
-                db.commit()
-            process = subprocess.run([base / "ragnarox", "run", target, base / "0.rxn",
-                                      "--loopback", base / "layout", "--mcp"], cwd=directory,
-                                     env={"PATH": ""}, capture_output=True, timeout=10)
-            require(process.returncode == 1 and not process.stdout, "damaged inbox reached ready")
+        refuse(base, 0, key, value)
+    # Cover all local signatures in the release, including the four non-authors.
+    for index in range(5):
+        archive = read_stopped(base / str(index))
+        right, = [k for k in archive if k.startswith(b"NCS1")]
+        refuse(base, index, right, None)
+        pending = archive[right][:105]
+        refuse(base, index, right, pending + digest(pending))
+        other = read_stopped(base / str((index + 1) % 5))
+        response, = [value[105:-32] for k, value in other.items() if k.startswith(b"NCS1")]
+        wrong = pending + response
+        refuse(base, index, right, wrong + digest(wrong))
 
 
 def reopen(base, index):
@@ -109,6 +126,47 @@ def reopen(base, index):
                 "clock regression")
 
 
+def interrupted(args, wires, bundle):
+    """Stop one callback before signing and prove a normal restart leaves it pending."""
+    base = args.runtime
+    commands, epoch = prepare(args.binary, args.configs, base)
+    (base / "epoch").write_text(str(epoch))
+    body = wires[1][297:]
+    with (base / "layout").open("ab") as layout:
+        layout.write(b"RXD1" + len(body).to_bytes(2, "little") + body + bytes(2))
+    (base / "bundle").write_bytes(bundle)
+    guarantors, _ = sources(wires[1])
+    # Only the two credential owners can distribute the work.
+    for index in guarantors:
+        commands[index][-1:-1] = ["--bundle", base / "bundle"]
+    paused = commands[1].copy()
+    paused[0] = base / "paused"
+    shutil.copy(args.paused, paused[0])
+    with ExitStack() as stack:
+        peers = [stack.enter_context(owner(commands[i])) for i in (0, 2, 3, 4)]
+        with owner(paused) as first:
+            # Leave owner five absent throughout the interruption.
+            for child in peers + [first]:
+                ready(child)
+            until(epoch + 22, peers + [first])
+        shutil.copytree(base / "1", base / "stopped")
+        with owner(commands[1]) as resumed:
+            ready(resumed)
+            until(epoch + 27, peers + [resumed])
+    before = read_stopped(base / "stopped")
+    after = read_stopped(base / "1")
+    key, = [k for k in before if k.startswith(b"NCS1")]
+    require(len(before[key]) == 137 and before[key] == after[key], "assurance callback repeated")
+    # Four direct assurances cannot supply the absent fifth signature.
+    for index in range(5):
+        rows = read_stopped(base / str(index))
+        node = inspect(rows, args.level, True)
+        require(len(node["history"]) == 3 and node["history"][node["best"]]["slot"] == 2,
+                "unexpected release while pending")
+        require(not any(k.startswith(b"NA") for k in rows), "unexpected audit")
+    print("verified pending assurance before release and after normal restart")
+
+
 def main():
     """Run a late return after the active five formed the release without supplied assurances."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -116,11 +174,16 @@ def main():
     parser.add_argument("configs", type=Path)
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--level", choices=("0", "3"), default="3")
+    parser.add_argument("--paused", type=Path)
     args = parser.parse_args()
     args.runtime = args.runtime.resolve()
     args.case = "absent"
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         wires, roots, bundle = exercise(Path(directory), "-O" + args.level)
+    # The pending control stops before any valid release can be formed.
+    if args.paused:
+        interrupted(args, wires, bundle)
+        return
     schedule(args, wires, bundle, custody=True)
     verify(args, wires, roots, custody=True)
     keys = ed25519(6, b"")[0]
@@ -130,7 +193,7 @@ def main():
         direct(args.runtime, index, identities)
         reopen(args.runtime, index)
     damage(args.runtime)
-    print("verified five local assurances, twenty direct receipts, six reopens and ten damaged inboxes")
+    print("verified five local assurances, twenty direct receipts, six reopens and twenty-five damaged archives")
 
 
 # Keep independent process scheduling outside routine CI.

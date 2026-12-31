@@ -131,7 +131,9 @@ The parent is the full slot-two header hash. A repeated direct statement
 keeps its first revision. Each new position and the updated mask commit
 together. Reopen checks every position against the prior roster, rejects
 holes or orphan receipts and verifies completed local signatures against
-retained custody. Only a timestamped custody profile may reopen a nonzero
+retained custody. Each local signature in the release must match a
+completed response even if a different validator authored the block.
+Only a timestamped custody profile may reopen a nonzero
 sealed custody clock. The supplied epoch must still match the archive.
 
 Build the diagnostic `build/online` image as above and use a new directory.
@@ -143,7 +145,15 @@ python3 -B verification/node/availability.py build/online build/public-tiny buil
 Validator 5 stops at +10 seconds and returns at +40. The other five
 must have finalized the exact reference release before its import on 5.
 The test checks twenty direct receipts, five local completions, six
-reopens from closed copies, and rejection of ten damaged inboxes in
-addition to the audit journal checks. Only the custody clock may advance
+reopens from closed copies, and rejection of ten damaged inboxes and
+fifteen missing, pending or mismatched signing records in addition to
+the audit journal checks. Only the custody clock may advance
 during the isolated reopen. For an unoptimized run build at `-O0` and
 pass `--level 0` to the verifier.
+
+For the pre-release control, build a second public image with
+`-Dnode_assurance_pause` and add `--paused PATH_TO_SECOND_IMAGE` to
+the command with a fresh directory. Only owner 1 uses the second image.
+It acquires the signing right without invoking the signer, stops at +22
+and reopens with the normal public image. Owner 5 stays offline. The
+reservation must remain pending and the release must remain absent.

@@ -11,7 +11,7 @@
 &import <rx-storage:reservation> { @reservation.complete, &ReservationStatus::Absent, &ReservationStatus::Acquired, &ReservationStatus::Pending, &ReservationStatus::Complete }
 &import <rx-network:assurance> { @ce141.write, @ce141.read }
 &import <rx-assurance:issue> { %Assurer, %AssuranceSpace, @assurance.request, @assurance.accept }
-&import <rx-types:block> { %Extrinsic, @extrinsic.wire.write }
+&import <rx-types:block> { %Extrinsic, %BlockSlots, @block.wire.decode, @extrinsic.wire.write }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <lib:reader> { @reader.from, @reader.empty }
 &import <lib:str> { @str.equal }
@@ -280,6 +280,11 @@ define private i1 @columns.issue(&ref %Columns ~s, &const %Store ~db, i64 %revis
 	; Only a fresh acquisition can reach the signer.
 	} &else {
 		&try icmp eq i8 ~claim/prior/status, &ReservationStatus::Acquired
+		; Exercise the persisted right before the first callback only in a diagnostic image.
+		&cfg(define = "node_assurance_pause") {
+			; The remaining four active owners cannot publish a five-assurance release.
+			&if icmp eq i64 ~s/index, 1 { &ret true }
+		}
 		&try @public.ed(&(trunc i64 ~s/index to i8), %key, %request/message, ~sig)
 		~signature = @slice.from<&const i8>(&addr(~sig[0]), 64)
 	}
@@ -297,6 +302,33 @@ define private i1 @columns.issue(&ref %Columns ~s, &const %Store ~db, i64 %revis
 	}
 	~s/emitted = %body
 	&ret @inbox.assurance(~s/inbox, %key, %body)
+}
+
+; A release can carry our signature only if this owner durably completed it.
+define i1 @columns.release(&const %Columns ~s, %Bytes %wire) {
+	&try ~s/bound
+	~items: [6 x %Assurance]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/assurances = @slice.from(&addr(~items[0]), 6)
+	%block = &try(success) @block.wire.decode(%wire, @config.tiny(), ~slots)
+	&try @str.equal(%block/header/unsigned/parent/bytes, ~s/inbox/head/parent/bytes)
+	%batch = %block/extrinsic/assurances
+	&try icmp eq i64 %batch/len, 5
+	~i: i64 = 0
+	; Block validation has already authenticated the sorted, distinct positions.
+	&while icmp ult i64 ~i, %batch/len {
+		%item = %batch/data[~i]
+		&try icmp eq i8 %item/available/bytes/data[0], 2
+		; Compare the exact CE 141 response even on a non-authoring signer.
+		&if icmp eq i64 %item/validator, ~s/index {
+			~data: [97 x i8]
+			%peer = ~s/active[~s/index]/ed/bytes
+			%body = &try(success) @ce141.write(~s/inbox/head, %peer, %item, @slice.from(&addr(~data[0]), 97))
+			&try @str.equal(~s/emitted, %body)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
 }
 
 ; Gather five independent assurances in canonical order.
