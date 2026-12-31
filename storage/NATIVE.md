@@ -478,3 +478,10 @@ The two timers cover different work. One measures grouped endpoint
 paths including the repeated start and end for a singleton. The other
 measures the flat producer plus verifier, including value encoding and
 commitment checks. Neither includes opening the view or network I/O.
+
+The copy-out probe also activates an experimental voting round, completes
+one prevote reservation and leaves the next precommit pending. After
+reopen it verifies the active selector and exact completed response.
+Retrying the pending intent must still return pending and changing its
+digest must fail without advancing the native tip. As in the structural
+vote tests, the response is an opaque 64-byte fixture. No signer runs.
