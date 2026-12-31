@@ -279,9 +279,11 @@ disputes and bans for the corresponding `%EvidenceKind` values 0 to 4.
 Include a sequence or decision identity for distinct readiness changes.
 Do not infer readiness from missing observations.
 
-The transaction checks the referenced header and shared clock and
-disables best selection until the caller recomputes it. It retains
-finality. Exact redelivery preserves the first receipt and revision.
+The transaction checks the referenced header. A new observation also
+checks and advances the shared clock, retains finality and disables
+best selection until the caller recomputes it. Exact redelivery
+preserves the first receipt and revision. Its retry timestamp neither
+checks nor advances the high-water mark and grants no serving rights.
 Conflicting judgments and the same statement on separate forks survive.
 At the heads revision, read `@storage.observed` and use
 `@storage.evidence` from zero to that count exclusive. Reauthenticate
