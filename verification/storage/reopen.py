@@ -109,11 +109,13 @@ def measure(lib, root, source, records, bounded, times):
                 # Combined cost is a per-family sum, excluding host preparation.
                 if phase == "first":
                     times["open_and_first"].append(elapsed + total)
+        # Close the active reader even after a mismatched snapshot.
         finally:
             closed = lib.rx_release_pin(pin) if bounded else lib.rx_close(run)
             # A failed release also invalidates the run.
             if not closed:
                 raise RuntimeError("close failed")
+    # Release the parent independently of reader recovery.
     finally:
         os.close(parent)
     return dict(log=log, retained=retained, allocated=allocated, scratch=transient, operations=used)

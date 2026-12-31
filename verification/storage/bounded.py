@@ -62,6 +62,7 @@ def run(level):
             check(lib.rx_drop(old))
             check(not lib.rx_lookup(old, b"old", 3))
             check(not lib.rx_drop(old))
+        # Release the parent after all descriptor lifetime checks.
         finally:
             os.close(fd)
 
