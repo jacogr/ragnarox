@@ -1,0 +1,79 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Reference path construction over the sorted posterior view. Rebuild
+; siblings from rows until an incremental backend supplies cached nodes.
+&import <lib:slice> { %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:view> { %View }
+
+; Gray Paper v0.8.1 notation.tex numbers key bits from the high bit.
+define private i1 @path.right(&const %Key ~key, i64 %depth) {
+	%byte = lshr i64 %depth, 3
+	%shift = trunc i64 &(and i64 %depth, 7) to i8
+	%mask = lshr i8 128, %shift
+	&ret icmp ne i8 &(and i8 ~key[%byte], %mask), 0
+}
+
+; Hash both children but write nodes only on the requested route.
+define private i1 @path.walk(%Slice(&const %Entry) %rows, i64 %lo, i64 %hi, i64 %depth,
+		&const %Key ~key, i1 %on, %Slice(%Node) %nodes, &ref i64 ~count, &ref %Identity ~out) {
+	; Empty children contribute a zero identity without a node.
+	&if icmp eq i64 %lo, %hi {
+		~out = zeroinitializer
+		&ret true
+	}
+	; Reserve this level before entering either child.
+	&if %on {
+		&try icmp ult i64 %depth, %nodes/len
+		~count = add i64 %depth, 1
+	}
+	~node: %Node
+	; A singleton ends the proof even if its key differs from the request.
+	&if icmp eq i64 &(sub i64 %hi, %lo), 1 {
+		@trie.leaf(%rows/data[%lo]/key, %rows/data[%lo]/value, ~node)
+	; All zero-bit keys precede every one-bit key in this subtree.
+	} &else {
+		&try icmp ult i64 %depth, 248
+		~split: i64 = %lo
+		; Retain unary branches when all keys share the current bit.
+		&while icmp ult i64 ~split, %hi {
+			; The first right key starts the second partition.
+			&if @path.right(%rows/data[~split]/key, %depth) { &break }
+			~split = add i64 ~split, 1
+		}
+		%right = @path.right(~key, %depth)
+		%takeLeft = and i1 %on, &(xor i1 %right, true)
+		%takeRight = and i1 %on, %right
+		%next = add i64 %depth, 1
+		~a: %Identity
+		~b: %Identity
+		&try @path.walk(%rows, %lo, ~split, %next, ~key, %takeLeft, %nodes, ~count, ~a)
+		&try @path.walk(%rows, ~split, %hi, %next, ~key, %takeRight, %nodes, ~count, ~b)
+		@trie.branch(~a, ~b, ~node)
+	}
+	; Depth gives root-first order despite bottom-up hashing.
+	&if %on { %nodes/data[%depth] = ~node }
+	@trie.identity(~node, ~out)
+	&ret true
+}
+
+; Supply disjoint caller-owned node storage. Up to 248 branches and one
+; leaf suffice. Discard scratch on failure. No nodes means an empty trie.
+define ?i64 @view.path(&const %View ~view, &const %Key ~key, %Slice(%Node) %nodes) {
+	; Never traverse rows after release.
+	&if !~view/live { &ret(none) }
+	~count: i64 = 0
+	~root: %Identity
+	; A short buffer cannot represent a complete boundary path.
+	&if !@path.walk(~view/entries, 0, ~view/entries/len, 0, ~key, true, %nodes, ~count, ~root) {
+		&ret(none)
+	}
+	%actual = @slice.from<&const i8>(&addr(~root[0]), 32)
+	%expected = @slice.from<&const i8>(&addr(~view/root[0]), 32)
+	; Check every reconstructed path against the pinned posterior commitment.
+	&if !@str.equal(%actual, %expected) { &ret(none) }
+	&ret ~count
+}
