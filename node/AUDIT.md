@@ -217,3 +217,54 @@ and durable local publication. `shards.json` contains those decoded
 records. `lifecycle.json` brackets each start and readiness in the same
 clock domain. `SHA256SUMS` covers the comparison bundle, input layout,
 epoch, samples, report, receipts and the three closed owner-5 databases.
+
+## Restart after a finalized local judgment
+
+The Gray Paper v0.8.1 auditing and judging rules require a validator to
+announce its duty, reconstruct and evaluate the work, and issue a signed
+judgment. The duty concerns the report on its release block. Reopening a
+database does not introduce another release. See `auditing.tex` in the
+pinned Gray Paper, especially the initial audit, data fetching, judgments
+and finality rules.
+
+The fixed RXD1 profile binds one release at chain index three. On restart
+the node revalidates the signed history, custody and assurance records,
+the original duty and vote, both signing reservations, and the finality
+journal. Only after these checks may a finalized release with its own
+verified local vote skip another shard request and evaluation. A remote
+quorum, a pending right or a signature from a different branch cannot
+substitute for that vote. This decision leaves peer service, retransmission
+and incomplete duties active.
+
+Run the following on a **closed** shard panel with the original ports free.
+The diagnostic image uses separate flags from the capture image.
+
+```sh
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_restart_trace --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/restart-probe
+python3 -B verification/node/restart_shards.py build/restart-probe build/shard611 --level 3
+```
+
+For the baseline comparison, use the same diagnostic code with the
+pre-change driver and replay policy from #640. This keeps both images
+on the same instrumentation without adding a runtime switch.
+
+```sh
+mkdir -p build/restart-baseline
+cp node/*.xlls build/restart-baseline/
+git show d2b1377:node/driver.xlls > build/restart-baseline/driver.xlls
+git show d2b1377:node/localchain.xlls > build/restart-baseline/localchain.xlls
+tools/native-xllc build build/restart-baseline/main.xlls -I rx-node=build/restart-baseline -O3 -Dnode_public_tiny -Dnode_restart_trace --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+python3 -B verification/node/restart_shards.py build/ragnarox build/shard611 --level 3 --baseline
+```
+
+Repeat with `-O0` and `--level 0`. The probe counts successful CE 138
+request enqueues (`Q`), peer replies (`S`), historical evaluations (`E`)
+and announcement and judgment signing callbacks (`A`, `J`). Counts refer
+to the four-second test window. No packets or keys are logged. This
+diagnostic uses stderr exclusively, separately from the head and shard
+traces. The test compares signed history and preserved records, checks a
+completed restart, repeats interrupted recovery with two then three
+holders on fresh copies, and rejects eight damaged local records.
