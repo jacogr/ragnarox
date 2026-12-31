@@ -27,7 +27,8 @@ def bridge(path, adapter, level):
     lib.rx_announce.argtypes = [ptr, ptr]
     lib.rx_announce.restype = U
     # Carry every token at full width through the borrowed-event ABI.
-    for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U, ptr, ptr, ptr, ptr]),
+    for name, args in (("embedded", [ptr]), ("snapshot", [ptr]), ("next", [ptr, ptr, U, U] + [ptr]*7),
+                       ("hold", [ptr]), ("fetch", [ptr, ptr]), ("pending_page", [ptr, ptr]), ("reply", [ptr, U, ptr]),
                        ("ack", [ptr, U, c.c_uint8])):
         fn = getattr(lib, "rx_" + name)
         fn.argtypes = args
@@ -36,14 +37,21 @@ def bridge(path, adapter, level):
 
 
 # Copy the event before giving another operation access to session storage.
-def poll(lib, node, now, budget):
+def poll(lib, node, now, budget, common=False):
     peer, body, token, hello = View(), View(), U(), c.c_bool()
+    kind, response, request = c.c_uint8(), c.c_bool(), View()
     node.ep.ready(PUMP)
     require(lib.rx_next(node.owner, c.byref(node.ep.owner), now, budget, c.byref(peer),
-                        c.byref(body), c.byref(token), c.byref(hello)), "session step")
+                        c.byref(body), c.byref(token), c.byref(hello), c.byref(kind), c.byref(response), c.byref(request)), "session step")
     # Most turns have only transport progress and no message.
     if token.value:
-        require(peer.size == 32 and 0 < body.size <= 16384, "borrowed span")
+        require(peer.size == 32 and body.size <= 262144, "borrowed span")
+        # A requester must receive the same query it sent alongside the checked response.
+        if common:
+            require(request.size <= 37, "retained request")
+            return (c.string_at(peer.data, peer.size), token.value, kind.value, response.value,
+                    c.string_at(request.data, request.size), c.string_at(body.data, body.size))
+        require(kind.value == 0 and 0 < body.size <= 16384, "expected UP 0")
         return (c.string_at(peer.data, peer.size), token.value, hello.value, c.string_at(body.data, body.size))
 
 
@@ -166,6 +174,153 @@ def exercise(lib, nodes):
     require(not lib.rx_ack(owner.owner, token, ACCEPT), "expired token accepted")
 
 
+# Use an off-grid pair to prove block requests do not depend on UP 0 adjacency.
+def pages(lib, nodes):
+    a, b = nodes[0], nodes[3]
+    query = bytes(33) + bytes([16, 0, 0, 0])
+    wire = HEADER + bytes(7)
+    # Expire the deferred UP 0 test clock before starting either request.
+    for node in nodes:
+        event = poll(lib, node, 5500, 50, True)
+        # Recovered streams can already be sending greetings.
+        if event:
+            require(event[2] == 0 and lib.rx_ack(node.owner, event[1], ACCEPT), "refresh")
+    # Simultaneous requests must progress independently on the same connection.
+    for node, peer in ((a, b), (b, a)):
+        require(lib.rx_fetch(node.owner, c.byref(view(peer.key))), "fetch")
+        require(not lib.rx_fetch(node.owner, c.byref(view(peer.key))), "overlap")
+    replies = set()
+    retained = {}
+    deadline = time.monotonic() + 10
+    # Reject duplicate deliveries or an event for the wrong endpoint.
+    while len(replies) < 2:
+        require(time.monotonic() < deadline, "reply deadline")
+        # Keep unrelated persistent streams active during the page transfers.
+        for node in nodes:
+            event = poll(lib, node, 5500, 50, True)
+            # Other nodes still receive a turn when a response is incomplete.
+            if not event:
+                continue
+            peer, token, kind, response, request, body = event
+            # Stream resets during the preceding phase can still be settling.
+            if kind == 0:
+                require(lib.rx_ack(node.owner, token, ACCEPT), "greeting")
+                continue
+            require(kind == 128 and {node.key, peer} == {a.key, b.key}, "wrong kind or peer")
+            identity = node.key, token
+            # Both queries and responses retain exact bytes across deferral.
+            if identity not in retained:
+                require(lib.rx_ack(node.owner, token, DEFER), "defer CE")
+                retained[identity] = event
+                continue
+            require(retained[identity] == event, "changed deferred CE")
+            # A response is usable only after the clean FIN and structural checks.
+            if response:
+                require(request == query and body == wire and node.key not in replies, "reply bytes")
+                require(lib.rx_ack(node.owner, token, ACCEPT), "accepted")
+                replies.add(node.key)
+            # An inbound request is answered from a synthetic accepted chain.
+            else:
+                require(body == query and not request, "request")
+                require(not lib.rx_ack(node.owner, token, ACCEPT), "unanswered")
+                require(lib.rx_reply(node.owner, token, c.byref(view(wire))), "reply")
+                require(not lib.rx_reply(node.owner, token, c.byref(view(wire))), "double reply")
+
+
+    # Release both completed exchanges before provoking a wrong-parent reply.
+    target = c.byref(view(b.key))
+    for node in (a, b):
+        require(not poll(lib, node, 5500, 50, True), "duplicate page")
+    consecutive(lib, a, b, nodes[4], query, wire)
+    require(lib.rx_fetch(a.owner, target), "second fetch")
+    deadline = time.monotonic() + 10
+    sent = False
+    # Change only the parent field in the responder's synthetic archive.
+    while lib.rx_pending_page(a.owner, target):
+        require(time.monotonic() < deadline, "wrong-parent deadline")
+        require(not poll(lib, a, 5500, 50, True), "unrelated block exposed")
+        incoming = poll(lib, b, 5500, 50, True)
+        # Supply the bad page once, after receiving the request FIN.
+        if incoming:
+            require(not sent and incoming[2] == 128 and incoming[5] == query, "unexpected retry")
+            bad = b"\1" + wire[1:]
+            require(lib.rx_reply(b.owner, incoming[1], c.byref(view(bad))), "unrelated reply")
+            sent = True
+    require(sent, "missing wrong-parent response")
+    # Withhold the other endpoint until the new request expires.
+    require(lib.rx_fetch(a.owner, target), "retry after malformed page")
+    require(not poll(lib, a, 5500, 50, True), "unexpected immediate page")
+    require(not poll(lib, a, 10500, 50, True), "late page")
+    require(not lib.rx_pending_page(a.owner, target), "fetch timeout")
+
+
+# Ask again as soon as FIN arrives, even if delivery acknowledgment is in flight.
+def consecutive(lib, a, b, other, query, wire):
+    target = c.byref(view(b.key))
+    tokens = set()
+    waiting = 0
+    # Leave one request deferred while a different peer completes its exchange.
+    for index in range(5):
+        require(lib.rx_fetch(a.owner, target), "next fetch")
+        deadline = time.monotonic() + 10
+        sent = False
+        held = None
+        independent = False
+        # The same client can ask another authenticated peer without waiting.
+        if index == 2:
+            require(lib.rx_fetch(a.owner, c.byref(view(other.key))), "parallel fetch")
+        # No sleeps or extra pump rounds between successive pages.
+        while lib.rx_pending_page(a.owner, target):
+            require(time.monotonic() < deadline, "consecutive page deadline")
+            # Hold delivery polling through at least one full candidate turn.
+            if (index == 0 and sent or index == 1) and waiting < 2:
+                waiting += lib.rx_hold(b.owner)
+                incoming = poll(lib, b, 5500, 1, True)
+            # Resume regular polling once the candidate survived a full turn.
+            else:
+                incoming = poll(lib, b, 5500, 50, True)
+            # Each request gets a unique token which can survive deferral.
+            if incoming:
+                require(incoming[0] == a.key and incoming[2:] == (128, False, b"", query), "next request")
+                token = incoming[1]
+                # Cancel the deferred request only after independent progress.
+                if index == 2:
+                    require(held in (None, token), "changed token")
+                    held = token
+                    require(lib.rx_ack(b.owner, token, REJECT if independent else DEFER), "defer or cancel")
+                    sent = independent
+                # Every other request returns exactly one full wire.
+                else:
+                    require(not sent and token not in tokens, "duplicate request")
+                    tokens.add(token)
+                    require(lib.rx_reply(b.owner, token, c.byref(view(wire))), "next reply")
+                    sent = True
+            # Hold back the other response until the first request is deferred.
+            if held and not independent:
+                request = poll(lib, other, 5500, 50, True)
+                # Recovered announcement streams may share this link.
+                if request and request[2] == 0:
+                    require(lib.rx_ack(other.owner, request[1], ACCEPT), "parallel greeting")
+                # Serve the independent fetch while the original request remains deferred.
+                elif request:
+                    require(request[0] == a.key and request[2:] == (128, False, b"", query), "parallel request")
+                    require(lib.rx_reply(other.owner, request[1], c.byref(view(wire))), "parallel reply")
+            reply = poll(lib, a, 5500, 50, True)
+            # Consume only the expected peer's one response.
+            if reply:
+                expected = other if index == 2 else b
+                require(reply[0] == expected.key and reply[2:] == (128, True, query, wire), "consecutive reply")
+                require(not independent and lib.rx_ack(a.owner, reply[1], ACCEPT), "duplicate response")
+                independent = True
+        require(sent and independent, "lost request or response")
+        # The second request had to wait for the first delivery.
+        if index == 1:
+            require(waiting == 2, "missing delayed acknowledgment")
+        # A canceled request cannot be revived by reusing its token.
+        if held:
+            require(not lib.rx_reply(b.owner, held, c.byref(view(wire))), "canceled reply")
+
+
 # Run against the same real provider at both optimization levels.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -199,7 +354,8 @@ def main():
                 require(node.roster([list(ports)]*3, 100) and lib.rx_snapshot(node.owner), "session init")
                 nodes.append(node)
             exercise(lib, nodes)
-            print(level, "UP 0 sessions passed", flush=True)
+            pages(lib, nodes)
+            print(level, "UP 0 and CE 128 sessions passed", flush=True)
 
 
 # Do not open listeners on import.

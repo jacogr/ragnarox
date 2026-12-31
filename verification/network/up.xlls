@@ -6,6 +6,9 @@
 &import <rx-types:config> { @config.tiny }
 &import <rx-chain:history> { %Chain, %ChainEntry }
 &import <rx-network:transport> { %Endpoint }
+&import <rx-network:exchange> { &NetworkPhase::Acknowledge }
+&import <rx-network:blocks> { %BlockQuery }
+&import <rx-network:session> { @network.session.fetch, @network.session.reply, @network.session.pending }
 &import <rx-network:session> { %NetworkSession, %NetworkDecision, @network.session.snapshot, @network.session.announce,
 	@network.session.step, @network.session.ack }
 
@@ -46,16 +49,66 @@ define i64 @rx_announce(&ref %NetworkSession ~s, &const %Bytes ~header) {
 
 ; Flatten the borrowed event only until the next session mutation.
 define i1 @rx_next(&ref %NetworkSession ~s, &ref %Endpoint ~ep, i64 %now, i64 %budget,
-		&ref %Bytes ~peer, &ref %Bytes ~body, &ref i64 ~token, &ref i1 ~hello) {
+		&ref %Bytes ~peer, &ref %Bytes ~body, &ref i64 ~token, &ref i1 ~hello, &ref i8 ~kind, &ref i1 ~response, &ref %Bytes ~request) {
 	%e = &try(success) @network.session.step(~s, ~ep, %now, 1, %budget)
 	~peer = %e/peer
 	~body = %e/body
 	~token = %e/token
 	~hello = %e/hello
-	&ret icmp eq i8 %e/kind, 0
+	~kind = %e/kind
+	~response = %e/response
+	~request = %e/request
+	&ret true
 }
 
 ; Pass decisions through the public token check.
 define i1 @rx_ack(&ref %NetworkSession ~s, i64 %token, %NetworkDecision %decision) {
 	&ret @network.session.ack(~s, %token, %decision)
+}
+
+; Fetch a bounded ascending page from the synthetic zero anchor.
+define i1 @rx_fetch(&ref %NetworkSession ~s, &const %Bytes ~peer) {
+	~hash: [32 x i8] = zeroinitializer
+	~q: %BlockQuery = zeroinitializer
+	~q/start = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~q/maximum = 16
+	&ret @network.session.fetch(~s, ~peer, ~q)
+}
+
+; Serve one complete caller-supplied wire on the synthetic accepted path.
+define i1 @rx_reply(&ref %NetworkSession ~s, i64 %token, &const %Bytes ~wire) {
+	&try icmp uge i64 ~wire/len, 304
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~entries[1]/header = @slice.from<&const i8>(~wire/data, 297)
+	~entries[1]/slot = 1
+	~entries[1]/hash[0] = 1
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~chain/count = 2
+	~wires: [2 x %Bytes] = zeroinitializer
+	~wires[1] = ~wire
+	&ret @network.session.reply(~s, %token, ~chain, 1, @slice.from(&addr(~wires[0]), 2))
+}
+
+; Count a timed-out or refused response as pending until its handle retires.
+define i1 @rx_pending_page(&const %NetworkSession ~s, &const %Bytes ~peer) {
+	&ret @network.session.pending(~s, ~peer)
+}
+
+; Delay only polling Sent for an already transmitted response. The fixture
+; uses a one-turn budget while holding, leaving every QUIC handle untouched.
+; Count each turn when a subsequent incoming stream is already open.
+define i1 @rx_hold(&ref %NetworkSession ~s) {
+	; A manager turn cannot consume a transport acknowledgment.
+	&if !~s/turn { &ret false }
+	%count = ~s/manager/count
+	%phase = udiv i64 ~s/cursor, %count
+	; Only the serving phase can poll Sent on this peer.
+	&if icmp ne i64 %phase, 4 { &ret false }
+	%i = urem i64 ~s/cursor, %count
+	; Do not delay the send or the FIN itself.
+	&if icmp ne i8 ~s/lanes[%i]/serve/phase, &NetworkPhase::Acknowledge { &ret false }
+	~s/cursor = urem i64 &(add i64 ~s/cursor, 1), &(mul i64 %count, 5)
+	&ret ~s/lanes[%i]/opened
 }

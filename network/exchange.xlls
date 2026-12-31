@@ -1,0 +1,116 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One bounded common exchange per direction on an authenticated link.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-network:transport> { %Endpoint, %NetCommand, &NetOp::Sent, @transport.call,
+	&NetStatus::Pending, &NetStatus::Acknowledged }
+&import <rx-network:channel> { %Channel, @channel.stage, &ChannelStep::Size, &ChannelStep::Message, &ChannelStep::Pending, &ChannelStep::Fin }
+&import <rx-network:framing> { %FrameLimit }
+&import <rx-network:io> { @channel.receive, @channel.send, @channel.finish }
+&import <rx-network:streams> { %Stream, @stream.start, @stream.message, @stream.fin }
+
+%NetworkPhase = &enum i8 { Idle, Opening, Send, Finish, Receive, Deliver, Acknowledge, Done }
+%NetworkTransfer = &struct {
+	channel: %Channel, stream: %Stream, phase: %NetworkPhase, limit: %FrameLimit,
+	expires: i64, size: i64, token: i64, request: [37 x i8], requestSize: i64
+}
+%NetworkBuffer = &alias [262149 x i8]
+
+; A one-message turn cannot accept a second prefix before FIN.
+define private void @network.exchange.receive(&ref %NetworkTransfer ~t) {
+	~t/limit/maximum = select i1 ~t/channel/opener, i64 262144, i64 37
+	~t/limit/messages = 1
+	~t/limit/bytes = add i64 ~t/limit/maximum, 4
+	~t/phase = &NetworkPhase::Receive
+	&ret
+}
+
+; Commit only to a supported stream kind before reading any frame length.
+define i1 @network.exchange.accept(&ref %NetworkTransfer ~t, %Channel %channel, i64 %now) {
+	&try icmp eq i8 ~t/phase, &NetworkPhase::Idle
+	&try !%channel/opener
+	&try %channel/known
+	&try icmp eq i8 %channel/kind, 128
+	~t/stream = &try(success) @stream.start(false, %channel/kind)
+	~t/channel = %channel
+	~t/expires = add i64 %now, 5000
+	@network.exchange.receive(~t)
+	&ret true
+}
+
+; A request uses its own stored bytes. The reply consumes a caller-owned
+; accepted snapshot synchronously and never retains a pointer to it.
+define i1 @network.exchange.stage(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, %Bytes %body) {
+	~limit: %FrameLimit
+	~limit/maximum = select i1 ~t/channel/opener, i64 37, i64 262144
+	~limit/messages = 1
+	~limit/bytes = add i64 ~limit/maximum, 4
+	%wire = @slice.from(&addr(~buffer[0]), 262149)
+	&try @channel.stage(~t/channel, %body, ~limit, %wire)
+	~t/phase = &NetworkPhase::Send
+	&ret true
+}
+
+; Preserve the entire completed receive buffer until the clean peer FIN.
+define private i1 @network.exchange.input(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, &ref %Endpoint ~ep) {
+	%dst = @slice.from(&addr(~buffer[0]), 262144)
+	%step = &try(success) @channel.receive(~ep, ~t/channel, ~t/limit, %dst)
+	; A partial frame remains private to this exchange.
+	&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
+	; Charge and retain the accepted body length through completion.
+	&if icmp eq i8 %step, &ChannelStep::Size {
+		~t/size = ~t/channel/input/size
+		&ret true
+	}
+	%request = xor i1 ~t/channel/opener, true
+	; A complete message alone does not permit delivery.
+	&if icmp eq i8 %step, &ChannelStep::Message {
+		&ret @stream.message(~t/stream, %request, 0)
+	}
+	&try icmp eq i8 %step, &ChannelStep::Fin
+	&try @stream.fin(~t/stream, %request)
+	~t/phase = &NetworkPhase::Deliver
+	&ret true
+}
+
+; Spend a single transport operation. Failure invalidates the whole exchange.
+define i1 @network.exchange.poll(&ref %NetworkTransfer ~t, &ref %NetworkBuffer ~buffer, &ref %Endpoint ~ep, i64 %now) {
+	&try icmp ult i64 %now, ~t/expires
+	; Handle every accepted byte once, even under send backpressure.
+	&if icmp eq i8 ~t/phase, &NetworkPhase::Send {
+		%wire = @slice.from<&const i8>(&addr(~buffer[0]), 262149)
+		%step = &try(success) @channel.send(~ep, ~t/channel, %wire)
+		; Retain the unaccepted suffix on this handle.
+		&if icmp eq i8 %step, &ChannelStep::Pending { &ret true }
+		&try icmp eq i8 %step, &ChannelStep::Message
+		&try @stream.message(~t/stream, ~t/channel/opener, 0)
+		~t/phase = &NetworkPhase::Finish
+		&ret true
+	}
+	; Never publish FIN before the provider confirms the operation.
+	&if icmp eq i8 ~t/phase, &NetworkPhase::Finish {
+		&try @channel.finish(~ep, ~t/channel)
+		&try @stream.fin(~t/stream, ~t/channel/opener)
+		; Requests now await the response on the opposite half.
+		&if ~t/channel/opener {
+			@network.exchange.receive(~t)
+		; Keep a completed response alive until transport delivery.
+		} &else { ~t/phase = &NetworkPhase::Acknowledge }
+		&ret true
+	}
+	; Data cannot be used until the peer finishes exactly one message.
+	&if icmp eq i8 ~t/phase, &NetworkPhase::Receive {
+		&ret @network.exchange.input(~t, ~buffer, ~ep)
+	}
+	&try icmp eq i8 ~t/phase, &NetworkPhase::Acknowledge
+	~cmd: %NetCommand = zeroinitializer
+	~cmd/op = &NetOp::Sent
+	~cmd/handle = ~t/channel/handle
+	%e = &try(success) @transport.call(~ep, ~cmd)
+	; Local send completion cannot substitute for delivery.
+	&if icmp eq i64 %e/status, &NetStatus::Pending { &ret true }
+	&try icmp eq i64 %e/status, &NetStatus::Acknowledged
+	~t/phase = &NetworkPhase::Done
+	&ret true
+}
