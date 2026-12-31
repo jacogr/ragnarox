@@ -82,6 +82,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_x86_overrides(self):
         """Leave explicit machine choices and WebAssembly to the caller."""
+        # Check both Clang spellings as well as a non-native output format.
         for flags in (("--clang-arg=-march=x86-64",), ("--clang-arg", "-mtune=generic"),
                       ("--clang-arg", "--target=wasm32-unknown-unknown"), ("--emit=wasm",)):
             with self.subTest(flags=flags):
@@ -89,6 +90,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_project_roots(self):
         """Let the compiler handle discovery, explicit overrides and isolation."""
+        # Discovery, override and isolation should pass through unchanged.
         for flags in ((), ("-Irx-pvm=pvm",), ("--no-config", "-I", "rx-trie=trie")):
             with self.subTest(flags=flags):
                 args = self.arguments(*flags, ARCH="arm64", OS="Darwin", PVM_FUSION="0")
