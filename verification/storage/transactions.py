@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "verification/trie"))
 from verify import build_library
 import race
 import ballots
+import legacy
 
 
 def native(out, source, level):
@@ -164,13 +165,21 @@ def custody():
             run = image.rx_custody
             run.argtypes = [c.c_char_p, c.c_uint64, c.c_bool]
             run.restype = c.c_bool
+            reopen = image.rx_legacy
+            reopen.argtypes = run.argtypes
+            reopen.restype = c.c_bool
             # Include two exports and the proof page under both schedules.
             for profile in ("tiny", "full"):
                 path = bytes(out / (profile + ".sqlite"))
                 # A failed restore or a successful expired lookup fails the test.
                 if not run(path, len(path) + 1, profile == "full"):
                     raise ValueError(f"{level} failed {profile} custody")
-                print(level, profile, "custody passed")
+                prior = out / (profile + "-legacy.sqlite")
+                legacy.restore(prior, profile)
+                # Reopen old duties alongside a newly verified rotated column.
+                if not reopen(bytes(prior), len(bytes(prior)) + 1, profile == "full"):
+                    raise ValueError(f"{level} failed {profile} legacy custody")
+                print(level, profile, "custody and RXC1 restart passed")
 
 
 def main():

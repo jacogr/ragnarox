@@ -349,9 +349,24 @@ records. It confers no right to serve expired exports or completed
 audit chunks. Physical pruning is deferred.
 
 The C and D keys each append the same BLAKE2b-256 identity. Its
-preimage is RXC1, core count, epoch length and assignment slot (u32),
-core, validator index and validator count (u64), report digest and
-all Ed25519 public keys in order. Integers use little endian.
+preimage is RXC2, core count, epoch length and assignment slot (u32),
+core, validator index, original validator count and assigned shard
+index (u64), report digest and all Ed25519 public keys in order.
+Integers use little endian. Derive the shard from the accepted target
+before checking either the identity or the proofs.
+
+For pre-upgrade duties, reconstruct the original target from accepted
+history and pass an explicit `@column.legacy(target)` copy to
+`@storage.custody`. RXC1 uses the same fields with the old prefix
+and no shard index. Its proof position equals the original validator
+position. Use only `Read` and `Audited` with that copy. Existing split
+duties retain independent audit holds and the original export deadline.
+Service them only under their original identity. RXC1 cannot be renewed,
+split again or counted toward a new assurance. Never fall back to RXC1
+on an RXC2 miss. Obtain a fresh verified delivery for RXC2 even if the
+numeric position is unchanged. No records are rewritten on upgrade.
+[Restart tests](../verification/storage/legacy.py) use frozen databases
+with two outstanding children each.
 
 * C stores the identity, variable-length audit chunk, segment root,
   outer path, audit chunk digest, then one variable-length shard and

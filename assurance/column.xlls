@@ -11,19 +11,19 @@
 &import <rx-types:statework> { %Assignment }
 &import <rx-types:availability> { %Availability }
 &import <rx-types:report> { @report.stage }
-&import <rx-work:layout> { @distribution.layout }
+&import <rx-work:layout> { @distribution.layout, @distribution.index }
 &import <rx-work:distribution> { %AuditShard, %SegmentShard }
 &import <rx-work:recovery> { @recovery.audit.proof, @recovery.row.proof }
 
 %CustodyTarget = &struct {
 	cfg: %Config, core: i64, slot: i32, digest: [32 x i8], spec: %Availability,
-	validators: %Slice(%ValidatorKey), validator: i64, rows: i64
+	validators: %Slice(%ValidatorKey), validator: i64, rows: i64, legacy: i1
 }
 %CustodyRow = &struct { present: i1, shard: %SegmentShard }
 %Column = &struct { target: %CustodyTarget, audit: %AuditShard, received: i1, rows: %Slice(%CustodyRow) }
 
 ; Use the accepted assignment and the active keys at distribution.
-; The local key must occupy the requested column in that exact ordering.
+; The local key must occupy the registered position in that exact ordering.
 define ?%CustodyTarget @column.target(%Config %cfg, %Assignment %assignment, i64 %core,
 		%Slice(%ValidatorKey) %validators, i64 %validator, %Bytes %key, %Slice(i8) %scratch) {
 	; Empty cores have no data to request.
@@ -40,6 +40,7 @@ define ?%CustodyTarget @column.target(%Config %cfg, %Assignment %assignment, i64
 	; An unrelated validator cannot claim this column.
 	&if !@str.equal(%key, %validators/data[%validator]/ed/bytes) { &ret(none) }
 	%spec = %report/availability
+	&try @distribution.index(%cfg, %spec/shards, %core, %validator)
 	%s = &try @distribution.layout(%cfg, %spec/shards, %spec/length, %spec/segments)
 	~w: %Writer = @writer.from(%scratch)
 	; Digest the entire report so identical availability roots cannot substitute.
@@ -49,6 +50,7 @@ define ?%CustodyTarget @column.target(%Config %cfg, %Assignment %assignment, i64
 	~target/core = %core
 	~target/slot = %assignment/timestamp/value
 	~target/spec = %spec
+	~target/legacy = false
 	~target/validator = %validator
 	~target/validators = %validators
 	~target/rows = %s/rows
@@ -56,8 +58,26 @@ define ?%CustodyTarget @column.target(%Config %cfg, %Assignment %assignment, i64
 	&ret ~target
 }
 
+; Select RXC1 explicitly when reopening an old obligation. No implicit fallback.
+define %CustodyTarget @column.legacy(%CustodyTarget %current) {
+	~old = %current
+	~old/legacy = true
+	&ret ~old
+}
+
+; Derive proof coordinates from the accepted target on every admission and read.
+define ?i64 @column.index(&const %CustodyTarget ~target) {
+	; A changed electorate cannot stand in for the original population.
+	&if icmp ne i64 ~target/spec/shards, ~target/validators/len { &ret(none) }
+	%index = &try @distribution.index(~target/cfg, ~target/spec/shards, ~target/core, ~target/validator)
+	; Historical RXC1 columns were committed at the validator position.
+	&if ~target/legacy { &ret ~target/validator }
+	&ret %index
+}
+
 ; Match two constructed targets, including the complete signing electorate.
 define i1 @column.same(&const %CustodyTarget ~a, &const %CustodyTarget ~b) {
+	&try icmp eq i1 ~a/legacy, ~b/legacy
 	&try icmp eq i32 ~a/cfg/cores, ~b/cfg/cores
 	&try icmp eq i32 ~a/cfg/epoch, ~b/cfg/epoch
 	&try icmp eq i32 ~a/slot, ~b/slot
@@ -93,7 +113,9 @@ define ?%Column @column.start(%CustodyTarget %target, %Slice(%CustodyRow) %slots
 ; Duplicate deliveries are checked but never replace the first retained view.
 define i1 @column.audit(&ref %Column ~column, %AuditShard %shard) {
 	%t = ~column/target
-	&try @recovery.audit.proof(%t/cfg, %t/spec, %t/validator, %shard)
+	&try !%t/legacy
+	%index = &try(success) @column.index(~column/target)
+	&try @recovery.audit.proof(%t/cfg, %t/spec, %index, %shard)
 	; The caller can release a duplicate immediately.
 	&if !~column/received {
 		~column/audit = %shard
@@ -105,8 +127,10 @@ define i1 @column.audit(&ref %Column ~column, %AuditShard %shard) {
 ; Row numbers include the proof pages following all original exports.
 define i1 @column.row(&ref %Column ~column, i64 %row, %SegmentShard %shard) {
 	%t = ~column/target
+	&try !%t/legacy
+	%index = &try(success) @column.index(~column/target)
 	&try icmp ult i64 %row, ~column/rows/len
-	&try @recovery.row.proof(%t/cfg, %t/spec, %t/validator, %row, %shard)
+	&try @recovery.row.proof(%t/cfg, %t/spec, %index, %row, %shard)
 	; Out-of-order receipt and retry cannot fill a different slot.
 	&if !~column/rows/data[%row]/present {
 		~column/rows/data[%row]/shard = %shard
@@ -118,14 +142,15 @@ define i1 @column.row(&ref %Column ~column, i64 %row, %SegmentShard %shard) {
 ; Reauthenticate retained views before accepting complete custody.
 define i1 @column.complete(&const %Column ~column) {
 	%t = ~column/target
+	%index = &try(success) @column.index(~column/target)
 	&try ~column/received
 	&try icmp eq i64 ~column/rows/len, %t/rows
-	&try @recovery.audit.proof(%t/cfg, %t/spec, %t/validator, ~column/audit)
+	&try @recovery.audit.proof(%t/cfg, %t/spec, %index, ~column/audit)
 	~i: i64 = 0
 	; Missing even the final page prevents a possession claim.
 	&while icmp ult i64 ~i, ~column/rows/len {
 		&try ~column/rows/data[~i]/present
-		&try @recovery.row.proof(%t/cfg, %t/spec, %t/validator, ~i, ~column/rows/data[~i]/shard)
+		&try @recovery.row.proof(%t/cfg, %t/spec, %index, ~i, ~column/rows/data[~i]/shard)
 		~i = add i64 ~i, 1
 	}
 	&ret true
