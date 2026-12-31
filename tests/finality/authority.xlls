@@ -1,0 +1,113 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-storage:record> { @record.root }
+&import <rx-trie:root> { %Entry }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.target }
+&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.append, @authority.context, @authority.digest }
+&import <rx-finality:proof> { @proof.allowed }
+
+&test "ordered active keys change only on their own finalized fork and bind the posterior" {
+	; Branch 0-1-2-3 returns to the genesis keys. Sibling 4 also extends 1.
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 5
+	~entries: [5 x %ChainEntry] = zeroinitializer
+	~chain/entries = @slice.from(&addr(~entries[0]), 5)
+	~entries[2]/parent = 1
+	~entries[3]/parent = 2
+	~entries[4]/parent = 1
+	~chapters: [5 x [2017 x i8]] = zeroinitializer
+	~rows: [5 x %StateEntry] = zeroinitializer
+	~validators: [6 x %ValidatorKey]
+	~keys: [5 x [6 x %Ed25519Key]]
+	~space: %AuthoritySpace
+	~roots: [5 x [32 x i8]]
+	~trie: [1 x %Entry]
+	~order: [1 x i64]
+	~space/map/entries = @slice.from(&addr(~trie[0]), 1)
+	~space/map/order = @slice.from(&addr(~order[0]), 1)
+	~space/validators = @slice.from(&addr(~validators[0]), 6)
+	~history: [5 x %Authority]
+	~changes: [5 x i1]
+	%sets = @slice.from(&addr(~history[0]), 5)
+	%flags = @slice.from(&addr(~changes[0]), 5)
+	~i: i64 = 0
+	; Each chapter holds six 336-byte validator records.
+	&while icmp ult i64 ~i, 5 {
+		~entries[~i]/hash[0] = trunc i64 ~i to i8
+		~entries[~i]/root = @slice.from<&const i8>(&addr(~roots[~i][0]), 32)
+		~rows[~i]/key[0] = 8
+		~rows[~i]/value = @slice.from<&const i8>(&addr(~chapters[~i][0]), 2017)
+		~chapters[~i][0] = 6
+		~chapters[~i][1] = trunc i64 ~i to i8
+		~chapters[~i][33] = 1
+		~chapters[~i][369] = 2
+		; Swap two overlapping public identities at the first change.
+		&if icmp eq i64 ~i, 2 {
+			~chapters[~i][33] = 2
+			~chapters[~i][369] = 1
+		}
+		; The other fork changes a different position.
+		&if icmp eq i64 ~i, 4 { ~chapters[~i][705] = 3 }
+		~space/keys = @slice.from(&addr(~keys[~i][0]), 6)
+		%target = &try @chain.target(~chain, ~i)
+		%state = @slice.from<&const %StateEntry>(&addr(~rows[~i]), 1)
+		&try @record.root(%state, ~space/map, ~roots[~i])
+		&try @authority.append(~chain, ~i, %target, %state, ~space, %sets, %flags)
+		~i = add i64 ~i, 1
+	}
+	&try !~changes[0]
+	&try !~changes[1]
+	&try ~changes[2]
+	&try ~changes[3]
+	&try ~changes[4]
+	; A stale sibling flag must not silently authorize voting beyond it.
+	~changes[4] = false
+	&try(none) @authority.context(~chain, %sets, %flags)
+	~changes[4] = true
+	~entries[3]/root = ~entries[1]/root
+	&try(none) @authority.context(~chain, %sets, %flags)
+	~entries[3]/root = @slice.from<&const i8>(&addr(~roots[3][0]), 32)
+	~chain/finalized = 1
+	%initial = &try @authority.context(~chain, %sets, %flags)
+	&try icmp eq i64 %initial/set/id, 0
+	&try @proof.allowed(~chain, %initial, 2)
+	&try !@proof.allowed(~chain, %initial, 3)
+	&try @proof.allowed(~chain, %initial, 4)
+	~chain/finalized = 2
+	%next = &try @authority.context(~chain, %sets, %flags)
+	&try icmp eq i64 %next/set/id, 1
+	&try icmp eq i64 %next/base, 2
+	&try @proof.allowed(~chain, %next, 3)
+	&try !@proof.allowed(~chain, %next, 4)
+	~buf: [303 x i8]
+	~id: [32 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 303)
+	&try !@authority.digest(~chain, %next, @slice.from(&addr(~buf[0]), 302), ~id)
+	&try @authority.digest(~chain, %next, %dst, ~id)
+	&try @str.equal(@slice.from<&const i8>(&addr(~id[0]), 32), &s"\38\00\FE\B9\55\33\9D\34\01\E7\25\94\B2\7C\7F\F6\9B\6A\09\27\A6\F0\CD\37\D4\C5\50\5B\13\3A\03\5A")
+	~chain/finalized = 3
+	%again = &try @authority.context(~chain, %sets, %flags)
+	&try icmp eq i64 %again/set/id, 2
+	&try icmp eq i64 %again/base, 3
+	~chain/finalized = 4
+	%other = &try @authority.context(~chain, %sets, %flags)
+	&try icmp eq i64 %other/set/id, 1
+	&try icmp eq i64 %other/base, 4
+	; Reject a truncated chapter and the wrong signed identity.
+	%last = &try @chain.target(~chain, 4)
+	%row = @slice.from<&const %StateEntry>(&addr(~rows[4]), 1)
+	&try !@authority.append(~chain, 3, %last, %row, ~space, %sets, %flags)
+	; A changed key without a matching posterior root is never authoritative.
+	~chapters[4][33] = 9
+	&try !@authority.append(~chain, 4, %last, %row, ~space, %sets, %flags)
+	~rows[4]/value/len = 2016
+	&try @record.root(%row, ~space/map, ~roots[4])
+	&try !@authority.append(~chain, 4, %last, %row, ~space, %sets, %flags)
+}

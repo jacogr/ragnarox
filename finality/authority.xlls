@@ -1,0 +1,175 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local authority policy over verified posterior C(8) snapshots.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.empty }
+&import <lib:writer> { @writer.from, @writer.le16, @writer.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:keys> { %Ed25519Key, %ValidatorKey }
+&import <rx-types:statekey> { %StateKey, @state.key.component }
+&import <rx-types:staterecord> { %StateEntry, @state.lookup }
+&import <rx-types:statesafrole> { @state.validators.read }
+&import <rx-storage:record> { %MapSpace, @record.root }
+&import <rx-chain:history> { %Chain, %ChainTarget, @chain.target }
+&import <rx-finality:vote> { %Electorate, @voter.valid }
+&import <rx-finality:tally> { @finality.same }
+&import <rx-finality:proof> { %ProofContext, @proof.allowed }
+
+%Authority = &struct { target: %ChainTarget, base: i64, set: %Electorate }
+%AuthoritySpace = &struct { map: %MapSpace, validators: %Slice(%ValidatorKey), keys: %Slice(%Ed25519Key) }
+
+; Changes in auxiliary key material leave the voting assignment intact.
+define private i1 @authority.equal(%Slice(&const %Ed25519Key) %a, %Slice(&const %Ed25519Key) %b) {
+	&try icmp eq i64 %a/len, %b/len
+	~i: i64 = 0
+	; Preserve repeated and disabled positions in the ordered assignment.
+	&while icmp ult i64 ~i, %a/len {
+		&try @str.equal(%a/data[~i]/bytes, %b/data[~i]/bytes)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Populate in parent-first order using immutable, root-verified snapshots.
+; Keep a distinct key descriptor arena and posterior bytes for each entry.
+define i1 @authority.append(&const %Chain ~chain, i64 %index, %ChainTarget %target,
+		%Slice(&const %StateEntry) %state, %AuthoritySpace %space, %Slice(%Authority) %history, %Slice(i1) %changes) {
+	&try icmp ule i64 ~chain/count, ~chain/entries/len
+	&try icmp ult i64 %index, %history/len
+	&try icmp ult i64 %index, %changes/len
+	%actual = &try(success) @chain.target(~chain, %index)
+	&try @finality.same(%actual, %target)
+	~root: [32 x i8]
+	&try @record.root(%state, %space/map, ~root)
+	&try @str.equal(%actual/root, &(@slice.from<&const i8>(&addr(~root[0]), 32)))
+	~key: %StateKey
+	@state.key.component(8, ~key)
+	%chapter = &try(success) @state.lookup(%state, ~key)
+	~r = @reader.from(%chapter)
+	%validators = &try(success) @state.validators.read(~r, ~chain/config, %space/validators)
+	&try @reader.empty(~r)
+	%keys = &try(success) @slice.sub(%space/keys, 0, %validators/len)
+	~i: i64 = 0
+	; Borrow the Ed25519 field from each authenticated validator record.
+	&while icmp ult i64 ~i, %keys/len {
+		%keys/data[~i] = %validators/data[~i]/ed
+		~i = add i64 ~i, 1
+	}
+	%genesis = &try(success) @chain.target(~chain, 0)
+	~next: %Authority = zeroinitializer
+	~next/set/genesis = %genesis/hash
+	~next/set/keys = @slice.from<&const %Ed25519Key>(%keys/data, %keys/len)
+	&try @voter.valid(~chain/config, ~next/set)
+	; Genesis establishes set zero. All other entries follow their parent.
+	&if icmp ne i64 %index, 0 {
+		%parent = ~chain/entries/data[%index]/parent
+		&try icmp ult i64 %parent, %index
+		%prior = %history/data[%parent]
+		&try @voter.valid(~chain/config, %prior/set)
+		&try @str.equal(%prior/set/genesis, %genesis/hash)
+		&try icmp ule i64 %prior/base, %parent
+		; Retain the previous identity on an unchanged assignment.
+		&if @authority.equal(%prior/set/keys, ~next/set/keys) {
+			~next = %prior
+		; A reordering or return to an earlier assignment starts a fresh set.
+		} &else {
+			&try icmp ne i64 %prior/set/id, -1
+			~next/set/id = add i64 %prior/set/id, 1
+			~next/base = %index
+		}
+	}
+	~next/target = %actual
+	%history/data[%index] = ~next
+	%changes/data[%index] = and i1 &(icmp ne i64 %index, 0), &(icmp eq i64 ~next/base, %index)
+	&ret true
+}
+
+; Reject stale fork order, stale change flags or partially populated
+; histories before exposing the interval to any proof or signing logic.
+define private i1 @authority.prefix(&const %Chain ~chain, %Slice(%Authority) %history, %Slice(i1) %changes) {
+	&try icmp ule i64 ~chain/count, ~chain/entries/len
+	%genesis = &try(success) @chain.target(~chain, 0)
+	~i: i64 = 0
+	; Every change flag affects the scope of proofs on its own branch.
+	&while icmp ult i64 ~i, ~chain/count {
+		%entry = %history/data[~i]
+		%target = &try(success) @chain.target(~chain, ~i)
+		&try @finality.same(%entry/target, %target)
+		&try @str.equal(%entry/set/genesis, %genesis/hash)
+		; Genesis has no predecessor and cannot signal a change.
+		&if icmp eq i64 ~i, 0 {
+			&try !%changes/data[0]
+			&try icmp eq i64 %entry/base, 0
+			&try icmp eq i64 %entry/set/id, 0
+			&try @voter.valid(~chain/config, %entry/set)
+		; Validate each branch against its actual parent.
+		} &else {
+			%parent = ~chain/entries/data[~i]/parent
+			&try icmp ult i64 %parent, ~i
+			%old = %history/data[%parent]
+			; A change advances exactly one ID at this entry.
+			&if %changes/data[~i] {
+				&try icmp eq i64 %entry/base, ~i
+				&try icmp ne i64 %old/set/id, -1
+				&try icmp eq i64 %entry/set/id, &(add i64 %old/set/id, 1)
+				&try @voter.valid(~chain/config, %entry/set)
+				&try !@authority.equal(%old/set/keys, %entry/set/keys)
+			; An unchanged assignment shares the parent's key descriptors.
+			} &else {
+				&try icmp eq i64 %entry/base, %old/base
+				&try icmp eq i64 %entry/set/id, %old/set/id
+				&try icmp eq i64 %entry/set/keys/len, %old/set/keys/len
+				&try icmp eq ptr %entry/set/keys/data, %old/set/keys/data
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Only finalized ancestry selects an electorate. Sibling changes cannot
+; affect its identity or grant signing rights before the boundary.
+define ?%ProofContext @authority.context(&const %Chain ~chain, %Slice(%Authority) %history, %Slice(i1) %changes) {
+	; Require a complete accepted prefix before borrowing the change flags.
+	&if icmp ult i64 %changes/len, ~chain/count { &ret(none) }
+	; Require all voting assignments as well.
+	&if icmp ult i64 %history/len, ~chain/count { &ret(none) }
+	; The finalized entry must be present.
+	&if icmp uge i64 ~chain/finalized, ~chain/count { &ret(none) }
+	; Validate even side branches that could contribute signed evidence.
+	&if !@authority.prefix(~chain, %history, %changes) { &ret(none) }
+	%active = %history/data[~chain/finalized]
+	~out: %ProofContext
+	~out/set = %active/set
+	~out/base = %active/base
+	~out/changes = @slice.from<&const i1>(%changes/data, ~chain/count)
+	; Refuse a stale selector across an intervening change.
+	&if !@proof.allowed(~chain, ~out, ~chain/finalized) { &ret(none) }
+	&ret ~out
+}
+
+; RXGA1 commits chain, set, change anchor and ordered keys. The round
+; is stored separately so advancement leaves this commitment unchanged.
+define i1 @authority.digest(&const %Chain ~chain, %ProofContext %context, %Slice(i8) %scratch, &ref [32 x i8] ~out) {
+	&try @voter.valid(~chain/config, %context/set)
+	&try @proof.allowed(~chain, %context, %context/base)
+	%base = &try(success) @chain.target(~chain, %context/base)
+	~w = @writer.from(%scratch)
+	&try @bytes.write.fixed(~w, 5, &s"RXGA1")
+	&try @bytes.write.fixed(~w, 32, %context/set/genesis)
+	&try @writer.le64(~w, %context/set/id)
+	&try @bytes.write.fixed(~w, 32, %base/hash)
+	&try @bytes.write.fixed(~w, 32, %base/root)
+	&try @writer.le16(~w, &(trunc i64 %context/set/keys/len to i16))
+	~i: i64 = 0
+	; Commit the entire denominator in position order.
+	&while icmp ult i64 ~i, %context/set/keys/len {
+		&try @bytes.write.fixed(~w, 32, %context/set/keys/data[~i]/bytes)
+		~i = add i64 ~i, 1
+	}
+	@blake2b.256(@slice.from<&const i8>(%scratch/data, ~w/pos), ~out)
+	&ret true
+}
