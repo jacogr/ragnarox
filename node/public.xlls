@@ -1,0 +1,74 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Public Tiny fixture signing only. Consensus verification remains in the
+; same verifier paths used for remote validators.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-crypto:bandersnatch> { @bander.thin }
+&import <rx-crypto:bls> { @bls.verify, @bls.possession }
+
+; Authenticate the compiled public SRS.
+declare i8 @rx_public_setup()
+; Generate a public Thin VRF signature.
+declare i8 @rx_public_thin(i8, ptr(&const i8), i64, ptr(&const i8), i64, ptr(i8))
+; Return a public BLS share and possession proof.
+declare i8 @rx_public_beefy(i8, ptr(&const i8), ptr(i8))
+
+; The Google QUICHE build links the pinned BoringSSL implementation.
+declare void @ED25519_keypair_from_seed(ptr(i8), ptr(i8), ptr(&const i8))
+; Sign only with the locally derived fixture key.
+declare i32 @ED25519_sign(ptr(i8), ptr(&const i8), i64, ptr(&const i8))
+
+; Initialize the Tiny verifier from the linked immutable SRS.
+define i1 @public.setup() {
+	&ret icmp eq i8 &(@rx_public_setup()), 1
+}
+
+; Match the selected public position before signing. Verify with ZIP 215.
+define i1 @public.ed(i8 %index, %Bytes %key, %Bytes %message, &ref [64 x i8] ~out) {
+	&try icmp ult i8 %index, 6
+	&try icmp ne i64 %message/len, 0
+	~seed: [32 x i8]
+	~i: i64 = 0
+	; Repeat the public position plus one across the Tiny seed.
+	&while icmp ult i64 ~i, 32 {
+		~seed[~i] = add i8 %index, 1
+		~i = add i64 ~i, 1
+	}
+	~pub: [32 x i8]
+	~secret: [64 x i8]
+	@ED25519_keypair_from_seed(&addr(~pub[0]), &addr(~secret[0]), &addr(~seed[0]))
+	&try @str.equal(%key, @slice.from<&const i8>(&addr(~pub[0]), 32))
+	~sig: [64 x i8]
+	%ok = @ED25519_sign(&addr(~sig[0]), %message/data, %message/len, &addr(~secret[0]))
+	&try icmp eq i32 %ok, 1
+	&try @ed25519.verify(%key, %message, @slice.from<&const i8>(&addr(~sig[0]), 64))
+	~out = ~sig
+	&ret true
+}
+
+; Return the verified VRF output alongside its matching proof.
+define i1 @public.thin(i8 %index, %Bytes %key, %Bytes %domain, %Bytes %message,
+		&ref [96 x i8] ~out, &ref [32 x i8] ~hash) {
+	&try icmp ult i8 %index, 6
+	~sig: [96 x i8]
+	%ok = @rx_public_thin(%index, %domain/data, %domain/len, %message/data, %message/len, &addr(~sig[0]))
+	&try icmp eq i8 %ok, 1
+	&try @bander.thin(%key, %domain, %message, @slice.from<&const i8>(&addr(~sig[0]), 96), ~hash)
+	~out = ~sig
+	&ret true
+}
+
+; Require both a valid share and possession under the supplied roster key.
+define i1 @public.beefy(i8 %index, %Bytes %key, %Bytes %message, &ref [224 x i8] ~out) {
+	&try icmp ult i8 %index, 6
+	&try icmp eq i64 %message/len, 41
+	~pair: [224 x i8]
+	&try icmp eq i8 &(@rx_public_beefy(%index, %message/data, &addr(~pair[0]))), 1
+	&try @bls.verify(%key, %message, @slice.from<&const i8>(&addr(~pair[0]), 112))
+	&try @bls.possession(%key, @slice.from<&const i8>(&addr(~pair[112]), 112))
+	~out = ~pair
+	&ret true
+}

@@ -65,3 +65,23 @@ verify-network-transport: setup network-transport
 node: setup storage-sqlite
 	XLLC="$(XLLC)" tools/native-xllc build node/main.xlls -O3 --emit=obj -o build/node.o
 	bash network/transport/build.sh node
+
+# Link only public Tiny fixture identities into this explicitly selected build.
+.PHONY: node-public-tiny
+node-public-tiny: node-signers
+	XLLC="$(XLLC)" tools/native-xllc build node/main.xlls -Dnode_public_tiny -O3 --emit=obj -o build/node-public-tiny.o
+	bash network/transport/build.sh node public-tiny
+
+# Share the pinned static archive with the opt-in verifier.
+.PHONY: node-signers verify-node-signers
+node-signers: setup storage-sqlite
+	cargo build --locked --release --manifest-path verification/node/signer/Cargo.toml --target-dir build/node-public
+
+verify-node-signers: node-signers
+	cargo build --locked --release --example public --manifest-path lib/crypto/bls/Cargo.toml --target-dir build/bls
+	# Exercise the exact linked signing providers at both optimization levels.
+	for level in 0 3; do \
+		XLLC="$(XLLC)" tools/native-xllc build verification/node/sign.xlls -O$$level --emit=obj -o build/sign.o && \
+		bash network/transport/build.sh sign public-tiny && \
+		python3 -B verification/node/sign.py || exit 1; \
+	done
