@@ -110,6 +110,7 @@ def run(level):
         # Preserve the parent descriptor across all reopen attempts.
         try:
             exercise(lib, fd, root / "db")
+        # Close the directory after the last recovery attempt.
         finally:
             os.close(fd)
 

@@ -93,6 +93,7 @@ def check(lib, library, root, at, mode):
         # The probe checks both the exact head and the immutable intent.
         if not lib.rx_publish(fd, anchor, False, generation, expected, 1, None, 0, False):
             raise ValueError(f"reopen failed at {at}/{mode}")
+    # Release the parent before removing the fault fixture.
     finally:
         os.close(fd)
 
