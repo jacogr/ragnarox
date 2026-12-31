@@ -422,6 +422,18 @@ headers until retrieval. A different posterior root on a known header
 can establish equivocation. Apply peer admission and round limits.
 The archive bounds votes per round, with no bound on retained rounds.
 
+Use one local writer coordinator. From acquisition through bounded
+external signing and completion, serialize all revision changes,
+including unrelated ballot admission. Bound queued input and apply
+backpressure. Never hold a SQLite transaction across signer I/O.
+An independent revision change invalidates the response even when
+both heads stay the same. A successful completion records a verified
+signature only. Drain queued evidence, then recheck the selected
+chain, authority, phase and combined round safety before publication
+or progression. Suppress stale or unsafe results. On timeout resume
+queued work and leave the reservation pending. Never sign again for
+that identity. Verified catch-up can still advance the round.
+
 * `@storage.ballot` authenticates a complete wire before taking the
   write lock. It compares the exact heads revision and genesis, including
   while voting is disabled. A new distinct vote advances the revision
