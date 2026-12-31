@@ -1,0 +1,65 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-network:ticket> { %TicketHead, @ticket.read, @ticket.write, @ticket.route }
+
+; Compare the selected proxy and proof output against the independent
+; producer. Rotate the current set separately from the next roster.
+define i1 @rx_ticket(i1 %full, i64 %idx, ptr(&const %Bytes) %args) {
+	~head: %TicketHead = zeroinitializer
+	~head/cfg = @config.tiny()
+	; The two setups use different capacities with one pinned SRS.
+	&if %full { ~head/cfg = @config.full() }
+	%n = mul i64 &(zext i32 ~head/cfg/cores to i64), 3
+	&try icmp ult i64 %idx, %n
+	~pending: [1023 x %ValidatorKey] = zeroinitializer
+	~current: [1023 x %ValidatorKey] = zeroinitializer
+	~i: i64 = 0
+	; A changed order must not affect the pending proxy.
+	&while icmp ult i64 ~i, %n {
+		%key = &try(success) @slice.sub(%args[0], &(mul i64 ~i, 32), 32)
+		~pending[~i]/ed/bytes = %key
+		%next = urem i64 &(add i64 ~i, 1), %n
+		~current[%next]/ed/bytes = %key
+		~i = add i64 ~i, 1
+	}
+	~head/current = @slice.from(&addr(~current[0]), %n)
+	~head/pending = @slice.from(&addr(~pending[0]), %n)
+	~head/root = %args[1]
+	~head/seed = %args[2]
+	%entry = %args[3]
+	&try icmp eq i64 %entry/len, 785
+	%proxy = ~pending[%idx]/ed/bytes
+	%other = ~current[%idx]/ed/bytes
+	~buf: [789 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~buf[0]), 789)
+	&try(none) @ticket.route(~head, %entry)
+	~head/known = true
+	; A genuine higher GP attempt cannot be forwarded on standard streams.
+	&if icmp ugt i8 %entry/data[0], 1 {
+		&try(none) @ticket.write(~head, 131, %other, %proxy, %entry, %dst)
+		&try(none) @ticket.write(~head, 132, %proxy, %other, %entry, %dst)
+		&try(none) @ticket.read(~head, 131, %other, %proxy, %args[5])
+		&try(none) @ticket.read(~head, 132, %proxy, %other, %args[5])
+		&ret true
+	}
+	&try(none) @ticket.write(~head, 131, %proxy, %proxy, %entry, %dst)
+	%wire = &try(success) @ticket.write(~head, 131, %other, %proxy, %entry, %dst)
+	&try @str.equal(%wire, %args[5])
+	~first = &try(success) @ticket.read(~head, 131, %other, %proxy, %wire)
+	&try icmp eq i64 ~first/proxy, %idx
+	&try @str.equal(@slice.from<&const i8>(&addr(~first/identifier[0]), 32), %args[4])
+	&try(none) @ticket.read(~head, 132, %other, %proxy, %wire)
+	%second = &try(success) @ticket.write(~head, 132, %proxy, %other, %entry, %dst)
+	&try(success) @ticket.read(~head, 132, %proxy, %other, %second)
+	~buf[0] = 0
+	&try(none) @ticket.read(~head, 132, %proxy, %other, %second)
+	~buf[0] = 1
+	~buf[788] = xor i8 ~buf[788], 1
+	&try(none) @ticket.read(~head, 132, %proxy, %other, %second)
+	&ret true
+}

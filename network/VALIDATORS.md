@@ -13,6 +13,50 @@ termination. It owns the single length prefix. Discard provisional
 results on reset, incomplete input or unexpected messages. Keep caller
 scratch disjoint from immutable inputs and discard scratch on failure.
 
+## CE 131 and 132 tickets
+
+Use the [pinned two-hop profile](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L304-L349).
+Each request contains a single 789-byte body. The LE32 epoch of
+use precedes a one-byte attempt and the 784-byte proof. Forward the
+original entry unchanged. Both endpoints check the profile, known
+slot, current and pending rosters, pending commitment and η₂.
+Stop or reset if finality leaves this context uncertain. Initialize
+the [pinned verifier](../verification/crypto/README.md) for the setup
+capacity independently of the size of the pending set.
+
+The standard format specifies attempts 0 and 1. Enforce that
+restriction and [GP eligibility](../types/config.xlls) together.
+Tiny with six pending validators permits attempts 0 through 3 in
+blocks. A higher attempt cannot travel on this profile. Preserve
+it unchanged for local authoring and block import.
+
+Use `@ticket.route` to verify an entry and choose its proxy.
+Interpret the final four output bytes as an unsigned big-endian
+word modulo the **pending** population. Use `@ticket.write` or
+`@ticket.read` with sender and recipient keys in stream direction.
+The receiver retains the body while using the returned entry.
+Connection membership cannot identify a private ring signer.
+
+- CE 131 sends from a pending member to the selected proxy. Skip
+  this hop when the generator is the proxy. Schedule it
+  `max(floor(E/60), 1)` slots after applying connectivity changes.
+- CE 132 sends from the proxy to current members. Delay forwarding
+  until `max(floor(E/20), 1)` slots after those changes and space
+  deliveries through the first half of the lottery period. Stop
+  forwarding a ticket after finalized inclusion.
+
+These are caller scheduling responsibilities. Relay does not rank
+tickets, open the submission window or modify the accumulator.
+
+Prepare the public [signed authoring fixtures](../verification/author/)
+and run `python3 -B verification/network/relay.py tiny` or
+`python3 -B verification/network/relay.py full` on merged master.
+Both optimization levels use the same public proofs for the two
+relay hops and the signed contest. Check the proxy independently
+from the producer output and rotate the current validator set
+separately. The Tiny contest includes a genuine higher attempt
+that must remain eligible for block import.
+
 ## CE 141 assurance distribution
 
 [CE 141](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L678-L698)
