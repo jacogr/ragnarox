@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from receipts import ROOT, manifest, replay, require
+from receipts import ROOT, TRACE, checkpoint, manifest, replay, require
 
 
 def rejected(source, level, name, data, reason):
@@ -36,16 +36,21 @@ def rejected(source, level, name, data, reason):
 
 
 def regressions(path, level):
-    """Test checkpoint substitution, early owner restart and inflated judgment lead."""
+    """Test checkpoint substitution, late owner restart and inflated judgment lead."""
+    # Prove the unmodified capture passes before attributing failures to mutations.
+    replay(path, level)
     source = {}
-    manifest(path, source)
+    archives = manifest(path, source)
     rejected(source, level, "stopped/node.sqlite", source["partial/node.sqlite"],
              "initial checkpoint")
     life = json.loads(source["lifecycle.json"])
-    second = json.loads(source["shards.json"])[1][0]
-    early = life.copy()
-    early[7] = [5, second + 1, second + 6]
-    rejected(source, level, "lifecycle.json", json.dumps(early).encode(), "behind partial checkpoint")
+    # A head need not be sampled between the second receipt and the partial
+    # checkpoint. Instead delay the partial launch past an observed advance.
+    stopped = checkpoint(archives["stopped"], level)
+    stamp = next(t for t, r, *_ in TRACE.iter_unpack(source["5.err"]) if r > stopped)
+    late = life.copy()
+    late[6] = [5, stamp + 1, stamp + 1]
+    rejected(source, level, "lifecycle.json", json.dumps(late).encode(), "before partial launch")
     # Keep both guarantor launches in order while moving them beyond the deliveries.
     for index in (9, 10):
         peer, start, ready = life[index]

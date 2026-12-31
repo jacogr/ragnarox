@@ -236,8 +236,8 @@ reporting a lead.
 
 Run the following check on the stopped panel to repeat three rejection
 tests. It recomputes the checksums on private copies after substituting
-the partial archive for the initial stop, moving the restart before
-earlier samples or delaying both guarantor launches past their deliveries.
+the partial archive for the initial stop, delaying the restart past
+a sampled advance or delaying both guarantor launches past their deliveries.
 
 ```sh
 python3 -B verification/network/receipt_checks.py build/shard611 --level 0

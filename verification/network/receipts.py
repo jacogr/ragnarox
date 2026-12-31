@@ -207,6 +207,7 @@ def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_
     require(len({event[7] for event in events[2:5]}) == 3, "distinct recovery coordinates")
     life = json.loads((path / "lifecycle.json").read_text())
     require([item[0] for item in life] == [1, 2, 0, 3, 4, 5, 5, 5, 4, 0, 3], "recovery schedule")
+    timeline(samples, life, stopped, partial_rev, rows, assurers)
     require(all(start <= ready for _, start, ready in life) and
             all(a[2] <= b[1] for a, b in zip(life, life[1:])), "overlapping startup markers")
     # The controller can observe readiness after traffic starts. Use the pre-spawn
@@ -214,7 +215,6 @@ def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_
     require(life[6][1] <= events[0][0] and events[1][0] < life[7][1], "partial session")
     require(life[7][1] <= events[2][0] and events[3][0] < life[8][1], "restarted session")
     require(life[8][1] <= events[4][0] and events[6][0] < life[9][1], "recovery timing")
-    timeline(samples, life, stopped, partial_rev, rows, assurers)
     return frames, life[9][1] - events[6][0]
 
 
