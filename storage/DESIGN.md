@@ -507,3 +507,22 @@ successful update advances the extent only after matching the expected
 posterior root. Failure leaves scratch beyond that extent reusable.
 The prototype retains every version until arena disposal. No reclamation,
 disk layout or consensus publication is implied.
+
+### Reproducing incremental commitments
+
+Run `python3 -B verification/storage/arena.py build/vectors --level 3`
+and repeat at level 0. Alternate native call order on each posterior,
+timing full `@trie.root` and incremental `@arena.apply` with expected-root
+checks. Inputs, diffing and storage are prepared before timing. Outside
+the timer, walk every raw path and leaf in the current and previous
+version against the independent map. Retry allocating batches with one
+cell too little and check rollback.
+
+The harness reserves 524,288 cells per family. Peak used bytes include
+the sentinel. Other cell totals exclude the sentinel and sum independent
+families. Retained bytes include genesis and all successfully appended
+cells. Retired bytes count cells dropped from the new root but still
+held for history. Reuse counts references across transitions. Exclude
+borrowed value buffers, failed scratch writes, host objects and resident
+memory overhead from cell accounting. These are native in-memory sizes,
+independent of modeled packed records and measured SQLite write traffic.
