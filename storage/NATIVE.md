@@ -1,0 +1,105 @@
+<!--
+Copyright (c) 2026 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Experimental native publication contract (#550)
+
+SQLite remains the reference and default. This is a proposed append-only
+backend for the existing [%Store](backend.xlls) transactions. It inherits
+the [version and signing rules](DESIGN.md). No compatibility promise or
+production signing support applies to experimental stores.
+
+## Ownership and identity
+
+Use one private local directory per store. The owner supplies a unique
+32-byte instance ID, the trusted genesis hash, a digest of the complete
+canonical profile and a mode (full or light). Bind all four, plus format
+version, to every committed generation. Retain the expected identity
+outside the database. The application must never open a light database as
+a complete state source. Assume a trusted directory and cooperating local
+processes. Checksums cover accidental damage. They cannot detect malicious
+replacement or rollback of the complete directory and its external anchors.
+
+Creation requires a new directory and exclusive file creation. Initialize
+a permanent lock file, empty log and generation-zero tip. Sync files and
+the directory, then its parent, before reporting success. An interrupted
+create may leave an unusable directory. Never initialize on open, infer an
+empty store from missing files or silently recycle a partial creation.
+
+Lock a stable file that is never renamed or removed while the store exists.
+Require exclusive ownership across tip validation, generation comparison,
+append, sync, replacement and the final namespace barrier. A failed lock
+cannot authorize staging. Readers obtain a shared lock while admitting a
+generation. They take an immutable, verified copy or pin the exact trusted
+committed extent before releasing the lock. No mutable mapping into a
+growing file is required. Existing pins retain old bytes through later
+commits. This first experiment neither compacts nor reuses committed bytes.
+
+## Immutable transaction log
+
+Each nonempty transaction appends one header and its exact mutation bytes.
+Use fixed-width little-endian lengths. Reject overflow, incomplete fields,
+unknown flags and trailing data inside a transaction. Preserve operation
+order, immutable-insert conflicts and explicit replacements. A successful
+write copies key and value bytes before returning. Reads see staged writes.
+A failed write poisons the transaction until abort. No-op transactions
+need no publication. The existing higher-level writers group all related
+records, including block bytes, heads, hard finality and safety journals,
+in one transaction. This first backend stores current RXB1 records as supplied.
+Incremental cells and grouped images remain independent experiments.
+
+The tip is an exact copy of the last committed header. A header binds
+store identity, generation, end offset, previous header checksum and the
+digest of this transaction's complete payload. Its checksum covers all
+preceding header fields. Generation zero has no log record, zero end,
+zero predecessor and the digest of empty bytes. Derive this anchor from
+the expected identity. Every successor advances exactly one generation,
+starts at the previous end and includes its own header in its end offset.
+Do not allow wraparound. Replay checks every link and payload from the
+anchor through the exact tip. A syntactically valid candidate alone
+cannot authorize publication.
+
+## Commit and recovery
+
+1. Under the exclusive lock, require the current validated tip to match
+   the transaction's expected generation and checksum. Reject stale or
+   conflicting candidates. Validate staged mutations and dependencies.
+2. Remove only a proven unpublished suffix beyond the verified end.
+   Append the complete transaction, handling positive short writes,
+   interrupted operations and zero progress. Hard-sync the log before any
+   tip replacement. I/O failure aborts publication and requires reopen.
+3. Exclusively create a staging tip in the same directory. Write all bytes,
+   hard-sync and check close. Atomically replace the tip and sync the
+   directory. Use host barriers that cover stable media. Refuse durable
+   mode when unavailable. Never acknowledge before the final barrier.
+4. Fence the session on any uncertain outcome, including a failed barrier
+   or ambiguous close. Block new reads, writes, signer calls and signature
+   release until a fresh locked reopen verifies the selected generation
+   and repeats required barriers. A previously admitted immutable reader
+   can finish. Recheck durable intent before retrying an operation.
+5. On reopen require the expected identity and complete tip, verify every
+   committed byte and rebuild indexes before service. Ignore staging names
+   and unreferenced suffixes only after that validation. Never promote a
+   staged tip, search backwards for a plausible commit, truncate a damaged
+   committed prefix or fall back to another database. Reject tips older
+   than a trusted external generation floor or at the same generation with
+   a conflicting checksum. Without such a floor a coherent older tip and
+   an unpublished tail are indistinguishable from whole-store rollback.
+
+Reservations precede signing. A verified completion must be durable before
+release. Recovery must retain all reservations, completions and permanent
+safety records independently of block or state retirement. Do not retry
+against an earlier snapshot after an uncertain decision.
+
+## Evidence required before adoption
+
+Exercise explicit creation and incompatible reopen, simultaneous writers,
+stale tips, short and interrupted writes, sync and rename failures, crash
+points around each barrier, trailing extents, missing dependencies and
+corruption of every committed region. Reopen after each case and compare
+old readers and signing history. Run both optimization levels. Separately
+report commit through final barrier, cold process reopen through verified
+index reconstruction, already-pinned reads, allocated and retained cell
+and owned value bytes, peak memory and actual file and process writes.
+Compare against SQLite with the same transactions and durability scope.
