@@ -10,6 +10,8 @@ backend for the existing [%Store](backend.xlls) transactions. It inherits
 the [version and signing rules](DESIGN.md). No compatibility promise or
 production signing support applies to experimental stores.
 
+See the [measured results and operational decision](RESULTS.md).
+
 ## Ownership and identity
 
 Use one private local directory per store. The owner supplies a unique
