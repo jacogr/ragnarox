@@ -5,6 +5,7 @@
 ; used by the node. No simulated consensus or network progress.
 &import <llvm:memory> { @llvm.memset.p0.i64 }
 &import <string.h> { @strlen }
+&import <unistd.h> { @read, @write }
 &import <time.h> { %Timespec, @nanosleep }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <lib:str> { @str.equal }
@@ -17,7 +18,7 @@
 &import <rx-mcp-tests:query> { @rx_query }
 
 ; Open the fixture with the public read interfaces and run a finite schedule.
-define private i1 @fixture.run(%Bytes %dir, %Bytes %path, i1 %move) {
+define private i1 @fixture.run(%Bytes %dir, %Bytes %path, i1 %move, i1 %deadline) {
 	%cfg = @config.tiny()
 	~db = &try(success) @sqlite.open(%path)
 	&defer @sqlite.close(~db)
@@ -41,6 +42,25 @@ define private i1 @fixture.run(%Bytes %dir, %Bytes %path, i1 %move) {
 	call void @llvm.memset.p0.i64(ptr &addr(~svc), i8 0, i64 %size, i1 false)
 	&try @mcp.start(~svc, %dir)
 	&defer @mcp.stop(~svc)
+	; The test driver queues frames before advancing each logical instant.
+	&if %deadline {
+		~now: i64 = 0
+		~signal: i8 = 0
+		; Exercise the accept instant, the last allowed ms and exact expiry.
+		&while icmp ule i64 ~now, 30000 {
+			&try icmp eq i64 &(@read(0, &addr(~signal), 1)), 1
+			~turn: i64 = 0
+			; Give all three clients enough turns to parse and flush at this time.
+			&while icmp ult i64 ~turn, 32 {
+				@mcp.step(~svc, ~now, %cfg, ~db, %anchor/target/hash, ~pin)
+				~turn = add i64 ~turn, 1
+			}
+			&try icmp eq i64 &(@write(1, &addr(~signal), 1)), 1
+			~now = select i1 &(icmp eq i64 ~now, 0), i64 29999, i64 &(add i64 ~now, 1)
+		}
+		; Keep the listener alive until the driver checks the surviving session.
+		&ret icmp eq i64 &(@read(0, &addr(~signal), 1)), 1
+	}
 	~delay: %Timespec = zeroinitializer
 	~delay/tv_nsec = 1000000
 	~tick: i64 = 0
@@ -78,6 +98,7 @@ define i32 @main(i32 %argc, ptr(ptr) %argv) {
 		&if !@rx_query(%argv[3], %n) { &ret 1 }
 	}
 	; Return failure for an unavailable database or unsafe listener.
-	&if @fixture.run(%dir, &(@slice.from<&const i8>(%argv[3], %n)), &(@str.equal(%mode, &s"move"))) { &ret 0 }
+	&if @fixture.run(%dir, &(@slice.from<&const i8>(%argv[3], %n)), &(@str.equal(%mode, &s"move")),
+		&(@str.equal(%mode, &s"deadline"))) { &ret 0 }
 	&ret 1
 }

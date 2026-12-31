@@ -66,8 +66,10 @@ of up to 81920 bytes plus newline. Each visit receives or sends at most
 its synchronous read begins. Once the read begins it completes within
 the [chain query limits](../chain/README.md#pinned-local-reads). A
 cancellation cannot interrupt an in-progress transaction. No transaction
-survives across turns. A partial input, uninitialized session or stalled
-response expires after 30 seconds. Established idle clients can remain
+survives across turns. The client has 30 seconds from acceptance to complete
+`notifications/initialized`. Pings and the initialize reply do not extend
+this deadline. A partial input or stalled response expires after 30
+seconds. Established idle clients can remain
 connected. Excess connections are closed without displacing existing peers.
 
 The built-in `@mcp.stdio` command relays one stream to the owner-only

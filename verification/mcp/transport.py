@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import select
 import shutil
 import socket
 import subprocess
@@ -127,6 +128,58 @@ async def moved(binary, directory, original):
             assert changed["changes"] == [{"key": "00" * 31, "before": b"right".hex(), "after": ""}]
 
 
+def handshake_deadline(binary, directory, database):
+    """Drive exact accept-relative times with three independent sessions."""
+    path = directory / "mcp.sock"
+    args = [binary, "deadline", directory, database]
+    with subprocess.Popen(args, cwd=directory, env={"PATH": ""}, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as proc:
+        def tick():
+            """Run all queued traffic before inspecting any response."""
+            proc.stdin.write(b"t")
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 3)[0]
+            assert proc.stdout.read(1) == b"t"
+
+        # Ensure failed checks cannot strand the fixture waiting for a tick.
+        try:
+            limit = time.monotonic() + 3
+            # The fixture binds before blocking on the first clock signal.
+            while not path.exists():
+                assert proc.poll() is None and time.monotonic() < limit
+                time.sleep(0.01)
+            init = frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},
+                         clientInfo={"name": "deadline", "version": "1"})
+            with peer(path) as early, peer(path) as halfway, peer(path) as ready:
+                early.sendall(frame("ping", 1))
+                halfway.sendall(init)
+                ready.sendall(init + frame("notifications/initialized"))
+                with early.makefile("rb") as a, halfway.makefile("rb") as b, ready.makefile("rb") as c:
+                    tick()
+                    # All three are accepted and can receive their first response at 0 ms.
+                    for stream in (a, b, c):
+                        assert "result" in json.loads(stream.readline())
+                    # Activity at 29999 ms must not renew an incomplete handshake.
+                    for sock in (early, halfway, ready):
+                        sock.sendall(frame("ping", 2))
+                    tick()
+                    # The deadline has not yet been reached for any session.
+                    for stream in (a, b, c):
+                        assert json.loads(stream.readline())["id"] == 2
+                    ready.sendall(frame("ping", 3))
+                    tick()
+                    assert json.loads(c.readline())["id"] == 3
+                    assert a.readline() == b"" and b.readline() == b""
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+            assert proc.wait(timeout=3) == 0
+        # Always release a blocked clock driver after a failed assertion.
+        finally:
+            # Leave normal shutdown status available to the caller.
+            if proc.poll() is None:
+                proc.terminate()
+
+
 def verify(source):
     """Run a copied native binary, interrupt it and reopen the same fork."""
     with tempfile.TemporaryDirectory(prefix="m", dir=ROOT / "build") as tmp:
@@ -175,6 +228,7 @@ def verify(source):
                     # Reap a failed test process without leaving the listener live.
                     if proc.poll() is None:
                         proc.terminate()
+        handshake_deadline(binary, directory, database)
         args[1] = "move"
         with subprocess.Popen(args, cwd=tmp, env=env) as proc:
             # Observe the branch switch through the reopened service.
