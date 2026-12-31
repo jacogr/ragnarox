@@ -14,7 +14,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(1, str(ROOT / "verification/chain"))
+sys.path[1:1] = [str(ROOT / "verification" / src) for src in ("chain", "storage")]
+import durable
 from signed import (View, bander, block, commitment, digest, ed25519, fixture,
                     genesis as empty, key, native, proof, verify, views)
 
@@ -122,6 +123,9 @@ def next_block(engine, n, slot, *, producer=None, assurances=None):
     guarantees = available = hashes = bytes(1)
     # The extrinsic commitment substitutes the report digest for its body.
     if slot == 2:
+        # A missing native producer cannot be replaced by canned report bytes.
+        if producer is None:
+            raise ValueError("slot two requires a linked report producer")
         report, pair = candidate(engine, n, producer)
         sigs = ed25519(n, b"jam_guarantee" + digest(report))[1]
         suffix = bytes([2, 0, 0, 0, 2]) + b"".join(
@@ -153,19 +157,30 @@ def exercise(n, level):
         path = Path(d)
         (path / "author").mkdir()
         fn = producer(path / "author", level)
-        engine = native(path, ROOT / "build/conformance", level)
+        (path / "db").mkdir()
+        db = durable.library(path / "db", level)
+        file = path / "branch.sqlite"
+        engine = native(path, ROOT / "build/conformance", level, full=n == 1023)
         header, state = genesis(n)
-        assert engine.start(header, state) == header[32:64]
+        # Persist only a genesis matching the independent commitment.
+        if engine.start(header, state) != header[32:64]:
+            raise ValueError("genesis commitment mismatch")
+        durable.restore(db, engine, header, file, n == 1023)
         # Check the imported guarantee against the actual accumulation result.
         for slot in (1, 2, 3):
             wire = next_block(engine, n, slot, producer=fn)
             after, root = engine.step(wire, slot)
-            assert root == commitment(list(after.items()))
+            # A matching root alone does not establish a complete restored map.
+            if root != commitment(list(after.items())):
+                raise ValueError("posterior commitment mismatch")
+            durable.restore(db, engine, wire, file, n == 1023)
             # The first guarantee follows the header and three count bytes.
             if slot == 2:
                 report_hash = digest(wire[300:731])
             print(level, slot, len(wire), len(after), root.hex(), flush=True)
-        assert engine.accumulated == report_hash
+        # Accumulation records the complete report digest, not only the package.
+        if engine.accumulated != report_hash:
+            raise ValueError("wrong accumulated report")
 
 
 # Keep profile selection explicit for the larger public roster.
