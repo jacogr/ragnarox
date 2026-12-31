@@ -99,3 +99,8 @@ from the pump budget.
 * Dropping the driver closes the endpoint and allows up to 100 ms for
   shutdown before releasing the private runtime. The caller must retire
   every handle from that endpoint.
+
+## Offline sampler
+
+See [transport sampling](SAMPLING.md) for the optional public loopback
+workloads, raw measurements and separate ABI counters.

@@ -1,0 +1,211 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-network:transport> { %Endpoint, &NetOp::Close, &NetOp::Pump, &NetStatus::Pending }
+&import <rx-network:link> { @link.control, @link.stream }
+&import <rx-network:channel> { %Channel, @channel.stage,
+	&Step::Pending, &Step::Kind, &Step::Size, &Step::Message, &Step::Fin }
+&import <rx-network:io> { @channel.finish, @channel.send, @channel.receive }
+&import <rx-network:streams> { @stream.start, @stream.message, @stream.fin, &Exchange::Complete }
+&import <rx-network:framing> { %FrameLimit }
+&import <fixture:pair> { %Pair, @rx_connect, @rx_disconnect, @rx_open, @rx_peer, @rx_pair_size }
+&import <fixture:adapter> { @rx_test_layout, @rx_test_bind, @rx_test_shutdown, @rx_test_call }
+
+; Optional providers expose a single notification source for this driver thread.
+&cfg(define = "sample_wait") {
+	declare void @rx_arm()
+	declare void @rx_idle()
+}
+
+; The diagnostic copy of transport exports these only in the untimed build.
+&cfg(define = "sample_count") {
+	&import <rx-network:transport> { @meter.idle, @rx_meter }
+}
+
+%Lane = &struct { input: %FrameLimit, output: %FrameLimit, done: i1, complete: i1, staged: i1 }
+
+; Use independent send and receive budgets for every body.
+define private %FrameLimit @limit(i64 %size) {
+	~l: %FrameLimit
+	~l/maximum = %size
+	~l/messages = 1
+	~l/bytes = add i64 %size, 4
+	&ret ~l
+}
+
+; Offer one prefix and consume at most one read per peer per turn.
+define private i1 @step(&ref %Lane ~s, &ref %Pair ~p, &ref %Endpoint ~a, &ref %Endpoint ~b,
+		&ref %Channel ~tx, &ref %Channel ~rx, i1 %request, i1 %end, %Bytes %body,
+		%Slice(i8) %wire, %Slice(i8) %dst, &ref i1 ~progress) {
+	; Poll the reserved sender before sending the kind.
+	&if !~p/opened {
+		%e = &try(success) @link.stream(~a, ~tx/handle)
+		; Keep the opening handle until its own stream ID arrives.
+		&if icmp eq i64 %e/status, &NetStatus::Pending { &ret true }
+		~p/id = %e/value
+		~p/opened = true
+		~progress = true
+	}
+	; Stage each body or FIN just once.
+	&if !~s/staged {
+		~s/staged = true
+		~progress = true
+		; Finish only after earlier bodies have arrived at every peer.
+		&if %end {
+			&try @stream.fin(~p/sent, %request)
+			&try @channel.finish(~a, ~tx)
+			~s/done = true
+		; Allow exactly one message in this phase.
+		} &else {
+			&try @stream.message(~p/sent, %request, 0)
+			~s/input = @limit(%body/len)
+			~s/output = ~s/input
+			&try @channel.stage(~tx, %body, ~s/output, %wire)
+		}
+	}
+	; A partial send advances even if the channel still reports Pending.
+	&if !~s/done {
+		%old = add i64 ~tx/offset, 0
+		%write = &try(success) @channel.send(~a, ~tx, @slice.from<&const i8>(%wire/data, %wire/len))
+		~s/done = icmp eq i8 %write, &Step::Message
+		&try or i1 ~s/done, &(icmp eq i8 %write, &Step::Pending)
+		; Even a short accepted prefix prevents idle waiting.
+		&if icmp ne i64 ~tx/offset, %old { ~progress = true }
+	}
+	; The remote reservation becomes visible only after the first bytes.
+	&if !~p/visible {
+		%remote = &try(success) @link.stream(~b, ~rx/handle)
+		; The receiver may still be waiting for the first packet.
+		&if icmp eq i64 %remote/status, &NetStatus::Pending { &ret true }
+		&try icmp eq i64 %remote/value, ~p/id
+		~p/visible = true
+		~progress = true
+	}
+	%used = add i64 ~rx/input/used, 0
+	%copied = add i64 ~rx/input/copied, 0
+	%read = &try(success) @channel.receive(~b, ~rx, ~s/input, %dst)
+	; Pending can also mean a partial prefix or body was read.
+	&if icmp eq i8 %read, &Step::Pending {
+		; Count any prefix or payload advancement before deciding to wait.
+		%partial = or i1 &(icmp ne i64 ~rx/input/used, %used), &(icmp ne i64 ~rx/input/copied, %copied)
+		~progress = or i1 ~progress, %partial
+		&ret true
+	}
+	~progress = true
+	; The receiving parser must agree with the sender on both FINs.
+	&if %end {
+		&try icmp eq i8 %read, &Step::Fin
+		&try @stream.fin(~p/received, %request)
+		&try icmp eq i8 ~p/received/status, ~p/sent/status
+	; Only the first request can introduce a kind.
+	} &else &if icmp eq i8 %read, &Step::Kind {
+		&try icmp eq i8 ~rx/kind, ~p/outgoing/kind
+		~p/received = &try(success) @stream.start(false, ~rx/kind)
+		&ret true
+	; Check length before comparing any destination bytes.
+	} &else &if icmp eq i8 %read, &Step::Size {
+		&ret icmp eq i64 ~rx/input/size, %body/len
+	; Check the entire payload before advancing the message count.
+	} &else {
+		&try icmp eq i8 %read, &Step::Message
+		&try @str.equal(%body, @slice.from<&const i8>(%dst/data, %body/len))
+		&try @stream.message(~p/received, %request, 0)
+	}
+	&try ~s/done
+	~s/complete = true
+	&ret true
+}
+
+; One hub and n leaves share one idle decision after a complete sweep.
+define private i1 @phase(ptr(%Pair) %pairs, ptr(%Endpoint) %nodes, i64 %n, i1 %request, i1 %end,
+		%Bytes %body, ptr(%Slice(i8)) %wire, ptr(%Slice(i8)) %dst) {
+	~lanes: [64 x %Lane]
+	~i: i64 = 0
+	; Only active lanes own reservations.
+	&while icmp ult i64 ~i, %n {
+		~lanes[~i] = zeroinitializer
+		~i = add i64 ~i, 1
+	}
+	~left = %n
+	~round: i64 = 0
+	; Bound stalled providers independently of the number of peers.
+	&while icmp ne i64 ~left, 0 {
+		~round = add i64 ~round, 1
+		&try icmp ule i64 ~round, 200000
+		; Arm before pumping so callbacks during the sweep remain observable.
+		&cfg(define = "sample_wait") { @rx_arm() }
+		~progress: i1 = false
+		~i = 0
+		; Drive the shared hub only once and each leaf once per pass.
+		&while icmp ule i64 ~i, %n {
+			&try(success) @link.control(%nodes[~i], &NetOp::Pump, 0, 0)
+			~i = add i64 ~i, 1
+		}
+		~i = 0
+		; Service each unfinished stream once before considering a wait.
+		&while icmp ult i64 ~i, %n {
+			%j = add i64 ~i, 1
+			; Peers that reached this barrier must retain their channels.
+			&if !~lanes[~i]/complete {
+				; The hub opens every request.
+				&if %request {
+					&try @step(~lanes[~i], %pairs[~i], %nodes[0], %nodes[%j], %pairs[~i]/outgoing,
+						%pairs[~i]/incoming, true, %end, %body, %wire[~i], %dst[~i], ~progress)
+				; Reverse both channels for every response.
+				} &else {
+					&try @step(~lanes[~i], %pairs[~i], %nodes[%j], %nodes[0], %pairs[~i]/incoming,
+						%pairs[~i]/outgoing, false, %end, %body, %wire[~i], %dst[~i], ~progress)
+				}
+				; Retire a lane from this phase exactly once.
+				&if ~lanes[~i]/complete { ~left = sub i64 ~left, 1 }
+			}
+			~i = %j
+		}
+		; Permit one bounded wait only after a fully idle sweep.
+		&if !~progress {
+			; Record idle sweeps even on the zero-wait control.
+			&cfg(define = "sample_count") { @meter.idle() }
+			; Zero-wait builds have no dependency on either optional symbol.
+			&cfg(define = "sample_wait") { @rx_idle() }
+		}
+	}
+	&ret true
+}
+
+; Keep all requests in flight together, with barriers at every frame and FIN.
+define i1 @rx_batch(ptr(%Pair) %pairs, ptr(%Endpoint) %nodes, i64 %n, i8 %kind,
+		ptr(&const %Bytes) %args, ptr(%Slice(i8)) %wire, ptr(%Slice(i8)) %dst) {
+	&try icmp ugt i64 %n, 0
+	&try icmp ule i64 %n, 64
+	&try or i1 &(icmp eq i8 %kind, 137), &(icmp eq i8 %kind, 141)
+	~i: i64 = 0
+	; Reserve every stream before the first transfer.
+	&while icmp ult i64 ~i, %n {
+		&try @rx_open(%pairs[~i], %nodes[0], %nodes[&(add i64 ~i, 1)], %kind)
+		~i = add i64 ~i, 1
+	}
+	&try @phase(%pairs, %nodes, %n, true, false, %args[0], %wire, %dst)
+	&try @phase(%pairs, %nodes, %n, true, true, zeroinitializer, %wire, %dst)
+	; Only the shard case has a response payload.
+	&if icmp eq i8 %kind, 137 {
+		~i = 1
+		; Keep separate barriers for the three component bodies.
+		&while icmp ult i64 ~i, 4 {
+			&try @phase(%pairs, %nodes, %n, false, false, %args[~i], %wire, %dst)
+			~i = add i64 ~i, 1
+		}
+	}
+	&try @phase(%pairs, %nodes, %n, false, true, zeroinitializer, %wire, %dst)
+	~i = 0
+	; Reject incomplete exchanges before reusing a connection.
+	&while icmp ult i64 ~i, %n {
+		&try icmp eq i8 %pairs[~i]/sent/status, &Exchange::Complete
+		&try(success) @link.control(%nodes[0], &NetOp::Close, %pairs[~i]/outgoing/handle, 0)
+		&try(success) @link.control(%nodes[&(add i64 ~i, 1)], &NetOp::Close, %pairs[~i]/incoming/handle, 0)
+		%pairs[~i]/active = false
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
