@@ -1,0 +1,120 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S CE 131/132. The ring authenticates eligibility independently
+; of the connection. Require known branch context before either step.
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { %Reader, @reader.from }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:fixed> { @fixed.read, @fixed.write }
+&import <rx-types:config> { %Config, @config.validators, @config.entry.valid }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-crypto:bandersnatch> { @bander.ring }
+&import <rx-stf:sealdomain> { @seal.domain }
+&import <rx-network:validator> { @network.validator }
+
+%TicketHead = &struct {
+	known: i1, cfg: %Config, slot: i32, current: %Slice(%ValidatorKey), pending: %Slice(%ValidatorKey),
+	root: %Bytes, seed: %Bytes
+}
+%RoutedTicket = &struct { identifier: [32 x i8], proxy: i64, entry: %Bytes }
+
+; The last four output bytes form one unsigned big-endian word.
+define private i64 @proxy(&const [32 x i8] ~output, i64 %count) {
+	~word: i64 = 0
+	~i: i64 = 28
+	; Keep the high bit unsigned when the top byte exceeds 127.
+	&while icmp ult i64 ~i, 32 {
+		~word = or i64 &(shl i64 ~word, 8), &(zext i8 ~output[~i] to i64)
+		~i = add i64 ~i, 1
+	}
+	&ret urem i64 ~word, %count
+}
+
+; Match the fixed setup independently of the actual pending population.
+define private ?i64 @ticket.epoch(&const %TicketHead ~head) {
+	; Wait for reliable state even for a structurally valid remote body.
+	&if !~head/known { &ret(none) }
+	%tiny = icmp eq i32 ~head/cfg/cores, 2
+	; Only Tiny and Full have a configured SRS.
+	&if and i1 &(icmp ne i32 ~head/cfg/cores, 341), &(icmp ne i32 ~head/cfg/cores, 2) { &ret(none) }
+	; Require the matching epoch length before division.
+	&if icmp ne i32 ~head/cfg/epoch, &(select i1 %tiny, i32 12, i32 600) { &ret(none) }
+	; The proof uses the actual pending validators.
+	&if !@config.validators(~head/cfg, ~head/pending/len) { &ret(none) }
+	; The second step addresses the current set.
+	&if !@config.validators(~head/cfg, ~head/current/len) { &ret(none) }
+	%now = udiv i32 ~head/slot, ~head/cfg/epoch
+	&ret add i64 &(zext i32 %now to i64), 1
+}
+
+; Check a single GP entry before forwarding or selecting a destination.
+define ?%RoutedTicket @ticket.route(&const %TicketHead ~head, %Bytes %entry) {
+	%epoch = &try @ticket.epoch(~head)
+	; The attempt precedes exactly one proof.
+	&if icmp ne i64 %entry/len, 785 { &ret(none) }
+	%attempt = load i8, ptr &addr(%entry/data[0])
+	; The pinned network format admits a narrower range than Tiny GP.
+	&if icmp ugt i8 %attempt, 1 { &ret(none) }
+	; Preserve the independent GP constraint under population changes.
+	&if !@config.entry.valid(~head/cfg, ~head/pending/len, %attempt) { &ret(none) }
+	~domain: [49 x i8]
+	%message = &try @seal.domain(&s"jam_ticket_seal", ~head/seed, true, %attempt, ~domain)
+	%proof = &try @slice.sub(%entry, 1, 784)
+	%capacity = mul i64 &(zext i32 ~head/cfg/cores to i64), 3
+	~ticket: %RoutedTicket
+	; Use posterior eta2 and the known pending commitment from this branch.
+	&if !@bander.ring(%capacity, ~head/root, %message, %proof, ~ticket/identifier) { &ret(none) }
+	~ticket/proxy = @proxy(~ticket/identifier, ~head/pending/len)
+	~ticket/entry = %entry
+	&ret ~ticket
+}
+
+; The proxy receives CE 131 and initiates CE 132. A generator selected
+; as its own proxy skips the first stream.
+define private i1 @ticket.peers(&const %TicketHead ~head, i8 %kind, i64 %proxy, %Bytes %from, %Bytes %to) {
+	; A first-hop sender belongs to the eligible pending population.
+	&if icmp eq i8 %kind, 131 {
+		%sender = &try(success) @network.validator(~head/cfg, ~head/pending, %from)
+		&try icmp ne i64 %sender, %proxy
+		%receiver = &try(success) @network.validator(~head/cfg, ~head/pending, %to)
+		&ret icmp eq i64 %receiver, %proxy
+	}
+	&try icmp eq i8 %kind, 132
+	%v = &try(success) @network.validator(~head/cfg, ~head/pending, %from)
+	&try icmp eq i64 %v, %proxy
+	&try(success) @network.validator(~head/cfg, ~head/current, %to)
+	&ret true
+}
+
+; Outbound endpoints use configured keys in stream direction.
+define ?%Bytes @ticket.write(&const %TicketHead ~head, i8 %kind, %Bytes %from, %Bytes %to,
+		%Bytes %entry, %Slice(i8) %dst) {
+	%epoch = &try @ticket.epoch(~head)
+	%ticket = &try @ticket.route(~head, %entry)
+	; Suppress a wrongly routed stream even when the proof is valid.
+	&if !@ticket.peers(~head, %kind, %ticket/proxy, %from, %to) { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	; This is the epoch of use, not submission.
+	&if !@fixed.write(~w, 4, %epoch) { &ret(none) }
+	; Preserve the original attempt and proof byte for byte.
+	&if !@bytes.write.fixed(~w, 785, %entry) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Inbound endpoints use authenticated keys in the same direction.
+define ?%RoutedTicket @ticket.read(&const %TicketHead ~head, i8 %kind, %Bytes %from, %Bytes %to, %Bytes %body) {
+	; Reject a truncated proof or a second entry before validation.
+	&if icmp ne i64 %body/len, 789 { &ret(none) }
+	%expected = &try @ticket.epoch(~head)
+	~r: %Reader = @reader.from(%body)
+	%epoch = &try @fixed.read(~r, 4)
+	; A delayed message cannot select the branch or ring.
+	&if icmp ne i64 %epoch, %expected { &ret(none) }
+	%entry = &try @slice.sub(%body, 4, 785)
+	%ticket = &try @ticket.route(~head, %entry)
+	; Authenticate both roles before exposing the verified output.
+	&if !@ticket.peers(~head, %kind, %ticket/proxy, %from, %to) { &ret(none) }
+	&ret %ticket
+}
