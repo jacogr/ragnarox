@@ -70,6 +70,7 @@ def run(level):
                 member.unlink()
                 saved.rename(member)
             check(lib.rx_probe, True)
+        # Release the parent even when a namespace probe fails.
         finally:
             os.close(parent)
 
