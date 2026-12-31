@@ -1,0 +1,36 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-live:live> { %Live, @live.refresh }
+&import <rx-node:deferred> { %DeferredBallots, &BallotAction::Fetch, @deferred.poll }
+
+; Allocate one zeroed cache outside the owner for the duration of a session.
+define i64 @rx_cache_size() {
+	&ret &sizeof(%DeferredBallots)
+}
+
+; Hide the final structural block from lookup without changing durable history.
+define i64 @rx_poll(&ref %Live ~f, &ref %DeferredBallots ~cache, i64 %peer, i64 %token,
+		ptr(&const i8) %data, i64 %length, i64 %now, i1 %walking, i1 %missing) {
+	; Only a freshly recovered session can authorize a transport hint.
+	&if !@live.refresh(~f) { &ret -1 }
+	~prefix = ~f/chain
+	; Restrict the hint lookup to the receiver's current prefix.
+	&if %missing { ~prefix/count = 4 }
+	~fetch: %Bytes
+	%body = @slice.from<&const i8>(%data, %length)
+	%action = @deferred.poll(~cache, ~prefix, ~f/snapshot/context/set, %peer, %token, %body, %now, %walking, ~fetch)
+	; Only the exact missing header hash can leave the cache.
+	&if icmp eq i8 %action, &BallotAction::Fetch {
+		%target = @slice.from<&const i8>(&addr(~f/entries[4]/hash[0]), 32)
+		; An unrelated hash would authorize the wrong walk.
+		&if !@str.equal(%target, ~fetch) { &ret -2 }
+	; Wait, rejection and ordinary admission must return no hint.
+	} &else {
+		; Detect stale output on a non-fetch decision.
+		&if icmp ne i64 ~fetch/len, 0 { &ret -3 }
+	}
+	&ret zext i8 %action to i64
+}
