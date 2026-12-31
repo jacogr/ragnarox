@@ -33,7 +33,7 @@ def once(command, status):
 @contextmanager
 def running(command, stop):
     """Wait for validated readiness, then require a clean signal-driven stop."""
-    with subprocess.Popen(command, stdout=subprocess.PIPE, cwd=command[0].parent,
+    with subprocess.Popen(command, bufsize=0, stdout=subprocess.PIPE, cwd=command[0].parent,
                           env={"PATH": ""}) as child:
         # Keep a process handle even when a test inside the context fails.
         try:

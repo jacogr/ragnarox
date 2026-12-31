@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 The node opens only the public [Tiny report
 branch genesis](../network/VALIDATORS.md#signed-report-branch). The
 native executable owns the writer and optionally pumps two loopback
-listeners. Signing, authoring and block import are pending. It refuses any
+listeners with authenticated JAMNP-S greetings. Signing, authoring and block import are pending. It refuses any
 catalog after genesis until signed history and safety recovery land.
 
 ## Build and exercise
@@ -101,3 +101,50 @@ shutdown and restart, damaged profiles and a busy second socket.
 ```sh
 python3 -B verification/node/listeners.py build/ragnarox build/public-tiny
 ```
+
+## Authenticated Tiny grid
+
+The standard listener drives the validator manager and persistent UP 0
+streams. Before startup the node checks every Ed25519 key in the previous,
+current and staging rosters against the ordered fixture. It overlays local
+destinations only in temporary metadata. The accepted genesis supplies
+the handshake snapshot. Incoming greetings are hints. Announcements are
+rejected until block import is available.
+
+The optional diagnostic build emits one 32-byte peer key after each
+authenticated greeting on stdout following the ready line. Keep that
+stream drained during the check. The ordinary executable omits this trace.
+The test requires all eighteen directed greetings on the Tiny grid.
+
+```sh
+make setup storage-sqlite
+tools/native-xllc build node/main.xlls -O3 -Dnode_trace --emit=obj -o build/node.o
+bash network/transport/build.sh node
+python3 -B verification/node/grid.py build/ragnarox build/public-tiny
+make node
+```
+
+## Local MCP queries
+
+Use an absolute, owner-only data directory with mode 0700, no trailing
+slash and enough room for `/mcp.sock` (at most 94 directory bytes on
+Darwin). The listener is disabled unless `--mcp` follows the optional
+loopback arguments. Start the owner after initialization.
+
+```sh
+build/ragnarox run "$PWD/build/node-0" build/public-tiny/0.rxn --mcp
+```
+
+Configure the MCP client to invoke the same standalone executable with
+arguments `mcp` and the absolute directory. This stdio mode connects to
+the running owner and never opens SQLite. The owner steps the bounded
+[query service](../mcp/README.md) with its immutable genesis heads.
+Shutdown closes the service before releasing the writer lock.
+
+```sh
+python3 -B verification/node/observer.py build/ragnarox build/public-tiny
+```
+
+For long checkout paths, pass `--runtime-parent` with a short existing
+directory to the observer check. It creates a private temporary directory
+there and keeps the socket path within the Darwin limit.
