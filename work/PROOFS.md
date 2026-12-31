@@ -93,3 +93,20 @@ carry the left and right leaf digests in that order.
 tools/native-xllc test tests/work/bundle.xlls -O0
 tools/native-xllc test tests/work/bundle.xlls -O3
 ```
+
+## Assigned shard coordinates
+
+Use `@distribution.index(cfg, validators, core, validator)` in
+`rx-work:layout` with the original report population, accepted core
+and authenticated position in the original ordered roster. It applies
+[JAMNP-S shard assignment](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L506-L521)
+using the recovery threshold from `@erasure.originals`. For example,
+validator zero on core one receives shard 3 of 6 or 342 of 1023.
+
+Use the result for `@distribution.audit`, `@distribution.segment`,
+`@recovery.audit.proof` and `@recovery.row.proof`. Keep the row
+coordinate separate for exports and proof pages. The erasure root
+commits to columns in shard order regardless of who receives them.
+Threshold recovery uses distinct authenticated shard indices. The
+original validator position still identifies the signer. Deriving an
+index alone cannot establish roster membership.

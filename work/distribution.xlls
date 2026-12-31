@@ -47,10 +47,10 @@ define private i1 @distribution.prefix(%Bytes %wire, %Bytes %bundle, i64 %count)
 	&ret icmp eq i64 ~total, %count
 }
 
-; Materialize the transposed column of raw chunks for one validator.
+; Materialize the transposed column of raw chunks for one shard.
 define private ?%Slice(&const %Bytes) @distribution.column(%ShardLayout %s, %Bytes %rows,
 		i64 %index, %Slice(%Bytes) %views) {
-	; The fixed-stride matrix is addressed only for real validators.
+	; The fixed-stride matrix is addressed only for valid shard indices.
 	&if icmp uge i64 %index, %s/validators { &ret(none) }
 	; Require a descriptor for every export and proof row.
 	&if icmp ugt i64 %s/rows, %views/len { &ret(none) }
@@ -90,11 +90,11 @@ define private i1 @distribution.rows(&const %ErasureField ~field, %ShardLayout %
 	&ret true
 }
 
-; Commit to each audit hash concatenated with that validator's column root.
+; Commit to each audit hash concatenated with that shard's column root.
 define private i1 @distribution.commit(&ref %DistributionSpace ~space, &ref %Distribution ~result, %Slice(i8) %work) {
 	%s = ~result/layout
 	~i: i64 = 0
-	; Keep both halves of every raw 64-byte leaf in validator order.
+	; Keep both halves of every raw 64-byte leaf in shard order.
 	&while icmp ult i64 ~i, %s/validators {
 		%chunk = &try(success) @slice.sub(~result/audit, &(mul i64 ~i, %s/auditWidth), %s/auditWidth)
 		~audit: %MerkleDigest
@@ -117,7 +117,7 @@ define ?%Distribution @distribution.build(%Config %cfg, &const %ErasureField ~fi
 	%s = &try @distribution.layout(%cfg, %v, %bundle/len, %exports/len)
 	; Reject a different package or export set size before padding.
 	&if !@distribution.prefix(%wire, %bundle, %exports/len) { &ret(none) }
-	; Each validator needs a raw pair and its corresponding tree view.
+	; Each shard needs a raw pair and its corresponding tree view.
 	&if icmp ult i64 ~space/pairs/len, %v { &ret(none) }
 	; The leaf views survive scratch reuse during proof generation.
 	&if icmp ult i64 ~space/leaves/len, %v { &ret(none) }
@@ -148,7 +148,7 @@ define ?%Distribution @distribution.build(%Config %cfg, &const %ErasureField ~fi
 	; A failure during any row invalidates the entire distribution.
 	&if !@distribution.rows(~field, %s, %items, %rows) { &ret(none) }
 	~result/segments = @slice.from<&const i8>(%rows/data, %rows/len)
-	; Only a complete set of validator commitments can produce the erasure root.
+	; Only a complete set of shard commitments can produce the erasure root.
 	&if !@distribution.commit(~space, ~result, %work) { &ret(none) }
 	@blake2b.256(%wire, ~space/package)
 	~result/spec/package/bytes = @slice.from<&const i8>(&addr(~space/package[0]), 32)
@@ -160,12 +160,12 @@ define ?%Distribution @distribution.build(%Config %cfg, &const %ErasureField ~fi
 	&ret ~result
 }
 
-; Outer proofs bind a validator's complete raw pair under the erasure root.
+; Outer proofs bind a shard's complete raw pair under the erasure root.
 %AuditProof = &struct { path: [10 x %Bytes], digests: [10 x %MerkleDigest] }
 %AuditShard = &struct { chunk: %IndexedChunk, segments: %Bytes, path: %Slice(&const %Bytes) }
 
 ; Use only a live result of @distribution.build. The path can borrow
-; both internal digest slots and a neighboring validator's raw pair.
+; both internal digest slots and a neighboring shard's raw pair.
 define ?%AuditShard @distribution.audit(&const %Distribution ~dist, i64 %index, &ref %AuditProof ~proof) {
 	; Bound both the matrix offset and the descriptor access.
 	&if icmp uge i64 %index, ~dist/leaves/len { &ret(none) }
@@ -183,7 +183,7 @@ define ?%AuditShard @distribution.audit(&const %Distribution ~dist, i64 %index, 
 	&ret ~out
 }
 
-; Each import chunk has an inner column proof and an outer validator proof.
+; Each import chunk has an inner column proof and an outer shard proof.
 %SegmentProof = &struct { outer: %AuditProof, path: [12 x %Bytes], digests: [12 x %MerkleDigest] }
 %SegmentShard = &struct {
 	chunk: %IndexedChunk, audit: %Bytes, root: %Bytes,
@@ -192,21 +192,21 @@ define ?%AuditShard @distribution.audit(&const %Distribution ~dist, i64 %index, 
 
 ; Select an exported segment or its proof-page row in a committed distribution.
 ; The temporary column descriptors can be reused after generating each path.
-define ?%SegmentShard @distribution.segment(&const %Distribution ~dist, i64 %validator, i64 %row,
+define ?%SegmentShard @distribution.segment(&const %Distribution ~dist, i64 %index, i64 %row,
 		%Slice(%Bytes) %views, &ref %SegmentProof ~proof) {
 	; Bound the desired row before computing either trace.
 	&if icmp uge i64 %row, ~dist/layout/rows { &ret(none) }
-	%outer = &try @distribution.audit(~dist, %validator, ~proof/outer)
-	%column = &try @distribution.column(~dist/layout, ~dist/segments, %validator, %views)
+	%outer = &try @distribution.audit(~dist, %index, ~proof/outer)
+	%column = &try @distribution.column(~dist/layout, ~dist/segments, %index, %views)
 	~buf: [2740 x i8]
 	%work = @slice.from(&addr(~buf[0]), 2740)
 	%path = @slice.from(&addr(~proof/path[0]), 12)
 	%digests = @slice.from(&addr(~proof/digests[0]), 12)
 	%depth = &try @balanced.trace(%column, %row, @blake2b.256, %work, %path, %digests)
 	~out: %SegmentShard
-	~out/chunk/index = %validator
+	~out/chunk/index = %index
 	~out/chunk/data = %column/data[%row]
-	~out/audit = &try @slice.sub(~dist/leaves/data[%validator], 0, 32)
+	~out/audit = &try @slice.sub(~dist/leaves/data[%index], 0, 32)
 	~out/root = %outer/segments
 	~out/outer = %outer/path
 	~out/inner = @slice.from<&const %Bytes>(%path/data, %depth)

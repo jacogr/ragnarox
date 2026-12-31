@@ -6,6 +6,7 @@
 &import <rx-types:config> { %Config, @config.tiny, @config.full }
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
 &import <rx-erasure:shards> { %IndexedChunk }
+&import <rx-work:layout> { @distribution.index }
 &import <rx-work:distribution> { %DistributionSpace, %ShardPair, %AuditProof, %AuditShard, @distribution.build, @distribution.audit }
 &import <rx-work:recovery> { %RecoverySpace, @recovery.audit.proof, @recovery.bundle, @recovery.authenticated }
 
@@ -31,15 +32,18 @@ define private i1 @audit.case(%Config %cfg, &const %ErasureField ~field, i64 %v)
 	~shards: [342 x %AuditShard]
 	%d = ~dist/layout/originals
 	~i: i64 = 0
-	; Descending indices include the last real validator on both profiles.
+	; Core one shifts the descending validator positions into parity shards.
 	&while icmp ult i64 ~i, %d {
-		%index = sub i64 &(sub i64 %v, 1), ~i
+		%position = sub i64 &(sub i64 %v, %d), &(add i64 ~i, 1)
+		%index = &try(success) @distribution.index(%cfg, %v, 1, %position)
 		~shards[~i] = &try(success) @distribution.audit(~dist, %index, ~proofs[~i])
 		~i = add i64 ~i, 1
 	}
-	; A single authentic column is sufficient only for its intended validator.
-	%owner = sub i64 %v, 1
-	&try @recovery.audit.proof(%cfg, ~dist/spec, %owner, ~shards[0])
+	; A proof for the last column cannot authenticate its validator position.
+	%lastIndex = sub i64 %v, 1
+	%firstValidator = sub i64 %lastIndex, %d
+	&try @recovery.audit.proof(%cfg, ~dist/spec, %lastIndex, ~shards[0])
+	&try !@recovery.audit.proof(%cfg, ~dist/spec, %firstValidator, ~shards[0])
 	&try !@recovery.audit.proof(%cfg, ~dist/spec, 0, ~shards[0])
 	~set = @slice.from<&const %AuditShard>(&addr(~shards[0]), %d)
 	~chunks: [342 x %IndexedChunk]
@@ -49,7 +53,7 @@ define private i1 @audit.case(%Config %cfg, &const %ErasureField ~field, i64 %v)
 	~work/padded = @slice.from(&addr(~buffer[0]), 684)
 	; Local capacity cannot establish invalidity, even with a wrong empty root.
 	~space/root[31] = 1
-	&try !@recovery.audit.proof(%cfg, ~dist/spec, %owner, ~shards[0])
+	&try !@recovery.audit.proof(%cfg, ~dist/spec, %lastIndex, ~shards[0])
 	~work/padded/len = 1
 	&try(none) @recovery.authenticated(%cfg, ~field, ~dist/spec, ~set, ~work)
 	~work/padded/len = 684
@@ -59,7 +63,7 @@ define private i1 @audit.case(%Config %cfg, &const %ErasureField ~field, i64 %v)
 	&try @str.equal(%retry/wire, %wire)
 	%got = &try(success) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
 	&try @str.equal(%got, %wire)
-	; The penultimate validator has a raw pair as its nearest sibling.
+	; The penultimate shard has a raw pair as its nearest sibling.
 	%last = sub i64 ~shards[1]/path/len, 1
 	&try icmp eq i64 ~proofs[1]/path[%last]/len, 64
 	~proofs[1]/path[%last]/len = 63
@@ -87,7 +91,7 @@ define private i1 @audit.case(%Config %cfg, &const %ErasureField ~field, i64 %v)
 	; Alter the first byte of a received parity chunk.
 	%pos = sub i64 ~dist/audit/len, ~dist/layout/auditWidth
 	~audit[%pos] = xor i8 ~audit[%pos], 1
-	&try !@recovery.audit.proof(%cfg, ~dist/spec, %owner, ~shards[0])
+	&try !@recovery.audit.proof(%cfg, ~dist/spec, %lastIndex, ~shards[0])
 	&try(none) @recovery.authenticated(%cfg, ~field, ~dist/spec, ~set, ~work)
 	&try(none) @recovery.bundle(%cfg, ~field, ~dist/spec, ~set, ~work)
 	~audit[%pos] = xor i8 ~audit[%pos], 1
@@ -108,7 +112,7 @@ define private i1 @audit.case(%Config %cfg, &const %ErasureField ~field, i64 %v)
 	&ret true
 }
 
-&test "audit recovery binds parity chunks to validator indices and the package" {
+&test "audit recovery binds parity chunks to shard indices and the package" {
 	~field: %ErasureField
 	@erasure.init(~field)
 	&try @audit.case(@config.tiny(), ~field, 6)
