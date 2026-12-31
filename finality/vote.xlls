@@ -1,0 +1,172 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Gray Paper v0.8.1 best_chain.tex binds the signed header and posterior
+; root. RXGV1 framing and electorate rules are the local profile.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.byte, @reader.le16, @reader.le64, @reader.empty }
+&import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le16, @writer.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <lib:crypto/ed25519point> { %Ed25519.Point, @ed25519.point.negative, @ed25519.point.clears }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %Ed25519Key }
+&import <rx-types:header> { @header.read }
+&import <rx-stf:safrolekeys> { @safrole.null }
+&import <rx-chain:history> { %ChainTarget }
+
+%Electorate = &struct { genesis: %Bytes, id: i64, keys: %Slice(&const %Ed25519Key) }
+%FinalityVote = &struct { round: i64, phase: i8, target: %ChainTarget }
+%SignedVote = &struct { vote: %FinalityVote, voter: i64, signature: %Bytes }
+
+; Keep every position in the denominator, even when it cannot sign.
+define i64 @voter.threshold(i64 %count) {
+	; Empty electorates are invalid and have no usable threshold.
+	&if icmp eq i64 %count, 0 { &ret 0 }
+	%faults = udiv i64 &(sub i64 %count, 1), 3
+	&ret sub i64 %count, %faults
+}
+
+; The caller supplies an authenticated ordered electorate. Only the
+; first position of a usable public key has a vote.
+define i1 @voter.enabled(%Electorate %set, i64 %index) {
+	&try icmp ult i64 %index, %set/keys/len
+	%key = %set/keys/data[%index]/bytes
+	&try icmp eq i64 %key/len, 32
+	%nullKey = @safrole.null()
+	&try !@str.equal(%key, %nullKey/ed/bytes)
+	~i: i64 = 0
+	; An earlier occurrence retains the sole signing position.
+	&while icmp ult i64 ~i, %index {
+		&try !@str.equal(%key, %set/keys/data[~i]/bytes)
+		~i = add i64 ~i, 1
+	}
+	; Require a decodable, non-small-order key using the pinned library.
+	~point: %Ed25519.Point = &try(success) @ed25519.point.negative(%key)
+	&ret xor i1 &(@ed25519.point.clears(~point)), true
+}
+
+; Reject malformed widths anywhere in the externally selected set.
+define i1 @voter.valid(%Config %cfg, %Electorate %set) {
+	&try icmp eq i64 %set/genesis/len, 32
+	&try @config.validators(%cfg, %set/keys/len)
+	&try icmp ule i64 %set/keys/len, 1023
+	~i: i64 = 0
+	; Disabled positions also have a full encoded key.
+	&while icmp ult i64 ~i, %set/keys/len {
+		&try icmp eq i64 %set/keys/data[~i]/bytes/len, 32
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Phase zero is the primary proposal, one prevote and two precommit.
+define private i1 @finality.context(%Config %cfg, %Electorate %set, %FinalityVote %vote, i64 %voter) {
+	&try icmp ne i64 %vote/round, 0
+	&try icmp ule i8 %vote/phase, 2
+	&try @voter.valid(%cfg, %set)
+	&ret @voter.enabled(%set, %voter)
+}
+
+; The header determines its own wire extent. Hash the entire signed
+; header, including seal, before accepting a supplied target identity.
+define private i1 @finality.target(%Config %cfg, %ChainTarget %target) {
+	&try icmp eq i64 %target/root/len, 32
+	&try icmp eq i64 %target/hash/len, 32
+	~r: %Reader = @reader.from(%target/header)
+	%h = &try(success) @header.read(~r, %cfg)
+	&try @reader.empty(~r)
+	~digest: [32 x i8]
+	@blake2b.256(%target/header, ~digest)
+	&ret @str.equal(%target/hash, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+}
+
+; Local signing still requires the round, ancestry, audit and durable
+; signing checks. This codec only constructs the exact public message.
+define ?%Bytes @finality.message(%Config %cfg, %Electorate %set, %FinalityVote %vote, i64 %voter, %Slice(i8) %dst) {
+	; Validate inputs before writing into the disposable destination.
+	&if !@finality.context(%cfg, %set, %vote, %voter) { &ret(none) }
+	; A parent root or header hash alone cannot stand in for the vote.
+	&if !@finality.target(%cfg, %vote/target) { &ret(none) }
+	~w = @writer.from(%dst)
+	; The fixed prefix and root occupy 88 bytes together.
+	&if icmp ult i64 %dst/len, 88 { &ret(none) }
+	; Bound the variable field without adding to its length.
+	&if icmp ugt i64 %vote/target/header/len, &(sub i64 %dst/len, 88) { &ret(none) }
+	; Keep encoding failures local to the destination.
+	&if !@finality.write(~w, %set, %vote, %voter) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Fixed little-endian fields precede the canonical signed header.
+define private i1 @finality.write(&ref %Writer ~w, %Electorate %set, %FinalityVote %vote, i64 %voter) {
+	&try @bytes.write.fixed(~w, 5, &s"RXGV1")
+	&try @bytes.write.fixed(~w, 32, %set/genesis)
+	&try @writer.le64(~w, %set/id)
+	&try @writer.le64(~w, %vote/round)
+	&try @writer.byte(~w, %vote/phase)
+	&try @writer.le16(~w, &(trunc i64 %voter to i16))
+	&try @bytes.write.fixed(~w, %vote/target/header/len, %vote/target/header)
+	&ret @bytes.write.fixed(~w, 32, %vote/target/root)
+}
+
+; Verify an external response against the original immutable vote.
+define i1 @finality.verify(%Config %cfg, %Electorate %set, %SignedVote %item, %Slice(i8) %scratch) {
+	%message = &try(success) @finality.message(%cfg, %set, %item/vote, %item/voter, %scratch)
+	&ret @ed25519.verify(%set/keys/data[%item/voter]/bytes, %message, %item/signature)
+}
+
+; Return the verified message followed by its exact 64-byte signature.
+; On failure discard the destination, which doubles as message scratch.
+define ?%Bytes @finality.encode(%Config %cfg, %Electorate %set, %SignedVote %item, %Slice(i8) %dst) {
+	; Reserve the signature suffix before encoding the message.
+	&if icmp ult i64 %dst/len, 64 { &ret(none) }
+	%space = @slice.from<i8>(%dst/data, &(sub i64 %dst/len, 64))
+	%message = &try @finality.message(%cfg, %set, %item/vote, %item/voter, %space)
+	; Never publish a signature for a substituted target or voter.
+	&if !@ed25519.verify(%set/keys/data[%item/voter]/bytes, %message, %item/signature) { &ret(none) }
+	~w = @writer.from(%dst)
+	~w/pos = %message/len
+	; Append only the verified signature.
+	&if !@bytes.write.fixed(~w, 64, %item/signature) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}
+
+; Decode exactly one signed vote under the supplied chain and electorate.
+; No header hash is transmitted. Derive it only after authentication.
+define ?%SignedVote @finality.decode(%Config %cfg, %Electorate %set, %Bytes %wire, &ref [32 x i8] ~hash) {
+	; The smallest signed header occupies 297 bytes, plus 152 for RXGV1.
+	&if icmp ult i64 %wire/len, 449 { &ret(none) }
+	~r = @reader.from(%wire)
+	%magic = &try @reader.take(~r, 5)
+	; Unknown domains have no fallback interpretation.
+	&if !@str.equal(%magic, &s"RXGV1") { &ret(none) }
+	%genesis = &try @reader.take(~r, 32)
+	; Require the caller's trusted chain anchor.
+	&if !@str.equal(%genesis, %set/genesis) { &ret(none) }
+	%id = &try @reader.le64(~r)
+	; Repeated keys in a later electorate cannot replay this vote.
+	&if icmp ne i64 %id, %set/id { &ret(none) }
+	~out: %SignedVote = zeroinitializer
+	~out/vote/round = &try @reader.le64(~r)
+	~out/vote/phase = &try @reader.byte(~r)
+	%voter = &try @reader.le16(~r)
+	~out/voter = zext i16 %voter to i64
+	; Validate membership before indexing the voter sequence.
+	&if !@finality.context(%cfg, %set, ~out/vote, ~out/voter) { &ret(none) }
+	%start = add i64 ~r/pos, 0
+	%h = &try @header.read(~r, %cfg)
+	~out/vote/target/header = @slice.from<&const i8>(&addr(%wire/data[%start]), &(sub i64 ~r/pos, %start))
+	~out/vote/target/root = &try @reader.take(~r, 32)
+	%message = @slice.from<&const i8>(%wire/data, ~r/pos)
+	~out/signature = &try @reader.take(~r, 64)
+	; Reject a second message or trailing garbage.
+	&if !@reader.empty(~r) { &ret(none) }
+	; Authenticate exactly the parsed prefix under its enabled key.
+	&if !@ed25519.verify(%set/keys/data[~out/voter]/bytes, %message, ~out/signature) { &ret(none) }
+	@blake2b.256(~out/vote/target/header, ~hash)
+	~out/vote/target/hash = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	&ret ~out
+}
