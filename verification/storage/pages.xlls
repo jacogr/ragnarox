@@ -2,12 +2,14 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Offline bridge. The host owns the arrays, disjoint scratch and exact outputs.
-&import <lib:slice> { @slice.from }
+&import <lib:slice> { %Bytes, @slice.from }
 &import <lib:str> { @str.equal }
-&import <rx-trie:node> { %Identity }
+&import <rx-trie:node> { %Identity, %Key, %Node }
 &import <rx-trie:root> { %Entry }
 &import <rx-storage:view> { %View, @view.open, @view.release }
 &import <rx-storage:group> { %Group, @group.decode, @group.encode }
+&import <rx-storage:pageindex> { %PageIndex, %PageLink, @index.open, @index.release }
+&import <rx-storage:pageread> { @index.get, @index.path }
 &import <rx-storage:pages> { %PageImage, %PageSpace, @pages.build }
 
 ; Match entry stride before borrowing any host rows.
@@ -52,4 +54,57 @@ define i1 @rx_page_build(ptr(&const %Entry) %rows, i64 %count, ptr(&const %Ident
 	&try %built
 	&try icmp eq i64 ~image/pages/len, %p
 	&ret icmp eq i64 ~image/values/len, %v
+}
+
+; Keep index layout private while permitting exact host scratch capacities.
+define i64 @rx_link_size() {
+	%end = getelementptr %PageLink, ptr null, i64 1
+	&ret ptrtoint ptr %end to i64
+}
+
+; Compare the selected path with caller-supplied raw nodes, including absence.
+define private i1 @rx_page_sample(&const %PageIndex ~index, &const %Key ~key,
+		%Bytes %expected, i1 %present) {
+	~nodes: [249 x %Node]
+	%hit = &try(success) @index.path(~index, ~key, &(@slice.from(&addr(~nodes[0]), 249)))
+	&try icmp eq i1 %hit/found, %present
+	&try icmp eq i64 &(shl i64 %hit/nodes, 6), %expected/len
+	~i: i64 = 0
+	; Compare each complete node without reading past the reference path.
+	&while icmp ult i64 ~i, %hit/nodes {
+		%actual = @slice.from<&const i8>(&addr(~nodes[~i][0]), 64)
+		%part = @slice.from<&const i8>(&addr(%expected/data[&(shl i64 ~i, 6)]), 64)
+		&try @str.equal(%actual, %part)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Open the supplied immutable image independently of the builder scratch.
+define i1 @rx_page_read(ptr(&const %Entry) %rows, i64 %count, ptr(&const %Identity) %root,
+		ptr(%PageLink) %links, i64 %n, ptr(%Entry) %external, i64 %m,
+		ptr(&const i8) %pages, i64 %p, ptr(&const i8) %values, i64 %v,
+		ptr(&const %Key) %key, ptr(&const i8) %path, i64 %size, i1 %present) {
+	~hash: %Identity = zeroinitializer
+	~image: %PageImage
+	~image/pages = @slice.from<&const i8>(%pages, %p)
+	~image/values = @slice.from<&const i8>(%values, %v)
+	~index: %PageIndex
+	%groups = @slice.from(%links, %n)
+	%long = @slice.from(%external, %m)
+	&try @index.open(~hash, %root[0], ~image, %groups, %long, ~index)
+	&try icmp eq i64 ~index/groups/len, %n
+	&try icmp eq i64 ~index/values/len, %m
+	~i: i64 = 0
+	; Include present empty values and every externally stored payload.
+	&while icmp ult i64 ~i, %count {
+		%hit = &try(success) @index.get(~index, %rows[~i]/key)
+		&try %hit/found
+		&try @str.equal(%hit/value, %rows[~i]/value)
+		~i = add i64 ~i, 1
+	}
+	%expected = @slice.from<&const i8>(%path, %size)
+	%ok = @rx_page_sample(~index, %key[0], %expected, %present)
+	@index.release(~index)
+	&ret %ok
 }

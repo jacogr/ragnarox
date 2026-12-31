@@ -396,3 +396,30 @@ path includes the terminal leaf, even when divergent. An empty child adds
 no node. Discard partial path bytes on failure. The reported counts refer
 to traversed nodes, groups and distinct logical trie pages. External value
 reads, directory accesses and OS cache behavior are separate costs.
+
+The same commands reopen the generated buffers with fresh directories.
+Every stored value is read by key. Each label also selects a deterministic
+boundary key for raw path comparison with the reference node map. The
+pinned corpus contributes 149,387 point reads, 492 present paths and 508
+absent paths at each optimization level.
+
+## Resident point and path measurements
+
+Run `python3 -B verification/storage/pagecost.py build/vectors --level 3`
+and repeat with `--level 0`. The two native handles refer to the same
+verified posterior. A digest of the fixture path seeds the requests and
+labels the synthetic handles. It does not authenticate a signed block.
+
+Each target supplies two sampled present keys and two absent keys. A
+point batch repeats those four keys 16 times. A path batch requests the
+four keys once. Alternate the first implementation by target. Measure a
+single host call per batch, including native iteration, then check every
+presence and length or every raw path byte outside the timer. Point reads
+borrow payloads without copying. Paths write to separate caller buffers.
+The flat reference reconstructs siblings from the map for each path.
+
+The reported median and p95 are over 1,000 per-target batch means in
+nanoseconds. The page counters sum logical trie page visits over all
+requests. The comparison excludes image construction, admission, SQLite,
+I/O, output allocation and wire framing. It describes resident data with
+no CPU-cache flush.

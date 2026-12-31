@@ -7,6 +7,7 @@
 import argparse
 from collections import Counter, defaultdict
 import ctypes as c
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -21,13 +22,14 @@ def native(out, level):
     """Describe native entry points before passing host-owned buffers."""
     lib = verify.build_library(out, HERE / "pages.xlls", [], level=level)
     ptr, size = c.c_void_p, c.c_uint64
-    lib.rx_page_entry_size.restype = lib.rx_group_size.restype = size
+    lib.rx_page_entry_size.restype = lib.rx_group_size.restype = lib.rx_link_size.restype = size
     # The host supplies typed rows and opaque group scratch.
-    if lib.rx_page_entry_size() != c.sizeof(verify.Entry) or not lib.rx_group_size():
+    if lib.rx_page_entry_size() != c.sizeof(verify.Entry) or not lib.rx_group_size() or not lib.rx_link_size():
         raise ValueError("unexpected page bridge layout")
     lib.rx_group_roundtrip.argtypes = [ptr, size]
     lib.rx_page_build.argtypes = [ptr, size, ptr, ptr, size, ptr, size, ptr, size, ptr, size]
-    lib.rx_group_roundtrip.restype = lib.rx_page_build.restype = c.c_bool
+    lib.rx_page_read.argtypes = lib.rx_page_build.argtypes + [ptr, ptr, size, c.c_bool]
+    lib.rx_group_roundtrip.restype = lib.rx_page_build.restype = lib.rx_page_read.restype = c.c_bool
     return lib
 
 
@@ -48,7 +50,23 @@ def records(nodes):
         yield header + b"".join(group[i] for i in sorted(group))
 
 
-def check(lib, label, rows, expected=None):
+def reference_path(nodes, key):
+    """Follow a key through independent heap positions until the leaf or a gap."""
+    index = 1
+    path = bytearray()
+    # A missing child has no raw node to append.
+    while index in nodes:
+        path.extend(nodes[index])
+        # Stop on a divergent leaf as well as an exact match.
+        if nodes[index][0] & 128:
+            break
+        depth = index.bit_length() - 1
+        bit = key[depth // 8] >> (7 - depth % 8) & 1
+        index = 2 * index + bit
+    return bytes(path)
+
+
+def image(lib, label, rows, expected=None):
     """Round-trip each reference group, then compare the complete native image."""
     root, nodes = tree(rows)
     # Trace labels carry independently authenticated posterior roots.
@@ -81,7 +99,27 @@ def check(lib, label, rows, expected=None):
     # Native construction must succeed with the exact reference capacities.
     if not ok or actual.raw != pages or external.raw != values:
         raise ValueError(f"{label}: native image mismatch")
-    return Counter(steps=1, groups=count, nodes=len(nodes), pages=len(pages) // PAGE, values=len(values))
+    return root, nodes, items, count, actual, external
+
+
+def check(lib, label, rows, expected=None):
+    """Check all reads against the independently rebuilt image."""
+    root, nodes, items, count, actual, external = image(lib, label, rows, expected)
+    links = (c.c_uint64 * ((count * lib.rx_link_size() + 7) // 8))()
+    directory = (verify.Entry * sum(len(v) > 32 for _, v in items))()
+    sample = sha256(label.encode()).digest()
+    key = sample[:31]
+    # Alternate divergent paths and exact paths deterministically across labels.
+    if items and sample[31] & 1:
+        key = items[int.from_bytes(sample[:8], "big") % len(items)][0]
+    path = reference_path(nodes, key)
+    ok = lib.rx_page_read(verify.array(items), len(items), root, links, count, directory, len(directory),
+                          actual, len(actual), external, len(external), key, path, len(path), key in rows)
+    # Verify lookup and path bytes after the view used for construction expired.
+    if not ok:
+        raise ValueError(f"{label}: indexed read mismatch")
+    return Counter(steps=1, groups=count, nodes=len(nodes), pages=len(actual) // PAGE, values=len(external),
+                   lookups=len(items), present_paths=int(key in rows), absent_paths=int(key not in rows))
 
 
 def verify_all(lib, directory):
