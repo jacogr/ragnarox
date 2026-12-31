@@ -1,0 +1,138 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Experimental append-only in-memory commitments. Slot zero is the empty tree.
+&import <lib:slice> { %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Key, %Identity, %Node, @trie.leaf, @trie.branch, @trie.identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:changes> { %Change }
+&import <rx-storage:view> { @view.less }
+
+%Cell = &struct { raw: %Node, id: %Identity, left: i64, right: i64, row: %Entry }
+%Arena = &struct { cells: %Slice(%Cell), used: i64 }
+
+; Read bit depth, 0..247, with the most significant bit first in each byte.
+define private i1 @arena.bit(&const %Key ~key, i64 %depth) {
+	%byte = lshr i64 %depth, 3
+	%shift = trunc i64 &(and i64 %depth, 7) to i8
+	%mask = lshr i8 128, %shift
+	&ret icmp ne i8 &(and i8 ~key[%byte], %mask), 0
+}
+
+; All existing handles expire when the caller reinitializes this storage.
+define i1 @arena.init(%Slice(%Cell) %cells, &ref %Arena ~arena) {
+	&try icmp ne i64 %cells/len, 0
+	%cells/data[0] = zeroinitializer
+	~arena/cells = %cells
+	~arena/used = 1
+	&ret true
+}
+
+; Commit each new node only to the private working extent.
+define private i1 @arena.append(&ref %Arena ~work, &ref %Cell ~cell, &ref i64 ~out) {
+	&try icmp ult i64 ~work/used, ~work/cells/len
+	@trie.identity(~cell/raw, ~cell/id)
+	~out = ~work/used
+	~work/cells/data[~out] = ~cell
+	~work/used = add i64 ~out, 1
+	&ret true
+}
+
+; Reuse every subtree outside the sorted edit interval. An old singleton
+; can descend without copying because its encoding contains the full key.
+define private i1 @arena.edit(&ref %Arena ~work, i64 %old, i64 %depth,
+		%Slice(&const %Change) %edits, i64 %lo, i64 %hi, &ref i64 ~out) {
+	; No edit reaches this prefix.
+	&if icmp eq i64 %lo, %hi {
+		~out = %old
+		&ret true
+	}
+	%cells = ~work/cells
+	%empty = icmp eq i64 %old, 0
+	%leaf = icmp uge i8 %cells/data[%old]/raw[0], 128
+	~cell: %Cell = zeroinitializer
+	; Resolve a single edit directly when the old prefix has no other key.
+	&if and i1 &(or i1 %empty, %leaf), &(icmp eq i64 &(sub i64 %hi, %lo), 1) {
+		%a = @slice.from<&const i8>(&addr(%cells/data[%old]/row/key[0]), 31)
+		%b = @slice.from<&const i8>(&addr(%edits/data[%lo]/row/key[0]), 31)
+		; Deleting a missing or divergent key is invalid.
+		&if %edits/data[%lo]/remove {
+			&try %leaf
+			&try @str.equal(%a, %b)
+			~out = 0
+			&ret true
+		}
+		; Insert into an empty prefix or replace the matching leaf.
+		&if or i1 %empty, &(@str.equal(%a, %b)) {
+			~cell/row = %edits/data[%lo]/row
+			@trie.leaf(~cell/row/key, ~cell/row/value, ~cell/raw)
+			&ret @arena.append(~work, ~cell, ~out)
+		}
+	}
+	&try icmp ult i64 %depth, 248
+	~a: i64 = %cells/data[%old]/left
+	~b: i64 = %cells/data[%old]/right
+	; Split a previously terminal prefix using the original leaf's bit.
+	&if %leaf {
+		; A set bit places the old singleton on the right.
+		&if @arena.bit(%cells/data[%old]/row/key, %depth) {
+			~b = %old
+		; Otherwise the singleton belongs on the left.
+		} &else {
+			~a = %old
+		}
+	}
+	~mid: i64 = %lo
+	; Sorted keys in this prefix have all zero bits first.
+	&while icmp ult i64 ~mid, %hi {
+		; Stop before consuming the first right edit.
+		&if @arena.bit(%edits/data[~mid]/row/key, %depth) { &break }
+		~mid = add i64 ~mid, 1
+	}
+	%next = add i64 %depth, 1
+	&try @arena.edit(~work, ~a, %next, %edits, %lo, ~mid, ~cell/left)
+	&try @arena.edit(~work, ~b, %next, %edits, ~mid, %hi, ~cell/right)
+	%left = ~cell/left
+	%right = ~cell/right
+	; Collapse a singleton or empty result. A surviving branch retains depth.
+	&if or i1 &(icmp eq i64 %left, 0), &(icmp eq i64 %right, 0) {
+		%only = or i64 %left, %right
+		; A nonempty leaf encodes its key independently of depth.
+		&if or i1 &(icmp eq i64 %only, 0), &(icmp uge i8 %cells/data[%only]/raw[0], 128) {
+			~out = %only
+			&ret true
+		}
+	}
+	@trie.branch(%cells/data[%left]/id, %cells/data[%right]/id, ~cell/raw)
+	&ret @arena.append(~work, ~cell, ~out)
+}
+
+; Parent is zero or an earlier root from this same trusted arena. Pin put
+; bytes while referenced. Keep all inputs and outputs disjoint from cells.
+; On failure discard the suffix at used. The committed extent never changes.
+define i1 @arena.apply(&ref %Arena ~arena, i64 %parent, %Slice(&const %Change) %edits,
+		&const %Identity ~expected, &ref i64 ~out) {
+	&try icmp ult i64 %parent, ~arena/used
+	&try icmp ule i64 ~arena/used, ~arena/cells/len
+	~i: i64 = 0
+	; Reject duplicate, out-of-order and malformed edits before writing.
+	&while icmp ult i64 ~i, %edits/len {
+		; Each adjacent key must increase strictly.
+		&if icmp ne i64 ~i, 0 {
+			%prev = sub i64 ~i, 1
+			&try @view.less(%edits/data[%prev]/row/key, %edits/data[~i]/row/key)
+		}
+		; A deletion carries no value.
+		&if %edits/data[~i]/remove { &try icmp eq i64 %edits/data[~i]/row/value/len, 0 }
+		~i = add i64 ~i, 1
+	}
+	~work: %Arena = ~arena
+	~root: i64
+	&try @arena.edit(~work, %parent, 0, %edits, 0, %edits/len, ~root)
+	%actual = @slice.from<&const i8>(&addr(~work/cells/data[~root]/id[0]), 32)
+	&try @str.equal(%actual, &(@slice.from<&const i8>(&addr(~expected[0]), 32)))
+	~arena/used = ~work/used
+	~out = ~root
+	&ret true
+}

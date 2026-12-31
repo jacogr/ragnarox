@@ -488,3 +488,22 @@ one live triple and excludes host allocations and builder scratch. Shared
 bytes count equal complete group records and equal keyed external records
 once per sibling pair. The buffers remain separate, so the overlap is a
 potential saving only. This exercise covers volatile pin lifetime.
+
+## Incremental commitment experiment
+
+`@arena.apply` partitions sorted edits by key bit and rewrites each
+affected prefix once. Untouched subtrees keep their indices. Zero denotes
+the empty subtree. A leaf may move up after deletion because it carries
+the complete key. A remaining branch must stay at the same depth. Store
+both full child identities through cell references, preserving the bit
+masked in the encoded branch.
+
+This prototype trusts a single writer and initialized in-memory cells.
+Use only zero or previously returned root indices from the same arena.
+Indices are local handles, with no block identity or ancestry semantics.
+Reserve disjoint cell storage, keep the arena and all referenced value
+bytes stable, and synchronize readers with publication externally. Each
+successful update advances the extent only after matching the expected
+posterior root. Failure leaves scratch beyond that extent reusable.
+The prototype retains every version until arena disposal. No reclamation,
+disk layout or consensus publication is implied.

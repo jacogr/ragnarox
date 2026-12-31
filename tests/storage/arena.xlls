@@ -1,0 +1,107 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry, @trie.root }
+&import <rx-storage:changes> { %Change }
+&import <rx-storage:arena> { %Arena, %Cell, @arena.init, @arena.apply }
+
+&test "editing the last bit shares leaves and deletion collapses a singleton" {
+	~cells: [252 x %Cell]
+	~arena: %Arena
+	&try @arena.init(&(@slice.from(&addr(~cells[0]), 252)), ~arena)
+	~rows: [2 x %Entry] = zeroinitializer
+	~rows[1]/key[30] = 1
+	~rows[1]/value = &s"012345678901234567890123456789012"
+	~order: [2 x i64]
+	%scratch = @slice.from(&addr(~order[0]), 2)
+	~single: %Identity
+	~both: %Identity
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~rows[0]), 1)), %scratch, ~single)
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~rows[0]), 2)), %scratch, ~both)
+	~edit: [1 x %Change] = zeroinitializer
+	%one = @slice.from<&const %Change>(&addr(~edit[0]), 1)
+	~base: i64
+	&try @arena.apply(~arena, 0, %one, ~single, ~base)
+	&try icmp eq i64 ~base, 1
+	~edit[0]/row = ~rows[1]
+	~child: i64 = 123
+	; Late mismatch discards the complete candidate suffix.
+	&try !@arena.apply(~arena, ~base, %one, ~single, ~child)
+	&try icmp eq i64 ~child, 123
+	&try icmp eq i64 ~arena/used, 2
+	; Exhaust capacity immediately before writing the last branch.
+	~arena/cells/len = 250
+	&try !@arena.apply(~arena, ~base, %one, ~both, ~child)
+	&try icmp eq i64 ~child, 123
+	&try icmp eq i64 ~arena/used, 2
+	~arena/cells/len = 251
+	&try @arena.apply(~arena, ~base, %one, ~both, ~child)
+	&try icmp eq i64 ~arena/used, 251
+	&try icmp eq i64 ~cells[3]/left, ~base
+	~edit[0]/remove = true
+	~out: i64
+	&try !@arena.apply(~arena, ~child, %one, ~single, ~out)
+	~edit[0]/row/value = zeroinitializer
+	&try @arena.apply(~arena, ~child, %one, ~single, ~out)
+	&try icmp eq i64 ~out, ~base
+	&try icmp eq i64 ~arena/used, 251
+	~zero: %Identity = zeroinitializer
+	&try !@arena.apply(~arena, ~base, %one, ~zero, ~out)
+	~edit[0]/row = ~rows[0]
+	&try @arena.apply(~arena, ~base, %one, ~zero, ~out)
+	&try icmp eq i64 ~out, 0
+	&try @arena.apply(~arena, ~child, zeroinitializer, ~both, ~out)
+	&try icmp eq i64 ~out, ~child
+}
+
+&test "sorted batches preserve a unary branch and isolate sibling replacements" {
+	~cells: [20 x %Cell]
+	~arena: %Arena
+	&try !@arena.init(zeroinitializer, ~arena)
+	&try @arena.init(&(@slice.from(&addr(~cells[0]), 20)), ~arena)
+	~rows: [3 x %Entry] = zeroinitializer
+	~rows[1]/key[0] = 64
+	~rows[2]/key[0] = 128
+	~rows[2]/value = &s"side"
+	~edits: [3 x %Change] = zeroinitializer
+	~edits[1]/row = ~rows[1]
+	~edits[2]/row = ~rows[2]
+	~order: [3 x i64]
+	%scratch = @slice.from(&addr(~order[0]), 3)
+	%all = @slice.from<&const %Entry>(&addr(~rows[0]), 3)
+	%batch = @slice.from<&const %Change>(&addr(~edits[0]), 3)
+	~root: %Identity
+	~base: i64
+	&try @trie.root(%all, %scratch, ~root)
+	&try @arena.apply(~arena, 0, %batch, ~root, ~base)
+	&try icmp eq i64 ~arena/used, 6
+	~edits[2]/remove = true
+	~edits[2]/row/value = zeroinitializer
+	%drop = @slice.from<&const %Change>(&addr(~edits[2]), 1)
+	~left: %Identity
+	&try @trie.root(&(@slice.from<&const %Entry>(&addr(~rows[0]), 2)), %scratch, ~left)
+	~a: i64
+	&try @arena.apply(~arena, ~base, %drop, ~left, ~a)
+	&try icmp eq i64 ~cells[~a]/left, ~cells[~base]/left
+	&try icmp eq i64 ~cells[~a]/right, 0
+	&try icmp eq i64 ~arena/used, 7
+	~rows[1]/value = &s"alternate"
+	~edits[1]/row = ~rows[1]
+	~right: %Identity
+	&try @trie.root(%all, %scratch, ~right)
+	~b: i64
+	&try @arena.apply(~arena, ~base, &(@slice.from<&const %Change>(&addr(~edits[1]), 1)), ~right, ~b)
+	&try icmp eq i64 ~cells[~b]/right, ~cells[~base]/right
+	&try icmp eq i64 ~arena/used, 10
+	~out: i64
+	&try @arena.apply(~arena, ~a, zeroinitializer, ~left, ~out)
+	&try @arena.apply(~arena, ~base, zeroinitializer, ~root, ~out)
+	&try !@arena.apply(~arena, 10, zeroinitializer, ~root, ~out)
+	~edits[0] = ~edits[1]
+	&try !@arena.apply(~arena, ~base, %batch, ~right, ~out)
+	~edits[0]/row/key[0] = 127
+	&try !@arena.apply(~arena, ~base, %batch, ~right, ~out)
+	&try icmp eq i64 ~arena/used, 10
+}
