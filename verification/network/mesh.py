@@ -26,7 +26,7 @@ def folder(path, name):
 class Mesh(ExitStack):
     """Own the public listeners for one scheduled run at one build level."""
 
-    def __init__(self, path, level, options):
+    def __init__(self, path, level, options, archives=None):
         """Share executable code only. Bind sockets inside the context."""
         super().__init__()
         self.path, self.level = path, level
@@ -41,7 +41,7 @@ class Mesh(ExitStack):
         self.history = [sync.History(bridge) for _ in self.keys]
         self.engines = [self.engine() for _ in self.keys]
         paths = [folder(path, i) for i in range(6)]
-        self.files = [p / "node.sqlite" for p in paths]
+        self.files = [(archives or path) / str(i) / "node.sqlite" for i in range(6)]
         self.apps = [application(paths[i], level, 6, i, self.files[i]) for i in range(6)]
         self.maps = []
         self.nodes = []

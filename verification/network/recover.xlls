@@ -1,0 +1,64 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Cold Tiny recovery reads the complete insertion index before any selection.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:recovery> { %HistorySpace, @storage.history }
+&import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
+
+; Return five complete maps and their signed wires in caller-owned buffers.
+define private i1 @recover.read(&const %Store ~db, ptr(i8) %raw,
+		ptr(%StateEntry) %rows, ptr(%Bytes) %wires) {
+	%cfg = @config.tiny()
+	~best: [4096 x i8]
+	~final: [4096 x i8]
+	~heads: %HeadsSpace
+	~heads/best = @slice.from(&addr(~best[0]), 4096)
+	~heads/finalized = @slice.from(&addr(~final[0]), 4096)
+	%before = &try(success) @storage.heads(%cfg, ~db, ~heads)
+	~history: %HistorySpace
+	~link: [4096 x i8]
+	~history/link = @slice.from(&addr(~link[0]), 4096)
+	~entries: [19 x %Entry]
+	~order: [19 x i64]
+	~links: [4096 x i8]
+	~header: %Bytes
+	~space: %SnapshotSpace
+	~space/map/entries = @slice.from(&addr(~entries[0]), 19)
+	~space/map/order = @slice.from(&addr(~order[0]), 19)
+	~space/links = @slice.from(&addr(~links[0]), 4096)
+	~space/headers = @slice.from(&addr(~header), 1)
+	~i: i64 = 0
+	; Refuse gaps, extra blocks or concurrent revisions in this fixed schedule.
+	&while icmp ult i64 ~i, 5 {
+		%row = &try(success) @storage.history(%cfg, ~db, %before/revision, ~i, ~history)
+		&try icmp eq i64 %row/count, 5
+		~space/raw = @slice.from(&addr(%raw[&(mul i64 ~i, 65536)]), 65536)
+		~space/slots = @slice.from(&addr(%rows[&(mul i64 ~i, 19)]), 19)
+		%view = &try(success) @storage.snapshot(%cfg, ~db, %row/target/hash, %row/target/root, 1, ~space)
+		&try icmp eq i64 %view/block/state/len, 19
+		%wires[~i] = %view/block/wire
+		~i = add i64 ~i, 1
+	}
+	%after = &try(success) @storage.heads(%cfg, ~db, ~heads)
+	&ret icmp eq i64 %before/revision, %after/revision
+}
+
+; All five snapshots survive database close. Ignore every output on failure.
+define i1 @rx_recover_chain(&const %Bytes ~path, ptr(i8) %raw, ptr(%StateEntry) %rows,
+		ptr(%Bytes) %wires, i64 %capacity, i64 %slots, i64 %count) {
+	&try icmp eq i64 &sizeof(%StateEntry), 48
+	&try icmp uge i64 %capacity, 327680
+	&try icmp uge i64 %slots, 95
+	&try icmp uge i64 %count, 5
+	~db = &try(success) @sqlite.open(~path)
+	%ok = @recover.read(~db, %raw, %rows, %wires)
+	&try @sqlite.close(~db)
+	&ret %ok
+}
