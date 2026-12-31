@@ -1,0 +1,101 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Local proof registry. The trusted pin comes from operator configuration.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.le16, @reader.remaining }
+&import <lib:hashing/blake2b> { %Blake2b256, @blake2b.256, @blake2b.init, @blake2b.update, @blake2b.finish }
+&import <rx-types:config> { %Config, @config.validators }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-crypto:bls> { @bls.possession }
+
+%Enrollment = &struct { pin: %Bytes, manifest: %Bytes }
+
+; Compare the ordered roster, including null, duplicate and unlisted slots.
+define private i1 @roster.matches(%Slice(&const %ValidatorKey) %set, %Bytes %expected) {
+	~state: %Blake2b256
+	@blake2b.init(~state)
+	@blake2b.update(~state, &s"RXBR1")
+	~i: i64 = 0
+	; Fixed key widths make the position count implicit in the hash input.
+	&while icmp ult i64 ~i, %set/len {
+		%key = %set/data[~i]/bls/bytes
+		&try icmp eq i64 %key/len, 144
+		@blake2b.update(~state, %key)
+		~i = add i64 ~i, 1
+	}
+	&ret @str.equal(%expected, &(@blake2b.finish(~state)))
+}
+
+; Also reject copies outside the enrolled subset. A repeated public key
+; cannot establish independent participation at either position.
+define private i1 @roster.unique(%Slice(&const %ValidatorKey) %set, i64 %slot, %Bytes %key) {
+	~i: i64 = 0
+	; Require the one matching position to be exactly the named signer.
+	&while icmp ult i64 ~i, %set/len {
+		%same = @str.equal(%key, %set/data[~i]/bls/bytes)
+		&try icmp eq i1 %same, &(icmp eq i64 %slot, ~i)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Populate positional proof views only after every included proof passes.
+; Keep the immutable manifest bytes alive for the lifetime of those views.
+define i1 @beefy.enroll(%Config %cfg, %Bytes %genesis, %Slice(&const %ValidatorKey) %set,
+		%Enrollment %source, %Slice(%Bytes) %proofs) {
+	&try @config.validators(%cfg, %set/len)
+	&try icmp ule i64 %set/len, 1023
+	&try icmp eq i64 %proofs/len, %set/len
+	%bound = add i64 71, &(mul i64 %set/len, 258)
+	&try icmp ule i64 %source/manifest/len, %bound
+	~digest: [32 x i8]
+	@blake2b.256(%source/manifest, ~digest)
+	&try @str.equal(%source/pin, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	~r = @reader.from(%source/manifest)
+	%magic = &try(success) @reader.take(~r, 5)
+	&try @str.equal(%magic, &s"RXBE1")
+	%chain = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%genesis, %chain)
+	%roster = &try(success) @reader.take(~r, 32)
+	&try @roster.matches(%set, %roster)
+	%count = &try(success) @reader.le16(~r)
+	%n = zext i16 %count to i64
+	&try icmp ne i64 %n, 0
+	&try icmp eq i64 &(@reader.remaining(~r)), &(mul i64 %n, 258)
+	~i: i64 = 0
+	~next: i64 = 0
+	%records = ~r
+	; Enforce strictly increasing positions and validate proofs even for
+	; participants omitted by the eventual aggregate.
+	&while icmp ult i64 ~i, %n {
+		%index = &try(success) @reader.le16(~r)
+		%slot = zext i16 %index to i64
+		&try icmp uge i64 %slot, ~next
+		&try icmp ult i64 %slot, %set/len
+		%key = &try(success) @reader.take(~r, 144)
+		&try @roster.unique(%set, %slot, %key)
+		%proof = &try(success) @reader.take(~r, 112)
+		&try @bls.possession(%key, %proof)
+		~next = add i64 %slot, 1
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Reuse of scratch must never inherit prior enrollment.
+	&while icmp ult i64 ~i, %proofs/len {
+		%proofs/data[~i] = zeroinitializer
+		~i = add i64 ~i, 1
+	}
+	~r = %records
+	~i = 0
+	; The complete input and position bounds were checked above.
+	&while icmp ult i64 ~i, %n {
+		%position = &try(success) @reader.le16(~r)
+		%skip = &try(success) @reader.take(~r, 144)
+		%view = &try(success) @reader.take(~r, 112)
+		%proofs/data[&(zext i16 %position to i64)] = %view
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
