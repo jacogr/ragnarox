@@ -89,6 +89,12 @@ define private i1 @driver.bind(&const %Store ~db, i64 %revision, %Bytes %profile
 ; The public test profile opts in by appending an explicit genesis timestamp.
 define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, &const %Store ~db) {
 	~access = ~db
+	; Restrict the slow donor to proof-only owners on the empty public fixture.
+	&cfg(define = "node_stall") {
+		; A signing-capable binary must refuse the archived diagnostic schedule.
+		&cfg(define != "node_recovery_only") { &try false }
+		&try icmp eq i64 %input/len, 2436
+	}
 	; Restrict the probe to stopped journal fixtures with no custody duties.
 	&cfg(define = "node_state_probe") {
 		; Refuse probe startup in any image that can schedule signing.
@@ -171,13 +177,39 @@ define private i1 @node.reserve.links(&ref %Manager ~m, &ref %Endpoint ~ep) {
 	&ret true
 }
 
+; Only a proof-only process may simulate an authenticated slow donor.
+&cfg(define = "node_stall") {
+	; Suppress duplicate reports for a deferred token in this single-owner fixture.
+	@stall.last = private global i64 0
+
+	; Preserve the actual manager clock, endpoint-local generation, peer and target.
+	define private i1 @stall.note(&const %Driver ~net, i64 %kind, %Bytes %peer, %Bytes %target) {
+		&try icmp eq i64 %peer/len, 32
+		&try icmp uge i64 %target/len, 32
+		~words: [3 x i64]
+		~words[0] = ~net/grid/session/manager/now
+		~words[1] = %kind
+		~words[2] = @network.session.generation(~net/grid/session, %peer)
+		&try icmp eq i64 &(@write(2, &addr(~words[0]), 24)), 24
+		&try icmp eq i64 &(@write(2, %peer/data, 32)), 32
+		&ret icmp eq i64 &(@write(2, %target/data, 32)), 32
+	}
+}
+
 ; Copy both request and peer identity before transport can release a hint.
 define private i1 @node.fetch(&ref %Driver ~net) {
 	~q = &try(success) @trail.query(~net/walk)
 	; Exercise the actual continuation path with a one-block page ceiling.
 	&cfg(define = "node_sync_pause") { ~q/maximum = 1 }
 	&try(success) @blocks.request(~q, @slice.from(&addr(~net/asked[0]), 37))
-	&ret @network.session.fetch(~net/grid/session, @slice.from<&const i8>(&addr(~net/peer[0]), 32), ~q)
+	%peer = @slice.from<&const i8>(&addr(~net/peer[0]), 32)
+	%queued = @network.session.fetch(~net/grid/session, %peer, ~q)
+	; Record the enqueued query, including retries independent of UP 0.
+	&cfg(define = "node_stall") {
+		; A busy lane does not prove a fetch was issued.
+		&if %queued { &try @stall.note(~net, 7, %peer, ~q/start) }
+	}
+	&ret %queued
 }
 
 ; A hint can prompt a fetch but never changes accepted history.
@@ -369,6 +401,19 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 	&if icmp eq i8 %e/kind, 128 {
 		; Only durable entries are available to remote readers.
 		&if !%e/response {
+			; The first donor sees the real request but never refreshes its deadline.
+			&cfg(define = "node_stall") {
+				; Other owners and requesters use the ordinary serving path.
+				&if and i1 &(icmp eq i8 ~net/branch/position, 1), &(@str.equal(%e/peer, ~net/grid/keys[5])) {
+					%last = load i64, ptr @stall.last
+					; Repeated delivery of this token must remain a bounded deferral.
+					&if icmp ne i64 %last, %e/token {
+						&try @stall.note(~net, 3, %e/peer, %e/body)
+						store i64 %e/token, ptr @stall.last
+					}
+					&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Defer)
+				}
+			}
 			%wires = @slice.from(&addr(~net/branch/wires[0]), ~net/grid/chain/count)
 			%views = @slice.from(&addr(~net/branch/observations[0]), &(sub i64 ~net/grid/chain/count, 1))
 			~read: %HeadsSpace
@@ -388,6 +433,8 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 			~net/walk = zeroinitializer
 			&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Reject)
 		}
+		; Attribute only a page admitted by the receiver's exact pending walk.
+		&cfg(define = "node_stall") { &try @stall.note(~net, 5, %e/peer, %e/request) }
 		&try @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Accept)
 		; The acknowledged fetch remains busy until a later service turn.
 		; A staged prefix gives the next missing parent its own retry budget.
@@ -400,6 +447,11 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 	; Handshakes can supply multiple leaves.
 	&if %e/hello {
 		%tips = &try(success) @up0.handshake(%e/body, 256)
+		; Distinguish fresh UP 0 anchors from hints received during an active walk.
+		&cfg(define = "node_stall") {
+			%tag = select i1 ~net/walk/active, i64 2, i64 1
+			&try @stall.note(~net, %tag, %e/peer, %tips/anchor/hash)
+		}
 		@node.hint(~net, %tips/anchor/hash, %e/peer)
 		~r = @reader.from(%tips/entries)
 		; Hints are exact hash-slot pairs.
@@ -412,6 +464,10 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 		%announcement = &try(success) @up0.read(~net/grid/chain/config, %e/body)
 		~hash: [32 x i8]
 		@blake2b.256(%announcement/header, ~hash)
+		; A new announcement can restart a walk independently of the original greeting.
+		&cfg(define = "node_stall") {
+			&try @stall.note(~net, 6, %e/peer, @slice.from<&const i8>(&addr(~hash[0]), 32))
+		}
 		@node.hint(~net, @slice.from<&const i8>(&addr(~hash[0]), 32), %e/peer)
 	}
 	&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Accept)
@@ -588,6 +644,15 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 			%empty = icmp eq i64 ~net/walk/count, 0
 			; Never keep the single walk occupied after a lost hint or exhausted retries.
 			&if or i1 %empty, &(icmp uge i64 ~net/attempts, 3) {
+				; Preserve empty retirement separately from exhausted continuation retries.
+				&cfg(define = "node_stall") {
+					; Continuation failure is outside the initial-request measurement.
+					&if %empty {
+						%target = @slice.from<&const i8>(&addr(~net/asked[0]), 32)
+						; Stop on incomplete diagnostics.
+						&if !@stall.note(~net, 4, %source, %target) { &ret(none) }
+					}
+				}
 				~net/walk = zeroinitializer
 			; Retry at most three times for this exact parent on this peer.
 			} &else &if icmp uge i64 %now, ~net/retryAt {

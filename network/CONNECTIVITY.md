@@ -193,3 +193,41 @@ the listener rejects it as usual. This checks continued delivery on the
 winning link. Signed block import and fork choice use the separate
 [public signing panel](../node/PANEL.md). The ordinary six-node grid
 uses neither the barrier nor these probes.
+
+## Stalled CE 128 donor
+
+Use the [ordinary stopped restart panel](../node/PANEL.md) and its
+slot-two copy of validator five. Only the recovery-only image may open
+disposable copies of these mixed-age archives. Never resume signing
+from these copies.
+
+```sh
+export XLLC="$PWD/build/xllc"
+for level in 0 3; do
+    tools/native-xllc build node/main.xlls -O"$level" -Dnode_public_tiny -Dnode_recovery_only -Dnode_stall --emit=obj -o build/node-public-tiny.o
+    bash network/transport/build.sh node public-tiny
+    python3 -B verification/node/stall.py build/ragnarox build/panel --level "$level"
+done
+make node-public-tiny
+```
+
+Validator one defers an authenticated request from five without
+extending the five-second deadline. Both processes keep running. With
+no alternate, five must stay at slot two. In the fresh case, three
+joins after retirement and must supply a verified page that brings
+five to the same signed history and finalized slot eleven.
+
+In the early case, three must deliver its UP 0 anchor while the walk
+is busy. The test watches for another ten seconds after retirement.
+It distinguishes a retry on that same generation from no retry in
+the observation window. A later greeting or announcement would make
+this test inconclusive and fails the run. The controller checks all
+six histories and local signing records before and after each case.
+Three processes at most run concurrently.
+
+Each JSON result includes receiver events in order. Their fields are
+monotonic milliseconds, event number, local connection handle, peer
+index and target hash. Events 1 and 2 mark idle and busy greetings,
+3 the donor's deferred request, 4 an empty walk retiring, 5 a checked
+page, 6 an announcement and 7 a queued fetch. Compare handles only
+within one owner.
