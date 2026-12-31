@@ -20,7 +20,7 @@
 &import <rx-network:serve> { @ce129.serve }
 &import <rx-network:streams> { @stream.start }
 &import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.poll, @network.exchange.accept, @network.exchange.width, @network.exchange.stage, @network.exchange.page,
-	&NetworkPhase::Idle, &NetworkPhase::Acknowledge, &NetworkPhase::Opening, &NetworkPhase::Done, &NetworkPhase::Deliver }
+	&NetworkPhase::Idle, &NetworkPhase::Finish, &NetworkPhase::Acknowledge, &NetworkPhase::Opening, &NetworkPhase::Done, &NetworkPhase::Deliver }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny }
 &import <rx-chain:history> { %Chain }
@@ -167,16 +167,23 @@ define i1 @network.session.state(&ref %NetworkSession ~s, %Bytes %peer, &const %
 	&ret true
 }
 
-; Reserve a direct bundle request after checking the historical guarantor.
+; Queue a bundle request or a signed judgment on the standard profile.
 ; The owner must retain the admitted assignment until validation or retry.
 define i1 @network.session.audit(&ref %NetworkSession ~s, %Bytes %peer, i8 %kind, %Bytes %body) {
-	&try icmp eq i8 %kind, 147
-	&try icmp eq i64 %body/len, 32
+	; A judgment body is a nonempty bounded batch with no item count.
+	&if icmp eq i8 %kind, 145 {
+		&try icmp ne i64 %body/len, 0
+		&try icmp ule i64 %body/len, &(@network.exchange.width(%kind))
+	; Other audit requests currently name only the exact erasure root.
+	} &else {
+		&try icmp eq i8 %kind, 147
+		&try icmp eq i64 %body/len, 32
+	}
 	%i = &try(success) @network.session.locate(~s, %peer)
 	&try icmp eq i8 ~s/lanes[%i]/fetch/phase, &NetworkPhase::Idle
-	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~s/lanes[%i]/fetch/request[0]), ptr %body/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~s/lanes[%i]/fetch/request[0]), ptr %body/data, i64 %body/len, i1 false)
 	~s/lanes[%i]/fetch/channel/kind = %kind
-	~s/lanes[%i]/fetch/requestSize = 32
+	~s/lanes[%i]/fetch/requestSize = %body/len
 	~s/lanes[%i]/fetch/phase = &NetworkPhase::Opening
 	~s/lanes[%i]/fetch/expires = add i64 ~s/manager/now, 5000
 	&ret true
@@ -349,6 +356,9 @@ define private i1 @network.session.advance(&ref %NetworkTransfer ~t, &ref %Netwo
 			&if icmp eq i8 ~t/channel/kind, 129 {
 				; Reject malformed requests before asking for a snapshot.
 				&if !~t/channel/opener { &try(success) @ce129.query(%body) }
+			; A successful publication returns only the original request and FIN.
+			} &else &if icmp eq i8 ~t/channel/kind, 145 {
+				&try icmp eq i1 ~t/channel/opener, &(icmp eq i64 %body/len, 0)
 			; The caller checks the bundle against the original historical report.
 			} &else &if icmp eq i8 ~t/channel/kind, 147 {
 				; Direct retrieval has one nonempty response or an exact root request.
@@ -407,6 +417,15 @@ define private i1 @network.session.work(&ref %NetworkTransfer ~t, &ref %NetworkB
 define private i1 @network.session.decision(&ref %NetworkTransfer ~t, %NetworkDecision %decision) {
 	; A deferred event stays in delivery with the same absolute deadline.
 	&if icmp eq i8 %decision, &NetworkDecision::Defer { &ret true }
+	; Accepting a judgment authorizes the return FIN. Rejection closes
+	; the stream without a receipt. The sender consumes only a clean FIN.
+	&if icmp eq i8 ~t/channel/kind, 145 {
+		%accept = icmp eq i8 %decision, &NetworkDecision::Accept
+		%reply = and i1 %accept, &(xor i1 ~t/channel/opener, true)
+		~t/token = 0
+		~t/phase = select i1 %reply, i8 &NetworkPhase::Finish, i8 &NetworkPhase::Done
+		&ret true
+	}
 	%plain = or i1 &(icmp eq i8 ~t/channel/kind, 128), &(icmp eq i8 ~t/channel/kind, 147)
 	%response = and i1 ~t/channel/opener, %plain
 	&try or i1 %response, &(icmp eq i8 %decision, &NetworkDecision::Reject)
