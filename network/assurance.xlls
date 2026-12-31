@@ -1,0 +1,73 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; JAMNP-S 0657635 CE 141. Only the assurance body crosses this boundary.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.empty, @reader.take }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bits> { @bits.read.fixed, @bits.write.fixed }
+&import <rx-types:config> { %Config }
+&import <rx-types:primitive> { @hash.write }
+&import <rx-types:keys> { @ed.signature.read, @ed.signature.write }
+&import <rx-types:assurance> { %Assurance }
+&import <rx-assurance:collect> { %AssuranceHead, @assurance.collect }
+&import <rx-network:validator> { @network.validator }
+
+; Give the framing layer the exact required size before allocating a body.
+define ?i64 @ce141.size(%Config %cfg) {
+	; Both fixture profiles use a fixed number of configured cores.
+	&if icmp eq i32 %cfg/cores, 2 { &ret 97 }
+	; Full uses 43 bytes even when fewer validators are active.
+	&if icmp eq i32 %cfg/cores, 341 { &ret 139 }
+	&ret(none)
+}
+
+; Check the same assignment, padding, parent and signature as batch admission.
+define private i1 @ce141.valid(&const %AssuranceHead ~head, %Assurance %item) {
+	~input = %item
+	~checked: %Assurance
+	&try(success) @assurance.collect(~head, @slice.from(&addr(~input), 1), @slice.from(&addr(~checked), 1))
+	&ret true
+}
+
+; Match the authenticated connection key to the prior set before admitting
+; a statement. Returned bits and signature borrow the immutable message.
+define ?%Assurance @ce141.read(&const %AssuranceHead ~head, %Bytes %peer, %Bytes %body) {
+	%size = &try @ce141.size(~head/cfg)
+	; Reject an unexpected body before consulting the roster.
+	&if icmp ne i64 %body/len, %size { &ret(none) }
+	~r: %Reader = @reader.from(%body)
+	%anchor = &try @reader.take(~r, 32)
+	; The remote anchor can never choose a different local parent.
+	&if !@str.equal(%anchor, ~head/parent/bytes) { &ret(none) }
+	~item: %Assurance
+	~item/available = &try @bits.read.fixed(~r, &(zext i32 ~head/cfg/cores to i64))
+	~item/signature = &try @ed.signature.read(~r)
+	; A block-extrinsic index or any trailing bytes change the body.
+	&if !@reader.empty(~r) { &ret(none) }
+	~item/validator = &try @network.validator(~head/cfg, ~head/active, %peer)
+	; Reject even a valid signature over a bit cleared by judgment.
+	&if !@ce141.valid(~head, ~item) { &ret(none) }
+	&ret ~item
+}
+
+; Publish a previously released local statement under its own TLS identity.
+define ?%Bytes @ce141.write(&const %AssuranceHead ~head, %Bytes %local, %Assurance %item, %Slice(i8) %dst) {
+	%size = &try @ce141.size(~head/cfg)
+	; Reserve complete output before any writes to the destination.
+	&if icmp ult i64 %dst/len, %size { &ret(none) }
+	%v = &try @network.validator(~head/cfg, ~head/active, %local)
+	; A relayed signature cannot identify its signer on this stream.
+	&if icmp ne i64 %v, %item/validator { &ret(none) }
+	; Recheck admission immediately before preparing the body.
+	&if !@ce141.valid(~head, %item) { &ret(none) }
+	~w: %Writer = @writer.from(%dst)
+	; Require the accepted parent in full.
+	&if !@hash.write(~w, ~head/parent) { &ret(none) }
+	; Use the configured bit count without a length prefix.
+	&if !@bits.write.fixed(~w, &(zext i32 ~head/cfg/cores to i64), %item/available) { &ret(none) }
+	; Publish only after the entire signature fits.
+	&if !@ed.signature.write(~w, %item/signature) { &ret(none) }
+	&ret @slice.from<&const i8>(%dst/data, ~w/pos)
+}

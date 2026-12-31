@@ -1,0 +1,86 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:config> { %Config, @config.tiny, @config.full }
+&import <rx-types:keys> { %ValidatorKey }
+&import <rx-types:statework> { %Assignment }
+&import <rx-assurance:collect> { %AssuranceHead }
+&import <rx-network:assurance> { @ce141.read, @ce141.write, @ce141.size }
+
+; The last validator signs the last core under the prior roster.
+define private i1 @body.case(%Config %cfg, i64 %count, %Bytes %peer, %Bytes %wire) {
+	%last = sub i64 %count, 1
+	%cores = zext i32 %cfg/cores to i64
+	%core = sub i64 %cores, 1
+	~head: %AssuranceHead
+	~head/cfg = %cfg
+	~parent: [32 x i8] = zeroinitializer
+	~head/parent/bytes = @slice.from<&const i8>(&addr(~parent[0]), 32)
+	~active: [1023 x %ValidatorKey] = zeroinitializer
+	~active[%last]/ed/bytes = %peer
+	~labels: [1023 x [32 x i8]] = zeroinitializer
+	~i: i64 = 0
+	; Fill unrelated positions with distinct structural identities.
+	&while icmp ult i64 ~i, %last {
+		~labels[~i][0] = trunc i64 ~i to i8
+		~labels[~i][1] = trunc i64 &(lshr i64 ~i, 8) to i8
+		~active[~i]/ed/bytes = @slice.from<&const i8>(&addr(~labels[~i][0]), 32)
+		~i = add i64 ~i, 1
+	}
+	~head/active = @slice.from(&addr(~active[0]), %count)
+	~slots: [341 x %Assignment] = zeroinitializer
+	~slots[%core]/present = true
+	~slots[%core]/guarantee/report/core/value = %core
+	~head/judged = @slice.from(&addr(~slots[0]), %cores)
+	%size = &try(success) @ce141.size(%cfg)
+	&try icmp eq i64 %size, %wire/len
+	~item = &try(success) @ce141.read(~head, %peer, %wire)
+	&try icmp eq i64 ~item/validator, %last
+	~buf: [140 x i8] = zeroinitializer
+	%dst = @slice.from(&addr(~buf[0]), %wire/len)
+	%short = sub i64 %wire/len, 1
+	&try(none) @ce141.write(~head, %peer, ~item, &(@slice.from(&addr(~buf[0]), %short)))
+	%body = &try(success) @ce141.write(~head, %peer, ~item, %dst)
+	&try @str.equal(%body, %wire)
+	; Reject missing or additional bytes and invalid bit padding.
+	&try(none) @ce141.read(~head, %peer, &(@slice.from<&const i8>(&addr(~buf[0]), %short)))
+	&try(none) @ce141.read(~head, %peer, &(@slice.from<&const i8>(&addr(~buf[0]), &(add i64 %wire/len, 1))))
+	%tail = sub i64 %wire/len, 65
+	~buf[%tail] = xor i8 ~buf[%tail], 128
+	&try(none) @ce141.read(~head, %peer, %body)
+	~buf[%tail] = xor i8 ~buf[%tail], 128
+	~buf[%short] = xor i8 ~buf[%short], 1
+	&try(none) @ce141.read(~head, %peer, %body)
+	; Bind the signer even when another prior validator forwards the same bytes.
+	&try(none) @ce141.read(~head, ~active[0]/ed/bytes, %wire)
+	&try(none) @ce141.write(~head, ~active[0]/ed/bytes, ~item, %dst)
+	&try(none) @ce141.read(~head, zeroinitializer, %wire)
+	~parent[0] = 1
+	&try(none) @ce141.read(~head, %peer, %wire)
+	~parent[0] = 0
+	~slots[%core]/present = false
+	&try(none) @ce141.read(~head, %peer, %wire)
+	&try(none) @ce141.write(~head, %peer, ~item, %dst)
+	~slots[%core]/present = true
+	; Both removal and ambiguity prevent admission without a wire index.
+	~active[%last]/ed/bytes = ~active[1]/ed/bytes
+	&try(none) @ce141.read(~head, %peer, %wire)
+	~active[%last]/ed/bytes = %peer
+	~active[0]/ed/bytes = %peer
+	&try(none) @ce141.read(~head, %peer, %wire)
+	&try(none) @ce141.write(~head, %peer, ~item, %dst)
+	&ret true
+}
+
+; Independent public vectors from verification/validator/edkeys.py and hashlib.
+&test "CE 141 resolves an unambiguous prior signer and binds the live parent and assignments" {
+	&try(none) @ce141.size(zeroinitializer)
+	&try @body.case(@config.tiny(), 6,
+		&s"\8A\87\5F\FF\1E\B3\84\51\57\7A\CD\5A\FE\E4\05\45\65\68\DD\7C\89\E0\90\86\3A\05\57\BC\7A\F4\9F\17",
+		&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\02\ED\AB\53\57\AC\79\78\0D\31\1F\BD\54\45\9B\BC\55\72\04\EA\9D\9F\36\C5\51\94\3F\D2\83\4F\6E\87\3D\F8\2D\AB\A6\A7\9C\4A\40\CC\9A\22\0F\5B\69\0A\18\0C\9F\D9\D6\9D\F3\FA\31\A1\5C\E3\A6\F2\CC\D5\04")
+	&try @body.case(@config.full(), 1023,
+		&s"\F6\BE\66\6C\4A\7C\10\5E\B3\52\D8\CC\06\67\14\59\63\F9\EA\47\A0\5A\E0\84\DB\86\E4\E6\3D\3C\14\B9",
+		&s"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\10\D2\29\E9\41\8C\62\A5\DD\CC\78\94\F7\BE\5F\23\C0\C9\DA\49\F1\BB\1E\FD\88\32\77\6E\BC\6F\C8\71\B7\1E\1D\6C\AE\00\D0\B7\85\8E\95\2A\45\A0\3A\7E\41\A0\D3\1E\04\DA\84\45\CD\3D\3F\3C\99\C8\9B\E5\00")
+}
