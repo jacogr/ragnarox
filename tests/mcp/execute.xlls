@@ -1,0 +1,70 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify execution errors before the socket layer sees a reply.
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:str> { @str.equal }
+&import <lib:buffer> { %Buffer, @buffer.view, @buffer.reset }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store, %StoreFetch }
+&import <rx-storage:heads> { %Heads }
+&import <rx-chain:statequery> { %QuerySpace }
+&import <rx-mcp:object> { %Object, @rpc.object, @rpc.get }
+&import <rx-mcp:session> { %Session, %Request, @mcp.dispatch, &Action::Query }
+&import <rx-mcp:execute> { @mcp.execute }
+
+; A contended store refuses to begin and owns no new transaction.
+define private i1 @probe.busy(ptr %ctx, i1 %write) { &ret false }
+
+; The query must request a read session.
+define private i1 @probe.begin(ptr %ctx, i1 %write) { &ret xor i1 %write, true }
+
+; Simulate an unavailable catalog without exposing any bytes.
+define private i1 @probe.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	&ret false
+}
+
+; Only rollback is a valid completion after a failed read.
+define private i1 @probe.end(ptr %ctx, i1 %commit) { &ret xor i1 %commit, true }
+
+; A tool failure leaves only the classified reason in structured content.
+define private i1 @probe.error(&const %Buffer ~out, %Bytes %expected) {
+	~reply: %Object
+	~result: %Object
+	&try @rpc.object(@buffer.view(~out), ~reply)
+	&try @str.equal(@rpc.get(~reply, &s"id"), &s"7")
+	&try @rpc.object(@rpc.get(~reply, &s"result"), ~result)
+	&try @str.equal(@rpc.get(~result, &s"isError"), &s"true")
+	&ret @str.equal(@rpc.get(~result, &s"structuredContent"), %expected)
+}
+
+&test "stale, busy and unavailable views never return partial metadata" {
+	~session: %Session = zeroinitializer
+	~session/initialized = true
+	~session/ready = true
+	~req: %Request
+	~out: %Buffer = zeroinitializer
+	&defer @buffer.reset(~out)
+	&try @mcp.dispatch(~session, &s"{\22jsonrpc\22:\222.0\22,\22id\22:7,\22method\22:\22tools/call\22,\22params\22:{\22name\22:\22chain_heads\22,\22arguments\22:{\22revision\22:\221\22}}}", ~req, ~out)
+	&try icmp eq i8 ~req/action, &Action::Query
+	~store: %Store = zeroinitializer
+	~heads: %Heads = zeroinitializer
+	~space: %QuerySpace
+	~genesis: %Bytes = &s"0123456789abcdefghijklmnopqrstuv"
+	%cfg = @config.tiny()
+	; A stale request must never touch a store callback.
+	~heads/revision = 2
+	&try @mcp.execute(%cfg, ~store, ~genesis, ~heads, ~req, ~space, ~out)
+	&try @probe.error(~out, &s"{\22error\22:\22stale\22}")
+	; Refused begins must never invoke finish.
+	~heads/revision = 1
+	~store/begin = @probe.busy
+	&try @mcp.execute(%cfg, ~store, ~genesis, ~heads, ~req, ~space, ~out)
+	&try @probe.error(~out, &s"{\22error\22:\22busy\22}")
+	; Failure inside the read is distinct from initial contention.
+	~store/begin = @probe.begin
+	~store/read = @probe.read
+	~store/end = @probe.end
+	&try @mcp.execute(%cfg, ~store, ~genesis, ~heads, ~req, ~space, ~out)
+	&try @probe.error(~out, &s"{\22error\22:\22unavailable\22}")
+}

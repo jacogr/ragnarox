@@ -1,0 +1,48 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Resolve a validated tool call synchronously between commits.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:buffer> { %Buffer }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-chain:query> { %QueryStatus, @query.read, &QueryStatus::Stale }
+&import <rx-chain:statequery> { %QuerySpace, %StatePage, @query.state }
+&import <rx-mcp:arguments> { %ToolCall, &Tool::Changes, &Tool::State, &Tool::Heads }
+&import <rx-mcp:session> { %Request, &Action::Query }
+&import <rx-mcp:result> { @mcp.result }
+
+; The supplied pin is valid only for this turn. Never queue its references.
+define private %QueryStatus @execute.read(%Config %cfg, &const %Store ~s, %Bytes %genesis, &const %Heads ~pin,
+		&const %ToolCall ~call, &ref %QuerySpace ~space, &ref %StatePage ~page) {
+	; An explicit revision must still name the node's current view.
+	&if icmp ne i64 ~call/revision, 0 {
+		; Avoid any store access for a stale cursor.
+		&if icmp ne i64 ~call/revision, ~pin/revision { &ret &QueryStatus::Stale }
+	}
+	; Heads have no implicit branch selector.
+	&if icmp eq i8 ~call/tool, &Tool::Heads {
+		&ret @query.read(%cfg, ~s, %genesis, ~pin, zeroinitializer, 0, ~page/chain)
+	}
+	%hash = @slice.from<&const i8>(&addr(~call/hash[0]), 32)
+	; Point reads require only the selected posterior map.
+	&if icmp eq i8 ~call/tool, &Tool::State {
+		&ret @query.state(%cfg, ~s, %genesis, ~pin, %hash, zeroinitializer, ~call/lo, ~call/hi, ~space, ~page)
+	}
+	; Resolve both branches independently at the same pin.
+	&if icmp eq i8 ~call/tool, &Tool::Changes {
+		%other = @slice.from<&const i8>(&addr(~call/other[0]), 32)
+		&ret @query.state(%cfg, ~s, %genesis, ~pin, %hash, %other, ~call/lo, ~call/hi, ~space, ~page)
+	}
+	&ret @query.read(%cfg, ~s, %genesis, ~pin, %hash, ~call/depth, ~page/chain)
+}
+
+; No transaction survives into response formatting or transport backpressure.
+define i1 @mcp.execute(%Config %cfg, &const %Store ~s, %Bytes %genesis, &const %Heads ~pin,
+		&const %Request ~req, &ref %QuerySpace ~space, &ref %Buffer ~out) {
+	&try icmp eq i8 ~req/action, &Action::Query
+	~page: %StatePage
+	%status = @execute.read(%cfg, ~s, %genesis, ~pin, ~req/call, ~space, ~page)
+	&ret @mcp.result(~req, %status, ~page, ~out)
+}

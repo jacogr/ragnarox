@@ -1,0 +1,248 @@
+; Copyright (c) 2026 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One caller owns the listener, eight connection slots and shared query scratch.
+&import <sys/socket.h> { @accept, @recv }
+&import <unistd.h> { @close }
+&import <string.h> { @memmove }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.find_byte, @str.equal }
+&import <lib:encoding/json_reader> { %JsonToken, @json.reader, @json.value }
+&import <lib:buffer> { %Buffer, @buffer.reset, @buffer.append_byte }
+&import <rx-types:config> { %Config }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-chain:statequery> { %QuerySpace }
+&import <rx-mcp:local> { %LocalPath, @local.path, @local.listen, @local.remove, @local.retry,
+	@local.configure, @local.send }
+&import <rx-mcp:session> { %Session, %Request, @mcp.dispatch, &Action::Cancel, &Action::Reply, &Action::Query }
+&import <rx-mcp:execute> { @mcp.execute }
+
+%McpPeer = &struct {
+	live: i1, fd: i32, session: %Session, input: [8193 x i8], used: i64,
+	output: %Buffer, sent: i64, pending: i1, request: %Request, since: i64
+}
+%Service = &struct {
+	live: i1, fd: i32, path: %LocalPath, peers: [8 x %McpPeer], next: i64, space: %QuerySpace
+}
+
+; Start once from zeroed caller storage after acquiring the node writer lock.
+define i1 @mcp.start(&ref %Service ~service, %Bytes %dir) {
+	&try !~service/live
+	&try @local.path(%dir, ~service/path)
+	~service/fd = &try(success) @local.listen(~service/path)
+	~service/next = 0
+	~service/live = true
+	&ret true
+}
+
+; Closing a connection cancels its pending request and frees its only reply.
+define private void @service.drop(&ref %McpPeer ~peer) {
+	; Empty slots have no descriptor or heap allocation to release.
+	&if !~peer/live { &ret }
+	@close(~peer/fd)
+	@buffer.reset(~peer/output)
+	~peer/live = false
+	~peer/pending = false
+	~peer/session = zeroinitializer
+	~peer/used = 0
+	~peer/sent = 0
+	&ret
+}
+
+; Stop before releasing exclusive node ownership of the data directory.
+define void @mcp.stop(&ref %Service ~service) {
+	; A failed start must never unlink somebody else's listener.
+	&if !~service/live { &ret }
+	~service/live = false
+	@close(~service/fd)
+	@local.remove(~service/path)
+	~i: i64 = 0
+	; Drain all resources without waiting for any client to read.
+	&while icmp ult i64 ~i, 8 {
+		@service.drop(~service/peers[~i])
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; Admit at most one client per turn. Reject overflow without evicting peers.
+define private void @service.accept(&ref %Service ~service, i64 %now) {
+	%fd = @accept(~service/fd, null, null)
+	; An empty nonblocking accept queue is the usual case.
+	&if icmp slt i32 %fd, 0 { &ret }
+	~i: i64 = 0
+	; Never grow storage in response to a connection burst.
+	&while icmp ult i64 ~i, 8 {
+		; Initialize only a slot whose previous owner has finished cleanup.
+		&if !~service/peers[~i]/live {
+			; Do not publish a descriptor until writes and reads are nonblocking.
+			&if !@local.configure(%fd) { &break }
+			~service/peers[~i]/fd = %fd
+			~service/peers[~i]/since = %now
+			~service/peers[~i]/live = true
+			&ret
+		}
+		~i = add i64 ~i, 1
+	}
+	@close(%fd)
+	&ret
+}
+
+; Preserve a pipelined suffix without growing the per-connection input cap.
+define private void @service.consume(&ref %McpPeer ~p, i64 %end) {
+	%n = add i64 %end, 1
+	~p/used = sub i64 ~p/used, %n
+	; The next frame may overlap the bytes just consumed.
+	&if icmp ne i64 ~p/used, 0 {
+		@memmove(&addr(~p/input[0]), &addr(~p/input[%n]), ~p/used)
+	}
+	&ret
+}
+
+; Read at most one chunk when no complete frame is buffered.
+define private i1 @service.receive(&ref %McpPeer ~p, &ref i64 ~end) {
+	~end = @str.find_byte(@slice.from<&const i8>(&addr(~p/input[0]), ~p/used), 10)
+	; Leave later complete frames for another turn.
+	&if icmp ne i64 ~end, -1 { &ret true }
+	&try icmp ult i64 ~p/used, 8193
+	%room = sub i64 8193, ~p/used
+	%n = select i1 &(icmp ult i64 %room, 4096), i64 %room, i64 4096
+	%got = @recv(~p/fd, &addr(~p/input[~p/used]), %n, 0)
+	; A temporarily empty socket still allows previously queued work to run.
+	&if icmp slt i64 %got, 0 { &ret @local.retry() }
+	&try icmp ne i64 %got, 0
+	~p/used = add i64 ~p/used, %got
+	~end = @str.find_byte(@slice.from<&const i8>(&addr(~p/input[0]), ~p/used), 10)
+	&ret or i1 &(icmp ne i64 ~end, -1), &(icmp ult i64 ~p/used, 8193)
+}
+
+; Compare decoded string IDs so alternate JSON escapes still cancel the same
+; request. Numeric IDs and strings remain separate namespaces.
+define private i1 @service.same(%Bytes %a, %Bytes %b) {
+	; The common case uses identical wire encodings.
+	&if @str.equal(%a, %b) { &ret true }
+	&try icmp ne i64 %a/len, 0
+	&try icmp ne i64 %b/len, 0
+	; Integer zero has two legal JSON spellings.
+	&if icmp ne i8 %a/data[0], 34 {
+		; Accept a positive zero for a negative-zero identifier.
+		&if @str.equal(%a, &s"-0") { &ret @str.equal(%b, &s"0") }
+		&try @str.equal(%a, &s"0")
+		&ret @str.equal(%b, &s"-0")
+	}
+	&try icmp eq i8 %b/data[0], 34
+	~left = @json.reader(%a)
+	~right = @json.reader(%b)
+	~x: %Buffer = zeroinitializer
+	~y: %Buffer = zeroinitializer
+	&defer @buffer.reset(~x)
+	&defer @buffer.reset(~y)
+	~t: %JsonToken
+	~u: %JsonToken
+	&try @json.value(~left, ~x, ~t)
+	&try @json.value(~right, ~y, ~u)
+	&ret @str.equal(~t/text, ~u/text)
+}
+
+; A cancellable request waits one turn with no borrowed inputs. Peek at the
+; following frame without executing an unrelated request out of order.
+define private i1 @service.cancel(&ref %McpPeer ~p, i64 %end) {
+	~trial = ~p/session
+	~req: %Request
+	~out: %Buffer = zeroinitializer
+	&defer @buffer.reset(~out)
+	%line = @slice.from<&const i8>(&addr(~p/input[0]), %end)
+	&try @mcp.dispatch(~trial, %line, ~req, ~out)
+	; A non-cancellation remains queued for normal ordered dispatch.
+	&if icmp eq i8 ~req/action, &Action::Cancel {
+		@service.consume(~p, %end)
+		%id = @slice.from<&const i8>(&addr(~req/id[0]), ~req/size)
+		%pending = @slice.from<&const i8>(&addr(~p/request/id[0]), ~p/request/size)
+		; A cancellation for another request cannot discard the pending one.
+		&if @service.same(%id, %pending) { ~p/pending = false }
+	}
+	&ret true
+}
+
+; One nonblocking send per visit. Never start a second response behind it.
+define private i1 @service.flush(&ref %McpPeer ~p, i64 %now) {
+	%remaining = sub i64 ~p/output/len, ~p/sent
+	%n = select i1 &(icmp ult i64 %remaining, 4096), i64 %remaining, i64 4096
+	%sent = @local.send(~p/fd, &addr(~p/output/data[~p/sent]), %n)
+	; Wait for the next turn if the kernel cannot accept more bytes.
+	&if icmp slt i64 %sent, 0 { &ret @local.retry() }
+	&try icmp ne i64 %sent, 0
+	~p/sent = add i64 ~p/sent, %sent
+	; A completed reply releases the output buffer.
+	&if icmp eq i64 ~p/sent, ~p/output/len {
+		~p/sent = 0
+		~p/output/len = 0
+		; Replies before handshake completion retain the acceptance time.
+		&if ~p/session/ready { ~p/since = %now }
+	}
+	&ret true
+}
+
+; Execute at most one bounded query, parse one frame or drain one output chunk.
+define private i1 @service.turn(&ref %McpPeer ~p, i64 %now, %Config %cfg, &const %Store ~s,
+		%Bytes %genesis, &const %Heads ~pin, &ref %QuerySpace ~space) {
+	; An established client between requests can remain quiet indefinitely.
+	; Start the partial-frame deadline when it next sends bytes.
+	&if and i1 ~p/session/ready, &(and i1 &(icmp eq i64 ~p/used, 0), &(icmp eq i64 ~p/output/len, 0)) {
+		~p/since = %now
+	}
+	; An incomplete frame or stalled response cannot retain a slot forever.
+	&if icmp uge i64 &(sub i64 %now, ~p/since), 30000 { &ret false }
+	; Backpressure stops all further reads on this connection.
+	&if icmp ne i64 ~p/output/len, 0 { &ret @service.flush(~p, %now) }
+	~end: i64
+	&try @service.receive(~p, ~end)
+	; Give a following cancellation a chance before acquiring a read session.
+	&if ~p/pending {
+		; Only a complete following frame can cancel a queued query.
+		&if icmp ne i64 ~end, -1 { &try @service.cancel(~p, ~end) }
+		; A matched cancellation has no response.
+		&if !~p/pending { &ret true }
+		~p/pending = false
+		&try @mcp.execute(%cfg, ~s, %genesis, ~pin, ~p/request, ~space, ~p/output)
+		~p/since = %now
+		&ret @buffer.append_byte(~p/output, 10)
+	}
+	; Leave an incomplete frame intact until more bytes arrive.
+	&if icmp eq i64 ~end, -1 { &ret true }
+	%line = @slice.from<&const i8>(&addr(~p/input[0]), ~end)
+	&try @mcp.dispatch(~p/session, %line, ~p/request, ~p/output)
+	@service.consume(~p, ~end)
+	; Only notifications/initialized completes the fixed handshake window.
+	&if ~p/session/ready { ~p/since = %now }
+	~p/pending = icmp eq i8 ~p/request/action, &Action::Query
+	; Only synchronous replies are complete at dispatch time.
+	&if icmp eq i8 ~p/request/action, &Action::Reply { &ret @buffer.append_byte(~p/output, 10) }
+	&ret true
+}
+
+; The node calls once between commits with monotonic milliseconds and no
+; open transaction. Round-robin scheduling bounds work even with eight peers.
+define void @mcp.step(&ref %Service ~service, i64 %now, %Config %cfg, &const %Store ~s,
+		%Bytes %genesis, &const %Heads ~pin) {
+	; Disabled services do no work.
+	&if !~service/live { &ret }
+	@service.accept(~service, %now)
+	~n: i64 = 0
+	; Skip empty slots without delaying the only connected client.
+	&while icmp ult i64 ~n, 8 {
+		%i = ~service/next
+		~service/next = and i64 &(add i64 %i, 1), 7
+		; Advance the cursor before handling errors so all peers get a turn.
+		&if ~service/peers[%i]/live {
+			; Local errors retire only this connection.
+			&if !@service.turn(~service/peers[%i], %now, %cfg, ~s, %genesis, ~pin, ~service/space) {
+				@service.drop(~service/peers[%i])
+			}
+			&ret
+		}
+		~n = add i64 ~n, 1
+	}
+	&ret
+}
