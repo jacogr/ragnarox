@@ -658,3 +658,83 @@ Linux runner. The driver reports kernel, machine and level. An unsupported
 host or unexpected lock outcome fails the run. Only claim results on
 hosts and filesystems with passing controls. No durable flag, generation switch,
 deletion, production reader or signing change is involved.
+
+### Offline copy into a new identity
+
+The [native copy probe](../verification/storage/generation_copy.xlls)
+uses a stopped, privately controlled source and a fresh sibling directory.
+The [driver](../verification/storage/generation_copy.py) checks directory
+identities, an empty destination and ordinary single-link source members
+before writing. It assumes nobody can rename or replace paths during the
+experiment. Under the stable source gate, require exact committed length,
+both independently acknowledged generations, both disk catalogs, the
+current receipt, full replay and a frozen archive plan for both payloads.
+A missing slot or extra log tail prevents copying. Only the 32-byte instance
+changes. Genesis, profile and full mode must agree.
+
+The copy streams two intervals in original publication order. It verifies
+each source header, signed key and immutable value commitment against the
+accepted manifest. Reuse the canonical RXD1 payload, recompute every RXT1
+header from the new initial tip, sync the log and replace the tip at each
+boundary. Publish the earlier RXV1 and RXO1 pair before writing the suffix.
+Publish the current pair in the alternate slot. Both stores retain the
+earlier catalog and current owner file. The earlier acknowledgments are
+external fixture inputs.
+
+The candidate mapping starts with the earlier and current receipts for
+the source, then the same two for the destination. Each following entry
+contains both 213-byte headers and one shared 177-byte catalog row. Thus
+each identity, generation, end and header commitment maps to the same
+signed hash, posterior root, wire digest, checkpoint distance, parent,
+value digest, length and offset. The independent oracle requires an exact
+bijection in order. A truncated, duplicated, reordered or substituted
+entry invalidates the entire mapping.
+
+A fresh verifier receives the destination, instance, candidate table and
+independent fixtures. It inherits no source descriptors and receives no
+source path. It derives both expected chains again, checks the table,
+replays from zero and across the earlier floor, then compares every wire,
+ordered map and root with the oracle on both generations. Only a successful
+verifier response completes the in-memory mapping. Source file identities
+and bytes are checked even on failure. The driver also reopens the original
+forks. Workers exit after the earlier receipt and after the final synced
+log and tip before the last receipt. Both incomplete destinations lack a
+complete mapping. Neither is reused.
+
+This is a full copy. Preserving both prefixes and every fork leaves **zero
+logical byte savings**. An existing RXT1 chain needs all predecessors.
+A new chain could omit an entire obsolete branch only under a different
+coverage contract. RXV1 still requires a parent for every non-genesis row,
+including checkpoints, so every retained branch needs its ancestry back
+to genesis. Neither logical expiry nor this copy authorizes retirement,
+a live switch or a change to signing.
+
+Both optimization levels gave these byte counts on Darwin arm64. Each
+completed store counts the log, tip, both catalog slots, lock and owner.
+The two partial sizes are separate interrupted attempts, measured after
+the earlier receipt and after the final tip. The largest temporary file
+is the current catalog during publication. These are logical file sizes,
+excluding filesystem allocation and directory overhead.
+
+| Fixture | Each store | Partial 1 | Partial 2 | Largest temporary file | Mutation buffer | Mapping |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Equal-root fork | 4,567 | 2,637 | 3,465 | 1,102 | 257 | 4,143 |
+| Tiny 79 | 1,715,725 | 1,690,485 | 1,701,525 | 14,200 | 159,811 | 48,765 |
+| Full fallback | 2,420,496 | 2,353,715 | 2,419,394 | 1,102 | 2,286,580 | 4,143 |
+| Full ticket | 2,421,096 | 2,354,315 | 2,419,994 | 1,102 | 2,287,180 | 4,143 |
+
+The native stream uses one mutation buffer up to 4 MiB plus 426 bytes of
+header output per interval row. Metadata grows linearly to 1,024 entries.
+The final table takes 1,128 + 603N bytes in memory. Catalog admission and
+retention use the separate buffers described above. These figures exclude
+the Python oracle, which constructs both complete logs and fixture records,
+temporary host copies, process transport and independent path verification.
+They do not measure peak process memory.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/generation_copy.py --level 0 \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/generation_copy.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```

@@ -20,7 +20,11 @@ from incremental_faults import check, fixture
 
 def build(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Compile the real RXD1 writer, catalog reader and selected path verifier together."""
-    lib = bridge(out, level, source)
+    return bind_prefix(bridge(out, level, source))
+
+
+def bind_prefix(lib):
+    """Reuse the exact replay ABI in a fresh process."""
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_receipt.argtypes = [ptr, ptr, c.c_bool, ptr]
     lib.rx_receipt.restype = None
@@ -53,10 +57,11 @@ class Receipt:
 class History:
     """Prepare expected entries solely from accepted fixture data."""
 
-    def __init__(self, directory, versions, records, parents, profile):
+    def __init__(self, directory, versions, records, parents, profile, *, instance=digest(b"instance")):
         """Derive exact owner tips, catalog locations and immutable mutation bytes."""
         self.directory, self.versions = directory, versions
-        self.identity = digest(b"instance") + versions[0].target[:32] + profile + bytes(1)
+        require(len(instance) == 32, "instance width")
+        self.identity = instance + versions[0].target[:32] + profile + bytes(1)
         self.tips = [tip(self.identity, 0, 0, bytes(32), b"")]
         self.initial = Receipt(self.tips[0], bytes(32))
         self.entries, self.rows = [], []
