@@ -1,0 +1,213 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. A single immutable RXD1 successor per locked session.
+&include "prefix_pair.xlls"
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <lib:writer> { @writer.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <unistd.h> { @lseek, @ftruncate }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %Tip, %StoreID, @tip.bytes, @tip.generation, @tip.end }
+&import <rx-storage:files> { %Files, @files.tip }
+&import <rx-storage:fileio> { @file.read, @file.write, @file.sync }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.start, @delta.get, @delta.put }
+&import <rx-storage:arena> { %Cell }
+&import <rx-storage:changes> { %Change }
+
+%AcceptedRow = &struct { target: %DeltaTarget, parent: %Identity, digest: %Identity, size: [8 x i8] }
+
+; Compare all identity bytes, including for equal-root siblings.
+define private i1 @restart.equal(&const %Identity ~a, &const %Identity ~b) {
+	&ret @str.equal(&(@slice.from<&const i8>(&addr(~a[0]), 32)), &(@slice.from<&const i8>(&addr(~b[0]), 32)))
+}
+
+; The in-memory session is a disposable staging sink. It cannot publish
+; to disk. Its candidate header must equal the externally accepted intent.
+define private i1 @restart.accept(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~expected: ptr(%Tip) = getelementptr i8, ptr %ctx, i64 0
+	&ret @str.equal(%next, &(@tip.bytes(~expected[0])))
+}
+
+; Locate the requested parent and prepare its complete checkpoint path.
+; History rows are ordered by publication, which can alternate siblings.
+define private i1 @restart.stage(&const %Store ~reader, ptr(&const %AcceptedRow) %rows, i64 %last,
+		%Bytes %candidate, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits,
+		&ref %JournalSession ~sink) {
+	%depth = zext i8 %rows[%last]/target/depth to i64
+	&try icmp ugt i64 %depth, 0
+	&try icmp ult i64 %depth, 8
+	&try icmp eq i64 %candidate/len, &(@load.le64(&addr(%rows[%last]/size[0])))
+	~hash: %Identity
+	@blake2b.256(%candidate, ~hash)
+	&try @restart.equal(~hash, %rows[%last]/digest)
+	~chain: [8 x i64]
+	~child: i64 = %last
+	~left: i64 = %depth
+	~i: i64 = %last
+	; Refuse duplicate immutable keys even outside the requested lineage.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		&try !@restart.equal(%rows[~i]/target/hash, %rows[%last]/target/hash)
+		; Each next parent must precede its child and have the expected distance.
+		&if icmp ne i64 ~left, 0 {
+			; The equal-root case must still follow the signed hash.
+			&if @restart.equal(%rows[~i]/target/hash, %rows[~child]/parent) {
+				~left = sub i64 ~left, 1
+				&try icmp eq i64 &(zext i8 %rows[~i]/target/depth to i64), ~left
+				~chain[~left] = ~i
+				~child = ~i
+			}
+		}
+	}
+	&try icmp eq i64 ~left, 0
+	~state: %DeltaPath
+	&try @delta.start(%cells, ~state)
+	~at: i64 = 0
+	; Keep disjoint value bytes pinned through the last arena edit.
+	&while icmp ult i64 ~i, %depth {
+		%index = ~chain[~i]
+		%size = @load.le64(&addr(%rows[%index]/size[0]))
+		%dst = &try(success) @slice.sub(%path, ~at, %size)
+		&try @delta.get(~reader, ~state, %rows[%index]/target, %dst, %edits)
+		~at = add i64 ~at, %size
+		~i = add i64 ~i, 1
+	}
+	~store: %Store = @journal.session.adapter(~sink)
+	&ret @delta.put(~store, ~state, %rows[%last]/target, %candidate, %edits)
+}
+
+; Compare an uncommitted extent in fixed chunks before any truncation.
+define private i1 @restart.match(i32 %fd, %Bytes %bytes, i64 %length) {
+	&try icmp ule i64 %length, %bytes/len
+	~chunk: [4096 x i8]
+	~at: i64 = 0
+	; A short read or a single unexpected byte preserves the entire tail.
+	&while icmp ult i64 ~at, %length {
+		%left = sub i64 %length, ~at
+		%n = select i1 &(icmp ult i64 %left, 4096), i64 %left, i64 4096
+		%part = &try(success) @slice.sub(%bytes, ~at, %n)
+		&try @file.read(%fd, &(@slice.from<i8>(&addr(~chunk[0]), %n)))
+		&try @str.equal(%part, &(@slice.from<&const i8>(&addr(~chunk[0]), %n)))
+		~at = add i64 ~at, %n
+	}
+	&ret true
+}
+
+; Called only under the stable lock after exact owner and full log admission.
+define private i1 @restart.append(&const %Files ~files, &const %Tip ~base, &const %Tip ~next,
+		%Bytes %payload, i32 %stop) {
+	%end = @tip.end(~base)
+	%size = @lseek(~files/log, 0, 2)
+	&try icmp sge i64 %size, %end
+	&try icmp ule i64 %size, &(@tip.end(~next))
+	&try icmp eq i64 &(@lseek(~files/log, %end, 0)), %end
+	%extra = sub i64 %size, %end
+	%header = select i1 &(icmp ult i64 %extra, 213), i64 %extra, i64 213
+	&try @restart.match(~files/log, &(@tip.bytes(~next)), %header)
+	&try @restart.match(~files/log, %payload, &(sub i64 %extra, %header))
+	~observed: %Tip
+	&try @files.tip(~files, ~observed)
+	&try @str.equal(&(@tip.bytes(~observed)), &(@tip.bytes(~base)))
+	; Only a matching unpublished prefix of this exact intent may be removed.
+	&if icmp ne i64 %extra, 0 {
+		&try icmp eq i32 &(@ftruncate(~files/log, %end)), 0
+		&try icmp eq i64 &(@lseek(~files/log, %end, 0)), %end
+	}
+	%first = &try(success) @slice.sub(%payload, 0, 1)
+	%rest = &try(success) @slice.sub(%payload, 1, &(sub i64 %payload/len, 1))
+	&try @file.write(~files/log, &(@tip.bytes(~next)))
+	@pair.cut(%stop, 1)
+	&try @file.write(~files/log, %first)
+	@pair.cut(%stop, 2)
+	&try @file.write(~files/log, %rest)
+	@pair.cut(%stop, 3)
+	&try @file.sync(~files/log)
+	@pair.cut(%stop, 4)
+	&ret @pair.replace(~files/dir, &z"tip", &(@tip.bytes(~next)), &(sub i32 %stop, 4))
+}
+
+; Host history contains all prior entries and exactly one intended successor.
+; Supply disjoint catalog buffers of size 217 + count * 177 each.
+define private i1 @restart.run(&ref %Run ~run, i32 %owner, ptr(&const %StoreID) %id,
+		ptr(&const %Owner) %ack, ptr(&const %Tip) %next, ptr(&const %AcceptedRow) %rows,
+		i64 %count, %Bytes %candidate, ptr(i8) %cache, ptr(i8) %out, i64 %space,
+		ptr(i8) %scratch, i64 %capacity, %Slice(i8) %path, %Slice(%Cell) %cells,
+		%Slice(%Change) %edits, i32 %stop, &ref %Owner ~result) {
+	&try icmp eq i64 &sizeof(%AcceptedRow), 169
+	&try icmp uge i64 %count, 3
+	&try icmp ule i64 %count, 1024
+	%last = sub i64 %count, 1
+	&try icmp eq i64 &(@tip.generation(%ack[0]/tip)), %last
+	&try icmp eq i64 &(@tip.generation(%next[0])), %count
+	&try icmp eq i64 %space, &(add i64 217, &(mul i64 %count, 177))
+	&try icmp ule i64 %capacity, 4194304
+	&try icmp ule i64 %path/len, 8388608
+	&try icmp ule i64 %cells/len, 65536
+	&try icmp ule i64 %edits/len, 4096
+	&try icmp ule i64 %candidate/len, 4194255
+	&try icmp uge i64 %capacity, &(add i64 %candidate/len, 49)
+	~observed: %Tip
+	&try @files.tip(~run/files, ~observed)
+	%old = @str.equal(&(@tip.bytes(~observed)), &(@tip.bytes(%ack[0]/tip)))
+	; No other generation, including a different successor, may be touched.
+	&if !%old { &try @str.equal(&(@tip.bytes(~observed)), &(@tip.bytes(%next[0]))) }
+	%visible = select i1 %old, i64 %last, i64 %count
+	%length = mul i64 %visible, 169
+	%size = add i64 217, &(mul i64 %visible, 177)
+	%history = &addr(%rows[0]/target/hash[0])
+	~reader: %Run = zeroinitializer
+	~pin: %PrefixPin
+	~current: %Owner
+	&try @rx_pair(&addr(~run), &addr(~reader), &addr(~pin), %owner, %id, &addr(~observed), %ack,
+		false, false, 0, %history, %length, %cache, %scratch, %capacity, %out, %size, &addr(~current))
+	; A writer must detect even unselected sibling damage in the cached prefix.
+	~digest: %Identity
+	&try @rx_prefix(&addr(~reader), &addr(~pin), ~run/files/log, %id, &addr(%ack[0]/tip),
+		&addr(~observed), &addr(~observed), &addr(%ack[0]/digest[0]), false, %cache, 0,
+		%history, %length, %scratch, %capacity, %out, %size, &addr(~digest))
+	~row: %JournalRow
+	~sink: %JournalSession = zeroinitializer
+	~sink/id = %id[0]
+	~sink/head = %ack[0]/tip
+	~sink/publisher/ctx = bitcast ptr %next to ptr
+	~sink/publisher/commit = @restart.accept
+	~sink/index/rows = @slice.from(&addr(~row), 1)
+	~sink/staging = @writer.from(@slice.from<i8>(%scratch, %capacity))
+	&try @restart.stage(~reader/store, %rows, %last, %candidate, %path, %cells, %edits, ~sink)
+	; Reconciliation never appends the same row twice.
+	&if %old {
+		%payload = @slice.from<&const i8>(%scratch, ~sink/staging/pos)
+		&try @restart.append(~run/files, %ack[0]/tip, %next[0], %payload, %stop)
+	}
+	; Staging and its index are dead before replay reuses the mutation buffer.
+	&ret @rx_pair(&addr(~run), &addr(~reader), &addr(~pin), %owner, %id, %next, %ack,
+		false, true, &(sub i32 %stop, 8), %history, &(mul i64 %count, 169),
+		%cache, %scratch, %capacity, %out, %space, &addr(~result))
+}
+
+; A one-shot call never lends a mutable session to the host. A late close
+; failure leaves the owner outcome uncertain and releases no acknowledgment.
+define i1 @rx_restart(i32 %parent, i32 %owner, ptr(&const %StoreID) %id, ptr(&const %Owner) %ack,
+		ptr(&const %Tip) %next, ptr(&const %AcceptedRow) %rows, i64 %count,
+		ptr(&const i8) %value, i64 %n, ptr(i8) %cache, ptr(i8) %out, i64 %space,
+		ptr(i8) %scratch, i64 %capacity, ptr(i8) %path, i64 %length,
+		ptr(%Cell) %cells, i64 %limit, ptr(%Change) %edits, i64 %max, i32 %stop, ptr(%Owner) %result) {
+	~run: %Run = zeroinitializer
+	~trial: %Owner
+	&try @rx_pair_lock(&addr(~run), %parent)
+	%ok = @restart.run(~run, %owner, %id, %ack, %next, %rows, %count,
+		&(@slice.from<&const i8>(%value, %n)), %cache, %out, %space, %scratch, %capacity,
+		&(@slice.from<i8>(%path, %length)), &(@slice.from(%cells, %limit)),
+		&(@slice.from(%edits, %max)), %stop, ~trial)
+	%closed = @rx_pair_release(&addr(~run))
+	&try and i1 %ok, %closed
+	@pair.cut(%stop, 17)
+	%result[0] = ~trial
+	&ret true
+}
