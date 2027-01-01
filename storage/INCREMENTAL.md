@@ -458,3 +458,83 @@ The [verified read profile](../verification/storage/READ_PROFILE.md)
 separates the remaining pass into native read, verification, reconstruction
 and materialization costs. It also reports the separate oracle cost and
 compares traced readers with unmodified controls.
+
+### Restarting a verified writer
+
+The [one-shot native writer](../verification/storage/writer_restart.xlls)
+operates only on private stopped fixtures under the RXO1 trust assumptions
+above. The resident writer keeps its published values in staging. The
+verified catalog supplies read locations but cannot write. This experiment
+uses its reader to reconstruct the actual parent and a disposable journal
+session to stage one immutable RXD1 insert. SQLite remains authoritative.
+There is no signing, fork choice, bootstrap or checkpoint creation here.
+
+The caller supplies an independent acknowledged RXO1 receipt, the exact
+successor RXT1 header, the accepted manifest through that successor and
+one canonical delta. Hold the stable exclusive journal lock throughout.
+Admit the selected catalog and replay every committed mutation even on a
+cache hit, so damage on another branch fails before any write. Resolve the
+parent by signed hash, check every root from its checkpoint, reject repeated
+keys and validate the candidate through `delta.put`. Its staged header
+must equal the complete expected successor.
+
+| Disk tip | Owner | Action after verification |
+| --- | --- | --- |
+| Acknowledged | Acknowledged | Append once and publish tip, catalog and owner in order |
+| Successor | Acknowledged | Finish catalog and owner publication |
+| Successor | Successor | Repeat barriers and return the same acknowledgment |
+| Any other combination | | Refuse without modifying the journal |
+
+Only the first case permits truncation. Compare every byte after the old
+committed end with the corresponding prefix of the staged header and
+payload in chunks of at most 4 KiB. Refuse short reads, disagreement or an
+overlong tail. Recheck the disk tip immediately before replacing matching
+staging. Sync the appended log before replacing the tip through a synced,
+closed temporary file, rename and directory barrier. Then use the RXO1
+publication protocol. Release the receipt only after successful close.
+On failure discard the session and reopen with the same intent. A failed
+call may already have committed the successor.
+
+Metadata is O(N) for 3 through 1,024 entries including the successor.
+Supply 169 bytes per accepted entry and two disjoint catalog buffers of
+217 + 177N bytes each. Replay and staging share one 4 MiB maximum mutation
+buffer including 49 bytes of framing. The independent candidate can occupy
+another 4,194,255 bytes. Parent records use at most 8 MiB of disjoint path
+storage for depths 1 through 7. The arena holds at most 65,536 cells
+(160 bytes each) and scratch holds 4,096 edits (56 bytes each) on the
+tested ABI. Supply disjoint live buffers throughout the call. Insufficient
+space fails closed. These limits exclude fixed handles, fixture generation,
+Python transport and the independent oracle. The writer streams the log
+but still pays full replay cost and the journal continues to grow.
+
+The [offline driver](../verification/storage/writer_restart.py) exits fresh
+processes at 17 points across log writes and sync, replacement of each of
+the three published files and loss of the final acknowledgment. It checks
+both equal-root sibling paths, retries, rotates slots and forces replacement
+errors before and after the tip commit. Signed Tiny and Full controls repeat
+five cuts and compare each recovered wire, map and root with the captures.
+These are process exits on a running filesystem. Power loss remains untested.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/writer_restart.py --level 0 \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/writer_restart.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```
+
+### Preconditions for later reclamation
+
+Freeze a verified retention plan for block and state windows, unresolved
+forks, finality, duties, audit, dispute, custody and permanent safety
+records. Include every retained state's checkpoint and intermediate deltas,
+replay anchors and all recoverable owner generations. RXD1 combines wire
+and state. Each RXT1 mutation commits to its predecessor. Deleting rows
+in place would invalidate those commitments.
+
+A future compactor would need a fresh identity, complete verified coverage,
+a durable owner switch and a recoverable old generation. Close admission
+before retirement. Bounded readers keep descriptors beyond the admission
+lock, so require positive cross-process reader accounting or demonstrated
+offline exclusivity. Unknown readers, outstanding views, rollback dependencies
+or an uncertain switch block reclamation. This experiment retires no files.
