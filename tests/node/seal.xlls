@@ -1,0 +1,49 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-types:statekey> { @state.key.component }
+&import <rx-types:statesafrole> { %Entropy }
+&import <rx-stf:safroleschedule> { @safrole.entropy }
+&import <rx-node:seal> { @node.auditSeed }
+
+; Distinct historical hashes expose a stale seed on the first block of an epoch.
+define private i1 @checkSeed(i1 %changed, i64 %offset, i64 %wrong) {
+	~hashes: [128 x i8] = zeroinitializer
+	~hashes[64] = 2
+	~hashes[96] = 3
+	~prior: %Entropy
+	~prior/hashes = @slice.from<&const i8>(&addr(~hashes[0]), 128)
+	~storage: [128 x i8]
+	%output = @slice.from<&const i8>(&addr(~hashes[0]), 32)
+	%posterior = &try(success) @safrole.entropy(~prior, %changed, %output, ~storage)
+	~row: %StateEntry
+	@state.key.component(6, ~row/key)
+	~row/value = %posterior/hashes
+	%seed = &try(success) @node.auditSeed(@slice.from<&const %StateEntry>(&addr(~row), 1))
+	&try !@str.equal(%seed, @slice.from<&const i8>(&addr(~hashes[%wrong]), 32))
+	&ret @str.equal(%seed, @slice.from<&const i8>(&addr(~hashes[%offset]), 32))
+}
+
+; Only an epoch transition rotates the history before checking the seal.
+&test "Tiny audit follows posterior entropy at ordinary and boundary slots" {
+	&try @checkSeed(false, 96, 64)
+	&try @checkSeed(true, 64, 96)
+}
+
+; A different chapter or malformed entropy must fail before seal verification.
+&test "Tiny audit requires exactly four entropy hashes in C(6)" {
+	~data: [129 x i8] = zeroinitializer
+	~row: %StateEntry
+	%rows = @slice.from<&const %StateEntry>(&addr(~row), 1)
+	@state.key.component(8, ~row/key)
+	~row/value = @slice.from<&const i8>(&addr(~data[0]), 128)
+	&try(none) @node.auditSeed(%rows)
+	@state.key.component(6, ~row/key)
+	~row/value = @slice.from<&const i8>(&addr(~data[0]), 127)
+	&try(none) @node.auditSeed(%rows)
+	~row/value = @slice.from<&const i8>(&addr(~data[0]), 129)
+	&try(none) @node.auditSeed(%rows)
+}
