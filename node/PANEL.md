@@ -738,3 +738,22 @@ A negative result followed by a connection change leaves three items
 to offer again, including one earlier success on the old connection.
 The primary attempts remain independent. These are deterministic
 scheduler counts. The stopped stores cannot measure actual send counts.
+
+### Checking insufficient precommit support
+
+Run `python3 -B verification/node/support.py` to compare ordinary replay
+with the release-window voter at O0 and O3. The extended path only
+defers an unsupported precommit after four communication bounds.
+Each eligible tick reads the current heads, authenticated authority,
+round and evidence again. It requires a unique completed local prevote
+matching the stored response and no current prevote GHOST.
+
+A voter adds at most one unit to any target. Counting both ranks of
+an equivocation and all unresolved targets overestimates support.
+Even importing every unresolved target cannot turn fewer than five
+authenticated wires into five supporting voters. New ballots can, so
+the owner never caches a refusal. A possible quorum, uncertain read
+or incomplete local binding goes through full replay. The ordinary
+refresh still propagates errors. This check grants no signing rights
+and leaves delivery, pending work, capacity checks and the signer
+gate on their existing paths.

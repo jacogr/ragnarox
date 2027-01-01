@@ -7,7 +7,7 @@ import ctypes as c
 from pathlib import Path
 import tempfile
 
-from retained import ROOT, Voter, require, signed
+from retained import ROOT, Voter, jump, require, signed
 from response import rows
 from timing import build
 
@@ -45,9 +45,47 @@ def exercise(image, path, count, window):
     # Fresh evidence after repeated refusals must reach the signer.
     if 0 < count < 5:
         require(tick(f, 900, False) == expected, "repeat")
+        require(image.rx_support_fault(f, 1000, True) == -1, "short ballot space")
+        require(image.rx_support_fault(f, 1100, False) == 2, "short reservation space")
+        require(tick(f, 1200, False) == expected, "recovered read")
+        # A newly authenticated fifth identity makes precommit possible.
         for voter in [0, 1, 3, 4][count - 1:]:
             v.send(signed(voter))
-        require(tick(f, 1000, False) == 1, "new quorum")
+        require(tick(f, 1300, False) == 1, "new quorum")
+    v.close()
+    return rows(path)
+
+
+def changed(image, path, window, election):
+    """Reopen with an equivocation, then supply a new target and enough voters."""
+    v = Voter(image, path)
+    # The change remaps the local signing key from voter two to voter one.
+    if election:
+        jump(v, 2, 1)
+        # Both signed phases close the original set at the change block.
+        for i in (0, 1, 3, 4, 5):
+            for phase in (1, 2):
+                v.send(signed(i, phase, 3))
+        v.delayed(2)
+        v.status(3, 1, 1)
+    target = 3 + election
+    local = 2 - election
+    v.begin(local, target=target, election=election)
+    v.record()
+    v.release()
+    v.send(signed(local, target=target, election=election))
+    v.send(signed(0, target=target, election=election))
+    v.send(signed(0, target=target, election=election, alternate=True))
+    v = v.reopen()
+    f = reopen(v)
+    tick = image.rx_support_tick
+    require(tick(f, 800, False) == (3 if window else 2), "equivocation")
+    # Five wires include two from one voter. The conservative bound must defer to replay.
+    for i in (3, 4):
+        v.send(signed(i, target=target, election=election))
+    require(tick(f, 900, False) == 2, "possible quorum")
+    v.send(signed(5, target=target, election=election))
+    require(tick(f, 1000, False) == 1, "equivocation plus four")
     v.close()
     return rows(path)
 
@@ -67,7 +105,10 @@ def main():
                 image.rx_support_open.restype = c.c_bool
                 image.rx_support_tick.argtypes = [ptr, size, c.c_bool]
                 image.rx_support_tick.restype = c.c_int64
+                image.rx_support_fault.argtypes = [ptr, size, c.c_bool]
+                image.rx_support_fault.restype = c.c_int64
                 results = [exercise(image, out / str(n), n, window) for n in range(7)]
+                results.extend(changed(image, out / f"set{e}", window, e) for e in (0, 1))
                 # Compare the exact signer intents and all durable evidence.
                 if window:
                     require(results == expected, "durable mismatch")
