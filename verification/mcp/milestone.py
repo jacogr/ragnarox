@@ -167,6 +167,12 @@ def block(node, key):
                 posteriorRoot=value["root"])
 
 
+def remember_catalog(catalogs, snapshot, rows):
+    """Index the selection and eligibility already authenticated by inspect."""
+    value = (snapshot["best"], snapshot["finalized"], bool(rows[b"M"][172]))
+    check(catalogs.setdefault(snapshot["revision"], value) == value, "conflicting stopped catalogs")
+
+
 def validate(node, ranks, sample, previous, last):
     """Check every returned header, including partial reads abandoned on stale."""
     heads = sample["heads"]
@@ -180,6 +186,10 @@ def validate(node, ranks, sample, previous, last):
         check(rev >= int(last["revision"]), "revision rollback")
         check(rev != int(last["revision"]) or heads == last, "divergent same revision")
     final = heads["finalized"]
+    # A retained RXM1 snapshot also authenticates the exact local selection.
+    if rev in node["catalogs"]:
+        check((heads["best"]["hash"], final["hash"], heads["eligible"]) == node["catalogs"][rev],
+              "stopped catalog mismatch")
     revisions, targets = node["journal"]
     check(targets[bisect_right(revisions, rev) - 1] == final["hash"], "journal finality")
     # Check even temporary best branches against retained commitments.
@@ -201,7 +211,7 @@ def validate(node, ranks, sample, previous, last):
     # Every page must preserve the initial revision and both heads.
     for page in sample["pages"]:
         check(not done and all(page[k] == v for k, v in heads.items()), "page revision or heads")
-        check(1 <= len(page["blocks"]) <= 16, "page size")
+        check(len(page["blocks"]) == min(16, cursor + 1), "page size")
         # Carry the descending rank across page boundaries.
         for value in page["blocks"]:
             key = value["hash"]
@@ -314,15 +324,20 @@ def audit(base, log, rotating=False):
         rows = read_stopped(directory)
         node = inspect(rows, "3", True, expected_genesis=bytes.fromhex(PIN), **options)
         check(node["position"] == i, "misplaced owner")
+        node["catalogs"] = {}
+        remember_catalog(node["catalogs"], node, rows)
         # inspect authenticates the complete RXGJ chain before indexing its targets.
         journal = [(0, PIN)] + sorted((int.from_bytes(k[4:], "little"), v[132:164].hex())
                                       for k, v in rows.items() if k.startswith(b"RXGJ") and len(k) == 12)
         node["journal"] = tuple(zip(*journal))
         # A full cold restart supplies a separate pre-restart store per owner.
         if closed[i]:
-            old = inspect(read_stopped(base / f"{i}.closed"), "3", True,
+            prior = read_stopped(base / f"{i}.closed")
+            old = inspect(prior, "3", True,
                           expected_genesis=bytes.fromhex(PIN), **options)
             compare(old, node)
+            remember_catalog(node["catalogs"], old, prior)
+            del prior
         nodes.append(node)
         del rows
     evidence = agreement(nodes)

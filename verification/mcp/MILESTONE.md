@@ -56,7 +56,12 @@ journal. It compares all six pre-restart copies when the controller supplies
 `0.closed` through `5.closed`. It matches each live best and finalized header
 to the owner's retained history, checks finality at its reported revision
 and replays every page. Revisions are local to each owner. Two successful
-heads replies at one local revision must agree across reconnects.
+heads replies at one local revision must agree across reconnects. At each
+retained catalog revision, best hash, finalized hash and eligibility must
+also match the stopped RXM1 record. Two copies of that revision must agree.
+For earlier revisions without a retained catalog, the journal authenticates
+finality and the archive authenticates header contents. The exact historical
+best selection and eligibility cannot be independently recovered.
 
 The anchor is the last block common to the six confirmed prefixes in the
 first round with coverage of every owner. Allow time to establish it.

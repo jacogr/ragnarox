@@ -7,7 +7,7 @@ import copy
 import unittest
 from unittest.mock import patch
 
-from milestone import PIN, block, capture, reconcile
+from milestone import PIN, block, capture, reconcile, remember_catalog
 
 
 def fixture(count):
@@ -16,7 +16,7 @@ def fixture(count):
     history = {key: dict(slot=2*i, parent=keys[i-1] if i else None, root="ab"*32)
                for i, key in enumerate(keys)}
     history["ff"*32] = dict(slot=1, parent=PIN, root="cd"*32)
-    return dict(history=history, revision=count + 2, finalized=keys[-1],
+    return dict(history=history, catalogs={}, revision=count + 2, finalized=keys[-1],
                 journal=(list(range(1, count+2)), keys)), keys
 
 
@@ -67,7 +67,8 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
         rows = [first, row(1, sample), dict(finished=2)]
         report = reconcile([node]*6, rows)
         self.assertEqual((report["descendants"], report["skippedSlots"], report["offChain"]), (1000, 1000, 1))
-        rows[1]["samples"][3]["pages"][1]["blocks"].pop(0)
+        blocks = rows[1]["samples"][3]["pages"][1]["blocks"]
+        blocks[0] = blocks[1]
         with self.assertRaisesRegex(ValueError, "ancestry edge"):
             reconcile([node]*6, rows)
 
@@ -137,6 +138,45 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
         nodes[2]["journal"][1][1] = "ff"*32
         rows[1]["samples"][2]["heads"] = answer(nodes[2], "ff"*32, 2)
         with self.assertRaisesRegex(ValueError, "finalized sibling"):
+            reconcile(nodes, rows)
+
+    def test_catalog_binding(self):
+        """Reject consistent SDK lies at either retained catalog revision."""
+        # Both the middle checkpoint and the final one are independently bound.
+        for index in (1, 2):
+            nodes, rows = example()
+            sample = rows[index]["samples"][0]
+            key = sample["heads"]["finalized"]["hash"]
+            nodes[0]["catalogs"][index+1] = (key, key, True)
+            sample["heads"]["eligible"] = sample["pages"][0]["eligible"] = False
+            with self.assertRaisesRegex(ValueError, "stopped catalog mismatch"):
+                reconcile(nodes, rows)
+
+    def test_wrong_best(self):
+        """A valid descendant cannot replace the catalog selection at this revision."""
+        nodes, rows = example()
+        sample = rows[1]["samples"][0]
+        key = sample["heads"]["finalized"]["hash"]
+        nodes[0]["catalogs"][2] = (key, key, True)
+        sample["heads"]["best"] = sample["pages"][0]["best"] = block(nodes[0], nodes[0]["finalized"])
+        with self.assertRaisesRegex(ValueError, "stopped catalog mismatch"):
+            reconcile(nodes, rows)
+
+    def test_catalog_conflict(self):
+        """A restart preserving revision must preserve its eligibility too."""
+        catalogs = {}
+        snapshot = dict(best=PIN, finalized=PIN, revision=1)
+        remember_catalog(catalogs, snapshot, {b"M": bytes(173)})
+        with self.assertRaisesRegex(ValueError, "conflicting stopped catalogs"):
+            remember_catalog(catalogs, snapshot, {b"M": bytes(172) + bytes([1])})
+
+    def test_short_page(self):
+        """A complete join still requires the full requested page through genesis."""
+        nodes, rows = example()
+        page = rows[2]["samples"][0]["pages"][0]
+        page["blocks"].pop()
+        page["more"] = True
+        with self.assertRaisesRegex(ValueError, "page size"):
             reconcile(nodes, rows)
 
     def test_partial(self):
