@@ -688,6 +688,16 @@ was withheld. The six stopped stores reopened unchanged. Matching
 retained votes alone cannot identify the delivery route or count
 attempts.
 
+With the receipt mask at `41a8de41c49bf37ee6ee7c6d3c3fcb12c646a208`,
+O3 passed the slot 61 checkpoint with 50 descendants, 612 distinct
+votes and 74 admissions per owner. The six stores were unchanged
+on restart. O0 failed both agreement and restart checks. Owner 5
+finalized 49, the parent of 51 on the other five owners. Admissions
+ranged from 21 to 34. After restart owner 0 added block 55 and
+owner 1 added blocks 55 and 61. All votes, signed reservations and
+proofs were unchanged. Neither run logged which mask bits were used.
+The difference between runs cannot establish the mask's live effect.
+
 ### Stopped sibling and receipt controls
 
 Use the preserved O3 `fairrun3` archive for the two specific signed
