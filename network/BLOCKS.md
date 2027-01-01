@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -82,9 +82,22 @@ fixture. The hint supplies a lookup key only. It never advances finality.
    zero the trail and discard the staging bytes. Keep all previously
    committed state. Never reuse a retained wire after its storage changes.
 
-The local ancestor cap limits individual fork attempts. For a longer
-linear gap use ascending pages from a known parent and repeat after
-committing each page. The signed importer decides every block.
+The current driver can stage exactly 64 missing blocks if the last
+one names a known parent on or above the local finalized branch and
+the wires fit in 256 KiB total. With 65 missing blocks it discards
+the unanchored walk. The driver has no automatic ascending continuation.
+The per-reply 256 KiB limit applies separately to each message.
+
+Run the [unsigned traversal checks](../verification/network/traversal_test.xlls)
+offline. They queue a request on a simulated lane, frame a reply and parse
+linked Tiny blocks across full and short pages. They check when a wire
+becomes available for validation. They do not execute signed imports,
+increase the archive capacity or establish live recovery.
+
+```sh
+build/xllc test verification/network/traversal_test.xlls -O0
+build/xllc test verification/network/traversal_test.xlls -O3
+```
 
 ## Live Tiny exchanges
 

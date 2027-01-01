@@ -1,0 +1,266 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Unsigned CE 128 structure only. Never supply these wires to a signing owner.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:control> { @llvm.trap }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-codecs:natural> { @natural.write }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:block> { %BlockSlots }
+&import <rx-types:submissions> { %Preimage }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:blocks> { %BlockQuery, @blocks.query, @blocks.read }
+&import <rx-network:session> { %NetworkSession, @network.session.fetch }
+&import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
+&import <rx-network:exchange> { %NetworkTransfer, %NetworkBuffer, @network.exchange.stage }
+&import <rx-network:transport> { %NetConfig, %NetCommand, %NetEvent }
+
+; The fetch test ends at queuing. Fail immediately if it ever reaches the transport ABI.
+define ptr @rx_net_bind(ptr(&const %NetConfig) %config) {
+	call void @llvm.trap()
+	unreachable
+}
+
+; No network command is permitted in a structural test.
+define i8 @rx_net_call(ptr %owner, ptr(&const %NetCommand) %command, ptr(%NetEvent) %event) {
+	call void @llvm.trap()
+	unreachable
+}
+
+; No live endpoint exists to shut down.
+define void @rx_net_shutdown(ptr(ptr) %owner) {
+	call void @llvm.trap()
+	unreachable
+}
+
+; Model one reconciled lane without opening a socket or authenticating a peer.
+&test "CE 128 fetch bounds the requested page independently of walk capacity" {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%s = @arena.alloc<%NetworkSession>(~arena, 1)
+	&try icmp ne ptr %s, null
+	call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 &sizeof(%NetworkSession), i1 false)
+	%s[0]/manager/count = 1
+	%s[0]/manager/peers[0]/policy/local = true
+	%s[0]/manager/peers[0]/policy/remote = true
+	%s[0]/manager/peers[0]/link/handle = 7
+	%s[0]/lanes[0]/parent = 7
+	~key: [32 x i8] = zeroinitializer
+	%peer = @slice.from<&const i8>(&addr(~key[0]), 32)
+	~hash: [32 x i8] = zeroinitializer
+	~hash[0] = 9
+	~q: %BlockQuery = zeroinitializer
+	~q/start = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	~q/descending = true
+	; Refusals must leave the lane free for the maximum legal query.
+	&try !@network.session.fetch(%s[0], %peer, ~q)
+	~q/maximum = 17
+	&try !@network.session.fetch(%s[0], %peer, ~q)
+	~q/maximum = 16
+	&try @network.session.fetch(%s[0], %peer, ~q)
+	&try !@network.session.fetch(%s[0], %peer, ~q)
+	%wire = @slice.from<&const i8>(&addr(%s[0]/lanes[0]/fetch/request[0]), %s[0]/lanes[0]/fetch/requestSize)
+	%sent = &try(success) @blocks.query(%wire)
+	&try %sent/descending
+	&try icmp eq i32 %sent/maximum, 16
+	&try @str.equal(%sent/start, ~q/start)
+}
+
+; Opaque reply framing has its own byte ceiling before the block decoder runs.
+&test "CE 128 reply permits 256 KiB of content plus its length prefix" {
+	~reply: %NetworkTransfer = zeroinitializer
+	~reply/channel/known = true
+	~reply/channel/kind = 128
+	~buffer: %NetworkBuffer
+	~body: [262145 x i8] = zeroinitializer
+	; The buffer could fit this extra byte. The message limit must reject it.
+	&try !@network.exchange.stage(~reply, ~buffer, @slice.from<&const i8>(&addr(~body[0]), 262145))
+	&try @network.exchange.stage(~reply, ~buffer, @slice.from<&const i8>(&addr(~body[0]), 262144))
+	&try icmp eq i64 ~reply/channel/length, 262148
+}
+
+; Lay out descending pages contiguously, linking each sealed header to the previous hash.
+define private void @walk.link(&ref [65 x [304 x i8]] ~rows, &ref [66 x [32 x i8]] ~ids) {
+	~height: i64 = 1
+	; A zero hash stands for the only known anchor. Seven zero counts follow each header.
+	&while icmp ule i64 ~height, 65 {
+		%at = sub i64 65, ~height
+		%parent = sub i64 ~height, 1
+		~j: i64 = 0
+		; Preserve the full parent identity, including across page boundaries.
+		&while icmp ult i64 ~j, 32 {
+			~rows[%at][~j] = ~ids[%parent][~j]
+			~j = add i64 ~j, 1
+		}
+		~rows[%at][96] = trunc i64 ~height to i8
+		@blake2b.256(@slice.from<&const i8>(&addr(~rows[%at][0]), 297), ~ids[~height])
+		~height = add i64 ~height, 1
+	}
+	&ret
+}
+
+; Compare the requested maximum to the remaining walk slots, even on a short first reply.
+define private i1 @walk.depth(i64 %gap, i64 %first, i64 %pages) {
+	~rows: [65 x [304 x i8]] = zeroinitializer
+	~ids: [66 x [32 x i8]] = zeroinitializer
+	@walk.link(~rows, ~ids)
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 1
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~t: %Trail = zeroinitializer
+	~buf: [19760 x i8]
+	%space = @slice.from(&addr(~buf[0]), 19760)
+	%raw = @slice.from<&const i8>(&addr(~buf[0]), 19760)
+	%target = @slice.from<&const i8>(&addr(~ids[%gap][0]), 32)
+	&try @trail.begin(~t, ~chain, %target)
+	; A valid seventeenth block cannot extend the negotiated page.
+	&if icmp eq i64 %gap, 17 {
+		%long = @slice.from<&const i8>(&addr(~rows[48][0]), 5168)
+		&try !@trail.page(~t, ~chain, %long, zeroinitializer, %space)
+		&try(none) @trail.block(~t, ~chain, %raw)
+		&try @trail.begin(~t, ~chain, %target)
+	}
+	~seen: i64 = 0
+	~page: i64 = 0
+	; Derive offsets from the fixture, independent of the trail's count and next hash.
+	&while icmp ult i64 ~page, %pages {
+		&try(none) @trail.block(~t, ~chain, %raw)
+		%q = &try(success) @trail.query(~t)
+		%left = sub i64 %gap, ~seen
+		&try @str.equal(%q/start, @slice.from<&const i8>(&addr(~ids[%left][0]), 32))
+		%room = sub i64 64, ~seen
+		%max = select i1 &(icmp ult i64 %room, 16), i64 %room, i64 16
+		&try icmp eq i64 &(zext i32 %q/maximum to i64), %max
+		%limit = select i1 &(icmp eq i64 ~page, 0), i64 %first, i64 %max
+		%n = select i1 &(icmp ult i64 %left, %limit), i64 %left, i64 %limit
+		%at = sub i64 65, %left
+		%body = @slice.from<&const i8>(&addr(~rows[%at][0]), &(mul i64 %n, 304))
+		%ok = @trail.page(~t, ~chain, %body, zeroinitializer, %space)
+		~seen = add i64 ~seen, %n
+		~page = add i64 ~page, 1
+		&try icmp eq i64 ~t/count, ~seen
+		&try icmp eq i64 ~t/used, &(mul i64 ~seen, 304)
+		; The 64th unknown parent exhausts this walk before a fifth page can begin.
+		&if and i1 &(icmp eq i64 %gap, 65), &(icmp eq i64 ~seen, 64) {
+			&try !%ok
+			&try !~t/active
+			&try(none) @trail.query(~t)
+			&try(none) @trail.block(~t, ~chain, %raw)
+			&try !@trail.committed(~t, ~chain)
+			&ret icmp eq i64 ~page, %pages
+		}
+		&try %ok
+	}
+	&try icmp eq i64 ~seen, %gap
+	&try(none) @trail.query(~t)
+	%oldest = &try(success) @trail.block(~t, ~chain, %raw)
+	&try @str.equal(%oldest, @slice.from<&const i8>(&addr(~rows[64][0]), 304))
+	; A parsed block has no commit authority. A sibling finalizing now invalidates the suffix.
+	&try !@trail.committed(~t, ~chain)
+	~entries[1]/hash[0] = 1
+	~chain/count = 2
+	~chain/finalized = 1
+	&try(none) @trail.block(~t, ~chain, %raw)
+	&ret true
+}
+
+; Separate page boundaries from the cumulative limit and the number of responses.
+&test "CE 128 unsigned walks anchor at 64 but refuse 65 missing blocks" {
+	&try @walk.depth(16, 16, 1)
+	&try @walk.depth(17, 16, 2)
+	&try @walk.depth(63, 16, 4)
+	&try @walk.depth(64, 16, 4)
+	&try @walk.depth(64, 15, 5)
+	&try @walk.depth(65, 16, 4)
+}
+
+; One preimage controls the wire length without padding or changing the sealed parent.
+define private i1 @walk.large(&ref [131073 x i8] ~row, i8 %slot, i64 %size, &ref [32 x i8] ~hash) {
+	~row[96] = %slot
+	@blake2b.256(@slice.from<&const i8>(&addr(~row[0]), 297), ~hash)
+	; Header, tickets, one preimage count, service, three-byte natural and five trailing counts.
+	~row[298] = 1
+	~writer = @writer.from(@slice.from(&addr(~row[303]), 3))
+	&try @natural.write(~writer, &(sub i64 %size, 311))
+	&ret icmp eq i64 ~writer/pos, 3
+}
+
+; Each reply fits independently. Only the combined staging requirement varies.
+define private i1 @walk.bytes(i64 %older) {
+	~parent: [131073 x i8] = zeroinitializer
+	~child: [131073 x i8] = zeroinitializer
+	~hash: [32 x i8]
+	~tip: [32 x i8]
+	&try @walk.large(~parent, 1, %older, ~hash)
+	~i: i64 = 0
+	; Bind the second request to the exact header of the larger or smaller parent.
+	&while icmp ult i64 ~i, 32 {
+		~child[~i] = ~hash[~i]
+		~i = add i64 ~i, 1
+	}
+	&try @walk.large(~child, 2, 131072, ~tip)
+	~entries: [2 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 1
+	~chain/entries = @slice.from(&addr(~entries[0]), 2)
+	~items: [1 x %Preimage]
+	~slots: %BlockSlots = zeroinitializer
+	~slots/preimages = @slice.from(&addr(~items[0]), 1)
+	~buf: [262144 x i8]
+	%space = @slice.from(&addr(~buf[0]), 262144)
+	%raw = @slice.from<&const i8>(&addr(~buf[0]), 262144)
+	~t: %Trail = zeroinitializer
+	&try @trail.begin(~t, ~chain, @slice.from<&const i8>(&addr(~tip[0]), 32))
+	%first = @slice.from<&const i8>(&addr(~child[0]), 131072)
+	&try @trail.page(~t, ~chain, %first, ~slots, %space)
+	&try icmp eq i64 ~t/used, 131072
+	&try(none) @trail.block(~t, ~chain, %raw)
+	%q = &try(success) @trail.query(~t)
+	%second = @slice.from<&const i8>(&addr(~parent[0]), %older)
+	~parts: [1 x %Bytes]
+	%views = @slice.from(&addr(~parts[0]), 1)
+	; Distinguish an invalid truncated block from a valid page that will not fit.
+	%short = @slice.from<&const i8>(&addr(~parent[0]), &(sub i64 %older, 1))
+	&try(none) @blocks.read(~chain/config, %q, %short, ~slots, %views)
+	%parsed = &try(success) @blocks.read(~chain/config, %q, %second, ~slots, %views)
+	&try icmp eq i64 %parsed/len, 1
+	; A changed anchor between pages must invalidate even an otherwise fitting parent.
+	&if icmp eq i64 %older, 131072 {
+		~fork = ~chain
+		~entries[1]/hash[0] = 1
+		~fork/count = 2
+		~fork/finalized = 1
+		~pending = ~t
+		&try !@trail.page(~pending, ~fork, %second, ~slots, %space)
+		&try(none) @trail.block(~pending, ~fork, %raw)
+	}
+	%ok = @trail.page(~t, ~chain, %second, ~slots, %space)
+	; An overrun invalidates the walk, including the previously staged child.
+	&if icmp ugt i64 %older, 131072 {
+		&try !%ok
+		&try !~t/active
+		&try(none) @trail.block(~t, ~chain, %raw)
+		&try(none) @trail.query(~t)
+		&try !@trail.committed(~t, ~chain)
+		&ret true
+	}
+	&try %ok
+	&try icmp eq i64 ~t/used, &(add i64 %older, 131072)
+	%wire = &try(success) @trail.block(~t, ~chain, %raw)
+	&ret @str.equal(%wire, %second)
+}
+
+; This is the driver's cumulative buffer size, independent of the per-message ceiling.
+&test "CE 128 unsigned two-page staging below, at and above 256 KiB" {
+	&try @walk.bytes(131071)
+	&try @walk.bytes(131072)
+	&try @walk.bytes(131073)
+}
