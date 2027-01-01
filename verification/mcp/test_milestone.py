@@ -52,6 +52,88 @@ def example():
     return [copy.deepcopy(node) for _ in range(6)], rows + [dict(finished=3)]
 
 
+class Resources(unittest.TestCase):
+    """Check process evidence without changing the raw SDK transcript."""
+
+    def setUp(self):
+        """Use two synchronized rounds and a third during shutdown."""
+        self.nodes, self.rows = example()
+        self.bounds = {"first": (tuple(range(1, 7)), 0, 2, 3)}
+        # Make all initial CPU samples zero with positive RSS.
+        for t, item in enumerate(self.rows[:-1]):
+            item["usage"] = {str(i): dict(cpu=t, rss=100 + t) for i in range(1, 7)}
+
+    def test_terminal_zero(self):
+        """Retain a last good counter and separate shutdown from interval CPU."""
+        self.rows[2]["usage"]["6"] = dict(cpu=0, rss=0)
+        original = copy.deepcopy(self.rows)
+        report = reconcile(self.nodes, self.rows, self.bounds)
+        self.assertEqual(self.rows, original)
+        last = report["owners"][5]
+        self.assertEqual(last["cpu"], {"6": 1})
+        self.assertEqual(last["rssKiB"], 101)
+        self.assertEqual(last["resourceSamples"]["invalid"], 1)
+        self.assertEqual(report["resources"]["windows"]["first"],
+                         dict(samples=2, excluded=1, sampledCpuSeconds=11, cpuSeconds=6,
+                              start=0, end=1, seconds=1))
+
+    def test_missing_and_invalid(self):
+        """Never invent a total from an incomplete cohort."""
+        del self.rows[0]["usage"]["1"]
+        self.rows[1]["usage"]["1"]["cpu"] = -1
+        self.rows[2]["usage"]["1"]["cpu"] = float("nan")
+        report = reconcile(self.nodes, self.rows, self.bounds)
+        stat = report["owners"][0]
+        self.assertEqual(stat["cpu"], {})
+        self.assertEqual(stat["resourceSamples"]["missing"], 1)
+        self.assertEqual(stat["resourceSamples"]["invalid"], 2)
+        window = report["resources"]["windows"]["first"]
+        self.assertIsNone(window["sampledCpuSeconds"])
+        self.assertIsNone(window["cpuSeconds"])
+
+    def test_regression(self):
+        """A positive RSS with a reset CPU counter makes identity uncertain."""
+        self.rows[2]["usage"]["2"]["cpu"] = 0
+        report = reconcile(self.nodes, self.rows, self.bounds)
+        self.assertEqual(report["resources"]["ambiguousPids"], [2])
+        self.assertEqual(report["owners"][1]["cpu"], {})
+        self.assertIsNone(report["resources"]["windows"]["first"]["cpuSeconds"])
+
+    def test_reuse(self):
+        """Reject a returning PID even when its counter grew during the gap."""
+        self.rows[1]["samples"][0]["pid"] = 9
+        self.rows[1]["usage"]["9"] = dict(cpu=0, rss=50)
+        report = reconcile(self.nodes, self.rows)
+        self.assertEqual(report["owners"][0]["cpu"], {"9": 0})
+        self.assertEqual(report["resources"], dict(ambiguousPids=[1], windows={}))
+
+    def test_recycled_manifest(self):
+        """A missing restart observation must not hide a recycled PID."""
+        self.bounds["restart"] = ((1, 8, 9, 10, 11, 12), 3, 5, 6)
+        report = reconcile(self.nodes, self.rows, self.bounds)
+        self.assertEqual(report["resources"]["ambiguousPids"], [1])
+        self.assertEqual(report["owners"][0]["resourceSamples"]["outside"], 3)
+        # Neither lifetime has a complete set of identified processes.
+        for phase in report["resources"]["windows"].values():
+            self.assertIsNone(phase["sampledCpuSeconds"])
+            self.assertIsNone(phase["cpuSeconds"])
+
+    def test_restart(self):
+        """One reading per replacement supplies no synchronized delta."""
+        self.bounds["restart"] = (tuple(range(7, 13)), 2, 3, 4)
+        self.bounds["first"] = (tuple(range(1, 7)), 0, 1.25, 2)
+        # The replacement generation starts with fresh counters.
+        for i, sample in enumerate(self.rows[2]["samples"], 7):
+            sample["pid"] = i
+            self.rows[2]["usage"][str(i)] = dict(cpu=0, rss=30)
+        report = reconcile(self.nodes, self.rows, self.bounds)
+        self.assertEqual(report["owners"][0]["cpu"], {"1": 1, "7": 0})
+        windows = report["resources"]["windows"]
+        self.assertEqual(windows["first"]["excluded"], 1)
+        self.assertEqual(windows["restart"]["sampledCpuSeconds"], 0)
+        self.assertIsNone(windows["restart"]["cpuSeconds"])
+
+
 class Milestone(unittest.IsolatedAsyncioTestCase):
     """Exercise ancestry and restart accounting without live processes."""
     async def test_startup_disconnect(self):
