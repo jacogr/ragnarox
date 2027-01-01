@@ -124,7 +124,7 @@ class Case:
         require((root / "db/rxv.a").read_bytes() == pair[0][0]
                 and (root / "db/rxv.b").read_bytes() == pair[1][0]
                 and (root / "owner/receipt").read_bytes() == pair[1][1], "mixed owner")
-        _, flags = compare(lib, h, pair, self.parents, self.slots, self.n - 1, self.n - 1, archive=3)
+        snapshot, flags = compare(lib, h, pair, self.parents, self.slots, self.n - 1, self.n - 1, archive=3)
         require(all(mask & 35 == 35 for mask in flags), "incomplete archive")
         with attempt(lib, root, inputs(h, self.n), pair[1][1], writer=gate) as (run, catalog, ack):
             require((catalog, ack) == pair[1], "current pair mismatch")
@@ -136,6 +136,7 @@ class Case:
             order = list(range(0, self.cut, 2)) + list(range(1, self.cut, 2))
             with h.recover(lib, self.cut, h.initial) as (run, _, _):
                 self.paths(lib, h, run, order)
+        return snapshot, flags
 
     def paths(self, lib, h, run, order):
         """Compare every signed wire, ordered map and reconstructed root."""
