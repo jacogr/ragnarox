@@ -3,16 +3,17 @@
 
 """Count phase-three journal replays and check publication on signed Tiny fixtures."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes as c
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import struct
 import tempfile
 
 from retained import HERE, ROOT, Voter, jump, packet, require, signed
-from live import target
+from live import digest, target
 from response import rows
 from support import reopen
 from timing import build
@@ -63,7 +64,16 @@ def instrument(out, flags):
     %capacity = select i1 %short, i64 1, i64 4096
     %wire = &try(success) @proof.encode""")
     stage = replace_once(stage, "&addr(~scratch[0]), 4096", "&addr(~scratch[0]), %capacity")
-    voter.write_text(source[:start] + stage + source[end:])
+    source = source[:start] + stage + source[end:]
+    # Seed stale bytes after handoff clears the outbox and before recovery owns it.
+    source = replace_once(source, "&try @vote.recover.proof(~f, %input)", """~f/active/latestSize = 1
+    ~f/active/latest[0] = 77
+    &try @vote.recover.proof(~f, %input)""")
+    # Only the recovered packet sees this short destination.
+    source = replace_once(source, "~wire = &try(success) @proof.encode", """%room = select i1 &(icmp eq i64 ~f/fault, 13), i64 1, i64 4096
+        ~wire = &try(success) @proof.encode""")
+    voter.write_text(replace_once(source, "~f/journal/session/scratch, @slice.from(&addr(~f/packetBytes[0]), 4096))",
+                                 "~f/journal/session/scratch, @slice.from(&addr(~f/packetBytes[0]), %room))"))
     bridge = out / "phase3.xlls"
     bridge.write_text((HERE / "timing.xlls").read_text() + "\n" + (HERE / "phase3.xlls").read_text())
     return bridge
@@ -184,6 +194,99 @@ def exercise(image, path, stream, case, mode, status, expected):
     return after
 
 
+def split_packet(phases):
+    """Four child votes and one parent vote support a compact decision on the parent."""
+    wire = packet(2, len(phases) == 2, head=1)[:181]
+    # Build the exact ordered wire independently of native reconstruction.
+    for phase, count in phases:
+        wire += struct.pack("<H", count)
+        # Position five supplies the late child votes.
+        for voter in range(count):
+            block = 1 if voter == 4 else 3
+            wire += struct.pack("<H", voter) + target(block) + signed(voter, phase, block, number=2)[-64:]
+    return wire
+
+
+def advertisement(v, expected, short=False):
+    """Distinguish a failed restore from an empty or complete advertisement."""
+    live = (c.c_uint64 * ((v.lib.rx_clock_size() + 7) // 8))()
+    output = c.create_string_buffer(4096)
+    size = v.lib.rx_advertisement(v.obj, live, output, short)
+    # Negative controls must fail inside restore, before the cursor checks.
+    if expected is None:
+        require(size == -1, ("accepted invalid recovery", size))
+    # Compare every advertised byte, including the length of an empty packet.
+    else:
+        require(size == len(expected) and output.raw[:size] == expected, ("compact recovery", size))
+        v.status(1, 0, 4)
+
+
+def refusal(image, path, case):
+    """Inject damage after structural setup so the native voter must catch it."""
+    copy = path.with_name(case)
+    shutil.copyfile(path, copy)
+    v = Voter(image, copy, False)
+    # Two distinct equivocators exceed the combined budget of one.
+    if case == "unsafe":
+        v.send(signed(0, 1, 1, number=2))
+        v.send(signed(1, 2, 1, number=2))
+    # Mutate only this private, idle SQLite fixture before native recovery.
+    else:
+        snapshot = rows(copy)
+        key = b"L" + struct.pack("<QQHB", 0, 2, 6, 0)
+        with closing(sqlite3.connect(copy)) as db:
+            # Remove one of the compact proof's supporting precommits.
+            if case == "missing":
+                require(db.execute("delete from rx where k=?", (key,)).rowcount == 1, "missing fixture")
+            # A corrupted signature must never turn into an empty advertisement.
+            elif case == "signature":
+                raw = snapshot[key]
+                db.execute("update rx set v=? where k=?", (raw[:-1] + bytes([raw[-1] ^ 1]), key))
+            # Reseal a damaged catch-up link in the predecessor chain.
+            else:
+                key, raw = next((k, r) for k, r in snapshot.items() if k.startswith(b"RXGJ") and r[197:202] == b"RXGC1")
+                payload = raw[:-33] + bytes([raw[-33] ^ 1])
+                db.execute("update rx set v=? where k=?", (payload + digest(payload), key))
+            db.commit()
+    before = rows(copy)
+    advertisement(v, None)
+    v.close()
+    require(rows(copy) == before, ("failed recovery wrote", case))
+
+
+def compact(image, path):
+    """Restore a valid delayed commit before and after each late child vote."""
+    v = Voter(image, path)
+    jump(v, 3, 0)
+    # Position five is initially absent from both phases.
+    for voter in range(5):
+        v.send(signed(voter, 1, 1 if voter == 4 else 3, number=2))
+    commit = split_packet([(2, 5)])
+    v.apply(4, commit)
+    v.apply(2, commit)
+    v.close()
+    # Initially the child remains possible. Its fifth prevote closes the parent
+    # decision, then its fifth precommit moves the local candidate to the child.
+    for phase, expected in enumerate((b"", split_packet([(1, 6), (2, 5)]), b"")):
+        v = Voter(image, path, False)
+        # Only authenticated ballot delivery may change the durable evidence.
+        if phase:
+            v.send(signed(5, phase, 3, number=2))
+        v.close()
+        prior = rows(path)
+        v = Voter(image, path, False)
+        advertisement(v, expected)
+        # A publishable proof must still fail if encoding cannot finish.
+        if expected:
+            advertisement(v, None, short=True)
+        v.close()
+        require(rows(path) == prior, "restore wrote or signed")
+        # Repeat all invalid cases on the otherwise recoverable incomplete round.
+        if not phase:
+            for case in ("missing", "signature", "unsafe", "jump"):
+                refusal(image, path, case)
+
+
 def main():
     """Exercise all fault paths under both native optimization levels."""
     cases = [
@@ -208,7 +311,10 @@ def main():
             image.rx_recover.restype = c.c_bool
             image.rx_turn.argtypes = [ptr, c.c_uint64, ptr]
             image.rx_turn.restype = c.c_int64
+            image.rx_advertisement.argtypes = [ptr, ptr, ptr, c.c_bool]
+            image.rx_advertisement.restype = c.c_int64
             with capture(out) as stream:
+                compact(image, out / "compact")
                 # Match all durable bytes between optimization levels.
                 for case, mode, status, expected in cases:
                     result = exercise(image, out / case, stream, case, mode, status, expected)
