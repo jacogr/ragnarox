@@ -23,13 +23,13 @@
 %AcceptedRow = &struct { target: %DeltaTarget, parent: %Identity, digest: %Identity, size: [8 x i8] }
 
 ; Compare all identity bytes, including for equal-root siblings.
-define private i1 @restart.equal(&const %Identity ~a, &const %Identity ~b) {
+define i1 @restart.equal(&const %Identity ~a, &const %Identity ~b) {
 	&ret @str.equal(&(@slice.from<&const i8>(&addr(~a[0]), 32)), &(@slice.from<&const i8>(&addr(~b[0]), 32)))
 }
 
 ; The in-memory session is a disposable staging sink. It cannot publish
 ; to disk. Its candidate header must equal the externally accepted intent.
-define private i1 @restart.accept(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+define i1 @restart.accept(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
 	~expected: ptr(%Tip) = getelementptr i8, ptr %ctx, i64 0
 	&ret @str.equal(%next, &(@tip.bytes(~expected[0])))
 }
@@ -99,15 +99,17 @@ define private i1 @restart.match(i32 %fd, %Bytes %bytes, i64 %length) {
 	&ret true
 }
 
-; Called only under the stable lock after exact owner and full log admission.
-define private i1 @restart.append(&const %Files ~files, &const %Tip ~base, &const %Tip ~next,
-		%Bytes %payload, i32 %stop) {
+; Hold the stable lock. Only verified restart may replace matching staging.
+define i1 @restart.append(&const %Files ~files, &const %Tip ~base, &const %Tip ~next,
+		%Bytes %payload, i1 %recover, i32 %stop) {
 	%end = @tip.end(~base)
 	%size = @lseek(~files/log, 0, 2)
 	&try icmp sge i64 %size, %end
 	&try icmp ule i64 %size, &(@tip.end(~next))
 	&try icmp eq i64 &(@lseek(~files/log, %end, 0)), %end
 	%extra = sub i64 %size, %end
+	; Fresh streaming sessions never own preexisting staging.
+	&try or i1 %recover, &(icmp eq i64 %extra, 0)
 	%header = select i1 &(icmp ult i64 %extra, 213), i64 %extra, i64 213
 	&try @restart.match(~files/log, &(@tip.bytes(~next)), %header)
 	&try @restart.match(~files/log, %payload, &(sub i64 %extra, %header))
@@ -183,7 +185,7 @@ define private i1 @restart.run(&ref %Run ~run, i32 %owner, ptr(&const %StoreID) 
 	; Reconciliation never appends the same row twice.
 	&if %old {
 		%payload = @slice.from<&const i8>(%scratch, ~sink/staging/pos)
-		&try @restart.append(~run/files, %ack[0]/tip, %next[0], %payload, %stop)
+		&try @restart.append(~run/files, %ack[0]/tip, %next[0], %payload, true, %stop)
 	}
 	; Staging and its index are dead before replay reuses the mutation buffer.
 	&ret @rx_pair(&addr(~run), &addr(~reader), &addr(~pin), %owner, %id, %next, %ack,

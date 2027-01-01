@@ -1,0 +1,154 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. Keep an empty-store gate and an independent bounded
+; reader through the last put. One immutable RXD1 value per publication.
+&include "writer_restart.xlls"
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <lib:endian> { @load.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.end, @tip.generation }
+&import <rx-storage:files> { @files.create }
+&import <rx-storage:bounded> { %Bounded, %Location, @bounded.open, @bounded.close }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.put }
+&import <rx-storage:changes> { %Change }
+
+%Stream = &struct { run: %Run, pin: %Bounded, id: %StoreID, targets: ptr(%DeltaTarget) }
+
+; Use native layouts for the fixed handle and disjoint location array.
+define i64 @rx_stream_size() {
+	&ret &sizeof(%Stream)
+}
+
+; Caller owns the handle, locations and targets until close. The bounded
+; reader initially has no keys. Each new location will borrow a copied target.
+define i1 @rx_stream_open(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
+		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit) {
+	&try icmp eq i64 &sizeof(%AcceptedRow), 169
+	&try icmp ugt i64 %limit, 0
+	&try icmp ule i64 %limit, 1024
+	&try !%id[0]/light
+	&try !%s[0]/pin/live
+	~floor: %Tip
+	&try @tip.initial(%id[0], ~floor)
+	&try @files.create(%parent, &s"db\00", %id[0])
+	&try @rx_pair_lock(&addr(%s[0]/run), %parent)
+	%rows = @slice.from(%locations, %limit)
+	%ok = @bounded.open(%s[0]/run/files, %id[0], ~floor, %rows, zeroinitializer,
+		zeroinitializer, %s[0]/pin, %s[0]/run/store)
+	; Do not strand the exclusive lock on any failed initialization.
+	&if !%ok {
+		@rx_pair_release(&addr(%s[0]/run))
+		&ret false
+	}
+	%s[0]/id = %id[0]
+	%s[0]/targets = %targets
+	&ret true
+}
+
+; The host uses this read-only adapter for branch changes and parity checks.
+define ptr(%Run) @rx_stream_reader(ptr(%Stream) %s) {
+	; A closed writer cannot lend the expired index.
+	&if !%s[0]/pin/live { &ret null }
+	; Require fresh verified reopen after any uncertainty.
+	&if %s[0]/pin/fenced { &ret null }
+	&ret &addr(%s[0]/run)
+}
+
+; Even checkpoints retain their signed parent and prior root. Never infer
+; parentage from the last publication or from a matching posterior root.
+define private i1 @stream.link(&const %Stream ~s, &const %AcceptedRow ~row, %Bytes %wire) {
+	%parent = @slice.from<&const i8>(&addr(~row/parent[0]), 32)
+	&try @str.equal(%parent, &(@slice.from<&const i8>(%wire/data, 32)))
+	%n = ~s/pin/count
+	; Only genesis can start without an earlier published parent.
+	&if icmp eq i64 %n, 0 {
+		&try icmp eq i8 ~row/target/depth, 0
+		&ret @restart.equal(~row/target/hash, ~s/id/genesis)
+	}
+	~found: i1 = false
+	~i: i64 = 0
+	; Scan the complete immutable index before allowing a new key.
+	&while icmp ult i64 ~i, %n {
+		&try !@restart.equal(~row/target/hash, ~s/targets[~i]/hash)
+		; Require the committed depth and prior root of this precise parent.
+		&if @restart.equal(~row/parent, ~s/targets[~i]/hash) {
+			%depth = add i8 ~s/targets[~i]/depth, 1
+			&try icmp eq i8 ~row/target/depth, &(and i8 %depth, 7)
+			%root = @slice.from<&const i8>(&addr(~s/targets[~i]/root[0]), 32)
+			&try @str.equal(%root, &(@slice.from<&const i8>(&addr(%wire/data[32]), 32)))
+			~found = true
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~found
+}
+
+; The path owns the candidate bytes through its last read. The separate
+; mutation scratch and staged journal row expire immediately on return.
+define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %AcceptedRow) %row,
+		ptr(&const %Tip) %expected, ptr(&const i8) %data, i64 %n, ptr(%Change) %edits, i64 %max,
+		ptr(i8) %scratch, i64 %capacity, i32 %stop, ptr(%Tip) %receipt) {
+	&try %s[0]/pin/live
+	&try !%s[0]/pin/active
+	&try !%s[0]/pin/fenced
+	%index = %s[0]/pin/count
+	&try icmp ult i64 %index, %s[0]/pin/index/len
+	&try icmp eq i64 %index, &(@tip.generation(%s[0]/pin/head))
+	&try icmp ule i64 %max, 4096
+	&try icmp ule i64 %path[0]/arena/cells/len, 65536
+	&try icmp eq i64 %n, &(@load.le64(&addr(%row[0]/size[0])))
+	&try icmp ule i64 %n, 4194255
+	&try icmp ule i64 %capacity, 4194304
+	&try icmp uge i64 %capacity, &(add i64 %n, 49)
+	%candidate = @slice.from<&const i8>(%data, %n)
+	~digest: %Identity
+	@blake2b.256(%candidate, ~digest)
+	&try @restart.equal(~digest, %row[0]/digest)
+	~one: %JournalRow
+	~sink: %JournalSession = zeroinitializer
+	~sink/id = %s[0]/id
+	~sink/head = %s[0]/pin/head
+	~sink/publisher/ctx = bitcast ptr %expected to ptr
+	~sink/publisher/commit = @restart.accept
+	~sink/index/rows = @slice.from(&addr(~one), 1)
+	~sink/staging = @writer.from(@slice.from<i8>(%scratch, %capacity))
+	~store = @journal.session.adapter(~sink)
+	~trial: %DeltaPath = %path[0]
+	&try @delta.put(~store, ~trial, %row[0]/target, %candidate, &(@slice.from(%edits, %max)))
+	&try @stream.link(%s[0], %row[0], ~trial/wire)
+	%offset = add i64 &(@tip.end(%s[0]/pin/head)), 262
+	%payload = @slice.from<&const i8>(%scratch, ~sink/staging/pos)
+	%s[0]/pin/fenced = true
+	&try @restart.append(%s[0]/run/files, %s[0]/pin/head, ~sink/head, %payload, false, %stop)
+	; Model an uncertain result even when the new tip is already visible.
+	&if icmp eq i32 %stop, -1 { &ret false }
+	%s[0]/targets[%index] = %row[0]/target
+	~location: %Location
+	~location/key = @slice.from<&const i8>(&addr(%s[0]/targets[%index]/hash[0]), 32)
+	~location/digest = ~digest
+	~location/offset = %offset
+	~location/size = %n
+	%s[0]/pin/index/data[%index] = ~location
+	%s[0]/pin/count = add i64 %index, 1
+	%s[0]/pin/head = ~sink/head
+	%s[0]/pin/fenced = false
+	%path[0] = ~trial
+	@pair.cut(%stop, 9)
+	%receipt[0] = ~sink/head
+	&ret true
+}
+
+; Drop the reader before the gate, including on a fenced session.
+define i1 @rx_stream_close(ptr(%Stream) %s) {
+	&try %s[0]/pin/live
+	&try !%s[0]/pin/active
+	%ok = @bounded.close(%s[0]/pin)
+	%closed = @rx_pair_release(&addr(%s[0]/run))
+	&ret and i1 %ok, %closed
+}

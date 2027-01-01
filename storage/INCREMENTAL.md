@@ -801,3 +801,69 @@ export XLLC="$PWD/build/xllc"
 python3 -B verification/storage/handoff.py --level 0
 python3 -B verification/storage/handoff.py --level 3
 ```
+
+### Long-lived writer verification
+
+The [native probe](../verification/storage/stream_writer.xlls) creates one
+fresh private journal and holds its exclusive gate for the entire history.
+It accepts one immutable RXD1 row per durable commit, including genesis and
+stride-eight checkpoints. This is separate from restart recovery. It never
+replays a growing log on every insert or publishes RXO1 receipts. The
+independent host supplies the exact accepted row and expected RXT1 header.
+
+A disposable single-row journal session stages the canonical mutation
+through `delta.put`. Before touching the log, check index space, framing,
+value digest, candidate wire and root, expected successor, key uniqueness,
+parent hash, prior root and checkpoint distance. Even a checkpoint needs
+the correct earlier signed parent. A preflight failure returns no receipt.
+Discard the failed path scratch and recover the parent before retrying.
+
+Only an exact disk tip and exact old log length permit publication.
+The writer refuses even a byte-matching unpublished tail. Sync the log
+after each row, then write, sync, close and rename the replacement tip and
+sync the directory. A failed publication fences both reads and writes,
+including through a previously borrowed reader. Close and reopen against
+independent evidence. A failed call can already have committed its row.
+
+The live index uses one native location and one copied 97-byte target per
+slot up to 1,024 entries. The key borrows the copied target. Values are
+fetched by offset and checked by digest. One reusable mutation buffer
+holds up to 4 MiB including 49 bytes of framing. The separate active path
+keeps input bytes pinned through the last arena read. Use disjoint buffers,
+at most 65,536 arena cells and at most 4,096 edits per record. These limits
+exclude fixture and oracle allocations.
+
+The [driver](../verification/storage/stream_writer.py) poisons the mutation
+buffer and accepted row after every put. It checks every acknowledged
+prefix against an independent byte oracle and compares the complete log
+and tip with a separate resident writer. After poisoning the old path,
+reconstruct every fork in reverse order. Then repeat in a fresh process
+from the exact observed tip. Synthetic controls include an empty state,
+equal-root siblings, a checkpoint crossing and a return to the other fork,
+insufficient capacities, duplicate keys, a damaged read, failed replacement,
+an uncertain committed result and nine abrupt worker exits.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/stream_writer.py --level 0 \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/stream_writer.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```
+
+These are untimed controls. The host builds complete expected histories,
+inspects the log after each insert and keeps independent capture data.
+No measured writer comparison, restart throughput or power-loss claim
+follows from this experiment.
+
+Both -O0 and -O3 on Darwin arm64 reproduced the following logical sizes
+in bytes. The path column counts pinned record storage only. The arena,
+edit array, index and test oracle are separate. The edit column is a
+count of entries allocated for the largest record.
+
+| History | Rows | Log | Mutation buffer | Path | Edits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Synthetic fork | 13 | 5,406 | 257 | 1,256 | 2 |
+| Tiny | 79 | 1,687,184 | 159,811 | 184,771 | 77 |
+| Full fallback | 5 | 2,418,151 | 2,286,580 | 2,351,686 | 16 |
+| Full ticket | 5 | 2,418,751 | 2,287,180 | 2,352,286 | 16 |
