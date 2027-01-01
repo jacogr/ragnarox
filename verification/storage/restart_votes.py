@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Offline checks for the fixed six-validator public Tiny fixture."""
@@ -87,14 +87,115 @@ def progress(rows, headers, genesis, revision, final):
     return found, active
 
 
-def audit(rows, headers, wires, genesis, position, roster, revision, final, level, require_votes):
+class Electorates:
+    """Resolve voting positions from the actual parent of each verified C(8)."""
+
+    def __init__(self, genesis, roster, snapshots):
+        """Keep the original single-set check unless the caller supplied posteriors."""
+        self.genesis = genesis
+        self.keys = [roster[33+336*i:65+336*i] for i in range(6)]
+        self.orders = {0: list(range(6))}
+        self.roots = [genesis]
+        self.bases = {}
+        self.authorities = {}
+        self.parents = {}
+        # The original fixture has a fixed order and no handoff journal.
+        if snapshots is None:
+            return
+        require(len(set(self.keys)) == 6, "duplicate pinned identity")
+        # Process all branches in acceptance order. Only finality can activate a set.
+        for target, (parent, chapter) in snapshots.items():
+            require(len(chapter) == 2017 and chapter[0] == 6, "Tiny posterior roster")
+            keys = [chapter[33+336*i:65+336*i] for i in range(6)]
+            require(set(keys) == set(self.keys), "changed Tiny membership")
+            self.parents[target] = parent
+            order = [self.keys.index(key) for key in keys]
+            base = target
+            # Repeated assignments inherit their change anchor even across epochs.
+            if parent is not None and order == self.bases[parent][1]:
+                base = self.bases[parent][0]
+            self.bases[target] = base, order
+
+    def keys_for(self, number):
+        """Only a finalized handoff can authorize a different ballot assignment."""
+        require(number in self.orders, "unknown voting set")
+        return [self.keys[i] for i in self.orders[number]]
+
+    def allowed(self, number, target):
+        """The outgoing electorate may vote on the change itself, never its child."""
+        require(number in self.orders, "unknown voting set")
+        # The fixed verifier accepts only set zero.
+        if self.bases:
+            base = self.roots[number]
+            require(target in self.parents, "unknown vote target")
+            parent = self.parents[target]
+            require(target == base or (parent is not None and self.bases[parent][0] == base),
+                    "vote crosses electorate boundary")
+
+    def replay(self, rows, decisions, headers):
+        """Validate historical selectors against ordered keys and the change anchor."""
+        previous = self.genesis
+        number = cursor = 0
+        # The sealed selector chain was read newest first by progress().
+        for address in reversed(decisions):
+            item = rows[bytes.fromhex(address)][:-32]
+            target = item[132:164]
+            self.allowed(number, target)
+            current = target
+            # A sibling cannot replace an already finalized target.
+            while current != previous:
+                current = self.parents[current]
+                require(current is not None, "non-descendant finality")
+            base, order = self.bases[target]
+            election, rnd = struct.unpack_from("<QQ", item, 84)
+            # Proofs are always addressed to the previous selector, including handoff.
+            if item[196] >= 2:
+                proof = item[197:]
+                require(len(proof) >= 181 and proof[37:45] == struct.pack("<Q", number), "proof set")
+                require(proof[53:85] in self.parents, "unknown proof base")
+                self.allowed(number, proof[53:85])
+                signed_round = int.from_bytes(proof[45:53], "little")
+                # Catch-up skips strictly ahead. A commit can arrive late.
+                if item[196] == 3:
+                    require(cursor < signed_round < 2**64 - 1, "catch-up round")
+                    cursor = signed_round + 1
+                # A normal proof cannot import a future round or repeat finality.
+                else:
+                    require(0 < signed_round <= cursor and target != previous, "commit round")
+            # Start and next-round rows cannot change the finalized target.
+            else:
+                require(target == previous, "unproved change")
+                cursor += 1
+            # A new order starts at round one once its change block is finalized.
+            if base != self.roots[number]:
+                require(base == target and rnd == 1, "invalid handoff")
+                cursor = 1
+                number += 1
+                self.roots.append(base)
+                self.orders[number] = order
+            require(election == number and rnd == cursor, "journal set or round")
+            keys = b"".join(self.keys_for(number))
+            authority = digest(b"RXGA1" + self.genesis + struct.pack("<Q", number) + base
+                               + headers[base][-32:] + struct.pack("<H", 6) + keys)
+            require(item[100:132] == authority, "journal authority")
+            self.authorities[number] = authority
+            previous = target
+
+
+def audit(rows, headers, wires, genesis, position, roster, revision, final, level, require_votes, sets):
     """Match the local vote reservations, selector, watermarks and responses."""
-    keys = [roster[33+336*i:65+336*i] for i in range(6)]
-    signer = keys[position]
+    signer = sets.keys[position]
     decisions, active = progress(rows, headers, genesis, revision, final)
     votes, messages, phases = {}, [], {}
     cursor = list(struct.unpack_from("<QQ", active, 32)) if active else []
-    require(not cursor or cursor[0] == 0, "fixed fixture supports only set zero")
+    # Rotating fixtures must bind every set to a finalized posterior.
+    if sets.bases:
+        sets.replay(rows, decisions, headers)
+    require(not cursor or cursor[0] in sets.orders, "unsupported voting set")
+    # Local signing requires an actual selector. A catch-up can skip entire rounds.
+    selectors = [(int.from_bytes(k[4:], "little"), struct.unpack_from("<QQ", rows[k], 84))
+                 for k in map(bytes.fromhex, decisions)]
+    selected = {pair for _, pair in selectors}
     # The fixture has one fixed local Ed25519 identity throughout a run.
     for key, raw in rows.items():
         # Restrict interpretation to the vote reservation namespace.
@@ -104,13 +205,18 @@ def audit(rows, headers, wires, genesis, position, roster, revision, final, leve
         require(key[1:33] == signer and len(data) in (150, 214), "vote identity")
         require(data[:54] == b"RXR1" + key and data[54:86] == genesis, "vote binding")
         number, rnd, phase = struct.unpack_from("<QQB", key, 33)
-        require(phase <= 2 and rnd > 0 and [number, rnd] <= cursor, "vote cursor")
+        require(phase <= 2 and rnd > 0 and (number, rnd) in selected and [number, rnd] <= cursor, "vote cursor")
+        # A retained reservation keeps its historical set even after handoff.
+        if sets.bases:
+            require(data[86:118] == sets.authorities[number], "historical authority")
         # Within the current set every reservation uses the same electorate.
         if number == cursor[0]:
             require(data[86:118] == active[48:], "vote authority")
-        prefix = b"RXGV1" + genesis + key[33:] + struct.pack("<H", position)
+        voter = sets.orders[number].index(position)
+        prefix = b"RXGV1" + genesis + key[33:] + struct.pack("<H", voter)
         targets = [prefix + value for value in headers.values() if digest(prefix + value) == data[118:150]]
         require(len(targets) == 1, "vote target")
+        sets.allowed(number, digest(targets[0][56:-32]))
         signature = data[150:]
         # Pending records carry a binding but no signed response.
         if signature:
@@ -131,9 +237,12 @@ def audit(rows, headers, wires, genesis, position, roster, revision, final, leve
         latest = struct.unpack_from("<QQB", mark, 33)
         rev, done = struct.unpack_from("<QB", mark, 50)
         require(latest == max(phases) and done == int(phases[latest]) and 0 < rev <= revision, "watermark")
+        # Decisions are newest first. A later repeat cannot move the opening revision.
+        at_write = next((pair for start, pair in selectors if start <= rev), None)
+        require(at_write == latest[:2], "watermark selector")
         watermark = [*latest, rev, done]
     sent = proposals(rows, headers, wires, roster[1+336*position:33+336*position], revision)
-    ballots = evidence(rows, headers, genesis, keys, messages)
+    ballots = evidence(rows, headers, genesis, sets, messages)
     verify_all(messages, level)
     signed = {}
     # Reject conflicting targets or signatures at a single signing address.
@@ -172,18 +281,19 @@ def preserve(old, new):
         require(new["watermark"] and new["watermark"][3] >= old["watermark"][3], "old watermark")
 
 
-def evidence(rows, headers, genesis, keys, messages):
-    """Check all peer ballot addresses and compact proof signatures for set zero."""
+def evidence(rows, headers, genesis, sets, messages):
+    """Check all peer ballot addresses and compact proofs in their signing order."""
     ballots, expected = {}, set()
-    profile = digest(genesis + b"".join(keys))
     # Every manifest declares exact counts per phase and voter.
     for key, raw in rows.items():
         # Ignore unrelated namespaces and individual ballot values.
         if len(key) != 17 or not key.startswith(b"L"):
             continue
         manifest = sealed(raw)
+        keys = sets.keys_for(int.from_bytes(key[1:9], "little"))
+        profile = digest(genesis + b"".join(keys))
         require(len(manifest) == 61 and manifest[:49] == key + profile, "ballot profile")
-        require(key[1:9] == bytes(8) and key[9:] != bytes(8), "ballot cursor")
+        require(key[9:] != bytes(8), "ballot cursor")
         # This non-equivocating fixture permits one vote per address.
         for slot, count in enumerate(manifest[49:]):
             require(count <= 1, "conflicting ballot")
@@ -198,7 +308,9 @@ def evidence(rows, headers, genesis, keys, messages):
         voter, phase = slot % 6, 1 + slot // 6
         prefix = b"RXGV1" + genesis + key[1:17] + struct.pack("<BH", phase, voter)
         require(wire.startswith(prefix) and wire[56:-64] in headers.values(), "ballot target")
-        messages.append((keys[voter], wire[:-64], wire[-64:]))
+        number = int.from_bytes(key[1:9], "little")
+        sets.allowed(number, digest(wire[56:-96]))
+        messages.append((sets.keys_for(number)[voter], wire[:-64], wire[-64:]))
         ballots[key.hex()] = digest(wire).hex()
     # Check every signed precommit and catch-up prevote in retained decisions.
     for key, raw in rows.items():
@@ -212,7 +324,9 @@ def evidence(rows, headers, genesis, keys, messages):
             continue
         catchup = item[196] == 3
         domain = b"RXGC1" if catchup else b"RXGJ1"
-        require(wire[:45] == domain + genesis + bytes(8) and len(wire) >= 183, "proof prefix")
+        require(wire[:37] == domain + genesis and len(wire) >= 183, "proof prefix")
+        number = int.from_bytes(wire[37:45], "little")
+        keys = sets.keys_for(number)
         require(wire[53:85] in headers and headers[wire[53:85]][-32:] == wire[85:117], "proof base")
         require(wire[117:181] == item[132:196], "proof target")
         at = 181
@@ -230,6 +344,7 @@ def evidence(rows, headers, genesis, keys, messages):
                 voter = int.from_bytes(row[:2], "little")
                 require(len(row) == 130 and voter < 6 and voter not in voters, "proof voter")
                 voters.add(voter)
+                sets.allowed(number, row[2:34])
                 target = headers[row[2:34]]
                 require(row[34:66] == target[-32:], "proof posterior")
                 msg = b"RXGV1" + genesis + wire[37:53] + bytes([phase]) + row[:2] + target

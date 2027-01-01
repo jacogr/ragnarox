@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Compare public Tiny node checkpoints offline, after the owner has stopped."""
@@ -15,7 +15,7 @@ import struct
 
 from packing import tree
 from payload import natural
-from restart_votes import audit, digest, preserve, require, sealed
+from restart_votes import Electorates, audit, digest, preserve, require, sealed
 
 GENESIS = bytes.fromhex("a3911afe863a4743796d1c1cb162b49d3bc56a2c88bcab0304320588b84bedea")
 PROFILE = struct.pack("<IIIQQQQI", 2, 12, 3, 50000000, 1000000000, 10000000, 20000000, 32)
@@ -97,7 +97,7 @@ def descends(history, child, ancestor):
     return True
 
 
-def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS):
+def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS, rotating=False):
     """Verify all accepted versions and produce a portable commitment summary."""
     catalog = sealed(rows[b"M"])
     require(len(catalog) == 173 and catalog[:52] == b"RXM1" + PROFILE, "Tiny catalog")
@@ -108,6 +108,7 @@ def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS):
     clock = sealed(rows[b"T"])
     require(len(clock) == 8, "custody clock")
     history, headers, wires = {}, {}, {}
+    snapshots = {} if rotating else None
     # Recompute every retained commitment, including nonselected siblings.
     for i in range(count):
         key = b"I" + struct.pack("<Q", i)
@@ -137,6 +138,10 @@ def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS):
         else:
             require(parent in history and history[parent]["slot"] < slot, "parent order")
             require(history[parent]["root"] == header[32:64].hex(), "prior commitment")
+        # Retain only root-verified C(8) and the true parent for roster replay.
+        if rotating:
+            require(bytes([8]) + bytes(30) in state, "missing active roster")
+            snapshots[target] = (header[:32] if i else None, state[bytes([8]) + bytes(30)])
         history[target.hex()] = dict(slot=slot, parent=parent, root=root.hex(), record=raw[-32:].hex())
         headers[target] = header + root
         wires[digest(wire)] = digest(header[:-96])
@@ -144,14 +149,29 @@ def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS):
     # Reject orphaned or extra immutable records even when all referenced rows exist.
     for tag, size in ((b"I", 9), (b"B", 33), (b"H", 33)):
         require(sum(len(k) == size and k.startswith(tag) for k in rows) == count, "archive coverage")
-    safety = audit(rows, headers, wires, expected_genesis, position, roster, revision, final, level, require_votes)
-    return dict(position=position, revision=revision, observed=observed, clock=int.from_bytes(clock, "little"),
-                best=best, finalized=final, history=history, safety=safety)
+    sets = Electorates(expected_genesis, roster, snapshots)
+    safety = audit(rows, headers, wires, expected_genesis, position, roster, revision, final, level, require_votes, sets)
+    result = dict(position=position, revision=revision, observed=observed, clock=int.from_bytes(clock, "little"),
+                  best=best, finalized=final, history=history, safety=safety)
+    # Keep the original fixed-profile summary schema unchanged.
+    if rotating:
+        result["rosters"] = sets.orders
+    return result
+
+
+def orders(node):
+    """Normalize JSON object keys back to integer voting set IDs."""
+    return {int(k): v for k, v in node.get("rosters", {}).items()}
 
 
 def compare(old, new):
     """Keep immutable records, previous finality and irreversible signing outcomes."""
     require(old["position"] == new["position"], "different node")
+    # JSON summaries use decimal object keys for the numeric set IDs.
+    if "rosters" in old or "rosters" in new:
+        require("rosters" in old and "rosters" in new, "different roster modes")
+        after = orders(new)
+        require(all(after.get(k) == v for k, v in orders(old).items()), "changed voting assignment")
     # A best-head reorganization is legitimate, reverting finality is not.
     for name in ("revision", "observed", "clock"):
         require(old[name] <= new[name], "regressed " + name)
@@ -166,15 +186,21 @@ def missing(nodes):
     complete = {}
     # G keys contain the signer, set, round and phase.
     for node in nodes:
+        assignments = orders(node)
         # Only completed prevotes and precommits belong in the peer manifest.
         for address, (_, signature) in node["safety"]["votes"].items():
             key = bytes.fromhex(address)
             phase = key[49]
             # Pending reservations and primary proposals are never gossiped as ballots.
             if signature and phase in (1, 2):
-                slot = node["position"] + 6 * (phase - 1)
+                number, rnd = struct.unpack_from("<QQ", key, 33)
+                voter = node["position"]
+                # A manifest slot is a voting position, independent of the owner directory.
+                if "rosters" in node:
+                    voter = assignments[number].index(voter)
+                slot = voter + 6 * (phase - 1)
                 name = b"L" + key[33:49] + struct.pack("<HB", slot, 0)
-                complete[name.hex()] = [int.from_bytes(key[41:49], "little"), phase, node["position"]]
+                complete[name.hex()] = ([number] if "rosters" in node else []) + [rnd, phase, node["position"]]
     result = {}
     # Preserve the receiving position even when its received set is empty.
     for node in nodes:
@@ -195,29 +221,30 @@ def shortfalls(nodes):
         cursor = safety["cursor"]
         # A genesis-only archive has no current vote round.
         if cursor:
-            rounds.add(cursor[1])
+            rounds.add(tuple(cursor))
         # Include rounds known only from a local signed intent.
         for key in safety["votes"]:
-            rounds.add(int.from_bytes(bytes.fromhex(key)[41:49], "little"))
+            rounds.add(struct.unpack_from("<QQ", bytes.fromhex(key), 33))
         # Group verified L rows by receiver, round and phase.
         for key in safety["ballots"]:
             raw = bytes.fromhex(key)
-            rnd = int.from_bytes(raw[9:17], "little")
+            election = struct.unpack_from("<QQ", raw, 1)
             slot = int.from_bytes(raw[17:19], "little")
-            rounds.add(rnd)
-            seen.setdefault((node["position"], rnd, 1 + slot // 6), set()).add(slot % 6)
+            rounds.add(election)
+            seen.setdefault((node["position"], election, 1 + slot // 6), set()).add(slot % 6)
     result = {}
     # Fewer than five distinct voters cannot form a quorum in this fixture.
-    for rnd in sorted(rounds):
+    for election in sorted(rounds):
         # Prevotes and precommits must reach the threshold independently.
         for phase in (1, 2):
             # Report even an entirely absent phase for a known round.
             for node in nodes:
                 pos = node["position"]
-                count = len(seen.get((pos, rnd, phase), ()))
+                count = len(seen.get((pos, election, phase), ()))
                 # Sufficient voter count alone cannot prove ancestry support.
                 if count < 5:
-                    result.setdefault(pos, []).append([rnd, phase, count])
+                    prefix = list(election) if "rosters" in node else [election[1]]
+                    result.setdefault(pos, []).append(prefix + [phase, count])
     return result
 
 
@@ -258,6 +285,7 @@ def agreement(nodes):
     total = 0
     # Compare overlapping signed histories without requiring equal best heads.
     for node in nodes:
+        require(orders(node) == orders(first), "different voting assignments")
         total += node["safety"]["checked"]
         # A given signed block must have one posterior on every machine.
         for key, block in node["history"].items():
