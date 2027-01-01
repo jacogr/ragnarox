@@ -318,6 +318,7 @@ def resource_lifetimes(base):
     previous = 0
     # Keep replaced owners separate even if a PID is recycled.
     for phase in ("first", "restart"):
+        # Skip the replacement window on runs without a restart.
         if phase + "_launch" not in events:
             continue
         launch, stop, closed = (events[phase + "_" + tag] for tag in ("launch", "stop", "closed"))

@@ -101,7 +101,9 @@ class ResourceUsage:
         self.bindings = {}
         # A PID present in two lifetime manifests cannot identify a single process.
         for ids, launch, _, closed in self.lifetimes.values():
+            # Bind each position to the process launched for that owner.
             for i, pid in enumerate(ids):
+                # Count a repeated number as ambiguous even before the first sample.
                 if pid in self.bindings:
                     self.ambiguous.add(pid)
                 self.bindings[pid] = (i, launch, closed)
@@ -122,6 +124,7 @@ class ResourceUsage:
         # The ps call precedes SDK replies, which may finish after shutdown.
         if self.lifetimes:
             owner, launch, closed = self.bindings.get(pid, (None, 0, 0))
+            # Discard stale manifest entries and readings attributed to another owner.
             if owner != i or not launch <= row["start"] < closed:
                 counts["outside"] += 1
                 return None
@@ -138,6 +141,7 @@ class ResourceUsage:
         # Never bridge a reset or combine distinct processes under one PID.
         if cpu < self.latest.get(pid, 0):
             self.ambiguous.add(pid)
+        # Keep counting invalid readings after a reset without updating the peak.
         if pid in self.ambiguous:
             counts["invalid"] += 1
             return None
@@ -152,6 +156,7 @@ class ResourceUsage:
         values = [self.reading(row, i, pid) for i, pid in enumerate(ids, owner)]
         # Only the matching cohort can contribute a simultaneous round.
         for phase, (expected, launch, stop, _) in self.lifetimes.items():
+            # Skip independent polls and rounds from another generation.
             if ids != expected:
                 continue
             window = self.windows[phase]
@@ -170,6 +175,7 @@ class ResourceUsage:
             stat["resourceSamples"] = counts
         # Exclude even earlier readings when later evidence makes identity uncertain.
         for pid, cpu in self.latest.items():
+            # Publish counters only when a single process owns the entire series.
             if pid not in self.ambiguous:
                 stat = stats[self.owner[pid]]
                 stat["cpu"][str(pid)] = cpu
