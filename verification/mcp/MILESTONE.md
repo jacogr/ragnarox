@@ -41,6 +41,15 @@ stopped tip and a confirmed return for each observed PID change.
 Without this option the report can describe a shorter panel or a tail
 that finalized during shutdown. Review gaps and schedule coverage separately.
 
+For a milestone claim, record the common anchor and tip hashes and compare
+the planned outages and restarts with controller timestamps, observed PIDs
+and confirmed checkpoints before and after each event. A restart missed
+between polls cannot trigger the recovery check. Preserve all six cold
+copies for a claim about restart persistence. Check snapshot gaps, skipped
+slots and off-chain blocks against the run criteria separately. The minimum
+counts parent edges and imposes no limits on these metrics. Use complete
+default rounds inside the required windows for simultaneous observations.
+
 ## Interpreting the report
 
 Each round queries the six online owners concurrently in fresh native stdio
@@ -49,7 +58,13 @@ second after the round. The JSONL records monotonic round bounds and wall
 time at completion. A failed or stale read keeps its partial evidence and
 cannot advance the checkpoint. A changed finalized header triggers an
 exact-hash walk at the heads revision, in pages of at most 16 through the
-prior checkpoint. The first walk reaches genesis.
+prior checkpoint. The first walk reaches genesis. For a positive distance
+of D parent edges, the join needs `ceil((D + 1) / 16)` pages because both
+endpoints are included. Advances of 15, 16 and 17 blocks take one, two
+and two pages respectively. Advances of 999, 1000 and 1001 each take 63.
+The last page may continue below the checkpoint. All pages in a default
+session share one deadline. Offline replay verifies the count without
+establishing live completion within that deadline.
 
 The audit checks each owner's stopped maps, signed history and finality
 journal. It compares all six pre-restart copies when the controller supplies
