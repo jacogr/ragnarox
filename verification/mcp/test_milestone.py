@@ -12,7 +12,11 @@ from anyio import BrokenResourceError, EndOfStream
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
 
-from milestone import PIN, block, capture, reconcile, remember_catalog, sample_owner
+from milestone import PIN, Gap, block, capture, reconcile, remember_catalog, sample_owner
+
+
+# Distances count edges. The page must also include the old checkpoint.
+BOUNDARIES = ((15, 1), (16, 2), (17, 2), (999, 63), (1000, 63), (1001, 63))
 
 
 def fixture(count):
@@ -122,6 +126,67 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
         blocks[0] = blocks[1]
         with self.assertRaisesRegex(ValueError, "ancestry edge"):
             reconcile([node]*6, rows)
+
+    async def pinned_round(self, node, keys, floor, height, error=None):
+        """Serve full pages and interrupt the final request when specified."""
+        prior = block(node, keys[floor]) if height != floor else None
+
+        @asynccontextmanager
+        async def connect(binary, directory):
+            """Keep the per-session capture and error handling offline."""
+            yield None
+
+        heads = answer(node, keys[height], height + 1)
+        cursors = iter(range(height, floor - 1, -16))
+
+        async def query(client, tool, **args):
+            """Check the exact cursor and revision of every request."""
+            # A fresh session observes the latest finalized head.
+            if tool == "heads":
+                return heads
+            cursor = next(cursors)
+            self.assertEqual(args, dict(hash=keys[cursor], depth=16, revision=str(height+1)))
+            # Leave all earlier replies in the failed transcript.
+            if error and cursor - floor < 16:
+                raise error
+            blocks = [block(node, k) for k in keys[cursor::-1][:16]]
+            return dict(heads, blocks=blocks, more=cursor >= 16)
+
+        with patch("milestone.connect", connect), patch("milestone.request", query):
+            sample = await sample_owner(None, None, 1, prior)
+        # Place real call outcomes inside the synthetic round clock.
+        for call in sample["calls"]:
+            call.update(start=height, end=height)
+        return row(height, sample)
+
+    async def test_pinned_boundaries(self):
+        """Restart each interrupted walk at the new tip and include the prior checkpoint."""
+        floor = 3
+        # The last page may include older ancestors below the non-genesis anchor.
+        for distance, count in BOUNDARIES:
+            with self.subTest(distance=distance):
+                target = floor + distance
+                node, keys = fixture(target)
+                prior = block(node, keys[floor])
+
+                rows = [
+                    await self.pinned_round(node, keys, floor, floor),
+                    await self.pinned_round(node, keys, floor, target-2, Gap("stale")),
+                    await self.pinned_round(node, keys, floor, target-1, TimeoutError())]
+                interrupted = reconcile([node]*6, rows + [dict(finished=target)])
+                self.assertEqual(interrupted["descendants"], 0)
+                self.assertEqual(interrupted["owners"][0]["incompleteSnapshots"],
+                                 {"stale": 1, "TimeoutError": 1})
+                rows.append(await self.pinned_round(node, keys, floor, target))
+                rows.append(dict(finished=target+1))
+                self.assertEqual(len(rows[-2]["samples"][0]["pages"]), count)
+                report = reconcile([node]*6, rows)
+                self.assertEqual(report["anchor"], prior)
+                self.assertEqual(report["descendants"], distance)
+                self.assertEqual(report["owners"][0]["reads"], 2)
+                rows[-2]["samples"][0]["pages"][-1]["blocks"].pop()
+                with self.assertRaisesRegex(ValueError, "page size"):
+                    reconcile([node]*6, rows)
 
     async def test_tool_timeout(self):
         """A stalled page preserves heads timing and records the interrupted call."""

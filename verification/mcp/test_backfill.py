@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from backfill import Walk, watch_independent
 from milestone import PIN, Gap, block, reconcile, sample_owner
-from test_milestone import answer, fixture
+from test_milestone import BOUNDARIES, answer, fixture
 
 
 def poll(node, keys, i, t, height, cursor, *, pinned=True, gap=None, pid=None):
@@ -118,6 +118,44 @@ class Backfill(unittest.IsolatedAsyncioTestCase):
         result = reconcile([node]*6, rows + [dict(finished=64)])
         self.assertEqual((result["descendants"], result["skippedSlots"]), (1000, 1000))
         self.assertEqual(result["owners"][0]["tools"]["ancestry"]["attempts"], 64)
+
+    def test_moving_boundaries(self):
+        """A restarted owner must join the frozen target before proving a newer peer tip."""
+        floor = 3
+        # A stale first request and a timeout on the joining page leave the cursor intact.
+        for distance, count in BOUNDARIES:
+            with self.subTest(distance=distance):
+                target = floor + distance
+                latest = target + 1
+                node, keys = fixture(latest)
+                rows = [dict(independent=0)]
+                rows.extend(poll(node, keys, i, 0, floor, floor) for i in range(6))
+                rows.append(poll(node, keys, 5, 1, target, target, gap="stale"))
+                # Five peers finish the newer target before the replacement PID appears.
+                for t, cursor in enumerate(range(latest, floor-1, -16), 2):
+                    rows.extend(poll(node, keys, i, t, latest, cursor, pinned=t == 2) for i in range(5))
+                cursor = target
+                # Only successful pages consume a cursor.
+                for _ in range(count-1):
+                    t += 1
+                    rows.append(poll(node, keys, 5, t, latest, cursor, pinned=False))
+                    cursor -= 16
+                t += 1
+                rows.append(poll(node, keys, 5, t, latest, cursor, pinned=False, pid=45, gap="TimeoutError"))
+                failed = reconcile([node]*6, rows + [dict(finished=t+1)])
+                self.assertEqual(failed["descendants"], 0)
+                rows.append(poll(node, keys, 5, t+1, latest, cursor, pinned=False, pid=45))
+                result = reconcile([node]*6, rows + [dict(finished=t+2)])
+                owner = result["owners"][5]
+                self.assertEqual(result["descendants"], distance)
+                self.assertEqual((owner["lastConfirmed"], owner["lastObserved"]), (keys[target], keys[latest]))
+                self.assertEqual((owner["reads"], owner["backfills"], owner["lagBlocks"]), (1, 1, 1))
+                self.assertEqual(owner["gaps"]["pending"], count-1)
+                self.assertEqual(owner["restarts"], [dict(start=t, peerTarget=keys[latest], seconds=None)])
+                rows.append(poll(node, keys, 5, t+2, latest, latest, pid=45))
+                recovered = reconcile([node]*6, rows + [dict(finished=t+3)])
+                self.assertEqual(recovered["descendants"], distance+1)
+                self.assertEqual(recovered["owners"][5]["restarts"][0]["seconds"], 2.5)
 
     def test_wrong_owner_order(self):
         """Overlapping polls on the same identity cannot be serialized after the fact."""
