@@ -7,7 +7,7 @@ import struct
 import unittest
 from unittest.mock import Mock
 
-from continuous import PIN, policies, proof_map, trace
+from repeated import PIN, policies, proof_map, proof_votes, quorum, schedule, trace
 
 
 class TraceTest(unittest.TestCase):
@@ -26,23 +26,24 @@ class TraceTest(unittest.TestCase):
         """Encode one complete native head observation."""
         return struct.pack("<QQQQ32s32s", 200, stamp, revision, owner, self.tip, final)
 
-    def parse(self, data, extended=True):
+    def parse(self, data):
         """Supply exact bytes in place of an already closed trace."""
         path = Mock()
         path.read_bytes.return_value = data
-        return trace(path, self.rows, self.node, extended)
+        return trace(path, self.rows, self.node)
 
     def test_epoch_three(self):
         """Keep greetings, policy revision, signing and optional samples distinct."""
         events = struct.pack("<QQQQQQ", 37, 40, 103, 0, 3, 385)
-        parsed = self.parse(self.sample(100, 38, PIN) + events + self.final)
+        parsed = self.parse(self.sample(100, 40, self.tip) + events + self.final)
         self.assertEqual(parsed, [(37, 40), (103, 0), (3, 385)])
         policies(parsed + [(103, 3), (103, 4)], self.rows, self.node, [3])
         # The old peer at pin one is no longer in the restored grid.
         for extra in ([], [(103, 3), (103, 4), (103, 1)]):
             with self.assertRaises(RuntimeError):
                 policies(parsed + extra, self.rows, self.node, [3])
-        self.assertEqual(self.parse(struct.pack("<QQQQ", 2, 1, 3, 385), False), [(102, 1), (3, 385)])
+        with self.assertRaises(RuntimeError):
+            self.parse(self.sample(100, 38, PIN) + events + self.final)
 
     def test_bad_trace(self):
         """Reject truncated, misattributed and regressing reads even with a valid suffix."""
@@ -71,8 +72,43 @@ class TraceTest(unittest.TestCase):
                                                          (255, 0, 14, PIN, self.tip)):
             key = b"RXGJ" + struct.pack("<Q", revision)
             item = bytes(84) + struct.pack("<QQ", 1, 1) + bytes(32) + target + bytes(32) + b"\x02"
-            rows[key] = item + bytes(37) + struct.pack("<QQ", election, number) + base
-        self.assertEqual(proof_map(rows), [(0, 14, PIN, self.tip), (1, 1, self.tip, PIN)])
+            rows[key] = item + bytes(37) + struct.pack("<QQ", election, number) + base + bytes(32)
+        self.assertEqual([item[:4] for item in proof_map(rows)], [(0, 14, PIN, self.tip), (1, 1, self.tip, PIN)])
+
+    def test_support(self):
+        """A child supports its ancestor. A sibling cannot enter this panel."""
+        history = {"base": dict(parent=None), "tip": dict(parent="base"), "other": dict(parent="base")}
+        votes = dict.fromkeys(range(5), "tip")
+        quorum(history, votes, "base", "tip")
+        # Four descendants and a vote for the parent cannot finalize the child.
+        votes[4] = "base"
+        with self.assertRaises(RuntimeError):
+            quorum(history, votes, "tip", "tip")
+        # A stray fork remains invalid even with enough other supporters.
+        votes[5] = "other"
+        with self.assertRaises(RuntimeError):
+            quorum(history, votes, "base", "tip")
+
+    def test_compact_proof(self):
+        """Count a signing position at most once in the compact evidence."""
+        prefix = bytes(181) + struct.pack("<H", 5)
+        rows = [struct.pack("<H", i) + bytes(128) for i in range(5)]
+        self.assertEqual(len(proof_votes(prefix + b"".join(rows))), 5)
+        with self.assertRaises(RuntimeError):
+            proof_votes(prefix + b"".join(rows[:4] + rows[:1]))
+
+    def test_rounds(self):
+        """A finalized ancestor may lack a direct decision, a round cannot be missing."""
+        slots = {i: bytes([i]) for i in [0, *range(11, 38)]}
+        proofs = [(0, i - 10, slots[0], slots[i], None) for i in range(11, 25)]
+        proofs += [(1, n, slots[24], slots[i], None) for n, i in enumerate((25, 30, 36, 37), 1)]
+        self.assertEqual(schedule(proofs, slots, False), [1, 5])
+        with self.assertRaises(RuntimeError):
+            schedule(proofs, slots, True)
+        with self.assertRaises(RuntimeError):
+            schedule(proofs[:-3] + proofs[-2:], slots, False)
+        with self.assertRaises(RuntimeError):
+            schedule(proofs[:-2] + [(1, 3, slots[24], slots[37], None)], slots, False)
 
 
 # Importing this module must not start a test run.
