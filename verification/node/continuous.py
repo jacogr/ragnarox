@@ -32,7 +32,7 @@ def publish(base, children):
     temporary.replace(base / "processes.json")
 
 
-def run(base, commands, epoch, restart):
+def run(base, commands, epoch, restart, deadline=186):
     """Leave author selection, votes and network delivery entirely to the nodes."""
     # The stack owns each started child even if a later launch or readiness check fails.
     try:
@@ -48,18 +48,18 @@ def run(base, commands, epoch, restart):
             # Begin during slot eleven and stop after slot twenty-five.
             else:
                 require(time.time() < epoch + 72, "late startup")
-                until(epoch + 186, children)
+                until(epoch + deadline, children)
     # Clear all published PIDs after stack cleanup on every exit path.
     finally:
         publish(base, [None] * 6)
 
 
-def launch(binary, base):
+def launch(binary, base, deadline=186):
     """Retain stopped archives and separate callback traces around a cold restart."""
     commands, epoch = prepare_live(binary, base)
     # Keep both process sessions under one observer lifetime.
     try:
-        run(base, commands, epoch, False)
+        run(base, commands, epoch, False, deadline)
         # Snapshot only after all six writers have closed.
         for index in range(6):
             (base / f"{index}.err").rename(base / f"{index}.first")

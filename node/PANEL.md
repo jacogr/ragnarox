@@ -517,3 +517,69 @@ for level in 0 3; do
   python3 -B verification/node/rejoin.py build/boundary-probe build/outage3
 done
 ```
+
+## Repeated Tiny epochs through slot 37
+
+Use the same prerequisites and the SDK environment described in
+[the MCP milestone guide](../verification/mcp/MILESTONE.md). Run each
+level separately on an idle host. Start the watcher before the owners.
+Use a fresh short path each time and stop the watcher manually if
+setup fails before the controller creates its shutdown marker.
+
+```sh
+python3 -B verification/node/test_repeated.py
+level=3 # Repeat with 0.
+tools/native-xllc build node/main.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous -Dnode_continuous_long --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+base="$PWD/build/repeat$level"
+sdk=build/mcp-env/bin/python
+observer=verification/mcp/milestone.py
+"$sdk" -B "$observer" watch "$base/ragnarox" "$base" "$base.jsonl" &
+watcher=$!
+python3 -Bu verification/node/repeated.py build/ragnarox "$base" --level "$level"
+wait "$watcher"
+"$sdk" -B "$observer" audit "$base" "$base.jsonl" --rotating --minimum 26
+```
+
+Slot 35 is the 25th block after genesis. The next two imports and the
+cold reopen exercise the sliding 24-ancestor window. Slot 36 keeps
+the active order. Both listeners must switch to epoch three
+after durable finality at 36 and no earlier than slot 37. On restart only
+the reordered grid remains, with three neighbors per owner. The controller stops at second 258 and
+reopens all six stores for eight seconds.
+
+The stopped check expects 27 consecutive blocks and the same journal
+targets on all six owners. Set zero covers rounds 1 through 14 from
+genesis. Set one starts from the slot-24 anchor and finalizes 25 in
+round one. Subsequent decisions may finalize multiple ancestors. A
+decision at 36 must precede the final decision at 37. Every round must
+have two completed local signatures on every owner. Each owner must
+retain at least five distinct supporting voters per phase and a compact
+proof with five or more supporting precommits. A vote supports its
+target and its ancestors. Each local precommit also needs a prevote
+quorum on that branch. These checks reconstruct signed support after
+shutdown. They cannot reconstruct packet order at signing time.
+
+Add `--one-per-slot` to the controller for the stricter timing diagnostic.
+It requires every local phase and every decision to target its own slot,
+set-one rounds 1 through 13, 324 distinct votes and activation at 37.
+To repeat the diagnostic
+on an existing stopped panel without relaunching the owners, run
+
+```sh
+PYTHONPATH=verification/node python3 -B -c 'from repeated import verify, Path; import sys; verify(Path(sys.argv[1]), sys.argv[2], True)' "$base" "$level"
+```
+
+The live count starts **after** the first common finalized MCP anchor.
+An anchor at 11 and common tip at 37 yield 26 descendants. Check gaps
+between complete reads separately from availability of heads. A heads
+reply can succeed even if its pinned ancestry page is stale.
+
+The longer image emits little-endian pairs of 64-bit words to stderr.
+Greeting tags are 100 plus the policy epoch, followed by the original
+peer identity. Signing and activation pairs retain their earlier format.
+Tag 200 starts a 96-byte record containing the tag, monotonic milliseconds,
+local catalog revision and original owner index followed by the 32-byte
+best and finalized hashes. This samples the first local head read at a
+changed revision. Reads can skip revisions. Times describe observations
+inside the owner and cannot establish packet arrival or commit time.
