@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Compare resident and bounded native snapshots on identical committed logs."""
 
 import argparse
 from collections import defaultdict
+from contextlib import contextmanager
 import ctypes as c
 from hashlib import blake2b
 import json
@@ -16,14 +17,14 @@ import resource
 import subprocess
 import sys
 import tempfile
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 
 from admission import BUILD, PROFILE, bridge, latency, load, opened, prepare, transaction
 
 
-def reader(out, level):
+def reader(out, level, build=bridge, source=Path(__file__).with_suffix(".xlls")):
     """Compile both readers and the common snapshot operation."""
-    lib = bridge(out, level, Path(__file__).with_suffix(".xlls"))
+    lib = build(out, level, source)
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_location_bytes.restype = lib.rx_pin_bytes.restype = size
     lib.rx_bounded.argtypes = [ptr, ptr, c.c_int, ptr, ptr, size, ptr, size, ptr, size]
@@ -54,36 +55,33 @@ def persist(source, root, level):
                     transaction(lib, run, load(source / family, i, record), False, False)
 
 
-def measure(lib, root, source, records, bounded, times):
-    """Time one verified open, then read the same shuffled history twice."""
-    identity = (root / "identity").read_bytes()
-    # The host must provide a complete StoreID before crossing the ABI.
+@contextmanager
+def pinned(lib, root, identity, log, count, width, capacity, bounded):
+    """Keep the exact admitted descriptor, index and backing bytes live through the last read."""
+    # The complete native StoreID must fit in the borrowed byte string.
     if len(identity) != 97:
         raise ValueError("invalid fixture identity")
-    log = (root / "db/log").stat().st_size
-    capacity = max(sum(sizes) + 2 * sizes[0] + 4096 for sizes, _ in records)
-    count = 5 * len(records)
     stride = lib.rx_location_bytes() if bounded else lib.rx_row_size()
     run = c.create_string_buffer(lib.rx_run_size())
     pin = c.create_string_buffer(lib.rx_pin_bytes() if bounded else 0)
     rows = c.create_string_buffer(count * stride)
-    keys = c.create_string_buffer(33 * count if bounded else 0)
+    keys = c.create_string_buffer(width * count if bounded else 0)
     scratch = c.create_string_buffer(capacity if bounded else log)
     parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     # The temporary parent descriptor is separate from all log handles.
     try:
-        start = perf_counter_ns()
+        start, tick = perf_counter_ns(), process_time_ns()
         # The bounded reader owns only locations, digests and key bytes after replay.
         if bounded:
             ok = lib.rx_bounded(run, pin, parent, identity, rows, count, keys, len(keys), scratch, len(scratch))
         # The resident session retains all committed log bytes through close.
         else:
             ok = lib.rx_open(run, True, False, parent, None, 0, identity, rows, count, scratch, log)
+        cpu = process_time_ns() - tick
         elapsed = perf_counter_ns() - start
         # A failed recovery cannot contribute an abbreviated sample.
         if not ok:
             raise ValueError("reopen failed")
-        times["open"].append(elapsed)
         # Include the exact allocated handles in both retention estimates.
         try:
             used = lib.rx_count(run, pin, bounded)
@@ -95,20 +93,8 @@ def measure(lib, root, source, records, bounded, times):
             if bounded:
                 c.memset(scratch, 0x55, len(scratch))
                 del scratch
-            order = list(range(len(records)))
-            random.Random(550).shuffle(order)
-            # Repeat identical requests to separate steady reads from first access.
-            for phase in ("first", "steady"):
-                total = 0
-                # Both passes include the genesis snapshot and every retained child.
-                for index in order:
-                    parts = load(source, index, records[index])
-                    sample = transaction(lib, run, parts, False, True)
-                    times[phase].append(sample)
-                    total += sample
-                # Combined cost is a per-family sum, excluding host preparation.
-                if phase == "first":
-                    times["open_and_first"].append(elapsed + total)
+            stats = dict(log=log, retained=retained, allocated=allocated, scratch=transient, operations=used)
+            yield run, pin, elapsed, cpu, stats
         # Close the active reader even after a mismatched snapshot.
         finally:
             closed = lib.rx_release_pin(pin) if bounded else lib.rx_close(run)
@@ -118,7 +104,31 @@ def measure(lib, root, source, records, bounded, times):
     # Release the parent independently of reader recovery.
     finally:
         os.close(parent)
-    return dict(log=log, retained=retained, allocated=allocated, scratch=transient, operations=used)
+
+
+def measure(lib, root, source, records, bounded, times):
+    """Time one verified open, then read the same shuffled history twice."""
+    identity = (root / "identity").read_bytes()
+    log = (root / "db/log").stat().st_size
+    capacity = max(sum(sizes) + 2 * sizes[0] + 4096 for sizes, _ in records)
+    count = 5 * len(records)
+    with pinned(lib, root, identity, log, count, 33, capacity, bounded) as (run, _, elapsed, _, stats):
+        times["open"].append(elapsed)
+        order = list(range(len(records)))
+        random.Random(550).shuffle(order)
+        # Repeat identical requests to separate steady reads from first access.
+        for phase in ("first", "steady"):
+            total = 0
+            # Both passes include the genesis snapshot and every retained child.
+            for index in order:
+                parts = load(source, index, records[index])
+                sample = transaction(lib, run, parts, False, True)
+                times[phase].append(sample)
+                total += sample
+            # Combined cost is a per-family sum, excluding host preparation.
+            if phase == "first":
+                times["open_and_first"].append(elapsed + total)
+    return stats
 
 
 def worker(source, root, level, arm):

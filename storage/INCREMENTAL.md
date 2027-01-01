@@ -150,3 +150,104 @@ immutable conflicts and SQLite sibling substitution. Separate workers die
 immediately before commit or after successful commit of a non-genesis
 successor. Both adapters must recover the exact acknowledged prefix.
 These process exits do not model a power loss during a filesystem barrier.
+
+## Recovery as forks grow
+
+[The growth probe](../verification/storage/growth.py) takes the same signed
+captures at stride 8 and publishes a single native log per scale. The Tiny
+families share one genesis. Fallback, fuzzy_light and storage_light also
+share their first transition. Deduplication compares the complete captured
+fields at each repeated header hash, including the original wire, encoded
+map, sealer, execution facts and header ancestry. Conflicts stop the run.
+The 1,000 Tiny transitions plus eight anchors therefore give **999 unique
+versions**. Full ticket and fallback have separate anchors and keep separate
+logs with both branches.
+
+The driver supplies the writer's exact 213-byte tip and accepted target
+manifest separately to four fresh readers in resident, bounded, bounded,
+resident order. All four must admit that tip and index every version. A
+reader starts at the same target across Tiny scales, seven changes past
+genesis. The first Full read is the first branch's slot 3. Each reader
+then visits every other version in the same shuffled order. All lookups
+start from a reset path. The independent capture, ordered map, Python trie
+root and complete wire checks follow each timed operation.
+
+The resident reader retains the log and journal row descriptors. The
+[bounded reader](bounded.xlls) retains a file descriptor, packed keys and
+locations with value digests. Both verify the entire transaction chain at
+open. Bounded replay hashes each value for later reads and rechecks it on
+fetch. The probe overwrites and releases its largest-transaction scratch
+before requesting any state. Both readers also need the same RXD1 path
+buffers and the accepted history from the caller.
+
+With the captures above, run these outside other timed panels.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/growth.py build/incremental-tiny
+python3 -B verification/storage/growth.py build/incremental-full --full
+```
+
+### Growth results on Darwin arm64
+
+With XLLC `0.0.261231.1152-b8990ce` at `-O3`, the 24 fresh readers
+completed all checks. Each range covers two runs per reader per log.
+These are local observations with no cold-cache guarantee.
+
+Tiny capacities in bytes include adapter handles in the retained columns.
+Resident retains the log and needs no separate replay scratch. The bounded
+index still grows by 96 bytes per version (32 for the key and 64 for the
+location). Its temporary space follows the largest mutation.
+
+| Transitions | Versions | Log | Resident retained | Bounded retained | Bounded temporary | Common path buffers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 | 79 | 1,687,184 | 1,690,176 | 8,320 | 159,811 | 10,679,147 |
+| 256 | 255 | 20,134,681 | 20,143,305 | 25,216 | 2,677,272 | 13,909,473 |
+| 800 | 799 | 67,583,954 | 67,609,986 | 77,440 | 3,628,818 | 14,363,546 |
+| 1,000 | 999 | 129,049,766 | 129,082,198 | 96,640 | 3,628,818 | 14,363,546 |
+
+At 999 versions the largest common allocation was the 65,536-cell table
+(10,485,760 bytes). Only 2,191 cells were used at peak. Path records took
+up to 3,837,778 bytes. Sizing the table from verified bounds could reduce
+the reconstruction footprint independently of the catalog.
+
+The following times are wall milliseconds at 999 versions. First read
+adds the initial lookup to open. The pass sums all lookups including the
+first, with 4,473 row reads per pass. Timings exclude compilation, host
+buffer setup and disposal, receipt comparison and external oracle checks.
+Peak RSS covers the whole worker including host and oracle in decimal MB.
+
+| Reader | Open | Initial lookup | First read | Lookup pass | Peak RSS (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Resident | 203.85–243.08 | 0.54–0.64 | 204.49–243.62 | 2,581–2,605 | 256–261 |
+| Bounded | 411.24–440.46 | 0.79–0.90 | 412.03–441.37 | 4,271–4,491 | 123–128 |
+
+Open accounted for over 99% of first read time in all four runs. A
+verified prefix could reduce that startup cost. It would leave the cost
+of fetching and checking each requested path to be measured separately.
+
+Each Full control had only five versions and 11 row reads per pass.
+Across the two logs resident retained about 2.42 MB. Bounded retained
+1,216 bytes and used about 2.29 MB temporarily. Both reserved about
+12.84 MB for paths. These controls check sibling recovery at Full sizes
+and cannot establish a Full growth trend.
+
+### Proposed catalog boundary
+
+A future catalog could bind a verified log prefix to a specific store
+identity, generation, end offset and tip digest. Retain the expected
+catalog commitment with the trusted owner. For each accepted header bind
+its hash, posterior root, signed wire digest, parent, checkpoint distance
+and immutable location. Build the first catalog only after full verification.
+A checkpoint must preserve its parent link even though state reconstruction
+can start there. A fork lookup must still check every root on its requested
+path and compare selected bytes with the independent accepted history.
+
+Validate the catalog against the trusted receipt before following offsets.
+Replay and verify only the suffix after that prefix. Refuse a stale tip,
+a mismatched store or a divergent suffix. Fall back to full verified replay
+when the catalog is unavailable and the trusted floor can still be met.
+Compare this design on the same histories with interrupted publication,
+damaged retained values, missing parents and substituted sibling paths.
+The current probe checks a writer receipt in the same experiment. It does
+not implement a durable trust anchor or authorize dropping old versions.
