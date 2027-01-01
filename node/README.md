@@ -172,11 +172,11 @@ python3 -B verification/node/validate.py
 ```
 
 For an exact descending [CE 128 request](https://github.com/zdave-parity/jam-np/blob/0657635db72a8260f3e429fdd87a83ca9461cfe3/simple.md#L238-L265),
-the node can return an audited sibling whose parent lies on the selected
-path at or above the finalized block. The request must allow at least
-one block. The node rechecks the revision, both heads and strict selection.
-The sibling must remain viable under the complete audit view, including
-the bans and equivocation checks. The reply starts at the requested hash
+the node can return a block on a branch that diverges from the selected
+path at or above finality. Every unfinalized block on that branch must
+be audited and viable under the ban and equivocation checks. Each page
+requires a positive maximum and a fresh check of the revision, both
+heads and strict selection. The reply starts at the requested hash
 and follows its parents within the ordinary page bounds.
 
 A pending child still requires a unique viable extension of the selected
