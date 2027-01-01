@@ -1,7 +1,7 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; JAMNP-S CE 128 may serve a pending child without granting it a vote.
+; JAMNP-S CE 128 can serve a signed block without selecting it for voting.
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-chain:history> { %Chain, @chain.target, @chain.ancestor, @chain.find }
@@ -33,12 +33,15 @@ define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads
 	%start = &try @chain.find(~chain, %q/start)
 	; The selected path is unchanged for every ascending or ordinary request.
 	&if @chain.ancestor(~chain, %start, %best) { &ret %best }
-	; A peer can ask only for a specific pending child, never a competing path.
+	; Only descending requests name the exact first block to return.
 	&if !%q/descending { &ret(none) }
 	; Genesis has no signed wire.
 	&if icmp eq i64 %start, 0 { &ret(none) }
-	; Only the next edge may be supplied.
-	&if icmp ne i64 ~chain/entries/data[%start]/parent, %best { &ret(none) }
+	; Limit the response to one edge off the selected path, above finality.
+	%parent = ~chain/entries/data[%start]/parent
+	&if !@chain.ancestor(~chain, %parent, %best) { &ret(none) }
+	; A sibling of the finalized block can never be finalized here.
+	&if !@chain.ancestor(~chain, ~chain/finalized, %parent) { &ret(none) }
 	~ranks: [65 x %ChainRank]
 	~ties: [65 x i64]
 	~bans: [128 x %Bytes]
@@ -48,9 +51,17 @@ define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads
 	~space/bans = @slice.from(&addr(~bans[0]), 128)
 	%strict = &try @chain.select(~chain, %audits, true, ~space)
 	%selected = &try @chain.latest(~chain, %strict)
-	; Require the current strict selection, with only the requested audit pending.
+	; Recompute strict selection against this revision before serving either case.
 	&if icmp ne i64 %selected, %best { &ret(none) }
-	; An audited child must go through ordinary selection.
+	; A sibling may supply a missing vote target without moving the selected tip.
+	&if icmp ne i64 %parent, %best {
+		; Zero capacity authorizes no off-path block.
+		&if icmp eq i32 %q/maximum, 0 { &ret(none) }
+		; Strict viability requires audits and excludes equivocations and banned accumulations.
+		&if !~ranks[%start]/viable { &ret(none) }
+		&ret %start
+	}
+	; An audited child of best must go through ordinary selection.
 	&if ~ranks[%start]/audited { &ret(none) }
 	; Separate scratch from the owner's selection. Never publish this result.
 	%open = &try @chain.select(~chain, %audits, false, ~space)

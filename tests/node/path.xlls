@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:slice> { %Bytes, @slice.from }
@@ -14,20 +14,10 @@
 &import <rx-network:blocks> { %BlockQuery, @blocks.path, @blocks.request, @blocks.reply }
 &import <rx-node:path> { @node.path }
 
-; Model an admitted Tiny history with pending reports on 3, 4 and 5.
-; Only 3 extends strict best 2 directly. Block 5 is on the other fork.
-&test "CE 128 pending child is a temporary descending endpoint only" {
-	~entries: [6 x %ChainEntry] = zeroinitializer
-	~chain: %Chain = zeroinitializer
-	~chain/config = @config.tiny()
-	~chain/count = 6
-	~chain/finalized = 1
-	~chain/entries = @slice.from(&addr(~entries[0]), 6)
-	~keys: [6 x %ValidatorKey] = zeroinitializer
-	~reports: [5 x [2 x %Candidate]] = zeroinitializer
-	~audits: [5 x %ChainAudit] = zeroinitializer
-	~records: [5 x [304 x i8]] = zeroinitializer
-	~wires: [6 x %Bytes] = zeroinitializer
+; Share caller-owned wires, linked entries and matching audit views across both endpoint tests.
+define private void @path.fixture(&ref [6 x %ChainEntry] ~entries, &ref [6 x %ValidatorKey] ~keys,
+		&ref [5 x [2 x %Candidate]] ~reports, &ref [5 x %ChainAudit] ~audits,
+		&ref [5 x [304 x i8]] ~records, &ref [6 x %Bytes] ~wires) {
 	~i: i64 = 0
 	; Form linked structural wires and one matching audit view per entry.
 	&while icmp ult i64 ~i, 5 {
@@ -52,6 +42,25 @@
 		~i = add i64 ~i, 1
 	}
 	~entries[3]/accumulated = @slice.from<&const i8>(&addr(~reports[2][1]/hash[0]), 32)
+	&ret
+}
+
+; Model an admitted Tiny history with pending reports on 3, 4 and 5.
+; Only 3 extends strict best 2 directly. Block 5 is on the other fork.
+&test "CE 128 pending child is a temporary descending endpoint only" {
+	~entries: [6 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 6
+	~chain/finalized = 1
+	~chain/entries = @slice.from(&addr(~entries[0]), 6)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~reports: [5 x [2 x %Candidate]] = zeroinitializer
+	~audits: [5 x %ChainAudit] = zeroinitializer
+	~records: [5 x [304 x i8]] = zeroinitializer
+	~wires: [6 x %Bytes] = zeroinitializer
+	@path.fixture(~entries, ~keys, ~reports, ~audits, ~records, ~wires)
+	~i: i64 = 0
 	%logs = @slice.from(&addr(~audits[0]), 5)
 	~heads: %Heads
 	~heads/best = &try(success) @chain.target(~chain, 2)
@@ -103,7 +112,7 @@
 	&try icmp eq i64 %best, 2
 	&try !~ranks[3]/audited
 	~body[32] = 1
-	; Unknown hash, non-direct descendant and sibling of best are unavailable.
+	; Unknown hashes, deeper descendants and pending siblings are unavailable.
 	~i = 4
 	&while icmp ule i64 ~i, 5 {
 		~up/start = ~entries[~i]/root
@@ -170,4 +179,100 @@
 	&try(success) @node.path(~chain, %logs, ~heads, 17, 2, %request)
 	~audits[2]/view/voted = 2
 	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %request)
+}
+
+; A direct CE 128 query needs no preceding ballot or change to the selected chain.
+&test "CE 128 serves an audited sibling only by exact descending hash above finality" {
+	~entries: [6 x %ChainEntry] = zeroinitializer
+	~chain: %Chain = zeroinitializer
+	~chain/config = @config.tiny()
+	~chain/count = 6
+	~chain/finalized = 1
+	~chain/entries = @slice.from(&addr(~entries[0]), 6)
+	~keys: [6 x %ValidatorKey] = zeroinitializer
+	~reports: [5 x [2 x %Candidate]] = zeroinitializer
+	~audits: [5 x %ChainAudit] = zeroinitializer
+	~records: [5 x [304 x i8]] = zeroinitializer
+	~wires: [6 x %Bytes] = zeroinitializer
+	@path.fixture(~entries, ~keys, ~reports, ~audits, ~records, ~wires)
+	; Complete the sibling audit while keeping the higher scoring tip at 2.
+	~reports[4][1]/present = false
+	~entries[2]/tickets = 1
+	%logs = @slice.from(&addr(~audits[0]), 5)
+	~heads: %Heads
+	~heads/best = &try(success) @chain.target(~chain, 2)
+	~heads/finalized = &try(success) @chain.target(~chain, 1)
+	~heads/revision = 17
+	~heads/eligible = true
+	~q: %BlockQuery
+	~q/start = ~entries[5]/root
+	~q/descending = true
+	~q/maximum = 2
+	~body: [37 x i8]
+	%ask = &try(success) @blocks.request(~q, @slice.from(&addr(~body[0]), 37))
+	~path: [2 x i64]
+	%space = @slice.from(&addr(~path[0]), 2)
+	~reply: [608 x i8]
+	%buf = @slice.from(&addr(~reply[0]), 608)
+	%archive = @slice.from(&addr(~wires[0]), 6)
+	; The selected tip alone never authorizes a sibling response.
+	&try(none) @blocks.reply(~chain, 2, ~q, %archive, %space, %buf)
+	%tip = &try(success) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	&try icmp eq i64 %tip, 5
+	%page = &try(success) @blocks.reply(~chain, %tip, ~q, %archive, %space, %buf)
+	&try icmp eq i64 %page/len, 608
+	&try icmp eq i8 %page/data[96], 5
+	&try icmp eq i8 %page/data[400], 1
+	; Bound the response at a complete block even when the remaining space is short.
+	%one = &try(success) @blocks.reply(~chain, %tip, ~q, %archive, %space, @slice.from(&addr(~reply[0]), 607))
+	&try icmp eq i64 %one/len, 304
+	&try(none) @blocks.reply(~chain, %tip, ~q, %archive, %space, @slice.from(&addr(~reply[0]), 303))
+	~wires[5] = ~wires[2]
+	&try(none) @blocks.reply(~chain, %tip, ~q, %archive, %space, %buf)
+	; Neither ascending requests nor zero maximum grant access to this endpoint.
+	~body[32] = 0
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	~body[32] = 1
+	~body[33] = 0
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	~body[33] = 1
+	; Recheck the live snapshot, complete evidence and strict choice for every request.
+	&try(none) @node.path(~chain, %logs, ~heads, 18, 2, %ask)
+	&try(none) @node.path(~chain, @slice.from(&addr(~audits[0]), 4), ~heads, 17, 2, %ask)
+	~entries[5]/tickets = 2
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	~entries[5]/tickets = 0
+	~entries[5]/equivocation = true
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	~entries[5]/equivocation = false
+	; Even a fully audited second edge off the selected path is out of scope.
+	~reports[2][1]/present = false
+	~reports[3][1]/present = false
+	~up = ~q
+	~up/start = ~entries[4]/root
+	~deep: [37 x i8]
+	%deeper = &try(success) @blocks.request(~up, @slice.from(&addr(~deep[0]), 37))
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %deeper)
+	~reports[2][1]/present = true
+	~reports[3][1]/present = true
+	; The same sibling becomes incompatible as soon as the other child finalizes.
+	~chain/finalized = 2
+	~heads/finalized = ~heads/best
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	~chain/finalized = 1
+	~heads/finalized = &try(success) @chain.target(~chain, 1)
+	; An audited sibling may still accumulate a banned report from another view.
+	~entries[5]/accumulated = ~entries[3]/accumulated
+	~votes: [2 x %Vote] = zeroinitializer
+	~votes[0]/core = 1
+	~votes[1]/core = 1
+	~votes[1]/validator = 1
+	~audits[2]/view/votes = @slice.from(&addr(~votes[0]), 2)
+	~audits[2]/view/voted = 1
+	&try(success) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	~audits[2]/view/voted = 2
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
+	; Conflict at the finalized anchor must fail before reading incomplete ranks.
+	~entries[1]/accumulated = ~entries[3]/accumulated
+	&try(none) @node.path(~chain, %logs, ~heads, 17, 2, %ask)
 }
