@@ -381,6 +381,7 @@ def reconcile(nodes, rows):
                 # A recovery page may report a later revision than the heads call.
                 if walks:
                     height, last[i] = validate_poll(nodes[i], ranks, sample, walks[i], last[i])
+                # A legacy snapshot must bind every page to the same heads revision.
                 else:
                     height = validate(nodes[i], ranks, sample, heights[i], last[i])
                     last[i] = sample["heads"]
@@ -506,9 +507,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # Live sampling uses only the native SDK endpoint and process metadata.
     if args.action == "watch":
-        # The original six-way pinned sampler remains the default.
+        # Independent tasks let healthy owners progress during a slow peer read.
         if args.independent:
             asyncio.run(watch_independent(args.binary, args.base, args.log, PIN, sample_owner, resources))
+        # Default to six-way pinned rounds for bounded outage observations.
         else:
             asyncio.run(watch(args.binary, args.base, args.log))
     # Run the archive checks only after the controller shuts down.
