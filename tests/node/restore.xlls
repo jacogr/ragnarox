@@ -1,0 +1,90 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Cold recovery is local to the stable replacement electorate.
+&cfg(define = "node_release_window") {
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	&import <rx-node:outbox> { %Outbox, %BallotRotation, @send.done }
+	&import <rx-node:backlog> { @backlog.round }
+	&import <rx-node:window> { @window.restart, @window.reclaim }
+	&import <rx-node:rotation> { @rotation.link, @rotation.pick, @rotation.sent, @rotation.result,
+		&DeliveryOffer::Head, &DeliveryOffer::Proof, &DeliveryOffer::Resident, &DeliveryOffer::History }
+
+	; Compare both phases at every logical position, including the first live demotion.
+	define private i1 @restore.order(i64 %round) {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		&try @window.restart(~box, 1, 0, %round)
+		&try icmp eq i64 ~box/queues[0]/lag/first, 0
+		&try @window.restart(~box, 1, 1, 1)
+		&try icmp eq i64 ~box/queues[0]/lag/first, 0
+		&try @window.restart(~box, 1, 1, %round)
+		&try icmp eq i64 ~box/queues[1]/lag/first, 0
+		~box/used = 1
+		%gap = &try(success) @window.reclaim(~box, 1, &(add i64 %round, 1), 1)
+		&try !%gap
+		%ok = &try(success) @window.reclaim(~box, 1, %round, 1)
+		&try %ok
+		~n: i64 = 1
+		; Retiring the previous round once leaves only strictly older cold work.
+		&while icmp ult i64 ~n, %round {
+			%expected = select i1 &(icmp eq i64 ~n, 1), i64 &(sub i64 %round, 1), i64 &(sub i64 ~n, 1)
+			~phase: i8 = 1
+			; The two positions share a round and have separate receipts.
+			&while icmp ule i8 ~phase, 2 {
+				&try icmp eq i64 &(@backlog.round(~box/queues[0]/lag)), %expected
+				&try icmp eq i8 ~box/queues[0]/lag/phase, ~phase
+				@send.done(~box/queues[0])
+				~phase = add i8 ~phase, 1
+			}
+			~n = add i64 ~n, 1
+		}
+		&try icmp eq i64 &(@backlog.round(~box/queues[0]/lag)), %round
+		@send.done(~box/queues[0])
+		&ret icmp eq i64 ~box/queues[0]/lag/first, 0
+	}
+
+	; The threshold for resident overflow has no bearing on cold recovery.
+	&test "Tiny cold recovery visits prior phases once across the window boundary" {
+		&try @restore.order(2)
+		&try @restore.order(17)
+		&try @restore.order(32)
+		&try @restore.order(33)
+	}
+
+	; A changed generation cannot release a pending historical head.
+	&test "Tiny cold retries preserve proof and resident service" {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		&try @window.restart(~box, 1, 1, 17)
+		~plan: %BallotRotation
+		@rotation.link(~box/queues[0], 7, false)
+		~t: i64 = 1
+		; Replace the first connection and reject the next two attempts.
+		&while icmp ule i64 ~t, 3 {
+			%now = mul i64 ~t, 100
+			%head = @rotation.pick(~box/queues[0], 1, %now, ~plan)
+			&try icmp eq i8 %head, &DeliveryOffer::Head
+			@rotation.sent(~box/queues[0], ~plan, %head, ~box/queues[0]/previous, ~t)
+			@rotation.link(~box/queues[0], 8, true)
+			@rotation.result(~box/queues[0], 8, ~t, &(icmp eq i64 ~t, 1), %now)
+			&try icmp eq i64 &(@backlog.round(~box/queues[0]/lag)), 16
+			&try icmp eq i8 ~box/queues[0]/lag/phase, 1
+			~t = add i64 ~t, 1
+		}
+		%proof = @rotation.pick(~box/queues[0], 1, 301, ~plan)
+		&try icmp eq i8 %proof, &DeliveryOffer::Proof
+		~box/queues[0]/proof = true
+		~box/queues[0]/sync = false
+		@rotation.sent(~box/queues[0], ~plan, %proof, 8, 4)
+		@rotation.result(~box/queues[0], 8, 4, true, 302)
+		%current = @rotation.pick(~box/queues[0], 1, 303, ~plan)
+		&try icmp eq i8 %current, &DeliveryOffer::Resident
+		@rotation.sent(~box/queues[0], ~plan, %current, 8, 5)
+		@rotation.result(~box/queues[0], 8, 5, true, 304)
+		%past = @rotation.pick(~box/queues[0], 1, 305, ~plan)
+		&try icmp eq i8 %past, &DeliveryOffer::History
+		&try icmp eq i64 &(@backlog.round(~plan/later)), 16
+		&try icmp eq i8 ~plan/later/phase, 2
+	}
+}

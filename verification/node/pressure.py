@@ -90,10 +90,13 @@ def replay(image, path, wire):
     v = v.reopen()
     require(image.rx_cold(v.obj, box), "cold interval")
     output = c.create_string_buffer(2318)
+    # The previous round has no local release in either phase.
+    for _ in range(2):
+        require(image.rx_replay(v.obj, box, output) == 0, "invented prior vote")
     n = image.rx_replay(v.obj, box, output)
     require(n == len(wire) and output.raw[:n] == wire, "different released bytes")
     # No local phase two and no local signatures in the skipped rounds.
-    for _ in range(65):
+    for _ in range(63):
         require(image.rx_replay(v.obj, box, output) == 0, "invented release")
     require(image.rx_replay(v.obj, box, output) == -2, "unexpected extra ballot")
     v.close()
@@ -108,8 +111,11 @@ def refuse(image, path, wire):
     saved = bytes(box)
     require(not image.rx_demote(v.obj, box, 5, 5) and bytes(box) == saved, "unsafe demotion")
     require(image.rx_cold(v.obj, box), "cold setup")
-    saved = bytes(box)
     output = c.create_string_buffer(bytes([17]) * 2318, 2318)
+    # Empty previous-round positions precede the damaged first round.
+    for _ in range(2):
+        require(image.rx_replay(v.obj, box, output) == 0, "invented prior vote")
+    saved = bytes(box)
     require(image.rx_replay(v.obj, box, output) == -1, "unsafe cold replay")
     require(bytes(box) == saved and output.raw == bytes([17]) * 2318, "mutated sender")
     v.close()
