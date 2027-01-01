@@ -1,0 +1,94 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <lib:slice> { @slice.from }
+&import <rx-live:live> { %Live }
+&import <rx-node:capacity> { %TinyBallot }
+&import <rx-node:outbox> { %Outbox, @send.done }
+&import <rx-node:window> { @window.restart }
+&import <rx-node:retransmit> { @retransmit.demote, @retransmit.ballot }
+&import <rx-finality:session> { %VoterSession, @session.open }
+
+; Keep the sender independent of the native connection across a simulated crash.
+define i64 @rx_box_size() {
+	&ret &sizeof(%Outbox)
+}
+
+; Use a real released prevote at the head of a full queue with one stalled peer.
+define i1 @rx_stall(&ref %Outbox ~box, ptr(&const i8) %wire, i64 %length) {
+	&try icmp ule i64 %length, &sizeof(%TinyBallot)
+	~box/used = 64
+	~box/length[0] = %length
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~box/outgoing[0][0]), ptr %wire, i64 %length, i1 false)
+	~i: i64 = 0
+	; Only pin zero still needs the oldest release.
+	&while icmp ult i64 ~i, 6 {
+		; Local pin five is excluded from delivery.
+		&if and i1 &(icmp ne i64 ~i, 0), &(icmp ne i64 ~i, 5) { ~box/queues[~i]/cursor = 64 }
+		~i = add i64 ~i, 1
+	}
+	~box/queues[0]/ticket = 99
+	~box/queues[0]/attempts = 1
+	~box/queues[0]/generation = 4
+	~box/queues[0]/previous = 4
+	&ret true
+}
+
+; Match the reopened chain to the original immutable signing context.
+define private ?%VoterSession @fixture.session(&ref %Live ~f) {
+	&ret &try @session.open(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~f/journal/session)
+}
+
+; A failed reconstruction must leave every byte of the pending sender unchanged.
+define i1 @rx_demote(&ref %Live ~f, &ref %Outbox ~box, i64 %voter, i64 %pin) {
+	&try icmp ult i64 %pin, 6
+	%session = &try(success) @fixture.session(~f)
+	%key = ~f/sets[0]/set/keys/data[%pin]/bytes
+	%ready = &try(success) @retransmit.demote(~box, %pin, ~f/chain, ~f/db, %session, %voter, %key,
+		~f/journal/session/ballots, ~f/sign)
+	&try %ready
+	&try icmp eq i64 ~box/used, 63
+	&try icmp eq i64 ~box/queues[0]/ticket, 99
+	&try icmp eq i64 ~box/queues[0]/generation, 4
+	&try icmp eq i64 ~box/queues[0]/lag/first, 1
+	&ret icmp eq i8 ~box/queues[0]/lag/phase, 1
+}
+
+; Discard all volatile state and reconstruct the historical interval from storage.
+define i1 @rx_cold(&ref %Live ~f, &ref %Outbox ~box) {
+	%session = &try(success) @fixture.session(~f)
+	call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+	&try @window.restart(~box, 5, %session/context/set/id, %session/round)
+	&try icmp eq i64 ~box/queues[0]/ticket, 0
+	&try icmp eq i64 ~box/queues[0]/generation, 0
+	&try icmp eq i64 ~box/queues[5]/lag/first, 0
+	&ret icmp eq i64 ~box/queues[0]/lag/first, 1
+}
+
+; Compare the exact historical bytes before advancing the cold scan.
+define i64 @rx_replay(&ref %Live ~f, &ref %Outbox ~box, ptr(i8) %dst) {
+	~session: %VoterSession
+	; A setup failure is distinct from rejected replay evidence.
+	&if %active = @fixture.session(~f) {
+		~session = %active
+	; No verified session can authorize an output.
+	} &else {
+		&ret -3
+	}
+	%key = ~f/sets[0]/set/keys/data[5]/bytes
+	%lag = ~box/queues[0]/lag
+	; A drained interval never re-enters the signer.
+	&if icmp eq i64 %lag/first, 0 { &ret -2 }
+	%cold = icmp ule i64 %lag/first, %lag/coldThrough
+	~buf: %TinyBallot
+	; A verified cold gap advances without returning a message.
+	&if %wire = @retransmit.ballot(~f/chain, ~f/db, ~session, 5, %key, %lag/first, %lag/phase, %cold,
+			~f/journal/session/ballots, ~f/sign, @slice.from(&addr(~buf[0]), &sizeof(%TinyBallot))) {
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr &addr(~buf[0]), i64 %wire/len, i1 false)
+		@send.done(~box/queues[0])
+		&ret %wire/len
+	}
+	&ret -1
+}

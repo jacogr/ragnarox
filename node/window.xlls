@@ -1,0 +1,108 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memmove.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <rx-node:capacity> { %TinyBallot }
+&import <rx-node:outbox> { %Outbox, %Sending }
+&import <rx-node:backlog> { @backlog.follows, @backlog.append }
+
+; The owner is a transport pin. Its unused cursor cannot block reclamation.
+define ?i64 @window.prefix(&const %Outbox ~box, i64 %owner) {
+	; Check all bounds before moving any wire or mutating a peer.
+	&if icmp uge i64 %owner, 6 { &ret(none) }
+	; Refuse a length outside the fixed allocation.
+	&if icmp ugt i64 ~box/used, &(udiv i64 &sizeof(~box/length), 8) { &ret(none) }
+	~prefix: i64 = add i64 ~box/used, 0
+	~i: i64 = 0
+	; Only the five remote pins have delivery work.
+	&while icmp ult i64 ~i, 6 {
+		; A ticket's cursor names the pending release until retirement.
+		&if icmp ne i64 ~i, %owner {
+			%cursor = ~box/queues[~i]/cursor
+			; Never map an invalid cursor into the retained suffix.
+			&if icmp ugt i64 %cursor, ~box/used { &ret(none) }
+			; Only a common prefix is free of live tickets.
+			&if icmp ult i64 %cursor, ~prefix { ~prefix = %cursor }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret ~prefix
+}
+
+; Shift the resident suffix only after every lane is known to have a successor.
+define private void @window.shift(&ref %Outbox ~box, i64 %count) {
+	%left = sub i64 ~box/used, %count
+	; Avoid forming one-past-end references when the queue drains completely.
+	&if icmp ne i64 %left, 0 {
+		%bytes = mul i64 %left, &sizeof(%TinyBallot)
+		call void @llvm.memmove.p0.p0.i64(ptr &addr(~box/outgoing[0][0]), ptr &addr(~box/outgoing[%count][0]), i64 %bytes, i1 false)
+		call void @llvm.memmove.p0.p0.i64(ptr &addr(~box/length[0]), ptr &addr(~box/length[%count]), i64 &(mul i64 %left, 8), i1 false)
+	}
+	~box/used = %left
+	&ret
+}
+
+; A zero prefix needs one verified durable release. A gap defers all mutation.
+define ?i1 @window.reclaim(&ref %Outbox ~box, i64 %owner, i64 %round, i8 %phase) {
+	%prefix = &try @window.prefix(~box, %owner)
+	; Empty queues cannot supply a release to demote.
+	&if icmp eq i64 ~box/used, 0 { &ret(none) }
+	%spill = icmp eq i64 %prefix, 0
+	~i: i64 = 0
+	; Require the current oldest address to extend every affected interval.
+	&if %spill {
+		; One incompatible lane blocks the whole shift.
+		&while icmp ult i64 ~i, 6 {
+			; A peer that has already retired this wire needs no historical work.
+			&if and i1 &(icmp ne i64 ~i, %owner), &(icmp eq i64 ~box/queues[~i]/cursor, 0) {
+				; Preserve every lane when a successor is sparse.
+				&if !@backlog.follows(~box/queues[~i]/lag, %round, %phase) { &ret false }
+			}
+			~i = add i64 ~i, 1
+		}
+	}
+	%drop = select i1 %spill, i64 1, i64 %prefix
+	~i = 0
+	; Move every remote cursor together without changing ticket or proof state.
+	&while icmp ult i64 ~i, 6 {
+		; The owner never receives a copy over the transport.
+		&if icmp ne i64 ~i, %owner {
+			; Keep the exact pending item at the head of this peer's durable range.
+			&if icmp eq i64 ~box/queues[~i]/cursor, 0 {
+				@backlog.append(~box/queues[~i]/lag, %round, %phase)
+			; This cursor identifies the same resident bytes at their new offset.
+			} &else {
+				~box/queues[~i]/cursor = sub i64 ~box/queues[~i]/cursor, %drop
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	@window.shift(~box, %drop)
+	&ret true
+}
+
+; A cold process has no receipt evidence. Offer earlier same-set phases from
+; authenticated storage, probing at most one address per lane per turn.
+define i1 @window.restart(&ref %Outbox ~box, i64 %owner, i64 %set, i64 %round) {
+	&try icmp ult i64 %owner, 6
+	&try icmp eq i64 ~box/used, 0
+	; The ordinary previous-set repair serves the first handoff separately.
+	&if icmp ne i64 %set, 1 { &ret true }
+	; Earlier rounds cannot have overflowed this profile's 64 resident slots.
+	&if icmp ule i64 %round, 32 { &ret true }
+	~i: i64 = 0
+	; The prior session's tickets and retry counters never cross generations.
+	&while icmp ult i64 ~i, 6 {
+		call void @llvm.memset.p0.i64(ptr &addr(~box/queues[~i]), i8 0, i64 &sizeof(%Sending), i1 false)
+		; The current round is reconstructed separately by vote.restore.
+		&if icmp ne i64 ~i, %owner {
+			~box/queues[~i]/lag/first = 1
+			~box/queues[~i]/lag/phase = 1
+			~box/queues[~i]/lag/last = sub i64 %round, 1
+			~box/queues[~i]/lag/endPhase = 2
+			~box/queues[~i]/lag/coldThrough = sub i64 %round, 1
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}

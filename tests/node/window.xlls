@@ -1,0 +1,98 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Test the same fixed queue with reclamation enabled.
+&cfg(define = "node_release_window") {
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	&import <rx-node:outbox> { %Outbox, @outbox.available, @send.done }
+	&import <rx-node:window> { @window.prefix, @window.reclaim }
+
+	; Give each item a recognizable payload and every remote an independent cursor.
+	define private void @fill(&ref %Outbox ~box) {
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		; Fill precisely the existing allocation.
+		&while @outbox.available(~box) {
+			%i = add i64 ~box/used, 0
+			~box/length[%i] = add i64 %i, 449
+			~box/outgoing[%i][448] = trunc i64 %i to i8
+			~box/used = add i64 %i, 1
+		}
+		~peer: i64 = 0
+		; Pin one is the local signer even after its position changes to zero.
+		&while icmp ult i64 ~peer, 6 {
+			; The local cursor is not a condition for reclaiming space.
+			&if icmp ne i64 ~peer, 1 { ~box/queues[~peer]/cursor = ~box/used }
+			~peer = add i64 ~peer, 1
+		}
+		&ret
+	}
+
+	; Reproduce the original preflight refusal, then reclaim only retired work.
+	&test "Tiny release 65 reuses retired slots without transferring a ticket" {
+		~box: %Outbox
+		@fill(~box)
+		&try icmp eq i64 ~box/used, 64
+		&try !@outbox.available(~box)
+		~box/queues[0]/cursor = 3
+		~box/queues[0]/ticket = 44
+		~box/queues[0]/generation = 7
+		%prefix = &try(success) @window.prefix(~box, 1)
+		&try icmp eq i64 %prefix, 3
+		%ok = &try(success) @window.reclaim(~box, 1, 0, 0)
+		&try %ok
+		&try @outbox.available(~box)
+		&try icmp eq i64 ~box/used, 61
+		&try icmp eq i64 ~box/queues[5]/cursor, 61
+		&try icmp eq i64 ~box/queues[0]/cursor, 0
+		&try icmp eq i64 ~box/queues[0]/ticket, 44
+		&try icmp eq i64 ~box/queues[0]/generation, 7
+		&try icmp eq i64 ~box/length[0], 452
+		&try icmp eq i8 ~box/outgoing[0][448], 3
+		&try icmp eq i8 ~box/outgoing[60][448], 63
+		@fill(~box)
+		%all = &try(success) @window.reclaim(~box, 1, 0, 0)
+		&try %all
+		&try icmp eq i64 ~box/used, 0
+	}
+
+	; A delayed ballot and an independent proof can occupy different lanes.
+	&test "Tiny demotion preserves ticket identity and defers a sparse successor" {
+		~box: %Outbox
+		@fill(~box)
+		~box/queues[2]/cursor = 0
+		~box/queues[2]/ticket = 99
+		~box/queues[2]/attempts = 2
+		~box/queues[2]/retry = 450
+		~box/queues[3]/cursor = 0
+		~box/queues[3]/proof = true
+		~box/queues[3]/ticket = 77
+		%one = &try(success) @window.reclaim(~box, 1, 8, 2)
+		&try %one
+		%two = &try(success) @window.reclaim(~box, 1, 9, 1)
+		&try %two
+		&try icmp eq i64 ~box/queues[2]/ticket, 99
+		&try icmp eq i64 ~box/queues[2]/attempts, 2
+		&try icmp eq i64 ~box/queues[2]/retry, 450
+		@send.done(~box/queues[3])
+		&try icmp eq i64 ~box/queues[3]/lag/first, 8
+		@send.done(~box/queues[2])
+		&try icmp eq i64 ~box/queues[2]/lag/first, 9
+		&try icmp eq i8 ~box/queues[2]/lag/phase, 1
+		%gap = &try(success) @window.reclaim(~box, 1, 12, 1)
+		&try !%gap
+		&try icmp eq i64 ~box/used, 62
+		&try icmp eq i8 ~box/outgoing[0][448], 2
+		&try icmp eq i64 ~box/queues[5]/cursor, 62
+		@send.done(~box/queues[2])
+		@send.done(~box/queues[3])
+		@send.done(~box/queues[3])
+		&try icmp eq i64 ~box/queues[2]/cursor, 0
+		%resume = &try(success) @window.reclaim(~box, 1, 12, 1)
+		&try %resume
+		&try icmp eq i64 ~box/queues[2]/lag/first, 12
+		~box/queues[5]/cursor = 62
+		&try(none) @window.reclaim(~box, 1, 12, 2)
+		&try icmp eq i64 ~box/used, 61
+		&try icmp eq i8 ~box/queues[2]/lag/endPhase, 1
+	}
+}
