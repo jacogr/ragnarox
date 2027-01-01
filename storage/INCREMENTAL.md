@@ -251,3 +251,61 @@ Compare this design on the same histories with interrupted publication,
 damaged retained values, missing parents and substituted sibling paths.
 The current probe checks a writer receipt in the same experiment. It does
 not implement a durable trust anchor or authorize dropping old versions.
+
+### Verified prefix prototype
+
+The [native probe](../verification/storage/prefix.xlls) operates on a
+private, stopped RXD1 store with one immutable insert per transaction.
+The caller holds the read descriptor and immutable output buffer through
+the last lookup. There is no node integration, concurrent publication,
+durable owner storage or recovery of an uncertain journal commit.
+
+The independent owner supplies the exact selected RXT1 tip and a receipt
+containing an earlier verified tip and the BLAKE2b-256 digest of its
+catalog. For the first build use the store's generation-zero tip and no
+catalog. Compare the observed tip with the selection before admission.
+The owner also supplies the accepted versions in publication order. This
+prototype requires the digest and size of each canonical RXD1 value in
+addition to the accepted target and parent. The fixture derives these from
+the source maps and wire before writing the log.
+
+RXV1 starts with four magic bytes and the complete 213-byte prefix tip.
+Each 177-byte row contains the 97-byte target, 32-byte parent hash, 32-byte
+value digest, eight-byte value size and eight-byte absolute value offset.
+Both integers are little endian. The owner manifest omits the offset.
+The tip binds the store identity, generation, end and predecessor chain.
+Only publish a new receipt after successful recovery and publication of
+the corresponding complete catalog.
+
+* **Present catalog.** Authenticate all bytes before parsing. Check the
+  prefix identity, exact floor, entries, contiguous locations and final
+  prefix header on disk. Replay each subsequent transaction from that
+  floor through the selected tip. Require the exact accepted insert,
+  predecessor and transaction digest. Ignore staging beyond the selection.
+* **Missing catalog.** Replay from generation zero and require an exact
+  match at the owner's floor and selection. A present but invalid file
+  fails admission. The owner must explicitly discard it before fallback.
+* **Selected read.** Fetch the value from the pinned descriptor and check
+  its digest before the ordinary RXD1 path checks. Damage in a skipped
+  prefix value can remain latent until lookup. A failed file read or value
+  digest fences the pin. Full replay still checks every transaction.
+
+The [fixture driver](../verification/storage/prefix.py) independently
+encodes RXT1, RXV1 and the expected owner receipts. It models interruption
+with a partial temporary file, a renamed catalog ahead of its receipt and
+a stale catalog after receipt advancement. These tests exercise observable
+file states without claiming power-loss durability. The synthetic fork
+checks every split including a fully cached log with zero replay scratch.
+The optional captures exercise a Tiny checkpoint and both Full stores.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/prefix.py --level 0
+python3 -B verification/storage/prefix.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```
+
+This is a correctness experiment. It still scans the accepted metadata,
+rebuilds the packed output and uses linear searches for keys and parents.
+Skipping prefix payloads does not bound total open work or establish a
+speedup.

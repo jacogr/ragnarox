@@ -1,0 +1,255 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. Borrow a private immutable log descriptor and accepted
+; history. One immutable RXD1 put per transaction, no replacement or pruning.
+&include "growth.xlls"
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:reader> { @reader.from, @reader.take, @reader.byte, @reader.le64, @reader.empty }
+&import <lib:writer> { @writer.from, @writer.le64 }
+&import <lib:endian> { @load.le64 }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <unistd.h> { @lseek }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes, @tip.initial, @tip.next, @tip.generation, @tip.end }
+&import <rx-storage:fileio> { @file.read }
+&import <rx-storage:backend> { %StoreFetch }
+
+%PrefixPin = &struct { fd: i32, rows: %Bytes, active: i1, fenced: i1 }
+
+; Use native layout only in memory. Catalog rows have no native pointers.
+define i64 @rx_prefix_size() {
+	&ret &sizeof(%PrefixPin)
+}
+
+; Compare the entire external commitment before parsing any saved offsets.
+define private i1 @prefix.matches(%Bytes %data, %Bytes %expected) {
+	~actual: %Identity
+	@blake2b.256(%data, ~actual)
+	&ret @str.equal(&(@slice.from<&const i8>(&addr(~actual[0]), 32)), %expected)
+}
+
+; Return the accepted row by exact signed hash, or none on a miss.
+define private ?%Bytes @prefix.find(%Bytes %rows, %Bytes %key) {
+	~r = @reader.from(%rows)
+	; Each complete row contains target, parent, value digest, size and offset.
+	&while !@reader.empty(~r) {
+		; Reject partial rows even though the encoder produces fixed strides.
+		&if %row = @reader.take(~r, 177) {
+			%hash = @slice.from<&const i8>(%row/data, 32)
+			; Never resolve by posterior root alone.
+			&if @str.equal(%hash, %key) { &ret %row }
+		; A malformed in-memory row is unusable.
+		} &else { &ret(none) }
+	}
+	&ret(none)
+}
+
+; The independent owner supplies the exact canonical RXD1 value commitment.
+define private i1 @prefix.mutation(%Bytes %payload, %Bytes %key, %Bytes %digest, i64 %size) {
+	~r = @reader.from(%payload)
+	%tag = &try(success) @reader.byte(~r)
+	&try icmp eq i8 %tag, 0
+	%n = &try(success) @reader.le64(~r)
+	&try icmp eq i64 %n, 32
+	%name = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%name, %key)
+	%length = &try(success) @reader.le64(~r)
+	&try icmp eq i64 %length, %size
+	%value = &try(success) @reader.take(~r, %size)
+	&try @reader.empty(~r)
+	&ret @prefix.matches(%value, %digest)
+}
+
+; Verify a suffix transaction against both the predecessor and the accepted row.
+define private i1 @prefix.step(i32 %fd, &const %StoreID ~id, &ref %Tip ~head,
+		%Slice(i8) %scratch, %Bytes %key, %Bytes %digest, i64 %size) {
+	~header: %Tip
+	&try @file.read(%fd, &(@slice.from<i8>(&addr(~header[0]), 213)))
+	%dst = &try(success) @slice.sub(%scratch, 0, &(add i64 %size, 49))
+	&try @file.read(%fd, %dst)
+	%payload = @slice.from<&const i8>(%dst/data, %dst/len)
+	~next: %Tip
+	&try @tip.next(~id, ~head, %payload, ~next)
+	&try @str.equal(&(@tip.bytes(~header)), &(@tip.bytes(~next)))
+	&try @prefix.mutation(%payload, %key, %digest, %size)
+	~head = ~next
+	&ret true
+}
+
+; The caller selects an exact tip and supplies an independent prefix floor.
+; Missing cache means full replay. A present cache must authenticate exactly.
+define private i1 @prefix.recover(i32 %fd, &const %StoreID ~id, &const %Tip ~floor,
+		&const %Tip ~tip, %Bytes %commitment, i1 %present, %Bytes %saved, %Bytes %history,
+		%Slice(i8) %scratch, %Slice(i8) %out, &ref %PrefixPin ~pin) {
+	%minimum = @tip.generation(~floor)
+	%total = @tip.generation(~tip)
+	%limit = @tip.end(~tip)
+	&try icmp ule i64 %minimum, %total
+	&try icmp ule i64 %limit, 9223372036854775807
+	&try icmp sge i64 &(@lseek(%fd, 0, 2)), %limit
+	~head: %Tip
+	&try @tip.initial(~id, ~head)
+	~skip: i64 = 0
+	~cache = @reader.from(%saved)
+	; Never treat damaged bytes as an absent publication.
+	&if %present {
+		&try @prefix.matches(%saved, %commitment)
+		%magic = &try(success) @reader.take(~cache, 4)
+		&try @str.equal(%magic, &s"RXV1")
+		%base = &try(success) @reader.take(~cache, 213)
+		&try @str.equal(%base, &(@tip.bytes(~floor)))
+		%identity = &try(success) @slice.sub(%base, 0, 101)
+		%initial = &try(success) @slice.sub(&(@tip.bytes(~head)), 0, 101)
+		&try @str.equal(%identity, %initial)
+		~head = ~floor
+		~skip = %minimum
+	}
+	&try icmp ule i64 &(@tip.end(~head)), %limit
+	&try icmp eq i64 &(@lseek(%fd, &(@tip.end(~head)), 0)), &(@tip.end(~head))
+	~w = @writer.from(%out)
+	&try @bytes.write.fixed(~w, 4, &s"RXV1")
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~tip)))
+	~r = @reader.from(%history)
+	~at: i64 = 0
+	~i: i64 = 0
+	; Compare every prefix entry to its accepted history without reading its payload.
+	&while true {
+		; Full replay must cross the exact floor, even when the cache is absent.
+		&if icmp eq i64 ~i, %minimum {
+			&try icmp eq i64 ~at, &(@tip.end(~floor))
+			&try @str.equal(&(@tip.bytes(~head)), &(@tip.bytes(~floor)))
+		}
+		; No caller can publish a partial index.
+		&if icmp eq i64 ~i, %total { &break }
+		%entry = &try(success) @reader.take(~r, 169)
+		%key = &try(success) @slice.sub(%entry, 0, 32)
+		%parent = &try(success) @slice.sub(%entry, 97, 32)
+		%digest = &try(success) @slice.sub(%entry, 129, 32)
+		%size = @load.le64(&addr(%entry/data[161]))
+		&try icmp ugt i64 %size, 0
+		&try icmp uge i64 &(sub i64 %limit, ~at), 262
+		%offset = add i64 ~at, 262
+		&try icmp ule i64 %size, &(sub i64 %limit, %offset)
+		%rows = @slice.from<&const i8>(&addr(%out/data[217]), &(sub i64 ~w/pos, 217))
+		; Retain the immutable insert rule across the replay boundary.
+		&if %duplicate = @prefix.find(%rows, %key) { &ret false }
+		%depth = %entry/data[96]
+		&try icmp ult i8 %depth, 8
+		; Only genesis lacks an earlier parent. Checkpoints retain their link.
+		&if icmp eq i64 ~i, 0 {
+			&try icmp eq i8 %depth, 0
+			&try @str.equal(%key, &(@slice.from<&const i8>(&addr(~id/genesis[0]), 32)))
+		; Delta distance follows the real parent across branch switches.
+		} &else {
+			%prior = &try(success) @prefix.find(%rows, %parent)
+			; The fixed stride resets only after distance seven.
+			%next = add i8 %prior/data[96], 1
+			&try icmp eq i8 %depth, &(and i8 %next, 7)
+		}
+		; Authenticate saved locations before using any of them for reads.
+		&if icmp ult i64 ~i, ~skip {
+			%old = &try(success) @reader.take(~cache, 169)
+			&try @str.equal(%old, %entry)
+			%where = &try(success) @reader.le64(~cache)
+			&try icmp eq i64 %where, %offset
+			; Confirm the saved boundary in this file, even for an empty suffix.
+			&if icmp eq i64 &(add i64 ~i, 1), ~skip {
+				~boundary: %Tip
+				&try icmp eq i64 &(@lseek(%fd, ~at, 0)), ~at
+				&try @file.read(%fd, &(@slice.from<i8>(&addr(~boundary[0]), 213)))
+				&try @str.equal(&(@tip.bytes(~boundary)), &(@tip.bytes(~floor)))
+				&try icmp eq i64 &(@lseek(%fd, &(@tip.end(~floor)), 0)), &(@tip.end(~floor))
+			}
+		; The first new transaction links to the owner's exact prefix header.
+		} &else {
+			&try @prefix.step(%fd, ~id, ~head, %scratch, %key, %digest, %size)
+		}
+		&try @bytes.write.fixed(~w, 169, %entry)
+		&try @writer.le64(~w, %offset)
+		~at = add i64 %offset, %size
+		~i = add i64 ~i, 1
+	}
+	&try @reader.empty(~cache)
+	&try @reader.empty(~r)
+	&try icmp eq i64 ~at, %limit
+	&try icmp eq i64 ~w/pos, %out/len
+	&try @str.equal(&(@tip.bytes(~head)), &(@tip.bytes(~tip)))
+	~pin/fd = %fd
+	~pin/rows = @slice.from<&const i8>(&addr(%out/data[217]), &(sub i64 ~w/pos, 217))
+	~pin/active = false
+	~pin/fenced = false
+	&ret true
+}
+
+; The owner pins the descriptor and output until the last selected read.
+define private i1 @prefix.begin(ptr %ctx, i1 %write) {
+	~p: ptr(%PrefixPin) = getelementptr %PrefixPin, ptr %ctx, i64 0
+	&try !%write
+	&try !~p[0]/fenced
+	&try !~p[0]/active
+	~p[0]/active = true
+	&ret true
+}
+
+; Fetch from the pinned file and verify the whole value before delta.get
+; checks the signed wire, parent link and reconstructed intermediate root.
+define private i1 @prefix.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%PrefixPin) = getelementptr %PrefixPin, ptr %ctx, i64 0
+	&try ~p[0]/active
+	&try !~p[0]/fenced
+	%row = &try(success) @prefix.find(~p[0]/rows, %key)
+	%digest = &try(success) @slice.sub(%row, 129, 32)
+	%size = @load.le64(&addr(%row/data[161]))
+	%offset = @load.le64(&addr(%row/data[169]))
+	%space = &try(success) @slice.sub(%dst, 0, %size)
+	~p[0]/fenced = true
+	&try icmp eq i64 &(@lseek(~p[0]/fd, %offset, 0)), %offset
+	&try @file.read(~p[0]/fd, %space)
+	%value = @slice.from<&const i8>(%space/data, %size)
+	&try @prefix.matches(%value, %digest)
+	~p[0]/fenced = false
+	~out/found = true
+	~out/value = %value
+	&ret true
+}
+
+; The catalog cannot publish journal mutations.
+define private i1 @prefix.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	&ret false
+}
+
+; Keep a failed advertised read fenced through the end of the session.
+define private i1 @prefix.end(ptr %ctx, i1 %ok) {
+	~p: ptr(%PrefixPin) = getelementptr %PrefixPin, ptr %ctx, i64 0
+	&try ~p[0]/active
+	~p[0]/active = false
+	&try !~p[0]/fenced
+	&ret %ok
+}
+
+; Host ABI. Require the store's observed tip to equal the owner's selection.
+; Only successful recovery returns the commitment for a prospective receipt.
+define i1 @rx_prefix(ptr(%Run) %run, ptr(%PrefixPin) %pin, i32 %fd,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %floor, ptr(&const %Tip) %selected,
+		ptr(&const %Tip) %observed, ptr(&const i8) %commitment, i1 %present,
+		ptr(&const i8) %saved, i64 %n, ptr(&const i8) %history, i64 %length,
+		ptr(i8) %scratch, i64 %capacity, ptr(i8) %out, i64 %size, ptr(%Identity) %digest) {
+	&try @str.equal(&(@tip.bytes(%observed[0])), &(@tip.bytes(%selected[0])))
+	%expected = @slice.from<&const i8>(%commitment, 32)
+	%cache = @slice.from<&const i8>(%saved, %n)
+	%entries = @slice.from<&const i8>(%history, %length)
+	%space = @slice.from<i8>(%scratch, %capacity)
+	%result = @slice.from<i8>(%out, %size)
+	&try @prefix.recover(%fd, %id[0], %floor[0], %selected[0], %expected, %present,
+		%cache, %entries, %space, %result, %pin[0])
+	@blake2b.256(@slice.from<&const i8>(%out, %size), %digest[0])
+	%run[0]/store/ctx = bitcast ptr %pin to ptr
+	%run[0]/store/begin = @prefix.begin
+	%run[0]/store/read = @prefix.read
+	%run[0]/store/write = @prefix.write
+	%run[0]/store/end = @prefix.end
+	&ret true
+}
