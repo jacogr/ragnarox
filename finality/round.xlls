@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; GRANDPA section 3.1 with the strict observed threshold and common
@@ -6,8 +6,11 @@
 &import <lib:slice> { %Slice, %Bytes, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <rx-chain:history> { %Chain, @chain.ancestor, @chain.find, @chain.target }
-&import <rx-finality:vote> { %SignedVote, @voter.threshold }
-&import <rx-finality:tally> { %PhaseSpace, %PhaseTally, @finality.tally }
+&import <rx-finality:vote> { %SignedVote, @voter.threshold, %BallotMessages }
+&import <rx-finality:tally> { %PhaseSpace, %PhaseTally, @finality.tally, @tally.stored }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:heads> { %Heads }
+&import <rx-storage:ballots> { %BallotSpace }
 &import <rx-finality:proof> { %ProofContext, %ProofSpace, @proof.allowed, @proof.catchup, @proof.commit }
 &import <rx-finality:support> { %PhaseSupport }
 
@@ -134,6 +137,26 @@ define ?%RoundEvidence @round.observe(&const %Chain ~chain, %ProofContext %conte
 	~out: %RoundEvidence = zeroinitializer
 	~out/votes = &try @finality.tally(~chain, %context/set, %round, 1, %votes, %space/votes)
 	~out/commits = &try @finality.tally(~chain, %context/set, %round, 2, %commits, %space/commits)
+	&ret &try @round.finish(~chain, %context, %votes, %commits, ~out)
+}
+
+; Warm replay alone can consume a newly authenticated stored round. The
+; combined operation owns the read, coverage check and both phase tallies.
+define ?%RoundEvidence @round.stored(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
+		i64 %round, %BallotMessages %packet, &ref %BallotSpace ~ballots, %VoterRoundSpace %space, i64 %budget) {
+	%t = &try @tally.stored(~chain, ~s, %heads, %context/set, %round, %packet,
+		~ballots, %space/votes, %space/commits, %budget)
+	; Recheck the authorized base after all store callbacks have returned.
+	&if !@round.active(~chain, %context) { &ret(none) }
+	~out: %RoundEvidence = zeroinitializer
+	~out/votes = %t/votes
+	~out/commits = %t/commits
+	&ret &try @round.finish(~chain, %context, %t/items/votes, %t/items/commits, ~out)
+}
+
+; Apply exactly the same scope, equivocation and support rules to both paths.
+define private ?%RoundEvidence @round.finish(&const %Chain ~chain, %ProofContext %context,
+		%Slice(%SignedVote) %votes, %Slice(%SignedVote) %commits, &ref %RoundEvidence ~out) {
 	; A scoped alternate posterior stays unresolved. It has only potential
 	; weight until a conflicting signed vote establishes equivocation.
 	; Both phases must stay within the authorized set interval.
@@ -161,7 +184,7 @@ define ?%RoundEvidence @round.observe(&const %Chain ~chain, %ProofContext %conte
 	&ret ~out
 }
 
-%RoundMessages = &struct { votes: %Slice(%SignedVote), commits: %Slice(%SignedVote) }
+%RoundMessages = &alias %BallotMessages
 
 ; The decoder fills the beginning of each supplied buffer. Append local
 ; descriptors without changing the retained input or the wire.

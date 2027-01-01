@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Verify each immutable link against the electorate at its predecessor.
@@ -10,11 +10,12 @@
 &import <rx-storage:progress> { %Progress, &ProgressKind::Start, &ProgressKind::Next, &ProgressKind::Catchup,
 	&ProgressKind::Commit, @progress.current, @progress.previous }
 &import <rx-storage:ballots> { @storage.ballots }
+&import <rx-finality:tally> { &BallotCopyLimit }
 &import <rx-finality:authority> { %Authority, @authority.context, @authority.digest }
 &import <rx-finality:proof> { %ProofContext, %ProofSpace }
 &import <rx-finality:session> { %SessionSpace }
 &import <rx-finality:admission> { @admission.decode, @admission.covered }
-&import <rx-finality:round> { @round.observe, @round.catchup }
+&import <rx-finality:round> { %RoundMessages, %RoundEvidence, @round.observe, @round.stored, @round.catchup }
 
 %ReplaySpace = &struct { session: %SessionSpace, proof: %ProofSpace, alternate: %Slice(i8) }
 
@@ -31,28 +32,45 @@ define private i1 @replay.identity(&const %Chain ~chain, %ProofContext %context,
 	&ret @str.equal(%item/active/authority, &(@slice.from<&const i8>(&addr(~id[0]), 32)))
 }
 
+; Preserve the original storage and tally sequence on restart and for
+; catch-up. Only ordinary warm links use the private one-read path.
+define private ?%RoundEvidence @replay.observe(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%ProofContext %context, i64 %round, %RoundMessages %packet, &ref %ReplaySpace ~space, i1 %warm) {
+	; The optional mirror never survives this call.
+	&if %warm {
+		&ret &try @round.stored(~chain, ~s, %heads, %context, %round, %packet,
+			~space/session/ballots, ~space/session/work, &BallotCopyLimit)
+	}
+	%local = &try @storage.ballots(~chain/config, ~s, %heads, %context/set, %round, ~space/session/ballots)
+	; Both packet lists must be covered by the same local transaction.
+	&if !@admission.covered(%local/votes, %packet/votes) { &ret(none) }
+	; Ordinary commits can have an empty prevote packet.
+	&if !@admission.covered(%local/commits, %packet/commits) { &ret(none) }
+	&ret &try @round.observe(~chain, %context, %round, %local/votes, %local/commits, ~space/session/work)
+}
+
 ; Reverify persisted compact evidence under the old set, including the
 ; handoff block itself. Additional local votes can reveal an unsafe union.
 define private i1 @replay.link(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
-		i64 %cursor, %Progress %item, i64 %target, &ref %ReplaySpace ~space) {
+		i64 %cursor, %Progress %item, i64 %target, &ref %ReplaySpace ~space, i1 %warm) {
 	&try @chain.ancestor(~chain, ~chain/finalized, %target)
 	; An ordinary step keeps both set and anchor.
 	&if icmp eq i8 %item/kind, &ProgressKind::Next {
 		&try icmp eq i64 ~chain/finalized, %target
 		&try icmp ne i64 %cursor, -1
 		&try icmp eq i64 %item/active/round, &(add i64 %cursor, 1)
-		%retained = &try(success) @storage.ballots(~chain/config, ~s, %heads, %context/set, %cursor, ~space/session/ballots)
-		%ordinary = &try(success) @round.observe(~chain, %context, %cursor, %retained/votes, %retained/commits, ~space/session/work)
+		%ordinary = &try(success) @replay.observe(~chain, ~s, %heads, %context, %cursor, zeroinitializer, ~space, %warm)
 		&try !%ordinary/view/unsafe
 		&ret %ordinary/view/completable
 	}
 	%jump = icmp eq i8 %item/kind, &ProgressKind::Catchup
 	%proof = &try(success) @admission.decode(~chain, %context, %item/wire, %jump, ~space/proof)
 	&try icmp eq i64 %proof/target, %target
-	%local = &try(success) @storage.ballots(~chain/config, ~s, %heads, %context/set, %proof/round, ~space/session/ballots)
-	&try @admission.covered(%local/votes, %proof/prevotes)
-	&try @admission.covered(%local/commits, %proof/precommits)
-	%combined = &try(success) @round.observe(~chain, %context, %proof/round, %local/votes, %local/commits, ~space/session/work)
+	~packet: %RoundMessages
+	~packet/votes = %proof/prevotes
+	~packet/commits = %proof/precommits
+	%combined = &try(success) @replay.observe(~chain, ~s, %heads, %context, %proof/round,
+		~packet, ~space, &(and i1 %warm, &(xor i1 %jump, true)))
 	&try !%combined/view/unsafe
 	~next = %cursor
 	; Completion is determined by the evidence that justified the jump.
@@ -79,6 +97,19 @@ define private i1 @replay.link(&const %Chain ~chain, &const %Store ~s, %Heads %h
 ; maps and a current heads snapshot. Alternate two nonoverlapping rows.
 define i1 @finality.replay(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
 		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space) {
+	&ret @replay.walk(~chain, ~s, %heads, %history, %changes, ~space, false)
+}
+
+; Serialized warm operations may reuse only exact ballot checks within a
+; single link. Never use this entry point for startup or activation.
+define i1 @finality.warm(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space) {
+	&ret @replay.walk(~chain, ~s, %heads, %history, %changes, ~space, true)
+}
+
+; Both modes reconstruct the full journal with independent authority checks.
+define private i1 @replay.walk(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
+		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space, i1 %warm) {
 	~view = ~chain
 	~context = &try(success) @authority.context(~view, %history, %changes)
 	~item = &try(success) @progress.current(~chain/config, ~s, %heads, ~space/session/progress)
@@ -92,7 +123,7 @@ define i1 @finality.replay(&const %Chain ~chain, &const %Store ~s, %Heads %heads
 		~view/finalized = &try(success) @chain.find(~view, %previous/hash)
 		~context = &try(success) @authority.context(~view, %history, %changes)
 		&try @replay.identity(~view, ~context, %previous, ~space/session/scratch)
-		&try @replay.link(~view, ~s, %heads, ~context, %previous/active/round, ~item, %target, ~space)
+		&try @replay.link(~view, ~s, %heads, ~context, %previous/active/round, ~item, %target, ~space, %warm)
 		~item = %previous
 		%swap = ~used
 		~used = ~free

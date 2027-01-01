@@ -37,6 +37,52 @@ walk blocks these actions without rolling back the anchor. Continue
 retaining authenticated evidence and inspecting the selector while halted.
 This conservative check costs a full journal walk per decision.
 
+## Exact ballot verification during warm replay
+
+Use `@finality.replay` for every restart. It independently verifies each
+retained signature during decode and tally. After activation,
+`@finality.warm` walks the same journal and checks every authority prefix,
+proof, link and round. It may reuse a signature check only between the
+local ballot read and its immediate tally for a Tiny Commit or Next.
+Catch-up, external inputs and the public `@finality.tally` keep independent
+verification. Reopening or visiting the same round again starts fresh.
+
+Direct calls to `@voting.snapshot`, `@decision.next`, `@decision.attempt`
+and `@vote.build` use the warm historical walk. This includes
+`@decision.apply` and delayed and incoming catch-up operations that
+delegate to `@decision.attempt`. Only ordinary historical Commit and
+Next links are eligible. The current packet, its combined observation,
+historical Catchup links and the catch-up union all retain independent
+verification. The two unsuccessful draft paths in `@vote.decide` also
+use the warm walk. Restore, repair and finalized segment reads keep
+`@finality.replay`.
+
+For a six-position Tiny electorate, `@tally.stored` owns a private arena
+for one read and both phases. Each successful decode copies its original
+RXGV1 bytes and all six ordered keys before another store callback.
+Only successful transaction completion publishes the complete copy to
+the private tally. A failed read or finish still refuses the operation.
+No caller-supplied copy can authorize a vote.
+
+Rebuild the canonical message once under the current configuration and
+enabled key. Check every ordered key, message length and byte, and the
+signature against that row's copy. The message binds genesis, set,
+round, phase, voter, signed header and posterior root. A mismatch retires
+the copy and verifies the rebuilt message normally. All target, duplicate,
+equivocation, scope and support checks still run. The caller must keep
+chain and authority data immutable and provide disjoint buffers as above.
+Overlap between message scratch and ballot bytes disables reuse. This
+does not make destructive aliasing valid.
+
+The optional arena holds at most 24 records of 2 length bytes, 192 key
+bytes and 2,318 wire bytes each. The 60,288-byte payload plus the
+24-byte arena header on 64-bit targets is allocated off stack and
+released on every exit. The two phases consume the same allocation.
+There is no per-history or per-validator stack array for this copy.
+Full and unknown profiles allocate no copy. Zero capacity, failed
+allocation, a short copy or an oversized wire uses full verification
+for the whole batch. A partial copy cannot supply even the first hit.
+
 ## Deliver, evaluate and apply
 
 1. Deliver signed RXGV1 prevotes and precommits using `@admission.vote`.
@@ -105,6 +151,12 @@ in different orders with duplicates, build identical proofs and reopen
 on the same handoff. Other cases cover delayed commits, early proofs,
 catch-up after timeout, local-only conflicting evidence, reopened halts
 and signing with overlapping identities after a key reorder.
+
+The status fixture compares independent, warm and independent replay
+on reused scratch. Run `python3 -B verification/storage/transactions.py`
+for the paired ballot fixture. It checks read and finish mutations,
+failed finish, conflicting pairs, disabled and reordered keys, overlapping
+and short message scratch, and zero, partial and exact copy capacity.
 
 ## Consuming finalized imports
 

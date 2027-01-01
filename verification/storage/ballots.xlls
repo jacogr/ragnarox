@@ -1,32 +1,122 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; The Python driver opens a fresh session per delivery and per round read.
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:keys> { %Ed25519Key }
-&import <rx-storage:backend> { %Store }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.read, @store.finish }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
-&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
-&import <rx-storage:ballots> { %BallotSpace, %BallotHash, @storage.ballot, @storage.ballots }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads }
+&import <rx-storage:ballots> { %BallotSpace, %BallotHash, @storage.ballot, @storage.ballots, @storage.ballots.copy }
 &import <rx-finality:vote> { %Electorate, %SignedVote, @finality.encode }
 
 &import <rx-storage:recovery> { %HistorySpace, @storage.history }
-&import <rx-chain:history> { %ChainEntry, @chain.start }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.start }
 &import <rx-finality:proof> { %ProofContext }
 &import <rx-finality:support> { %VoteWeight }
-&import <rx-finality:tally> { %VotePair }
-&import <rx-finality:round> { %RoundMessages, %VoterRoundSpace, @round.observe }
+&import <rx-finality:tally> { %VotePair, &BallotCopyLimit }
+&import <rx-finality:round> { %RoundMessages, %VoterRoundSpace, @round.observe, @round.stored }
+
+; Wrap real reads so post-verification mutation cannot be mistaken for bad input.
+%BallotFault = &struct {
+	db: %Store, fault: i64, data: ptr(i8), keys: ptr(%Ed25519Key), seen: i1, finished: i1
+}
+
+; Delegate the actual snapshot boundary.
+define private i1 @fault.begin(ptr %ctx, i1 %write) {
+	~f: ptr(%BallotFault) = getelementptr %BallotFault, ptr %ctx, i64 0
+	&try !%write
+	&ret @store.begin(~f[0]/db, false)
+}
+
+; Disturb the first signature only after its successful decode.
+define private i1 @fault.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~row) {
+	~f: ptr(%BallotFault) = getelementptr %BallotFault, ptr %ctx, i64 0
+	; A subsequent read can change a previously returned value.
+	&if and i1 ~f[0]/seen, &(icmp eq i64 ~f[0]/fault, 1) {
+		~f[0]/data[448] = xor i8 ~f[0]/data[448], 1
+		~f[0]/fault = 0
+	}
+	~row = &try(success) @store.read(~f[0]/db, %key, %dst)
+	; Only retained signed ballots have this key length in this fixture.
+	&if and i1 ~row/found, &(icmp eq i64 %key/len, 20) { ~f[0]/seen = true }
+	&ret true
+}
+
+; Commit the read transaction before injecting each late fault.
+define private i1 @fault.end(ptr %ctx, i1 %ok) {
+	~f: ptr(%BallotFault) = getelementptr %BallotFault, ptr %ctx, i64 0
+	&try @store.finish(~f[0]/db, %ok)
+	&try ~f[0]/seen
+	~f[0]/finished = true
+	; Substitute another signature after the last read.
+	&if icmp eq i64 ~f[0]/fault, 2 { ~f[0]/data[448] = xor i8 ~f[0]/data[448], 1 }
+	; Substitute a posterior root without changing its header hash.
+	&if icmp eq i64 ~f[0]/fault, 3 { ~f[0]/data[353] = xor i8 ~f[0]/data[353], 1 }
+	; Change the signing position by swapping two enabled keys.
+	&if icmp eq i64 ~f[0]/fault, 4 {
+		%first = ~f[0]/keys[0]
+		~f[0]/keys[0] = ~f[0]/keys[1]
+		~f[0]/keys[1] = %first
+	}
+	; Disable the final voter through an earlier duplicate.
+	&if icmp eq i64 ~f[0]/fault, 5 { ~f[0]/keys[5] = ~f[0]/keys[0] }
+	&ret icmp ne i64 ~f[0]/fault, 6
+}
+
+; Repeat each condition once without optional space and once with a full copy.
+define private i1 @paired(&const %Store ~db, &const %Chain ~chain, %Heads %heads, %ProofContext %context,
+		&ref %BallotSpace ~ballots, %VoterRoundSpace %work, i64 %fault, i64 %budget) {
+	~keys: [6 x %Ed25519Key]
+	~i: i64 = 0
+	; Preserve the original caller's ordered key descriptors across trials.
+	&while icmp ult i64 ~i, 6 {
+		~keys[~i] = %context/set/keys/data[~i]
+		~i = add i64 ~i, 1
+	}
+	~input = %context
+	~input/set/keys = @slice.from<&const %Ed25519Key>(&addr(~keys[0]), 6)
+	~f: %BallotFault = zeroinitializer
+	~f/db = ~db
+	~f/fault = %fault
+	~f/keys = &addr(~keys[0])
+	~f/data = ~ballots/bytes/data
+	~wrapped: %Store = zeroinitializer
+	~wrapped/ctx = bitcast ptr &addr(~f) to ptr
+	~wrapped/begin = @fault.begin
+	~wrapped/read = @fault.read
+	~wrapped/end = @fault.end
+	~w = %work
+	; Overlap the first signature so writing the preimage invalidates it.
+	&if icmp eq i64 %fault, 7 { ~w/votes/scratch = @slice.from(&addr(~ballots/bytes/data[64]), 385) }
+	; A hit cannot authorize a one-byte-short message builder.
+	&if icmp eq i64 %fault, 8 { ~w/votes/scratch/len = 384 }
+	%valid = icmp eq i64 %fault, 0
+	; Each successful replay must retain both distinct conflicts and halt.
+	&if %e = @round.stored(~chain, ~wrapped, %heads, ~input, 9, zeroinitializer, ~ballots, ~w, %budget) {
+		&try %valid
+		&try icmp eq i64 %e/offenders, 2
+		&try icmp eq i64 %e/votes/voters/data[0]/second, 1
+		&try icmp eq i64 %e/commits/voters/data[5]/second, 1
+		&try icmp eq i64 %e/view/candidate, -1
+		&try %e/view/unsafe
+	; A refusal must happen after successful row recovery.
+	} &else {
+		&try !%valid
+	}
+	&ret ~f/finished
+}
 
 ; Reconstruct the round against the actual stored anchor. Each of the two
 ; voters signed conflicting posterior roots in a different phase.
-define private i1 @halt(&const %Store ~db, i64 %revision, %Electorate %set, %RoundMessages %messages) {
+define private i1 @halt(&const %Store ~db, %Heads %heads, %Electorate %set, %RoundMessages %messages, &ref %BallotSpace ~ballots) {
 	~link: [400 x i8]
 	~history: %HistorySpace
 	~history/link = @slice.from(&addr(~link[0]), 400)
 	%cfg = @config.tiny()
-	%first = &try(success) @storage.history(%cfg, ~db, %revision, 0, ~history)
+	%first = &try(success) @storage.history(%cfg, ~db, %heads/revision, 0, ~history)
 	~entry: %ChainEntry
 	~chain = &try(success) @chain.start(%cfg, %first/target/header, %first/target/root, @slice.from(&addr(~entry), 1))
 	~change: i1 = false
@@ -46,7 +136,23 @@ define private i1 @halt(&const %Store ~db, i64 %revision, %Electorate %set, %Rou
 	%e = &try(success) @round.observe(~chain, ~context, 9, %messages/votes, %messages/commits, ~work)
 	&try icmp eq i64 %e/offenders, 2
 	&try icmp eq i64 %e/view/candidate, -1
-	&ret %e/view/unsafe
+	&try %e/view/unsafe
+	~fault: i64 = 0
+	; Compare independent verification with the exact-copy path on fresh reads.
+	&while icmp ule i64 ~fault, 8 {
+		&try @paired(~db, ~chain, %heads, ~context, ~ballots, ~work, ~fault, 0)
+		&try @paired(~db, ~chain, %heads, ~context, ~ballots, ~work, ~fault, &BallotCopyLimit)
+		~fault = add i64 ~fault, 1
+	}
+	; Four 449-byte statements need 4 * (2 + 192 + 449) bytes.
+	~buffer: [2572 x i8]
+	~saved: %Bytes
+	&try(success) @storage.ballots.copy(%cfg, ~db, %heads, %set, 9, ~ballots, @slice.from(&addr(~buffer[0]), 2571), ~saved)
+	&try icmp eq i64 ~saved/len, 0
+	&try @paired(~db, ~chain, %heads, ~context, ~ballots, ~work, 0, 2571)
+	&try(success) @storage.ballots.copy(%cfg, ~db, %heads, %set, 9, ~ballots, @slice.from(&addr(~buffer[0]), 2572), ~saved)
+	&try icmp eq i64 ~saved/len, 2572
+	&ret @paired(~db, ~chain, %heads, ~context, ~ballots, ~work, 0, 2572)
 }
 
 ; Return the starting revision on success. A zero result is a refusal.
@@ -120,7 +226,7 @@ define private ?i64 @exercise(&const %Store ~db, i64 %round, i64 %votes, i64 %co
 	; The split pairs in round nine must still halt adoption after reopening.
 	&if and i1 &(icmp eq i64 %round, 9), &(icmp ne i64 %votes, 0) {
 		; An inconclusive reconstruction must fail the fixture.
-		&if !@halt(~db, ~h/revision, ~set, %result) { &ret -1 }
+		&if !@halt(~db, ~h, ~set, %result, ~space) { &ret -1 }
 	}
 	&ret ~h/revision
 }
