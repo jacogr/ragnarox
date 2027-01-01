@@ -3,11 +3,16 @@
 
 """Synthetic transcript checks for the opt-in six-owner observer."""
 
+from contextlib import asynccontextmanager
 import copy
 import unittest
 from unittest.mock import patch
 
-from milestone import PIN, block, capture, reconcile, remember_catalog
+from anyio import BrokenResourceError, EndOfStream
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED, ErrorData
+
+from milestone import PIN, block, capture, reconcile, remember_catalog, sample_owner
 
 
 def fixture(count):
@@ -45,6 +50,48 @@ def example():
 
 class Milestone(unittest.IsolatedAsyncioTestCase):
     """Exercise ancestry and restart accounting without live processes."""
+    async def test_startup_disconnect(self):
+        """Retry a nested writer failure without dropping the prior checkpoint."""
+        attempts = 0
+
+        @asynccontextmanager
+        async def connect(binary, directory):
+            """Model a connection closing during initialization and then returning."""
+            nonlocal attempts
+            attempts += 1
+            # A single startup race can fail both SDK tasks.
+            if attempts == 1:
+                closed = McpError(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
+                raise ExceptionGroup("SDK", [closed, ExceptionGroup("stdio", [
+                    BrokenResourceError(), ConnectionResetError(), EndOfStream()])])
+            yield None
+
+        _, rows = example()
+        heads = rows[1]["samples"][0]["heads"]
+        with patch("milestone.connect", connect), patch("milestone.request", return_value=heads) as query:
+            prior = heads["finalized"]
+            failed = await sample_owner(None, None, 7, prior)
+            self.assertEqual(failed, dict(pid=7, gap="disconnected", pages=[]))
+            recovered = await sample_owner(None, None, 8, prior)
+            self.assertEqual(recovered, dict(pid=8, heads=heads, pages=[]))
+            query.assert_awaited_once_with(None, "heads")
+
+    async def test_mixed_errors(self):
+        """Keep unrelated SDK, validation and filesystem failures visible."""
+        # Neither an adjacent stream failure nor a similar error message is sufficient.
+        for error in (ValueError("bad reply"), PermissionError(), FileNotFoundError(),
+                      McpError(ErrorData(code=-32603, message="Connection closed"))):
+            @asynccontextmanager
+            async def connect(binary, directory):
+                """Raise a mixed group while leaving the session body."""
+                yield None
+                raise ExceptionGroup("stdio", [BrokenResourceError(), ExceptionGroup("inner", [error])])
+
+            with patch("milestone.connect", connect), patch("milestone.capture"):
+                with self.assertRaises(ExceptionGroup) as caught:
+                    await sample_owner(None, None, 7, None)
+                self.assertIs(caught.exception.exceptions[1].exceptions[0], error)
+
     async def test_thousand(self):
         """Cross the old 256-block limit and reject a hole at the second page."""
         node, keys = fixture(1000)

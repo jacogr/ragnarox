@@ -13,7 +13,9 @@ import subprocess
 import sys
 import time
 
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED
 
 from client import connect
 
@@ -69,6 +71,17 @@ async def capture(client, sample, previous):
         key = blocks[-1]["parent"]
 
 
+def disconnected(error):
+    """Recognize only closed SDK transports, including concurrent reader and writer errors."""
+    # A protocol failure alongside a broken pipe must still abort the run.
+    if isinstance(error, ExceptionGroup):
+        return all(disconnected(child) for child in error.exceptions)
+    # The SDK generates this reply for outstanding requests when the stream closes.
+    if isinstance(error, McpError):
+        return error.error.code == CONNECTION_CLOSED and str(error) == "Connection closed"
+    return isinstance(error, (BrokenResourceError, ClosedResourceError, EndOfStream, EOFError, ConnectionError))
+
+
 async def sample_owner(binary, directory, pid, previous):
     """Bound one owner session and retain evidence obtained before a disconnect."""
     sample = dict(pid=pid, pages=[])
@@ -89,10 +102,10 @@ async def sample_owner(binary, directory, pid, previous):
         if isinstance(error, Gap):
             sample["gap"] = str(error)
         # A process may exit during SDK initialization.
-        elif isinstance(error, McpError) and str(error) == "Connection closed":
+        elif disconnected(error):
             sample["gap"] = "disconnected"
-        # Bounded timeouts and a closed pipe also leave an incomplete sample.
-        elif isinstance(error, (OSError, EOFError)):
+        # The per-owner budget can expire even if the transport stays open.
+        elif isinstance(error, TimeoutError):
             sample["gap"] = type(error).__name__
         # Protocol violations and unexpected exceptions must abort capture.
         else:
