@@ -85,9 +85,8 @@ def persist(lib, source, root, refs, full):
     return json.dumps([identity.hex(), tip.hex(), refs, targets])
 
 
-def worker(source, root, level, arm):
-    """Isolate reader RSS from publication and verify every shuffled lookup."""
-    identity, tip, refs, targets = json.load(sys.stdin)
+def manifest_versions(refs, targets):
+    """Validate the shared path manifest before either reader borrows buffers."""
     versions = [Version(bytes.fromhex(t), p, n, rows, edits) for t, p, n, rows, edits in targets]
     require(len(refs) == len(versions) and len(versions) >= 5, "incomplete manifest")
     # Validate all native sizes and path indices before borrowing host buffers.
@@ -95,39 +94,53 @@ def worker(source, root, level, arm):
         require(len(v.target) == 97 and 1 <= len(v.path) <= 8 and v.path[-1] == i, "target layout")
         require(v.target[-1] == len(v.path) - 1 and all(0 <= j <= i for j in v.path), "path layout")
         require(v.size > 0 and min(v.count, v.edits) >= 0, "negative capacity")
+    return versions
+
+
+def read_pass(source, refs, path, run):
+    """Use one reset policy, target sequence and independent oracle for every reader."""
+    versions = path.versions
+    # Keep the first target fixed across growth points. Shuffle all remaining versions.
+    first = 2 if len(versions) == 5 else 7
+    require(first < len(versions), "missing first target")
+    order = list(range(len(versions)))
+    order.remove(first)
+    random.Random(639).shuffle(order)
+    samples, cpu, peak = [], 0, 0
+    # No reader may consult a cached path or a preloaded oracle map.
+    for i in [first, *order]:
+        start, tick = perf_counter_ns(), process_time_ns()
+        path.recover(run, i)
+        path.materialize()
+        cpu += process_time_ns() - tick
+        samples.append(perf_counter_ns() - start)
+        peak = max(peak, path.used.value)
+        path.verify(capture(source, i, refs[i]))
+    path_buffers = sum(c.sizeof(x) for x in (path.path, path.cells, path.storage, path.edits, path.rows,
+                                             path.wire, path.used))
+    return dict(lookup_ns=samples[0], first_hash=versions[first].target[:32].hex(), read_ns=sum(samples), read_cpu_ns=cpu,
+                latency_ns=latency(samples), path_buffers=path_buffers, path_records=len(path.storage),
+                peak_cells=peak, row_reads=sum(len(v.path) for v in versions))
+
+
+def worker(source, root, level, arm):
+    """Isolate reader RSS from publication and verify every shuffled lookup."""
+    identity, tip, refs, targets = json.load(sys.stdin)
+    versions = manifest_versions(refs, targets)
     log = sum(v.size + HEADER + FRAMING for v in versions)
     scratch = max(v.size for v in versions) + FRAMING
     bounded = arm == "bounded"
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         lib = build(Path(tmp), level)
         path = PathBuffer(lib, versions)
-        # Keep the first target fixed across growth points. Shuffle all remaining versions.
-        first = 2 if len(versions) == 5 else 7
-        require(first < len(versions), "missing first target")
-        order = list(range(len(versions)))
-        order.remove(first)
-        random.Random(639).shuffle(order)
-        samples, cpu, peak = [], 0, 0
         with pinned(lib, root, bytes.fromhex(identity), log, len(refs), 32, scratch, bounded) as opened_run:
             run, pin, elapsed, recovery_cpu, stats = opened_run
             require(stats["operations"] == len(refs), "incomplete index")
             require(receipt(lib, run, pin, bounded).hex() == tip, "wrong admitted generation")
-            # No reader may consult a cached path or a preloaded oracle map.
-            for i in [first, *order]:
-                start, tick = perf_counter_ns(), process_time_ns()
-                path.recover(run, i)
-                path.materialize()
-                cpu += process_time_ns() - tick
-                samples.append(perf_counter_ns() - start)
-                peak = max(peak, path.used.value)
-                path.verify(capture(source, i, refs[i]))
+            reads = read_pass(source, refs, path, run)
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        path_buffers = sum(c.sizeof(x) for x in (path.path, path.cells, path.storage, path.edits, path.rows,
-                                                 path.wire, path.used))
-        return dict(stats, arm=arm, open_ns=elapsed, open_cpu_ns=recovery_cpu, first_ns=elapsed + samples[0],
-                    first_hash=versions[first].target[:32].hex(), read_ns=sum(samples), read_cpu_ns=cpu,
-                    latency_ns=latency(samples), path_buffers=path_buffers, path_records=len(path.storage),
-                    peak_cells=peak, row_reads=sum(len(v.path) for v in versions),
+        return dict(stats, arm=arm, open_ns=elapsed, open_cpu_ns=recovery_cpu,
+                    first_ns=elapsed + reads.pop("lookup_ns"), **reads,
                     rss=rss if sys.platform == "darwin" else rss * 1024)
 
 

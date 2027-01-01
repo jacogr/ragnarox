@@ -24,7 +24,11 @@ from admission import BUILD, PROFILE, bridge, latency, load, opened, prepare, tr
 
 def reader(out, level, build=bridge, source=Path(__file__).with_suffix(".xlls")):
     """Compile both readers and the common snapshot operation."""
-    lib = build(out, level, source)
+    return bind_reader(build(out, level, source))
+
+
+def bind_reader(lib):
+    """Bind bounded operations without rebuilding a shared verification image."""
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_location_bytes.restype = lib.rx_pin_bytes.restype = size
     lib.rx_bounded.argtypes = [ptr, ptr, c.c_int, ptr, ptr, size, ptr, size, ptr, size]
