@@ -205,7 +205,7 @@ dependencies as the offline test. The normal node keeps its slot limits.
 make node-signers
 export XLLC="$PWD/build/xllc"
 for level in 0 3; do
-  tools/native-xllc build verification/node/boundary.xlls -O$level -Dnode_public_tiny -Dnode_recovery_only -Dnode_epoch_grid -Dnode_boundary_probe --emit=obj -o build/boundary.o
+  tools/native-xllc build verification/node/boundary.xlls -I rx-probe=verification/node -O$level -Dnode_public_tiny -Dnode_recovery_only -Dnode_epoch_grid -Dnode_boundary_probe --emit=obj -o build/boundary.o
   bash network/transport/build.sh boundary public-tiny
   cp build/boundary-probe "build/boundary-O$level"
 done
@@ -220,6 +220,33 @@ The test compares every retained parent roster and the selected state
 root with independent replay, including after two more restarts.
 Validator one moves to position zero for the child's audit duties.
 Slot 24 stays finalized.
+
+## Paired recovery across the change of order
+
+Use the two verification binaries above. Choose fresh output directories
+to keep the stopped SQLite archives and per-process traces for inspection.
+
+```sh
+for level in 0 3; do
+  python3 -B verification/node/transfer.py "build/boundary-O$level" "build/transfer-$level" --level "$level"
+done
+```
+
+Each process reopens its own archive under its original transport pin.
+Only the donor has slot 25 initially and only the donor receives a ballot
+schedule. The receiver learns the missing hash through CE 241, requests
+a descending page through CE 128 and imports the signed child before
+accepting the deferred vote. There is no UP 0 edge between these pins.
+
+The nine cases cover an old set, wrong position, damaged signature,
+phase zero, damaged child body, success, a duplicate after restart,
+a valid replacement after phase zero and replacement after a held
+request expires. The last case also delivers phase zero while the
+expired hint still occupies the lane. The test checks the actual wire
+bytes, session generations, tokens, tickets and stopped database rows.
+Success selects slot 25 with one durable ballot and keeps slot 24 final.
+This exercises recovery with fixed pins and pre-signed inputs. It does
+not exercise live authoring, signing timers or transport rotation.
 
 ## Live public Tiny epoch change
 

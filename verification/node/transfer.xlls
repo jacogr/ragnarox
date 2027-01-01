@@ -1,0 +1,223 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One native owner per process. The controller reads the trace only after exit.
+&import <unistd.h> { @write }
+&import <time.h> { %Timespec, @nanosleep }
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64, @llvm.memcpy.p0.p0.i64 }
+&import <rx-node:genesis> { %Start }
+&import <rx-node:archive> { @node.recover.at }
+&import <rx-node:rosters> { @node.now }
+&import <rx-node:driver> { %Driver, @driver.stop, @probe.start, @probe.ballot, @probe.page, @probe.retire }
+&import <rx-node:localchain> { @branch.heads }
+&import <rx-storage:backend> { %Store }
+&import <rx-network:transport> { &NetOp::Pump }
+&import <rx-network:link> { @link.control }
+&import <rx-network:session> { %NetworkEvent, &NetworkDecision::Accept, &NetworkDecision::Defer, &NetworkDecision::Reject,
+	@network.session.generation, @network.session.step, @network.session.ack, @network.session.pending }
+&import <rx-network:evidence> { @evidence.generation, @evidence.ticket, @evidence.pending, @evidence.accepted,
+	@evidence.send, @evidence.step, @evidence.ack }
+
+%Trace = &struct { peer: %Bytes, evidence: i64, standard: i64, token: i64, until: i64, revision: i64 }
+
+; Keep session generations separate. One transport ticket is local to one process.
+define private i1 @note(&const %Trace ~t, i64 %event, i64 %token, %Bytes %data) {
+	~row: [5 x i64]
+	~row[0] = %event
+	~row[1] = %token
+	~row[2] = ~t/evidence
+	~row[3] = ~t/standard
+	~row[4] = %data/len
+	&try icmp eq i64 &(@write(1, &addr(~row[0]), 40)), 40
+	&ret icmp eq i64 &(@write(1, %data/data, %data/len)), %data/len
+}
+
+; An expired token can leave inert metadata. Only a new authenticated ballot
+; can replace it. A phase-zero proposal cannot trigger a new attempt.
+define private i1 @receive(&ref %Driver ~d, &ref %Trace ~t, %NetworkEvent %e, i64 %now) {
+	&try icmp eq i8 %e/kind, 241
+	&try @str.equal(~t/peer, %e/peer)
+	; Observe the original body once, including a replacement after expiry.
+	&if icmp ne i64 ~t/token, %e/token {
+		~t/token = %e/token
+		~t/until = 0
+		&try @note(~t, 3, %e/token, %e/body)
+	}
+	~prior = ~d/branch/live/hints/peers[1]
+	~asked: i1 = false
+	%choice = @probe.ballot(~d, 1, %e, %now, ~asked)
+	~hint = ~d/branch/live/hints/peers[1]
+	; Only a new authenticated request may spend its first attempt.
+	&if ~asked {
+		&try icmp eq i8 %choice, &NetworkDecision::Defer
+		&try ~d/walk/active
+		&try icmp eq i64 ~hint/token, %e/token
+		&try icmp eq i64 ~hint/attempts, 1
+		&try icmp eq i64 ~hint/last, %now
+		&try @note(~t, 4, %e/token, @slice.from<&const i8>(&addr(~d/asked[0]), 37))
+	}
+	; Every rejected ballot in these schedules precedes child import.
+	&if icmp eq i8 %choice, &NetworkDecision::Reject {
+		&try !~d/walk/active
+		&try @branch.heads(~d/branch)
+		&try icmp eq i64 ~d/branch/heads/revision, ~t/revision
+		&try icmp eq i64 ~d/branch/live/hints/election, 1
+		&try icmp eq i64 ~hint/token, ~prior/token
+		&try icmp eq i64 ~hint/last, ~prior/last
+		&try icmp eq i64 ~hint/attempts, ~prior/attempts
+		%target = @slice.from<&const i8>(&addr(~hint/target[0]), 32)
+		&try @str.equal(%target, @slice.from<&const i8>(&addr(~prior/target[0]), 32))
+		&try @note(~t, 12, ~hint/token, %target)
+	}
+	; Leave time for the response FIN or a subsequent request on the same link.
+	&if icmp ne i8 %choice, &NetworkDecision::Defer {
+		%result = select i1 &(icmp eq i8 %choice, &NetworkDecision::Accept), i64 7, i64 8
+		&try @note(~t, %result, %e/token, %e/body)
+		~t/until = add i64 %now, 900
+	}
+	; Acknowledgment releases the borrowed body after the final trace write.
+	&ret @evidence.ack(~d/evidence, %e/token, %choice)
+}
+
+; Pump both authenticated profiles without invoking any voting or authoring timer.
+define private i1 @exchange(&ref %Driver ~d, %Bytes %packets, i1 %stall, &ref %Trace ~t) {
+	%donor = icmp ne i64 %packets/len, 0
+	%begin = &try(success) @node.now()
+	~offset: i64 = 0
+	~resume: i64 = 0
+	~ticket: i64 = 0
+	~held: i64 = 0
+	~delay: %Timespec = zeroinitializer
+	~delay/tv_nsec = 1000000
+	; Bound the entire exchange even if the other owner never starts.
+	&while true {
+		%now = &try(success) @node.now()
+		&try icmp ult i64 %now, &(add i64 %begin, 15000)
+		&try(success) @link.control(~d/grid/standard, &NetOp::Pump, 0, 0)
+		&try(success) @link.control(~d/grid/local, &NetOp::Pump, 0, 0)
+		%e = &try(success) @evidence.step(~d/evidence, ~d/grid/local, %now, 30)
+		%c = &try(success) @network.session.step(~d/grid/session, ~d/grid/standard, %now, 26, 60)
+		~t/evidence = @evidence.generation(~d/evidence, ~t/peer)
+		~t/standard = @network.session.generation(~d/grid/session, ~t/peer)
+		; Send only after both native profiles have authenticated the other owner.
+		&if %donor {
+			; The next ballot receives a fresh transport ticket.
+			&if icmp eq i64 ~ticket, 0 {
+				%ready = and i1 &(icmp ne i64 ~t/evidence, 0), &(icmp ne i64 ~t/standard, 0)
+				; Separate a replacement stream from the first request's expiry.
+				&if and i1 %ready, &(icmp uge i64 %now, ~resume) {
+					%packet = &try(success) @slice.sub(%packets, ~offset, 449)
+					&try @evidence.send(~d/evidence, ~t/peer, 241, %packet)
+					~ticket = @evidence.ticket(~d/evidence, ~t/peer)
+					&try @note(~t, 2, ~ticket, %packet)
+					~offset = add i64 ~offset, 449
+				}
+			; Only a clean empty FIN confirms a delivered vote.
+			} &else &if !@evidence.pending(~d/evidence, ~t/peer) {
+				%ok = @evidence.accepted(~d/evidence, ~t/peer, ~ticket)
+				&try @note(~t, &(select i1 %ok, i64 9, i64 10), ~ticket, ~t/peer)
+				; Exit after the last result, including a refused stream.
+				&if icmp eq i64 ~offset, %packets/len { &ret true }
+				~resume = add i64 %now, 150
+				~ticket = 0
+			}
+		}
+		; Pins one and two share no UP 0 edge. Reject any other source of hints.
+		&if icmp ne i64 %c/token, 0 {
+			&try icmp eq i8 %c/kind, 128
+			&try @str.equal(~t/peer, %c/peer)
+			&try icmp ne i1 %donor, %c/response
+			; Hold the first real query without changing the existing deadline.
+			&if and i1 %stall, &(icmp eq i64 ~held, 0) {
+				~held = %c/token
+				&try @note(~t, 14, ~held, %c/body)
+			}
+			; No response is staged on the held stream.
+			&if icmp eq i64 %c/token, ~held {
+				&try @network.session.ack(~d/grid/session, %c/token, &NetworkDecision::Defer)
+			; Admit and import only a complete session-checked page.
+			} &else {
+				&try @note(~t, 5, %c/token, %c/body)
+				&try @probe.page(~d, %c)
+				; Only a receiver observes a completed response.
+				&if %c/response {
+					; A malformed child leaves the ballot deferred and the catalog unchanged.
+					&if icmp eq i64 ~d/grid/chain/count, 4 {
+						&try !~d/walk/active
+						&ret @note(~t, 11, ~t/token, zeroinitializer)
+					}
+					&try icmp eq i64 ~d/grid/chain/count, 5
+					&try @note(~t, 6, ~t/token, ~d/grid/chain/entries/data[4]/root)
+				}
+			}
+		}
+		; Consume the standard event before a ballot can mutate its session.
+		; The receiver learns the missing hash only from the actual CE 241 event.
+		&if icmp ne i64 %e/token, 0 {
+			&try !%donor
+			&try @receive(~d, ~t, %e, %now)
+		}
+		; A lost first request must retire before an occupied lane can be tested.
+		&if and i1 ~d/walk/active, &(xor i1 ~d/walk/ready, true) {
+			; The transport owns the deadline and releases its pending slot.
+			&if !@network.session.pending(~d/grid/session, ~t/peer) {
+				&try @probe.retire(~d, %now, ~t/peer)
+				&try @note(~t, 13, ~t/token, ~t/peer)
+			}
+		}
+		; Stop after the final response has had time to leave this process.
+		&if and i1 &(icmp ne i64 ~t/until, 0), &(icmp uge i64 %now, ~t/until) { &ret true }
+		%ignored = @nanosleep(&addr(~delay), null)
+	}
+	&ret false
+}
+
+; The receiver accepts just a layout. Only the donor gets a send schedule.
+define i1 @transfer(&const %Store ~db, &const %Start ~start, %Bytes %input) {
+	%donor = icmp eq i8 ~start/index, 1
+	&try or i1 %donor, &(icmp eq i8 ~start/index, 2)
+	%layout = &try(success) @slice.sub(%input, 0, 2428)
+	&try @node.recover.at(~db, ~start, true, 156)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%net = @arena.alloc<%Driver>(~arena, 1)
+	&try icmp ne ptr %net, null
+	call void @llvm.memset.p0.i64(ptr %net, i8 0, i64 &sizeof(%Driver), i1 false)
+	&defer @driver.stop(%net[0])
+	&try @probe.start(%net[0], ~start, %layout, ~db)
+	&try icmp eq i64 %net[0]/grid/chain/finalized, 3
+	&try icmp eq i32 %net[0]/grid/chain/entries/data[3]/slot, 24
+	&try icmp eq i64 %net[0]/branch/live/snapshot/context/set/id, 1
+	&try icmp eq i64 %net[0]/branch/live/snapshot/state/round, 1
+	&try icmp eq i64 %net[0]/branch/live/peers[0], 1
+	~t: %Trace = zeroinitializer
+	~t/peer = %net[0]/grid/keys[&(select i1 %donor, i64 2, i64 1)]
+	~t/revision = %net[0]/branch/heads/revision
+	&try @note(~t, 1, %net[0]/grid/chain/count, ~t/peer)
+	; The receiver has no case flag, signed ballot or expected child.
+	&if !%donor {
+		&try icmp eq i64 %input/len, 2428
+		&ret @exchange(%net[0], zeroinitializer, false, ~t)
+	}
+	&try icmp eq i64 %net[0]/grid/chain/count, 5
+	&try icmp ugt i64 %input/len, 2429
+	%mode = %input/data[2428]
+	&try icmp ule i8 %mode, 2
+	%size = sub i64 %input/len, 2429
+	&try icmp ule i64 %size, 1347
+	&try icmp eq i64 &(urem i64 %size, 449), 0
+	%packets = &try(success) @slice.sub(%input, 2429, %size)
+	~damaged: [309 x i8] = zeroinitializer
+	; Preserve the sealed header, adding one well-framed empty preimage to the body.
+	&if icmp eq i8 %mode, 1 {
+		%wire = %net[0]/branch/wires[4]
+		&try icmp eq i64 %wire/len, 304
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~damaged[0]), ptr %wire/data, i64 297, i1 false)
+		~damaged[298] = 1
+		%net[0]/branch/wires[4] = @slice.from<&const i8>(&addr(~damaged[0]), 309)
+	}
+	&ret @exchange(%net[0], %packets, &(icmp eq i8 %mode, 2), ~t)
+}
