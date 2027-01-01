@@ -104,5 +104,6 @@ def main():
             exercise(ROOT / "build" / ("boundary" + level), Path(directory), level)
 
 
+# Importing the fixture helpers must never start a native run.
 if __name__ == "__main__":
     main()
