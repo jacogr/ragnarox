@@ -216,10 +216,13 @@ def controls(lib, directory):
     with h.recover(lib, n, owner, saved) as (run, _, _):
         # Restoring bytes after the failure must not revive the same reader.
         for _ in range(2):
+            # Request genesis first with damaged bytes and then with a fenced pin.
             try:
                 path.recover(run, 0)
+            # Only a failed genesis get proves refusal. Setup errors would mask a bad read.
             except ValueError as error:
                 require(error.args == (("get", 0),), "unexpected path failure")
+            # Success would expose damaged data or allow reuse without reopening.
             else:
                 raise ValueError("damaged or fenced read succeeded")
             log.write_bytes(h.log)
