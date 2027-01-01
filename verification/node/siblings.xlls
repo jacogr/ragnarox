@@ -1,0 +1,141 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Replay a signed fork without sockets, authoring or scheduling.
+&import <rx-types:block> { %BlockSlots }
+&import <rx-network:catchup> { %Trail, @trail.begin, @trail.page, @trail.block }
+&import <rx-network:blocks> { %BlockQuery, @blocks.request, @blocks.reply }
+&import <rx-node:path> { @node.path }
+&import <rx-finality:vote> { @finality.decode }
+&import <lib:str> { @str.equal }
+&import <unistd.h> { @read, @write }
+&import <string.h> { @strlen }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.le32, @reader.take, @reader.empty }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.reopen, @sqlite.close }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.start, @chain.target, @chain.find }
+&import <rx-node:archive> { @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-node:localchain> { %Branch, @branch.start, @branch.restore }
+&import <rx-node:voter> { @vote.incoming }
+&import <rx-node:public> { @public.setup }
+
+; Length-prefix complete wires so each signed transition sees exactly its input.
+define private ?%Bytes @frame(&ref %Reader ~r) {
+	%n = &try @reader.le32(~r)
+	&ret &try @reader.take(~r, &(zext i32 %n to i64))
+}
+
+; Reopen the frozen owner once. Keep historical views in disjoint memory.
+define private i1 @exercise(&const %Store ~db, &const %Start ~start, &ref %Reader ~r) {
+	&try @node.recover.at(~db, ~start, true, 408)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%b = @arena.alloc<%Branch>(~arena, 1)
+	&try icmp ne ptr %b, null
+	call void @llvm.memset.p0.i64(ptr %b, i8 0, i64 &sizeof(%Branch), i1 false)
+	~entries: [65 x %ChainEntry]
+	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
+		~start/block/target/root, @slice.from(&addr(~entries[0]), 65))
+	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
+	&try @branch.restore(%b[0], ~chain, 408)
+
+	%target = &try(success) @frame(~r)
+	%winner = &try(success) @frame(~r)
+	%body = &try(success) @frame(~r)
+	%ballot = &try(success) @frame(~r)
+	&try @reader.empty(~r)
+	%accepted = &try(success) @chain.find(~chain, %winner)
+	%parent = ~chain/entries/data[%accepted]/parent
+	~before = ~chain
+	~before/finalized = %parent
+	~after = ~chain
+	~after/finalized = %accepted
+	~hash: [32 x i8]
+	%vote = &try(success) @finality.decode(~chain/config, %b[0]/live/snapshot/context/set, %ballot, ~hash)
+	&try @str.equal(%vote/vote/target/hash, %target)
+	; The donor retained the signed sibling. Change only local view descriptors.
+	&if %fork = @chain.find(~chain, %target) {
+		&try icmp eq i64 ~chain/entries/data[%fork]/parent, %parent
+		&try @str.equal(%b[0]/wires[%fork], %body)
+		~request: [37 x i8]
+		~query: %BlockQuery
+		~query/start = %target
+		~query/descending = true
+		~query/maximum = 1
+		%ask = &try(success) @blocks.request(~query, @slice.from(&addr(~request[0]), 37))
+		~heads = %b[0]/heads
+		~heads/best = &try(success) @chain.target(~chain, %fork)
+		~heads/finalized = &try(success) @chain.target(~chain, %parent)
+		%tip = &try(success) @node.path(~before, zeroinitializer, ~heads, ~heads/revision, %fork, %ask)
+		&try icmp eq i64 %tip, %fork
+		~space: [1 x i64]
+		~response: [4096 x i8]
+		%wire = &try(success) @blocks.reply(~before, %tip, ~query, @slice.from(&addr(%b[0]/wires[0]), ~chain/count),
+			@slice.from(&addr(~space[0]), 1), @slice.from(&addr(~response[0]), 4096))
+		&try @str.equal(%wire, %body)
+		; With no audit views, an off-path sibling cannot establish viability.
+		~heads/best = &try(success) @chain.target(~chain, %accepted)
+		&try(none) @node.path(~before, zeroinitializer, ~heads, ~heads/revision, %accepted, %ask)
+		~heads/finalized = ~heads/best
+		&try(none) @node.path(~after, zeroinitializer, ~heads, ~heads/revision, %accepted, %ask)
+		; Previously stored same-set evidence remains admissible at the real tip.
+		&try @vote.incoming(%b[0]/live, 241, %ballot)
+		&ret icmp eq i64 &(@write(1, &addr(~hash[0]), 32)), 32
+	}
+	; The receiver never acquired the sibling. Its sealed page can be staged
+	; while the common parent is final, then becomes obsolete before import.
+	~trail: %Trail = zeroinitializer
+	~slots: %BlockSlots = zeroinitializer
+	~staging: [4096 x i8]
+	%dst = @slice.from(&addr(~staging[0]), 4096)
+	&try @trail.begin(~trail, ~before, %target)
+	&try @trail.page(~trail, ~before, %body, ~slots, %dst)
+	%ready = &try(success) @trail.block(~trail, ~before, @slice.from<&const i8>(&addr(~staging[0]), ~trail/used))
+	&try @str.equal(%ready, %body)
+	&try(none) @trail.block(~trail, ~after, @slice.from<&const i8>(&addr(~staging[0]), ~trail/used))
+	; A new attempt after finality must also reject the page at the first gate.
+	~trail = zeroinitializer
+	&try @trail.begin(~trail, ~after, %target)
+	&try !@trail.page(~trail, ~after, %body, ~slots, %dst)
+	&try !@vote.incoming(%b[0]/live, 241, %ballot)
+	&ret icmp eq i64 &(@write(1, %winner/data, 32)), 32
+}
+
+; Read only framed inputs from the offline test driver.
+define private i1 @run(%Bytes %path) {
+	&try @public.setup()
+	~data: [32768 x i8]
+	~n: i64 = 0
+	; EOF terminates the bounded request and short reads preserve all bytes.
+	&while icmp ult i64 ~n, 32768 {
+		%got = @read(0, &addr(~data[~n]), &(sub i64 32768, ~n))
+		&try icmp sge i64 %got, 0
+		; Only a clean EOF ends a complete input.
+		&if icmp eq i64 %got, 0 { &break }
+		~n = add i64 ~n, %got
+	}
+	&try icmp ult i64 ~n, 32768
+	~r = @reader.from(@slice.from<&const i8>(&addr(~data[0]), ~n))
+
+	~rows: %GenesisRows
+	%config = &try(success) @frame(~r)
+	~start = &try(success) @node.config(%config, ~rows)
+	~db = &try(success) @sqlite.reopen(%path)
+	%result = @exercise(~db, ~start, ~r)
+	&try @sqlite.close(~db)
+	&ret %result
+}
+
+; Keep this test entry point outside the node executable.
+define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
+	; A single absolute database path is required.
+	&if icmp ne i32 %argc, 2 { &ret 2 }
+	%length = add i64 &(@strlen(%argv[1])), 1
+	%ok = @run(@slice.from<&const i8>(%argv[1], %length))
+	&ret select i1 %ok, i32 0, i32 1
+}

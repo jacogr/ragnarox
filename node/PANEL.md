@@ -583,3 +583,136 @@ local catalog revision and original owner index followed by the 32-byte
 best and finalized hashes. This samples the first local head read at a
 changed revision. Reads can skip revisions. Times describe observations
 inside the owner and cannot establish packet arrival or commit time.
+
+## Reusing 64 release slots through slot 61
+
+Add `-Dnode_release_window` to the repeated image above. Use a new
+runtime directory, append `--stop 61` to the controller and use
+`--rotating --minimum 50` for the SDK audit. The controller stops at
+second 402 and reopens in epoch five. It checks all five activations
+against the durable boundary and requires all six owners to reach
+release 65 in set one **before** restart. Tags 201 and 202 record the
+round after successful local prevote and precommit admission. The
+stopped audit matches these to consecutive rounds, signer callbacks
+and retained signed records. A run with fewer releases can demonstrate
+finality without exercising the capacity limit.
+
+Run the offline controls before the timed panel.
+
+```sh
+for level in 0 3; do
+  tools/native-xllc test tests/node/window.xlls -O$level -Dnode_continuous -Dnode_release_window
+  tools/native-xllc test tests/node/rotation.xlls -O$level -Dnode_continuous -Dnode_release_window
+done
+python3 -B verification/node/response.py
+python3 -B verification/node/pressure.py
+python3 -B verification/node/test_repeated.py
+```
+
+A full queue first reclaims the common retired prefix across the five
+remote transport pins. A stalled lane can move its oldest release to
+a consecutive interval of round and phase addresses only after the
+owner verifies the exact resident bytes. A gap defers signing until
+that lane drains. Compaction preserves the original ticket, generation,
+retry delay, attempt count and proof buffer.
+
+Three failed attempts leave the oldest set-one ballot outstanding.
+Counting exhaustion as delivery would allow compaction to discard it.
+Keeping that ballot alone at the front can also prevent progress if
+its target is on a fork unknown to the receiver. The rotating sender
+allows one queued proof, one later resident and one later historical
+address between head retries. A proof gets at most three attempts.
+The next head retry is due after one second and these bounded turns.
+The historical sweep fixes its end until wrap. The resident sweep
+wraps at the end of the fixed buffer. Secondary offers may repeat.
+They have their own transport ticket and never advance the ordered
+cursor. Only acceptance of the head on the issuing connection does
+that. Shutdown does not wait for outstanding work. Set zero retains
+the original handoff path. This image rejects a second set change.
+
+The handoff repair serves the outgoing change and opening replacement
+phases. A later complete proof can advance a lagging peer safely.
+Neither reconstructs every intermediate same-set ballot. At set-one
+round 33 or later a cold process discards transport receipts and scans
+earlier phases in order. It may repeat a delivery. It checks at most
+one historical address per connected peer per sender turn, plus at
+most one oldest resident for a full-queue signing preflight. There is
+no index proportional to the round number. Large jumps can take many
+turns to drain. The startup journal audit remains a separate full replay.
+
+Each replay reads the authenticated session and both L manifest ranges,
+including both ranks for each of the six positions. It resolves the
+original key in the current roster, rejects conflicting local ranks,
+and checks the target header and posterior against the chain. The G
+reservation must bind that signer, genesis, authority, set, round,
+phase and message digest. Its completed signature must verify and equal
+the L signature byte for byte. Historical reads never reserve or sign.
+
+A cold scan alone may skip an address with no local L entry, consistent
+manifest counts and no G row. The serialized owner assumes intact,
+committed SQLite transactions. A missing row still named by a manifest,
+an orphan L wire, L without G, pending G or completed G without L stops
+replay. A crash before local admission cannot create publication rights.
+Coordinated erasure of all evidence of a past phase cannot be
+distinguished from a genuine gap by these records alone.
+
+Before closing the transport each owner writes five final pairs, one
+per remote pin in order. Tags 210 through 215 identify the pin. The
+low byte counts remaining resident ballots. Bits 8, 9 and 10 indicate
+a historical range, an outstanding ticket and an active proof. Bits
+11 and 12 count attempts on the selected item. This snapshot covers the
+active sender only. A historical range may include unprobed cold gaps.
+
+### Experimental checkpoints
+
+These observations belong to the named builds only. The live checks
+require both common finality and the specified release coverage.
+
+The earlier local experiment
+`dd697ad401281fd3cba9ed1cfbeb13ca89097610` retried only the oldest
+ballot after three failures. O3 reached slot 61 with 50 descendants.
+O0 stopped at 45 on one owner and 50 on the other five. No owner
+reached release 65 at O0. This blocked retry strategy is excluded
+from the rotating sender.
+
+The rotating experiment `dd14181fea00df475a9f6b39c6f21802a14416aa`
+reached common slot 61 at O3. Three siblings remained off the selected
+path, leaving 47 descendants after slot 11. Owner 1 admitted 60 ballots
+and the other five admitted 70 each. The checkpoint failed, so O0
+was withheld. The six stopped stores reopened unchanged. Matching
+retained votes alone cannot identify the delivery route or count
+attempts.
+
+### Stopped sibling and receipt controls
+
+Use the preserved O3 `fairrun3` archive for the two specific signed
+forks. A different timed run need not produce either sibling. The
+offline harness copies each stopped writer to a fresh directory under
+`build/` and checks all rows after each replay. It uses no sockets.
+
+```sh
+for level in 0 3; do
+  tools/native-xllc test tests/node/receipts.xlls -O$level -Dnode_continuous -Dnode_release_window
+  tools/native-xllc build verification/node/siblings.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous -Dnode_continuous_long -Dnode_release_window --emit=obj -o build/boundary.o
+  bash network/transport/build.sh boundary public-tiny
+  python3 -B verification/node/siblings.py build/boundary-probe build/live664/fairrun3
+done
+```
+
+The native verifier restores the signed archives, then varies only the
+in-memory selection and finality descriptors. It tests sibling 43 of
+42 and sibling 60 of 61. With no audit views supplied, the donor can
+serve the selected child but cannot establish that its off-path sibling
+is viable. The receiver can
+stage a page before finality moves. Both a new page and a previously
+staged page fail after the other child is final. A known signed ballot
+remains admissible on the original donor. These controls do not
+establish which pages were actually requested during the run.
+
+The receipt fixture supplies synthetic results for 25 later releases
+behind one unresolved ballot. The reference counter recognizes a
+matching ticket accepted on the issuing connection. It preserves
+evidence of an earlier successful transmission across a later
+connection change. Failure and stale receipt retries count separately
+from repeated successful work. Counts exclude attempts for the blocked
+ballot itself. The stopped stores cannot measure actual send counts.

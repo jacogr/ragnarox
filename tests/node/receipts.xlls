@@ -1,0 +1,106 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Measure the rotating sender without changing its delivery policy.
+&cfg(define = "node_release_window") {
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	&import <rx-node:outbox> { %Outbox, %BallotRotation }
+	&import <rx-node:window> { @window.reclaim }
+	&import <rx-node:rotation> { @rotation.pick, @rotation.sent, @rotation.result,
+		&DeliveryOffer::Head, &DeliveryOffer::Resident, &DeliveryOffer::Idle }
+
+	; Pin one released 60 ballots. The oldest of its final 26 remains
+	; unresolved while the remaining 25 get two service opportunities.
+	define private i1 @receipt.sweeps(i1 %faults, i64 %expected) {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		~box/used = 60
+		~i: i64 = 0
+		; Retire an identical prefix on all five remote connections.
+		&while icmp ult i64 ~i, 6 {
+			~box/queues[~i]/cursor = 34
+			~i = add i64 ~i, 1
+		}
+		~i = 0
+		; Use unique payload bytes to identify releases independently of offsets.
+		&while icmp ult i64 ~i, 60 {
+			~box/outgoing[~i][0] = trunc i64 ~i to i8
+			~i = add i64 ~i, 1
+		}
+		~plan: %BallotRotation
+		~i = 1
+		; Fail three real head submissions before the first secondary.
+		&while icmp ule i64 ~i, 3 {
+			%stamp = mul i64 ~i, 100
+			%initial = @rotation.pick(~box/queues[0], ~box/used, %stamp, ~plan)
+			&try icmp eq i8 %initial, &DeliveryOffer::Head
+			@rotation.sent(~box/queues[0], ~plan, %initial, 7, ~i)
+			@rotation.result(~box/queues[0], 7, ~i, false, %stamp)
+			~i = add i64 ~i, 1
+		}
+		~confirmed: i64 = 0
+		~repeat: i64 = 0
+		~needed: i64 = 0
+		~generation: i64 = 7
+		~i = 0
+		; Compare exact peer receipts over two complete sweeps.
+		&while icmp ult i64 ~i, 50 {
+			%now = add i64 300, &(mul i64 ~i, 1000)
+			%ticket = add i64 10, &(mul i64 ~i, 2)
+			%kind = @rotation.pick(~box/queues[0], ~box/used, %now, ~plan)
+			&try icmp eq i8 %kind, &DeliveryOffer::Resident
+			%at = sub i64 ~plan/next, 1
+			&try icmp ult i64 %at, ~box/used
+			%identity = zext i8 ~box/outgoing[%at][0] to i64
+			&try icmp eq i64 %identity, &(add i64 35, &(urem i64 ~i, 25))
+			%bit = shl i64 1, %identity
+			; The oracle counts only earlier positive receipts, never submissions.
+			&if icmp ne i64 &(and i64 ~confirmed, %bit), 0 {
+				~repeat = add i64 ~repeat, 1
+			; Initial attempts and stale or rejected retries remain necessary.
+			} &else {
+				~needed = add i64 ~needed, 1
+			}
+			@rotation.sent(~box/queues[0], ~plan, %kind, ~generation, %ticket)
+			; Move all resident addresses during a pending send.
+			&if icmp eq i64 ~i, 3 {
+				&try &try(success) @window.reclaim(~box, 1, 0, 0)
+				&try icmp eq i64 ~box/used, 26
+				&try icmp eq i64 ~box/queues[0]/rotation/next, 5
+			}
+			; A late FIN and a busy poll must not release this ticket.
+			@rotation.result(~box/queues[0], ~generation, &(sub i64 %ticket, 1), true, %now)
+			&try icmp eq i64 ~box/queues[0]/ticket, %ticket
+			&try icmp eq i8 &(@rotation.pick(~box/queues[0], ~box/used, %now, ~plan)), &DeliveryOffer::Idle
+			%failed = and i1 %faults, &(icmp eq i64 ~i, 1)
+			%replaced = and i1 %faults, &(icmp eq i64 ~i, 2)
+			; Replace the connection before its apparent positive receipt.
+			&if %replaced { ~generation = add i64 ~generation, 1 }
+			@rotation.result(~box/queues[0], ~generation, %ticket, &(xor i1 %failed, true), %now)
+			; Only a matching successful attempt is safe to count.
+			&if !&(or i1 %failed, %replaced) { ~confirmed = or i64 ~confirmed, %bit }
+			&try icmp eq i64 ~box/queues[0]/ticket, 0
+			&try icmp eq i8 ~box/outgoing[~box/queues[0]/cursor][0], 34
+			%due = add i64 %now, 1000
+			%head = @rotation.pick(~box/queues[0], ~box/used, %due, ~plan)
+			&try icmp eq i8 %head, &DeliveryOffer::Head
+			%retry = add i64 %ticket, 1
+			@rotation.sent(~box/queues[0], ~plan, %head, ~generation, %retry)
+			@rotation.result(~box/queues[0], ~generation, %retry, false, %due)
+			~i = add i64 ~i, 1
+		}
+		&try icmp eq i64 ~box/queues[0]/cursor, 0
+		&try icmp eq i64 ~repeat, %expected
+		&ret icmp eq i64 ~needed, &(sub i64 50, %expected)
+	}
+
+	; Every second-sweep secondary has a prior matching receipt.
+	&test "Tiny rotation repeats 25 confirmed secondaries behind one blocked head" {
+		&try @receipt.sweeps(false, 25)
+	}
+
+	; Two unresolved first-sweep tickets have separate failure modes.
+	&test "Tiny rotation repeats 23 confirmed secondaries and retries two unresolved items" {
+		&try @receipt.sweeps(true, 23)
+	}
+}
