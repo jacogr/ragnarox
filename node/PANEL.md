@@ -799,3 +799,13 @@ outbound encoding fail, replay refusal takes precedence and the
 round stays open. Encoding failure alone stops the driver. A retry
 at the same revision skips replay. A new revision requires fresh
 verification, including after an earlier read failure.
+
+Cold recovery verifies the journal before rebuilding a catch-up packet.
+A compact commit can finalize a parent while a child still has enough
+possible support to keep the round open. Later ballots can also give
+that child a quorum in both phases. In either case the owner keeps
+the stored decision and cursor and leaves the advertisement empty.
+The reconstructed candidate must be the stored target or its descendant.
+Only a complete round for the exact target can publish a packet.
+Invalid evidence, missing support, unsafe rounds and encoding failures
+still stop recovery. A stored catch-up must pass its original checks.
