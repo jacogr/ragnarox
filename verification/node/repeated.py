@@ -203,6 +203,7 @@ def trace(path, rows, node):
             offset += 80
             require(position == node["position"], "wrong trace owner")
             require(best.hex() in history and final.hex() in history, "unknown trace hash")
+            require(descends(history, best.hex(), final.hex()), "best behind finalized")
             require(0 < revision <= node["revision"], "unknown trace revision")
             require(final.hex() == finalized_at(rows, revision), "wrong trace finality")
             # Sampled revisions may skip intermediate publications.

@@ -19,7 +19,8 @@ class TraceTest(unittest.TestCase):
         self.rows = {b"RXGJ" + struct.pack("<Q", 40): bytes(132) + self.tip}
         self.node = dict(position=5, revision=42, best=self.tip.hex(), finalized=self.tip.hex(),
                          rosters={0: list(range(6)), 1: [1, 0, 2, 3, 4, 5]},
-                         history={PIN.hex(): dict(slot=0), self.tip.hex(): dict(slot=36)})
+                         history={PIN.hex(): dict(slot=0, parent=None),
+                                  self.tip.hex(): dict(slot=36, parent=PIN.hex())})
         self.final = self.sample(110, 42, self.tip)
 
     def sample(self, stamp, revision, final, owner=5):
@@ -44,6 +45,13 @@ class TraceTest(unittest.TestCase):
                 policies(parsed + extra, self.rows, self.node, [3])
         with self.assertRaises(RuntimeError):
             self.parse(self.sample(100, 38, PIN) + events + self.final)
+
+    def test_head_ancestry(self):
+        """An authentic final hash cannot be paired with a best head behind it."""
+        sample = self.sample(100, 40, self.tip)
+        with self.assertRaisesRegex(RuntimeError, "best behind finalized"):
+            self.parse(sample[:32] + PIN + self.tip + self.final)
+        self.assertEqual(self.parse(self.sample(100, 38, PIN) + self.final), [])
 
     def test_bad_trace(self):
         """Reject truncated, misattributed and regressing reads even with a valid suffix."""
