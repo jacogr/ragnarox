@@ -624,8 +624,8 @@ allows one queued proof, one later resident and one later historical
 address between head retries. A proof gets at most three attempts.
 The next head retry is due after one second and these bounded turns.
 The historical sweep fixes its end until wrap. The resident sweep
-wraps at the end of the fixed buffer. A volatile 64-bit mask per pin suppresses confirmed resident secondary
-offers. A matching ticket must succeed on the issuing connection.
+wraps at the end of the fixed buffer. A volatile 64-bit mask per pin
+suppresses confirmed resident secondary offers. A matching ticket must succeed on the issuing connection.
 Bits shift with resident bytes. A demoted pending item loses its bit
 position and cannot mark the replacement slot. Connection replacement,
 handoff and restart clear the mask. No bit implies remote finality.
@@ -637,9 +637,14 @@ the original handoff path. This image rejects a second set change.
 
 The handoff repair serves the outgoing change and opening replacement
 phases. A later complete proof can advance a lagging peer safely.
-Neither reconstructs every intermediate same-set ballot. At set-one
-round 33 or later a cold process discards transport receipts and scans
-earlier phases in order. It may repeat a delivery. It checks at most
+Neither reconstructs every intermediate same-set ballot. Restart loses
+resident ballots even before the first overflow. From set-one round 2,
+a cold process visits both phases of the previous round first, then
+rounds 1 through R−2 in ascending order for current round R. Each
+cold address appears once in the ordered scan. Later live demotions
+append after it. The current round is restored independently. Failure,
+a secondary sweep or loss of volatile receipts can cause another offer.
+The sender checks at most
 one historical address per connected peer per sender turn, plus at
 most one oldest resident for a full-queue signing preflight. There is
 no index proportional to the round number. Large jumps can take many
