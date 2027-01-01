@@ -85,9 +85,26 @@ count. Skipped ranges are inclusive gaps on that chain. A skipped slot may
 have a sibling. The off-chain count includes distinct retained blocks outside
 the stopped finalized path, including any unfinalized extensions.
 
-CPU seconds are the last cumulative `ps` sample per owner PID. RSS is the
-maximum sampled resident KiB. Short processes and peaks between rounds can
-be missed. Disk bytes measure each stopped SQLite file. The watcher never
+Each owner's `cpu` records the last valid cumulative `ps` seconds per PID.
+`rssKiB` is the peak valid resident KiB, or zero without usable readings.
+`resourceSamples` counts valid, missing, invalid, outside-lifetime and offline
+observations. A zero resident set invalidates the pair. Zero CPU with positive
+RSS is valid unless the counter regresses. Regression or observed PID reuse
+puts the PID in `resources.ambiguousPids` and excludes its readings from
+aggregates. The raw transcript stays unchanged.
+
+With controller `lifecycle.jsonl` and per-owner PID files, each phase in
+`resources.windows` reports `sampledCpuSeconds` across six processes,
+including valid shutdown readings taken before close. A missing process or
+ambiguous identity makes the sum null. Short processes and peaks between
+rounds can be missed. For simultaneous rounds, `samples` and `excluded`
+count eligible and rejected rounds with the exact six PIDs. Eligible rounds
+must finish before stop and have six valid readings. `cpuSeconds` is the
+difference between the first and last eligible sums, with monotonic round
+starts `start` and `end` and duration `seconds`. Fewer than two distinct
+endpoints give a null delta. Without controller evidence, windows are empty.
+
+Disk bytes measure each stopped SQLite file. The watcher never
 opens a live database. Recovery runs from the first round seeing a new PID
 to completion of the first round confirming the highest previously sampled
 peer finality or a descendant. A null duration means recovery remained

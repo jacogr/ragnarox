@@ -83,3 +83,113 @@ class Coverage:
         if self.pending is not None:
             stats["maxLagSeconds"] = max(stats["maxLagSeconds"], finished - self.pending)
         return stats
+
+
+class ResourceUsage:
+    """Keep process counters separate from synchronized six-owner deltas."""
+
+    def __init__(self, lifetimes=None):
+        """Track one cumulative reading per PID and two endpoints per lifetime."""
+        self.lifetimes = lifetimes or {}
+        self.current = {}
+        self.owner = {}
+        self.ambiguous = set()
+        self.latest = {}
+        self.peaks = {}
+        self.counts = [dict(valid=0, missing=0, invalid=0, outside=0, offline=0) for _ in range(6)]
+        self.windows = {phase: dict(samples=0, excluded=0) for phase in self.lifetimes}
+        self.bindings = {}
+        # A PID present in two lifetime manifests cannot identify a single process.
+        for ids, launch, _, closed in self.lifetimes.values():
+            for i, pid in enumerate(ids):
+                if pid in self.bindings:
+                    self.ambiguous.add(pid)
+                self.bindings[pid] = (i, launch, closed)
+
+    def reading(self, row, i, pid):
+        """Ignore unavailable ps records without replacing the last good counter."""
+        counts = self.counts[i]
+        # An offline marker breaks process continuity, even for the same number.
+        if pid is None:
+            self.current.pop(i, None)
+            counts["offline"] += 1
+            return None
+        # A returning PID may now refer to another process.
+        if pid in self.owner and (self.owner[pid] != i or self.current.get(i) != pid):
+            self.ambiguous.add(pid)
+        self.owner[pid] = i
+        self.current[i] = pid
+        # The ps call precedes SDK replies, which may finish after shutdown.
+        if self.lifetimes:
+            owner, launch, closed = self.bindings.get(pid, (None, 0, 0))
+            if owner != i or not launch <= row["start"] < closed:
+                counts["outside"] += 1
+                return None
+        record = row["usage"].get(str(pid))
+        # ps can miss a published PID during shutdown.
+        if record is None:
+            counts["missing"] += 1
+            return None
+        cpu, rss = record.get("cpu"), record.get("rss")
+        # A new process can have zero CPU. A zero resident set can mark exit.
+        if not (type(cpu) in (float, int) and 0 <= cpu < float("inf") and type(rss) is int and rss > 0):
+            counts["invalid"] += 1
+            return None
+        # Never bridge a reset or combine distinct processes under one PID.
+        if cpu < self.latest.get(pid, 0):
+            self.ambiguous.add(pid)
+        if pid in self.ambiguous:
+            counts["invalid"] += 1
+            return None
+        counts["valid"] += 1
+        self.latest[pid] = cpu
+        self.peaks[pid] = max(self.peaks.get(pid, 0), rss)
+        return cpu
+
+    def observe(self, row, owner):
+        """Only simultaneous complete rounds can supply comparison endpoints."""
+        ids = tuple(sample["pid"] for sample in row["samples"])
+        values = [self.reading(row, i, pid) for i, pid in enumerate(ids, owner)]
+        # Only the matching cohort can contribute a simultaneous round.
+        for phase, (expected, launch, stop, _) in self.lifetimes.items():
+            if ids != expected:
+                continue
+            window = self.windows[phase]
+            # Reject incomplete readings and rounds straddling shutdown.
+            if None in values or not launch <= row["start"] <= row["end"] < stop:
+                window["excluded"] += 1
+                continue
+            window.setdefault("first", (row["start"], sum(values)))
+            window["last"] = (row["start"], sum(values))
+            window["samples"] += 1
+
+    def report(self, stats):
+        """Publish sampled cumulative CPU separately from like-for-like windows."""
+        # Preserve observation counts even for an excluded lifetime.
+        for stat, counts in zip(stats, self.counts):
+            stat["resourceSamples"] = counts
+        # Exclude even earlier readings when later evidence makes identity uncertain.
+        for pid, cpu in self.latest.items():
+            if pid not in self.ambiguous:
+                stat = stats[self.owner[pid]]
+                stat["cpu"][str(pid)] = cpu
+                stat["rssKiB"] = max(stat["rssKiB"], self.peaks[pid])
+        windows = {}
+        # Each restart opens an independent comparison interval.
+        for phase, window in self.windows.items():
+            ids = self.lifetimes[phase][0]
+            result = windows[phase] = dict(samples=window["samples"], excluded=window["excluded"],
+                                           sampledCpuSeconds=None, cpuSeconds=None)
+            # Do not publish a partial sum as a six-process total.
+            if self.ambiguous.intersection(ids) or not set(ids).issubset(self.latest):
+                continue
+            result["sampledCpuSeconds"] = sum(self.latest[pid] for pid in ids)
+            # One reading gives a cumulative counter but no comparable interval.
+            if window["samples"] < 2:
+                continue
+            start, before = window["first"]
+            end, after = window["last"]
+            # Equal timestamps cannot establish an elapsed interval.
+            if end > start:
+                result.update(start=start, end=end, seconds=end - start, cpuSeconds=after - before)
+        return dict(ambiguousPids=sorted(self.ambiguous), windows=windows)

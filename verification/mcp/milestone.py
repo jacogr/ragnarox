@@ -19,7 +19,7 @@ from mcp.types import CONNECTION_CLOSED
 
 from backfill import Walk, watch_independent
 from client import connect
-from sampling import Coverage
+from sampling import Coverage, ResourceUsage
 
 PIN = "161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b"
 OWNERS = range(6)
@@ -302,7 +302,34 @@ def validate_poll(node, ranks, sample, walk, last):
     return height, meta
 
 
-def reconcile(nodes, rows):
+def resource_lifetimes(base):
+    """Use optional stopped controller evidence to bound simultaneous readings."""
+    path = base / "lifecycle.jsonl"
+    # Legacy and independently sampled runs may have no controller timeline.
+    if not path.exists():
+        return {}
+    events = {}
+    # Never overwrite an earlier boundary with a second marker.
+    for line in path.read_text().splitlines():
+        item = json.loads(line)
+        check(item["event"] not in events, "duplicate lifecycle event")
+        events[item["event"]] = item["monotonic_ns"] / 1e9
+    windows = {}
+    previous = 0
+    # Keep replaced owners separate even if a PID is recycled.
+    for phase in ("first", "restart"):
+        if phase + "_launch" not in events:
+            continue
+        launch, stop, closed = (events[phase + "_" + tag] for tag in ("launch", "stop", "closed"))
+        check(previous <= launch < stop <= closed, "resource lifetime order")
+        previous = closed
+        ids = tuple(int((base / f"{i}.{phase}.pid").read_text()) for i in OWNERS)
+        check(all(pid > 0 for pid in ids), "resource PID")
+        windows[phase] = (ids, launch, stop, closed)
+    return windows
+
+
+def reconcile(nodes, rows, lifetimes=None):
     """Report the intersection of six independently proven finalized prefixes."""
     chain = path(nodes[0])
     ranks = {key: i for i, key in enumerate(chain)}
@@ -311,6 +338,7 @@ def reconcile(nodes, rows):
     pids = [None] * 6
     recovery = [None] * 6
     stats = [dict(reads=0, gaps=Counter(), cpu={}, rssKiB=0, restarts=[]) for _ in OWNERS]
+    usage = ResourceUsage(lifetimes)
     baseline = start = end = finished = None
     last_read = [None] * 6
     coverage = [Coverage() for _ in OWNERS]
@@ -357,6 +385,7 @@ def reconcile(nodes, rows):
             before = heights.copy()
             owner = 0
         end = row["end"]
+        usage.observe(row, owner)
         # Retain position ordering even after the active roster changes.
         for i, sample in enumerate(row["samples"], owner):
             stat = stats[i]
@@ -369,11 +398,6 @@ def reconcile(nodes, rows):
                     recovery[i] = dict(start=row["start"] - start, peerTarget=chain[target], seconds=None)
                     stat["restarts"].append(recovery[i])
                 pids[i] = pid
-                usage = row["usage"].get(str(pid))
-                # A process can exit between publication and the ps call.
-                if usage:
-                    stat["cpu"][str(pid)] = usage["cpu"]
-                    stat["rssKiB"] = max(stat["rssKiB"], usage["rss"])
             height = None
             # Even a stale ancestry walk may contain a successful heads reply.
             if "heads" in sample:
@@ -444,7 +468,7 @@ def reconcile(nodes, rows):
                 stoppedDescendants=len(chain) - 1 - baseline, skipped=skipped,
                 skippedSlots=sum(b - a + 1 for a, b in skipped),
                 offChain=len({k for n in nodes for k in n["history"] if k not in ranks}),
-                owners=stats, elapsed=finished - start, longestRoundSeconds=longest)
+                owners=stats, resources=usage.report(stats), elapsed=finished - start, longestRoundSeconds=longest)
 
 
 def audit(base, log, rotating=False):
@@ -481,7 +505,7 @@ def audit(base, log, rotating=False):
     evidence = agreement(nodes)
     # Only replay observations once the stopped chain is agreed.
     with log.open() as stream:
-        report = reconcile(nodes, map(json.loads, stream))
+        report = reconcile(nodes, map(json.loads, stream), resource_lifetimes(base))
     # Measure archive sizes after all writers have exited.
     for i, stat in enumerate(report["owners"]):
         stat["archiveBytes"] = (base / str(i) / "node.sqlite").stat().st_size
