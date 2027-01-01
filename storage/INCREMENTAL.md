@@ -309,3 +309,68 @@ This is a correctness experiment. It still scans the accepted metadata,
 rebuilds the packed output and uses linear searches for keys and parents.
 Skipping prefix payloads does not bound total open work or establish a
 speedup.
+
+### Publishing a catalog and its owner receipt
+
+The [native publication probe](../verification/storage/prefix_pair.xlls)
+uses a private stopped journal and a separate trusted owner directory.
+One operator holds the journal's existing exclusive lock until the last
+read. Both directory roots must already be durable and under the caller's
+control. The caller supplies the last acknowledged receipt independently
+of these files and an exact accepted selection. No node, signing path or
+live database reads these files.
+
+The owner file `receipt` is 282 bytes. It contains `RXO1`, one slot byte
+(0 or 1), the complete 213-byte RXT1 tip, the 32-byte RXV1 commitment and
+a BLAKE2b-256 checksum of the preceding 250 bytes. The checksum detects
+damage. Trust comes from the owner and the independent acknowledgment.
+Only explicit provisioning of a fresh owner can start from generation zero.
+
+1. Check the observed journal tip against the exact selection. Authenticate
+   the owner's current slot and recover through the selected tip. An absent
+   selected catalog permits full verified replay across the acknowledged
+   floor. An unavailable owner, damaged receipt, bad slot or other read
+   error fails the operation. Neither staging file nor the alternate slot
+   participates in selection.
+2. On explicit advance, write `rxv.pending` in the journal directory,
+   sync and close it, rename it over the inactive `rxv.a` or `rxv.b` and
+   sync that directory. The old owner and its selected slot remain intact.
+3. Repeat the write, file barrier, close, rename and directory barrier in
+   the owner directory for the new receipt. Return the new acknowledgment
+   only after both directory barriers. On failure discard the trial reader
+   and reopen under a new lock.
+4. After an uncertain owner rename, require the alternate slot and exact
+   selected tip. Replay from zero across the acknowledged floor, compare
+   the rebuilt catalog with any present selected file and reconstruct the
+   entire receipt. Repeat the barriers before admitting the reader. A retry
+   at that tip returns the same receipt without another slot change.
+
+The [offline driver](../verification/storage/prefix_pair.py) pauses a
+native writer after an interior publication, provisions the first catalog,
+then advances the journal with both forks retained. Fresh processes exit
+after one staged byte, file sync and close, rename, and directory sync for
+each file. Reopen checks the old or new owner, all selected paths and an
+idempotent retry. Signed histories target the gap after the catalog
+directory barrier and the gap after the owner rename before its barrier.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/prefix_pair.py --level 0 \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/prefix_pair.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```
+
+Process exits exercise visible file states and descriptor release. They
+cannot establish how a device behaves on power loss. An independent owner
+must retain its acknowledged floor and reconcile an uncertain advance
+before choosing another target. Rolling back all trusted inputs together
+is outside this experiment.
+
+For a later matched growth comparison, reuse the same Tiny scales, Full
+controls, accepted histories and lookup order. Vary the verified prefix
+on each fixed log and compare full replay, suffix recovery and lost
+acknowledgment recovery. Report publication barriers separately from open,
+first lookup and the remaining reads. Account for both disk slots, owner
+bytes, pinned output, cache input, replay scratch, shared reconstruction
+buffers and worker RSS separately.
