@@ -18,6 +18,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
 from client import connect
+from sampling import Coverage
 
 PIN = "161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b"
 OWNERS = range(6)
@@ -47,9 +48,23 @@ async def request(client, tool, **args):
     return data
 
 
+async def measured(client, sample, tool, **args):
+    """Retain tool boundaries on stale replies, session timeout and disconnect."""
+    call = dict(tool=tool, start=time.monotonic(), returned=False)
+    sample.setdefault("calls", []).append(call)
+    # The outcome reflects successful SDK validation independently of later pages.
+    try:
+        data = await request(client, tool, **args)
+        call["returned"] = True
+        return data
+    # Cancellation during the tool still needs an end timestamp.
+    finally:
+        call["end"] = time.monotonic()
+
+
 async def capture(client, sample, previous):
     """Pin each new segment to one heads revision. Retry from previous on stale."""
-    heads = sample["heads"] = await request(client, "heads")
+    heads = sample["heads"] = await measured(client, sample, "heads")
     target = heads["finalized"]
     # An unchanged tip already has a verified segment in the transcript.
     if target == previous:
@@ -59,7 +74,7 @@ async def capture(client, sample, previous):
     ceiling = target["slot"] + 1
     # Walk explicit parent hashes without a fixed limit on the number of pages.
     while True:
-        page = await request(client, "ancestry", hash=key, depth=16, revision=heads["revision"])
+        page = await measured(client, sample, "ancestry", hash=key, depth=16, revision=heads["revision"])
         sample["pages"].append(page)
         blocks = page["blocks"]
         check(1 <= len(blocks) <= 16 and blocks[-1]["slot"] < ceiling, "non-descending page")
@@ -247,6 +262,7 @@ def reconcile(nodes, rows):
     stats = [dict(reads=0, gaps=Counter(), cpu={}, rssKiB=0, restarts=[]) for _ in OWNERS]
     baseline = start = end = finished = None
     last_read = [None] * 6
+    coverage = [Coverage() for _ in OWNERS]
     longest = 0
     # Stream long runs without retaining every SDK reply in memory.
     for row in rows:
@@ -282,18 +298,21 @@ def reconcile(nodes, rows):
                 if usage:
                     stat["cpu"][str(pid)] = usage["cpu"]
                     stat["rssKiB"] = max(stat["rssKiB"], usage["rss"])
+            height = None
             # Even a stale ancestry walk may contain a successful heads reply.
             if "heads" in sample:
+                check(pid is not None, "offline answer")
                 height = validate(nodes[i], ranks, sample, heights[i], last[i])
                 last[i] = sample["heads"]
             # An unavailable session cannot supply any ancestry evidence.
             else:
                 check("gap" in sample and not sample["pages"], "missing heads")
+            verified = heights[i] if "gap" in sample else height
+            coverage[i].observe(sample, row["start"], end, height, verified)
             # Count the interruption without advancing the verified prefix.
             if "gap" in sample:
                 stat["gaps"][sample["gap"]] += 1
                 continue
-            check(pid is not None, "offline answer")
             heights[i] = height
             stat["reads"] += 1
             stat["maxReadGapSeconds"] = max(stat.get("maxReadGapSeconds", 0), end - (last_read[i] or start))
@@ -311,6 +330,8 @@ def reconcile(nodes, rows):
     for i, stat in enumerate(stats):
         stat["maxReadGapSeconds"] = max(stat["maxReadGapSeconds"], finished - last_read[i])
         stat["lastConfirmed"] = chain[heights[i]]
+        stat["lastObserved"] = last[i]["finalized"]["hash"]
+        stat.update(coverage[i].finish(finished, ranks[stat["lastObserved"]], heights[i]))
     common = min(heights)
     live = [block(nodes[0], k) for k in chain[baseline:common + 1]]
     skipped = [[a["slot"] + 1, b["slot"] - 1] for a, b in zip(live, live[1:])

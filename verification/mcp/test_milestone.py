@@ -73,6 +73,9 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
             failed = await sample_owner(None, None, 7, prior)
             self.assertEqual(failed, dict(pid=7, gap="disconnected", pages=[]))
             recovered = await sample_owner(None, None, 8, prior)
+            call, = recovered.pop("calls")
+            self.assertEqual((call["tool"], call["returned"]), ("heads", True))
+            self.assertLessEqual(call["start"], call["end"])
             self.assertEqual(recovered, dict(pid=8, heads=heads, pages=[]))
             query.assert_awaited_once_with(None, "heads")
 
@@ -109,6 +112,7 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
 
         with patch("milestone.request", query):
             await capture(None, sample, block(node, PIN))
+        self.assertEqual(len(sample.pop("calls")), 64)
         self.assertEqual(len(sample["pages"]), 63)
         first = example()[1][0]
         rows = [first, row(1, sample), dict(finished=2)]
@@ -118,6 +122,54 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
         blocks[0] = blocks[1]
         with self.assertRaisesRegex(ValueError, "ancestry edge"):
             reconcile([node]*6, rows)
+
+    async def test_tool_timeout(self):
+        """A stalled page preserves heads timing and records the interrupted call."""
+        @asynccontextmanager
+        async def connect(binary, directory):
+            """Avoid starting a subprocess in the timeout fixture."""
+            yield None
+
+        _, rows = example()
+        replies = [rows[1]["samples"][0]["heads"], TimeoutError()]
+        with patch("milestone.connect", connect), patch("milestone.request", side_effect=replies):
+            sample = await sample_owner(None, None, 2, None)
+        self.assertEqual(sample["gap"], "TimeoutError")
+        self.assertEqual([(c["tool"], c["returned"]) for c in sample["calls"]],
+                         [("heads", True), ("ancestry", False)])
+        self.assertLessEqual(sample["calls"][0]["end"], sample["calls"][1]["start"])
+
+    def test_stale_coverage(self):
+        """A stale page leaves a verified prefix behind despite a timely heads reply."""
+        nodes, rows = example()
+        sample = rows[1]["samples"][0]
+        sample.update(gap="stale", pages=[], calls=[
+            dict(tool="heads", start=1.1, end=1.2, returned=True),
+            dict(tool="ancestry", start=1.2, end=1.4, returned=False)])
+        owner = reconcile(nodes, rows)["owners"][0]
+        self.assertEqual((owner["headsReads"], owner["reads"]), (3, 2))
+        self.assertEqual(owner["incompleteSnapshots"], {"stale": 1})
+        self.assertEqual(owner["missingHeads"], {})
+        self.assertEqual(owner["maxReadGapSeconds"], 2)
+        self.assertAlmostEqual(owner["maxHeadsGapSeconds"], 1.3)
+        self.assertEqual((owner["maxLagBlocks"], owner["lagBlocks"], owner["maxLagSeconds"]), (1, 0, 1))
+        self.assertEqual(owner["tools"]["ancestry"]["returned"], 0)
+        sample["calls"][1]["start"] = 1.1
+        with self.assertRaisesRegex(ValueError, "tool interval"):
+            reconcile(nodes, rows)
+
+    def test_unresolved_lag(self):
+        """Measure the tail from observed staleness and keep the count conservative."""
+        nodes, rows = example()
+        rows[0]["samples"][1] = dict(pid=None, pages=[], gap="offline")
+        rows[2]["samples"][1].update(pages=[], gap="TimeoutError")
+        result = reconcile(nodes, rows)
+        owner = result["owners"][1]
+        self.assertEqual(owner["missingHeads"], {"offline": 1})
+        self.assertEqual(owner["maxHeadsGapSeconds"], 1.5)
+        self.assertEqual(owner["lagBlocks"], 1)
+        self.assertEqual(owner["maxLagSeconds"], .5)
+        self.assertEqual(result["descendants"], 0)
 
     def test_disconnect(self):
         """Recover a returning PID while excluding another owner’s stale tail."""
