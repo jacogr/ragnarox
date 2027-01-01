@@ -605,7 +605,7 @@ python3 -B verification/storage/retention_plan.py --level 3 \
 ### Scoped reader drain on a stopped store
 
 The [native guard](../verification/storage/reader_drain.xlls) tests one
-private five-version RXD1 fixture on Darwin arm64. A bounded reader opens a
+private five-version RXD1 fixture. A bounded reader opens a
 separate log descriptor. Its reads can outlive the stable journal lock.
 Acquiring that lock alone therefore leaves a gap in any retirement proof.
 
@@ -652,6 +652,9 @@ These locks are advisory. A nonparticipating reader can open the same
 file without taking one. The host must independently establish exclusive
 control of admission, including all earlier readers. The experiment
 cannot discover an unknown reader or protect against path replacement.
-The driver refuses non-Darwin platforms. Other kernels and filesystems
-require independent validation. No durable flag, generation switch,
+The driver accepts Darwin and Linux x86_64 or aarch64. The master-only
+Verify storage workflow runs both levels after transactions on each native
+Linux runner. The driver reports kernel, machine and level. An unsupported
+host or unexpected lock outcome fails the run. Only claim results on
+hosts and filesystems with passing controls. No durable flag, generation switch,
 deletion, production reader or signing change is involved.

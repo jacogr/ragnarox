@@ -2,7 +2,7 @@
 # Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Check scoped advisory reader drain on a private Darwin fixture."""
+"""Check scoped advisory reader drain on a private local fixture."""
 
 import argparse
 from contextlib import contextmanager
@@ -284,11 +284,14 @@ def main():
     parser.add_argument("--level", choices=("0", "3"), default="3")
     parser.add_argument("--worker", nargs=3)
     args = parser.parse_args()
-    require(sys.platform == "darwin", "unsupported flock semantics for this probe")
+    host = os.uname()
+    supported = sys.platform == "darwin" or (sys.platform == "linux" and host.machine in ("x86_64", "aarch64"))
+    require(supported, f"unsupported reader drain host {host.sysname} {host.machine}")
     # Workers reopen the exact shared object and inherit no trusted log descriptor.
     if args.worker:
         worker(*args.worker)
         return
+    print("checking scoped reader drain", host.sysname, host.release, host.machine, "-O" + args.level, flush=True)
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         root = Path(tmp)
         lib = native(bridge(root, "-O" + args.level, Path(__file__).with_suffix(".xlls")))
@@ -306,7 +309,7 @@ def main():
             refusals(lib, root, data, h)
             require(log.read() == h.log and (root / "db/tip").read_bytes() == h.tips[5]
                     and (root / "owner/receipt").read_bytes() == expected(h, 5, 0)[1], "store changed")
-    print("verified scoped reader drain", sys.platform, "-O" + args.level)
+    print("verified scoped reader drain", host.sysname, host.machine, "-O" + args.level)
 
 
 # This driver owns all private fixture lifetimes.
