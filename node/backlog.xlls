@@ -3,7 +3,10 @@
 
 ; An inclusive interval of delivery positions within one electorate.
 ; A zero first round denotes an empty interval. No wire or signer lives here.
-%Backlog = &struct { first: i64, phase: i8, last: i64, endPhase: i8, coldThrough: i64 }
+%Backlog = &struct {
+	first: i64, phase: i8, last: i64, endPhase: i8, coldThrough: i64,
+	live: i64, livePhase: i8, remaining: i64
+}
 
 ; Cold positions 1..N visit N, then 1..N-1. The previous round gets
 ; both phases before an old fork can stall the ordered cursor. Keep the
@@ -16,30 +19,67 @@ define i64 @backlog.round(&const %Backlog ~lag) {
 	&ret sub i64 ~lag/first, 1
 }
 
-; Never manufacture a release in a skipped round or after a lone prevote.
+; A verified catch-up can skip the local precommit and entire later rounds.
 define i1 @backlog.follows(&const %Backlog ~lag, i64 %round, i8 %phase) {
 	&try icmp ne i64 %round, 0
 	&try icmp uge i8 %phase, 1
 	&try icmp ule i8 %phase, 2
-	; An empty interval can begin at either phase.
+	&try icmp ne i64 ~lag/remaining, -1
+	; An idle peer may already have confirmed the first phase.
 	&if icmp eq i64 ~lag/first, 0 { &ret true }
-	; A prevote can be followed only by its own precommit.
-	&if icmp eq i8 ~lag/endPhase, 1 {
-		&try icmp eq i64 %round, ~lag/last
+	; Within one round only its second phase can follow a prevote.
+	&if icmp eq i64 %round, ~lag/last {
+		&try icmp eq i8 ~lag/endPhase, 1
 		&ret icmp eq i8 %phase, 2
 	}
-	; Round zero has already been excluded even after integer wrap.
-	&try icmp eq i8 %phase, 1
-	&ret icmp eq i64 %round, &(add i64 ~lag/last, 1)
+	; Every newly entered round starts with a prevote.
+	&try icmp ugt i64 %round, ~lag/last
+	&ret icmp eq i8 %phase, 1
 }
 
-; Append only after the caller has checked continuity for every affected lane.
+; Match an authenticated address against the frozen live endpoints and count.
+; The cold prefix has no volatile demotion count after a restart.
+define i1 @backlog.matches(&const %Backlog ~lag, i1 %present) {
+	&try icmp ne i64 ~lag/first, 0
+	; The cold permutation is independent of later live demotions.
+	&if icmp ule i64 ~lag/first, ~lag/coldThrough { &ret true }
+	&try icmp ne i64 ~lag/remaining, 0
+	%start = icmp eq i64 ~lag/first, ~lag/live
+	; The first actual demotion can be separated from the cold prefix by a jump.
+	&if or i1 &(icmp ult i64 ~lag/first, ~lag/live), &(and i1 %start, &(icmp ult i8 ~lag/phase, ~lag/livePhase)) {
+		&ret xor i1 %present, true
+	}
+	; Neither the first verified demotion nor the tail can disappear.
+	&if and i1 %start, &(icmp eq i8 ~lag/phase, ~lag/livePhase) { &try %present }
+	; The exact tail must account for the final demoted wire.
+	&if and i1 &(icmp eq i64 ~lag/first, ~lag/last), &(icmp eq i8 ~lag/phase, ~lag/endPhase) {
+		&try %present
+		&ret icmp eq i64 ~lag/remaining, 1
+	}
+	%left = sub i64 ~lag/remaining, &(zext i1 %present to i64)
+	; Reserve at least the tail, even when the candidate was authenticated.
+	&try icmp ne i64 %left, 0
+	%rounds = sub i64 ~lag/last, ~lag/first
+	; More than half the round space can contain any representable count.
+	&if icmp ugt i64 %rounds, 9223372036854775807 { &ret true }
+	%span = sub i64 &(shl i64 %rounds, 1), &(zext i8 ~lag/phase to i64)
+	%slots = add i64 %span, &(zext i8 ~lag/endPhase to i64)
+	&ret icmp ule i64 %left, %slots
+}
+
+; Append only after the caller has checked order for every affected lane.
 define void @backlog.append(&ref %Backlog ~lag, i64 %round, i8 %phase) {
 	; A new interval starts at the first wire leaving memory.
 	&if icmp eq i64 ~lag/first, 0 {
 		~lag/first = %round
 		~lag/phase = %phase
 	}
+	; Remember the first exact endpoint even behind an unfinished cold scan.
+	&if icmp eq i64 ~lag/remaining, 0 {
+		~lag/live = %round
+		~lag/livePhase = %phase
+	}
+	~lag/remaining = add i64 ~lag/remaining, 1
 	~lag/last = %round
 	~lag/endPhase = %phase
 	&ret
@@ -47,6 +87,16 @@ define void @backlog.append(&ref %Backlog ~lag, i64 %round, i8 %phase) {
 
 ; Retire one ballot without advancing the independent resident cursor.
 define void @backlog.advance(&ref %Backlog ~lag) {
+	; Only a delivered live ballot consumes a demotion in this traversal.
+	&if icmp ugt i64 ~lag/first, ~lag/coldThrough {
+		~lag/remaining = sub i64 ~lag/remaining, 1
+	}
+	@backlog.step(~lag)
+	&ret
+}
+
+; A verified hole consumes one address without credit for any ballot.
+define void @backlog.step(&ref %Backlog ~lag) {
 	; The last item may be either phase.
 	&if and i1 &(icmp eq i64 ~lag/first, ~lag/last), &(icmp eq i8 ~lag/phase, ~lag/endPhase) {
 		~lag = zeroinitializer

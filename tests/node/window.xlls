@@ -5,6 +5,7 @@
 &cfg(define = "node_release_window") {
 	&import <llvm:memory> { @llvm.memset.p0.i64 }
 	&import <rx-node:outbox> { %Outbox, @outbox.available, @send.done }
+	&import <rx-node:backlog> { @backlog.matches, @backlog.step, @backlog.advance, @backlog.follows }
 	&import <rx-node:window> { @window.prefix, @window.reclaim }
 
 	; Give each item a recognizable payload and every remote an independent cursor.
@@ -56,7 +57,7 @@
 	}
 
 	; A delayed ballot and an independent proof can occupy different lanes.
-	&test "Tiny demotion preserves ticket identity and defers a sparse successor" {
+	&test "Tiny demotion preserves ticket identity and rejects a repeated address" {
 		~box: %Outbox
 		@fill(~box)
 		~box/queues[2]/cursor = 0
@@ -78,7 +79,7 @@
 		@send.done(~box/queues[2])
 		&try icmp eq i64 ~box/queues[2]/lag/first, 9
 		&try icmp eq i8 ~box/queues[2]/lag/phase, 1
-		%gap = &try(success) @window.reclaim(~box, 1, 12, 1)
+		%gap = &try(success) @window.reclaim(~box, 1, 9, 1)
 		&try !%gap
 		&try icmp eq i64 ~box/used, 62
 		&try icmp eq i8 ~box/outgoing[0][448], 2
@@ -94,5 +95,39 @@
 		&try(none) @window.reclaim(~box, 1, 12, 2)
 		&try icmp eq i64 ~box/used, 61
 		&try icmp eq i8 ~box/queues[2]/lag/endPhase, 1
+	}
+
+	; A later peer can veto a regression before any other queue changes.
+	&test "Tiny sparse history keeps real receipts distinct from holes" {
+		~box: %Outbox
+		@fill(~box)
+		~box/queues[0]/cursor = 0
+		~box/queues[5]/cursor = 0
+		&try &try(success) @window.reclaim(~box, 1, 1, 1)
+		~box/queues[5]/lag/remaining = -1
+		&try !&try(success) @window.reclaim(~box, 1, 3, 1)
+		&try icmp eq i64 ~box/queues[0]/lag/last, 1
+		&try icmp eq i64 ~box/used, 63
+		~box/queues[5]/lag/remaining = 1
+		&try &try(success) @window.reclaim(~box, 1, 3, 1)
+		~sweep = ~box/queues[0]/lag
+		&try &try(success) @window.reclaim(~box, 1, 5, 1)
+		&try icmp eq i64 ~sweep/last, 3
+		&try icmp eq i64 ~box/queues[0]/lag/remaining, 3
+		&try !@backlog.matches(~sweep, false)
+		&try @backlog.matches(~sweep, true)
+		@backlog.advance(~sweep)
+		; A sweep may visit holes without consuming its frozen final release.
+		&while icmp ult i64 ~sweep/first, 3 {
+			&try @backlog.matches(~sweep, false)
+			&try !@backlog.matches(~sweep, true)
+			@backlog.step(~sweep)
+		}
+		&try !@backlog.matches(~sweep, false)
+		&try @backlog.matches(~sweep, true)
+		&try !@backlog.follows(~sweep, 4, 2)
+		&try !@backlog.follows(~sweep, 0, 1)
+		&try @backlog.follows(~sweep, -1, 1)
+		&try icmp eq i64 ~box/queues[0]/lag/first, 1
 	}
 }

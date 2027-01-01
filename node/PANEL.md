@@ -606,15 +606,24 @@ for level in 0 3; do
 done
 python3 -B verification/node/response.py
 python3 -B verification/node/pressure.py
+python3 -B verification/node/sparse.py
 python3 -B verification/node/test_repeated.py
 ```
 
 A full queue first reclaims the common retired prefix across the five
-remote transport pins. A stalled lane can move its oldest release to
-a consecutive interval of round and phase addresses only after the
-owner verifies the exact resident bytes. A gap defers signing until
-that lane drains. Compaction preserves the original ticket, generation,
-retry delay, attempt count and proof buffer.
+remote transport pins. Otherwise the owner verifies the oldest resident
+wire against storage and checks all affected lanes before shifting.
+A same-set catch-up can skip a precommit and entire rounds. Each lane
+keeps the first and last live demotion addresses and a count of the
+actual outstanding demotions. Live addresses must increase. A new
+round begins with a prevote. Compaction preserves the original ticket,
+generation, retry delay, attempt count and proof buffer.
+
+The offline sparse fixture withholds all receipts for 68 prevotes in
+odd rounds. Five other authorities sign intervening even-round proofs.
+After four demotions it compares the ordered deliveries with the local
+reservations and retained ballots, including releases 65 and 66. It
+also checks a replaced connection, a negative receipt and a cold reopen.
 
 Three failed attempts leave the oldest set-one ballot outstanding.
 Counting exhaustion as delivery would allow compaction to discard it.
@@ -658,8 +667,12 @@ reservation must bind that signer, genesis, authority, set, round,
 phase and message digest. Its completed signature must verify and equal
 the L signature byte for byte. Historical reads never reserve or sign.
 
-A cold scan alone may skip an address with no local L entry, consistent
-manifest counts and no G row. The serialized owner assumes intact,
+Cold and sparse live scans may step over an address only with no local
+L entry for that phase, consistent manifest counts and no corresponding
+G row. A local precommit requires its prevote. A gap consumes one turn
+without issuing a ticket or reducing the outstanding count. Neither
+live endpoint nor a retry can be skipped. Each secondary traversal
+uses its own frozen tail and count. The serialized owner assumes intact,
 committed SQLite transactions. A missing row still named by a manifest,
 an orphan L wire, L without G, pending G or completed G without L stops
 replay. A crash before local admission cannot create publication rights.

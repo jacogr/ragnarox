@@ -51,7 +51,7 @@
 	&import <rx-node:outbox> { %BallotRotation }
 	&import <rx-node:window> { @window.prefix, @window.reclaim, @window.restart }
 	&import <rx-node:retransmit> { @retransmit.ballot, @retransmit.demote }
-	&import <rx-node:backlog> { @backlog.advance, @backlog.round }
+	&import <rx-node:backlog> { @backlog.step, @backlog.round, @backlog.matches }
 }
 
 ; One predecessor may still have released ballots on the original connection.
@@ -375,13 +375,13 @@ define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
 ; Keep historical transport work separate from the signing gate.
 &cfg(define = "node_release_window") {
 	; Reconstruct the verified session after any intervening catalog updates.
-	define private ?%Bytes @vote.history(&ref %Live ~f, i64 %round, i8 %phase, i1 %cold) {
+	define private ?%Bytes @vote.history(&ref %Live ~f, i64 %round, i8 %phase, i1 %probe) {
 		%input = &try @vote.inputs(~f)
 		%session = &try @session.open(~f/chain, ~f/db, %input/heads, %input/history, %input/changes, ~f/journal/session)
 		; This checkpoint has a single stable replacement set.
 		&if icmp ne i64 %session/context/set/id, 1 { &ret(none) }
 		%pin = ~f/sets[0]/set/keys/data[~f/position]/bytes
-		&ret &try @retransmit.ballot(~f/chain, ~f/db, %session, ~f/voter, %pin, %round, %phase, %cold,
+		&ret &try @retransmit.ballot(~f/chain, ~f/db, %session, ~f/voter, %pin, %round, %phase, %probe,
 			~f/journal/session/ballots, ~f/sign, @slice.from(&addr(~f/wire[0]), &sizeof(%TinyBallot)))
 	}
 
@@ -424,20 +424,20 @@ define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
 			~lag = ~f/active/queues[%i]/lag
 			; A secondary read leaves the ordered historical address untouched.
 			&if icmp eq i8 %offer, &DeliveryOffer::History { ~lag = ~plan/later }
-			%cold = icmp ule i64 ~lag/first, ~lag/coldThrough
-			~wire = &try(success) @vote.history(~f, &(@backlog.round(~lag)), ~lag/phase, %cold)
-			; A cold gap has neither an L vote nor a G reservation.
+			%probe = @backlog.matches(~lag, false)
+			~wire = &try(success) @vote.history(~f, &(@backlog.round(~lag)), ~lag/phase, %probe)
+			&try @backlog.matches(~lag, &(icmp ne i64 ~wire/len, 0))
+			; A skipped phase has neither an L vote nor a G reservation.
 			&if icmp eq i64 ~wire/len, 0 {
-				&try %cold
 				&try icmp eq i64 ~f/active/queues[%i]/attempts, 0
 				; Skip a hole in the selected traversal only.
 				&if icmp eq i8 %offer, &DeliveryOffer::History {
-					@backlog.advance(~plan/later)
+					@backlog.step(~plan/later)
 					~f/active/queues[%i]/rotation = ~plan
 				; A verified empty head releases no signed bytes.
 				} &else {
 					&try !~plan/blocked
-					@backlog.advance(~f/active/queues[%i]/lag)
+					@backlog.step(~f/active/queues[%i]/lag)
 					@rotation.advance(~f/active/queues[%i])
 				}
 				&ret true
@@ -452,7 +452,7 @@ define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
 		&ret true
 	}
 
-	; A sparse extension waits for delivery. Invalid evidence stops the owner.
+	; Verify the oldest release and check every affected lane before demotion.
 	define private ?i1 @vote.room(&ref %Live ~f) {
 		%pin = zext i8 ~f/position to i64
 		%prefix = &try @window.prefix(~f/active, %pin)
@@ -475,7 +475,7 @@ define private i1 @vote.sign(&ref %Live ~f) {
 		; The outgoing handoff retains its original transport lifetime.
 		&if and i1 &(icmp eq i64 ~f/retained/set, 1), &(xor i1 &(@outbox.available(~f/active)), true) {
 			%ready = &try(success) @vote.room(~f)
-			; The sender continues to drain a gap without acquiring a signing right.
+			; Defer signing if a lane would break address order or overflow its count.
 			&if !%ready { &ret true }
 		}
 	}

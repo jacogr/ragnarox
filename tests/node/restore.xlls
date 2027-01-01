@@ -5,7 +5,7 @@
 &cfg(define = "node_release_window") {
 	&import <llvm:memory> { @llvm.memset.p0.i64 }
 	&import <rx-node:outbox> { %Outbox, %BallotRotation, @send.done }
-	&import <rx-node:backlog> { @backlog.round }
+	&import <rx-node:backlog> { @backlog.round, @backlog.matches, @backlog.step }
 	&import <rx-node:window> { @window.restart, @window.reclaim }
 	&import <rx-node:rotation> { @rotation.link, @rotation.pick, @rotation.sent, @rotation.result,
 		&DeliveryOffer::Head, &DeliveryOffer::Proof, &DeliveryOffer::Resident, &DeliveryOffer::History }
@@ -21,9 +21,9 @@
 		&try @window.restart(~box, 1, 1, %round)
 		&try icmp eq i64 ~box/queues[1]/lag/first, 0
 		~box/used = 1
-		%gap = &try(success) @window.reclaim(~box, 1, &(add i64 %round, 1), 1)
+		%gap = &try(success) @window.reclaim(~box, 1, &(sub i64 %round, 1), 1)
 		&try !%gap
-		%ok = &try(success) @window.reclaim(~box, 1, %round, 1)
+		%ok = &try(success) @window.reclaim(~box, 1, &(add i64 %round, 1), 1)
 		&try %ok
 		~n: i64 = 1
 		; Retiring the previous round once leaves only strictly older cold work.
@@ -40,6 +40,15 @@
 			~n = add i64 ~n, 1
 		}
 		&try icmp eq i64 &(@backlog.round(~box/queues[0]/lag)), %round
+		; Both skipped phases lie between the cold range and the first demotion.
+		&try !@backlog.matches(~box/queues[0]/lag, true)
+		&try @backlog.matches(~box/queues[0]/lag, false)
+		@backlog.step(~box/queues[0]/lag)
+		&try @backlog.matches(~box/queues[0]/lag, false)
+		@backlog.step(~box/queues[0]/lag)
+		&try icmp eq i64 ~box/queues[0]/lag/remaining, 1
+		&try !@backlog.matches(~box/queues[0]/lag, false)
+		&try @backlog.matches(~box/queues[0]/lag, true)
 		@send.done(~box/queues[0])
 		&ret icmp eq i64 ~box/queues[0]/lag/first, 0
 	}
@@ -86,5 +95,40 @@
 		&try icmp eq i8 %past, &DeliveryOffer::History
 		&try icmp eq i64 &(@backlog.round(~plan/later)), 16
 		&try icmp eq i8 ~plan/later/phase, 2
+	}
+
+	; A restart forgets pending results and starts a clean cold traversal.
+	&test "Tiny sparse gaps and late retry receipts cannot cross a restart" {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		~box/used = 2
+		&try &try(success) @window.reclaim(~box, 1, 1, 1)
+		&try &try(success) @window.reclaim(~box, 1, 3, 1)
+		~plan: %BallotRotation
+		@rotation.link(~box/queues[0], 1, false)
+		%first = @rotation.pick(~box/queues[0], 0, 0, ~plan)
+		&try icmp eq i8 %first, &DeliveryOffer::Head
+		@rotation.sent(~box/queues[0], ~plan, %first, 1, 10)
+		@rotation.result(~box/queues[0], 1, 10, true, 1)
+		&try @backlog.matches(~box/queues[0]/lag, false)
+		@backlog.step(~box/queues[0]/lag)
+		@rotation.link(~box/queues[0], 2, false)
+		&try icmp eq i64 ~box/queues[0]/lag/remaining, 1
+		&try icmp eq i64 ~box/queues[0]/lag/first, 2
+		; Lane two still owns the original demoted prevote.
+		@rotation.link(~box/queues[2], 3, false)
+		%head = @rotation.pick(~box/queues[2], 0, 0, ~plan)
+		@rotation.sent(~box/queues[2], ~plan, %head, 3, 20)
+		@rotation.result(~box/queues[2], 3, 20, false, 1)
+		%retry = @rotation.pick(~box/queues[2], 0, 101, ~plan)
+		&try icmp eq i8 %retry, &DeliveryOffer::Head
+		@rotation.sent(~box/queues[2], ~plan, %retry, 3, 21)
+		&try @window.restart(~box, 1, 1, 5)
+		@rotation.result(~box/queues[2], 3, 21, true, 102)
+		&try icmp eq i64 ~box/queues[2]/ticket, 0
+		&try icmp eq i64 ~box/queues[2]/lag/remaining, 0
+		&try icmp eq i8 ~box/queues[2]/lag/phase, 1
+		&try icmp eq i64 &(@backlog.round(~box/queues[2]/lag)), 4
+		&try icmp eq i64 &(@backlog.round(~box/queues[0]/lag)), 4
 	}
 }

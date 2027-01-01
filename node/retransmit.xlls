@@ -9,14 +9,14 @@
 &import <rx-finality:session> { %VoterSession }
 &import <rx-finality:signing> { %SigningSpace, @signing.response }
 &import <rx-finality:tally> { @finality.same }
-&import <rx-finality:vote> { @finality.encode, @finality.decode }
+&import <rx-finality:vote> { %SignedVote, @finality.encode, @finality.decode }
 &import <rx-node:outbox> { %Outbox }
 &import <rx-node:window> { @window.reclaim }
 &import <rx-node:capacity> { %TinyBallot }
 &import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.finish }
 &import <rx-storage:ballots> { %BallotSpace, @storage.ballots }
 
-; Cold replay can encounter skipped phases. Absence of L alone proves nothing.
+; Cold and live scans can encounter skipped phases. Absence of L alone proves nothing.
 define private i1 @retransmit.absent(&const %Store ~db, %Bytes %signer, i64 %set, i64 %round, i8 %phase) {
 	~key: [50 x i8]
 	~w = @writer.from(@slice.from(&addr(~key[0]), 50))
@@ -35,9 +35,9 @@ define private i1 @retransmit.absent(&const %Store ~db, %Bytes %signer, i64 %set
 }
 
 ; Rebuild only a previously admitted local wire. The serialized owner supplies
-; a fresh verified session and disjoint scratch. Empty success is a cold gap.
+; a fresh verified session and disjoint scratch. Empty success is a verified gap.
 define ?%Bytes @retransmit.ballot(&const %Chain ~chain, &const %Store ~db, %VoterSession %session,
-		i64 %voter, %Bytes %pin, i64 %round, i8 %phase, i1 %cold,
+		i64 %voter, %Bytes %pin, i64 %round, i8 %phase, i1 %probe,
 		&ref %BallotSpace ~ballots, &ref %SigningSpace ~sign, %Slice(i8) %dst) {
 	%set = %session/context/set
 	; Refuse any mismatched historical position before indexing the roster.
@@ -51,38 +51,55 @@ define ?%Bytes @retransmit.ballot(&const %Chain ~chain, &const %Store ~db, %Vote
 	; There is no third voting phase.
 	&if icmp ugt i8 %phase, 2 { &ret(none) }
 	%both = &try @storage.ballots(~chain/config, ~db, %session/heads, %set, %round, ~ballots)
-	~items = %both/votes
-	; Phase two has an independent manifest range.
-	&if icmp eq i8 %phase, 2 { ~items = %both/commits }
-	~index: i64 = -1
-	~i: i64 = 0
-	; No other signer's ballot can fill the local slot.
-	&while icmp ult i64 ~i, ~items/len {
-		; An equivocation cannot be a replay source.
-		&if icmp eq i64 ~items/data[~i]/voter, %voter {
-			; Two retained ranks make the local response ambiguous.
-			&if icmp ne i64 ~index, -1 { &ret(none) }
-			~index = ~i
+	~found: i1 = false
+	~selected: %SignedVote = zeroinitializer
+	~part: i8 = 1
+	; A skipped address must be consistent with both phases of this round.
+	&while icmp ule i8 ~part, 2 {
+		~items = %both/votes
+		; Each phase has a separate authenticated manifest range.
+		&if icmp eq i8 ~part, 2 { ~items = %both/commits }
+		~index: i64 = -1
+		~i: i64 = 0
+		; A second local rank makes the historical release ambiguous.
+		&while icmp ult i64 ~i, ~items/len {
+			; Other signers cannot fill this position.
+			&if icmp eq i64 ~items/data[~i]/voter, %voter {
+				; Preserve both ranks as evidence without relaying either.
+				&if icmp ne i64 ~index, -1 { &ret(none) }
+				~index = ~i
+			}
+			~i = add i64 ~i, 1
 		}
-		~i = add i64 ~i, 1
+		; Any local reservation requires the exact retained wire.
+		&if icmp eq i64 ~index, -1 {
+			; Refuse a pending, malformed or unreadable reservation.
+			&if !@retransmit.absent(~db, %pin, %set/id, %round, ~part) { &ret(none) }
+		; Verify every local phase before exposing a wire.
+		} &else {
+			; A local precommit cannot exist without its preceding prevote.
+			&if and i1 &(icmp eq i8 ~part, 2), &(xor i1 ~found, true) { &ret(none) }
+			%item = ~items/data[~index]
+			%block = &try @chain.find(~chain, %item/vote/target/hash)
+			%target = &try @chain.target(~chain, %block)
+			; Historical headers and posteriors must match before rebuilding the intent.
+			&if !@finality.same(%target, %item/vote/target) { &ret(none) }
+			%signature = &try @signing.response(~chain, ~db, %session/context, %round, %voter, ~part, %block, ~sign)
+			; The completed reservation and retained wire must carry the same signature.
+			&if !@str.equal(%item/signature, %signature) { &ret(none) }
+			~found = true
+			; Encode only the requested phase after both checks complete.
+			&if icmp eq i8 ~part, %phase { ~selected = %item }
+		}
+		~part = add i8 ~part, 1
 	}
-	; Live demotions always name a specific release and can never skip a hole.
-	&if icmp eq i64 ~index, -1 {
-		; A resident or demoted ballot must have a retained copy.
-		&if !%cold { &ret(none) }
-		; Even an incomplete G row forbids treating this address as empty.
-		&if !@retransmit.absent(~db, %pin, %set/id, %round, %phase) { &ret(none) }
+	; A required endpoint can never be treated as an unissued position.
+	&if icmp eq i8 ~selected/vote/phase, 0 {
+		; Demotion and dense addresses require concrete evidence.
+		&if !%probe { &ret(none) }
 		&ret zeroinitializer
 	}
-	%item = ~items/data[~index]
-	%block = &try @chain.find(~chain, %item/vote/target/hash)
-	%target = &try @chain.target(~chain, %block)
-	; Compare the header and posterior before reconstructing the G intent.
-	&if !@finality.same(%target, %item/vote/target) { &ret(none) }
-	%signature = &try @signing.response(~chain, ~db, %session/context, %round, %voter, %phase, %block, ~sign)
-	; Both the released L wire and the completed G reply must retain these bytes.
-	&if !@str.equal(%item/signature, %signature) { &ret(none) }
-	&ret &try @finality.encode(~chain/config, %set, %item, %dst)
+	&ret &try @finality.encode(~chain/config, %set, ~selected, %dst)
 }
 
 ; Verify the oldest resident bytes before changing any peer cursor or ticket.
