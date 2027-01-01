@@ -1,7 +1,9 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; Verify each immutable link against the electorate at its predecessor.
+; Keep the authenticated read, immediate tally and link completion with
+; the walk. Xllc private access is file-scoped. The public entry points
+; used by ballots, tally and round always start without adjacent evidence.
 &import <lib:slice> { %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-chain:history> { %Chain, @chain.find, @chain.target, @chain.ancestor }
@@ -10,14 +12,526 @@
 &import <rx-storage:progress> { %Progress, &ProgressKind::Start, &ProgressKind::Next, &ProgressKind::Catchup,
 	&ProgressKind::Commit, @progress.current, @progress.previous }
 &import <rx-storage:ballots> { @storage.ballots }
-&import <rx-finality:tally> { &BallotCopyLimit }
+&import <rx-finality:tally> { &BallotCopyLimit, %StoredTally, %VotePair, %PhaseSpace, %PhaseTally, @finality.same }
+&import <rx-finality:round> { %VoterRoundSpace, @round.active, @round.evaluate, @round.scoped }
+&import <rx-chain:history> { %ChainTarget }
+&import <rx-storage:ballots> { %BallotSpace, %Manifest, @ballot.snapshot, @ballot.open, @ballot.key, @ballot.address }
+&import <rx-storage:backend> { @store.begin, @store.read, @store.finish }
+&import <rx-storage:catalog> { %Catalog }
+&import <lib:slice> { %Bytes, @slice.sub, @slice.overlaps }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <lib:writer> { %Writer, @writer.from, @writer.le16 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-finality:vote> { %Electorate, %SignedVote, @voter.valid, @voter.enabled, @voter.threshold, @finality.unverified,
+	@finality.verify, @finality.message, @vote.same, %BallotMessages }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <lib:reader> { %Reader, @reader.from, @reader.le16, @reader.take, @reader.empty }
+&import <lib:crypto/ed25519> { @ed25519.verify }
+&import <rx-types:config> { %Config, @config.tiny }
+&import <rx-finality:support> { @finality.support }
 &import <rx-finality:authority> { %Authority, @authority.context, @authority.digest }
 &import <rx-finality:proof> { %ProofContext, %ProofSpace }
 &import <rx-finality:session> { %SessionSpace }
 &import <rx-finality:admission> { @admission.decode, @admission.covered }
-&import <rx-finality:round> { %RoundMessages, %RoundEvidence, @round.observe, @round.stored, @round.catchup }
+&import <rx-finality:round> { %RoundMessages, %RoundEvidence, @round.catchup }
 
 %ReplaySpace = &struct { session: %SessionSpace, proof: %ProofSpace, alternate: %Slice(i8) }
+
+; Capture the original verified bytes before any further store callback.
+; A short optional buffer disables reuse for the entire round.
+define private i1 @ballot.copy(&ref %Writer ~copy, %Electorate %set, %Bytes %wire) {
+	&try icmp eq i64 %set/keys/len, 6
+	&try icmp ule i64 %wire/len, 2318
+	&try @writer.le16(~copy, &(trunc i64 %wire/len to i16))
+	~i: i64 = 0
+	; A callback may change the ordered key backing between two reads.
+	&while icmp ult i64 ~i, 6 {
+		&try @bytes.write.fixed(~copy, 32, %set/keys/data[~i]/bytes)
+		~i = add i64 ~i, 1
+	}
+	&ret @bytes.write.fixed(~copy, %wire/len, %wire)
+}
+
+; The store can change caller descriptors during a read or finish. Retain
+; only range identities here. Authority comes solely from the private copy.
+%Ranges = &struct { spans: [16 x %Bytes] }
+%Adjacent = &struct { seed: %Writer, prior: %Bytes, owner: ptr(&const %ReplaySpace), layout: %Ranges }
+
+; Compare address ranges without reading the underlying typed values.
+define<T: &const> private %Bytes @replay.range(%Slice(T) %buf) {
+	%p: ptr(&const i8) = bitcast ptr %buf/data to ptr
+	&ret @slice.from<&const i8>(%p, &(mul i64 %buf/len, &sizeof(T)))
+}
+
+; Keep all live writes disjoint from each other and the key backing.
+; The three message buffers can be shared sequentially.
+define private i1 @replay.layout(&const %ReplaySpace ~space, %Electorate %set, &ref %Ranges ~r, i1 %check) {
+	&try icmp eq i64 %set/keys/len, 6
+	~now: %Ranges
+	~now/spans[0] = @replay.range(~space/session/ballots/bytes)
+	~now/spans[1] = @replay.range(~space/session/ballots/hashes)
+	~now/spans[2] = @replay.range(~space/session/ballots/messages/votes)
+	~now/spans[3] = @replay.range(~space/session/ballots/messages/commits)
+	~now/spans[4] = @replay.range(~space/proof/prevotes)
+	~now/spans[5] = @replay.range(~space/proof/precommits)
+	~now/spans[6] = @replay.range(~space/session/work/votes/scratch)
+	~now/spans[7] = @replay.range(~space/session/work/commits/scratch)
+	~now/spans[8] = @replay.range(~space/proof/scratch)
+	~now/spans[9] = @replay.range(%set/keys)
+	~i: i64 = 0
+	; Key descriptors borrow separate immutable public key bytes.
+	&while icmp ult i64 ~i, 6 {
+		~now/spans[&(add i64 ~i, 10)] = %set/keys/data[~i]/bytes
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Compare descriptors after callbacks without reconstructing provenance.
+	&while icmp ult i64 ~i, 16 {
+		%span = ~now/spans[~i]
+		; Equality preserves the non-overlap proof from the initial scan.
+		&if %check {
+			&try icmp eq ptr %span/data, ~r/spans[~i]/data
+			&try icmp eq i64 %span/len, ~r/spans[~i]/len
+		; Read-only keys can overlap each other. Scratch can overlap scratch.
+		} &else {
+			%limit = select i1 &(icmp ult i64 ~i, 9), i64 6, i64 9
+			~j: i64 = 0
+			; Never permit mutable buffers to overlap retained wire or keys.
+			&while and i1 &(icmp ult i64 ~j, ~i), &(icmp ult i64 ~j, %limit) {
+				&try !@slice.overlaps(%span, ~now/spans[~j])
+				~j = add i64 ~j, 1
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~r = ~now
+	&ret true
+}
+
+; An unsupported destination disables the entire adjacent comparison.
+define private void @replay.guard(&ref %Adjacent ~pair, %Electorate %set) {
+	; Independent calls have no adjacent storage.
+	&if icmp eq ptr ~pair/owner, null { &ret }
+	; A changed layout never supplies a replacement source of authority.
+	&if !@replay.layout(~pair/owner[], %set, ~pair/layout, true) { ~pair = zeroinitializer }
+	&ret
+}
+
+; Match the complete fresh wire and all six ordered keys. A different
+; ordering of independent rows does not affect exact statement identity.
+define private i1 @replay.same(%Bytes %prior, %Electorate %set, %Bytes %wire) {
+	~r = @reader.from(%prior)
+	; Each private record has one length, six keys and a signed RXGV1.
+	&while !@reader.empty(~r) {
+		%n = &try(success) @reader.le16(~r)
+		%keys = &try(success) @reader.take(~r, 192)
+		%row = &try(success) @reader.take(~r, &(zext i16 %n to i64))
+		; Coverage by an equivocation is insufficient for this comparison.
+		&if !@str.equal(%row, %wire) { &continue }
+		~keys = @reader.from(%keys)
+		~i: i64 = 0
+		; Include disabled and non-signing positions.
+		&while icmp ult i64 ~i, 6 {
+			%key = &try(success) @reader.take(~keys, 32)
+			&try @str.equal(%key, %set/keys/data[~i]/bytes)
+			~i = add i64 ~i, 1
+		}
+		&ret true
+	}
+	&ret false
+}
+
+; Verify or compare before either the hash write or the next store call.
+define private ?%SignedVote @replay.decode(%Config %cfg, %Electorate %set, %Bytes %wire, &ref [32 x i8] ~hash,
+		&ref %Writer ~copy, &ref %Adjacent ~pair) {
+	%parsed = &try @finality.unverified(%cfg, %set, %wire)
+	~out = %parsed/item
+	; Only a complete exact comparison can replace this signature check.
+	&if !@replay.same(~pair/prior, %set, %wire) {
+		; Failure precedes every write to borrowed outputs.
+		&if !@ed25519.verify(%set/keys/data[~out/voter]/bytes, %parsed/message, ~out/signature) { &ret(none) }
+	}
+	; Keep both optional allocations independent on exhaustion.
+	&if icmp ne i64 ~pair/seed/bytes/len, 0 {
+		; Discard a partial round instead of publishing its prefix.
+		&if !@ballot.copy(~pair/seed, %set, %wire) { ~pair = zeroinitializer }
+	}
+	; The immediate tally can reuse only this transaction's own copy.
+	&if icmp ne i64 ~copy/bytes/len, 0 {
+		; A short mirror leaves both phases on the independent path.
+		&if !@ballot.copy(~copy, %set, %wire) { ~copy = zeroinitializer }
+	}
+	@blake2b.256(~out/vote/target/header, ~hash)
+	~out/vote/target/hash = @slice.from<&const i8>(&addr(~hash[0]), 32)
+	&ret ~out
+}
+
+; Load one phase in voter order. Each decoded vote borrows its own
+; retained wire and its own reconstructed signed header hash.
+define private i1 @ballot.phase(%Config %cfg, &const %Store ~s, %Electorate %set, i64 %round,
+		&const %Manifest ~m, i64 %start, &ref %BallotSpace ~free, &ref %Slice(%SignedVote) ~out, &ref %Writer ~copy, &ref %Adjacent ~pair) {
+	%cap = add i64 ~out/len, 0
+	~out/len = 0
+	~slot = %start
+	; Scan the whole phase, including absent entries, so a dropped
+	; manifest cannot silently turn surviving evidence into an empty set.
+	&while icmp ult i64 ~slot, &(add i64 %start, %set/keys/len) {
+		~rank: i8 = 0
+		; Both positions must agree with the independent count.
+		&while icmp ult i8 ~rank, 2 {
+			~key: [20 x i8]
+			&try @ballot.key(~m, ~slot, ~rank, ~key)
+			%id = @slice.from<&const i8>(&addr(~key[0]), 20)
+			%row = &try(success) @store.read(~s, %id, ~free/bytes)
+			@replay.guard(~pair, %set)
+			&try icmp eq i1 %row/found, &(icmp ult i8 ~rank, ~m/counts[~slot])
+			; Never return a partial tally when storage or scratch is short.
+			&if %row/found {
+				; Only the exact requested prefix may participate in reuse.
+				&if or i1 &(icmp ne ptr %row/value/data, ~free/bytes/data), &(icmp ugt i64 %row/value/len, ~free/bytes/len) {
+					~pair = zeroinitializer
+					~copy = zeroinitializer
+				}
+				&try icmp ult i64 ~out/len, %cap
+				&try icmp ne i64 ~free/hashes/len, 0
+				%item = &try(success) @replay.decode(%cfg, %set, %row/value, ~free/hashes/data[0], ~copy, ~pair)
+				~actual: i64
+				&try @ballot.address(%item, %set/keys/len, %round, ~actual)
+				&try icmp eq i64 ~actual, ~slot
+				; The two rows must demonstrate genuinely distinct targets.
+				&if icmp ne i8 ~rank, 0 {
+					%last = sub i64 ~out/len, 1
+					&try !@vote.same(~out/data[%last]/vote/target, %item/vote/target)
+				}
+				~out/data[~out/len] = %item
+				~out/len = add i64 ~out/len, 1
+				~free/bytes = &try(success) @slice.sub(~free/bytes, %row/value/len, &(sub i64 ~free/bytes/len, %row/value/len))
+				~free/hashes = &try(success) @slice.sub(~free/hashes, 1, &(sub i64 ~free/hashes/len, 1))
+			}
+			~rank = add i8 ~rank, 1
+		}
+		~slot = add i64 ~slot, 1
+	}
+	&ret true
+}
+
+; Recover both phases in one consistent transaction, regardless of the
+; current local signing round. The caller must combine them before adoption.
+define private i1 @ballot.recover(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
+		i64 %round, &ref %BallotSpace ~space, &ref %BallotMessages ~out, &ref %Writer ~copy, &ref %Adjacent ~pair) {
+	~catalog: %Catalog
+	&try @ballot.snapshot(%cfg, ~s, %expected, %set, ~space/heads, ~catalog)
+	~m: %Manifest
+	&try @ballot.open(~s, %set, %round, ~m)
+	@replay.guard(~pair, %set)
+	~free = ~space
+	~out = ~space/messages
+	&try @ballot.phase(%cfg, ~s, %set, %round, ~m, 0, ~free, ~out/votes, ~copy, ~pair)
+	&ret @ballot.phase(%cfg, ~s, %set, %round, ~m, %set/keys/len, ~free, ~out/commits, ~copy, ~pair)
+}
+
+; The caller owns an optional private destination disjoint from all store
+; and tally buffers. Publish a complete copy only after transaction finish.
+define ?%BallotMessages @verified.storage.ballots.copy(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
+		i64 %round, &ref %BallotSpace ~space, %Slice(i8) %dst, &ref %Bytes ~saved) {
+	~empty: %Adjacent = zeroinitializer
+	&ret &try @replay.storage.ballots.copy(%cfg, ~s, %expected, %set, %round, ~space, %dst, ~saved, ~empty)
+}
+
+; Only the walk can supply adjacent evidence.
+define private ?%BallotMessages @replay.storage.ballots.copy(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
+		i64 %round, &ref %BallotSpace ~space, %Slice(i8) %dst, &ref %Bytes ~saved, &ref %Adjacent ~pair) {
+	~saved = zeroinitializer
+	~copy = @writer.from(%dst)
+	; Validate geometry even for a round with no recorded votes.
+	&if !@voter.valid(%cfg, %set) { &ret(none) }
+	; Require a consistent heads revision throughout recovery.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~out: %BallotMessages
+	%ok = @ballot.recover(%cfg, ~s, %expected, %set, %round, ~space, ~out, ~copy, ~pair)
+	; Roll back on any inconsistency or short buffer.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	@replay.guard(~pair, %set)
+	~saved = @slice.from<&const i8>(~copy/bytes/data, ~copy/pos)
+	&ret ~out
+}
+
+; Verify even repeated or excess messages. Retain at most one pair per
+; voter for proof of equivocation within this exact phase and round.
+define private i1 @observe(%Slice(&const %SignedVote) %items, i64 %i, %Slice(%VotePair) %voters) {
+	%v = %items/data[%i]/voter
+	&try icmp ult i64 %v, %voters/len
+	%prior = add i64 %voters/data[%v]/first, 0
+	; No other evidence is needed after a distinct pair.
+	&if icmp ne i64 %voters/data[%v]/second, -1 { &ret true }
+	; Preserve the first authenticated statement for comparison.
+	&if icmp eq i64 %prior, -1 {
+		%voters/data[%v]/first = %i
+	; Retransmission or a new signature for the same target has no weight.
+	} &else {
+		; Compare both identities before treating this as equivocation.
+		&if !@finality.same(%items/data[%prior]/vote/target, %items/data[%i]/vote/target) {
+			%voters/data[%v]/second = %i
+		}
+	}
+	&ret true
+}
+
+; Resolve a singleton only through an accepted signed header and its exact
+; posterior root. A missing transition never supplies positive support.
+define private ?i64 @resolve(&const %Chain ~chain, %ChainTarget %target) {
+	%index = &try @chain.find(~chain, %target/hash)
+	%actual = &try @chain.target(~chain, %index)
+	; Never silently reinterpret a disagreement about state as our own root.
+	&if !@finality.same(%actual, %target) { &ret(none) }
+	&ret %index
+}
+
+; Supply an authenticated electorate and a chain of accepted transitions.
+; Results borrow the input evidence and caller-owned descriptor storage.
+define ?%PhaseTally @verified.finality.tally(&const %Chain ~chain, %Electorate %set, i64 %round, i8 %phase,
+		%Slice(&const %SignedVote) %items, %PhaseSpace %space) {
+	~empty: %Reader = zeroinitializer
+	&ret &try @tally.phase(~chain, %set, %round, %phase, %items, %space, ~empty)
+}
+
+; Only the private reader built by the combined store operation can hit.
+define private i1 @tally.match(&ref %Reader ~r, %Electorate %set, %Bytes %message, %Bytes %signature) {
+	%length = &try(success) @reader.le16(~r)
+	%n = zext i16 %length to i64
+	&try icmp uge i64 %n, 64
+	&try icmp eq i64 %set/keys/len, 6
+	~i: i64 = 0
+	; Match even non-signing positions before reusing a signature check.
+	&while icmp ult i64 ~i, 6 {
+		%key = &try(success) @reader.take(~r, 32)
+		&try @str.equal(%key, %set/keys/data[~i]/bytes)
+		~i = add i64 ~i, 1
+	}
+	%body = &try(success) @reader.take(~r, &(sub i64 %n, 64))
+	%sig = &try(success) @reader.take(~r, 64)
+	&try @str.equal(%body, %message)
+	&ret @str.equal(%sig, %signature)
+}
+
+; Rebuild exactly once even on a miss. The canonical message checks voter
+; eligibility, round, phase, header, target hash and all scratch bounds.
+define private i1 @tally.verify(%Config %cfg, %Electorate %set, %SignedVote %item, %Slice(i8) %scratch, &ref %Reader ~r) {
+	; Calls without private evidence preserve the original verification path.
+	&if @reader.empty(~r) { &ret @finality.verify(%cfg, %set, %item, %scratch) }
+	%message = &try(success) @finality.message(%cfg, %set, %item/vote, %item/voter, %scratch)
+	; Only exact bytes from this successful read can eliminate a second check.
+	&if @tally.match(~r, %set, %message, %item/signature) { &ret true }
+	~r = zeroinitializer
+	&ret @ed25519.verify(%set/keys/data[%item/voter]/bytes, %message, %item/signature)
+}
+
+; Retain the same observation and support rules for either source.
+define private ?%PhaseTally @tally.phase(&const %Chain ~chain, %Electorate %set, i64 %round, i8 %phase,
+		%Slice(&const %SignedVote) %items, %PhaseSpace %space, &ref %Reader ~r) {
+	%n = %set/keys/len
+	; The denominator includes all positions, even disabled ones.
+	&if !@voter.valid(~chain/config, %set) { &ret(none) }
+	; Require an accepted genesis before reading its hash.
+	&if icmp eq i64 ~chain/count, 0 { &ret(none) }
+	; The public slice can hold unused entries beyond the accepted prefix.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	%genesis = &try @chain.target(~chain, 0)
+	; Never mix signatures from independent chains.
+	&if !@str.equal(%set/genesis, %genesis/hash) { &ret(none) }
+	; Round zero describes the initial finalized anchor only.
+	&if icmp eq i64 %round, 0 { &ret(none) }
+	; Primary proposals are advisory and cannot contribute to a quorum.
+	&if icmp ult i8 %phase, 1 { &ret(none) }
+	; Only prevotes and precommits have separate tallies.
+	&if icmp ugt i8 %phase, 2 { &ret(none) }
+	~out: %PhaseTally = zeroinitializer
+	~out/counts/positions = %n
+	~out/voters = &try @slice.sub(%space/voters, 0, %n)
+	%weights = &try @slice.sub(%space/weights, 0, ~chain/count)
+	~i: i64 = 0
+	; Never let a previous invocation supply evidence or missing positions.
+	&while icmp ult i64 ~i, %n {
+		~out/voters/data[~i]/first = -1
+		~out/voters/data[~i]/second = -1
+		~out/voters/data[~i]/block = -1
+		; Only an enabled key can supply additional potential votes.
+		&if @voter.enabled(%set, ~i) { ~out/counts/enabled = add i64 ~out/counts/enabled, 1 }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Fail the batch on any bad signature, even after quorum.
+	&while icmp ult i64 ~i, %items/len {
+		%item = %items/data[~i]
+		; An old round cannot attest to this one.
+		&if icmp ne i64 %item/vote/round, %round { &ret(none) }
+		; Crossing phases is neither agreement nor equivocation.
+		&if icmp ne i8 %item/vote/phase, %phase { &ret(none) }
+		; Validate target, registered key, envelope and signature together.
+		&if !@tally.verify(~chain/config, %set, %item, %space/scratch, ~r) { &ret(none) }
+		; Record only authenticated indices.
+		&if !@observe(%items, ~i, ~out/voters) { &ret(none) }
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each block begins with no direct singleton votes.
+	&while icmp ult i64 ~i, ~chain/count {
+		%weights/data[~i]/direct = 0
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Each voter now contributes to at most one category.
+	&while icmp ult i64 ~i, %n {
+		%pair = ~out/voters/data[~i]
+		; A verified pair counts once everywhere, even before ancestry arrives.
+		&if icmp ne i64 %pair/second, -1 {
+			~out/counts/equivocations = add i64 ~out/counts/equivocations, 1
+		; Only a single signed statement needs block resolution.
+		} &else {
+			; Never dereference the absence sentinel.
+			&if icmp ne i64 %pair/first, -1 {
+				; Direct support belongs to the exact target.
+				&if %at = @resolve(~chain, %items/data[%pair/first]/vote/target) {
+					~out/voters/data[~i]/block = %at
+					%weights/data[%at]/direct = add i64 %weights/data[%at]/direct, 1
+				; Preserve unresolved evidence for later re-evaluation.
+				} &else {
+					~out/counts/unresolved = add i64 ~out/counts/unresolved, 1
+				}
+			}
+		}
+		~i = add i64 ~i, 1
+	}
+	~out/result = &try @finality.support(~chain, ~out/counts, %weights)
+	&ret ~out
+}
+
+; Restrict optional storage to a known Tiny configuration and six positions.
+define private i1 @tally.tiny(%Config %cfg, %Electorate %set) {
+	%tiny = @config.tiny()
+	&try icmp eq i64 %set/keys/len, 6
+	&try icmp eq i32 %cfg/cores, %tiny/cores
+	&try icmp eq i32 %cfg/epoch, %tiny/epoch
+	&try icmp eq i32 %cfg/maxTickets, %tiny/maxTickets
+	&try icmp eq i64 %cfg/reportAuthGas, %tiny/reportAuthGas
+	&try icmp eq i64 %cfg/reportRefineGas, %tiny/reportRefineGas
+	&try icmp eq i64 %cfg/reportAccGas, %tiny/reportAccGas
+	&try icmp eq i64 %cfg/blockAccGas, %tiny/blockAccGas
+	&ret icmp eq i32 %cfg/expungePeriod, %tiny/expungePeriod
+}
+
+; Own the mirror until both phases finish. No caller-supplied receipt or
+; callback can access the private allocation. The descriptors borrow only
+; the original ballot buffers. Zero budget requests independent verification.
+define ?%StoredTally @verified.tally.stored(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %Electorate %set,
+		i64 %round, %BallotMessages %packet, &ref %BallotSpace ~space, %PhaseSpace %votes, %PhaseSpace %commits, i64 %budget) {
+	~empty: %Adjacent = zeroinitializer
+	&ret &try @replay.tally.stored(~chain, ~s, %heads, %set, %round, %packet, ~space, %votes, %commits, %budget, ~empty)
+}
+
+; Only the walk can supply adjacent evidence.
+define private ?%StoredTally @replay.tally.stored(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %Electorate %set,
+		i64 %round, %BallotMessages %packet, &ref %BallotSpace ~space, %PhaseSpace %votes, %PhaseSpace %commits, i64 %budget, &ref %Adjacent ~pair) {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	~dst: %Slice(i8) = zeroinitializer
+	%cfg = ~chain/config
+	; Bound the allocation by 24 copies of a length, six keys and a Tiny wire.
+	&if and i1 &(icmp ne i64 %budget, 0), &(@tally.tiny(%cfg, %set)) {
+		%limit = select i1 &(icmp ult i64 %budget, &BallotCopyLimit), i64 %budget, i64 &BallotCopyLimit
+		%data = @arena.alloc<i8>(~arena, %limit)
+		; Allocation failure leaves the ordinary read and verifier available.
+		&if icmp ne ptr %data, null { ~dst = @slice.from(%data, %limit) }
+	}
+	~out: %StoredTally
+	%original = ~space/bytes
+	~saved: %Bytes
+	~out/items = &try @replay.storage.ballots.copy(%cfg, ~s, %heads, %set, %round, ~space, ~dst, ~saved, ~pair)
+	; Require complete proof coverage before consuming any captured statement.
+	&if !@admission.covered(~out/items/votes, %packet/votes) { &ret(none) }
+	; The proof may contain only precommits.
+	&if !@admission.covered(~out/items/commits, %packet/commits) { &ret(none) }
+	; A callback can change the caller's backing before returning. Keep the
+	; original verifier when the profile or message workspace is unsuitable.
+	&if icmp ne i64 ~saved/len, 0 {
+		%raw = @slice.from<&const i8>(%original/data, %original/len)
+		; A substituted descriptor cannot establish the original scratch range.
+		&if or i1 &(icmp ne ptr %original/data, ~space/bytes/data), &(icmp ne i64 %original/len, ~space/bytes/len) {
+			~saved = zeroinitializer
+		}
+		%a = @slice.overlaps(%raw, @slice.from<&const i8>(%votes/scratch/data, %votes/scratch/len))
+		%b = @slice.overlaps(%raw, @slice.from<&const i8>(%commits/scratch/data, %commits/scratch/len))
+		; Retire the copy before either phase can overwrite retained wire bytes.
+		&if or i1 &(or i1 %a, %b), &(xor i1 &(@tally.tiny(~chain/config, %set)), true) { ~saved = zeroinitializer }
+	}
+	~r = @reader.from(~saved)
+	~out/votes = &try @tally.phase(~chain, %set, %round, 1, ~out/items/votes, %votes, ~r)
+	~out/commits = &try @tally.phase(~chain, %set, %round, 2, ~out/items/commits, %commits, ~r)
+	&ret ~out
+}
+
+; Rebuild from immutable signed evidence. Use separate voter and weight
+; arrays for each phase. Neither phase may overwrite the other's evidence.
+define ?%RoundEvidence @verified.round.observe(&const %Chain ~chain, %ProofContext %context, i64 %round,
+		%Slice(%SignedVote) %votes, %Slice(%SignedVote) %commits, %VoterRoundSpace %space) {
+	; Even an empty round must be rooted at an authorized finalized prefix.
+	&if !@round.active(~chain, %context) { &ret(none) }
+	~out: %RoundEvidence = zeroinitializer
+	~out/votes = &try @verified.finality.tally(~chain, %context/set, %round, 1, %votes, %space/votes)
+	~out/commits = &try @verified.finality.tally(~chain, %context/set, %round, 2, %commits, %space/commits)
+	&ret &try @round.finish(~chain, %context, %votes, %commits, ~out)
+}
+
+; Warm replay alone can consume a newly authenticated stored round. The
+; combined operation owns the read, coverage check and both phase tallies.
+define ?%RoundEvidence @verified.round.stored(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
+		i64 %round, %BallotMessages %packet, &ref %BallotSpace ~ballots, %VoterRoundSpace %space, i64 %budget) {
+	~empty: %Adjacent = zeroinitializer
+	&ret &try @replay.round.stored(~chain, ~s, %heads, %context, %round, %packet, ~ballots, %space, %budget, ~empty)
+}
+
+; Only the walk can supply adjacent evidence.
+define private ?%RoundEvidence @replay.round.stored(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
+		i64 %round, %BallotMessages %packet, &ref %BallotSpace ~ballots, %VoterRoundSpace %space, i64 %budget, &ref %Adjacent ~pair) {
+	%t = &try @replay.tally.stored(~chain, ~s, %heads, %context/set, %round, %packet,
+		~ballots, %space/votes, %space/commits, %budget, ~pair)
+	; Recheck the authorized base after all store callbacks have returned.
+	&if !@round.active(~chain, %context) { &ret(none) }
+	~out: %RoundEvidence = zeroinitializer
+	~out/votes = %t/votes
+	~out/commits = %t/commits
+	&ret &try @round.finish(~chain, %context, %t/items/votes, %t/items/commits, ~out)
+}
+
+; Apply exactly the same scope, equivocation and support rules to both paths.
+define private ?%RoundEvidence @round.finish(&const %Chain ~chain, %ProofContext %context,
+		%Slice(%SignedVote) %votes, %Slice(%SignedVote) %commits, &ref %RoundEvidence ~out) {
+	; A scoped alternate posterior stays unresolved. It has only potential
+	; weight until a conflicting signed vote establishes equivocation.
+	; Both phases must stay within the authorized set interval.
+	&if !@round.scoped(~chain, %context, %votes) { &ret(none) }
+	; Include dissenting precommits as well as supporting votes.
+	&if !@round.scoped(~chain, %context, %commits) { &ret(none) }
+	%n = %context/set/keys/len
+	~i: i64 = 0
+	; The same equivocator can appear in both phases.
+	&while icmp ult i64 ~i, %n {
+		%a = icmp ne i64 ~out/votes/voters/data[~i]/second, -1
+		%b = icmp ne i64 ~out/commits/voters/data[~i]/second, -1
+		~out/offenders = add i64 ~out/offenders, &(zext i1 &(or i1 %a, %b) to i64)
+		~i = add i64 ~i, 1
+	}
+	; Retain the signed evidence indices but withhold every round decision.
+	&if icmp ugt i64 ~out/offenders, &(sub i64 %n, &(@voter.threshold(%n))) {
+		~out/view/unsafe = true
+		~out/view/ghost = -1
+		~out/view/estimate = -1
+		~out/view/candidate = -1
+		&ret ~out
+	}
+	~out/view = &try @round.evaluate(~chain, ~out/votes/result, ~out/commits/result)
+	&ret ~out
+}
 
 ; Bind the claimed cursor and exact root to the independently recomputed
 ; assignment on the supplied finalized branch.
@@ -35,42 +549,44 @@ define private i1 @replay.identity(&const %Chain ~chain, %ProofContext %context,
 ; Preserve the original storage and tally sequence on restart and for
 ; catch-up. Only ordinary warm links use the private one-read path.
 define private ?%RoundEvidence @replay.observe(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
-		%ProofContext %context, i64 %round, %RoundMessages %packet, &ref %ReplaySpace ~space, i1 %warm) {
+		%ProofContext %context, i64 %round, %RoundMessages %packet, &ref %ReplaySpace ~space, i1 %warm, &ref %Adjacent ~pair) {
 	; The optional mirror never survives this call.
 	&if %warm {
-		&ret &try @round.stored(~chain, ~s, %heads, %context, %round, %packet,
-			~space/session/ballots, ~space/session/work, &BallotCopyLimit)
+		&ret &try @replay.round.stored(~chain, ~s, %heads, %context, %round, %packet,
+			~space/session/ballots, ~space/session/work, &BallotCopyLimit, ~pair)
 	}
 	%local = &try @storage.ballots(~chain/config, ~s, %heads, %context/set, %round, ~space/session/ballots)
 	; Both packet lists must be covered by the same local transaction.
 	&if !@admission.covered(%local/votes, %packet/votes) { &ret(none) }
 	; Ordinary commits can have an empty prevote packet.
 	&if !@admission.covered(%local/commits, %packet/commits) { &ret(none) }
-	&ret &try @round.observe(~chain, %context, %round, %local/votes, %local/commits, ~space/session/work)
+	&ret &try @verified.round.observe(~chain, %context, %round, %local/votes, %local/commits, ~space/session/work)
 }
 
 ; Reverify persisted compact evidence under the old set, including the
 ; handoff block itself. Additional local votes can reveal an unsafe union.
 define private i1 @replay.link(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
-		i64 %cursor, %Progress %item, i64 %target, &ref %ReplaySpace ~space, i1 %warm) {
+		i64 %cursor, %Progress %item, i64 %target, &ref %ReplaySpace ~space, i1 %warm, &ref %Adjacent ~pair) {
 	&try @chain.ancestor(~chain, ~chain/finalized, %target)
 	; An ordinary step keeps both set and anchor.
 	&if icmp eq i8 %item/kind, &ProgressKind::Next {
 		&try icmp eq i64 ~chain/finalized, %target
 		&try icmp ne i64 %cursor, -1
 		&try icmp eq i64 %item/active/round, &(add i64 %cursor, 1)
-		%ordinary = &try(success) @replay.observe(~chain, ~s, %heads, %context, %cursor, zeroinitializer, ~space, %warm)
+		%ordinary = &try(success) @replay.observe(~chain, ~s, %heads, %context, %cursor, zeroinitializer, ~space, %warm, ~pair)
 		&try !%ordinary/view/unsafe
 		&ret %ordinary/view/completable
 	}
 	%jump = icmp eq i8 %item/kind, &ProgressKind::Catchup
 	%proof = &try(success) @admission.decode(~chain, %context, %item/wire, %jump, ~space/proof)
 	&try icmp eq i64 %proof/target, %target
+	; A delayed proof cannot borrow the newer cursor's evidence.
+	&if icmp ne i64 %proof/round, %item/active/round { ~pair = zeroinitializer }
 	~packet: %RoundMessages
 	~packet/votes = %proof/prevotes
 	~packet/commits = %proof/precommits
 	%combined = &try(success) @replay.observe(~chain, ~s, %heads, %context, %proof/round,
-		~packet, ~space, &(and i1 %warm, &(xor i1 %jump, true)))
+		~packet, ~space, &(and i1 %warm, &(xor i1 %jump, true)), ~pair)
 	&try !%combined/view/unsafe
 	~next = %cursor
 	; Completion is determined by the evidence that justified the jump.
@@ -100,16 +616,35 @@ define i1 @finality.replay(&const %Chain ~chain, &const %Store ~s, %Heads %heads
 	&ret @replay.walk(~chain, ~s, %heads, %history, %changes, ~space, false)
 }
 
-; Serialized warm operations may reuse only exact ballot checks within a
-; single link. Never use this entry point for startup or activation.
+; Serialized warm operations may reuse exact ballot checks within one link
+; and from Next to the immediately older same-round Commit. Never use
+; this entry point for startup or activation.
 define i1 @finality.warm(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
 		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space) {
 	&ret @replay.walk(~chain, ~s, %heads, %history, %changes, ~space, true)
 }
 
+; Rule out cold walks, jumps, handoffs and other profiles before
+; allocating or considering adjacent reuse.
+define private i1 @replay.eligible(i1 %warm, %Config %cfg, %Electorate %set, %Progress %item,
+		&const %ReplaySpace ~space, &ref %Ranges ~layout) {
+	&try %warm
+	&try icmp eq i64 %set/id, %item/active/set
+	%next = icmp eq i8 %item/kind, &ProgressKind::Next
+	%commit = icmp eq i8 %item/kind, &ProgressKind::Commit
+	&try or i1 %next, %commit
+	&try @tally.tiny(%cfg, %set)
+	&ret @replay.layout(~space, %set, ~layout, false)
+}
+
 ; Both modes reconstruct the full journal with independent authority checks.
 define private i1 @replay.walk(&const %Chain ~chain, &const %Store ~s, %Heads %heads,
 		%Slice(%Authority) %history, %Slice(i1) %changes, &ref %ReplaySpace ~space, i1 %warm) {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	~attempted: i1 = false
+	~dst: %Slice(i8) = zeroinitializer
+	~prior: %Bytes = zeroinitializer
 	~view = ~chain
 	~context = &try(success) @authority.context(~view, %history, %changes)
 	~item = &try(success) @progress.current(~chain/config, ~s, %heads, ~space/session/progress)
@@ -123,7 +658,31 @@ define private i1 @replay.walk(&const %Chain ~chain, &const %Store ~s, %Heads %h
 		~view/finalized = &try(success) @chain.find(~view, %previous/hash)
 		~context = &try(success) @authority.context(~view, %history, %changes)
 		&try @replay.identity(~view, ~context, %previous, ~space/session/scratch)
-		&try @replay.link(~view, ~s, %heads, ~context, %previous/active/round, ~item, %target, ~space, %warm)
+		~pair: %Adjacent = zeroinitializer
+		; Every ineligible link consumes the prior copy without using it.
+		&if @replay.eligible(%warm, ~view/config, ~context/set, ~item, ~space, ~pair/layout) {
+			~pair/owner = &addr(~space)
+			; Only Next can start a new pair.
+			&if icmp eq i8 ~item/kind, &ProgressKind::Next {
+				; Latch even a failed first attempt for this walk.
+				&if !~attempted {
+					~attempted = true
+					%data = @arena.alloc<i8>(~arena, &BallotCopyLimit)
+					; Null leaves the existing single-link mirror independent.
+					&if icmp ne ptr %data, null { ~dst = @slice.from(%data, &BallotCopyLimit) }
+				}
+				~pair/seed = @writer.from(~dst)
+			; A Commit can consume but never republish.
+			} &else {
+				~pair/prior = ~prior
+			}
+		}
+		~prior = zeroinitializer
+		&try @replay.link(~view, ~s, %heads, ~context, %previous/active/round, ~item, %target, ~space, %warm, ~pair)
+		; Publish only after successful finish, coverage, both tallies and completion.
+		&if icmp ne i64 ~pair/seed/pos, 0 {
+			~prior = @slice.from<&const i8>(~pair/seed/bytes/data, ~pair/seed/pos)
+		}
 		~item = %previous
 		%swap = ~used
 		~used = ~free
