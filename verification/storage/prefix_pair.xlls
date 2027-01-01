@@ -1,0 +1,212 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Stopped-store experiment. The caller owns a different, private directory
+; for receipts. Hold the stable journal lock through the last path read.
+&include "prefix.xlls"
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { @writer.from, @writer.byte }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:catalog> { @catalog.seal, @catalog.payload }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.generation, @tip.bytes }
+&import <rx-storage:files> { @files.acquire_existing, @files.close, @files.member, @files.tip }
+&import <rx-storage:fileio> { @file.write, @file.read, @file.sync }
+&import <fcntl.h> { @openat, &O_NOFOLLOW, &O_CLOEXEC, &O_RDWR, &O_NONBLOCK }
+&import <unistd.h> { @lseek, @close, @unlinkat, @_exit }
+&import <stdio.h> { @renameat }
+&import <errno.h> { @errno_location, &ENOENT }
+
+%Owner = &struct { magic: [4 x i8], slot: i8, tip: %Tip, digest: %Identity, seal: %Identity }
+%Loaded = &struct { present: i1, data: %Bytes }
+
+; Model abrupt worker death without unwinding the session or closing files.
+define private void @pair.cut(i32 %stop, i32 %point) {
+	; Stop only at the requested publication boundary.
+	&if icmp eq i32 %stop, %point { call void @_exit(i32 77) }
+	&ret
+}
+
+; Staging is never a candidate. Only the operator holding the lock retries.
+define private i1 @pair.replace(i32 %dir, ptr(&const i8) %name, %Bytes %data, i32 %stop) {
+	; A previous worker may have died with an incomplete temporary file.
+	&if icmp ne i32 &(@unlinkat(%dir, &z"rxv.pending", 0)), 0 {
+		%slot = @errno_location()
+		&try icmp eq i32 %slot[0], &ENOENT
+	}
+	%first = &try(success) @slice.sub(%data, 0, 1)
+	%rest = &try(success) @slice.sub(%data, 1, &(sub i64 %data/len, 1))
+	%fd = @files.member(%dir, &z"rxv.pending", true)
+	&try icmp sge i32 %fd, 0
+	~ok: i1 = @file.write(%fd, %first)
+	; Leave a real truncated staging file at the first cut.
+	&if ~ok {
+		@pair.cut(%stop, 1)
+		~ok = @file.write(%fd, %rest)
+	}
+	; Never rename bytes after a failed write or file barrier.
+	&if ~ok { ~ok = @file.sync(%fd) }
+	%closed = @close(%fd)
+	&try ~ok
+	&try icmp eq i32 %closed, 0
+	@pair.cut(%stop, 2)
+	&try icmp eq i32 &(@renameat(%dir, &z"rxv.pending", %dir, %name)), 0
+	@pair.cut(%stop, 3)
+	&try @file.sync(%dir)
+	@pair.cut(%stop, 4)
+	&ret true
+}
+
+; Only openat reporting ENOENT represents absence. A short read, failed
+; seek, symlink or present empty file cannot authorize a replay fallback.
+define private i1 @pair.load(i32 %dir, ptr(&const i8) %name, %Slice(i8) %dst, &ref %Loaded ~out) {
+	~out = zeroinitializer
+	%flags = or i32 &(or i32 &O_RDWR, &O_NONBLOCK), &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%fd = call i32 (i32, ptr, i32, ...) @openat(i32 %dir, ptr %name, i32 %flags)
+	; Preserve the open error before any other system call.
+	&if icmp slt i32 %fd, 0 {
+		%slot = @errno_location()
+		&ret icmp eq i32 %slot[0], &ENOENT
+	}
+	%n = @lseek(%fd, 0, 2)
+	~ok: i1 = false
+	; Restrict reads to the caller's independent capacity.
+	&if and i1 &(icmp sgt i64 %n, 0), &(icmp ule i64 %n, %dst/len) {
+		; Reset the descriptor after measuring it.
+		&if icmp eq i64 &(@lseek(%fd, 0, 0)), 0 {
+			~ok = @file.read(%fd, &(@slice.from<i8>(%dst/data, %n)))
+		}
+	}
+	%closed = @close(%fd)
+	&try ~ok
+	&try icmp eq i32 %closed, 0
+	~out/present = true
+	~out/data = @slice.from<&const i8>(%dst/data, %n)
+	&ret true
+}
+
+; Use fixed names in the journal directory, independent of receipt contents.
+define private ptr(&const i8) @pair.name(i8 %slot) {
+	; Alternate the slot only after validating the current owner.
+	&if icmp eq i8 %slot, 0 { &ret &z"rxv.a" }
+	&ret &z"rxv.b"
+}
+
+; All fields are bytes with no machine-sized padding.
+define private %Bytes @pair.bytes(&const %Owner ~owner) {
+	&ret @slice.from<&const i8>(&addr(~owner/magic[0]), 282)
+}
+
+; Verify the outer checksum and framing before inspecting the generation.
+define private i1 @pair.valid(&const %Owner ~owner) {
+	%body = &try(success) @catalog.payload(&(@pair.bytes(~owner)))
+	%magic = &try(success) @slice.sub(%body, 0, 4)
+	&try @str.equal(%magic, &s"RXO1")
+	&ret icmp ule i8 ~owner/slot, 1
+}
+
+; Bind the selected slot, whole verified RXT1 header and RXV1 commitment.
+define private i1 @pair.encode(i8 %slot, &const %Tip ~tip, &const %Identity ~digest, &ref %Owner ~next) {
+	~w = @writer.from(@slice.from<i8>(&addr(~next/magic[0]), 282))
+	&try @bytes.write.fixed(~w, 4, &s"RXO1")
+	&try @writer.byte(~w, %slot)
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~tip)))
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	&try @catalog.seal(~w)
+	&ret icmp eq i64 ~w/pos, 282
+}
+
+; The caller releases this lock after every outcome, including failed admission.
+define i1 @rx_pair_lock(ptr(%Run) %run, i32 %parent) {
+	&ret @files.acquire_existing(%parent, &s"db\00", %run[0]/files)
+}
+
+; Close the pinned log and the stable lock after the last read.
+define i1 @rx_pair_release(ptr(%Run) %run) {
+	&ret @files.close(%run[0]/files)
+}
+
+; Bootstrap requires a fresh owner and explicit authorization. Otherwise
+; the exact last acknowledged receipt is mandatory, including its slot.
+define i1 @rx_pair(ptr(%Run) %run, ptr(%Run) %reader, ptr(%PrefixPin) %pin, i32 %owner,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %selected, ptr(&const %Owner) %ack,
+		i1 %bootstrap, i1 %publish, i32 %stop, ptr(&const i8) %history, i64 %length,
+		ptr(i8) %cache, ptr(i8) %scratch, i64 %capacity, ptr(i8) %out, i64 %size,
+		ptr(%Owner) %result) {
+	&try icmp eq i64 &sizeof(%Owner), 282
+	~observed: %Tip
+	&try @files.tip(%run[0]/files, ~observed)
+	~current: %Owner = zeroinitializer
+	~receipt: %Loaded
+	%buf = @slice.from<i8>(&addr(~current/magic[0]), 282)
+	&try @pair.load(%owner, &z"receipt", %buf, ~receipt)
+	~floor: %Tip
+	~saved: %Loaded = zeroinitializer
+	~slot: i8 = 0
+	~pending: i1 = false
+	%generation = @tip.generation(%selected[0])
+	&try icmp ne i64 %generation, 0
+	; Do not infer provisioning authority from the absence of an owner.
+	&if %bootstrap {
+		&try %publish
+		&try !~receipt/present
+		&try @tip.initial(%id[0], ~floor)
+	; Reopen never accepts a missing, truncated or substituted receipt.
+	} &else {
+		&try ~receipt/present
+		&try icmp eq i64 ~receipt/data/len, 282
+		&try @pair.valid(~current)
+		&try @pair.valid(%ack[0])
+		~floor = %ack[0]/tip
+		%minimum = @tip.generation(~floor)
+		&try icmp ne i64 %minimum, 0
+		&try icmp uge i64 %generation, %minimum
+		~slot = xor i8 %ack[0]/slot, 1
+		; A lost acknowledgment can only refer to the exact selected successor.
+		&if !@str.equal(~receipt/data, &(@pair.bytes(%ack[0]))) {
+			&try icmp ugt i64 %generation, %minimum
+			&try icmp eq i8 ~current/slot, ~slot
+			&try @str.equal(&(@tip.bytes(~current/tip)), &(@tip.bytes(%selected[0])))
+			~pending = true
+		}
+		%dst = @slice.from<i8>(%cache, %size)
+		&try @pair.load(%run[0]/files/dir, &(@pair.name(~current/slot)), %dst, ~saved)
+	}
+	~candidate: %Run = zeroinitializer
+	~digest: %Identity
+	~n: i64 = ~saved/data/len
+	~present: i1 = ~saved/present
+	; Reconcile an unacknowledged owner by full replay across the old floor.
+	&if ~pending {
+		~present = false
+		~n = 0
+	}
+	&try @rx_prefix(&addr(~candidate), %pin, %run[0]/files/log, %id, &addr(~floor), %selected,
+		&addr(~observed), &addr(~current/digest[0]), ~present, ~saved/data/data, ~n, %history,
+		%length, %scratch, %capacity, %out, %size, &addr(~digest))
+	%catalog = @slice.from<&const i8>(%out, %size)
+	; A renamed owner never grants permission to replace a mixed pair.
+	&if and i1 ~pending, ~saved/present { &try @str.equal(%catalog, ~saved/data) }
+	; Repeat barriers in publication order before exposing an uncertain outcome.
+	&try @file.sync(%run[0]/files/log)
+	&try @file.sync(%run[0]/files/dir)
+	&try @file.sync(%owner)
+	; Same-tip retries acknowledge the same slot without writing again.
+	&if icmp eq i64 &(@tip.generation(~current/tip)), %generation {
+		~expected: %Owner
+		&try @pair.encode(~current/slot, %selected[0], ~digest, ~expected)
+		&try @str.equal(~receipt/data, &(@pair.bytes(~expected)))
+	; Only explicit publication advances the owner after successful admission.
+	} &else {
+		; A read-only reopen can verify a suffix while preserving the old receipt.
+		&if %publish {
+			&try @pair.encode(~slot, %selected[0], ~digest, ~current)
+			&try @pair.replace(%run[0]/files/dir, &(@pair.name(~slot)), %catalog, %stop)
+			&try @pair.replace(%owner, &z"receipt", &(@pair.bytes(~current)), &(sub i32 %stop, 4))
+		}
+	}
+	%result[0] = ~current
+	%reader[0]/store = ~candidate/store
+	&ret true
+}
