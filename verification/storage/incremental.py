@@ -59,12 +59,12 @@ class Version:
     edits: int
 
 
-def plan(directory, records, stride, staging):
+def plan(directory, records, stride, staging, read=load):
     """Derive each edit set from its actual parent, never the last insertion."""
     versions, positions = [], {}
     # Re-read parents independently so source preparation holds only two maps.
     for i, record in enumerate(records):
-        wire, state, _, _, header, *_ = load(directory, i, record)
+        wire, state, _, _, header, *_ = read(directory, i, record)
         rows, prior = {}, {}
         root = restore(state, rows, False)
         label = digest(header)
@@ -78,7 +78,7 @@ def plan(directory, records, stride, staging):
             # Full siblings can return to the same genesis after another branch.
             if len(previous.path) < stride:
                 path = previous.path
-                restore(load(directory, parent, records[parent])[1], prior, False)
+                restore(read(directory, parent, records[parent])[1], prior, False)
         keys = sorted(k for k in rows.keys() | prior.keys() if rows.get(k) != prior.get(k))
         edits = [(k, rows.get(k)) for k in keys]
         data = encode(wire, root, len(path), edits)
@@ -142,6 +142,20 @@ class PathBuffer:
         self.offset += v.size
         self.current = index
 
+    def publish(self, run, i, data):
+        """Restore the actual parent on a branch switch and pin the new record."""
+        v = self.versions[i]
+        require(len(data) == v.size, "changed staging length")
+        # Reset only when the next version is a complete map.
+        if len(v.path) == 1:
+            self.reset()
+        # Charge the writer for restoring a competing parent.
+        elif self.current != v.path[-2]:
+            self.recover(run, v.path[-2])
+        require(self.offset + v.size <= len(self.storage), "write capacity")
+        c.memmove(c.byref(self.storage, self.offset), data, v.size)
+        self.step(run, i, True)
+
     def recover(self, run, index):
         """Start from the exact selected checkpoint and replay only its path."""
         self.reset()
@@ -179,17 +193,8 @@ def measure(lib, directory, records, profile, native, stride, times, cpu):
             # Include branch switches and native validation in the write interval.
             for i, v in enumerate(versions):
                 data = (staging / str(i)).read_bytes()
-                require(len(data) == v.size, "changed staging length")
                 start, tick = perf_counter_ns(), process_time_ns()
-                # Reset only when the next version is a complete map.
-                if len(v.path) == 1:
-                    path.reset()
-                # Charge the writer for restoring a competing parent.
-                elif path.current != v.path[-2]:
-                    path.recover(run, v.path[-2])
-                require(path.offset + v.size <= len(path.storage), "write capacity")
-                c.memmove(c.byref(path.storage, path.offset), data, v.size)
-                path.step(run, i, True)
+                path.publish(run, i, data)
                 cpu["put"] += process_time_ns() - tick
                 times["put"].append(perf_counter_ns() - start)
         after = written()
