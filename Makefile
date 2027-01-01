@@ -8,11 +8,11 @@ export PVM_FUSION ?= 0
 .PHONY: check setup verify-pvm bench-pvm
 check: check-debug check-release
 
-.PHONY: check-debug check-release
-check-debug: setup
+.PHONY: check-debug check-release check-bridges
+check-debug: check-bridges
 	XLLC="$(XLLC)" tools/native-xllc test tests -O0
 
-check-release: setup
+check-bridges: setup
 	# Check each STF bridge in its own import scope without fetching vectors.
 	for bridge in verification/stf/*.xlls; do \
 		XLLC="$(XLLC)" tools/native-xllc check "$$bridge" || exit 1; \
@@ -21,6 +21,8 @@ check-release: setup
 	XLLC="$(XLLC)" tools/native-xllc check verification/node/combined.xlls
 	# Compile the opt-in driver without running the wall-clock scenarios.
 	XLLC="$(XLLC)" tools/native-xllc check node/main.xlls -Dnode_public_tiny
+
+check-release: check-bridges
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
 
 # Run the independent interpreter comparison separately from PR checks.
