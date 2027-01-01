@@ -1,0 +1,71 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-node:outbox> { %Outbox, %Retiring, @send.retire, @send.retiring, @send.done }
+
+; Simulate the pending prevote and unsent precommit seen at the live boundary.
+&test "Tiny handoff retains the old ticket and serves its released successor" {
+	~active: %Outbox
+	call void @llvm.memset.p0.i64(ptr &addr(~active), i8 0, i64 &sizeof(%Outbox), i1 false)
+	~retired: %Retiring
+	~active/used = 28
+	~active/queues[5]/previous = 8
+	~active/queues[5]/generation = 8
+	~active/queues[5]/ticket = 139
+	~active/queues[5]/attempts = 1
+	~active/queues[5]/cursor = 26
+	~active/outgoing[27][0] = 17
+	~active/length[27] = 898
+	@send.retire(~retired, ~active)
+	call void @llvm.memset.p0.i64(ptr &addr(~active), i8 0, i64 &sizeof(%Outbox), i1 false)
+	~active/used = 1
+	; Polling an outstanding ticket cannot grant a turn to a new message.
+	&try @send.retiring(~retired, ~active, 8, 5, 1000)
+	&try @send.retiring(~retired, ~active, 8, 5, 1001)
+	&try icmp eq i64 ~retired/previous/queues[5]/ticket, 139
+	&try icmp eq i64 ~retired/previous/queues[5]/cursor, 26
+	@send.done(~retired/previous/queues[5])
+	&try @send.retiring(~retired, ~active, 8, 5, 1002)
+	&try icmp eq i64 ~retired/previous/queues[5]/cursor, 27
+	&try icmp eq i8 ~retired/previous/outgoing[27][0], 17
+	&try icmp eq i64 ~retired/previous/length[27], 898
+	; A busy lane and a later retry must still leave opportunities for active work.
+	&try !@send.retiring(~retired, ~active, 8, 5, 1003)
+	~active/queues[5]/ticket = 140
+	&try !@send.retiring(~retired, ~active, 8, 5, 1004)
+	@send.done(~active/queues[5])
+	~retired/previous/queues[5]/retry = 1100
+	&try !@send.retiring(~retired, ~active, 8, 5, 1099)
+	&try @send.retiring(~retired, ~active, 8, 5, 1100)
+	@send.done(~retired/previous/queues[5])
+	&try !@send.retiring(~retired, ~active, 8, 5, 1101)
+	&try icmp eq i64 ~active/queues[5]/cursor, 1
+}
+
+; The next session must obtain historical evidence through independent replay.
+&test "Tiny handoff retires proof work and cannot transfer a ticket across connections" {
+	~active: %Outbox
+	call void @llvm.memset.p0.i64(ptr &addr(~active), i8 0, i64 &sizeof(%Outbox), i1 false)
+	~retired: %Retiring
+	~active/used = 2
+	~active/latestSize = 700
+	~active/queues[1]/sync = true
+	~active/queues[1]/proof = true
+	~active/queues[1]/previous = 7
+	~active/queues[1]/ticket = 20
+	~active/queues[2]/previous = 9
+	~active/queues[2]/ticket = 21
+	@send.retire(~retired, ~active)
+	call void @llvm.memset.p0.i64(ptr &addr(~active), i8 0, i64 &sizeof(%Outbox), i1 false)
+	&try icmp eq i64 ~retired/previous/latestSize, 0
+	&try !~retired/previous/queues[1]/sync
+	&try !~retired/previous/queues[1]/proof
+	&try icmp eq i64 ~retired/previous/queues[1]/cursor, 0
+	&try icmp eq i64 ~retired/previous/queues[1]/ticket, 0
+	&try !@send.retiring(~retired, ~active, 0, 1, 2000)
+	&try !@send.retiring(~retired, ~active, 7, 1, 2001)
+	&try !@send.retiring(~retired, ~active, 10, 2, 2001)
+	&try icmp eq i64 ~retired/previous/queues[2]/ticket, 0
+	&try !@send.retiring(~retired, ~active, 9, 2, 2002)
+}

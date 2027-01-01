@@ -1,7 +1,7 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; One signed epoch change for the isolated public Tiny fixture.
+; Signed epoch changes for the isolated public Tiny fixture.
 &import <unistd.h> { @write }
 &import <lib:slice> { %Bytes }
 &import <lib:str> { @str.equal }
@@ -28,17 +28,31 @@ define i1 @epoch.greeting(&const %Loopback ~grid, %Bytes %peer) {
 	&ret false
 }
 
-; The only eligible transition in this profile is a finalized slot twelve.
+; Install both policies from the finalized state of the current epoch.
 define i1 @epoch.update(&ref %Loopback ~grid, &ref %Manager ~local, &ref %Branch ~branch, i64 %seconds, i64 %now) {
 	&try icmp eq i32 ~grid/session/manager/epoch, ~local/epoch
-	; An applied epoch is immutable in this bounded run.
-	&if icmp eq i32 ~local/epoch, 1 { &ret true }
 	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
-	; One slot of grace is mandatory even after immediate finality.
-	&if icmp ult i32 %slot, 13 { &ret true }
 	%index = add i64 ~grid/chain/finalized, 0
-	; Selection alone cannot authorize an update.
-	&if icmp ne i32 ~grid/chain/entries/data[%index]/slot, 12 { &ret true }
+	%finalSlot = ~grid/chain/entries/data[%index]/slot
+	%epoch = udiv i32 %finalSlot, 12
+	; Preserve the single-transition image and its late bootstrap refusal.
+	&cfg(define != "node_continuous") {
+		; An applied epoch is immutable in the ordinary grid.
+		&if icmp eq i32 ~local/epoch, 1 { &ret true }
+		; Wait one slot after the boundary.
+		&if icmp ult i32 %slot, 13 { &ret true }
+		; Only a finalized boundary can authorize the original update.
+		&if icmp ne i32 %finalSlot, 12 { &ret true }
+	}
+	; A later finalized child may already have replaced the boundary on restart.
+	&cfg(define = "node_continuous") {
+		; Never reinstall the same policy or regress to an earlier one.
+		&if icmp ule i32 %epoch, ~local/epoch { &ret true }
+		; Wait for finality in the current epoch before advancing both policies.
+		&if icmp ne i32 %epoch, &(udiv i32 %slot, 12) { &ret true }
+		; Wait one slot after each boundary before changing either listener.
+		&if icmp eq i32 &(urem i32 %slot, 12), 0 { &ret true }
+	}
 	%target = &try(success) @chain.target(~grid/chain, %index)
 	&try @branch.heads(~branch)
 	&try ~branch/heads/eligible
@@ -51,9 +65,9 @@ define i1 @epoch.update(&ref %Loopback ~grid, &ref %Manager ~local, &ref %Branch
 	~evidence = ~local
 	; Both copies must validate the same pinned snapshot before publication.
 	&try @rosters.read(~view, ~snapshot/block, ~grid/keys, ~grid/ports, 0)
-	&try @manager.transition(~standard, ~view/sets, ~grid/chain, 1, %slot, %index, %now)
+	&try @manager.transition(~standard, ~view/sets, ~grid/chain, %epoch, %slot, %index, %now)
 	&try @rosters.read(~view, ~snapshot/block, ~grid/keys, ~grid/ports, 6)
-	&try @manager.transition(~evidence, ~view/sets, ~grid/chain, 1, %slot, %index, %now)
+	&try @manager.transition(~evidence, ~view/sets, ~grid/chain, %epoch, %slot, %index, %now)
 	~grid/session/manager = ~standard
 	~local = ~evidence
 	~event: [2 x i64]

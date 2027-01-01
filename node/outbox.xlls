@@ -1,0 +1,90 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-node:capacity> { %TinyBallot }
+
+%Sending = &struct { cursor: i64, ticket: i64, generation: i64, previous: i64, retry: i64, attempts: i64, proof: i1, sync: i1, size: i64, packet: [4096 x i8] }
+
+; A full start at slot one can release 48 ballots before the first change.
+&cfg(define = "node_continuous") {
+	%Released = &alias [64 x %TinyBallot]
+	%Lengths = &alias [64 x i64]
+}
+; Preserve the original allocation for ordinary images.
+&cfg(define != "node_continuous") {
+	%Released = &alias [32 x %TinyBallot]
+	%Lengths = &alias [32 x i64]
+}
+
+%Outbox = &struct {
+	outgoing: %Released, length: %Lengths, queues: [6 x %Sending], used: i64,
+	latestSize: i64, latest: [4096 x i8]
+}
+
+%Retiring = &struct { previous: %Outbox, preferActive: [6 x i1] }
+
+; Check the release buffer before reserving another signature.
+define i1 @outbox.available(&const %Outbox ~box) {
+	&ret icmp ult i64 ~box/used, &(udiv i64 &sizeof(%Lengths), 8)
+}
+
+; Retire one attempted transmission without changing any signed bytes.
+define void @send.done(&ref %Sending ~q) {
+	; A catch-up transmission leaves the ordinary ballot cursor unchanged.
+	&if ~q/proof {
+		~q/proof = false
+		~q/size = 0
+	; A ballot has a single ordered slot in the outgoing queue.
+	} &else {
+		~q/cursor = add i64 ~q/cursor, 1
+	}
+	~q/ticket = 0
+	~q/attempts = 0
+	~q/retry = 0
+	&ret
+}
+
+; Preserve transport receipts for the original peer identities.
+define void @send.retire(&ref %Retiring ~r, &const %Outbox ~active) {
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~r/previous), ptr &addr(~active), i64 &sizeof(%Outbox), i1 false)
+	~r/preferActive = zeroinitializer
+	~r/previous/latestSize = 0
+	~i: i64 = 0
+	; An old proof ticket does not acknowledge the next ordinary ballot.
+	&while icmp ult i64 ~i, 6 {
+		~r/previous/queues[~i]/sync = false
+		; The evidence lane owns a copy of any already submitted proof.
+		&if ~r/previous/queues[~i]/proof {
+			@send.done(~r/previous/queues[~i])
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret
+}
+
+; Never change lanes before collecting the preceding ticket's result.
+define i1 @send.retiring(&ref %Retiring ~r, &const %Outbox ~active,
+		i64 %generation, i64 %i, i64 %now) {
+	; No old ballot remains for this peer.
+	&if icmp uge i64 ~r/previous/queues[%i]/cursor, ~r/previous/used { &ret false }
+	; Reconnection requires recovery from durable history, never a volatile cursor.
+	&if or i1 &(icmp eq i64 %generation, 0), &(icmp ne i64 %generation, ~r/previous/queues[%i]/previous) {
+		~r/previous/queues[%i]/cursor = ~r/previous/used
+		~r/previous/queues[%i]/ticket = 0
+		&ret false
+	}
+	; The original connection still owns its pending ballot.
+	&if icmp ne i64 ~r/previous/queues[%i]/ticket, 0 { &ret true }
+	; Active traffic retains its own independent receipt.
+	&if icmp ne i64 ~active/queues[%i]/ticket, 0 { &ret false }
+	; Allow current work while a retiring ballot is backing off.
+	&if icmp ult i64 %now, ~r/previous/queues[%i]/retry { &ret false }
+	; Alternate opportunities even when the previous generation has a backlog.
+	&if ~r/preferActive[%i] {
+		~r/preferActive[%i] = false
+		&ret false
+	}
+	~r/preferActive[%i] = true
+	&ret true
+}
