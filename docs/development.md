@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -30,8 +30,7 @@ Pass the same options to inspection, expansion and compilation. Use
 The [benchmark target settings](../verification/native_target.py) give
 source-built C shims the same Clang flags. Cargo applies
 `-C target-cpu=generic -C target-feature=+crc,+dpb,+lor,+lse,+pan,+ras,+rdm,+sha2,+sha3,+vh`
-to Rust drivers and dependencies, including PolkaVM, Zebra and the hash
-references. System OpenSSL and libsodium retain their optimized dispatch.
+to the PVM benchmark driver and its dependencies, including PolkaVM.
 
 To reproduce the CPU and fusion settings used by Make, run
 [tools/native-xllc](../tools/native-xllc) from the root, with

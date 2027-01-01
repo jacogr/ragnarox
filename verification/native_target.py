@@ -1,12 +1,9 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Match the project targets for source-built benchmark participants."""
 
-import json
 import platform
-import subprocess
-import sys
 
 X86_TARGET = "x86-64-v3"
 ARM_TARGET = "armv8.2-a+sha3"
@@ -49,18 +46,3 @@ def targets(machine, system=None):
     if not isa:
         return [], []
     return ["-march=" + isa, "-mtune=generic"], rust_flags(target_info(isa))
-
-
-def build_bridge(root, source, flags, obj, cpu, *, env=None):
-    """Check the backend CPU options before recording or timing a crypto bridge."""
-    result = subprocess.run([root / "tools/native-xllc", "build", source, *flags, "--verbose", "-o", obj],
-                            cwd=root, env=env, text=True, stderr=subprocess.PIPE)
-    sys.stderr.write(result.stderr)
-    result.check_returncode()
-    stages = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
-    argv, = [stage["argv"] for stage in stages if stage["stage"] == "compile"]
-    actual = [arg for arg in argv if arg.startswith(("-march=", "-mtune=", "-mcpu="))]
-    # A missing or extra CPU option would mislabel the result.
-    if actual != cpu:
-        raise ValueError(f"expected Clang options {cpu}, got {actual}")
-    return flags + ["--clang-arg=" + flag for flag in actual]

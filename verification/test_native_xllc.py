@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Check launcher transparency before the nightly compiler is installed."""
@@ -9,14 +9,14 @@ import subprocess
 import tempfile
 import unittest
 
-import bench
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         """Use a compiler that records every argument, including separate values."""
-        (bench.ROOT / "build").mkdir(exist_ok=True)
-        work = tempfile.TemporaryDirectory(dir=bench.ROOT / "build")
+        (ROOT / "build").mkdir(exist_ok=True)
+        work = tempfile.TemporaryDirectory(dir=ROOT / "build")
         self.addCleanup(work.cleanup)
         self.folder = Path(work.name)
         self.source = self.folder / "example.xlls"
@@ -28,8 +28,8 @@ class SelectionTests(unittest.TestCase):
     def arguments(self, *args, fusion="0"):
         """Exercise the real wrapper without depending on the host ISA."""
         settings = dict(PATH=os.environ["PATH"], XLLC=str(self.compiler), PVM_FUSION=fusion)
-        return subprocess.check_output([bench.ROOT / "tools/native-xllc", *args],
-                                       cwd=bench.ROOT, env=settings, text=True).splitlines()
+        return subprocess.check_output([ROOT / "tools/native-xllc", *args],
+                                       cwd=ROOT, env=settings, text=True).splitlines()
 
     def test_source_commands(self):
         """Only explicit fusion may change a source command."""
