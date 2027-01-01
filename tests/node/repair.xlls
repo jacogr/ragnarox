@@ -1,0 +1,104 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-node:repair> { %Repair, %RepairLane, @repair.next, &RepairAction::Yield, &RepairAction::Offer, &RepairAction::Wait }
+
+; A failed attempt must yield to other queues. An exact FIN belongs to one generation only.
+&test "Tiny reconnect discards stale receipts and yields after a failed historical send" {
+	~r: %Repair = zeroinitializer
+	~q: %RepairLane = zeroinitializer
+	~r/ready = true
+	~r/sizes[0] = 4
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, true, false, false, 100)), &RepairAction::Yield
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, true, false, 100)), &RepairAction::Yield
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, false, false, 101)), &RepairAction::Offer
+	~q/ticket = 1
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, true, false, 102)), &RepairAction::Wait
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, false, false, 103)), &RepairAction::Yield
+	&try !~q/delivered[0]
+	&try icmp eq i64 ~q/cursor, 1
+	~i: i64 = 0
+	; Missing phases cannot consume a transport attempt or bypass backoff.
+	&while icmp ult i64 ~i, 4 {
+		&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, false, false, 104)), &RepairAction::Yield
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, false, false, 1603)), &RepairAction::Yield
+	&try icmp eq i8 &(@repair.next(~r, ~q, 4, false, false, false, 1604)), &RepairAction::Offer
+	~q/ticket = 2
+	; A previous generation's FIN cannot complete the new offer.
+	&try icmp eq i8 &(@repair.next(~r, ~q, 8, false, false, true, 1605)), &RepairAction::Offer
+	&try icmp eq i64 ~q/ticket, 0
+	&try !~q/delivered[0]
+	~q/ticket = 3
+	&try icmp eq i8 &(@repair.next(~r, ~q, 8, false, false, true, 1606)), &RepairAction::Yield
+	&try ~q/delivered[0]
+	&try icmp eq i64 ~q/ticket, 0
+	&try icmp eq i8 &(@repair.next(~r, ~q, 0, false, false, true, 1607)), &RepairAction::Yield
+	&try !~q/delivered[0]
+}
+
+; Give ordinary work a turn after every historical attempt and stop after three passes.
+&test "Tiny predecessor service is bounded independently for each authenticated peer" {
+	~r: %Repair = zeroinitializer
+	~q: %RepairLane = zeroinitializer
+	~r/ready = true
+	~r/sizes = [5 x i64] [i64 4, i64 4, i64 4, i64 4, i64 4]
+	~now: i64 = 10
+	~count: i64 = 0
+	; Refuse every packet, including the later-round proof and active opening votes.
+	&while icmp ult i64 ~count, 15 {
+		&try icmp eq i8 &(@repair.next(~r, ~q, 2, false, false, false, ~now)), &RepairAction::Offer
+		&try icmp eq i64 ~q/cursor, &(urem i64 ~count, 5)
+		~count = add i64 ~count, 1
+		~q/ticket = add i64 ~count, 0
+		&try icmp eq i8 &(@repair.next(~r, ~q, 2, false, false, false, ~now)), &RepairAction::Yield
+		~now = add i64 ~now, 1500
+	}
+	&try icmp eq i8 &(@repair.next(~r, ~q, 2, false, false, false, ~now)), &RepairAction::Yield
+	&try icmp eq i8 &(@repair.next(~r, ~q, 3, false, false, false, ~now)), &RepairAction::Offer
+}
+
+; Simulate a receiver that installs the new electorate only after the
+; first pass, then admits the opening prevote before the precommit.
+define private i1 @rejoin(i1 %earlier) {
+	~r: %Repair = zeroinitializer
+	~q: %RepairLane = zeroinitializer
+	~r/ready = true
+	~r/sizes = [5 x i64] [i64 4, i64 4, i64 4, i64 4, i64 4]
+	~now: i64 = 10
+	~offered: [5 x i64] = zeroinitializer
+	; The repair must keep making progress on the original connection.
+	&while icmp ult i64 ~q/passes, 3 {
+		%slot = add i64 ~q/cursor, 0
+		%pass = add i64 ~q/passes, 0
+		%action = @repair.next(~r, ~q, 7, false, false, false, ~now)
+		; Confirm only eligible messages and force a later opening retry.
+		&if icmp eq i8 %action, &RepairAction::Offer {
+			~offered[%slot] = add i64 ~offered[%slot], 1
+			%old = select i1 %earlier, i1 &(icmp eq i64 %slot, 2), i1 &(icmp ult i64 %slot, 2)
+			%new = icmp uge i64 %pass, &(sub i64 %slot, 2)
+			%ok = select i1 &(icmp ult i64 %slot, 3), i1 %old, i1 %new
+			~q/ticket = add i64 ~now, 1
+			&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, false, %ok, ~now)), &RepairAction::Yield
+		}
+		&try icmp eq i64 ~q/cursor, &(urem i64 &(add i64 %slot, 1), 5)
+		~now = add i64 ~now, 1500
+	}
+	&try icmp eq i64 ~offered[0], &(select i1 %earlier, i64 3, i64 1)
+	&try icmp eq i64 ~offered[1], ~offered[0]
+	&try icmp eq i64 ~offered[2], &(select i1 %earlier, i64 1, i64 3)
+	&try icmp eq i64 ~offered[3], 2
+	&try icmp eq i64 ~offered[4], 3
+	&ret and i1 ~q/delivered[3], ~q/delivered[4]
+}
+
+; A strictly earlier cursor can accept CE 243 and subsequently both opening ballots.
+&test "Tiny R13 catch-up can finish the opening on the same connection" {
+	&try @rejoin(true)
+}
+
+; Same-round evidence must work even when every proof offer is rejected.
+&test "Tiny R14 uses both individual phases before the new opening" {
+	&try @rejoin(false)
+}

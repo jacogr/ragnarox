@@ -1,0 +1,164 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One predecessor for the continuous Tiny fixture. Never lend the transport
+; a journal slice or give historical evidence access to a signing callback.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-chain:history> { %Chain, @chain.find }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:ballots> { @storage.ballots }
+&import <rx-storage:progress> { @progress.current, @progress.previous, &ProgressKind::Commit, &ProgressKind::Catchup }
+&import <rx-finality:apply> { %FinalityInputs }
+&import <rx-finality:authority> { @authority.context }
+&import <rx-finality:vote> { %SignedVote, @finality.encode }
+&import <rx-finality:proof> { %ProofContext, %FinalityProof, @proof.encode }
+&import <rx-finality:round> { %RoundMessages, @round.catchup }
+&import <rx-finality:admission> { @admission.decode }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay }
+&import <rx-finality:signing> { %SigningSpace, @signing.completed }
+
+; Two signed phases at the change, optional catch-up, then two opening phases.
+%RepairLane = &struct { generation: i64, ticket: i64, cursor: i64, retry: i64, passes: i64, delivered: [5 x i1] }
+%Repair = &struct { ready: i1, sizes: [5 x i64], wire: [5 x [4096 x i8]] }
+
+; A previously verified signature can be sent only by this pinned signer here.
+; Reconstruct its historical position independently for each set.
+define private i1 @repair.phase(&ref %Repair ~r, &const %Chain ~chain, &const %Store ~db,
+		%ProofContext %context, %Bytes %key, %Slice(%SignedVote) %items, i64 %slot, &ref %SigningSpace ~sign) {
+	~i: i64 = 0
+	; An absent local vote is not permission to relay someone else's reservation.
+	&while icmp ult i64 ~i, %items/len {
+		%v = %items/data[~i]
+		&try icmp ult i64 %v/voter, %context/set/keys/len
+		; Only a completed local G binding can back the original signed L message.
+		&if @str.equal(%key, %context/set/keys/data[%v/voter]/bytes) {
+			&try icmp eq i64 ~r/sizes[%slot], 0
+			%target = &try(success) @chain.find(~chain, %v/vote/target/hash)
+			&try @signing.completed(~chain, ~db, %context, %v/vote/round, %v/voter, %v/vote/phase, %target, ~sign)
+			%wire = &try(success) @finality.encode(~chain/config, %context/set, %v, @slice.from(&addr(~r/wire[%slot][0]), 4096))
+			~r/sizes[%slot] = %wire/len
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; An ordinary commit may lack a complete prevote list. Advertise CE 243
+; only if the resulting two-phase proof could advance an earlier cursor.
+define private void @repair.proof(&ref %Repair ~r, &const %Chain ~prior, %ProofContext %context,
+		%FinalityProof %proof, %RoundMessages %items, &ref %ReplaySpace ~journal) {
+	; Round one has no eligible predecessor.
+	&if icmp ule i64 %proof/round, 1 { &ret }
+	~packet = %proof
+	~packet/prevotes = %items/votes
+	~packet/precommits = %items/commits
+	; Require both complete signed phases under the preceding authority.
+	&if %wire = @proof.encode(~prior, %context, ~packet, true, ~journal/session/scratch, @slice.from(&addr(~r/wire[2][0]), 4096)) {
+		; The receiver must still check its own cursor, branch and local union.
+		&if %jump = @round.catchup(~prior, %context, 1, %wire, zeroinitializer, ~journal/proof, ~journal/session/work) {
+			; Do not offer a different candidate from the replayed change.
+			&if icmp eq i64 %jump/view/candidate, %proof/target { ~r/sizes[2] = %wire/len }
+		}
+	}
+	&ret
+}
+
+; Walk authenticated predecessor links only after full native decision replay.
+define i1 @repair.load(&ref %Repair ~r, &const %Chain ~chain, &const %Store ~db, %FinalityInputs %input,
+		%Bytes %key, &ref %ReplaySpace ~journal, &ref %SigningSpace ~sign) {
+	~r = zeroinitializer
+	%current = &try(success) @authority.context(~chain, %input/history, %input/changes)
+	; The original electorate has no handoff to serve.
+	&if icmp eq i64 %current/set/id, 0 { &ret true }
+	&try @finality.replay(~chain, ~db, %input/heads, %input/history, %input/changes, ~journal)
+	~item = &try(success) @progress.current(~chain/config, ~db, %input/heads, ~journal/session/progress)
+	~free = ~journal/alternate
+	~used = ~journal/session/progress/row
+	; Skip later rounds and decisions until the immediate change, never an older set.
+	&while true {
+		&try icmp ne i64 ~item/previous/revision, 0
+		%before = &try(success) @progress.previous(~db, ~item/previous, ~free)
+		; The two adjacent links borrow separate rows until the proof is decoded.
+		&if icmp ne i64 %before/active/set, %current/set/id {
+			~prior = ~chain
+			~prior/finalized = &try(success) @chain.find(~chain, %before/hash)
+			%old = &try(success) @authority.context(~prior, %input/history, %input/changes)
+			&try icmp eq i64 %old/set/id, &(sub i64 %current/set/id, 1)
+			%jump = icmp eq i8 ~item/kind, &ProgressKind::Catchup
+			&try or i1 %jump, &(icmp eq i8 ~item/kind, &ProgressKind::Commit)
+			%proof = &try(success) @admission.decode(~prior, %old, ~item/wire, %jump, ~journal/proof)
+			&try icmp eq i64 %proof/target, %current/base
+			%items = &try(success) @storage.ballots(~chain/config, ~db, %input/heads, %old/set, %proof/round, ~journal/session/ballots)
+			&try @repair.phase(~r, ~prior, ~db, %old, %key, %items/votes, 0, ~sign)
+			&try @repair.phase(~r, ~prior, ~db, %old, %key, %items/commits, 1, ~sign)
+			@repair.proof(~r, ~prior, %old, %proof, %items, ~journal)
+			&break
+		}
+		~item = %before
+		%swap = ~used
+		~used = ~free
+		~free = %swap
+	}
+	; A cold donor can already be past the first round in the new set.
+	%opening = &try(success) @storage.ballots(~chain/config, ~db, %input/heads, %current/set, 1, ~journal/session/ballots)
+	&try @repair.phase(~r, ~chain, ~db, %current, %key, %opening/votes, 3, ~sign)
+	&try @repair.phase(~r, ~chain, ~db, %current, %key, %opening/commits, 4, ~sign)
+	~r/ready = true
+	&ret true
+}
+
+; A fresh authenticated generation has no receipts, retries or references
+; to the preceding stream. Alternate failed passes with other delivery work.
+define private void @repair.generation(&ref %RepairLane ~q, i64 %generation) {
+	; The current connection owns the outstanding ticket until retirement.
+	&if icmp eq i64 ~q/generation, %generation { &ret }
+	~q = zeroinitializer
+	~q/generation = %generation
+	&ret
+}
+
+; An empty FIN confirms a single delivery, never the remote finality cursor.
+define private void @repair.advance(&ref %RepairLane ~q, i1 %accepted, i64 %now) {
+	~q/delivered[~q/cursor] = %accepted
+	~q/ticket = 0
+	~q/cursor = add i64 ~q/cursor, 1
+	; Bound each new pass and allow an old-set receiver time to apply a handoff.
+	&if icmp eq i64 ~q/cursor, 5 {
+		~q/cursor = 0
+		~q/passes = add i64 ~q/passes, 1
+		~q/retry = add i64 %now, 1500
+	}
+	&ret
+}
+
+%RepairAction = &enum i8 { Yield, Wait, Offer }
+
+; A repair only owns its outstanding ticket. Yield to ordinary queues after
+; each result, on backoff and when another sender has an outstanding receipt.
+define %RepairAction @repair.next(&const %Repair ~r, &ref %RepairLane ~q, i64 %generation,
+		i1 %busy, i1 %pending, i1 %accepted, i64 %now) {
+	; Never serve a packet before replay or across an endpoint replacement.
+	&if !~r/ready { &ret &RepairAction::Yield }
+	@repair.generation(~q, %generation)
+	; Live and retiring receipts must be collected by their respective owners.
+	&if or i1 %busy, &(icmp eq i64 %generation, 0) { &ret &RepairAction::Yield }
+	; Wait only on a delivery started by this lane.
+	&if icmp ne i64 ~q/ticket, 0 {
+		; Only a retired stream has a meaningful FIN result.
+		&if %pending { &ret &RepairAction::Wait }
+		@repair.advance(~q, %accepted, %now)
+		&ret &RepairAction::Yield
+	}
+	; Three bounded passes cannot monopolize an idle peer connection.
+	&if or i1 %pending, &(icmp uge i64 ~q/passes, 3) { &ret &RepairAction::Yield }
+	; Give a newly caught-up peer time to install its policy before retries.
+	&if icmp ult i64 %now, ~q/retry { &ret &RepairAction::Yield }
+	%at = add i64 ~q/cursor, 0
+	; Skip missing local phases and receipts already confirmed on this generation.
+	&if or i1 ~q/delivered[%at], &(icmp eq i64 ~r/sizes[%at], 0) {
+		@repair.advance(~q, ~q/delivered[%at], %now)
+		&ret &RepairAction::Yield
+	}
+	&ret &RepairAction::Offer
+}

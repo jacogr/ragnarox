@@ -47,16 +47,17 @@
 ; One predecessor may still have released ballots on the original connection.
 &cfg(define = "node_continuous") {
 	&import <rx-node:outbox> { %Retiring, @send.retire, @send.retiring }
-	%RetiringBox = &alias %Retiring
+	&import <rx-node:repair> { %Repair, %RepairLane, @repair.load, @repair.next, &RepairAction::Yield, &RepairAction::Wait }
+	%VoteDelivery = &struct { retiring: %Retiring, repair: %Repair, lanes: [6 x %RepairLane] }
 }
 ; Single-epoch nodes need no second ballot buffer.
-&cfg(define != "node_continuous") { %RetiringBox = &alias i8 }
+&cfg(define != "node_continuous") { %VoteDelivery = &alias i8 }
 
 %Live = &struct {
 	hints: %DeferredBallots,
 	bans: [128 x %Bytes], peers: [6 x i64], inactive: i1, retained: %RetainedRounds, attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
 	position: i8, prevote: i64, precommit: i64, observed: [6 x i64],
-	active: %Outbox, retiring: %RetiringBox,
+	active: %Outbox, delivery: %VoteDelivery,
 	packetBytes: [4096 x i8],
 	db: %Store, chain: %Chain, sets: [65 x %Authority], flags: [65 x i1],
 	keys: [65 x [6 x %Ed25519Key]], validators: [65 x [6 x %ValidatorKey]],
@@ -328,6 +329,17 @@ define private i1 @vote.sign(&ref %Live ~f) {
 	~f/active/length[%i] = ~out/len
 	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/active/outgoing[%i][0]), ptr ~out/data, i64 ~out/len, i1 false)
 	&try @vote.admit(~f, ~out/data, ~out/len)
+	; Preserve opening votes released after the historical snapshot was built.
+	&cfg(define = "node_continuous") {
+		; Only round one of a replacement set needs this extra delivery route.
+		&if and i1 ~f/delivery/repair/ready, &(icmp eq i64 ~f/snapshot/state/round, 1) {
+			&try icmp uge i8 ~f/phase, 1
+			&try icmp ule i8 ~f/phase, 2
+			%slot = add i64 2, &(zext i8 ~f/phase to i64)
+			~f/delivery/repair/sizes[%slot] = ~out/len
+			call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/delivery/repair/wire[%slot][0]), ptr &addr(~f/active/outgoing[%i][0]), i64 ~out/len, i1 false)
+		}
+	}
 	; The next phase must refer to the exact prevote target.
 	&if icmp eq i8 ~f/phase, 1 {
 		~f/prevote = ~f/local/target
@@ -399,6 +411,28 @@ define private i1 @send.peer(&ref %Outbox ~box, &ref %EvidenceSession ~s, %Bytes
 	&ret true
 }
 
+; Ordinary signing profiles have no historical stream scheduler.
+&cfg(define = "node_continuous") {
+	; Match an idle result to the original ticket before staging a new copy.
+	define private i1 @repair.turn(&const %Repair ~r, &ref %RepairLane ~q, &ref %EvidenceSession ~s,
+			%Bytes %peer, i64 %generation, i1 %busy, i64 %now) {
+		&try ~r/ready
+		%pending = @evidence.pending(~s, %peer)
+		%ok = @evidence.accepted(~s, %peer, ~q/ticket)
+		%action = @repair.next(~r, ~q, %generation, %busy, %pending, %ok, %now)
+		; Ordinary traffic gets the next opportunity after each retired attempt.
+		&if icmp eq i8 %action, &RepairAction::Yield { &ret false }
+		; Only the exact originating generation can finish the pending delivery.
+		&if icmp eq i8 %action, &RepairAction::Wait { &ret true }
+		%at = add i64 ~q/cursor, 0
+		%kind = select i1 &(icmp eq i64 %at, 2), i8 243, i8 241
+		%wire = @slice.from<&const i8>(&addr(~r/wire[%at][0]), ~r/sizes[%at])
+		&try @evidence.send(~s, %peer, %kind, %wire)
+		~q/ticket = @evidence.ticket(~s, %peer)
+		&ret true
+	}
+}
+
 ; Service each remote queue at most once in this turn.
 define private i1 @vote.send(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %now) {
 	~i: i64 = 0
@@ -409,9 +443,16 @@ define private i1 @vote.send(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %now) 
 			%peer = ~f/sets[0]/set/keys/data[~i]/bytes
 			; Only the continuous profile carries previous-set transport work.
 			&cfg(define = "node_continuous") {
+				%generation = @evidence.generation(~s, %peer)
+				%tickets = or i64 ~f/active/queues[~i]/ticket, ~f/delivery/retiring/previous/queues[~i]/ticket
+				; Historical service may use only an idle lane on a fresh generation.
+				&if @repair.turn(~f/delivery/repair, ~f/delivery/lanes[~i], ~s, %peer, %generation, &(icmp ne i64 %tickets, 0), %now) {
+					~i = add i64 ~i, 1
+					&continue
+				}
 				; The retiring queue has no access to the active signer.
-				&if @send.retiring(~f/retiring, ~f/active, &(@evidence.generation(~s, %peer)), ~i, %now) {
-					&try @send.peer(~f/retiring/previous, ~s, %peer, ~i, %now)
+				&if @send.retiring(~f/delivery/retiring, ~f/active, %generation, ~i, %now) {
+					&try @send.peer(~f/delivery/retiring/previous, ~s, %peer, ~i, %now)
 					~i = add i64 ~i, 1
 					&continue
 				}
@@ -428,7 +469,7 @@ define private i1 @vote.handoff(&ref %Live ~f) {
 	~f/phase = 0
 	~f/inactive = true
 	; No signatures or activation rights move into the retiring queue.
-	&cfg(define = "node_continuous") { @send.retire(~f/retiring, ~f/active) }
+	&cfg(define = "node_continuous") { @send.retire(~f/delivery/retiring, ~f/active) }
 	~f/active/used = 0
 	~f/active/latestSize = 0
 	@deferred.reset(~f/hints, ~f/snapshot/context/set)
@@ -469,6 +510,20 @@ define private i1 @vote.handoff(&ref %Live ~f) {
 		; Resolve this owner independently of its old voting position.
 		&if icmp eq i64 ~peer, &(zext i8 ~f/position to i64) { ~f/voter = ~i }
 		~i = add i64 ~i, 1
+	}
+	; Prepare one historical transition without restoring any obsolete signing state.
+	&cfg(define = "node_continuous") {
+		%input = &try(success) @vote.inputs(~f)
+		%key = ~f/sets[0]/set/keys/data[~f/position]/bytes
+		&try @repair.load(~f/delivery/repair, ~f/chain, ~f/db, %input, %key, ~f/journal, ~f/sign)
+		~f/delivery/lanes = zeroinitializer
+		~j: i64 = 0
+		; Existing generations finish ordinary retirement under their original tickets.
+		&while icmp ult i64 ~j, 6 {
+			~f/delivery/lanes[~j]/generation = ~f/delivery/retiring/previous/queues[~j]/previous
+			~f/delivery/lanes[~j]/passes = 3
+			~j = add i64 ~j, 1
+		}
 	}
 	~f/first = &try(success) @node.now()
 	~f/stamp = ~f/first
