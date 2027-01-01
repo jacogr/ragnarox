@@ -601,3 +601,57 @@ python3 -B verification/storage/retention_plan.py --level 0 \
 python3 -B verification/storage/retention_plan.py --level 3 \
   --tiny build/incremental-tiny --full build/incremental-full
 ```
+
+### Scoped reader drain on a stopped store
+
+The [native guard](../verification/storage/reader_drain.xlls) tests one
+private five-version RXD1 fixture on Darwin arm64. A bounded reader opens a
+separate log descriptor. Its reads can outlive the stable journal lock.
+Acquiring that lock alone therefore leaves a gap in any retirement proof.
+
+The operator controls a private immutable namespace and every participant.
+Before spawning workers the host opens the original gate and log and keeps
+these reference descriptors live to prevent inode reuse. The host supplies
+their device and inode pairs, the accepted manifest, exact store identity
+and independent RXO1 acknowledgment. Under the existing exclusive gate
+the native guard checks the current receipt and tip, then replays the
+chain through a new bounded descriptor. A trusted host callback uses
+`fstat` on the actual gate, journal log and new reader descriptor while
+the locks are held. It requires distinct gate and log identities and
+single-link regular files. Uncertain participation, ownership or file
+identity prevents admission.
+
+1. Each reader acquires a nonblocking shared `flock` on its new log
+   descriptor before releasing the gate. Retain the handle through the
+   last borrowed view. An active transaction prevents close.
+2. A drainer acquires the same gate, repeats admission and requests a
+   nonblocking exclusive lock on its own independent log descriptor.
+   A surviving shared lock defeats the attempt. The gate excludes new
+   admissions while the proof is held.
+3. The proof exists only while both locks remain held. Close the log
+   before the gate. A crash, failed close or release grants no continuing
+   authority. Reacquire and recheck from scratch.
+
+The [driver](../verification/storage/reader_drain.py) uses pipe barriers
+to stop a reader during admission and after gate release. It exercises
+two independent readers, borrowed bytes, staggered closes, process exits
+during handoff and read, a crashed drainer and fresh admission. Independent
+opens test both locks directly. On the tested local filesystem, `dup` and
+`fork` preserved the shared lock until the last close. Explicit unlock
+through a duplicate on a separate scratch file released the original
+lock as well. Participants must never explicitly unlock a guarded
+descriptor or let a borrowed view outlive its transaction.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/reader_drain.py --level 0
+python3 -B verification/storage/reader_drain.py --level 3
+```
+
+These locks are advisory. A nonparticipating reader can open the same
+file without taking one. The host must independently establish exclusive
+control of admission, including all earlier readers. The experiment
+cannot discover an unknown reader or protect against path replacement.
+The driver refuses non-Darwin platforms. Other kernels and filesystems
+require independent validation. No durable flag, generation switch,
+deletion, production reader or signing change is involved.
