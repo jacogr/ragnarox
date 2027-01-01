@@ -67,8 +67,16 @@ define ?i1 @window.reclaim(&ref %Outbox ~box, i64 %owner, i64 %round, i8 %phase)
 	&while icmp ult i64 ~i, 6 {
 		; The owner never receives a copy over the transport.
 		&if icmp ne i64 ~i, %owner {
+			; Never shift by the word width on a completely retired window.
+			&if icmp uge i64 %drop, 64 {
+				~box/queues[~i]/rotation/confirmed = 0
+			; Receipt bits follow exactly the same resident bytes as the cursor.
+			} &else {
+				~box/queues[~i]/rotation/confirmed = lshr i64 ~box/queues[~i]/rotation/confirmed, %drop
+			}
 			%next = ~box/queues[~i]/rotation/next
-			; A staged secondary ticket owns copied bytes, not this position.
+			; While a secondary is pending, next also names its one-based slot.
+			; Zero invalidates a demoted slot without losing the outstanding ticket.
 			~box/queues[~i]/rotation/next = select i1 &(icmp ult i64 %next, %drop), i64 0, i64 &(sub i64 %next, %drop)
 			; Keep the exact pending item at the head of this peer's durable range.
 			&if icmp eq i64 ~box/queues[~i]/cursor, 0 {
@@ -89,16 +97,14 @@ define ?i1 @window.reclaim(&ref %Outbox ~box, i64 %owner, i64 %round, i8 %phase)
 define i1 @window.restart(&ref %Outbox ~box, i64 %owner, i64 %set, i64 %round) {
 	&try icmp ult i64 %owner, 6
 	&try icmp eq i64 ~box/used, 0
-	; The ordinary previous-set repair serves the first handoff separately.
-	&if icmp ne i64 %set, 1 { &ret true }
-	; Earlier rounds cannot have overflowed this profile's 64 resident slots.
-	&if icmp ule i64 %round, 32 { &ret true }
+	; Earlier rounds cannot have overflowed the stable set's 64 slots.
+	%scan = and i1 &(icmp eq i64 %set, 1), &(icmp ugt i64 %round, 32)
 	~i: i64 = 0
 	; The prior session's tickets and retry counters never cross generations.
 	&while icmp ult i64 ~i, 6 {
 		call void @llvm.memset.p0.i64(ptr &addr(~box/queues[~i]), i8 0, i64 &sizeof(%Sending), i1 false)
 		; The current round is reconstructed separately by vote.restore.
-		&if icmp ne i64 ~i, %owner {
+		&if and i1 %scan, &(icmp ne i64 ~i, %owner) {
 			~box/queues[~i]/lag/first = 1
 			~box/queues[~i]/lag/phase = 1
 			~box/queues[~i]/lag/last = sub i64 %round, 1

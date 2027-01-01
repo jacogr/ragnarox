@@ -1,12 +1,25 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <llvm:bit> { @llvm.cttz.i64 }
 &import <rx-node:backlog> { %Backlog, @backlog.advance }
 &import <rx-node:outbox> { %Sending, %BallotRotation, @send.done }
 
 ; Only Head can retire the oldest ballot. Secondary offers never constitute
 ; receipts for the ordered queue, even when a peer accepts them.
 %DeliveryOffer = &enum i8 { Idle, Head, Proof, Resident, History }
+
+; Confirmation is local to the authenticated connection. Keep a pending
+; ticket tied to its issuing generation until the transport becomes idle.
+define void @rotation.link(&ref %Sending ~q, i64 %generation, i1 %hasProof) {
+	; An unchanged link retains all exact resident receipts.
+	&if icmp eq i64 ~q/previous, %generation { &ret }
+	~q/previous = %generation
+	~q/rotation/confirmed = 0
+	; A new generation can need a proof before the next retry.
+	&if %hasProof { ~q/sync = true }
+	&ret
+}
 
 ; Select at most one item, staging the next positions outside the sender.
 ; Publish this plan only after successful submission or a verified cold gap.
@@ -40,11 +53,19 @@ define %DeliveryOffer @rotation.pick(&const %Sending ~q, i64 %used, i64 %now, &r
 			%start = select i1 %history, i64 ~q/cursor, i64 &(add i64 ~q/cursor, 1)
 			; The resident head itself has a separate retry deadline.
 			&if icmp ult i64 %start, %used {
-				%low = icmp ult i64 ~plan/next, %start
-				; Resume at the first successor after a complete sweep.
-				&if or i1 %low, &(icmp uge i64 ~plan/next, %used) { ~plan/next = %start }
-				~plan/next = add i64 ~plan/next, 1
-				&ret &DeliveryOffer::Resident
+				; The fixed resident window has one receipt bit per slot.
+				&if icmp ugt i64 %used, 64 { &ret &DeliveryOffer::Idle }
+				%live = lshr i64 -1, &(sub i64 64, %used)
+				%range = and i64 %live, &(shl i64 -1, %start)
+				%open = and i64 %range, &(xor i64 ~plan/confirmed, -1)
+				; A full mask leaves proof, historical and primary service intact.
+				&if icmp ne i64 %open, 0 {
+					%from = select i1 &(icmp ult i64 ~plan/next, %used), i64 ~plan/next, i64 0
+					%tail = and i64 %open, &(shl i64 -1, %from)
+					%choices = select i1 &(icmp eq i64 %tail, 0), i64 %open, i64 %tail
+					~plan/next = add i64 &(@llvm.cttz.i64(%choices, false)), 1
+					&ret &DeliveryOffer::Resident
+				}
 			}
 		}
 		; Snapshot the historical end so an extending tail cannot prevent wrap.
@@ -69,6 +90,7 @@ define %DeliveryOffer @rotation.pick(&const %Sending ~q, i64 %used, i64 %now, &r
 ; to the evidence lane even if compaction moves their former position.
 define void @rotation.sent(&ref %Sending ~q, %BallotRotation %plan, %DeliveryOffer %offer, i64 %generation, i64 %ticket) {
 	~q/rotation = %plan
+	~q/rotation/resident = icmp eq i8 %offer, &DeliveryOffer::Resident
 	~q/rotation/secondary = or i1 &(icmp eq i8 %offer, &DeliveryOffer::Resident), &(icmp eq i8 %offer, &DeliveryOffer::History)
 	; Advance only the advisory position, never the ordered backlog.
 	&if icmp eq i8 %offer, &DeliveryOffer::History { @backlog.advance(~q/rotation/later) }
@@ -78,18 +100,32 @@ define void @rotation.sent(&ref %Sending ~q, %BallotRotation %plan, %DeliveryOff
 	&ret
 }
 
+; Moving past an ordered head leaves the resident addresses unchanged.
+define void @rotation.advance(&ref %Sending ~q) {
+	%receipts = add i64 ~q/rotation/confirmed, 0
+	~q/rotation = zeroinitializer
+	~q/rotation/confirmed = %receipts
+	&ret
+}
+
 ; A superseded or failed ticket is never positive delivery evidence.
 define void @rotation.result(&ref %Sending ~q, i64 %generation, i64 %ticket, i1 %accepted, i64 %now) {
 	; A late callback cannot consume a newer attempt on the same connection.
 	&if or i1 &(icmp eq i64 %ticket, 0), &(icmp ne i64 %ticket, ~q/ticket) { &ret }
 	~q/ticket = 0
-	; Advance the advisory sweep independent of success. Revisit on the next pass.
+	%ok = and i1 %accepted, &(icmp eq i64 ~q/generation, %generation)
+	; Only a resident secondary on the original connection may set a bit.
 	&if ~q/rotation/secondary {
+		%slot = sub i64 ~q/rotation/next, 1
+		; Zero next wrapped to an invalid slot when this release was demoted.
+		&if and i1 %ok, &(and i1 ~q/rotation/resident, &(icmp ult i64 %slot, 64)) {
+			~q/rotation/confirmed = or i64 ~q/rotation/confirmed, &(shl i64 1, %slot)
+		}
+		~q/rotation/resident = false
 		~q/rotation/secondary = false
 		~q/attempts = 0
 		&ret
 	}
-	%ok = and i1 %accepted, &(icmp eq i64 ~q/generation, %generation)
 	; A proof has a separate buffer and no ownership of the ballot head.
 	&if ~q/proof {
 		; Bound proof retries so new proofs cannot starve the next head.
@@ -100,7 +136,7 @@ define void @rotation.result(&ref %Sending ~q, i64 %generation, i64 %ticket, i1 
 	; Only a matching ballot receipt can release the ordered head.
 	} &else &if %ok {
 		@send.done(~q)
-		~q/rotation = zeroinitializer
+		@rotation.advance(~q)
 		&ret
 	; Retain the failed head and reopen the other opportunities.
 	} &else &if or i1 ~q/rotation/blocked, &(icmp uge i64 ~q/attempts, 3) {

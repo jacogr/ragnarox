@@ -624,8 +624,13 @@ allows one queued proof, one later resident and one later historical
 address between head retries. A proof gets at most three attempts.
 The next head retry is due after one second and these bounded turns.
 The historical sweep fixes its end until wrap. The resident sweep
-wraps at the end of the fixed buffer. Secondary offers may repeat.
-They have their own transport ticket and never advance the ordered
+wraps at the end of the fixed buffer. A volatile 64-bit mask per pin suppresses confirmed resident secondary
+offers. A matching ticket must succeed on the issuing connection.
+Bits shift with resident bytes. A demoted pending item loses its bit
+position and cannot mark the replacement slot. Connection replacement,
+handoff and restart clear the mask. No bit implies remote finality.
+Historical offers may repeat. Secondary offers have their own
+transport ticket and never advance the ordered
 cursor. Only acceptance of the head on the issuing connection does
 that. Shutdown does not wait for outstanding work. Set zero retains
 the original handoff path. This image rejects a second set change.
@@ -692,6 +697,7 @@ offline harness copies each stopped writer to a fresh directory under
 
 ```sh
 for level in 0 3; do
+  tools/native-xllc test tests/node/mask.xlls -O$level -Dnode_continuous -Dnode_release_window
   tools/native-xllc test tests/node/receipts.xlls -O$level -Dnode_continuous -Dnode_release_window
   tools/native-xllc build verification/node/siblings.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous -Dnode_continuous_long -Dnode_release_window --emit=obj -o build/boundary.o
   bash network/transport/build.sh boundary public-tiny
@@ -711,8 +717,9 @@ establish which pages were actually requested during the run.
 
 The receipt fixture supplies synthetic results for 25 later releases
 behind one unresolved ballot. The reference counter recognizes a
-matching ticket accepted on the issuing connection. It preserves
-evidence of an earlier successful transmission across a later
-connection change. Failure and stale receipt retries count separately
-from repeated successful work. Counts exclude attempts for the blocked
-ballot itself. The stopped stores cannot measure actual send counts.
+matching ticket accepted on the issuing connection. The second sweep skips all 25
+confirmed items on a stable connection.
+A negative result followed by a connection change leaves three items
+to offer again, including one earlier success on the old connection.
+The primary attempts remain independent. These are deterministic
+scheduler counts. The stopped stores cannot measure actual send counts.

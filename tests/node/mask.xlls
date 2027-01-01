@@ -1,0 +1,99 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; These controls require the same 64-slot allocation as the live checkpoint.
+&cfg(define = "node_release_window") {
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	&import <rx-node:outbox> { %Outbox, %Retiring, %BallotRotation, @send.retire }
+	&import <rx-node:window> { @window.reclaim, @window.restart }
+	&import <rx-node:rotation> { @rotation.pick, @rotation.link, @rotation.sent, @rotation.result,
+		&DeliveryOffer::Head, &DeliveryOffer::Proof, &DeliveryOffer::Idle, &DeliveryOffer::Resident, &DeliveryOffer::History }
+
+	; Receipt bits are advisory. A previously confirmed successor must
+	; still take its ordinary turn after the head finally succeeds.
+	&test "Tiny resident mask wraps at slot 63 and preserves primary and proof service" {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		~box/used = 63
+		@rotation.link(~box/queues[0], 8, false)
+		~box/queues[0]/rotation/blocked = true
+		~box/queues[0]/rotation/due = 1000
+		~box/queues[0]/rotation/confirmed = 9223372036854775806
+		~plan: %BallotRotation
+		&try icmp eq i8 &(@rotation.pick(~box/queues[0], 63, 1, ~plan)), &DeliveryOffer::Idle
+		~box/used = 64
+		%last = @rotation.pick(~box/queues[0], 64, 2, ~plan)
+		&try icmp eq i8 %last, &DeliveryOffer::Resident
+		&try icmp eq i64 ~plan/next, 64
+		@rotation.sent(~box/queues[0], ~plan, %last, 8, 41)
+		@rotation.result(~box/queues[0], 8, 40, true, 3)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, 9223372036854775806
+		@rotation.result(~box/queues[0], 8, 41, true, 4)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, -2
+		&try icmp eq i64 ~box/queues[2]/rotation/confirmed, 0
+		%head = @rotation.pick(~box/queues[0], 64, 1000, ~plan)
+		&try icmp eq i8 %head, &DeliveryOffer::Head
+		@rotation.sent(~box/queues[0], ~plan, %head, 8, 42)
+		@rotation.result(~box/queues[0], 8, 42, false, 1001)
+		~box/queues[0]/sync = true
+		%proof = @rotation.pick(~box/queues[0], 64, 1002, ~plan)
+		&try icmp eq i8 %proof, &DeliveryOffer::Proof
+		~box/queues[0]/sync = false
+		~box/queues[0]/proof = true
+		@rotation.sent(~box/queues[0], ~plan, %proof, 8, 43)
+		@rotation.result(~box/queues[0], 8, 43, true, 1003)
+		&try icmp eq i8 &(@rotation.pick(~box/queues[0], 64, 1004, ~plan)), &DeliveryOffer::Idle
+		%retry = @rotation.pick(~box/queues[0], 64, 2001, ~plan)
+		&try icmp eq i8 %retry, &DeliveryOffer::Head
+		@rotation.sent(~box/queues[0], ~plan, %retry, 8, 44)
+		@rotation.result(~box/queues[0], 8, 44, true, 2002)
+		&try icmp eq i64 ~box/queues[0]/cursor, 1
+		&try icmp eq i8 &(@rotation.pick(~box/queues[0], 64, 2003, ~plan)), &DeliveryOffer::Head
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, -2
+	}
+
+	; A complete shift must neither evaluate a shift by 64 nor reuse a receipt.
+	&test "Tiny shifted masks track resident bytes and clear on handoff and restart" {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		~box/used = 64
+		~i: i64 = 0
+		; All peers retired the full buffer.
+		&while icmp ult i64 ~i, 6 {
+			~box/queues[~i]/cursor = 64
+			~box/queues[~i]/rotation/confirmed = -1
+			~i = add i64 ~i, 1
+		}
+		&try &try(success) @window.reclaim(~box, 1, 0, 0)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, 0
+		&try icmp eq i64 ~box/queues[5]/rotation/confirmed, 0
+		~box/used = 2
+		~box/queues[0]/rotation/blocked = true
+		~plan: %BallotRotation
+		%reuse = @rotation.pick(~box/queues[0], 2, 1, ~plan)
+		&try icmp eq i8 %reuse, &DeliveryOffer::Resident
+		&try icmp eq i64 ~plan/next, 2
+		@rotation.sent(~box/queues[0], ~plan, %reuse, 9, 21)
+		@rotation.result(~box/queues[0], 9, 21, true, 2)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, 2
+		~retired: %Retiring
+		@send.retire(~retired, ~box)
+		&try icmp eq i64 ~retired/previous/queues[0]/rotation/confirmed, 0
+		~box/used = 0
+		&try @window.restart(~box, 1, 1, 3)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, 0
+		&try @window.restart(~box, 1, 1, 34)
+		~box/queues[0]/rotation/blocked = true
+		~box/queues[0]/rotation/confirmed = -1
+		%past = @rotation.pick(~box/queues[0], 64, 3, ~plan)
+		&try icmp eq i8 %past, &DeliveryOffer::History
+		@rotation.sent(~box/queues[0], ~plan, %past, 9, 22)
+		@rotation.result(~box/queues[0], 9, 22, true, 4)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, -1
+		&try icmp eq i64 ~box/queues[0]/lag/first, 1
+		&try icmp eq i8 ~box/queues[0]/lag/phase, 1
+		@rotation.link(~box/queues[0], 10, true)
+		&try icmp eq i64 ~box/queues[0]/rotation/confirmed, 0
+		&try ~box/queues[0]/sync
+	}
+}
