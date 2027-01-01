@@ -1,0 +1,271 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline CE 128 experiment. Only the sender owns the unsigned synthetic chain.
+; The verifier gets a target hash, a local anchor and the wire replies.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64, @llvm.memset.p0.i64 }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:header> { @header.read }
+&import <rx-chain:history> { %Chain, %ChainEntry }
+&import <rx-network:blocks> { %BlockQuery, @blocks.query, @blocks.request, @blocks.reply, @blocks.read }
+&import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block }
+
+%Sender = &struct {
+	entries: [114 x %ChainEntry], rows: [114 x [304 x i8]], wires: [114 x %Bytes], chain: %Chain
+}
+%Checkpoint = &struct { last: [32 x i8], count: i32 }
+%Proof = &struct {
+	next: [32 x i8], windows: [8 x %Checkpoint], remaining: i64, attempts: i64, linked: i1
+}
+
+; Build two internally consistent histories that can diverge after a shared parent.
+define private i1 @forward.sender(&ref %Sender ~s, i64 %height, i64 %fork) {
+	&try icmp ule i64 %height, 113
+	call void @llvm.memset.p0.i64(ptr &addr(~s), i8 0, i64 &sizeof(%Sender), i1 false)
+	~s/chain/config = @config.tiny()
+	~s/chain/count = add i64 %height, 1
+	~s/chain/entries = @slice.from(&addr(~s/entries[0]), 114)
+	~i: i64 = 1
+	; Empty Tiny extrinsics have seven zero counts after the 297-byte sealed header.
+	&while icmp ule i64 ~i, %height {
+		%parent = sub i64 ~i, 1
+		~s/entries[~i]/parent = %parent
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~s/rows[~i][0]), ptr &addr(~s/entries[%parent]/hash[0]), i64 32, i1 false)
+		~s/rows[~i][64] = zext i1 &(icmp eq i64 ~i, %fork) to i8
+		~s/rows[~i][96] = trunc i64 ~i to i8
+		~s/entries[~i]/header = @slice.from<&const i8>(&addr(~s/rows[~i][0]), 297)
+		@blake2b.256(~s/entries[~i]/header, ~s/entries[~i]/hash)
+		~s/wires[~i] = @slice.from<&const i8>(&addr(~s/rows[~i][0]), 304)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Serialize the request and let the responder return only whole blocks within its page.
+define private ?%Bytes @forward.reply(&ref %Sender ~s, %BlockQuery %query, i64 %room, &ref [4864 x i8] ~buffer) {
+	~request: [37 x i8]
+	%ask = &try @blocks.request(%query, @slice.from(&addr(~request[0]), 37))
+	%q = &try @blocks.query(%ask)
+	~path: [16 x i64]
+	&ret &try @blocks.reply(~s/chain, &(sub i64 ~s/chain/count, 1), %q,
+		@slice.from(&addr(~s/wires[0]), ~s/chain/count), @slice.from(&addr(~path[0]), 16),
+		@slice.from(&addr(~buffer[0]), %room))
+}
+
+; Never retain borrowed page storage. The next request comes from the oldest header.
+define private i1 @forward.remember(&ref %Proof ~p, %BlockQuery %q, %Bytes %page, %Bytes %anchor) {
+	&try !~p/linked
+	&try icmp ult i64 ~p/remaining, 8
+	&try %q/descending
+	&try @str.equal(%q/start, @slice.from<&const i8>(&addr(~p/next[0]), 32))
+	~parts: [16 x %Bytes]
+	%rows = &try(success) @blocks.read(@config.tiny(), %q, %page, zeroinitializer, @slice.from(&addr(~parts[0]), 16))
+	&try icmp ne i64 %rows/len, 0
+	%oldest = %rows/data[&(sub i64 %rows/len, 1)]
+	~r = @reader.from(%oldest)
+	%header = &try(success) @header.read(~r, @config.tiny())
+	~p/windows[~p/remaining]/last = ~p/next
+	~p/windows[~p/remaining]/count = trunc i64 %rows/len to i32
+	~p/remaining = add i64 ~p/remaining, 1
+	%parent = %header/unsigned/parent/bytes
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~p/next[0]), ptr %parent/data, i64 32, i1 false)
+	~p/linked = @str.equal(%parent, %anchor)
+	&ret true
+}
+
+; A bridge uses only exact descending requests, including when a peer returns a short page.
+define private ?%BlockQuery @forward.bridge(&ref %Proof ~p, i64 %budget) {
+	; Bound attempts independently of the number of successfully retained windows.
+	&if icmp uge i64 ~p/attempts, %budget { &ret(none) }
+	; Stop before issuing work that cannot leave a checkpoint.
+	&if icmp uge i64 ~p/remaining, 8 { &ret(none) }
+	; Once linked, only ascending replay is useful.
+	&if ~p/linked { &ret(none) }
+	~p/attempts = add i64 ~p/attempts, 1
+	~q: %BlockQuery
+	~q/start = @slice.from<&const i8>(&addr(~p/next[0]), 32)
+	~q/descending = true
+	~q/maximum = 16
+	&ret ~q
+}
+
+; The oldest outstanding window begins at the verified cursor.
+define private ?%BlockQuery @forward.query(&const %Proof ~p) {
+	; A missing bridge must never release the unanchored suffix.
+	&if !~p/linked { &ret(none) }
+	; Do not fetch past the requested target.
+	&if icmp eq i64 ~p/remaining, 0 { &ret(none) }
+	~q: %BlockQuery = zeroinitializer
+	~q/start = @slice.from<&const i8>(&addr(~p/next[0]), 32)
+	~q/maximum = ~p/windows[&(sub i64 ~p/remaining, 1)]/count
+	&ret ~q
+}
+
+; Return a page for hypothetical signed validation only after checking BOTH ends.
+; The cursor here tracks structural verification, never durable acceptance.
+define private ?%Bytes @forward.verify(&ref %Proof ~p, %Bytes %page) {
+	%q = &try @forward.query(~p)
+	~parts: [16 x %Bytes]
+	%rows = &try @blocks.read(@config.tiny(), %q, %page, zeroinitializer, @slice.from(&addr(~parts[0]), 16))
+	; An empty or short page has no authenticated endpoint for this window.
+	&if icmp ne i64 %rows/len, &(zext i32 %q/maximum to i64) { &ret(none) }
+	%last = %rows/data[&(sub i64 %rows/len, 1)]
+	~r = @reader.from(%last)
+	&try @header.read(~r, @config.tiny())
+	~digest: [32 x i8]
+	@blake2b.256(@slice.from<&const i8>(%last/data, ~r/pos), ~digest)
+	%i = sub i64 ~p/remaining, 1
+	; A valid path from the same parent may end on another branch.
+	&if !@str.equal(@slice.from<&const i8>(&addr(~digest[0]), 32),
+			@slice.from<&const i8>(&addr(~p/windows[%i]/last[0]), 32)) { &ret(none) }
+	~p/next = ~digest
+	~p/remaining = %i
+	&ret %page
+}
+
+; Exercise the existing reverse walk unchanged and keep independently checked hashes.
+define private i1 @forward.depth(&ref %Sender ~sender, &ref %Proof ~p, %Bytes %target, %Bytes %anchor) {
+	~entry: %ChainEntry = zeroinitializer
+	~local: %Chain = zeroinitializer
+	~local/config = @config.tiny()
+	~local/count = 1
+	~local/entries = @slice.from(&addr(~entry), 1)
+	~t: %Trail = zeroinitializer
+	&try @trail.begin(~t, ~local, %target)
+	~p/next = ~t/next
+	~staging: [19760 x i8]
+	~buf: [4864 x i8]
+	; Start with a short reply to force a partial final window in ascending order.
+	&while icmp ult i64 ~t/count, 64 {
+		%q = &try(success) @trail.query(~t)
+		%room = select i1 &(icmp eq i64 ~t/count, 0), i64 912, i64 4864
+		%body = &try(success) @forward.reply(~sender, %q, %room, ~buf)
+		&try @forward.remember(~p, %q, %body, %anchor)
+		&try !~p/linked
+		%ok = @trail.page(~t, ~local, %body, zeroinitializer, @slice.from(&addr(~staging[0]), 19760))
+		&try icmp eq i1 %ok, &(icmp ult i64 ~t/count, 64)
+		&try(none) @trail.block(~t, ~local, @slice.from<&const i8>(&addr(~staging[0]), 19760))
+	}
+	&try !~t/active
+	&try icmp eq i64 ~p/remaining, 5
+	&try(none) @forward.query(~p)
+	&ret true
+}
+
+; A fake middle reply is well formed, starts at the same parent and has the right length.
+define private i1 @forward.wrong(&ref %Proof ~p, %BlockQuery %q) {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%fork = @arena.alloc<%Sender>(~arena, 1)
+	&try icmp ne ptr %fork, null
+	&try @forward.sender(%fork[0], 99, 4)
+	~buf: [4864 x i8]
+	%other = &try(success) @forward.reply(%fork[0], %q, 4864, ~buf)
+	~parts: [16 x %Bytes]
+	%rows = &try(success) @blocks.read(@config.tiny(), %q, %other, zeroinitializer, @slice.from(&addr(~parts[0]), 16))
+	&try icmp eq i64 %rows/len, 16
+	&try(none) @forward.verify(~p, %other)
+	&ret true
+}
+
+; Gap 99 leaves 35 missing ancestors after exhausting the reverse trail.
+&test "CE 128 unsigned bridge binds every forward window to the requested target" {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%sender = @arena.alloc<%Sender>(~arena, 1)
+	&try icmp ne ptr %sender, null
+	&try @forward.sender(%sender[0], 99, 0)
+	%target = @slice.from<&const i8>(&addr(%sender[0]/entries[99]/hash[0]), 32)
+	~genesis: [32 x i8] = zeroinitializer
+	%anchor = @slice.from<&const i8>(&addr(~genesis[0]), 32)
+	~p: %Proof = zeroinitializer
+	&try @forward.depth(%sender[0], ~p, %target, %anchor)
+	~buf: [4864 x i8]
+	~lost = ~p
+	%ask = &try(success) @forward.bridge(~lost, 1)
+	%bridge = &try(success) @forward.reply(%sender[0], %ask, 4864, ~buf)
+	; A malformed bridge spends an attempt but grants no access to the suffix.
+	%short = @slice.from<&const i8>(%bridge/data, &(sub i64 %bridge/len, 1))
+	&try !@forward.remember(~lost, %ask, %short, %anchor)
+	&try(none) @forward.bridge(~lost, 1)
+	&try(none) @forward.verify(~lost, %bridge)
+	; A complete page for another start hash cannot fill the missing link.
+	~wrong = ~p
+	%need = &try(success) @forward.bridge(~wrong, 1)
+	~different = %need
+	~different/start = @slice.from<&const i8>(&addr(%sender[0]/entries[34]/hash[0]), 32)
+	%unrelated = &try(success) @forward.reply(%sender[0], ~different, 4864, ~buf)
+	&try !@forward.remember(~wrong, %need, %unrelated, %anchor)
+	&try(none) @forward.query(~wrong)
+	; Two valid bridge pages still leave three missing blocks.
+	~limited = ~p
+	&while icmp ult i64 ~limited/attempts, 2 {
+		%q = &try(success) @forward.bridge(~limited, 2)
+		%body = &try(success) @forward.reply(%sender[0], %q, 4864, ~buf)
+		&try @forward.remember(~limited, %q, %body, %anchor)
+		&try(none) @forward.query(~limited)
+	}
+	&try(none) @forward.bridge(~limited, 2)
+	&try icmp eq i64 ~limited/remaining, 7
+	; Repeat with a sufficient attempt budget and no change to the trail cap.
+	&while !~p/linked {
+		%down = &try(success) @forward.bridge(~p, 3)
+		%page = &try(success) @forward.reply(%sender[0], %down, 4864, ~buf)
+		&try @forward.remember(~p, %down, %page, %anchor)
+	}
+	&try icmp eq i64 ~p/attempts, 3
+	&try icmp eq i64 ~p/remaining, 8
+	~total: i64 = 0
+	; Check exact progress across both bridge and original reverse windows.
+	&while icmp ne i64 ~p/remaining, 0 {
+		%up = &try(success) @forward.query(~p)
+		&try !%up/descending
+		; Switch to another linked chain after the first window without changing the request.
+		&if icmp eq i64 ~total, 3 { &try @forward.wrong(~p, %up) }
+		%reply = &try(success) @forward.reply(%sender[0], %up, 4864, ~buf)
+		; Withhold the exact target. Neither a valid prefix nor an empty page may escape.
+		&if icmp eq i64 ~p/remaining, 1 {
+			&try icmp eq i32 %up/maximum, 3
+			&try icmp eq i64 ~total, 96
+			&try(none) @forward.verify(~p, zeroinitializer)
+			&try(none) @forward.verify(~p, @slice.from<&const i8>(%reply/data, 608))
+			&try icmp eq i64 ~p/remaining, 1
+		}
+		%verified = &try(success) @forward.verify(~p, %reply)
+		&try icmp eq i64 %verified/len, &(mul i64 &(zext i32 %up/maximum to i64), 304)
+		~total = add i64 ~total, &(zext i32 %up/maximum to i64)
+	}
+	&try icmp eq i64 ~total, 99
+	&try @str.equal(@slice.from<&const i8>(&addr(~p/next[0]), 32), %target)
+	&try(none) @forward.query(~p)
+}
+
+; With one more block than the same eight windows can cover, fail before a ninth request.
+&test "CE 128 unsigned bridge stops at checkpoint capacity without a linked anchor" {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%sender = @arena.alloc<%Sender>(~arena, 1)
+	&try icmp ne ptr %sender, null
+	&try @forward.sender(%sender[0], 113, 0)
+	%target = @slice.from<&const i8>(&addr(%sender[0]/entries[113]/hash[0]), 32)
+	~genesis: [32 x i8] = zeroinitializer
+	%anchor = @slice.from<&const i8>(&addr(~genesis[0]), 32)
+	~p: %Proof = zeroinitializer
+	&try @forward.depth(%sender[0], ~p, %target, %anchor)
+	~buf: [4864 x i8]
+	; This budget would permit a ninth request if the checkpoint bound were missing.
+	&while icmp ult i64 ~p/remaining, 8 {
+		%down = &try(success) @forward.bridge(~p, 4)
+		%page = &try(success) @forward.reply(%sender[0], %down, 4864, ~buf)
+		&try @forward.remember(~p, %down, %page, %anchor)
+	}
+	&try icmp eq i64 ~p/attempts, 3
+	&try !~p/linked
+	&try(none) @forward.bridge(~p, 4)
+	&try(none) @forward.query(~p)
+}
