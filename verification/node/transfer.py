@@ -114,6 +114,9 @@ def verify(folder, case, pins, frames, packets):
         # Compare the native STF result to the independently checked posterior.
         if success:
             require(b[-2][4] == frames[25][2], "wrong imported root")
+        # Rejection after delivery has no remaining borrowed request bytes.
+        else:
+            require(b[-1][4] == b"", "unexpected invalid page payload")
     # Redelivery must preserve the exact signed bytes.
     if success:
         require(b[-1][4] == packets[-1], "replaced ballot")
