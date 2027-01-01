@@ -1,0 +1,68 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+&import <rx-clock:voter> { @vote.rotate }
+
+; Sign one prevote, leaving all five remote delivery cursors outstanding.
+define i1 @rx_sparse(&ref %Structural ~old, &ref %Live ~f, ptr(&const i8) %data, i64 %len,
+		i64 %i, ptr(&const i8) %sig) {
+	; The delayed handoff has already installed set one on disk.
+	&if icmp eq i64 %i, 0 {
+		&try @rx_restore(~old, ~f)
+	; Each intervening same-set proof advances past the local precommit.
+	} &else {
+		~prior = ~f/chain
+		&try @vote.jump(~f, ~prior, @slice.from<&const i8>(%data, %len))
+	}
+	~k: i64 = 0
+	; Drain retained manifests through the ordinary bounded owner turns.
+	&while !@vote.ready(~f) {
+		&try @vote.recheck(~f)
+		~k = add i64 ~k, 1
+		&try icmp ule i64 ~k, 256
+	}
+	~k = 0
+	; Supply the matching test signature at the isolated callback boundary.
+	&while icmp ult i64 ~k, 64 {
+		~f/fixture[~k] = %sig[~k]
+		~k = add i64 ~k, 1
+	}
+	~s: %EvidenceSession = zeroinitializer
+	~chain = ~f/chain
+	&try icmp eq i64 ~f/retained/current, &(add i64 &(mul i64 %i, 2), 1)
+	%now = add i64 1500, &(mul i64 %i, 1000)
+	&try @vote.tick(~f, ~chain, 4, ~s, %now)
+	&try icmp eq i8 ~f/phase, 2
+	%count = add i64 %i, 1
+	%used = select i1 &(icmp ult i64 %count, 64), i64 %count, i64 64
+	&try icmp eq i64 ~f/active/used, %used
+	&try icmp eq i64 ~f/active/queues[0]/lag/remaining, &(sub i64 %count, %used)
+	&ret icmp eq i64 ~f/chain/finalized, 3
+}
+
+; Simulate one sender turn on lane zero and publish its post-turn state.
+define i64 @rx_offer(&ref %Live ~f, i64 %generation, i64 %ticket, i1 %accepted,
+		i64 %now, &ref %Bytes ~wire, ptr(i64) %out) {
+	~s: %EvidenceSession = zeroinitializer
+	~s/generation = %generation
+	~s/ticket = %ticket
+	~s/accepted = %accepted
+	%peer = ~f/sets[0]/set/keys/data[0]/bytes
+	; A failed reconstruction must be distinguishable from an idle turn.
+	&if !@vote.rotate(~f, ~s, %peer, 0, %now) { &ret -1 }
+	~wire = ~s/wire
+	%out[0] = ~f/active/queues[0]/lag/first
+	%out[1] = zext i8 ~f/active/queues[0]/lag/phase to i64
+	%out[2] = ~f/active/queues[0]/lag/remaining
+	%out[3] = ~f/active/queues[0]/cursor
+	%out[4] = ~f/active/queues[0]/ticket
+	&ret zext i8 ~s/kind to i64
+}
+
+; Discard every volatile ticket and reconstruct historical and current votes.
+define i1 @rx_restart(&ref %Structural ~old, &ref %Live ~f) {
+	&try @rx_restore(~old, ~f)
+	&try icmp eq i64 ~f/active/used, 1
+	&try icmp eq i64 ~f/active/queues[0]/lag/coldThrough, 134
+	&try icmp eq i64 ~f/active/queues[0]/ticket, 0
+	&ret icmp eq i64 ~f/active/queues[0]/lag/remaining, 0
+}

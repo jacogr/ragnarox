@@ -150,6 +150,26 @@ def corrupt(image, source, out, wire):
             db.executemany("delete from rx where k=?", [(k,) for k in keys])
             db.commit()
         refuse(image, path, wire)
+    # A second local rank cannot be selected by its order in the manifest.
+    duplicate = out / "duplicate"
+    shutil.copyfile(source, duplicate)
+    owner = Voter(image, duplicate, False)
+    owner.send(signed(5, 1, 3, election=1))
+    owner.close()
+    refuse(image, duplicate, wire)
+    # A signed precommit alone must not make its missing prevote a cold hole.
+    orphan = out / "orphan"
+    shutil.copyfile(source, orphan)
+    owner = Voter(image, orphan, False)
+    owner.send(signed(5, 2, 3, number=33, election=1))
+    owner = owner.reopen()
+    box = stall(image, wire)
+    require(image.rx_cold(owner.obj, box), "orphan setup")
+    saved = bytes(box)
+    output = c.create_string_buffer(2318)
+    require(image.rx_replay(owner.obj, box, output) == -1, "skipped orphan precommit")
+    require(bytes(box) == saved and not any(output.raw), "orphan changed sender")
+    owner.close()
     # Stop on either side of the response write, before the L transaction.
     for stop, size in (("pending", 182), ("completed", 246)):
         path = out / stop
