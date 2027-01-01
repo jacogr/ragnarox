@@ -64,7 +64,7 @@ def admitted(lib, root, inputs, ack, publish=False):
             require(lib.rx_pair_release(run), "journal release")
 
 
-def worker(source, lib, root, route):
+def worker(source, lib, root, route, observer=None):
     """Measure one route per process, including identical post-read oracle checks."""
     raw, selected, refs, targets, entries, previous, current = json.load(sys.stdin)
     identity, tip, history, old, new = map(bytes.fromhex, (raw, selected, entries, previous, current))
@@ -77,7 +77,13 @@ def worker(source, lib, root, route):
     log = sum(v.size + HEADER + FRAMING for v in versions)
     require((root / "db/log").stat().st_size == log, "different log length")
     capacity = max(v.size for v in versions) + FRAMING
+    # Isolate one-time path allocation from recovery and every lookup.
+    if observer is not None:
+        started = perf_counter_ns()
     path = PathBuffer(lib, versions)
+    # The observer also records each buffer capacity before use.
+    if observer is not None:
+        observer.allocated(path, perf_counter_ns() - started)
     prefix = 0
     # The bounded adapter includes its lock, replay, barriers and lock release in open.
     if route == "bounded":
@@ -85,7 +91,7 @@ def worker(source, lib, root, route):
             run, pin, elapsed, cpu, stats = opened
             require(stats["operations"] == count and receipt(lib, run, pin, True) == tip, "bounded receipt")
             stats.update(open_ns=elapsed, open_cpu_ns=cpu, cache_input=0, output=0, receipt_output=0)
-            reads = read_pass(source, refs, path, run)
+            reads = read_pass(source, refs, path, run, observer)
     # Catalog recovery uses a named owner and only the explicitly acknowledged floor.
     else:
         ack = new if route == "tip" else old
@@ -97,7 +103,7 @@ def worker(source, lib, root, route):
         with admitted(lib, root, inputs, ack) as (run, commitment, result, stats):
             require(commitment == new[218:250], "wrong selected catalog")
             require(result == (new if route in ("tip", "lost") else old), "wrong owner")
-            reads = read_pass(source, refs, path, run)
+            reads = read_pass(source, refs, path, run, observer)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     stats.update(reads, route=route, log=log, prefix=prefix, replayed=count - prefix,
                  first_ns=stats["open_ns"] + reads["lookup_ns"], remaining_ns=reads["read_ns"] - reads["lookup_ns"],
@@ -190,7 +196,7 @@ def panel(lib, source, root, refs, full):
                 fresh_process=True, page_cache="shared, full journal read before each worker")
 
 
-def study(lib, source, full, limits):
+def study(lib, source, full, limits, experiment=panel):
     """Use the accepted growth families, without dropping anchors or siblings."""
     families = json.loads((source / "records.json").read_text())
     expected_sizes = {"fallback": 5, "ticket": 5} if full else {
@@ -200,13 +206,13 @@ def study(lib, source, full, limits):
     groups = [(k, {k: v}, 4) for k, v in families.items()] if full else [
         ("tiny", families, n) for n in limits
     ]
-    # Each scale gets a private namespace and exactly ten admission workers.
+    # Each scale gets an independent namespace for the chosen reader comparison.
     for name, group, limit in groups:
         with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
             refs = combine(source, group, limit)
             transitions = sum(min(len(rows) - 1, limit) for rows in group.values())
             require(len(refs) == 1 + transitions - (0 if full else 2), "unexpected fork geometry")
-            result = panel(lib, source, Path(tmp), refs, full)
+            result = experiment(lib, source, Path(tmp), refs, full)
             result.update(family=name, limit=limit, transitions=transitions)
             print(json.dumps(result, sort_keys=True), flush=True)
 
