@@ -159,14 +159,19 @@ def inspect(rows, level="3", require_votes=False, *, expected_genesis=GENESIS, r
     return result
 
 
+def orders(node):
+    """Normalize JSON object keys back to integer voting set IDs."""
+    return {int(k): v for k, v in node.get("rosters", {}).items()}
+
+
 def compare(old, new):
     """Keep immutable records, previous finality and irreversible signing outcomes."""
     require(old["position"] == new["position"], "different node")
     # JSON summaries use decimal object keys for the numeric set IDs.
     if "rosters" in old or "rosters" in new:
         require("rosters" in old and "rosters" in new, "different roster modes")
-        orders = {int(k): v for k, v in new["rosters"].items()}
-        require(all(orders.get(int(k)) == v for k, v in old["rosters"].items()), "changed voting assignment")
+        after = orders(new)
+        require(all(after.get(k) == v for k, v in orders(old).items()), "changed voting assignment")
     # A best-head reorganization is legitimate, reverting finality is not.
     for name in ("revision", "observed", "clock"):
         require(old[name] <= new[name], "regressed " + name)
@@ -181,6 +186,7 @@ def missing(nodes):
     complete = {}
     # G keys contain the signer, set, round and phase.
     for node in nodes:
+        assignments = orders(node)
         # Only completed prevotes and precommits belong in the peer manifest.
         for address, (_, signature) in node["safety"]["votes"].items():
             key = bytes.fromhex(address)
@@ -191,7 +197,7 @@ def missing(nodes):
                 voter = node["position"]
                 # A manifest slot is a voting position, independent of the owner directory.
                 if "rosters" in node:
-                    voter = node["rosters"][number].index(voter)
+                    voter = assignments[number].index(voter)
                 slot = voter + 6 * (phase - 1)
                 name = b"L" + key[33:49] + struct.pack("<HB", slot, 0)
                 complete[name.hex()] = ([number] if "rosters" in node else []) + [rnd, phase, node["position"]]
@@ -279,7 +285,7 @@ def agreement(nodes):
     total = 0
     # Compare overlapping signed histories without requiring equal best heads.
     for node in nodes:
-        require(node.get("rosters") == first.get("rosters"), "different voting assignments")
+        require(orders(node) == orders(first), "different voting assignments")
         total += node["safety"]["checked"]
         # A given signed block must have one posterior on every machine.
         for key, block in node["history"].items():

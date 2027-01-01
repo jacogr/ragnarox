@@ -5,6 +5,7 @@
 
 import copy
 import fcntl
+import json
 from functools import partial
 import os
 from pathlib import Path
@@ -134,7 +135,14 @@ class Restart(unittest.TestCase):
         node = self.inspect(self.rows, rotating=True, require_votes=True)
         self.assertEqual(node["rosters"][1], [1, 0, 2, 3, 4, 5])
         self.assertEqual(node["safety"]["checked"], 12)
-        self.assertFalse(restart.missing([node]))
+        saved = json.loads(json.dumps(node))
+        compare(node, saved)
+        self.assertFalse(restart.missing([node, saved]))
+        # Before the handoff the watermark can refer only to the original selector.
+        for revision in (1, 2):
+            early = seal(mark + key[33:] + struct.pack("<QB", revision, 1))
+            with self.assertRaisesRegex(ValueError, "watermark selector"):
+                self.inspect({**self.rows, mark: early}, rotating=True)
         # Re-signing under the old numeric position cannot authorize this reservation.
         stale = prefix + bytes(2) + target
         with self.assertRaisesRegex(ValueError, "vote target"):
@@ -143,6 +151,21 @@ class Restart(unittest.TestCase):
             self.inspect({**self.rows, address: msg + ed25519(1, msg, first=1)[1]}, rotating=True)
         with self.assertRaisesRegex(ValueError, "historical authority"):
             self.inspect({**self.rows, key: seal(binding[:-32] + bytes(32) + digest(msg) + signature)}, rotating=True)
+
+    def test_skipped_reservation(self):
+        """Valid signatures in skipped or never-opened rounds cannot be local G records."""
+        target, _, _ = rotate(self.rows, self.anchor, self.target)
+        authority = self.rows[b"RXGJ" + struct.pack("<Q", 2)][100:132]
+        mark = b"W" + self.signer
+        # The proof refers to round two but its recipient only opened round one.
+        for rnd in (2, 999):
+            key = b"G" + self.signer + struct.pack("<QQB", 0, rnd, 1)
+            msg = b"RXGV1" + self.anchor + key[33:] + bytes(2) + target
+            self.rows[key] = seal(b"RXR1" + key + self.anchor + authority + digest(msg) + ed25519(1, msg)[1])
+            self.rows[mark] = seal(mark + key[33:] + struct.pack("<QB", 4, 1))
+            with self.assertRaisesRegex(ValueError, "vote cursor"):
+                self.inspect(self.rows, rotating=True, require_votes=True)
+            del self.rows[key]
 
     def test_set_shortfall(self):
         """Never pool the same round and phase across two different voting sets."""

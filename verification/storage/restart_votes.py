@@ -192,6 +192,10 @@ def audit(rows, headers, wires, genesis, position, roster, revision, final, leve
     if sets.bases:
         sets.replay(rows, decisions, headers)
     require(not cursor or cursor[0] in sets.orders, "unsupported voting set")
+    # Local signing requires an actual selector. A catch-up can skip entire rounds.
+    selectors = [(int.from_bytes(k[4:], "little"), struct.unpack_from("<QQ", rows[k], 84))
+                 for k in map(bytes.fromhex, decisions)]
+    selected = {pair for _, pair in selectors}
     # The fixture has one fixed local Ed25519 identity throughout a run.
     for key, raw in rows.items():
         # Restrict interpretation to the vote reservation namespace.
@@ -201,7 +205,7 @@ def audit(rows, headers, wires, genesis, position, roster, revision, final, leve
         require(key[1:33] == signer and len(data) in (150, 214), "vote identity")
         require(data[:54] == b"RXR1" + key and data[54:86] == genesis, "vote binding")
         number, rnd, phase = struct.unpack_from("<QQB", key, 33)
-        require(phase <= 2 and rnd > 0 and [number, rnd] <= cursor, "vote cursor")
+        require(phase <= 2 and rnd > 0 and (number, rnd) in selected and [number, rnd] <= cursor, "vote cursor")
         # A retained reservation keeps its historical set even after handoff.
         if sets.bases:
             require(data[86:118] == sets.authorities[number], "historical authority")
@@ -233,6 +237,9 @@ def audit(rows, headers, wires, genesis, position, roster, revision, final, leve
         latest = struct.unpack_from("<QQB", mark, 33)
         rev, done = struct.unpack_from("<QB", mark, 50)
         require(latest == max(phases) and done == int(phases[latest]) and 0 < rev <= revision, "watermark")
+        # Decisions are newest first. A later repeat cannot move the opening revision.
+        at_write = next((pair for start, pair in selectors if start <= rev), None)
+        require(at_write == latest[:2], "watermark selector")
         watermark = [*latest, rev, done]
     sent = proposals(rows, headers, wires, roster[1+336*position:33+336*position], revision)
     ballots = evidence(rows, headers, genesis, sets, messages)
