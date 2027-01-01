@@ -1,0 +1,116 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <rx-node:backlog> { %Backlog, @backlog.advance }
+&import <rx-node:outbox> { %Sending, %BallotRotation, @send.done }
+
+; Only Head can retire the oldest ballot. Secondary offers never constitute
+; receipts for the ordered queue, even when a peer accepts them.
+%DeliveryOffer = &enum i8 { Idle, Head, Proof, Resident, History }
+
+; Select at most one item, staging the next positions outside the sender.
+; Publish this plan only after successful submission or a verified cold gap.
+define %DeliveryOffer @rotation.pick(&const %Sending ~q, i64 %used, i64 %now, &ref %BallotRotation ~plan) {
+	~plan = ~q/rotation
+	; No other item may replace the wire associated with a pending attempt.
+	&if icmp ne i64 ~q/ticket, 0 { &ret &DeliveryOffer::Idle }
+	; A bounded proof retry keeps its private immutable packet.
+	&if icmp ult i64 %now, ~q/retry { &ret &DeliveryOffer::Idle }
+	; A staged proof can outlive a busy transport submission.
+	&if ~q/proof {
+		~plan/stage = 1
+		&ret &DeliveryOffer::Proof
+	}
+	; Initial short retries still refer to the same head.
+	&if icmp ne i64 ~q/attempts, 0 { &ret &DeliveryOffer::Head }
+	%history = icmp ne i64 ~q/lag/first, 0
+	%work = or i1 %history, &(icmp ult i64 ~q/cursor, %used)
+	; Give one pending proof a turn before the next ballot, including on reconnect.
+	&if and i1 ~q/sync, &(or i1 &(icmp eq i8 ~plan/stage, 0), &(xor i1 %work, true)) {
+		~plan/stage = 1
+		&ret &DeliveryOffer::Proof
+	}
+	; Never create work when only a proof was queued.
+	&if !%work { &ret &DeliveryOffer::Idle }
+	; A failed head grants one opportunity to each later source per retry.
+	&if ~plan/blocked {
+		; Alternate resident positions, including new appends, in a fixed window.
+		&if icmp ult i8 ~plan/stage, 2 {
+			~plan/stage = 2
+			%start = select i1 %history, i64 ~q/cursor, i64 &(add i64 ~q/cursor, 1)
+			; The resident head itself has a separate retry deadline.
+			&if icmp ult i64 %start, %used {
+				%low = icmp ult i64 ~plan/next, %start
+				; Resume at the first successor after a complete sweep.
+				&if or i1 %low, &(icmp uge i64 ~plan/next, %used) { ~plan/next = %start }
+				~plan/next = add i64 ~plan/next, 1
+				&ret &DeliveryOffer::Resident
+			}
+		}
+		; Snapshot the historical end so an extending tail cannot prevent wrap.
+		&if and i1 %history, &(icmp ult i8 ~plan/stage, 3) {
+			~plan/stage = 3
+			; Begin a fresh sweep strictly after the stalled historical head.
+			&if icmp eq i64 ~plan/later/first, 0 {
+				~plan/later = ~q/lag
+				@backlog.advance(~plan/later)
+			}
+			; A single-item backlog has no secondary address.
+			&if icmp ne i64 ~plan/later/first, 0 { &ret &DeliveryOffer::History }
+		}
+		; A busy peer cannot cause an unbounded retry loop within a turn.
+		&if icmp ult i64 %now, ~plan/due { &ret &DeliveryOffer::Idle }
+	}
+	~plan/stage = 0
+	&ret &DeliveryOffer::Head
+}
+
+; Commit a plan only with a real ticket. Secondary wire bytes now belong
+; to the evidence lane even if compaction moves their former position.
+define void @rotation.sent(&ref %Sending ~q, %BallotRotation %plan, %DeliveryOffer %offer, i64 %generation, i64 %ticket) {
+	~q/rotation = %plan
+	~q/rotation/secondary = or i1 &(icmp eq i8 %offer, &DeliveryOffer::Resident), &(icmp eq i8 %offer, &DeliveryOffer::History)
+	; Advance only the advisory position, never the ordered backlog.
+	&if icmp eq i8 %offer, &DeliveryOffer::History { @backlog.advance(~q/rotation/later) }
+	~q/generation = %generation
+	~q/ticket = %ticket
+	~q/attempts = add i64 ~q/attempts, 1
+	&ret
+}
+
+; A superseded or failed ticket is never positive delivery evidence.
+define void @rotation.result(&ref %Sending ~q, i64 %generation, i64 %ticket, i1 %accepted, i64 %now) {
+	; A late callback cannot consume a newer attempt on the same connection.
+	&if or i1 &(icmp eq i64 %ticket, 0), &(icmp ne i64 %ticket, ~q/ticket) { &ret }
+	~q/ticket = 0
+	; Advance the advisory sweep independent of success. Revisit on the next pass.
+	&if ~q/rotation/secondary {
+		~q/rotation/secondary = false
+		~q/attempts = 0
+		&ret
+	}
+	%ok = and i1 %accepted, &(icmp eq i64 ~q/generation, %generation)
+	; A proof has a separate buffer and no ownership of the ballot head.
+	&if ~q/proof {
+		; Bound proof retries so new proofs cannot starve the next head.
+		&if or i1 %ok, &(icmp uge i64 ~q/attempts, 3) {
+			@send.done(~q)
+			&ret
+		}
+	; Only a matching ballot receipt can release the ordered head.
+	} &else &if %ok {
+		@send.done(~q)
+		~q/rotation = zeroinitializer
+		&ret
+	; Retain the failed head and reopen the other opportunities.
+	} &else &if or i1 ~q/rotation/blocked, &(icmp uge i64 ~q/attempts, 3) {
+		~q/rotation/blocked = true
+		~q/rotation/due = add i64 %now, 1000
+		~q/rotation/stage = 0
+		~q/attempts = 0
+		~q/retry = 0
+		&ret
+	}
+	~q/retry = add i64 %now, 100
+	&ret
+}

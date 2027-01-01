@@ -1,0 +1,161 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Use the exact active-set scheduler without opening transport sockets.
+&cfg(define = "node_release_window") {
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	&import <rx-node:outbox> { %Outbox, %Sending, %BallotRotation }
+	&import <rx-node:window> { @window.reclaim, @window.restart }
+	&import <rx-node:rotation> { @rotation.pick, @rotation.sent, @rotation.result,
+		&DeliveryOffer::Head, &DeliveryOffer::Proof, &DeliveryOffer::Idle, &DeliveryOffer::Resident, &DeliveryOffer::History }
+
+	; Lose the first two attempts and receive an unrelated FIN on the third.
+	define private i1 @stall.head(&ref %Sending ~q) {
+		~plan: %BallotRotation
+		~i: i64 = 1
+		; Both short retries retain the original ballot.
+		&while icmp ule i64 ~i, 3 {
+			%now = mul i64 ~i, 100
+			%offer = @rotation.pick(~q, 4, %now, ~plan)
+			&try icmp eq i8 %offer, &DeliveryOffer::Head
+			@rotation.sent(~q, ~plan, %offer, 7, ~i)
+			&try icmp eq i8 &(@rotation.pick(~q, 4, %now, ~plan)), &DeliveryOffer::Idle
+			@rotation.result(~q, 8, ~i, true, %now)
+			&try icmp eq i64 ~q/cursor, 0
+			~i = add i64 ~i, 1
+		}
+		&try ~q/rotation/blocked
+		&ret icmp eq i64 ~q/rotation/due, 1300
+	}
+
+	; Three missing targets cannot stop a later append or the next proof.
+	&test "Tiny rotation revisits later releases without acknowledging the head" {
+		~q: %Sending
+		call void @llvm.memset.p0.i64(ptr &addr(~q), i8 0, i64 &sizeof(%Sending), i1 false)
+		&try @stall.head(~q)
+		~plan: %BallotRotation
+		~step: i64 = 0
+		; Append a release in the first sweep. The first secondary becomes
+		; available in the second sweep and the head in the third.
+		&while icmp ult i64 ~step, 9 {
+			%now = add i64 300, &(mul i64 ~step, 1000)
+			%used = select i1 &(icmp ult i64 ~step, 2), i64 4, i64 5
+			~q/sync = true
+			%proof = @rotation.pick(~q, %used, %now, ~plan)
+			&try icmp eq i8 %proof, &DeliveryOffer::Proof
+			~q/proof = true
+			~q/sync = false
+			%ticket = add i64 10, &(mul i64 ~step, 3)
+			@rotation.sent(~q, ~plan, %proof, 8, %ticket)
+			@rotation.result(~q, 8, %ticket, true, %now)
+			; A continuously refreshed proof cannot take the next opportunity.
+			~q/sync = true
+			%later = @rotation.pick(~q, %used, %now, ~plan)
+			&try icmp eq i8 %later, &DeliveryOffer::Resident
+			&try icmp eq i64 ~plan/next, &(add i64 2, &(urem i64 ~step, 4))
+			%second = add i64 %ticket, 1
+			@rotation.sent(~q, ~plan, %later, 8, %second)
+			@rotation.result(~q, 8, %ticket, true, %now)
+			&try icmp eq i64 ~q/ticket, %second
+			@rotation.result(~q, 8, %second, &(icmp uge i64 ~step, 3), %now)
+			&try icmp eq i64 ~q/cursor, 0
+			&try icmp eq i8 &(@rotation.pick(~q, %used, %now, ~plan)), &DeliveryOffer::Idle
+			%due = add i64 %now, 1000
+			%head = @rotation.pick(~q, %used, %due, ~plan)
+			&try icmp eq i8 %head, &DeliveryOffer::Head
+			%third = add i64 %ticket, 2
+			@rotation.sent(~q, ~plan, %head, 8, %third)
+			@rotation.result(~q, 8, %third, &(icmp eq i64 ~step, 8), %due)
+			~step = add i64 ~step, 1
+		}
+		&try icmp eq i64 ~q/cursor, 1
+		&try !~q/rotation/blocked
+	}
+
+	; A pending secondary may move out of memory while its wire is in flight.
+	&test "Tiny compaction and demotion preserve each independent ticket" {
+		~box: %Outbox
+		call void @llvm.memset.p0.i64(ptr &addr(~box), i8 0, i64 &sizeof(%Outbox), i1 false)
+		~box/used = 64
+		&try @stall.head(~box/queues[0])
+		~peer: i64 = 0
+		; Give all remote pins the same reclaimable prefix.
+		&while icmp ult i64 ~peer, 6 {
+			~box/queues[~peer]/cursor = 3
+			~peer = add i64 ~peer, 1
+		}
+		~plan: %BallotRotation
+		%offer = @rotation.pick(~box/queues[0], 64, 301, ~plan)
+		&try icmp eq i8 %offer, &DeliveryOffer::Resident
+		@rotation.sent(~box/queues[0], ~plan, %offer, 8, 41)
+		&try &try(success) @window.reclaim(~box, 1, 0, 0)
+		&try icmp eq i64 ~box/queues[0]/rotation/next, 2
+		&try &try(success) @window.reclaim(~box, 1, 3, 1)
+		&try &try(success) @window.reclaim(~box, 1, 3, 2)
+		&try icmp eq i64 ~box/queues[0]/ticket, 41
+		@rotation.result(~box/queues[0], 8, 41, true, 302)
+		&try icmp eq i8 ~box/queues[0]/lag/phase, 1
+		%past = @rotation.pick(~box/queues[0], 59, 303, ~plan)
+		&try icmp eq i8 %past, &DeliveryOffer::History
+		&try icmp eq i8 ~plan/later/phase, 2
+		@rotation.sent(~box/queues[0], ~plan, %past, 8, 42)
+		@rotation.result(~box/queues[0], 9, 42, true, 304)
+		&try icmp eq i8 ~box/queues[0]/lag/phase, 1
+		%head = @rotation.pick(~box/queues[0], 59, 1300, ~plan)
+		&try icmp eq i8 %head, &DeliveryOffer::Head
+		@rotation.sent(~box/queues[0], ~plan, %head, 9, 43)
+		@rotation.result(~box/queues[0], 9, 43, true, 1301)
+		&try icmp eq i8 ~box/queues[0]/lag/phase, 2
+		&try icmp eq i64 ~box/queues[0]/cursor, 0
+		; A new process inherits neither an uncollected FIN nor a sweep position.
+		~box/used = 0
+		&try @window.restart(~box, 1, 1, 34)
+		&try icmp eq i64 ~box/queues[0]/lag/first, 1
+		&try icmp eq i64 ~box/queues[0]/rotation/next, 0
+		&try !~box/queues[0]/rotation/blocked
+	}
+
+	; A repeated failure of both the head and the proof still yields later work.
+	&test "Tiny proof exhaustion leaves historical retries independent" {
+		~q: %Sending
+		call void @llvm.memset.p0.i64(ptr &addr(~q), i8 0, i64 &sizeof(%Sending), i1 false)
+		~q/lag/first = 1
+		~q/lag/phase = 1
+		~q/lag/last = 2
+		~q/lag/endPhase = 2
+		&try @stall.head(~q)
+		~plan: %BallotRotation
+		~q/sync = true
+		~attempt: i64 = 1
+		; Three stale generations cannot confirm the proof or change its cursor.
+		&while icmp ule i64 ~attempt, 3 {
+			%now = add i64 300, &(mul i64 ~attempt, 100)
+			%offer = @rotation.pick(~q, 0, %now, ~plan)
+			&try icmp eq i8 %offer, &DeliveryOffer::Proof
+			~q/proof = true
+			@rotation.sent(~q, ~plan, %offer, 5, ~attempt)
+			@rotation.result(~q, 6, ~attempt, true, %now)
+			~attempt = add i64 ~attempt, 1
+		}
+		&try !~q/proof
+		~q/sync = false
+		~step: i64 = 0
+		; Visit both later phases, wrap and accept the formerly unavailable target.
+		&while icmp ult i64 ~step, 4 {
+			%stamp = add i64 1300, &(mul i64 ~step, 1000)
+			%later = @rotation.pick(~q, 0, %stamp, ~plan)
+			&try icmp eq i8 %later, &DeliveryOffer::History
+			%address = add i64 &(mul i64 ~plan/later/first, 2), &(zext i8 ~plan/later/phase to i64)
+			&try icmp eq i64 %address, &(add i64 4, &(urem i64 ~step, 3))
+			@rotation.sent(~q, ~plan, %later, 8, 41)
+			@rotation.result(~q, 8, 41, &(icmp eq i64 ~step, 3), %stamp)
+			%first = @rotation.pick(~q, 0, %stamp, ~plan)
+			&try icmp eq i8 %first, &DeliveryOffer::Head
+			@rotation.sent(~q, ~plan, %first, 8, 42)
+			@rotation.result(~q, 8, 42, false, %stamp)
+			&try icmp eq i64 ~q/lag/first, 1
+			&try icmp eq i8 ~q/lag/phase, 1
+			~step = add i64 ~step, 1
+		}
+	}
+}

@@ -1,7 +1,7 @@
 # Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Run six autonomous Tiny validators through the third epoch boundary."""
+"""Run six autonomous Tiny validators through three or five epoch boundaries."""
 
 import argparse
 from pathlib import Path
@@ -47,15 +47,15 @@ def schedule(proofs, slots, strict):
     return [1, next_round[1]]
 
 
-def reservations(rows, node, strict):
+def reservations(rows, node, strict, stop=37):
     """Match every completed local signature to its scheduled position and target."""
     history = node["history"]
     slots = {block["slot"]: bytes.fromhex(h) for h, block in history.items()}
-    require(sorted(slots) == [0, *range(11, 38)] and len(history) == 28, "missed slot or sibling")
-    require(node["best"] == node["finalized"] == slots[37].hex(), "missing finality")
+    require(sorted(slots) == [0, *range(11, stop + 1)] and len(history) == stop - 9, "missed slot or sibling")
+    require(node["best"] == node["finalized"] == slots[stop].hex(), "missing finality")
     previous = PIN
     # Every produced block must be a finalized descendant, including the first rollover.
-    for slot in range(11, 38):
+    for slot in range(11, stop + 1):
         require(history[slots[slot].hex()]["parent"] == previous.hex(), "broken ancestry")
         previous = slots[slot]
     require(node["rosters"] == {0: list(range(6)), 1: [1, 0, 2, 3, 4, 5]}, "wrong electorate")
@@ -153,17 +153,17 @@ def policies(events, rows, node, expected, strict=True):
     policy = 0 if fresh else None
     original = neighbors(node["position"], node["rosters"][0])
     active = neighbors(node["position"], node["rosters"][1])
-    allowed = [original, original | active, original | active, active]
+    allowed = [original, original | active, original | active] + [active] * (expected[-1] - 2)
     changes = []
     greetings = set()
     # Ignore signer calls here. Their order and sizes are checked separately.
     for tag, value in events:
         # A listener may use only the last policy installed in this process.
-        if 100 <= tag <= 103:
+        if 100 <= tag <= 100 + expected[-1]:
             require(tag - 100 == policy and value in allowed[policy], "wrong greeting")
             greetings.add((policy, value))
         # A change records the wall slot and the durable revision used for both listeners.
-        elif tag not in (3, 4):
+        elif tag not in (3, 4, 201, 202):
             policy, offset = divmod(tag, 12)
             require(offset and value <= node["revision"], "premature policy")
             target = finalized_at(rows, value)
@@ -172,7 +172,7 @@ def policies(events, rows, node, expected, strict=True):
             # A fresh panel must use the boundary itself after the grace period.
             if fresh:
                 require(slot == policy * 12, "wrong boundary")
-                require(offset == 1 or (not strict and policy == 3), "late policy")
+                require(offset == 1 or (not strict and policy >= 3), "late policy")
             changes.append(policy)
     require(changes == expected, "wrong policy sequence")
     # A running listener can retain established connections across updates.
@@ -184,11 +184,26 @@ def policies(events, rows, node, expected, strict=True):
         require({peer for _, peer in greetings} == allowed[policy], "restored peers")
 
 
-def trace(path, rows, node):
+def trace(path, rows, node, stop=37):
     """Separate passive head samples from signing and listener events."""
     data = path.read_bytes()
+    # Only the release window adds five final queue records.
+    if stop == 61:
+        require(len(data) >= 80, "missing shutdown")
+        pending = {}
+        # The local transport pin is excluded even when the roster changes.
+        for pin in range(6):
+            # No owner sends to itself.
+            if pin == node["position"]:
+                continue
+            tag, value = struct.unpack_from("<QQ", data, len(data) - 80 + len(pending) * 16)
+            require(tag == 210 + pin and value < 8192 and (value & 255) <= 64, "wrong shutdown")
+            pending[pin] = value
+        print(path.name, "active queue flags", pending)
+        data = data[:-80]
     events = []
     history = node["history"]
+    epochs = stop // 12
     sample = None
     offset = 0
     # Each extended head sample occupies 96 bytes. All other events use 16.
@@ -212,9 +227,11 @@ def trace(path, rows, node):
             sample = value, revision, best.hex(), final.hex()
             continue
         # Both listeners activate from the most recent local read.
-        if 13 <= tag < 48:
+        if 13 <= tag < (epochs + 1) * 12:
             require(sample and sample[1] == value, "wrong policy revision")
-        require(tag in (3, 4) or 13 <= tag < 48 or 100 <= tag <= 103, "unknown event")
+        release = stop == 61 and tag in (201, 202)
+        require(release or tag in (3, 4) or 13 <= tag < (epochs + 1) * 12 or
+                100 <= tag <= 100 + epochs, "unknown event")
         events.append((tag, value))
     # Each restarted owner must read the same finalized head again.
     require(sample and sample[1:] == (node["revision"], node["best"], node["finalized"]),
@@ -222,8 +239,21 @@ def trace(path, rows, node):
     return events
 
 
-def verify(base, level, strict=False):
+def released(first, second, decisions):
+    """Match the two admitted phases per set-one round to the first lifetime."""
+    expected = [(200 + phase, number) for election, number, _ in decisions
+                if election == 1 for phase in (1, 2)]
+    actual = [event for event in first if event[0] in (201, 202)]
+    require(actual == expected, "wrong release sequence")
+    require(not any(tag in (201, 202) for tag, _ in second), "release after restart")
+    return len(actual)
+
+
+def verify(base, level, strict=False, stop=37):
     """Reconcile both stopped sessions with the native signer and listener traces."""
+    require(stop in (37, 61), "unsupported checkpoint")
+    epoch = stop // 12
+    counts = []
     nodes = []
     rounds = []
     # Each independent writer must have reached the same finalized branch before restart.
@@ -233,14 +263,17 @@ def verify(base, level, strict=False):
         require(rows == prior, "restart changed the archive")
         node = inspect(rows, level, True, expected_genesis=PIN, rotating=True)
         require(node["position"] == index, "wrong original identity")
-        calls, decisions = reservations(rows, node, strict)
+        calls, decisions = reservations(rows, node, strict, stop)
         rounds.append(decisions)
-        first = trace(base / f"{index}.first", rows, node)
-        second = trace(base / f"{index}.err", rows, node)
+        first = trace(base / f"{index}.first", rows, node, stop)
+        second = trace(base / f"{index}.err", rows, node, stop)
         require([event for event in first if event[0] in (3, 4)] == calls, "wrong signer callbacks")
         require(not any(tag in (3, 4) for tag, _ in second), "repeated signing")
-        policies(first, rows, node, [1, 2, 3], strict)
-        policies(second, rows, node, [3])
+        # A cold reconstruction cannot contribute to capacity coverage.
+        if stop == 61:
+            counts.append(released(first, second, decisions))
+        policies(first, rows, node, list(range(1, epoch + 1)), strict)
+        policies(second, rows, node, [epoch])
         nodes.append(node)
     require(all(n["history"] == nodes[0]["history"] for n in nodes), "different signed histories")
     require(all(r == rounds[0] for r in rounds), "different decisions")
@@ -249,6 +282,10 @@ def verify(base, level, strict=False):
     require(result["unique_votes"] == 12 * len(rounds[0]), "incomplete vote coverage")
     print(level, result["slot"], result["finalized"], result["root"], result["unique_votes"])
     print("missing retained copies by receiver", result["missing"])
+    # Report valid finality separately when jumps avoid release pressure.
+    if counts:
+        print("pre-restart set-one admissions by owner", counts)
+        require(min(counts) >= 65, "finality passed without crossing release 65")
 
 
 def main():
@@ -258,10 +295,11 @@ def main():
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--level", required=True, choices=("0", "3"))
     parser.add_argument("--one-per-slot", action="store_true")
+    parser.add_argument("--stop", type=int, choices=(37, 61), default=37)
     args = parser.parse_args()
     base = args.runtime.resolve()
-    launch(args.binary.resolve(), base, deadline=258)
-    verify(base, args.level, args.one_per_slot)
+    launch(args.binary.resolve(), base, deadline=6 * args.stop + 36)
+    verify(base, args.level, args.one_per_slot, args.stop)
 
 
 # Importing the lifecycle helpers must never start validators.

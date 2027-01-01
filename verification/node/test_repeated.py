@@ -7,7 +7,7 @@ import struct
 import unittest
 from unittest.mock import Mock
 
-from repeated import PIN, policies, proof_map, proof_votes, quorum, schedule, trace
+from repeated import PIN, policies, proof_map, proof_votes, quorum, released, schedule, trace
 
 
 class TraceTest(unittest.TestCase):
@@ -104,6 +104,31 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(len(proof_votes(prefix + b"".join(rows))), 5)
         with self.assertRaises(RuntimeError):
             proof_votes(prefix + b"".join(rows[:4] + rows[:1]))
+
+    def test_release_window(self):
+        """A missing pre-restart admission cannot be replaced by a restart event."""
+        rounds = [(0, 14, 24)] + [(1, n, 24 + n) for n in range(1, 34)]
+        events = [(tag, n) for n in range(1, 34) for tag in (201, 202)]
+        self.assertEqual(released(events, [], rounds), 66)
+        self.assertEqual(released(events[:-2], [], rounds[:-1]), 64)
+        # Reject a gap, duplicate or reordered release and a second publication.
+        for first, second in ((events[:-1], events[-1:]), (events + events[-1:], []),
+                              (events[::-1], []), (events, events[:1])):
+            with self.assertRaises(RuntimeError):
+                released(first, second, rounds)
+
+    def test_epoch_five(self):
+        """Use the same reordered neighbors after the fifth boundary."""
+        self.node["history"][self.tip.hex()]["slot"] = 61
+        events = [(67, 42), (105, 0), (105, 3), (105, 4)]
+        path = Mock()
+        path.read_bytes.return_value = self.final + b"".join(struct.pack("<QQ", *e) for e in events)
+        with self.assertRaises(RuntimeError):
+            trace(path, self.rows, self.node, 61)
+        path.read_bytes.return_value += b"".join(struct.pack("<QQ", 210 + i, 0) for i in range(5))
+        policies(trace(path, self.rows, self.node, 61), self.rows, self.node, [5])
+        with self.assertRaises(RuntimeError):
+            trace(path, self.rows, self.node)
 
     def test_rounds(self):
         """A finalized ancestor may lack a direct decision, a round cannot be missing."""
