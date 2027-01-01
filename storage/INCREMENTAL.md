@@ -374,3 +374,82 @@ acknowledgment recovery. Report publication barriers separately from open,
 first lookup and the remaining reads. Account for both disk slots, owner
 bytes, pinned output, cache input, replay scratch, shared reconstruction
 buffers and worker RSS separately.
+
+### Matched startup results
+
+The [startup driver](../verification/storage/startup.py) ran on Darwin
+arm64 with XLLC `0.0.261231.1152-b8990ce` at `-O3` on the #677 base.
+Run it outside other timed work after preparing the same signed captures.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/startup.py build/incremental-tiny \
+  --full build/incremental-full
+```
+
+One build served 60 fresh reader processes. Each scale used one stopped
+journal hard-linked into private cases. Before and after each reader the
+parent checked the inode, full BLAKE2b-256 digest against the independent
+log encoding, and exact tip. All 120 checks passed. These scans warm the
+shared OS page cache. Each range covers **two observations**, forward and
+reverse order, with no cache eviction. These results cannot predict cold
+storage latency or tail percentiles.
+
+The bounded reader verifies the whole log. Missing removes the selected
+midpoint catalog while retaining its owner. Middle acknowledges the first
+floor(N/2) versions. Tip acknowledges all versions. Lost uses the same
+published files as Tip with only the midpoint acknowledgment available to
+the caller. It must replay across that floor to reconcile the owner.
+Midpoint splits by version count, so its share of log bytes can vary.
+
+First read below is wall milliseconds for native open plus the same initial
+lookup used by the growth study. Open includes lock and admission barriers.
+The bounded adapter releases the lock during open. The catalog reader holds
+it until close. Timings exclude compilation, host setup, scratch disposal,
+external receipt comparisons and independent oracle checks. Each lookup
+includes reconstruction and ordered materialization. Every reader checked
+all signed wires, ordered maps and Python trie roots.
+
+| History | Bounded | Missing | Middle | Tip | Lost | Advance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tiny 79 | 13.99–25.24 | 13.32–68.95 | 14.55–19.01 | 8.01–15.13 | 12.01–13.07 | 28.71 |
+| Tiny 255 | 63.34–64.15 | 65.26–70.59 | 17.52–17.75 | 6.13–13.61 | 60.70–61.01 | 48.76 |
+| Tiny 799 | 197.68–198.06 | 185.95–217.87 | 36.04–40.36 | 15.34–18.29 | 193.88–208.42 | 70.27 |
+| Tiny 999 | 362.26–412.59 | 358.73–434.00 | 45.58–50.43 | 8.20–13.42 | 353.21–367.47 | 63.13 |
+| Full fallback 5 | 22.98–26.75 | 22.29–24.43 | 15.41–21.72 | 14.80–18.75 | 22.69–125.42 | 30.40 |
+| Full ticket 5 | 21.74–28.12 | 32.65–37.31 | 16.22–20.29 | 15.48–22.17 | 24.71–28.57 | 35.36 |
+
+Advance is **one separate operation per history** from midpoint to tip.
+It includes lock acquisition, suffix recovery, both file replacements and
+their barriers. It excludes the original journal writes and initial owner
+provisioning. The 125.42 ms Full fallback observation includes 90.05 ms
+in the lock acquisition interval. The other lost-acknowledgment run spent
+0.16 ms there. Both are retained. The cause of the delay is unknown.
+
+At 999 versions each reader fetched 4,473 rows. The remaining pass below
+sums the other 998 lookups, excluding oracle checks. Open and lookup are
+wall milliseconds. Remaining time is in seconds. Sizes are bytes.
+
+| Route | Open (ms) | Initial lookup (ms) | Remaining (s) | Retained | Replay scratch | Catalogs on disk |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bounded | 361.50–411.76 | 0.76–0.83 | 3.89–4.13 | 96,640 | 3,628,818 | 0 |
+| Missing | 357.97–433.24 | 0.76–0.77 | 3.96–4.14 | 178,000 | 3,628,818 | 0 |
+| Middle | 44.87–49.67 | 0.72–0.75 | 4.07–4.45 | 178,000 | 1,680,733 | 88,540 |
+| Tip | 7.50–12.69 | 0.70–0.73 | 3.91–3.94 | 178,000 | 0 | 265,580 |
+| Lost | 352.48–366.68 | 0.73–0.78 | 3.91–4.00 | 178,000 | 3,628,818 | 265,580 |
+
+Retained counts the native handles and index or pinned catalog output.
+Each catalog reader also allocated 177,040 temporary input bytes even on
+a miss and a separate 282-byte receipt output. Each catalog case had one
+282-byte owner file. Disk figures count logical bytes in the selected case
+including both slots when present. The shared log was 129,049,766 bytes.
+All workers received the same 168,831-byte accepted manifest plus target
+and capture metadata, and reserved 14,363,546 bytes for paths. Worker
+peak RSS including the Python host and oracle ranged from 124 to 144 MB
+across these ten runs.
+
+A current catalog reduced startup time on the larger warmed histories.
+It still requires metadata scans and additional retained space. Missing
+and lost cases paid full replay costs. The remaining pass took several
+seconds on every route, so the first-read improvement alone does not
+establish faster sustained reads or justify changing the deployed store.

@@ -91,7 +91,11 @@ def plan(directory, records, stride, staging, read=load):
 
 def bridge(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Compile the native path and both existing transactional adapters."""
-    lib = library(out, level, source)
+    return bind_path(library(out, level, source))
+
+
+def bind_path(lib):
+    """Bind path operations for both local builds and fresh reader processes."""
     ptr = c.c_void_p
     lib.rx_sizes.argtypes = [ptr]
     lib.rx_sizes.restype = None
