@@ -11,6 +11,7 @@ from milestone import PIN, block, capture, reconcile
 
 
 def fixture(count):
+    """Build a chain with one skipped slot per edge and one abandoned sibling."""
     keys = [PIN] + [f"{i:064x}" for i in range(1, count + 1)]
     history = {key: dict(slot=2*i, parent=keys[i-1] if i else None, root="ab"*32)
                for i, key in enumerate(keys)}
@@ -20,17 +21,21 @@ def fixture(count):
 
 
 def answer(node, key, revision):
+    """Expose a selected header as both heads at a chosen local revision."""
     return dict(source="local", genesis=PIN, revision=str(revision), eligible=True,
                 best=block(node, key), finalized=block(node, key))
 
 
 def row(t, sample):
+    """Give each owner a separately mutable copy of a successful round."""
     return dict(start=t, end=t+.5, usage={}, samples=[dict(copy.deepcopy(sample), pid=i+1) for i in range(6)])
 
 
 def example():
+    """Return a complete three-round transcript with two finalized advances."""
     node, keys = fixture(2)
     rows = []
+    # Each revision advances exactly one edge in this short run.
     for i, key in enumerate(keys):
         heads = answer(node, key, i+1)
         page = dict(heads, blocks=[block(node, k) for k in keys[i::-1]], more=False)
@@ -39,12 +44,16 @@ def example():
 
 
 class Milestone(unittest.IsolatedAsyncioTestCase):
+    """Exercise ancestry and restart accounting without live processes."""
     async def test_thousand(self):
+        """Cross the old 256-block limit and reject a hole at the second page."""
         node, keys = fixture(1000)
         heads = answer(node, keys[-1], 1001)
         sample = dict(pages=[])
 
         async def query(client, tool, **args):
+            """Serve exact-hash pages at one pinned revision."""
+            # The initial heads reply pins all subsequent ancestry requests.
             if tool == "heads":
                 return heads
             self.assertEqual(args["revision"], "1001")
@@ -63,6 +72,7 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
             reconcile([node]*6, rows)
 
     def test_disconnect(self):
+        """Recover a returning PID while excluding another owner’s stale tail."""
         nodes, rows = example()
         rows[1]["samples"][5] = dict(pid=None, pages=[], gap="offline")
         rows[2]["samples"][5]["pid"] = 42
@@ -74,12 +84,15 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["owners"][4]["gaps"], {"stale": 1})
 
     def test_same_revision(self):
+        """Reject a revision reused for different heads by the same owner."""
         nodes, rows = example()
         rows[1]["samples"][1]["heads"]["revision"] = "1"
         with self.assertRaisesRegex(ValueError, "divergent"):
             reconcile(nodes, rows)
 
     def test_corruption(self):
+        """Require the entire SDK header to match the retained record."""
+        # Keep the real block hash while tampering with one field at a time.
         for field in ("parent", "posteriorRoot", "slot"):
             nodes, rows = example()
             rows[1]["samples"][2]["heads"]["best"][field] = "bad"
@@ -87,6 +100,7 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
                 reconcile(nodes, rows)
 
     def test_rollback(self):
+        """Reject rollback even if a local journal also reports the older head."""
         nodes, rows = example()
         rows[2]["samples"][3]["heads"] = answer(nodes[0], PIN, 3)
         nodes[3]["journal"][1][2] = PIN
@@ -94,12 +108,14 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
             reconcile(nodes, rows)
 
     def test_wrong_journal(self):
+        """Reject a valid retained hash reported at the wrong revision."""
         nodes, rows = example()
         rows[1]["samples"][2]["heads"] = answer(nodes[0], PIN, 2)
         with self.assertRaisesRegex(ValueError, "journal finality"):
             reconcile(nodes, rows)
 
     def test_preexisting_prefix(self):
+        """Exclude descendants present before six-owner observation began."""
         nodes, rows = example()
         report = reconcile(nodes, rows[1:])
         self.assertEqual(report["anchor"]["slot"], 2)
@@ -107,6 +123,7 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["skipped"], [[3, 3]])
 
     def test_partial_stale_page(self):
+        """Audit every returned header even when a later request was stale."""
         nodes, rows = example()
         sample = rows[2]["samples"][3]
         sample["gap"] = "stale"
@@ -115,6 +132,7 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
             reconcile(nodes, rows)
 
     def test_sibling(self):
+        """Exclude an archived sibling from the common finalized chain."""
         nodes, rows = example()
         nodes[2]["journal"][1][1] = "ff"*32
         rows[1]["samples"][2]["heads"] = answer(nodes[2], "ff"*32, 2)
@@ -122,10 +140,12 @@ class Milestone(unittest.IsolatedAsyncioTestCase):
             reconcile(nodes, rows)
 
     def test_partial(self):
+        """Require an explicit end marker even after all owners responded."""
         nodes, rows = example()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             reconcile(nodes, rows[:-1])
 
 
+# Allow direct opt-in execution outside routine discovery.
 if __name__ == "__main__":
     unittest.main()

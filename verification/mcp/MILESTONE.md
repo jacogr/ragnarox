@@ -73,3 +73,14 @@ to completion of the first round confirming the highest previously sampled
 peer finality or a descendant. A null duration means recovery remained
 unconfirmed. These timings include sampling delay. They cannot establish
 the exact restart instant, continuous availability or the source of catch-up.
+
+## Evidence during an outage
+
+Record a monotonic timestamp after owner 5 has exited and another immediately
+before launching its replacement. Use the same host clock as the watcher.
+To claim the five peers were observed finalized at slot 25 during the outage,
+require a single audited round with `stopped <= start <= end < returning`,
+owner 5 marked offline, and successful samples from all five other owners
+with identical finalized headers at slot 25. Ignore rounds crossing either
+boundary. If none qualifies, report the in-window observation as missing.
+Keep subsequent six-owner agreement and any trace evidence separate.
