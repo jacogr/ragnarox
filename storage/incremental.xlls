@@ -1,0 +1,149 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated full-state experiment. The accepted history supplies each target,
+; including the digest of the complete signed wire and its checkpoint distance.
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.byte, @reader.empty }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:natural> { @natural.read }
+&import <rx-trie:node> { %Identity }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+&import <rx-storage:catalog> { @catalog.payload }
+&import <rx-storage:arena> { %Cell, %CommitmentArena, @arena.init, @arena.apply }
+&import <rx-storage:changes> { %Change }
+&import <rx-storage:view> { %View }
+
+%DeltaTarget = &struct { hash: %Identity, root: %Identity, wire: %Identity, depth: i8 }
+%DeltaPath = &struct { arena: %CommitmentArena, target: %DeltaTarget, handle: i64, wire: %Bytes }
+
+; Reset only after releasing all borrowed views. Keep this path and its
+; cells private to one owner and store. A reset requires a checkpoint next.
+define i1 @delta.start(%Slice(%Cell) %cells, &ref %DeltaPath ~path) {
+	~fresh: %DeltaPath = zeroinitializer
+	&try @arena.init(%cells, ~fresh/arena)
+	~path = ~fresh
+	&ret true
+}
+
+; All digests and signed parent fields use the full 32 bytes.
+define private %Bytes @delta.id(&const %Identity ~id) {
+	&ret @slice.from<&const i8>(&addr(~id[0]), 32)
+}
+
+; Decode into disposable scratch. Zero denotes deletion, one the empty
+; value. The arena enforces strict key order, existence and the exact root.
+define private i1 @delta.apply(&ref %DeltaPath ~next, &const %DeltaTarget ~target,
+		%Bytes %record, %Slice(%Change) %edits) {
+	%payload = &try(success) @catalog.payload(%record)
+	~r = @reader.from(%payload)
+	%magic = &try(success) @reader.take(~r, 4)
+	&try @str.equal(%magic, &s"RXD1")
+	%depth = &try(success) @reader.byte(~r)
+	&try icmp eq i8 %depth, ~target/depth
+	&try icmp ult i8 %depth, 8
+	%root = &try(success) @reader.take(~r, 32)
+	&try @str.equal(%root, &(@delta.id(~target/root)))
+	%size = &try(success) @natural.read(~r)
+	&try icmp uge i64 %size, 64
+	%wire = &try(success) @reader.take(~r, %size)
+	~digest: %Identity
+	@blake2b.256(%wire, ~digest)
+	&try @str.equal(&(@delta.id(~digest)), &(@delta.id(~target/wire)))
+	; A checkpoint always starts at the empty sentinel, even on a fork.
+	&if icmp eq i8 %depth, 0 {
+		&try icmp eq i64 ~next/wire/len, 0
+	; Never infer the parent from insertion order or the selected tip.
+	} &else {
+		&try icmp ne i64 ~next/wire/len, 0
+		&try icmp eq i8 %depth, &(add i8 ~next/target/depth, 1)
+		%parent = @slice.from<&const i8>(%wire/data, 32)
+		%prior = @slice.from<&const i8>(&addr(%wire/data[32]), 32)
+		&try @str.equal(%parent, &(@delta.id(~next/target/hash)))
+		&try @str.equal(%prior, &(@delta.id(~next/target/root)))
+	}
+	%n = &try(success) @natural.read(~r)
+	&try icmp ule i64 %n, %edits/len
+	~i: i64 = 0
+	; Borrow put values directly from the pinned record.
+	&while icmp ult i64 ~i, %n {
+		%key = &try(success) @reader.take(~r, 31)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%edits/data[~i]/row/key[0]), ptr %key/data, i64 31, i1 false)
+		%tag = &try(success) @natural.read(~r)
+		%remove = icmp eq i64 %tag, 0
+		%edits/data[~i]/remove = %remove
+		%length = select i1 %remove, i64 0, i64 &(sub i64 %tag, 1)
+		%edits/data[~i]/row/value = &try(success) @reader.take(~r, %length)
+		~i = add i64 ~i, 1
+	}
+	&try @reader.empty(~r)
+	%changes = @slice.from<&const %Change>(%edits/data, %n)
+	&try @arena.apply(~next/arena, ~next/handle, %changes, ~target/root, ~next/handle)
+	~next/target = ~target
+	~next/wire = %wire
+	&ret true
+}
+
+; Publish one immutable row only after verifying the candidate. Keep all
+; contributing records pinned until reset. Reopen after uncertain I/O.
+define i1 @delta.put(&const %Store ~db, &ref %DeltaPath ~path, &const %DeltaTarget ~target,
+		%Bytes %record, %Slice(%Change) %edits) {
+	~next: %DeltaPath = ~path
+	&try @delta.apply(~next, ~target, %record, %edits)
+	&try @store.begin(~db, true)
+	%ok = @store.write(~db, &(@delta.id(~target/hash)), %record, false)
+	&try @store.finish(~db, %ok)
+	~path = ~next
+	&ret true
+}
+
+; Read into fresh, disjoint storage per step. A failed operation leaves
+; the verified prefix usable and the destination and edit scratch dirty.
+define i1 @delta.get(&const %Store ~db, &ref %DeltaPath ~path, &const %DeltaTarget ~target,
+		%Slice(i8) %dst, %Slice(%Change) %edits) {
+	&try @store.begin(~db, false)
+	~record: %Bytes = zeroinitializer
+	; Release the transaction before hashing the private copy.
+	&if %row = @store.read(~db, &(@delta.id(~target/hash)), %dst) {
+		; An absent version cannot produce an empty checkpoint.
+		&if %row/found { ~record = %row/value }
+	}
+	&try @store.finish(~db, &(icmp ne i64 ~record/len, 0))
+	~next: %DeltaPath = ~path
+	&try @delta.apply(~next, ~target, ~record, %edits)
+	~path = ~next
+	&ret true
+}
+
+; A verified arena has at most 248 branch levels. Left before right gives
+; the unsigned key order required by point reads and inclusive ranges.
+define private i1 @delta.collect(&const %CommitmentArena ~arena, i64 %handle,
+		%Slice(%Entry) %rows, &ref i64 ~count) {
+	; Empty children have no physical leaf.
+	&if icmp eq i64 %handle, 0 { &ret true }
+	%cells = ~arena/cells
+	; Only leaves refer to user values.
+	&if icmp uge i8 %cells/data[%handle]/raw[0], 128 {
+		&try icmp ult i64 ~count, %rows/len
+		%rows/data[~count] = %cells/data[%handle]/row
+		~count = add i64 ~count, 1
+		&ret true
+	}
+	&try @delta.collect(~arena, %cells/data[%handle]/left, %rows, ~count)
+	&ret @delta.collect(~arena, %cells/data[%handle]/right, %rows, ~count)
+}
+
+; Pin the output descriptors and the path's record bytes until view release.
+define i1 @delta.view(&const %DeltaPath ~path, %Slice(%Entry) %rows, &ref %View ~out) {
+	&try icmp ne i64 ~path/wire/len, 0
+	~n: i64 = 0
+	&try @delta.collect(~path/arena, ~path/handle, %rows, ~n)
+	~out/hash = ~path/target/hash
+	~out/root = ~path/target/root
+	~out/entries = @slice.from<&const %Entry>(%rows/data, ~n)
+	~out/live = true
+	&ret true
+}

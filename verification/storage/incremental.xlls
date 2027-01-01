@@ -1,0 +1,60 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Use the same SQLite and resident journal sessions as the payload comparison.
+&include "matched.xlls"
+&import <lib:slice> { %Bytes, @slice.from }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:arena> { %Cell }
+&import <rx-storage:changes> { %Change }
+&import <rx-storage:view> { %View, @view.range }
+&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.start, @delta.put, @delta.get, @delta.view }
+
+; Keep native allocation sizes and alignment independent of host struct guesses.
+define void @rx_sizes(ptr(i64) %sizes) {
+	%sizes[0] = &sizeof(%DeltaPath)
+	%sizes[1] = &sizeof(%Cell)
+	%sizes[2] = &sizeof(%Change)
+	%sizes[3] = &sizeof(%Entry)
+	%sizes[4] = &sizeof(%DeltaTarget)
+	&ret
+}
+
+; Each checkpoint starts with a fresh extent in reusable scratch.
+define i1 @rx_start(ptr(%DeltaPath) %p, ptr(%Cell) %cells, i64 %count) {
+	&ret @delta.start(&(@slice.from(%cells, %count)), %p[0])
+}
+
+; Keep borrowed writer records and reader destinations alive between calls.
+define i1 @rx_step(ptr(%Run) %run, ptr(%DeltaPath) %p, ptr(&const %DeltaTarget) %target,
+		ptr(i8) %data, i64 %n, ptr(%Change) %edits, i64 %capacity, i1 %put) {
+	%changes = @slice.from(%edits, %capacity)
+	; The write path borrows immutable bytes from an accepted fixture.
+	&if %put {
+		%input = @slice.from<&const i8>(%data, %n)
+		&ret @delta.put(%run[0]/store, %p[0], %target[0], %input, %changes)
+	}
+	&ret @delta.get(%run[0]/store, %p[0], %target[0], &(@slice.from(%data, %n)), %changes)
+}
+
+; Export every ordered descriptor, the wire and the high water mark.
+define i1 @rx_materialize(ptr(&const %DeltaPath) %p, ptr(%Entry) %rows, i64 %n,
+		ptr(%Bytes) %wire, ptr(i64) %used) {
+	~view: %View
+	&try @delta.view(%p[0], &(@slice.from(%rows, %n)), ~view)
+	&try icmp eq i64 ~view/entries/len, %n
+	; Exercise inclusive ranges and a singleton on every nonempty snapshot.
+	&if icmp ne i64 %n, 0 {
+		%last = sub i64 %n, 1
+		%span = &try(success) @view.range(~view, %rows[0]/key, %rows[%last]/key)
+		&try icmp eq i64 %span/first, 0
+		&try icmp eq i64 %span/past, %n
+		%mid = lshr i64 %n, 1
+		%one = &try(success) @view.range(~view, %rows[%mid]/key, %rows[%mid]/key)
+		&try icmp eq i64 %one/first, %mid
+		&try icmp eq i64 %one/past, &(add i64 %mid, 1)
+	}
+	%wire[0] = %p[0]/wire
+	%used[0] = %p[0]/arena/used
+	&ret true
+}
