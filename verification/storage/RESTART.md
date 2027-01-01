@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -28,6 +28,27 @@ from the same run. Each panel contains positions 0 through 5 in numbered
 subdirectories. The level selects the linked Ed25519 verification build.
 It is independent of the node build. Python, the compiler and test
 fixtures are used only during offline verification.
+
+### Reordered public Tiny validators
+
+For the isolated epoch image, call
+`inspect(rows, level, True, expected_genesis=PIN, rotating=True)` with
+the trusted epoch fixture hash. The default CLI retains the original
+fixed genesis and set-zero checks. The rotating verifier follows the
+verified C(8) state on each branch. A change block can be signed by
+the outgoing voters. Its descendants require the new set. Only a
+finalized order change starts a new set at round one. The verifier
+checks the RXGA1 commitment against the change block and original
+Ed25519 identities. Membership replacement is outside this fixture.
+
+The returned `rosters` maps integer set IDs to lists of original owner
+positions in voting order. The owner `position` stays fixed. Rotating
+panel reports prefix each missing ballot and below-threshold entry
+with the set ID. These checks cover stored commitments and signing
+addresses. Native replay remains responsible for the state transition
+and consensus decision.
+
+### Archive checks
 
 Every RXB1 map is decoded in strict key order and recomputed with the
 independent trie oracle. The checker verifies the signed header hash,
