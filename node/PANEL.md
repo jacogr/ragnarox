@@ -624,8 +624,13 @@ allows one queued proof, one later resident and one later historical
 address between head retries. A proof gets at most three attempts.
 The next head retry is due after one second and these bounded turns.
 The historical sweep fixes its end until wrap. The resident sweep
-wraps at the end of the fixed buffer. Secondary offers may repeat.
-They have their own transport ticket and never advance the ordered
+wraps at the end of the fixed buffer. A volatile 64-bit mask per pin suppresses confirmed resident secondary
+offers. A matching ticket must succeed on the issuing connection.
+Bits shift with resident bytes. A demoted pending item loses its bit
+position and cannot mark the replacement slot. Connection replacement,
+handoff and restart clear the mask. No bit implies remote finality.
+Historical offers may repeat. Secondary offers have their own
+transport ticket and never advance the ordered
 cursor. Only acceptance of the head on the issuing connection does
 that. Shutdown does not wait for outstanding work. Set zero retains
 the original handoff path. This image rejects a second set change.
@@ -683,6 +688,16 @@ was withheld. The six stopped stores reopened unchanged. Matching
 retained votes alone cannot identify the delivery route or count
 attempts.
 
+With the receipt mask at `41a8de41c49bf37ee6ee7c6d3c3fcb12c646a208`,
+O3 passed the slot 61 checkpoint with 50 descendants, 612 distinct
+votes and 74 admissions per owner. The six stores were unchanged
+on restart. O0 failed both agreement and restart checks. Owner 5
+finalized 49, the parent of 51 on the other five owners. Admissions
+ranged from 21 to 34. After restart owner 0 added block 55 and
+owner 1 added blocks 55 and 61. All votes, signed reservations and
+proofs were unchanged. Neither run logged which mask bits were used.
+The difference between runs cannot establish the mask's live effect.
+
 ### Stopped sibling and receipt controls
 
 Use the preserved O3 `fairrun3` archive for the two specific signed
@@ -692,6 +707,7 @@ offline harness copies each stopped writer to a fresh directory under
 
 ```sh
 for level in 0 3; do
+  tools/native-xllc test tests/node/mask.xlls -O$level -Dnode_continuous -Dnode_release_window
   tools/native-xllc test tests/node/receipts.xlls -O$level -Dnode_continuous -Dnode_release_window
   tools/native-xllc build verification/node/siblings.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous -Dnode_continuous_long -Dnode_release_window --emit=obj -o build/boundary.o
   bash network/transport/build.sh boundary public-tiny
@@ -711,8 +727,9 @@ establish which pages were actually requested during the run.
 
 The receipt fixture supplies synthetic results for 25 later releases
 behind one unresolved ballot. The reference counter recognizes a
-matching ticket accepted on the issuing connection. It preserves
-evidence of an earlier successful transmission across a later
-connection change. Failure and stale receipt retries count separately
-from repeated successful work. Counts exclude attempts for the blocked
-ballot itself. The stopped stores cannot measure actual send counts.
+matching ticket accepted on the issuing connection. The second sweep skips all 25
+confirmed items on a stable connection.
+A negative result followed by a connection change leaves three items
+to offer again, including one earlier success on the old connection.
+The primary attempts remain independent. These are deterministic
+scheduler counts. The stopped stores cannot measure actual send counts.
