@@ -1,0 +1,394 @@
+# Copyright (c) 2026, 2027 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Sample six independent Tiny owners, then reconcile the transcript after shutdown."""
+
+import argparse
+import asyncio
+from bisect import bisect_right
+from collections import Counter
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED
+
+from client import connect
+
+PIN = "161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b"
+OWNERS = range(6)
+
+
+def check(ok, reason):
+    """Keep transcript checks active under optimized Python."""
+    # Stop at the first inconsistency so no invalid count escapes.
+    if not ok:
+        raise ValueError(reason)
+
+
+class Gap(Exception):
+    """A missing SDK result cannot advance the local checkpoint."""
+
+
+async def request(client, tool, **args):
+    """Require matching MCP representations before classifying a tool reply."""
+    reply = await client.call_tool("chain_" + tool, args)
+    data = reply.structuredContent
+    check(len(reply.content) == 1 and json.loads(reply.content[0].text) == data, "SDK representations")
+    # Only documented transient errors can leave a gap in the evidence.
+    if reply.isError:
+        check(data in [{"error": e} for e in ("busy", "unavailable", "stale", "unknown_or_pruned")],
+              "unexpected SDK error")
+        raise Gap(data["error"])
+    return data
+
+
+async def capture(client, sample, previous):
+    """Pin each new segment to one heads revision. Retry from previous on stale."""
+    heads = sample["heads"] = await request(client, "heads")
+    target = heads["finalized"]
+    # An unchanged tip already has a verified segment in the transcript.
+    if target == previous:
+        return
+    key = target["hash"]
+    floor = previous["slot"] if previous else 0
+    ceiling = target["slot"] + 1
+    # Walk explicit parent hashes without a fixed limit on the number of pages.
+    while True:
+        page = await request(client, "ancestry", hash=key, depth=16, revision=heads["revision"])
+        sample["pages"].append(page)
+        blocks = page["blocks"]
+        check(1 <= len(blocks) <= 16 and blocks[-1]["slot"] < ceiling, "non-descending page")
+        ceiling = blocks[-1]["slot"]
+        # Include the prior checkpoint so replay can check the join.
+        if ceiling <= floor:
+            return
+        check(page["more"], "short ancestry")
+        key = blocks[-1]["parent"]
+
+
+def disconnected(error):
+    """Recognize only closed SDK transports, including concurrent reader and writer errors."""
+    # A protocol failure alongside a broken pipe must still abort the run.
+    if isinstance(error, ExceptionGroup):
+        return all(disconnected(child) for child in error.exceptions)
+    # The SDK generates this reply for outstanding requests when the stream closes.
+    if isinstance(error, McpError):
+        return error.error.code == CONNECTION_CLOSED and str(error) == "Connection closed"
+    return isinstance(error, (BrokenResourceError, ClosedResourceError, EndOfStream, EOFError, ConnectionError))
+
+
+async def sample_owner(binary, directory, pid, previous):
+    """Bound one owner session and retain evidence obtained before a disconnect."""
+    sample = dict(pid=pid, pages=[])
+    # Distinguish a scheduled absence from an unresponsive running process.
+    if pid is None:
+        return dict(sample, gap="offline")
+    # A fresh session lets each owner recover independently next round.
+    try:
+        async with asyncio.timeout(5):
+            async with connect(binary, directory) as client:
+                await capture(client, sample, previous)
+    # Keep transport failures separate from malformed or contradictory data.
+    except Exception as error:
+        # The SDK wraps failures from the context body in nested task groups.
+        while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+            error = error.exceptions[0]
+        # Preserve the tool error, including a stale revision during paging.
+        if isinstance(error, Gap):
+            sample["gap"] = str(error)
+        # A process may exit during SDK initialization.
+        elif disconnected(error):
+            sample["gap"] = "disconnected"
+        # The per-owner budget can expire even if the transport stays open.
+        elif isinstance(error, TimeoutError):
+            sample["gap"] = type(error).__name__
+        # Protocol violations and unexpected exceptions must abort capture.
+        else:
+            raise
+    return sample
+
+
+def resources(pids):
+    """Sample cumulative owner CPU and resident KiB, excluding SDK processes."""
+    ids = [str(pid) for pid in pids if pid is not None]
+    # A cold restart can leave the entire panel offline.
+    if not ids:
+        return {}
+    result = subprocess.run(["ps", "-p", ",".join(ids), "-o", "pid=,time=,rss="],
+                            capture_output=True, text=True)
+    check(result.returncode in (0, 1), result.stderr)
+    usage = {}
+    # Accept both Darwin and Linux elapsed CPU formats.
+    for line in result.stdout.splitlines():
+        pid, elapsed, rss = line.split()
+        days, _, clock = elapsed.rpartition("-")
+        seconds = sum(float(v) * 60**i for i, v in enumerate(reversed(clock.split(":"))))
+        usage[pid] = dict(cpu=seconds + int(days or 0) * 86400, rss=int(rss))
+    return usage
+
+
+async def watch(binary, base, log):
+    """Write complete rounds in owner order without controlling validator lifetimes."""
+    previous = [None] * 6
+    manifest = base / "processes.json"
+    # Refuse to append a second run to existing evidence.
+    with log.open("x") as out:
+        # Only the controller knows when the last process has stopped.
+        while not (base / "finished").exists():
+            # Allow the watcher to start before fixture preparation.
+            if not manifest.exists():
+                await asyncio.sleep(.1)
+                continue
+            start = time.monotonic()
+            pids = json.loads(manifest.read_text())
+            check(len(pids) == 6 and all(p is None or type(p) is int and p > 0 for p in pids), "PID list")
+            usage = resources(pids)
+            samples = await asyncio.gather(*(sample_owner(binary, base / str(i), pids[i], previous[i])
+                                             for i in OWNERS))
+            # Retain an independent cursor for each original owner.
+            for i, sample in enumerate(samples):
+                # Incomplete paging must retry from the last successful checkpoint.
+                if "gap" not in sample:
+                    previous[i] = sample["heads"]["finalized"]
+            row = dict(start=start, end=time.monotonic(), unix=time.time(), usage=usage, samples=samples)
+            print(json.dumps(row, separators=(",", ":")), file=out, flush=True)
+            await asyncio.sleep(1)
+        print(json.dumps({"finished": time.monotonic()}), file=out)
+
+
+def path(node):
+    """Index the agreed chain by descendant number, independent of slot gaps."""
+    key = node["finalized"]
+    chain = []
+    # The stopped audit already checked strict parent ordering.
+    while key is not None:
+        chain.append(key)
+        key = node["history"][key]["parent"]
+    check(chain[-1] == PIN, "wrong genesis")
+    return chain[::-1]
+
+
+def block(node, key):
+    """Project a stopped commitment into the exact SDK header representation."""
+    value = node["history"][key]
+    return dict(hash=key, slot=value["slot"], parent=value["parent"] or "00" * 32,
+                posteriorRoot=value["root"])
+
+
+def remember_catalog(catalogs, snapshot, rows):
+    """Index the selection and eligibility already authenticated by inspect."""
+    value = (snapshot["best"], snapshot["finalized"], bool(rows[b"M"][172]))
+    check(catalogs.setdefault(snapshot["revision"], value) == value, "conflicting stopped catalogs")
+
+
+def validate(node, ranks, sample, previous, last):
+    """Check every returned header, including partial reads abandoned on stale."""
+    heads = sample["heads"]
+    rev = int(heads["revision"])
+    check(isinstance(heads["revision"], str) and str(rev) == heads["revision"]
+          and type(heads["eligible"]) is bool, "heads format")
+    check(heads["source"] == "local" and heads["genesis"] == PIN and 0 < rev <= node["revision"],
+          "source or revision")
+    # Revision numbers have meaning only within this owner.
+    if last:
+        check(rev >= int(last["revision"]), "revision rollback")
+        check(rev != int(last["revision"]) or heads == last, "divergent same revision")
+    final = heads["finalized"]
+    # A retained RXM1 snapshot also authenticates the exact local selection.
+    if rev in node["catalogs"]:
+        check((heads["best"]["hash"], final["hash"], heads["eligible"]) == node["catalogs"][rev],
+              "stopped catalog mismatch")
+    revisions, targets = node["journal"]
+    check(targets[bisect_right(revisions, rev) - 1] == final["hash"], "journal finality")
+    # Check even temporary best branches against retained commitments.
+    for value in (heads["best"], final):
+        check(value == block(node, value["hash"]), "archive mismatch")
+    key = heads["best"]["hash"]
+    # Best may move between siblings above the finalized prefix.
+    while key != final["hash"]:
+        key = node["history"][key]["parent"]
+        check(key is not None, "best outside finality")
+    check(final["hash"] in ranks, "finalized sibling")
+    height = ranks[final["hash"]]
+    # A newer revision cannot undo previously observed finality.
+    if last:
+        check(height >= ranks[last["finalized"]["hash"]], "finality rollback")
+    cursor = height
+    floor = previous if previous is not None else 0
+    done = previous == height
+    # Every page must preserve the initial revision and both heads.
+    for page in sample["pages"]:
+        check(not done and all(page[k] == v for k, v in heads.items()), "page revision or heads")
+        check(len(page["blocks"]) == min(16, cursor + 1), "page size")
+        # Carry the descending rank across page boundaries.
+        for value in page["blocks"]:
+            key = value["hash"]
+            check(cursor >= 0 and ranks.get(key) == cursor and value == block(node, key), "ancestry edge")
+            cursor -= 1
+        done = cursor < floor
+        check(page["more"] == (cursor >= 0), "page continuation")
+    check(done or "gap" in sample, "missing ancestry")
+    return height
+
+
+def reconcile(nodes, rows):
+    """Report the intersection of six independently proven finalized prefixes."""
+    chain = path(nodes[0])
+    ranks = {key: i for i, key in enumerate(chain)}
+    heights = [None] * 6
+    last = [None] * 6
+    pids = [None] * 6
+    recovery = [None] * 6
+    stats = [dict(reads=0, gaps=Counter(), cpu={}, rssKiB=0, restarts=[]) for _ in OWNERS]
+    baseline = start = end = finished = None
+    last_read = [None] * 6
+    longest = 0
+    # Stream long runs without retaining every SDK reply in memory.
+    for row in rows:
+        check(finished is None, "data after finish")
+        # The closing marker prevents a truncated run from looking complete.
+        if "finished" in row:
+            finished = row["finished"]
+            continue
+        check(len(row["samples"]) == 6 and row["start"] <= row["end"], "sample format")
+        # Measure elapsed time from the first process sample.
+        if start is None:
+            start = row["start"]
+            end = start
+        check(row["start"] >= end, "sample order")
+        longest = max(longest, row["end"] - end)
+        end = row["end"]
+        # Freeze the peer target from the preceding complete sampling round.
+        before = heights.copy()
+        # Retain position ordering even after the active roster changes.
+        for i, sample in enumerate(row["samples"]):
+            stat = stats[i]
+            pid = sample["pid"]
+            # Keep the last known PID through planned offline intervals.
+            if pid is not None:
+                # Use the new PID as the first observed evidence of a restart.
+                if pids[i] is not None and pid != pids[i]:
+                    target = max((h for j, h in enumerate(before) if i != j and h is not None), default=0)
+                    recovery[i] = dict(start=row["start"] - start, peerTarget=chain[target], seconds=None)
+                    stat["restarts"].append(recovery[i])
+                pids[i] = pid
+                usage = row["usage"].get(str(pid))
+                # A process can exit between publication and the ps call.
+                if usage:
+                    stat["cpu"][str(pid)] = usage["cpu"]
+                    stat["rssKiB"] = max(stat["rssKiB"], usage["rss"])
+            # Even a stale ancestry walk may contain a successful heads reply.
+            if "heads" in sample:
+                height = validate(nodes[i], ranks, sample, heights[i], last[i])
+                last[i] = sample["heads"]
+            # An unavailable session cannot supply any ancestry evidence.
+            else:
+                check("gap" in sample and not sample["pages"], "missing heads")
+            # Count the interruption without advancing the verified prefix.
+            if "gap" in sample:
+                stat["gaps"][sample["gap"]] += 1
+                continue
+            check(pid is not None, "offline answer")
+            heights[i] = height
+            stat["reads"] += 1
+            stat["maxReadGapSeconds"] = max(stat.get("maxReadGapSeconds", 0), end - (last_read[i] or start))
+            last_read[i] = end
+            event = recovery[i]
+            # Recovery requires an observed descendant of the frozen peer target.
+            if event and height >= ranks[event["peerTarget"]]:
+                event["seconds"] = end - start - event["start"]
+                recovery[i] = None
+        # Exclude all work already common at the first six-owner checkpoint.
+        if baseline is None and None not in heights:
+            baseline = min(heights)
+    check(baseline is not None and finished is not None and finished >= end, "incomplete six-owner log")
+    # Include the unobserved tail after each last successful reply.
+    for i, stat in enumerate(stats):
+        stat["maxReadGapSeconds"] = max(stat["maxReadGapSeconds"], finished - last_read[i])
+        stat["lastConfirmed"] = chain[heights[i]]
+    common = min(heights)
+    live = [block(nodes[0], k) for k in chain[baseline:common + 1]]
+    skipped = [[a["slot"] + 1, b["slot"] - 1] for a, b in zip(live, live[1:])
+               if b["slot"] > a["slot"] + 1]
+    return dict(anchor=live[0], common=live[-1], descendants=common - baseline,
+                stoppedDescendants=len(chain) - 1 - baseline, skipped=skipped,
+                skippedSlots=sum(b - a + 1 for a, b in skipped),
+                offChain=len({k for n in nodes for k in n["history"] if k not in ranks}),
+                owners=stats, elapsed=finished - start, longestRoundSeconds=longest)
+
+
+def audit(base, log, rotating=False):
+    """Only the stopped phase imports the storage and vote verifiers."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage"))
+    from restart import agreement, compare, inspect, read_stopped
+
+    nodes = []
+    options = {"rotating": True} if rotating else {}
+    closed = [(base / f"{i}.closed").exists() for i in OWNERS]
+    check(not any(closed) or all(closed), "partial restart snapshot")
+    # Bind each archive to its original directory before comparing owners.
+    for i in OWNERS:
+        directory = base / str(i)
+        rows = read_stopped(directory)
+        node = inspect(rows, "3", True, expected_genesis=bytes.fromhex(PIN), **options)
+        check(node["position"] == i, "misplaced owner")
+        node["catalogs"] = {}
+        remember_catalog(node["catalogs"], node, rows)
+        # inspect authenticates the complete RXGJ chain before indexing its targets.
+        journal = [(0, PIN)] + sorted((int.from_bytes(k[4:], "little"), v[132:164].hex())
+                                      for k, v in rows.items() if k.startswith(b"RXGJ") and len(k) == 12)
+        node["journal"] = tuple(zip(*journal))
+        # A full cold restart supplies a separate pre-restart store per owner.
+        if closed[i]:
+            prior = read_stopped(base / f"{i}.closed")
+            old = inspect(prior, "3", True,
+                          expected_genesis=bytes.fromhex(PIN), **options)
+            compare(old, node)
+            remember_catalog(node["catalogs"], old, prior)
+            del prior
+        nodes.append(node)
+        del rows
+    evidence = agreement(nodes)
+    # Only replay observations once the stopped chain is agreed.
+    with log.open() as stream:
+        report = reconcile(nodes, map(json.loads, stream))
+    # Measure archive sizes after all writers have exited.
+    for i, stat in enumerate(report["owners"]):
+        stat["archiveBytes"] = (base / str(i) / "node.sqlite").stat().st_size
+    report["stopped"] = evidence
+    report["comparedRestartSnapshots"] = all(closed)
+    return report
+
+
+# Keep the verifier importable by the offline transcript tests.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    live = commands.add_parser("watch")
+    live.add_argument("binary", type=Path)
+    stopped = commands.add_parser("audit")
+    stopped.add_argument("--rotating", action="store_true")
+    stopped.add_argument("--minimum", type=int)
+    # Both phases refer to the same panel and evidence file.
+    for command in (live, stopped):
+        command.add_argument("base", type=Path)
+        command.add_argument("log", type=Path)
+    args = parser.parse_args()
+    # Live sampling uses only the native SDK endpoint and process metadata.
+    if args.action == "watch":
+        asyncio.run(watch(args.binary, args.base, args.log))
+    # Run the archive checks only after the controller shuts down.
+    else:
+        result = audit(args.base, args.log, args.rotating)
+        print(json.dumps(result, indent=2))
+        # Short diagnostic panels may report partial coverage without a target.
+        if args.minimum is not None:
+            check(result["descendants"] >= args.minimum > 0, "insufficient live descendants")
+            check(result["common"]["hash"] == result["stopped"]["finalized"], "unobserved final tip")
+            check(all(r["seconds"] is not None for s in result["owners"] for r in s["restarts"]),
+                  "unconfirmed recovery")

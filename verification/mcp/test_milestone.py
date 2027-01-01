@@ -1,0 +1,238 @@
+# Copyright (c) 2026, 2027 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Synthetic transcript checks for the opt-in six-owner observer."""
+
+from contextlib import asynccontextmanager
+import copy
+import unittest
+from unittest.mock import patch
+
+from anyio import BrokenResourceError, EndOfStream
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED, ErrorData
+
+from milestone import PIN, block, capture, reconcile, remember_catalog, sample_owner
+
+
+def fixture(count):
+    """Build a chain with one skipped slot per edge and one abandoned sibling."""
+    keys = [PIN] + [f"{i:064x}" for i in range(1, count + 1)]
+    history = {key: dict(slot=2*i, parent=keys[i-1] if i else None, root="ab"*32)
+               for i, key in enumerate(keys)}
+    history["ff"*32] = dict(slot=1, parent=PIN, root="cd"*32)
+    return dict(history=history, catalogs={}, revision=count + 2, finalized=keys[-1],
+                journal=(list(range(1, count+2)), keys)), keys
+
+
+def answer(node, key, revision):
+    """Expose a selected header as both heads at a chosen local revision."""
+    return dict(source="local", genesis=PIN, revision=str(revision), eligible=True,
+                best=block(node, key), finalized=block(node, key))
+
+
+def row(t, sample):
+    """Give each owner a separately mutable copy of a successful round."""
+    return dict(start=t, end=t+.5, usage={}, samples=[dict(copy.deepcopy(sample), pid=i+1) for i in range(6)])
+
+
+def example():
+    """Return a complete three-round transcript with two finalized advances."""
+    node, keys = fixture(2)
+    rows = []
+    # Each revision advances exactly one edge in this short run.
+    for i, key in enumerate(keys):
+        heads = answer(node, key, i+1)
+        page = dict(heads, blocks=[block(node, k) for k in keys[i::-1]], more=False)
+        rows.append(row(i, dict(heads=heads, pages=[page])))
+    return [copy.deepcopy(node) for _ in range(6)], rows + [dict(finished=3)]
+
+
+class Milestone(unittest.IsolatedAsyncioTestCase):
+    """Exercise ancestry and restart accounting without live processes."""
+    async def test_startup_disconnect(self):
+        """Retry a nested writer failure without dropping the prior checkpoint."""
+        attempts = 0
+
+        @asynccontextmanager
+        async def connect(binary, directory):
+            """Model a connection closing during initialization and then returning."""
+            nonlocal attempts
+            attempts += 1
+            # A single startup race can fail both SDK tasks.
+            if attempts == 1:
+                closed = McpError(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
+                raise ExceptionGroup("SDK", [closed, ExceptionGroup("stdio", [
+                    BrokenResourceError(), ConnectionResetError(), EndOfStream()])])
+            yield None
+
+        _, rows = example()
+        heads = rows[1]["samples"][0]["heads"]
+        with patch("milestone.connect", connect), patch("milestone.request", return_value=heads) as query:
+            prior = heads["finalized"]
+            failed = await sample_owner(None, None, 7, prior)
+            self.assertEqual(failed, dict(pid=7, gap="disconnected", pages=[]))
+            recovered = await sample_owner(None, None, 8, prior)
+            self.assertEqual(recovered, dict(pid=8, heads=heads, pages=[]))
+            query.assert_awaited_once_with(None, "heads")
+
+    async def test_mixed_errors(self):
+        """Keep unrelated SDK, validation and filesystem failures visible."""
+        # Neither an adjacent stream failure nor a similar error message is sufficient.
+        for error in (ValueError("bad reply"), PermissionError(), FileNotFoundError(),
+                      McpError(ErrorData(code=-32603, message="Connection closed"))):
+            @asynccontextmanager
+            async def connect(binary, directory):
+                """Raise a mixed group while leaving the session body."""
+                yield None
+                raise ExceptionGroup("stdio", [BrokenResourceError(), ExceptionGroup("inner", [error])])
+
+            with patch("milestone.connect", connect), patch("milestone.capture"):
+                with self.assertRaises(ExceptionGroup) as caught:
+                    await sample_owner(None, None, 7, None)
+                self.assertIs(caught.exception.exceptions[1].exceptions[0], error)
+
+    async def test_thousand(self):
+        """Cross the old 256-block limit and reject a hole at the second page."""
+        node, keys = fixture(1000)
+        heads = answer(node, keys[-1], 1001)
+        sample = dict(pages=[])
+
+        async def query(client, tool, **args):
+            """Serve exact-hash pages at one pinned revision."""
+            # The initial heads reply pins all subsequent ancestry requests.
+            if tool == "heads":
+                return heads
+            self.assertEqual(args["revision"], "1001")
+            i = keys.index(args["hash"])
+            return dict(heads, blocks=[block(node, k) for k in keys[i::-1][:16]], more=i >= 16)
+
+        with patch("milestone.request", query):
+            await capture(None, sample, block(node, PIN))
+        self.assertEqual(len(sample["pages"]), 63)
+        first = example()[1][0]
+        rows = [first, row(1, sample), dict(finished=2)]
+        report = reconcile([node]*6, rows)
+        self.assertEqual((report["descendants"], report["skippedSlots"], report["offChain"]), (1000, 1000, 1))
+        blocks = rows[1]["samples"][3]["pages"][1]["blocks"]
+        blocks[0] = blocks[1]
+        with self.assertRaisesRegex(ValueError, "ancestry edge"):
+            reconcile([node]*6, rows)
+
+    def test_disconnect(self):
+        """Recover a returning PID while excluding another owner’s stale tail."""
+        nodes, rows = example()
+        rows[1]["samples"][5] = dict(pid=None, pages=[], gap="offline")
+        rows[2]["samples"][5]["pid"] = 42
+        rows[2]["samples"][4]["gap"] = "stale"
+        rows[2]["samples"][4]["pages"] = []
+        report = reconcile(nodes, rows)
+        self.assertEqual((report["descendants"], report["stoppedDescendants"]), (1, 2))
+        self.assertEqual(report["owners"][5]["restarts"][0]["seconds"], .5)
+        self.assertEqual(report["owners"][4]["gaps"], {"stale": 1})
+
+    def test_same_revision(self):
+        """Reject a revision reused for different heads by the same owner."""
+        nodes, rows = example()
+        rows[1]["samples"][1]["heads"]["revision"] = "1"
+        with self.assertRaisesRegex(ValueError, "divergent"):
+            reconcile(nodes, rows)
+
+    def test_corruption(self):
+        """Require the entire SDK header to match the retained record."""
+        # Keep the real block hash while tampering with one field at a time.
+        for field in ("parent", "posteriorRoot", "slot"):
+            nodes, rows = example()
+            rows[1]["samples"][2]["heads"]["best"][field] = "bad"
+            with self.assertRaisesRegex(ValueError, "archive mismatch"):
+                reconcile(nodes, rows)
+
+    def test_rollback(self):
+        """Reject rollback even if a local journal also reports the older head."""
+        nodes, rows = example()
+        rows[2]["samples"][3]["heads"] = answer(nodes[0], PIN, 3)
+        nodes[3]["journal"][1][2] = PIN
+        with self.assertRaisesRegex(ValueError, "finality rollback"):
+            reconcile(nodes, rows)
+
+    def test_wrong_journal(self):
+        """Reject a valid retained hash reported at the wrong revision."""
+        nodes, rows = example()
+        rows[1]["samples"][2]["heads"] = answer(nodes[0], PIN, 2)
+        with self.assertRaisesRegex(ValueError, "journal finality"):
+            reconcile(nodes, rows)
+
+    def test_preexisting_prefix(self):
+        """Exclude descendants present before six-owner observation began."""
+        nodes, rows = example()
+        report = reconcile(nodes, rows[1:])
+        self.assertEqual(report["anchor"]["slot"], 2)
+        self.assertEqual(report["descendants"], 1)
+        self.assertEqual(report["skipped"], [[3, 3]])
+
+    def test_partial_stale_page(self):
+        """Audit every returned header even when a later request was stale."""
+        nodes, rows = example()
+        sample = rows[2]["samples"][3]
+        sample["gap"] = "stale"
+        sample["pages"][0]["blocks"][0]["posteriorRoot"] = "00"*32
+        with self.assertRaisesRegex(ValueError, "ancestry edge"):
+            reconcile(nodes, rows)
+
+    def test_sibling(self):
+        """Exclude an archived sibling from the common finalized chain."""
+        nodes, rows = example()
+        nodes[2]["journal"][1][1] = "ff"*32
+        rows[1]["samples"][2]["heads"] = answer(nodes[2], "ff"*32, 2)
+        with self.assertRaisesRegex(ValueError, "finalized sibling"):
+            reconcile(nodes, rows)
+
+    def test_catalog_binding(self):
+        """Reject consistent SDK lies at either retained catalog revision."""
+        # Both the middle checkpoint and the final one are independently bound.
+        for index in (1, 2):
+            nodes, rows = example()
+            sample = rows[index]["samples"][0]
+            key = sample["heads"]["finalized"]["hash"]
+            nodes[0]["catalogs"][index+1] = (key, key, True)
+            sample["heads"]["eligible"] = sample["pages"][0]["eligible"] = False
+            with self.assertRaisesRegex(ValueError, "stopped catalog mismatch"):
+                reconcile(nodes, rows)
+
+    def test_wrong_best(self):
+        """A valid descendant cannot replace the catalog selection at this revision."""
+        nodes, rows = example()
+        sample = rows[1]["samples"][0]
+        key = sample["heads"]["finalized"]["hash"]
+        nodes[0]["catalogs"][2] = (key, key, True)
+        sample["heads"]["best"] = sample["pages"][0]["best"] = block(nodes[0], nodes[0]["finalized"])
+        with self.assertRaisesRegex(ValueError, "stopped catalog mismatch"):
+            reconcile(nodes, rows)
+
+    def test_catalog_conflict(self):
+        """A restart preserving revision must preserve its eligibility too."""
+        catalogs = {}
+        snapshot = dict(best=PIN, finalized=PIN, revision=1)
+        remember_catalog(catalogs, snapshot, {b"M": bytes(173)})
+        with self.assertRaisesRegex(ValueError, "conflicting stopped catalogs"):
+            remember_catalog(catalogs, snapshot, {b"M": bytes(172) + bytes([1])})
+
+    def test_short_page(self):
+        """A complete join still requires the full requested page through genesis."""
+        nodes, rows = example()
+        page = rows[2]["samples"][0]["pages"][0]
+        page["blocks"].pop()
+        page["more"] = True
+        with self.assertRaisesRegex(ValueError, "page size"):
+            reconcile(nodes, rows)
+
+    def test_partial(self):
+        """Require an explicit end marker even after all owners responded."""
+        nodes, rows = example()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            reconcile(nodes, rows[:-1])
+
+
+# Allow direct opt-in execution outside routine discovery.
+if __name__ == "__main__":
+    unittest.main()
