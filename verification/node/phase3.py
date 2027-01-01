@@ -283,6 +283,7 @@ def compact(image, path):
         require(rows(path) == prior, "restore wrote or signed")
         # Repeat all invalid cases on the otherwise recoverable incomplete round.
         if not phase:
+            # Give each fault a fresh copy so an earlier failure cannot mask it.
             for case in ("missing", "signature", "unsafe", "jump"):
                 refusal(image, path, case)
 
