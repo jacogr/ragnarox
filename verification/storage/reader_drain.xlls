@@ -1,0 +1,126 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. Five immutable versions in a closed group of readers.
+; Every admission takes the existing stable gate before touching the log.
+&include "prefix_pair.xlls"
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <sys/file.h> { @flock, &LOCK_SH, &LOCK_EX, &LOCK_NB }
+&import <rx-storage:tip> { %StoreID, @tip.bytes, @tip.generation }
+&import <rx-storage:backend> { @store.begin, @store.read, @store.finish }
+&import <rx-storage:bounded> { %Location, %Bounded, @bounded.open, @bounded.close }
+
+%Witness = &alias ptr(i32 (i32, i32, i32))
+%Guard = &struct {
+	run: %Run, pin: %Bounded, rows: [5 x %Location], keys: [160 x i8], value: [4096 x i8],
+	held: i1, drain: i1
+}
+
+; The caller pins a fresh zeroed handle through the last close.
+define i64 @rx_guard_size() {
+	&ret &sizeof(%Guard)
+}
+
+; Admit only the exact independently acknowledged owner. No lost-ack advance.
+define private i1 @guard.open(&ref %Guard ~g, i32 %owner, ptr(&const %StoreID) %id,
+		ptr(&const %Owner) %ack, ptr(&const i8) %history) {
+	&try icmp eq i64 &(@tip.generation(%ack[0]/tip)), 5
+	~reader: %Run = zeroinitializer
+	~prefix: %PrefixPin
+	~result: %Owner
+	~cache: [1102 x i8]
+	~out: [1102 x i8]
+	~scratch: [4096 x i8]
+	&try @rx_pair(&addr(~g/run), &addr(~reader), &addr(~prefix), %owner, %id,
+		&addr(%ack[0]/tip), %ack, false, false, 0, %history, 845, &addr(~cache[0]),
+		&addr(~scratch[0]), 4096, &addr(~out[0]), 1102, &addr(~result))
+	; Recheck the complete chain and open a separate descriptor under the gate.
+	&ret @bounded.open(~g/run/files, %id[0], %ack[0]/tip, &(@slice.from(&addr(~g/rows[0]), 5)),
+		&(@slice.from<i8>(&addr(~g/keys[0]), 160)), &(@slice.from<i8>(&addr(~scratch[0]), 4096)),
+		~g/pin, ~g/run/store)
+}
+
+; The trusted host checks device and inode on actual open descriptors.
+; A drainer retains both locks. Readers retain only their own shared lock.
+define i1 @rx_guard(ptr(%Guard) %g, i32 %parent, i32 %owner, ptr(&const %StoreID) %id,
+		ptr(&const %Owner) %ack, ptr(&const i8) %history, i64 %length, i1 %drain, %Witness %witness) {
+	&try !%g[0]/held
+	&try icmp eq i64 %length, 845
+	&try @rx_pair_lock(&addr(%g[0]/run), %parent)
+	%opened = @guard.open(%g[0], %owner, %id, %ack, %history)
+	; An unsuccessful replay cannot leave the gate closed.
+	&if !%opened {
+		@rx_pair_release(&addr(%g[0]/run))
+		&ret false
+	}
+	%kind = select i1 %drain, i32 &LOCK_EX, i32 &LOCK_SH
+	%fd = %g[0]/pin/fd
+	~ok: i1 = icmp eq i32 &(@flock(%fd, &(or i32 %kind, &LOCK_NB))), 0
+	; Refuse unsupported or uncertain membership before publishing any handle.
+	&if ~ok {
+		%known = %witness(%g[0]/run/files/lock, %g[0]/run/files/log, %fd)
+		~ok = icmp eq i32 %known, 1
+	}
+	; Keep admission closed for the entire lifetime of a positive drain proof.
+	&if !&(and i1 %drain, ~ok) {
+		%closed = @rx_pair_release(&addr(%g[0]/run))
+		~ok = and i1 ~ok, %closed
+	}
+	; Release the independent descriptor even on a failed gate close.
+	&if !~ok {
+		@bounded.close(%g[0]/pin)
+		&ret false
+	}
+	%g[0]/drain = %drain
+	%g[0]/held = true
+	&ret true
+}
+
+; Borrow the first immutable value through the matching transaction end.
+define i64 @rx_guard_view(ptr(%Guard) %g, ptr(ptr(&const i8)) %data) {
+	; Reject an unopened or already closed handle.
+	&if !%g[0]/held { &ret 0 }
+	; A drain proof cannot lend a reader view.
+	&if %g[0]/drain { &ret 0 }
+	; Refuse a second begin without invalidating the active transaction.
+	&if !@store.begin(%g[0]/run/store, false) { &ret 0 }
+	; Expose bytes only after a complete digest-checked read.
+	&if %value = @store.read(%g[0]/run/store, %g[0]/rows[0]/key, &(@slice.from<i8>(&addr(%g[0]/value[0]), 4096))) {
+		; Every fixture contains the genesis row.
+		&if %value/found {
+			%data[0] = %value/value/data
+			&ret %value/value/len
+		}
+	}
+	@store.finish(%g[0]/run/store, false)
+	&ret 0
+}
+
+; The borrowed bytes expire before release of the reader.
+define i1 @rx_guard_end(ptr(%Guard) %g) {
+	&try %g[0]/held
+	&try !%g[0]/drain
+	&ret @store.finish(%g[0]/run/store, true)
+}
+
+; For duplicate and inherited descriptor controls only. Never unlock a pin.
+define i32 @rx_guard_fd(ptr(%Guard) %g) {
+	; A released descriptor number can already refer to an unrelated file.
+	&if !%g[0]/held { &ret -1 }
+	&ret %g[0]/pin/fd
+}
+
+; Invalidate once and close the gate last, including on log close failure.
+define i1 @rx_guard_close(ptr(%Guard) %g) {
+	&try %g[0]/held
+	&try !%g[0]/pin/active
+	%g[0]/held = false
+	%ok = @bounded.close(%g[0]/pin)
+	; Only a drainer still owns an admission lock.
+	&if %g[0]/drain {
+		%closed = @rx_pair_release(&addr(%g[0]/run))
+		&ret and i1 %ok, %closed
+	}
+	&ret %ok
+}
