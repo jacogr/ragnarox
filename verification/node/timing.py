@@ -14,7 +14,7 @@ from retained import HERE, ROOT, Voter, bind, build_library, packet, require
 from live import KEYS
 
 
-def build(out, level, *, window=None):
+def build(out, level, *, window=None, instrument=None):
     """Use the native voter with a fixed clock, disconnected transport and stopped signer."""
     source = (ROOT / "node/voter.xlls").read_text()
     # Redirect only the external effects of this isolated voting turn.
@@ -33,7 +33,9 @@ def build(out, level, *, window=None):
         # Only the extended owner tests the negative precommit shortcut.
         if window:
             flags.append("-Dnode_release_window")
-    image = build_library(out, HERE / "timing.xlls", flags,
+    # Apply optional fault injection only to the isolated voter and test bridge.
+    bridge = instrument(out, flags) if instrument else HERE / "timing.xlls"
+    image = build_library(out, bridge, flags,
                           level=level, libraries=(ROOT / "build/storage/sqlite3.o",))
     bind(image)
     ptr, size = c.c_void_p, c.c_uint64

@@ -13,7 +13,7 @@
 &import <rx-finality:admission> { @admission.decode }
 &import <rx-storage:record> { %StoredBlock, %MapSpace }
 &import <rx-storage:backend> { %Store }
-&import <rx-storage:heads> { %HeadsSpace, @storage.heads }
+&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @heads.match }
 &import <rx-storage:ballots> { %BallotHash, @storage.ballots }
 &import <rx-chain:history> { %Chain, @chain.find, @chain.target }
 &import <rx-chain:selection> { %ChainRank }
@@ -27,7 +27,7 @@
 &import <rx-finality:support> { %VoteWeight }
 &import <rx-finality:tally> { %VotePair, @finality.same }
 &import <rx-finality:build> { @proof.build }
-&import <rx-finality:apply> { %FinalityInputs, %LocalSteps, %DecisionSpace, @decision.start, @decision.next, @decision.apply }
+&import <rx-finality:apply> { %FinalityInputs, %LocalSteps, %DecisionSpace, @decision.start, @decision.next, @decision.apply, @decision.attempt }
 &import <rx-finality:replay> { %ReplaySpace, @finality.replay }
 &import <rx-node:public> { @public.ed }
 &import <rx-node:rosters> { @node.now }
@@ -64,7 +64,7 @@
 &cfg(define != "node_continuous") { %VoteDelivery = &alias i8 }
 
 %Live = &struct {
-	hints: %DeferredBallots,
+	deciding: i1, hints: %DeferredBallots,
 	bans: [128 x %Bytes], peers: [6 x i64], inactive: i1, retained: %RetainedRounds, attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
 	position: i8, prevote: i64, precommit: i64, observed: [6 x i64],
 	active: %Outbox, delivery: %VoteDelivery,
@@ -292,6 +292,11 @@ define i1 @vote.build(&ref %Live ~f, &ref %Bytes ~output) {
 	&try @live.refresh(~f)
 	&try @finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 65),
 		@slice.from(&addr(~f/flags[0]), 65), ~f/journal)
+	&ret @vote.prepare.commit(~f, ~output)
+}
+
+; This candidate has no authority until ordinary decision verification succeeds.
+define private i1 @vote.prepare.commit(&ref %Live ~f, &ref %Bytes ~output) {
 	%context = ~f/snapshot/context
 	%round = ~f/snapshot/state/round
 	%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads, %context/set, %round, ~f/journal/session/ballots)
@@ -821,8 +826,16 @@ define i1 @vote.ready(&const %Live ~f) {
 	&ret icmp eq i64 ~f/local/gate/queued, 0
 }
 
+; No scratch reference or replay permission escapes the operation.
+define private void @vote.leave(&ref %Live ~f) {
+	~f/deciding = false
+	&ret
+}
+
 ; Tick with refreshed driver indexes.
 define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %EvidenceSession ~s, i64 %now) {
+	; Reject recursion before any queue or deadline mutation.
+	&try !~f/deciding
 	; Keep both existing genesis and disabled-signer gates.
 	&if icmp eq i64 ~chain/count, 1 { &ret true }
 	; An inactive signer also has no outbound votes.
@@ -855,34 +868,7 @@ define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %Evide
 	~space/signer = ~f/sign
 	; A completed local pair still requires independent ballot support.
 	&if icmp eq i8 ~f/phase, 3 {
-		%heads = &try(success) @storage.heads(~chain/config, ~f/db, ~f/heads)
-		; Reconsider a failed proof only after a catalog change.
-		&if icmp eq i64 ~f/attempted, %heads/revision { &ret true }
-		~f/attempted = %heads/revision
-		~wire: %Bytes
-		; Insufficient evidence leaves the round open.
-		&if !@vote.build(~f, ~wire) { &ret true }
-		%inputs = &try(success) @vote.inputs(~f)
-		; An early quorum can support only the already finalized base.
-		; Wait for more signed evidence before publishing an advancing proof.
-		&if icmp eq i64 ~f/snapshot/state/current/candidate, ~chain/finalized {
-			%base = &try(success) @vote.inputs(~f)
-			; A completed split can advance the cursor without a new anchor.
-			&if @decision.next(~chain, ~f/db, %base, ~steps, ~space) {
-				~f/retained/previous = ~f/retained/current
-				~f/retained/current = add i64 ~f/retained/current, 1
-				~f/phase = 1
-				~f/first = %now
-			}
-			&ret true
-		}
-		&try @vote.proof(~f)
-		&try @decision.apply(~chain, ~f/db, %inputs, ~steps, ~wire, false, ~space)
-		&try @live.refresh(~f)
-		; A changed electorate starts its own voting sequence.
-		&if icmp ne i64 ~f/retained/set, ~f/snapshot/context/set/id { &ret @vote.handoff(~f) }
-		~f/phase = 4
-		&ret true
+		&ret @vote.decide(~f, ~chain, ~steps, ~space, %now)
 	}
 	%fresh = &try(success) @vote.inputs(~f)
 	; Advance only after both local steps and the safety check succeed.
@@ -896,8 +882,78 @@ define i1 @vote.tick(&ref %Live ~f, &const %Chain ~chain, i64 %best, &ref %Evide
 	&ret true
 }
 
-; Retain the latest complete signed round on its own stable page.
-define private i1 @vote.proof(&ref %Live ~f) {
+; The serialized owner keeps accepted entries, authority backing and scratch stable.
+; No callback or other writer may mutate the owner here. The guard blocks nested ticks.
+; Allocate pinned heads and unpublished bytes only on a phase-three turn.
+define private i1 @vote.decide(&ref %Live ~f, &const %Chain ~chain, %LocalSteps %steps,
+		&ref %DecisionSpace ~space, i64 %now) noinline {
+	~f/deciding = true
+	&defer @vote.leave(~f)
+	; Keep the original chain backing and both exact signed heads pinned.
+	&try icmp eq ptr ~chain/entries/data, ~f/chain/entries/data
+	&try icmp eq i64 ~chain/count, ~f/chain/count
+	&try icmp eq i64 ~chain/finalized, ~f/chain/finalized
+	~bestHead: %TinyHead
+	~finalHead: %TinyHead
+	~buffers: %HeadsSpace
+	~buffers/best = @slice.from(&addr(~bestHead[0]), &sizeof(%TinyHead))
+	~buffers/finalized = @slice.from(&addr(~finalHead[0]), &sizeof(%TinyHead))
+	%heads = &try(success) @storage.heads(~chain/config, ~f/db, ~buffers)
+	; Preserve the existing once-per-revision gate.
+	&if icmp eq i64 ~f/attempted, %heads/revision { &ret true }
+	~f/attempted = %heads/revision
+	; Preserve a failed builder refresh as an idle, nonpublishing attempt.
+	&if !@live.refresh(~f) { &ret true }
+	&try @heads.match(%heads, ~f/snapshot/heads)
+	&try icmp eq i64 ~chain/finalized, ~f/chain/finalized
+	&try icmp eq i64 ~f/retained/current, ~f/snapshot/state/round
+	&try icmp eq i64 ~f/retained/set, ~f/snapshot/context/set/id
+	%round = ~f/snapshot/state/round
+	~wire: %Bytes
+	; Even an unsuccessful draft must check the historical journal.
+	&if !@vote.prepare.commit(~f, ~wire) {
+		%input = @live.inputs(~f, ~f/prevote)
+		%checked = @finality.replay(~chain, ~f/db, %heads, %input/history, %input/changes, ~space/journal)
+		&ret true
+	}
+	~inputs = &try(success) @vote.inputs(~f)
+	&try @heads.match(%heads, ~inputs/heads)
+	~inputs/heads = %heads
+	; Keep the full replay and local completion checks inside Next.
+	&if icmp eq i64 ~f/snapshot/state/current/candidate, ~chain/finalized {
+		; Only a successful cursor write opens the next signing round.
+		&if @decision.next(~chain, ~f/db, ~inputs, %steps, ~space) {
+			~f/retained/previous = ~f/retained/current
+			~f/retained/current = add i64 ~f/retained/current, 1
+			~f/phase = 1
+			~f/first = %now
+		}
+		&ret true
+	}
+	~scratch: [4096 x i8]
+	~staged: %Bytes
+	; Reject encoding errors without changing the externally visible outbox.
+	&if !@vote.stage(~f, ~scratch, ~staged) {
+		; A historical refusal would have stopped the original builder before encoding.
+		&if !@finality.replay(~chain, ~f/db, %heads, ~inputs/history, ~inputs/changes, ~space/journal) { &ret true }
+		&ret false
+	}
+	; Normal apply verifies the full journal and candidate against the pinned input.
+	~started: i1 = false
+	; Replay refusal precedes admission. No uncertain write can be treated as idle.
+	&if !@decision.attempt(~chain, ~f/db, ~inputs, %steps, ~wire, false, ~space, ~started) {
+		&ret xor i1 ~started, true
+	}
+	&try @live.refresh(~f)
+	@vote.publish(~f, ~staged, %round)
+	; A changed electorate starts its own voting sequence.
+	&if icmp ne i64 ~f/retained/set, ~f/snapshot/context/set/id { &ret @vote.handoff(~f) }
+	~f/phase = 4
+	&ret true
+}
+
+; Encode catch-up evidence in private scratch until the durable decision succeeds.
+define private i1 @vote.stage(&ref %Live ~f, &ref [4096 x i8] ~scratch, &ref %Bytes ~staged) {
 	%context = ~f/snapshot/context
 	%round = ~f/snapshot/state/round
 	%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads, %context/set, %round, ~f/journal/session/ballots)
@@ -906,7 +962,14 @@ define private i1 @vote.proof(&ref %Live ~f) {
 	~proof/target = ~f/snapshot/state/current/candidate
 	~proof/prevotes = %items/votes
 	~proof/precommits = %items/commits
-	%wire = &try(success) @proof.encode(~f/chain, %context, ~proof, true, ~f/journal/session/scratch, @slice.from(&addr(~f/active/latest[0]), 4096))
+	%wire = &try(success) @proof.encode(~f/chain, %context, ~proof, true, ~f/journal/session/scratch, @slice.from(&addr(~scratch[0]), 4096))
+	~staged = %wire
+	&ret true
+}
+
+; Commit the second packet only after the decision and fresh view succeed.
+define private void @vote.publish(&ref %Live ~f, %Bytes %wire, i64 %round) {
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/active/latest[0]), ptr %wire/data, i64 %wire/len, i1 false)
 	~f/active/latestSize = %wire/len
 	; If two completed rounds have no fresh ballot, offer a signed later round.
 	&if icmp uge i64 %round, 2 {
@@ -920,7 +983,7 @@ define private i1 @vote.proof(&ref %Live ~f) {
 			~i = add i64 ~i, 1
 		}
 	}
-	&ret true
+	&ret
 }
 
 ; A stored local ballot is retransmittable only if backed by its own exact

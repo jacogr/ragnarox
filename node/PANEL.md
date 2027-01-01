@@ -777,3 +777,25 @@ On separate copies, importing the signed block 51 and admitting the
 original prevote made owner 3 eligible to precommit 50. This offline
 check stopped before signing. The records cannot establish when a
 particular sibling or vote was requested during the run.
+
+## Offline phase-three decisions
+
+Run `python3 -B verification/node/phase3.py` after setup. The signed
+Tiny fixtures use a stopped signer and disconnected transport at O0
+and O3. The test counts journal entries and predecessor checks by
+catalog revision, compares both outbound packet slots and checks
+durable rows across builds and cold recovery.
+
+The phase-three owner runs serially. Accepted entries, authority
+backing and scratch must stay stable throughout the decision. No
+callback or other writer may mutate the owner or its store. The guard
+rejects recursive ticks during the decision after ordinary sending.
+
+A local draft can only reach the outbox after decision verification,
+a durable write and a successful refresh. A refused split cursor
+write leaves the round open. An advancing write failure or a failed
+postcommit refresh stops the driver. If both journal replay and
+outbound encoding fail, replay refusal takes precedence and the
+round stays open. Encoding failure alone stops the driver. A retry
+at the same revision skips replay. A new revision requires fresh
+verification, including after an earlier read failure.
