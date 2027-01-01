@@ -119,3 +119,39 @@ Initialization and session shutdown are outside these intervals. The
 `tools` summary reports attempts, returns and maximum elapsed seconds.
 Historical transcripts use round end for heads completion and have no
 tool timings. Neither heads coverage nor partial pages advance the count.
+
+## Independent polling and bounded backfill
+
+For extended runs, pass `--independent` to `watch`. The usual `audit`
+command detects the opening `independent` monotonic timestamp. Each
+subsequent JSONL record has an original `owner` index and a single entry
+in `samples`. Records arrive in completion order. This mode does not
+produce simultaneous six-owner rounds. Keep the default watcher for
+outage checks that require a whole round inside a measured interval.
+
+One task per owner opens a fresh session, queries heads, requests at most
+one 16-block ancestry page within the same five-second budget, then waits
+one second. No task waits for another owner's SDK reply. Each new target
+starts with the revision-pinned diagnostic. If it goes stale or times out,
+the next session retries the frozen hash without a revision. Longer walks
+continue at the last page's exact parent. A newer head cannot move the
+target, and a PID change does not erase the pending walk.
+
+The audit checks the selector, the reply's own revision and heads,
+every edge and posterior root, and the complete join to the prior tip
+or genesis. It preserves any newer observed finality as unverified lag.
+A returned partial segment is `pending`. A successful hash-only join
+is `backfilled` and advances the verified prefix without counting as
+a complete pinned snapshot. Both appear in the snapshot gap breakdown.
+The six-owner count still uses the shortest confirmed prefix after the
+first shared anchor. The stopped tail cannot satisfy `--minimum`.
+
+Independent mode measures `longestRoundSeconds` over individual polls.
+Recovery uses the highest peer checkpoint confirmed before the new PID's
+poll began. The last observed hash can come from the metadata of a later
+ancestry reply. Tool intervals describe SDK calls, not native processing
+time. Run the independent tests with the same SDK environment.
+
+```sh
+build/mcp-env/bin/python -B verification/mcp/test_backfill.py
+```

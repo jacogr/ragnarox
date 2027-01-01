@@ -17,6 +17,7 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
+from backfill import Walk, watch_independent
 from client import connect
 from sampling import Coverage
 
@@ -65,6 +66,14 @@ async def measured(client, sample, tool, **args):
 async def capture(client, sample, previous):
     """Pin each new segment to one heads revision. Retry from previous on stale."""
     heads = sample["heads"] = await measured(client, sample, "heads")
+    # Independent sessions pin a fresh target and resume only its exact parent.
+    if isinstance(previous, Walk):
+        selector = previous.select(heads)
+        # A repeated verified tip needs only the new heads observation.
+        if selector:
+            sample["selector"] = selector
+            sample["pages"].append(await measured(client, sample, "ancestry", **selector))
+        return
     target = heads["finalized"]
     # An unchanged tip already has a verified segment in the transcript.
     if target == previous:
@@ -125,6 +134,9 @@ async def sample_owner(binary, directory, pid, previous):
         # Protocol violations and unexpected exceptions must abort capture.
         else:
             raise
+    # Advance only after successful SDK cleanup, just like the strict watcher.
+    if isinstance(previous, Walk) and "gap" not in sample and sample["pages"]:
+        previous.advance(sample["pages"][0])
     return sample
 
 
@@ -201,9 +213,8 @@ def remember_catalog(catalogs, snapshot, rows):
     check(catalogs.setdefault(snapshot["revision"], value) == value, "conflicting stopped catalogs")
 
 
-def validate(node, ranks, sample, previous, last):
-    """Check every returned header, including partial reads abandoned on stale."""
-    heads = sample["heads"]
+def validate_heads(node, ranks, heads, last):
+    """Bind the metadata of each reply to its own stopped revision."""
     rev = int(heads["revision"])
     check(isinstance(heads["revision"], str) and str(rev) == heads["revision"]
           and type(heads["eligible"]) is bool, "heads format")
@@ -233,22 +244,62 @@ def validate(node, ranks, sample, previous, last):
     # A newer revision cannot undo previously observed finality.
     if last:
         check(height >= ranks[last["finalized"]["hash"]], "finality rollback")
+    return height
+
+
+def validate_page(node, ranks, page, cursor):
+    """Match the full page to consecutive stopped commitments at the requested rank."""
+    check(len(page["blocks"]) == min(16, cursor + 1), "page size")
+    # Every block must occupy the precise rank on the agreed finalized path.
+    for value in page["blocks"]:
+        key = value["hash"]
+        check(ranks.get(key) == cursor and value == block(node, key), "ancestry edge")
+        cursor -= 1
+    check(page["more"] == (cursor >= 0), "page continuation")
+    return cursor
+
+
+def validate(node, ranks, sample, previous, last):
+    """Check every returned header, including partial reads abandoned on stale."""
+    heads = sample["heads"]
+    height = validate_heads(node, ranks, heads, last)
     cursor = height
     floor = previous if previous is not None else 0
     done = previous == height
     # Every page must preserve the initial revision and both heads.
     for page in sample["pages"]:
         check(not done and all(page[k] == v for k, v in heads.items()), "page revision or heads")
-        check(len(page["blocks"]) == min(16, cursor + 1), "page size")
-        # Carry the descending rank across page boundaries.
-        for value in page["blocks"]:
-            key = value["hash"]
-            check(cursor >= 0 and ranks.get(key) == cursor and value == block(node, key), "ancestry edge")
-            cursor -= 1
+        cursor = validate_page(node, ranks, page, cursor)
         done = cursor < floor
-        check(page["more"] == (cursor >= 0), "page continuation")
     check(done or "gap" in sample, "missing ancestry")
     return height
+
+
+def validate_poll(node, ranks, sample, walk, last):
+    """Replay the bounded selector without trusting any claimed cursor or progress."""
+    heads = sample["heads"]
+    height = validate_heads(node, ranks, heads, last)
+    selector = walk.select(heads)
+    check(sample.get("selector") == selector, "backfill selector")
+    check(len(sample.get("calls", [])) == 1 + int(selector is not None), "backfill calls")
+    pages = sample["pages"]
+    check(len(pages) <= int(selector is not None), "backfill budget")
+    # A gap can interrupt the call or occur after the page was returned.
+    if not pages:
+        check(selector is None or "gap" in sample, "missing backfill page")
+        return height, heads
+    page = pages[0]
+    meta = {k: page[k] for k in heads}
+    # A pinned request is a strict snapshot diagnostic even during backfill.
+    if "revision" in selector:
+        check(meta == heads, "pinned reply changed")
+    validate_heads(node, ranks, meta, heads)
+    cursor = ranks[selector["hash"]]
+    validate_page(node, ranks, page, cursor)
+    # A failed session cannot advance the cursor, even when it logged a reply.
+    if "gap" not in sample:
+        walk.advance(page)
+    return height, meta
 
 
 def reconcile(nodes, rows):
@@ -264,25 +315,50 @@ def reconcile(nodes, rows):
     last_read = [None] * 6
     coverage = [Coverage() for _ in OWNERS]
     longest = 0
+    walks = None
+    prior_end = [None] * 6
+    advances = [[] for _ in OWNERS]
     # Stream long runs without retaining every SDK reply in memory.
     for row in rows:
         check(finished is None, "data after finish")
+        # Independent poll completions can overlap but never within one owner.
+        if "independent" in row:
+            check(start is None, "duplicate start")
+            start = end = row["independent"]
+            walks = [Walk(PIN) for _ in OWNERS]
+            last_read = [start] * 6
+            # Count initial scheduler delay for every independent session.
+            for tracker in coverage:
+                tracker.last = start
+            continue
         # The closing marker prevents a truncated run from looking complete.
         if "finished" in row:
             finished = row["finished"]
             continue
-        check(len(row["samples"]) == 6 and row["start"] <= row["end"], "sample format")
+        check(row["start"] <= row["end"], "sample format")
         # Measure elapsed time from the first process sample.
         if start is None:
             start = row["start"]
             end = start
-        check(row["start"] >= end, "sample order")
-        longest = max(longest, row["end"] - end)
+        # Emit individual samples in completion order while preserving owner order.
+        if walks:
+            owner = row["owner"]
+            check(type(owner) is int and owner in OWNERS and len(row["samples"]) == 1, "poll owner")
+            check(row["start"] >= (prior_end[owner] or start) and row["end"] >= end, "poll order")
+            prior_end[owner] = row["end"]
+            before = [history[bisect_right(history, (row["start"], len(chain))) - 1][1]
+                      if history and history[0][0] <= row["start"] else None for history in advances]
+            longest = max(longest, row["end"] - row["start"])
+        # Legacy rounds sample all six original identities together.
+        else:
+            check(len(row["samples"]) == 6 and "owner" not in row, "sample format")
+            check(row["start"] >= end, "sample order")
+            longest = max(longest, row["end"] - end)
+            before = heights.copy()
+            owner = 0
         end = row["end"]
-        # Freeze the peer target from the preceding complete sampling round.
-        before = heights.copy()
         # Retain position ordering even after the active roster changes.
-        for i, sample in enumerate(row["samples"]):
+        for i, sample in enumerate(row["samples"], owner):
             stat = stats[i]
             pid = sample["pid"]
             # Keep the last known PID through planned offline intervals.
@@ -302,24 +378,51 @@ def reconcile(nodes, rows):
             # Even a stale ancestry walk may contain a successful heads reply.
             if "heads" in sample:
                 check(pid is not None, "offline answer")
-                height = validate(nodes[i], ranks, sample, heights[i], last[i])
-                last[i] = sample["heads"]
+                # A recovery page may report a later revision than the heads call.
+                if walks:
+                    height, last[i] = validate_poll(nodes[i], ranks, sample, walks[i], last[i])
+                else:
+                    height = validate(nodes[i], ranks, sample, heights[i], last[i])
+                    last[i] = sample["heads"]
             # An unavailable session cannot supply any ancestry evidence.
             else:
-                check("gap" in sample and not sample["pages"], "missing heads")
+                check("gap" in sample and not sample["pages"] and "selector" not in sample, "missing heads")
+            backfilled = False
             verified = heights[i] if "gap" in sample else height
+            # A bounded walk can progress without providing a pinned snapshot.
+            if walks and height is not None:
+                tip = walks[i].tip
+                verified = ranks[tip["hash"]] if tip else None
+                height = ranks[last[i]["finalized"]["hash"]]
+                # Derive incomplete and recovered states from replay, never from input flags.
+                if "gap" not in sample:
+                    # A pending segment has not yet joined the old tip.
+                    if walks[i].target is not None:
+                        sample = dict(sample, gap="pending")
+                    # A hash-only join verifies ancestry without a pinned snapshot.
+                    elif sample.get("selector") and "revision" not in sample["selector"]:
+                        sample = dict(sample, gap="backfilled")
+                        backfilled = True
+                        stat["backfills"] = stat.get("backfills", 0) + 1
             coverage[i].observe(sample, row["start"], end, height, verified)
             # Count the interruption without advancing the verified prefix.
             if "gap" in sample:
                 stat["gaps"][sample["gap"]] += 1
-                continue
-            heights[i] = height
-            stat["reads"] += 1
-            stat["maxReadGapSeconds"] = max(stat.get("maxReadGapSeconds", 0), end - (last_read[i] or start))
-            last_read[i] = end
+                # Only a successfully joined frozen target may advance outside a snapshot.
+                if not backfilled:
+                    continue
+            # Only ordinary pinned successes contribute to snapshot coverage.
+            else:
+                stat["reads"] += 1
+                stat["maxReadGapSeconds"] = max(stat.get("maxReadGapSeconds", 0), end - (last_read[i] or start))
+                last_read[i] = end
+            # Keep a time index for peer targets preceding an overlapping restart.
+            if walks and verified != heights[i]:
+                advances[i].append((end, verified))
+            heights[i] = verified
             event = recovery[i]
             # Recovery requires an observed descendant of the frozen peer target.
-            if event and height >= ranks[event["peerTarget"]]:
+            if event and verified >= ranks[event["peerTarget"]]:
                 event["seconds"] = end - start - event["start"]
                 recovery[i] = None
         # Exclude all work already common at the first six-owner checkpoint.
@@ -328,7 +431,7 @@ def reconcile(nodes, rows):
     check(baseline is not None and finished is not None and finished >= end, "incomplete six-owner log")
     # Include the unobserved tail after each last successful reply.
     for i, stat in enumerate(stats):
-        stat["maxReadGapSeconds"] = max(stat["maxReadGapSeconds"], finished - last_read[i])
+        stat["maxReadGapSeconds"] = max(stat.get("maxReadGapSeconds", 0), finished - last_read[i])
         stat["lastConfirmed"] = chain[heights[i]]
         stat["lastObserved"] = last[i]["finalized"]["hash"]
         stat.update(coverage[i].finish(finished, ranks[stat["lastObserved"]], heights[i]))
@@ -392,6 +495,7 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="action", required=True)
     live = commands.add_parser("watch")
     live.add_argument("binary", type=Path)
+    live.add_argument("--independent", action="store_true")
     stopped = commands.add_parser("audit")
     stopped.add_argument("--rotating", action="store_true")
     stopped.add_argument("--minimum", type=int)
@@ -402,7 +506,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # Live sampling uses only the native SDK endpoint and process metadata.
     if args.action == "watch":
-        asyncio.run(watch(args.binary, args.base, args.log))
+        # The original six-way pinned sampler remains the default.
+        if args.independent:
+            asyncio.run(watch_independent(args.binary, args.base, args.log, PIN, sample_owner, resources))
+        else:
+            asyncio.run(watch(args.binary, args.base, args.log))
     # Run the archive checks only after the controller shuts down.
     else:
         result = audit(args.base, args.log, args.rotating)
