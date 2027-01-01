@@ -18,9 +18,9 @@ from incremental import BUILD, FULL, PROFILE, PathBuffer, bridge, digest, opened
 from incremental_faults import check, fixture
 
 
-def build(out, level):
+def build(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Compile the real RXD1 writer, catalog reader and selected path verifier together."""
-    lib = bridge(out, level, Path(__file__).with_suffix(".xlls"))
+    lib = bridge(out, level, source)
     ptr, size = c.c_void_p, c.c_uint64
     lib.rx_receipt.argtypes = [ptr, ptr, c.c_bool, ptr]
     lib.rx_receipt.restype = None
