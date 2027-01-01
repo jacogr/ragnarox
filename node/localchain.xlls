@@ -60,6 +60,23 @@ define i1 @branch.heads(&ref %Branch ~b) {
 	~b/read/best = @slice.from(&addr(~b/bestBuf[0]), 4096)
 	~b/read/finalized = @slice.from(&addr(~b/finalBuf[0]), 4096)
 	~b/heads = &try(success) @storage.heads(@config.tiny(), ~b/db, ~b/read)
+	; Observe the first local read of each visible catalog revision.
+	&cfg(define = "node_continuous_long") {
+		; Reads can skip revisions and do not establish network arrival times.
+		&if icmp ne i64 ~b/traced, ~b/heads/revision {
+			%at = &try(success) @node.now()
+			~sample: [96 x i8]
+			~writer = @writer.from(@slice.from(&addr(~sample[0]), 96))
+			&try @writer.le64(~writer, 200)
+			&try @writer.le64(~writer, %at)
+			&try @writer.le64(~writer, ~b/heads/revision)
+			&try @writer.le64(~writer, &(zext i8 ~b/position to i64))
+			&try @bytes.write.fixed(~writer, 32, ~b/heads/best/hash)
+			&try @bytes.write.fixed(~writer, 32, ~b/heads/finalized/hash)
+			&try icmp eq i64 &(@write(2, &addr(~sample[0]), 96)), 96
+			~b/traced = ~b/heads/revision
+		}
+	}
 	; Expose the head transition sequence only in the verification image.
 	&cfg(define = "node_audit_trace") {
 		; The fixed three-block fixture starts tracing at release import.
@@ -111,10 +128,15 @@ define private i1 @branch.supported(i32 %slot) {
 			; Refuse a probe configured with live signing enabled.
 			&cfg(define != "node_recovery_only") { &ret false }
 		}
-		; Only the live checkpoint admits the first child of the active set.
+		; Keep the normal signing profile separate from recovery probes.
 		&cfg(define != "node_boundary_probe") {
 			; The continuous signing profile uses the same pinned empty-body genesis.
-			&cfg(define = "node_continuous") { &ret icmp ule i32 %slot, 25 }
+			&cfg(define = "node_continuous") {
+				; The repeated epoch control crosses the 24-header ancestry window.
+				&cfg(define = "node_continuous_long") { &ret icmp ule i32 %slot, 37 }
+				; Keep the first checkpoint available for outages at the change.
+				&cfg(define != "node_continuous_long") { &ret icmp ule i32 %slot, 25 }
+			}
 			; The regular grid ends before the pending roster becomes active.
 			&cfg(define != "node_continuous") { &ret icmp ule i32 %slot, 12 }
 		}

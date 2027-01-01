@@ -517,3 +517,49 @@ for level in 0 3; do
   python3 -B verification/node/rejoin.py build/boundary-probe build/outage3
 done
 ```
+
+## Repeated Tiny epochs through slot 37
+
+Use the same prerequisites and the SDK environment described in
+[the MCP milestone guide](../verification/mcp/MILESTONE.md). Run each
+level separately on an idle host. Start the watcher before the owners.
+Use a fresh short path each time and stop the watcher manually if
+setup fails before the controller creates its shutdown marker.
+
+```sh
+python3 -B verification/node/test_continuous.py
+level=3 # Repeat with 0.
+tools/native-xllc build node/main.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous -Dnode_continuous_long --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+base="$PWD/build/repeat$level"
+sdk=build/mcp-env/bin/python
+observer=verification/mcp/milestone.py
+"$sdk" -B "$observer" watch "$base/ragnarox" "$base" "$base.jsonl" &
+watcher=$!
+python3 -Bu verification/node/continuous.py build/ragnarox "$base" --level "$level" --stop 37
+wait "$watcher"
+"$sdk" -B "$observer" audit "$base" "$base.jsonl" --rotating
+```
+
+Slot 35 is the 25th block after genesis. The next two imports and the
+cold reopen exercise the sliding 24-ancestor window. Slot 36 keeps
+the active order. Both listeners must switch to epoch three at slot 37
+after durable finality at 36. On restart only the reordered grid remains,
+with three neighbors per owner. The controller stops at second 258 and
+reopens all six stores for eight seconds.
+
+The stopped check expects 27 consecutive blocks, a separate proof for
+each block and 324 distinct local votes. Set zero covers rounds 1 through
+14 from genesis. Set one covers rounds 1 through 13 from the slot-24
+anchor. The live count starts **after** the first common finalized MCP
+anchor. For example, an anchor at 11 and common tip at 37 yield 26
+descendants. Review the observer's coverage and restart results separately.
+
+The longer image emits little-endian pairs of 64-bit words to stderr.
+Greeting tags are 100 plus the policy epoch, followed by the original
+peer identity. Signing and activation pairs retain their earlier format.
+Tag 200 starts a 96-byte record containing the tag, monotonic milliseconds,
+local catalog revision and original owner index followed by the 32-byte
+best and finalized hashes. This samples the first local head read at a
+changed revision. Reads can skip revisions. Times describe observations
+inside the owner and cannot establish packet arrival or commit time.

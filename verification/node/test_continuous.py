@@ -1,0 +1,80 @@
+# Copyright (c) 2026, 2027 ragnarox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Check trace framing and historical finality without starting processes."""
+
+import struct
+import unittest
+from unittest.mock import Mock
+
+from continuous import PIN, policies, proof_map, trace
+
+
+class TraceTest(unittest.TestCase):
+    """Use a signed-store shaped journal after the archive validation step."""
+
+    def setUp(self):
+        """One observed finality change advances from the anchor to slot 36."""
+        self.tip = bytes(range(32))
+        self.rows = {b"RXGJ" + struct.pack("<Q", 40): bytes(132) + self.tip}
+        self.node = dict(position=5, revision=42, best=self.tip.hex(), finalized=self.tip.hex(),
+                         rosters={0: list(range(6)), 1: [1, 0, 2, 3, 4, 5]},
+                         history={PIN.hex(): dict(slot=0), self.tip.hex(): dict(slot=36)})
+        self.final = self.sample(110, 42, self.tip)
+
+    def sample(self, stamp, revision, final, owner=5):
+        """Encode one complete native head observation."""
+        return struct.pack("<QQQQ32s32s", 200, stamp, revision, owner, self.tip, final)
+
+    def parse(self, data, extended=True):
+        """Supply exact bytes in place of an already closed trace."""
+        path = Mock()
+        path.read_bytes.return_value = data
+        return trace(path, self.rows, self.node, extended)
+
+    def test_epoch_three(self):
+        """Keep greetings, policy revision, signing and optional samples distinct."""
+        events = struct.pack("<QQQQQQ", 37, 40, 103, 0, 3, 385)
+        parsed = self.parse(self.sample(100, 38, PIN) + events + self.final)
+        self.assertEqual(parsed, [(37, 40), (103, 0), (3, 385)])
+        policies(parsed + [(103, 3), (103, 4)], self.rows, self.node, [3])
+        # The old peer at pin one is no longer in the restored grid.
+        for extra in ([], [(103, 3), (103, 4), (103, 1)]):
+            with self.assertRaises(RuntimeError):
+                policies(parsed + extra, self.rows, self.node, [3])
+        self.assertEqual(self.parse(struct.pack("<QQQQ", 2, 1, 3, 385), False), [(102, 1), (3, 385)])
+
+    def test_bad_trace(self):
+        """Reject truncated, misattributed and regressing reads even with a valid suffix."""
+        # A complete final sample cannot excuse an invalid preceding observation.
+        for sample in (self.sample(100, 38, self.tip), self.sample(120, 41, self.tip),
+                       self.sample(100, 41, self.tip, 4), self.final, struct.pack("<QQ", 2, 3)):
+            with self.assertRaises(RuntimeError):
+                self.parse(sample + self.final)
+        # Truncation includes a missing whole sample as well as a partial pair.
+        for size in (0, 8, 16, 95):
+            with self.assertRaises(RuntimeError):
+                self.parse(self.final[:size])
+
+    def test_early_policy(self):
+        """A correct epoch label cannot replace grace or durable finality."""
+        # The boundary can be selected before the decision is published.
+        for event in ((36, 40), (37, 39)):
+            with self.assertRaises(RuntimeError):
+                policies([event, (103, 0), (103, 3), (103, 4)], self.rows, self.node, [3])
+
+    def test_handoff(self):
+        """The outgoing proof and incoming selector disagree at the handoff."""
+        rows = {}
+        # Put the two proof revisions on different sides of a low-byte rollover.
+        for revision, election, number, base, target in ((256, 1, 1, self.tip, PIN),
+                                                         (255, 0, 14, PIN, self.tip)):
+            key = b"RXGJ" + struct.pack("<Q", revision)
+            item = bytes(84) + struct.pack("<QQ", 1, 1) + bytes(32) + target + bytes(32) + b"\x02"
+            rows[key] = item + bytes(37) + struct.pack("<QQ", election, number) + base
+        self.assertEqual(proof_map(rows), [(0, 14, PIN, self.tip), (1, 1, self.tip, PIN)])
+
+
+# Importing this module must not start a test run.
+if __name__ == "__main__":
+    unittest.main()
