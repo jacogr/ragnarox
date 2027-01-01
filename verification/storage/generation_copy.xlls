@@ -1,0 +1,82 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. An offline host owns disjoint locked stores, verified
+; catalogs and a fresh destination. Never accept an existing target for resume.
+&include "retention_plan.xlls"
+&import <lib:slice> { @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <unistd.h> { @lseek }
+&import <rx-storage:tip> { %Tip, %StoreID, @tip.bytes, @tip.next, @tip.generation, @tip.end }
+&import <rx-storage:files> { @files.create, @files.tip }
+&import <rx-storage:fileio> { @file.write, @file.sync }
+
+; Change only the instance, retaining the genesis, profile and full mode.
+define i1 @rx_copy_create(i32 %parent, ptr(&const %StoreID) %old, ptr(&const %StoreID) %new) {
+	&try !%old[0]/light
+	&try !%new[0]/light
+	%a = @slice.from<&const i8>(&addr(%old[0]/instance[0]), 32)
+	%b = @slice.from<&const i8>(&addr(%new[0]/instance[0]), 32)
+	&try !@str.equal(%a, %b)
+	%left = @slice.from<&const i8>(&addr(%old[0]/genesis[0]), 64)
+	%right = @slice.from<&const i8>(&addr(%new[0]/genesis[0]), 64)
+	&try @str.equal(%left, %right)
+	&ret @files.create(%parent, &s"db\00", %new[0])
+}
+
+; Stream one verified interval between owner boundaries. The mapping holds
+; each exact old and new header in order. Discard all scratch on failure.
+define i1 @rx_copy_range(ptr(%Run) %src, ptr(%Run) %dst,
+		ptr(&const %StoreID) %old, ptr(&const %StoreID) %new,
+		ptr(&const %Tip) %start, ptr(&const %Tip) %base,
+		ptr(&const %Tip) %finish, ptr(&const %Tip) %target,
+		ptr(&const i8) %rows, i64 %length, ptr(i8) %scratch, i64 %capacity,
+		ptr(%Tip) %mapping, i64 %slots) {
+	~source: %Tip = %start[0]
+	~head: %Tip
+	&try @files.tip(%dst[0]/files, ~head)
+	&try @str.equal(&(@tip.bytes(~head)), &(@tip.bytes(%base[0])))
+	%first = @tip.generation(~source)
+	%end = @tip.generation(%finish[0])
+	&try icmp eq i64 &(@tip.generation(~head)), %first
+	&try icmp eq i64 &(@tip.generation(%target[0])), %end
+	&try icmp ult i64 %first, %end
+	&try icmp ule i64 %end, 1024
+	%count = sub i64 %end, %first
+	&try icmp eq i64 %length, &(mul i64 %count, 169)
+	&try icmp eq i64 %slots, &(mul i64 %count, 2)
+	&try icmp ule i64 %capacity, 4194304
+	%from = %src[0]/files/log
+	%to = %dst[0]/files/log
+	%begin = @tip.end(~source)
+	&try icmp eq i64 &(@tip.end(~head)), %begin
+	&try icmp eq i64 &(@lseek(%from, %begin, 0)), %begin
+	&try icmp eq i64 &(@lseek(%to, 0, 2)), %begin
+	%space = @slice.from<i8>(%scratch, %capacity)
+	~i: i64 = 0
+	; Keep just one mutation live, including its immutable-insert framing.
+	&while icmp ult i64 ~i, %count {
+		%at = mul i64 ~i, 169
+		%key = @slice.from<&const i8>(&addr(%rows[%at]), 32)
+		%digest = @slice.from<&const i8>(&addr(%rows[&(add i64 %at, 129)]), 32)
+		%n = @load.le64(&addr(%rows[&(add i64 %at, 161)]))
+		&try icmp ugt i64 %n, 0
+		&try icmp ule i64 %n, 4194255
+		&try @prefix.step(%from, %old[0], ~source, %space, %key, %digest, %n)
+		%payload = @slice.from<&const i8>(%scratch, &(add i64 %n, 49))
+		~next: %Tip
+		&try @tip.next(%new[0], ~head, %payload, ~next)
+		&try @file.write(%to, &(@tip.bytes(~next)))
+		&try @file.write(%to, %payload)
+		%index = mul i64 ~i, 2
+		%mapping[%index] = ~source
+		%mapping[&(add i64 %index, 1)] = ~next
+		~head = ~next
+		~i = add i64 ~i, 1
+	}
+	&try @str.equal(&(@tip.bytes(~source)), &(@tip.bytes(%finish[0])))
+	&try @str.equal(&(@tip.bytes(~head)), &(@tip.bytes(%target[0])))
+	&try @file.sync(%to)
+	&ret @pair.replace(%dst[0]/files/dir, &z"tip", &(@tip.bytes(~head)), 0)
+}
