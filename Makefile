@@ -1,11 +1,11 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 XLLC ?= build/xllc
 # Set PVM_FUSION=1 to enable prepared instruction fusion.
 export PVM_FUSION ?= 0
 
-.PHONY: check setup verify-pvm bench-pvm bench-ed25519 bench-blake2b bench-sha512
+.PHONY: check setup verify-pvm bench-pvm
 check: check-debug check-release
 
 .PHONY: check-debug check-release
@@ -29,15 +29,6 @@ verify-pvm: setup
 
 bench-pvm: setup
 	XLLC="$(XLLC)" python3 verification/pvm/bench.py
-
-bench-ed25519: setup
-	XLLC="$(XLLC)" python3 -B verification/crypto/bench.py
-
-bench-blake2b: setup
-	XLLC="$(XLLC)" python3 -B verification/hash/bench.py
-
-bench-sha512: setup
-	XLLC="$(XLLC)" python3 -B verification/hash/bench_sha512.py
 
 setup:
 	git submodule update --init
