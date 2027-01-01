@@ -383,3 +383,67 @@ expired before one owner obtained slot 11. Later copies succeeded. None
 expired during a busy recheck. With reduced load both variants delivered
 the same 130 signed wires and finalized 11. These unmatched timings cannot
 establish causality or predict the forward scanner's behavior under load.
+
+## Continuous Tiny checkpoint through slot 25
+
+Use the public Tiny signing and SQLite prerequisites from the live epoch
+test. Build the opt-in grid separately for each optimization level. Use a
+fresh directory for every panel. The controller creates the pinned genesis
+and loopback layout. Only the six owners author blocks, select branches,
+exchange evidence and call signers. No block, vote or decision is supplied
+by the controller.
+
+```sh
+for level in 0 3; do
+  tools/native-xllc build node/main.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous --emit=obj -o build/node-public-tiny.o
+  bash network/transport/build.sh node public-tiny
+  cp build/ragnarox build/continuous$level
+  python3 -Bu verification/node/continuous.py build/continuous$level build/first-change$level --level $level
+done
+```
+
+The six processes start during slot 11. The ordinary grid retains its
+slot-12 cap. The continuous image accepts empty bodies through slot 25.
+A boundary changes listener policy only after the one-slot grace period
+and finality within that epoch. Both listeners derive their views from
+the same finalized header, hash and posterior. A cold start in epoch two
+can rebuild directly from the finalized child. Listener policy and the
+voting electorate have different activation rules.
+
+The pending order changes at slot 12. The slot-24 state exchanges the
+first two active positions without replacing members. The original
+electorate finalizes 24. Each signer keeps its genesis identity and signs
+slot 25 in its new voting position. The stopped verifier follows the
+verified C(8) chapters and checks both signed phases for every target.
+It expects 15 consecutive descendants and 180 distinct signed votes.
+The controller allows delivery until second 186, saves the stopped
+stores and traces, then restarts all six for eight seconds. Reopening
+must reproduce all rows, activate epoch two and issue no signing calls.
+
+The observer can read `epoch` (Unix seconds), `processes.json` (six PIDs
+or null in original identity order) and the final `finished` marker.
+The marker indicates shutdown, not a successful audit. Trace tags zero
+through two identify the policy epoch of a greeting. Tags three and four
+are signer callbacks. A tag of at least 13 records the activation slot
+with the durable revision.
+
+### Delivery limits
+
+A diagnostic run found a peer still waiting for the fifth precommit on
+24. Two signers changed sets with the prevote still in flight to that
+peer. Their released precommits had never been offered on that link.
+The continuous image keeps one separate copy of the previous set's
+released ballots, cursors and pending ballot tickets. It never uses an
+old proof ticket as a ballot receipt. Only the same authenticated
+connection may finish that queue. New and previous ballots alternate
+opportunities on an idle lane. A pending attempt keeps its ticket until
+retirement. Each item still has a three-attempt limit. A receipt proves
+delivery, not remote finalization.
+
+A restart or connection change needs independent historical recovery.
+The volatile queue cannot repair an offline peer on its own. This is
+the local Tiny evidence profile. The 65-entry history includes genesis.
+Snapshots request up to 24 ancestors for transition validation. The
+continuous outbox holds 64 ballots per set, checked before signing.
+The original images retain 32. These bounds cover this checkpoint only.
+The wall-clock run is separate from ordinary PR checks.

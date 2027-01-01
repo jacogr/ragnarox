@@ -42,10 +42,21 @@
 
 %RetainedRounds = &struct { set: i64, pass: %ForwardPass, current: i64, dirty: i64, previous: i64, scanning: i1, uncertain: i1 }
 
+&import <rx-node:outbox> { %Outbox, @outbox.available, @send.done }
+
+; One predecessor may still have released ballots on the original connection.
+&cfg(define = "node_continuous") {
+	&import <rx-node:outbox> { %Retiring, @send.retire, @send.retiring }
+	%RetiringBox = &alias %Retiring
+}
+; Single-epoch nodes need no second ballot buffer.
+&cfg(define != "node_continuous") { %RetiringBox = &alias i8 }
+
 %Live = &struct {
 	hints: %DeferredBallots,
 	bans: [128 x %Bytes], peers: [6 x i64], inactive: i1, retained: %RetainedRounds, attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
-	position: i8, prevote: i64, precommit: i64, outgoing: [32 x %TinyBallot], length: [32 x i64], observed: [6 x i64], queues: [6 x %Sending], used: i64, latestSize: i64, latest: [4096 x i8],
+	position: i8, prevote: i64, precommit: i64, observed: [6 x i64],
+	active: %Outbox, retiring: %RetiringBox,
 	packetBytes: [4096 x i8],
 	db: %Store, chain: %Chain, sets: [65 x %Authority], flags: [65 x i1],
 	keys: [65 x [6 x %Ed25519Key]], validators: [65 x [6 x %ValidatorKey]],
@@ -291,6 +302,7 @@ define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
 
 ; Reserve, sign and journal one local vote before exposing its wire.
 define private i1 @vote.sign(&ref %Live ~f) {
+	&try @outbox.available(~f/active)
 	~request: %Bytes
 	%token = @vote.begin(~f, ~f/voter, ~f/phase, ~f/prevote, ~request)
 	&try icmp ne i64 %token, -1
@@ -310,11 +322,11 @@ define private i1 @vote.sign(&ref %Live ~f) {
 	&try @vote.record(~f, %token, %now, &addr(~sig[0]), 64)
 	~out: %Bytes
 	&try icmp eq i64 &(@vote.release(~f, ~f/prevote, ~out)), 1
-	%i = add i64 ~f/used, 0
-	&try icmp ult i64 %i, 32
-	~f/used = add i64 %i, 1
-	~f/length[%i] = ~out/len
-	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/outgoing[%i][0]), ptr ~out/data, i64 ~out/len, i1 false)
+	%i = add i64 ~f/active/used, 0
+	&try @outbox.available(~f/active)
+	~f/active/used = add i64 %i, 1
+	~f/active/length[%i] = ~out/len
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/active/outgoing[%i][0]), ptr ~out/data, i64 ~out/len, i1 false)
 	&try @vote.admit(~f, ~out/data, ~out/len)
 	; The next phase must refer to the exact prevote target.
 	&if icmp eq i8 ~f/phase, 1 {
@@ -327,81 +339,62 @@ define private i1 @vote.sign(&ref %Live ~f) {
 	&ret true
 }
 
-%Sending = &struct { cursor: i64, ticket: i64, generation: i64, previous: i64, retry: i64, attempts: i64, proof: i1, sync: i1, size: i64, packet: [4096 x i8] }
-
-; Retire one attempted transmission without changing any signed bytes.
-define private void @send.done(&ref %Sending ~q) {
-	; A catch-up transmission leaves the ordinary ballot cursor unchanged.
-	&if ~q/proof {
-		~q/proof = false
-		~q/size = 0
-	; A ballot has a single ordered slot in the outgoing queue.
-	} &else {
-		~q/cursor = add i64 ~q/cursor, 1
-	}
-	~q/ticket = 0
-	~q/attempts = 0
-	~q/retry = 0
-	&ret
-}
-
 ; Advance one ticket per peer with bounded retries across reconnects.
-define private i1 @send.peer(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %i, &ref %Sending ~q, i64 %now) {
-	%peer = ~f/sets[0]/set/keys/data[%i]/bytes
+define private i1 @send.peer(&ref %Outbox ~box, &ref %EvidenceSession ~s, %Bytes %peer, i64 %i, i64 %now) {
 	%generation = @evidence.generation(~s, %peer)
 	; A disconnected peer has no usable ticket generation.
 	&if icmp eq i64 %generation, 0 { &ret true }
 	; A new connection can have missed completed rounds.
-	&if icmp ne i64 ~q/previous, %generation {
-		~q/previous = %generation
+	&if icmp ne i64 ~box/queues[%i]/previous, %generation {
+		~box/queues[%i]/previous = %generation
 		; Only a verified proof can seed catch-up on the new link.
-		&if icmp ne i64 ~f/latestSize, 0 { ~q/sync = true }
+		&if icmp ne i64 ~box/latestSize, 0 { ~box/queues[%i]/sync = true }
 	}
 	; Preserve an outstanding send across later proof updates.
-	&if and i1 ~q/sync, &(icmp eq i64 ~q/attempts, 0) {
-		~q/sync = false
-		~q/proof = true
-		~q/size = ~f/latestSize
-		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~q/packet[0]), ptr &addr(~f/latest[0]), i64 ~q/size, i1 false)
+	&if and i1 ~box/queues[%i]/sync, &(icmp eq i64 ~box/queues[%i]/attempts, 0) {
+		~box/queues[%i]/sync = false
+		~box/queues[%i]/proof = true
+		~box/queues[%i]/size = ~box/latestSize
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~box/queues[%i]/packet[0]), ptr &addr(~box/latest[0]), i64 ~box/queues[%i]/size, i1 false)
 	}
 	~wire: %Bytes
 	~kind: i8 = 241
 	; Send the retained proof under its distinct local operation.
-	&if ~q/proof {
-		~wire = @slice.from<&const i8>(&addr(~q/packet[0]), ~q/size)
+	&if ~box/queues[%i]/proof {
+		~wire = @slice.from<&const i8>(&addr(~box/queues[%i]/packet[0]), ~box/queues[%i]/size)
 		~kind = 243
 	; Otherwise process completed local ballots in release order.
 	} &else {
 		; An empty queue needs no transport work.
-		&if icmp uge i64 ~q/cursor, ~f/used { &ret true }
-		%at = ~q/cursor
-		~wire = @slice.from<&const i8>(&addr(~f/outgoing[%at][0]), ~f/length[%at])
+		&if icmp uge i64 ~box/queues[%i]/cursor, ~box/used { &ret true }
+		%at = ~box/queues[%i]/cursor
+		~wire = @slice.from<&const i8>(&addr(~box/outgoing[%at][0]), ~box/length[%at])
 	}
 	; Match completion to the original connection and ticket.
-	&if icmp ne i64 ~q/ticket, 0 {
+	&if icmp ne i64 ~box/queues[%i]/ticket, 0 {
 		; Wait for the lane to retire this attempt.
 		&if @evidence.pending(~s, %peer) { &ret true }
 		; Only the originating connection can confirm receipt.
-		&if and i1 &(icmp eq i64 %generation, ~q/generation), &(@evidence.accepted(~s, %peer, ~q/ticket)) {
-			@send.done(~q)
+		&if and i1 &(icmp eq i64 %generation, ~box/queues[%i]/generation), &(@evidence.accepted(~s, %peer, ~box/queues[%i]/ticket)) {
+			@send.done(~box/queues[%i])
 			&ret true
 		}
-		~q/ticket = 0
+		~box/queues[%i]/ticket = 0
 		; A repeatedly failed delivery cannot starve the next ballot.
-		&if icmp uge i64 ~q/attempts, 3 {
-			@send.done(~q)
+		&if icmp uge i64 ~box/queues[%i]/attempts, 3 {
+			@send.done(~box/queues[%i])
 			&ret true
 		}
-		~q/retry = add i64 %now, 100
+		~box/queues[%i]/retry = add i64 %now, 100
 	}
 	; Respect the retry delay even if the lane is already idle.
-	&if icmp ult i64 %now, ~q/retry { &ret true }
+	&if icmp ult i64 %now, ~box/queues[%i]/retry { &ret true }
 	; A busy lane does not consume an attempt.
 	&if @evidence.send(~s, %peer, ~kind, ~wire) {
-		~q/generation = %generation
-		~q/ticket = @evidence.ticket(~s, %peer)
-		&try icmp ne i64 ~q/ticket, 0
-		~q/attempts = add i64 ~q/attempts, 1
+		~box/queues[%i]/generation = %generation
+		~box/queues[%i]/ticket = @evidence.ticket(~s, %peer)
+		&try icmp ne i64 ~box/queues[%i]/ticket, 0
+		~box/queues[%i]/attempts = add i64 ~box/queues[%i]/attempts, 1
 	}
 	&ret true
 }
@@ -412,25 +405,39 @@ define private i1 @vote.send(&ref %Live ~f, &ref %EvidenceSession ~s, i64 %now) 
 	; The public profile has six independent delivery cursors.
 	&while icmp ult i64 ~i, 6 {
 		; Local votes have already been admitted before release.
-		&if icmp ne i64 ~i, &(zext i8 ~f/position to i64) { &try @send.peer(~f, ~s, ~i, ~f/queues[~i], %now) }
+		&if icmp ne i64 ~i, &(zext i8 ~f/position to i64) {
+			%peer = ~f/sets[0]/set/keys/data[~i]/bytes
+			; Only the continuous profile carries previous-set transport work.
+			&cfg(define = "node_continuous") {
+				; The retiring queue has no access to the active signer.
+				&if @send.retiring(~f/retiring, ~f/active, &(@evidence.generation(~s, %peer)), ~i, %now) {
+					&try @send.peer(~f/retiring/previous, ~s, %peer, ~i, %now)
+					~i = add i64 ~i, 1
+					&continue
+				}
+			}
+			&try @send.peer(~f/active, ~s, %peer, ~i, %now)
+		}
 		~i = add i64 ~i, 1
 	}
 	&ret true
 }
 
-; Discard all volatile state tied to the old electorate before another send.
+; Reset voting and proof state independently of released transport bytes.
 define private i1 @vote.handoff(&ref %Live ~f) {
 	~f/phase = 0
 	~f/inactive = true
-	~f/used = 0
-	~f/latestSize = 0
+	; No signatures or activation rights move into the retiring queue.
+	&cfg(define = "node_continuous") { @send.retire(~f/retiring, ~f/active) }
+	~f/active/used = 0
+	~f/active/latestSize = 0
 	@deferred.reset(~f/hints, ~f/snapshot/context/set)
 	~f/retained = zeroinitializer
 	~f/retained/set = ~f/snapshot/context/set/id
 	~f/retained/current = ~f/snapshot/state/round
 	~f/retained/scanning = true
 	~f/observed = zeroinitializer
-	~f/queues = zeroinitializer
+	~f/active/queues = zeroinitializer
 	~f/prevote = 0
 	~f/precommit = 0
 	~f/attempted = 0
@@ -648,8 +655,8 @@ define private i1 @vote.proof(&ref %Live ~f) {
 	~proof/target = ~f/snapshot/state/current/candidate
 	~proof/prevotes = %items/votes
 	~proof/precommits = %items/commits
-	%wire = &try(success) @proof.encode(~f/chain, %context, ~proof, true, ~f/journal/session/scratch, @slice.from(&addr(~f/latest[0]), 4096))
-	~f/latestSize = %wire/len
+	%wire = &try(success) @proof.encode(~f/chain, %context, ~proof, true, ~f/journal/session/scratch, @slice.from(&addr(~f/active/latest[0]), 4096))
+	~f/active/latestSize = %wire/len
 	; If two completed rounds have no fresh ballot, offer a signed later round.
 	&if icmp uge i64 %round, 2 {
 		~i: i64 = 0
@@ -657,7 +664,7 @@ define private i1 @vote.proof(&ref %Live ~f) {
 		&while icmp ult i64 ~i, 6 {
 			; A peer two rounds behind can apply the signed catch-up packet.
 			&if icmp ult i64 ~f/observed[~i], &(sub i64 %round, 1) {
-				~f/queues[~i]/sync = true
+				~f/active/queues[~i]/sync = true
 			}
 			~i = add i64 ~i, 1
 		}
@@ -675,19 +682,19 @@ define private i1 @vote.retain(&ref %Live ~f, %VotePair %pair, %SignedVote %item
 	&try icmp eq i64 %item/vote/round, ~f/snapshot/state/round
 	&try @signing.completed(~f/chain, ~f/db, ~f/snapshot/context, ~f/snapshot/state/round,
 		~f/voter, %phase, %pair/block, ~f/sign)
-	%i = add i64 ~f/used, 0
-	&try icmp ult i64 %i, 32
+	%i = add i64 ~f/active/used, 0
+	&try @outbox.available(~f/active)
 	%wire = &try(success) @finality.encode(~f/chain/config, ~f/snapshot/context/set, %item,
-		@slice.from(&addr(~f/outgoing[%i][0]), &sizeof(%TinyBallot)))
-	~f/length[%i] = %wire/len
-	~f/used = add i64 %i, 1
+		@slice.from(&addr(~f/active/outgoing[%i][0]), &sizeof(%TinyBallot)))
+	~f/active/length[%i] = %wire/len
+	~f/active/used = add i64 %i, 1
 	&ret true
 }
 
 ; Recover a serveable proof only after full journal replay. The current cursor
 ; may have advanced past the finalizing round without changing the anchor.
 define private i1 @vote.recover.proof(&ref %Live ~f, %FinalityInputs %input) {
-	~f/latestSize = 0
+	~f/active/latestSize = 0
 	; No earlier round can advance a peer from genesis.
 	&if icmp eq i64 ~f/chain/finalized, 0 { &ret true }
 	; Full replay already checked the outgoing set. Never re-advertise its handoff.
@@ -726,8 +733,8 @@ define private i1 @vote.recover.proof(&ref %Live ~f, %FinalityInputs %input) {
 		~f/journal/proof, ~f/journal/session/work)
 	&try icmp eq i64 %verified/view/candidate, ~f/chain/finalized
 	&try icmp ule i64 ~wire/len, 4096
-	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/latest[0]), ptr ~wire/data, i64 ~wire/len, i1 false)
-	~f/latestSize = ~wire/len
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~f/active/latest[0]), ptr ~wire/data, i64 ~wire/len, i1 false)
+	~f/active/latestSize = ~wire/len
 	&ret true
 }
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Observe the signed Tiny epoch boundary on six standalone loopback owners."""
@@ -17,7 +17,7 @@ from epoch import fixture, digest
 PIN = bytes.fromhex("161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b")
 
 
-def launch(binary, base, paused):
+def prepare_grid(binary, base, epoch_offset):
     """Generate the private fixture before starting the process clock."""
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         path = Path(directory)
@@ -29,7 +29,12 @@ def launch(binary, base, paused):
         # Six positions share one committed anchor.
         for i in range(6):
             (path / f"{i}.rxn").write_bytes(b"RXN1" + bytes([i]) + record)
-        commands, epoch = prepare(binary, path, base, epoch_offset=-66)
+        return prepare(binary, path, base, epoch_offset=epoch_offset)
+
+
+def launch(binary, base, paused):
+    """Observe the original grid through finality and a full restart."""
+    commands, epoch = prepare_grid(binary, base, -66)
     # Stop all six after durable import and before boundary ballots.
     if paused:
         image = base / "paused"
