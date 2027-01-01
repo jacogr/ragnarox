@@ -93,6 +93,32 @@ def reservations(rows, node):
     return calls
 
 
+def policies(events, rows, node, expected):
+    """Match each policy change to the most recent finalized target at that revision."""
+    policy = 0 if expected == [1, 2] else None
+    changes = []
+    greetings = set()
+    # Ignore signer calls here. Their order and sizes are checked separately.
+    for tag, value in events:
+        # A listener may use only the last policy installed in this process.
+        if tag <= 2:
+            require(tag == policy and value < 6 and value != node["position"], "wrong greeting")
+            greetings.add((policy, value))
+        # A change records the wall slot and the durable revision used for both listeners.
+        elif tag not in (3, 4):
+            policy, offset = divmod(tag, 12)
+            require(offset and value <= node["revision"], "premature policy")
+            decision = max((key for key in rows if key.startswith(b"RXGJ") and
+                            int.from_bytes(key[4:], "little") <= value),
+                           key=lambda key: int.from_bytes(key[4:], "little"))
+            target = rows[decision][132:164].hex()
+            slot = node["history"][target]["slot"]
+            require(slot <= tag and slot // 12 == policy, "unfinalized policy")
+            changes.append(policy)
+    require(changes == expected, "wrong policy sequence")
+    require(greetings, "missing authenticated greeting")
+
+
 def verify(base, level):
     """Reconcile both stopped sessions with the native signer and listener traces."""
     nodes = []
@@ -108,10 +134,8 @@ def verify(base, level):
         second = list(struct.iter_unpack("<QQ", (base / f"{index}.err").read_bytes()))
         require([event for event in first if event[0] in (3, 4)] == calls, "wrong signer callbacks")
         require(not any(tag in (3, 4) for tag, _ in second), "repeated signing")
-        require([slot // 12 for slot, _ in first if slot >= 13] == [1, 2], "missing live policy")
-        require([slot // 12 for slot, _ in second if slot >= 13] == [2], "wrong restored policy")
-        require(all(tag == 2 or tag >= 25 for tag, _ in second), "stale listener on restart")
-        require(any(tag == 2 for tag, _ in second), "missing restored greeting")
+        policies(first, rows, node, [1, 2])
+        policies(second, rows, node, [2])
         nodes.append(node)
     require(all(n["history"] == nodes[0]["history"] for n in nodes), "different signed histories")
     result = agreement(nodes)
