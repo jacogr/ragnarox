@@ -447,3 +447,73 @@ Snapshots request up to 24 ancestors for transition validation. The
 continuous outbox holds 64 ballots per set, checked before signing.
 The original images retain 32. These bounds cover this checkpoint only.
 The wall-clock run is separate from ordinary PR checks.
+
+### One interrupted owner at the first change
+
+Use the continuous O3 image above and the [pinned MCP environment](../verification/mcp/MILESTONE.md).
+Run from the repository root with a fresh output name and an uncontended
+machine. The observer must cover both sessions. If launch fails before the
+process list exists, stop the observer separately.
+
+```sh
+base=build/outage3
+log=$base.jsonl
+sdk=build/mcp-env/bin/python
+observer=verification/mcp/milestone.py
+"$sdk" -B "$observer" watch build/continuous3 "$base" "$log" &
+watcher=$!
+python3 -Bu verification/node/outage.py launch build/continuous3 "$base"
+wait "$watcher"
+python3 -Bu verification/node/outage.py verify "$base" "$log" --level 3
+"$sdk" -B "$observer" audit "$base" "$log" --rotating > "$base.audit"
+```
+
+All times use the same epoch. Stop pin five at second 143, return it at
+166 and stop all six at 186. The interrupted store must have finalized
+slot 23 in set zero and entered round 14 without importing 24. Five
+uninterrupted owners must independently publish the changed policy and
+complete an MCP round at finality 25 entirely inside the outage. All six
+must complete another such round before the cutoff. The reported delays
+measure observation from the return request. Reopening for eight seconds
+must preserve every row without repeating a signing callback. The separate
+SDK audit checks the observed ancestry against the stopped archives.
+
+On a new authenticated connection the continuous voter reconstructs
+one predecessor from the replayed transition. It can resend its own
+completed CE 241 ballots for the change and the new opening. It may
+also supply a verified two-phase CE 243 proof to a strictly earlier
+round. The same-round receiver requires individual ballots. Each pin
+uses its position in the corresponding roster. The sender makes up to
+three passes per connection, waiting 1.5 seconds between passes. Only
+the matching ticket can confirm a delivery. A FIN cannot establish
+policy activation or finality. No historical signing authority is
+restored.
+
+An interruption at finality 22 in round 13 is a separate case. In the
+matched O0 run the returning owner reached finality 24 by second 186.
+It had all six opening prevotes and only its own precommit. It reached
+25 only during the full restart. That run fails the live check. Preserve
+its stopped inputs separately. Neither the bounded retries nor the
+one-change history guarantee recovery under arbitrary delay.
+
+### Offline delivery controls
+
+The following opt-in probe takes the retained outage directory for
+either cursor. It uses disposable copies of the public test archives.
+The five cold donors must export the archived ballot bytes and a matching
+proof without signing. The receiver runs ordinary local voting without
+sockets. The probe simulates two failed attempts per remote precommit
+and keeps the third ticket pending across a decision turn. A copy with
+the third attempt refused must exhaust its passes. The original tickets
+then deliver the withheld ballots without restarting the voter. The
+simulated receipts cannot establish whether the live O0 cutoff caught
+pending or exhausted attempts. Run the same command with the retained
+round-13 directory in place of `build/outage3` for the earlier case.
+
+```sh
+for level in 0 3; do
+  tools/native-xllc build verification/node/rejoin.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous --emit=obj -o build/boundary.o
+  bash network/transport/build.sh boundary public-tiny
+  python3 -B verification/node/rejoin.py build/boundary-probe build/outage3
+done
+```

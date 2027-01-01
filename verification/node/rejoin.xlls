@@ -1,0 +1,232 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline public Tiny test only. Drive ordinary voting on disposable archive copies.
+&import <time.h> { %Timespec, @nanosleep }
+&import <rx-network:evidence> { %EvidenceSession }
+&import <rx-node:repair> { %Repair, %RepairLane, @repair.next, &RepairAction::Offer, &RepairAction::Wait, &RepairAction::Yield }
+&import <rx-node:rosters> { @node.now }
+&import <unistd.h> { @read, @write }
+&import <string.h> { @strlen }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { %Reader, @reader.from, @reader.le32, @reader.take, @reader.empty }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.reopen, @sqlite.close }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.start }
+&import <rx-node:archive> { @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-node:heads> { @node.finalized }
+&import <rx-node:localchain> { %Branch, @branch.start, @branch.restore, @branch.receive, @branch.heads }
+&import <rx-node:voter> { @vote.jump, @vote.incoming, @vote.recheck, @vote.tick }
+&import <rx-node:public> { @public.setup }
+
+; Length-prefix complete wires so each signed transition sees exactly its input.
+define private ?%Bytes @frame(&ref %Reader ~r) {
+	%n = &try @reader.le32(~r)
+	&ret &try @reader.take(~r, &(zext i32 %n to i64))
+}
+
+; A donor exports exactly the five ready slots, without a signing turn.
+define private i1 @inspect(&ref %Branch ~b) {
+	&try ~b/live/delivery/repair/ready
+	~i: i64 = 0
+	; Preserve slot boundaries even when the signer had no local vote.
+	&while icmp ult i64 ~i, 5 {
+		%n = ~b/live/delivery/repair/sizes[~i]
+		&try icmp eq i64 &(@write(1, &addr(~b/live/delivery/repair/sizes[~i]), 8)), 8
+		&try icmp eq i64 &(@write(1, &addr(~b/live/delivery/repair/wire[~i][0]), %n)), %n
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Each turn uses the real reservation clock and an empty transport.
+define private i1 @turn(&ref %Branch ~b, &ref %Chain ~chain, &ref %EvidenceSession ~s) {
+	~delay: %Timespec = zeroinitializer
+	~delay/tv_nsec = 101000000
+	&try icmp eq i32 &(@nanosleep(&addr(~delay), null)), 0
+	&try @vote.recheck(~b/live)
+	%now = &try(success) @node.now()
+	&try @vote.tick(~b/live, ~chain, ~b/best, ~s, %now)
+	&try @branch.heads(~b)
+	&ret @node.finalized(~chain, ~b/best, ~b/live/chain/finalized, ~b/heads)
+}
+
+; Feed one phase from five independently restored signers.
+define private i1 @phase(&ref %Branch ~b, &ref %Reader ~r) {
+	~i: i64 = 0
+	; Every supplied CE 241 must pass normal admission.
+	&while icmp ult i64 ~i, 5 {
+		%wire = &try(success) @frame(~r)
+		&try @vote.incoming(~b/live, 241, %wire)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Isolate one outstanding precommit per donor. The queue clock and
+; receipt events are simulated, while admission and voting remain native.
+define private i1 @rejoin.pending(&const %Repair ~r, &ref %RepairLane ~q, i64 %slot) {
+	~pass: i64 = 0
+	; Refuse the first two attempts and keep the last ticket outstanding.
+	&while icmp ult i64 ~pass, 3 {
+		%now = mul i64 ~pass, 1500
+		~i: i64 = 0
+		; Other packets are already handled by this test's earlier phases.
+		&while icmp ult i64 ~i, %slot {
+			&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, false, false, %now)), &RepairAction::Yield
+			~i = add i64 ~i, 1
+		}
+		&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, false, false, %now)), &RepairAction::Offer
+		~q/ticket = add i64 ~pass, 1
+		; Skip the remaining empty slots on an old-set attempt.
+		; Failure consumes one pass and must respect its retry deadline.
+		&if icmp ult i64 ~pass, 2 {
+			&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, false, false, %now)), &RepairAction::Yield
+			; The previous electorate's precommit is earlier in the pass.
+			&while icmp ne i64 ~q/cursor, 0 {
+				&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, false, false, %now)), &RepairAction::Yield
+			}
+			&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, false, false, &(add i64 %now, 1499))), &RepairAction::Yield
+			&try icmp eq i64 ~q/cursor, 0
+		}
+		~pass = add i64 ~pass, 1
+	}
+	&try icmp eq i8 &(@repair.next(~r, ~q, 7, false, true, false, 3200)), &RepairAction::Wait
+	&try icmp eq i64 ~q/passes, 2
+	&try icmp eq i64 ~q/cursor, %slot
+	; A negative control fails the last ticket. Time alone cannot renew it.
+	~lost = ~q
+	&try icmp eq i8 &(@repair.next(~r, ~lost, 7, false, false, false, 3200)), &RepairAction::Yield
+	; A failed predecessor ticket has three empty opening slots after it.
+	&while icmp ne i64 ~lost/cursor, 0 {
+		&try icmp eq i8 &(@repair.next(~r, ~lost, 7, false, false, false, 3200)), &RepairAction::Yield
+	}
+	&try icmp eq i64 ~lost/passes, 3
+	&try icmp eq i64 ~lost/ticket, 0
+	&try icmp eq i8 &(@repair.next(~r, ~lost, 7, false, false, false, 30000)), &RepairAction::Yield
+	&ret icmp eq i1 ~lost/delivered[%slot], false
+}
+
+; Withhold remote precommits for an extra decision turn, then deliver
+; them without reopening the voter or advancing its cursor externally.
+define private i1 @finish(&ref %Branch ~b, &ref %Chain ~chain, &ref %Reader ~r, &ref %EvidenceSession ~s) {
+	&try @phase(~b, ~r)
+	~lanes: [5 x %RepairLane] = zeroinitializer
+	~packets: [5 x %Bytes]
+	~repair: %Repair = zeroinitializer
+	~repair/ready = true
+	%slot = select i1 &(icmp eq i64 ~chain/count, 15), i64 1, i64 4
+	~i: i64 = 0
+	; Keep the actual signed bytes borrowed until all five releases.
+	&while icmp ult i64 ~i, 5 {
+		~packets[~i] = &try(success) @frame(~r)
+		~repair/sizes[%slot] = ~packets[~i]/len
+		&try @rejoin.pending(~repair, ~lanes[~i], %slot)
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Allow the ordinary prevote and precommit before testing insufficient support.
+	&while icmp ne i8 ~b/live/phase, 3 {
+		&try icmp ult i64 ~i, 64
+		&try @turn(~b, ~chain, ~s)
+		~i = add i64 ~i, 1
+	}
+	; A cold voter may first need several incremental journal scans.
+	&try @turn(~b, ~chain, ~s)
+	&try icmp eq i8 ~b/live/phase, 3
+	&try icmp ne i64 ~chain/finalized, ~b/best
+	~i = 0
+	; Retire each pending ticket only after the same voter accepts its wire.
+	&while icmp ult i64 ~i, 5 {
+		&try icmp eq i64 ~lanes[~i]/ticket, 3
+		&try @vote.incoming(~b/live, 241, ~packets[~i])
+		&try icmp eq i8 &(@repair.next(~repair, ~lanes[~i], 7, false, false, true, 3800)), &RepairAction::Yield
+		&try ~lanes[~i]/delivered[%slot]
+		~i = add i64 ~i, 1
+	}
+	&try @turn(~b, ~chain, ~s)
+	; An ordinary commit still needs the next turn to advance its round.
+	&try @turn(~b, ~chain, ~s)
+	&ret icmp eq i64 ~chain/finalized, ~b/best
+}
+
+; Reopen the frozen owner once. The durable cursor chooses the proof path.
+define private i1 @exercise(&const %Store ~db, &const %Start ~start, &ref %Reader ~r) {
+	&try @node.recover.at(~db, ~start, true, 156)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%b = @arena.alloc<%Branch>(~arena, 1)
+	&try icmp ne ptr %b, null
+	call void @llvm.memset.p0.i64(ptr %b, i8 0, i64 &sizeof(%Branch), i1 false)
+	~entries: [65 x %ChainEntry]
+	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
+		~start/block/target/root, @slice.from(&addr(~entries[0]), 65))
+	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
+	&try @branch.restore(%b[0], ~chain, 156)
+
+	; No input beyond the pin requests read-only reconstruction.
+	&if @reader.empty(~r) { &ret @inspect(%b[0]) }
+	%session = @arena.alloc<%EvidenceSession>(~arena, 1)
+	&try icmp ne ptr %session, null
+	call void @llvm.memset.p0.i64(ptr %session, i8 0, i64 &sizeof(%EvidenceSession), i1 false)
+	&try icmp eq i64 ~chain/count, 14
+	%boundary = &try(success) @frame(~r)
+	%received = &try(success) @branch.receive(%b[0], ~chain, %boundary, 13, 156)
+	&try %received
+	%proof = &try(success) @frame(~r)
+	; Only a strictly earlier cursor can accept a round-14 catch-up.
+	&if icmp eq i64 %b[0]/live/retained/current, 13 {
+		&try @vote.jump(%b[0]/live, ~chain, %proof)
+		&try @branch.heads(%b[0])
+		&try @node.finalized(~chain, %b[0]/best, %b[0]/live/chain/finalized, %b[0]/heads)
+	; The same-round path must use the original individual ballots.
+	} &else {
+		&try icmp eq i64 %b[0]/live/retained/current, 14
+		&try !@vote.jump(%b[0]/live, ~chain, %proof)
+		&try @finish(%b[0], ~chain, ~r, %session[0])
+	}
+	&try icmp eq i64 ~chain/finalized, 14
+	%child = &try(success) @frame(~r)
+	%ok = &try(success) @branch.receive(%b[0], ~chain, %child, 14, 156)
+	&try %ok
+	&try @finish(%b[0], ~chain, ~r, %session[0])
+	&ret @reader.empty(~r)
+}
+
+; Read only framed inputs from the offline test driver.
+define private i1 @run(%Bytes %path) {
+	&try @public.setup()
+	~data: [32768 x i8]
+	~n: i64 = 0
+	; EOF terminates the bounded request and short reads preserve all bytes.
+	&while icmp ult i64 ~n, 32768 {
+		%got = @read(0, &addr(~data[~n]), &(sub i64 32768, ~n))
+		&try icmp sge i64 %got, 0
+		; Only a clean EOF ends a complete input.
+		&if icmp eq i64 %got, 0 { &break }
+		~n = add i64 ~n, %got
+	}
+	&try icmp ult i64 ~n, 32768
+	~r = @reader.from(@slice.from<&const i8>(&addr(~data[0]), ~n))
+
+	~rows: %GenesisRows
+	%config = &try(success) @frame(~r)
+	~start = &try(success) @node.config(%config, ~rows)
+	~db = &try(success) @sqlite.reopen(%path)
+	%result = @exercise(~db, ~start, ~r)
+	&try @sqlite.close(~db)
+	&ret %result
+}
+
+; Keep this test entry point outside the node executable.
+define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
+	; A single absolute database path is required.
+	&if icmp ne i32 %argc, 2 { &ret 2 }
+	%length = add i64 &(@strlen(%argv[1])), 1
+	%ok = @run(@slice.from<&const i8>(%argv[1], %length))
+	&ret select i1 %ok, i32 0, i32 1
+}
