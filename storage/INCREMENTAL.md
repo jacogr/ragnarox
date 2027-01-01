@@ -538,3 +538,66 @@ before retirement. Bounded readers keep descriptors beyond the admission
 lock, so require positive cross-process reader accounting or demonstrated
 offline exclusivity. Unknown readers, outstanding views, rollback dependencies
 or an uncertain switch block reclamation. This experiment retires no files.
+
+### Frozen retention experiment
+
+The [native planner](../verification/storage/retention_plan.xlls) consumes
+two verified RXV1 catalogs for a private stopped store. The
+[driver](../verification/storage/retention_plan.py) derives two independent
+RXO1 acknowledgments from accepted fixture bytes. It replays the earlier
+generation and then the current log across that exact earlier floor,
+comparing both rebuilt catalogs with the expected bytes. The native call
+requires both receipts, distinct slot numbers, matching store identities,
+increasing generations, exact catalog commitments and the same earlier
+rows in both catalogs. An inactive slot alone provides no rollback authority.
+The planner itself performs no I/O. Only use it with these verified inputs.
+
+The caller freezes the complete policy snapshot with those generations.
+The first 97 bytes contain both receipt seals in generation order, best
+and finalized indices, block and state windows (four little-endian u64
+fields) and one archive mask (block bit 0, state bit 1). Each 47-byte row
+contains the exact 32-byte signed hash, parent index (u64), slot (u32),
+known mask, hold mask and pin-presence mask. Genesis refers to itself.
+The eight hold bits in ascending order represent replay anchor, unresolved
+fork, finality, duty, audit, dispute, custody and safety references. All
+eight must be known, even when clear. Pins use the archive bit positions.
+Unknown bits, incomplete rows and inconsistent ancestry fail before output.
+
+The trusted caller supplies the authenticated selection, signed slots,
+complete holds and aggregated pins. Seals identify the owner generations.
+They cannot prove that the caller disclosed every obligation or froze all
+readers. The fixtures model these external inputs. Permanent safety journals,
+custody bytes and version metadata stay outside this policy.
+
+The planner uses `history.plan` for separate block and posterior windows.
+A reverse pass follows every required posterior through the actual parent
+chain to depth zero, even when a replay anchor stops the logical replay
+route earlier. Each output byte describes one version. Flags can overlap.
+
+| Mask | Meaning |
+| --- | --- |
+| 1, 2 | Logical block and state retention respectively |
+| 4, 8 | Active subtree and unresolved replay route respectively |
+| 16 | Required ancestor for a retained state, including its checkpoint |
+| 32 | Combined RXD1 value needed for a block, state or state dependency |
+| 64, 128 | Earlier and current RXT1 prefix obligations respectively |
+
+Every current row carries bit 7. Even a row with no logical or checkpoint
+need belongs to the committed chain. **No row in either required prefix is
+physically reclaimable in place.** This plan neither switches generations
+nor proves reader drain. Scratch is fixed at 1,024 history rows, policy
+decisions and dependency flags. The snapshot, catalogs and one output byte
+per row grow linearly up to that cap. Keep input and output buffers disjoint.
+
+The oracle walks each lineage independently and uses the original fixture
+paths. Controls include equal-root forks, overlapping holds, both slot
+orders, archive and asymmetric windows, a stride boundary, 1,024 entries
+and refusal at 1,025. Signed histories use synthetic holds and actual slots.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/retention_plan.py --level 0 \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/retention_plan.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```

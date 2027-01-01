@@ -1,0 +1,141 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. Inputs are two frozen full-replay results, independent
+; owner acknowledgments and one complete trusted policy snapshot.
+&include "prefix_pair.xlls"
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { @reader.from, @reader.take, @reader.byte, @reader.le32, @reader.le64, @reader.empty }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { @tip.bytes, @tip.generation }
+&import <rx-storage:retention> { %HistoryVersion, %HistoryPolicy, %HistoryPlan, @history.plan }
+
+; The owner comes from independent acknowledgment storage, never the slot.
+define private i1 @retain.catalog(&const %Owner ~owner, %Bytes %catalog, %Bytes %seal) {
+	&try @pair.valid(~owner)
+	&try @str.equal(%seal, &(@slice.from<&const i8>(&addr(~owner/seal[0]), 32)))
+	%n = @tip.generation(~owner/tip)
+	&try icmp ugt i64 %n, 0
+	&try icmp ule i64 %n, 1024
+	&try icmp eq i64 %catalog/len, &(add i64 217, &(mul i64 %n, 177))
+	%magic = &try(success) @slice.sub(%catalog, 0, 4)
+	&try @str.equal(%magic, &s"RXV1")
+	%tip = &try(success) @slice.sub(%catalog, 4, 213)
+	&try @str.equal(%tip, &(@tip.bytes(~owner/tip)))
+	~digest: %Identity
+	@blake2b.256(%catalog, ~digest)
+	&ret @str.equal(&(@slice.from<&const i8>(&addr(~digest[0]), 32)),
+		&(@slice.from<&const i8>(&addr(~owner/digest[0]), 32)))
+}
+
+; RXV1 offsets are used only after full replay and receipt comparison.
+define private %Bytes @retain.hash(%Bytes %catalog, i64 %i) {
+	%at = add i64 217, &(mul i64 %i, 177)
+	&ret @slice.from<&const i8>(&addr(%catalog/data[%at]), 32)
+}
+
+; Snapshot masks carry explicit known classes and independent pin presence.
+define private i1 @retain.bit(i8 %flags, i8 %mask) {
+	&ret icmp ne i8 &(and i8 %flags, %mask), 0
+}
+
+; All slices must be disjoint. No output byte is issued before all checks.
+define i1 @rx_retention(ptr(&const %Owner) %old, ptr(&const %Owner) %current,
+		ptr(&const i8) %previous, i64 %a, ptr(&const i8) %latest, i64 %b,
+		ptr(&const i8) %snapshot, i64 %length, ptr(i8) %out, i64 %space) {
+	~r = @reader.from(@slice.from<&const i8>(%snapshot, %length))
+	%prior = @slice.from<&const i8>(%previous, %a)
+	%catalog = @slice.from<&const i8>(%latest, %b)
+	%first = &try(success) @reader.take(~r, 32)
+	%second = &try(success) @reader.take(~r, 32)
+	&try @retain.catalog(%old[0], %prior, %first)
+	&try @retain.catalog(%current[0], %catalog, %second)
+	&try icmp ne i8 %old[0]/slot, %current[0]/slot
+	%floor = @tip.generation(%old[0]/tip)
+	%n = @tip.generation(%current[0]/tip)
+	&try icmp ult i64 %floor, %n
+	&try icmp uge i64 %space, %n
+	%oldID = &try(success) @slice.sub(%prior, 8, 97)
+	%newID = &try(success) @slice.sub(%catalog, 8, 97)
+	&try @str.equal(%oldID, %newID)
+	%prefix = sub i64 %a, 217
+	%earlier = &try(success) @slice.sub(%prior, 217, %prefix)
+	%later = &try(success) @slice.sub(%catalog, 217, %prefix)
+	&try @str.equal(%earlier, %later)
+	%best = &try(success) @reader.le64(~r)
+	%final = &try(success) @reader.le64(~r)
+	~policy: %HistoryPolicy
+	~policy/blocks/slots = &try(success) @reader.le64(~r)
+	~policy/states/slots = &try(success) @reader.le64(~r)
+	%archive = &try(success) @reader.byte(~r)
+	&try icmp ule i8 %archive, 3
+	~policy/blocks/archive = @retain.bit(%archive, 1)
+	~policy/states/archive = @retain.bit(%archive, 2)
+	~rows: [1024 x %HistoryVersion]
+	~plan: [1024 x %HistoryPlan]
+	~needed: [1024 x i1] = zeroinitializer
+	~i: i64 = 0
+	; Resolve every hold against the exact hash at this publication index.
+	&while icmp ult i64 ~i, %n {
+		%key = &try(success) @reader.take(~r, 32)
+		&try @str.equal(%key, &(@retain.hash(%catalog, ~i)))
+		%parent = &try(success) @reader.le64(~r)
+		%at = add i64 217, &(mul i64 ~i, 177)
+		%depth = %catalog/data[&(add i64 %at, 96)]
+		; Genesis alone refers to itself. Checkpoints still name a real parent.
+		&if icmp eq i64 ~i, 0 {
+			&try icmp eq i64 %parent, 0
+			&try icmp eq i8 %depth, 0
+		; Do not substitute a sibling with the same root.
+		} &else {
+			&try icmp ult i64 %parent, ~i
+			%hash = &try(success) @slice.sub(%catalog, &(add i64 %at, 97), 32)
+			&try @str.equal(%hash, &(@retain.hash(%catalog, %parent)))
+			%pos = add i64 313, &(mul i64 %parent, 177)
+			&try icmp eq i8 %depth, &(and i8 &(add i8 %catalog/data[%pos], 1), 7)
+		}
+		~rows[~i]/parent = %parent
+		~rows[~i]/slot = &try(success) @reader.le32(~r)
+		%known = &try(success) @reader.byte(~r)
+		&try icmp eq i8 %known, 255
+		%holds = &try(success) @reader.byte(~r)
+		%pins = &try(success) @reader.byte(~r)
+		&try icmp ule i8 %pins, 3
+		~rows[~i]/blockLive = true
+		~rows[~i]/stateLive = true
+		~rows[~i]/anchor = @retain.bit(%holds, 1)
+		~rows[~i]/unresolved = @retain.bit(%holds, 2)
+		~rows[~i]/finality = @retain.bit(%holds, 4)
+		; A duty, custody reference or safety reference holds both payloads.
+		~rows[~i]/obligation = @retain.bit(%holds, 200)
+		~rows[~i]/audit = @retain.bit(%holds, 16)
+		~rows[~i]/dispute = @retain.bit(%holds, 32)
+		~rows[~i]/blockPins = zext i1 &(@retain.bit(%pins, 1)) to i64
+		~rows[~i]/statePins = zext i1 &(@retain.bit(%pins, 2)) to i64
+		~i = add i64 ~i, 1
+	}
+	&try @reader.empty(~r)
+	&try @history.plan(&(@slice.from<&const %HistoryVersion>(&addr(~rows[0]), %n)), %best, %final,
+		~policy, &(@slice.from(&addr(~plan[0]), %n)))
+	; Propagate dependencies once per edge, stopping at each actual checkpoint.
+	&while icmp ne i64 ~i, 0 {
+		~i = sub i64 ~i, 1
+		%state = or i1 ~plan[~i]/keepState, ~needed[~i]
+		%distance = add i64 313, &(mul i64 ~i, 177)
+		; An ancestor can be both logically retained and required by a child.
+		&if and i1 %state, &(icmp ne i8 %catalog/data[%distance], 0) {
+			~needed[~rows[~i]/parent] = true
+		}
+		%block = zext i1 ~plan[~i]/keepBlock to i8
+		%logical = or i8 %block, &(select i1 ~plan[~i]/keepState, i8 2, i8 0)
+		%routes = or i8 &(select i1 ~plan[~i]/active, i8 4, i8 0), &(select i1 ~plan[~i]/replay, i8 8, i8 0)
+		%value = or i1 %state, ~plan[~i]/keepBlock
+		%values = or i8 &(select i1 ~needed[~i], i8 16, i8 0), &(select i1 %value, i8 32, i8 0)
+		; The current chain requires all records. The rollback prefix overlaps it.
+		%prefixes = select i1 &(icmp ult i64 ~i, %floor), i8 192, i8 128
+		%out[~i] = or i8 &(or i8 %logical, %routes), &(or i8 %values, %prefixes)
+	}
+	&ret true
+}
