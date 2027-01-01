@@ -89,3 +89,33 @@ owner 5 marked offline, and successful samples from all five other owners
 with identical finalized headers at slot 25. Ignore rounds crossing either
 boundary. If none qualifies, report the in-window observation as missing.
 Keep subsequent six-owner agreement and any trace evidence separate.
+
+## Heads coverage and verification lag
+
+Inspect each owner separately. A slow peer can delay a whole sampling
+round. The following fields distinguish continued service from the
+availability of a fully checked ancestry segment.
+
+| Owner field | Meaning |
+| --- | --- |
+| `headsReads`, `maxHeadsGapSeconds` | Validated heads replies, even if a later page failed, and the longest gap between their completion times |
+| `reads`, `maxReadGapSeconds` | Complete snapshots and the longest gap between their round ends |
+| `missingHeads` | Reasons a sample had no heads reply, including planned offline samples |
+| `incompleteSnapshots` | Reasons a sample with heads could not complete, including stale pages |
+| `lastObserved`, `lastConfirmed` | Last observed finalized hash and last hash with a complete verified prefix |
+| `lagBlocks`, `maxLagBlocks` | Final and peak distances in parent edges from the verified prefix to observed finality at round end |
+| `maxLagSeconds` | Longest interval from a round ending behind to a round catching up, or through log completion if unresolved |
+| `unanchoredReads` | Heads replies before a verified prefix exists, excluded from lag distances |
+
+Both gap metrics include the initial wait and the tail through log completion.
+An offline period can extend an existing verification lag. A missing heads
+reply alone cannot establish when a new block finalized. The observed lag
+duration can therefore understate the actual interval.
+
+New samples with requests include `calls` in issue order. Each records
+`tool`, monotonic `start` and `end` in seconds, and whether a validated
+tool reply `returned`. Failed and interrupted calls retain their boundaries.
+Initialization and session shutdown are outside these intervals. The
+`tools` summary reports attempts, returns and maximum elapsed seconds.
+Historical transcripts use round end for heads completion and have no
+tool timings. Neither heads coverage nor partial pages advance the count.
