@@ -1,0 +1,92 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+; Deny the write while keeping native transaction cleanup in place.
+define private i1 @deny.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	&ret false
+}
+; Compare published catch-up packets, including the retiring authority.
+define i64 @rx_turn(&ref %Live ~f, i64 %mode, ptr(i8) %out) {
+	~s: %EvidenceSession = zeroinitializer
+	~chain = ~f/chain
+	~f/fault = %mode
+	%prior = ~f/retained
+	%oldPhase = ~f/phase
+	%savedLen = ~f/journal/alternate/len
+	; A short alternate row must block predecessor verification.
+	&if icmp eq i64 %mode, 1 { ~f/journal/alternate/len = 0 }
+	; Combined fault or transient predecessor refusal.
+	&if or i1 &(icmp eq i64 %mode, 9), &(icmp eq i64 %mode, 10) { ~f/journal/alternate/len = 0 }
+	; A short ballot buffer must not make a candidate admissible.
+	&if icmp eq i64 %mode, 2 { ~f/journal/session/ballots/bytes/len = 0 }
+	; Model an existing operation that already owns scratch.
+	&if icmp eq i64 %mode, 3 { ~f/deciding = true }
+	; A stale chain does not match the live branch.
+	&if icmp eq i64 %mode, 4 { ~chain/count = sub i64 ~chain/count, 1 }
+	; A stale authority must fail before proof construction.
+	&if icmp eq i64 %mode, 5 { ~f/retained/set = 7 }
+	; Expose sentinel preservation on failed publication.
+	&if icmp eq i64 %mode, 6 {
+		~f/db/write = @deny.write
+		~f/active/latestSize = 1
+		~f/active/latest[0] = 77
+	}
+	; Keep an existing proof visible during the newly injected failures.
+	&if and i1 &(icmp uge i64 %mode, 7), &(icmp ule i64 %mode, 10) {
+		~f/active/latestSize = 1
+		~f/active/latest[0] = 77
+	}
+	%at = add i64 ~f/first, &(add i64 1200, &(mul i64 %mode, 100))
+	%ok = @vote.tick(~f, ~chain, 4, ~s, %at)
+	; Every operation must release its own scratch and preserve an existing guard.
+	&if icmp ne i1 ~f/deciding, &(icmp eq i64 %mode, 3) { &ret -2 }
+	; Check retained work on every exit that cannot advance.
+	&if and i1 &(icmp ne i64 %mode, 0), &(icmp ne i64 %mode, 12) {
+		; Reject a change in the retained phase field.
+		&if icmp ne i8 ~f/phase, %oldPhase { &ret -4 }
+		; Reject a change in the retained current field.
+		&if icmp ne i64 ~f/retained/current, %prior/current { &ret -5 }
+		; Reject a change in the retained previous field.
+		&if icmp ne i64 ~f/retained/previous, %prior/previous { &ret -6 }
+		; Reject a change in the retained dirty field.
+		&if icmp ne i64 ~f/retained/dirty, %prior/dirty { &ret -7 }
+		; Reject a change in the retained uncertain field.
+		&if icmp ne i1 ~f/retained/uncertain, %prior/uncertain { &ret -8 }
+		; Reject a change in the retained scanning field.
+		&if icmp ne i1 ~f/retained/scanning, %prior/scanning { &ret -9 }
+		; Reject a change in the retained pass ceiling field.
+		&if icmp ne i64 ~f/retained/pass/ceiling, %prior/pass/ceiling { &ret -10 }
+		; Reject a change in the retained pass after field.
+		&if icmp ne i64 ~f/retained/pass/after, %prior/pass/after { &ret -11 }
+		; Reject a change in the retained pass set field.
+		&if icmp ne i64 ~f/retained/pass/set, %prior/pass/set { &ret -12 }
+		%expectedSet = select i1 &(icmp eq i64 %mode, 5), i64 7, i64 %prior/set
+		; Reject a change in the retained set field.
+		&if icmp ne i64 ~f/retained/set, %expectedSet { &ret -13 }
+	}
+	; The artificial shortage lasts for a single call.
+	~f/journal/alternate/len = %savedLen
+	%a = ~f/active/latestSize
+	%b = ~f/delivery/retiring/previous/latestSize
+	; Bound the output before handing it to the independent controller.
+	&if or i1 &(icmp ugt i64 %a, 4096), &(icmp ugt i64 %b, 4096) { &ret -3 }
+	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(~f/active/latest[0]), i64 %a, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(%out[4096]), ptr &addr(~f/delivery/retiring/previous/latest[0]), i64 %b, i1 false)
+	; Compare declared lengths as well as payloads including trailing zeros.
+	~lens: [2 x i64]
+	~lens[0] = %a
+	~lens[1] = %b
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(%out[8192]), ptr &addr(~lens[0]), i64 16, i1 false)
+	; Report the native failure after capturing both packet slots.
+	&if !%ok { &ret -1 }
+	&ret zext i8 ~f/phase to i64
+}
+
+; The transient case also retains a second manifest. Allow a second bounded pass for EOF.
+define i1 @rx_recover(&ref %Structural ~old, &ref %Live ~f) {
+	&try @rx_restore(~old, ~f)
+	&try @vote.recheck(~f)
+	; An unfinished scan must continue on another service turn.
+	&if ~f/retained/scanning { &try @vote.recheck(~f) }
+	&ret @vote.ready(~f)
+}
