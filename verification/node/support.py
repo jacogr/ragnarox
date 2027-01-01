@@ -64,6 +64,7 @@ def changed(image, path, window, election):
         jump(v, 2, 1)
         # Both signed phases close the original set at the change block.
         for i in (0, 1, 3, 4, 5):
+            # Pair this signer's prevote and precommit on the change block.
             for phase in (1, 2):
                 v.send(signed(i, phase, 3))
         v.delayed(2)
