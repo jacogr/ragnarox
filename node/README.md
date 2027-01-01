@@ -236,6 +236,33 @@ publishes only after completion. A missing response leaves a pending
 reservation. The owner can retransmit a completed active vote from
 the journal after verifying its reservation again.
 
+Genesis and every accepted fork consume history space. When either the
+chain slice or the 65 retained records fill, the owner skips local
+production before either VRF call and before reserving a proposal.
+Remote import refuses new blocks. A full archive can still reopen.
+With space available, a completed reservation permits revalidation
+without another seal and a pending one remains closed.
+
+Run the offline author probe after preparing the public Tiny build.
+It counts Thin calls, checks the last free entry and compares every
+SQLite row after refusal, allocation failure and cold recovery.
+
+```sh
+for level in 0 3; do
+  tools/native-xllc build verification/node/authoring.xlls -O$level -Dnode_public_tiny -Dnode_epoch_grid -Dnode_continuous -Dnode_continuous_long -Dnode_release_window -Dnode_author_probe --emit=obj -o build/boundary.o
+  bash network/transport/build.sh boundary public-tiny
+  python3 -B verification/node/authoring.py build/boundary-probe
+done
+```
+
+The default control uses a short chain slice and a fresh public genesis.
+For the full fork regression, append
+`--forks build/live664/ce241/baselinerun3 build/live664/ce241/candidaterun0`
+to the Python command when those stopped fixtures are available. It
+imports 50 signed blocks at slots 11–60 and 13 additional signed forks.
+Owner 2 can use the last entry at slot 61. On a separate copy an older
+fourteenth fork takes that entry before the same author wakes.
+
 The default fixture has empty extrinsics. A separate pending-only
 profile appends `RXP1` and two LE16-length-prefixed extrinsic bodies
 for slots 2 and 3. It stops proposing after slot 3. The independent

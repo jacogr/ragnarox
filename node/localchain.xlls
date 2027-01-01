@@ -242,11 +242,19 @@ define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %secon
 	&ret @branch.heads(~b)
 }
 
+; Every accepted fork consumes both a chain entry and a retained record.
+define private i1 @branch.room(&const %Chain ~chain) {
+	; The fixed record and audit buffers include space for 64 non-genesis entries.
+	&if icmp uge i64 ~chain/count, 65 { &ret false }
+	; A smaller caller-owned chain can run out before the record buffers.
+	&ret icmp ult i64 ~chain/count, ~chain/entries/len
+}
+
 ; Commit canonical rows before publishing the new in-memory entry.
 define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain,
 		&const %StoredBlock ~block, i64 %seconds) {
 	%i = add i64 ~chain/count, 0
-	&try icmp ult i64 %i, 65
+	&try @branch.room(~chain)
 	&try @branch.audit(~b, ~block, &(sub i64 %i, 1))
 	; Reconcile local signatures before import or replay, independently of authorship.
 	&if and i1 ~b/columns/enabled, &(icmp eq i32 ~block/slot/value, 3) {
@@ -347,6 +355,8 @@ define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 	&if and i1 &(icmp ne i64 ~b/production/guarantee/len, 0), &(icmp ugt i32 %slot, 3) { &ret true }
 	; A completed or skipped slot never triggers a second signing attempt.
 	&if icmp ule i32 %slot, ~b/last { &ret true }
+	; Keep serving a full history without reserving or signing another proposal.
+	&if !@branch.room(~chain) { &ret true }
 	; An author must collect verified assurances before assembling slot three.
 	&if and i1 ~b/columns/enabled, &(icmp eq i32 %slot, 3) {
 		; Wait for quorum only while the slot remains open.
@@ -366,13 +376,13 @@ define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 
 ; Always use the current local ceiling to validate a remote candidate.
 define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i64 %index, i64 %seconds) {
+	; Refuse a new entry before reading a parent or touching the archive.
+	&if !@branch.room(~chain) { &ret false }
 	~parent = &try @branch.parent(~b, ~chain, %index)
 	~arena: %Arena = zeroinitializer
 	&defer @arena.destroy(~arena)
 	~phase: i64 = 0
 	%slot = trunc i64 &(udiv i64 %seconds, 6) to i32
-	; Refuse unsupported epochs and over-capacity imports without touching storage.
-	&if icmp uge i64 ~chain/count, 65 { &ret false }
 	; A bad candidate ends this walk. Local failures after admission stop the owner.
 	&if ~block = @node.validate(~parent, %wire, %slot, ~b/production/validation, ~arena, ~phase) {
 		; Enforce the same bound on remote import and replay.
