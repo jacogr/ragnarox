@@ -34,6 +34,7 @@ def publish(base, children):
 
 def run(base, commands, epoch, restart):
     """Leave author selection, votes and network delivery entirely to the nodes."""
+    # The stack owns each started child even if a later launch or readiness check fails.
     try:
         with ExitStack() as stack:
             children = [stack.enter_context(owner(command)) for command in commands]
@@ -48,6 +49,7 @@ def run(base, commands, epoch, restart):
             else:
                 require(time.time() < epoch + 72, "late startup")
                 until(epoch + 186, children)
+    # Clear all published PIDs after stack cleanup on every exit path.
     finally:
         publish(base, [None] * 6)
 
@@ -55,6 +57,7 @@ def run(base, commands, epoch, restart):
 def launch(binary, base):
     """Retain stopped archives and separate callback traces around a cold restart."""
     commands, epoch = prepare_live(binary, base)
+    # Keep both process sessions under one observer lifetime.
     try:
         run(base, commands, epoch, False)
         # Snapshot only after all six writers have closed.
@@ -62,6 +65,7 @@ def launch(binary, base):
             (base / f"{index}.err").rename(base / f"{index}.first")
             shutil.copytree(base / str(index), base / f"{index}.closed")
         run(base, commands, epoch, True)
+    # End observation even on launch or copy failure. This marker never certifies success.
     finally:
         (base / "finished").touch()
 
@@ -141,6 +145,7 @@ def verify(base, level):
     result = agreement(nodes)
     require(result["unique_votes"] == 180, "incomplete vote coverage")
     print(level, result["slot"], result["finalized"], result["root"], result["unique_votes"])
+    print("missing retained copies by receiver", result["missing"])
 
 
 def main():
