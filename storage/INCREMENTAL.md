@@ -738,3 +738,66 @@ python3 -B verification/storage/generation_copy.py --level 0 \
 python3 -B verification/storage/generation_copy.py --level 3 \
   --tiny build/incremental-tiny --full build/incremental-full
 ```
+
+### Offline selection and rollback
+
+The [selector probe](../verification/storage/handoff.xlls) changes only a
+disposable preference record outside the two stopped five-row stores.
+Both complete generations, four owner acknowledgments and the verified
+copy mapping remain intact. This is a simulation of writer admission.
+It grants no actual write permit, starts no node and performs no signing,
+live switch or retirement.
+
+The [parent harness](../verification/storage/handoff.py) holds an
+independent acknowledged selection, at most one registered transition and
+a flag for uncertain release. Workers consult that parent over pipes after
+taking the coordinator gate. A visible selector alone cannot authorize
+admission. The witness survives worker exits only. Loss or rollback of the
+parent itself needs a separately durable authority outside this experiment.
+
+Each operation holds one stable exclusive coordinator gate for its whole
+lifetime. No earlier simulated writer can overlap a transition. The host
+pins the original gate and log identities and assumes a closed group with
+stable private paths. Both store gates and both exclusive log locks are
+acquired in instance order. With both drains held, recheck file identities,
+contents, exact tips, receipts, manifests, the full mapping, both policy
+snapshots and every fork. Outstanding readers, unknown holds, mismatched
+evidence and unavailable authority prevent the operation.
+
+The 109-byte RXS1 record holds the four-byte magic, a little-endian u64
+epoch, one side byte, a 32-byte evidence digest, the previous selector's
+32-byte digest and a 32-byte checksum. The evidence covers a fresh
+experiment identity, the mapping with both receipt pairs, accepted rows
+and both complete archive plans. Rollback advances the epoch again and
+selects the earlier identity. Replaying a request for the original A
+after A → B → A fails because the exact predecessor has changed. Overflow,
+a different commitment or a changed source requires refusal.
+
+| Parent state | Disk selector | Action after fresh verification |
+| --- | --- | --- |
+| Acknowledged, no pending change | Exact floor | Simulate admission for that floor or register one successor |
+| Registered intent | Exact predecessor | Retry only the registered publication |
+| Registered intent | Exact successor | Repeat barriers, recheck bytes and advance the witness |
+| Advanced, release uncertain | Exact successor | Block admission until the exact retry closes successfully |
+| Other combinations | Any | Refuse and retain both generations |
+
+Publication uses a synced temporary file, close, rename and directory
+barrier. Reopen, repeat barriers and compare the entire selection before
+the parent advances its floor. Confirmation follows successful handle
+release. A lost reply can be confirmed without publishing twice.
+
+The driver tests ten boundaries in each direction. Nine terminate workers
+around intent registration, staging, rename, barriers, verification,
+witness advance and response loss. One models an uncertain close report
+after the real handles close. It also checks two competing admissions,
+a transition racing an admission, borrowed views, duplicated descriptors,
+changed evidence, a stale selector and delayed retries. Every worker
+outcome includes an unchanged-tree check for both stores. This is a
+process-visible test on a local filesystem. It does not simulate power
+loss or establish distributed fencing.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/handoff.py --level 0
+python3 -B verification/storage/handoff.py --level 3
+```

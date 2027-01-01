@@ -1,0 +1,60 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. The disposable selector is outside both immutable stores.
+&include "generation_copy.xlls"
+&include "reader_drain.xlls"
+&import <lib:slice> { @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:catalog> { @catalog.payload }
+&import <rx-storage:fileio> { @file.sync }
+
+; Reuse the held admission descriptor to revalidate both stores after drain.
+define ptr(%Run) @rx_drained(ptr(%Guard) %guard) {
+	; Never expose an expired handle.
+	&if !%guard[0]/held { &ret null }
+	; A shared reader no longer owns its original gate.
+	&if !%guard[0]/drain { &ret null }
+	&ret &addr(%guard[0]/run)
+}
+
+; RXS1 binds epoch, side, frozen evidence, predecessor and checksum.
+define i1 @rx_successor(ptr(&const i8) %old, ptr(&const i8) %new, ptr(&const i8) %evidence) {
+	%prior = @slice.from<&const i8>(%old, 109)
+	%next = @slice.from<&const i8>(%new, 109)
+	%a = &try(success) @catalog.payload(%prior)
+	%b = &try(success) @catalog.payload(%next)
+	%first = &try(success) @slice.sub(%a, 0, 4)
+	%second = &try(success) @slice.sub(%b, 0, 4)
+	&try @str.equal(%first, &s"RXS1")
+	&try @str.equal(%second, &s"RXS1")
+	%epoch = @load.le64(&addr(%old[4]))
+	&try icmp ne i64 %epoch, -1
+	&try icmp eq i64 &(@load.le64(&addr(%new[4]))), &(add i64 %epoch, 1)
+	&try icmp ule i8 %old[12], 1
+	&try icmp eq i8 %new[12], &(xor i8 %old[12], 1)
+	%commitment = @slice.from<&const i8>(%evidence, 32)
+	&try @str.equal(&(@slice.from<&const i8>(&addr(%old[13]), 32)), %commitment)
+	&try @str.equal(&(@slice.from<&const i8>(&addr(%new[13]), 32)), %commitment)
+	~digest: %Identity
+	@blake2b.256(%prior, ~digest)
+	&ret @str.equal(&(@slice.from<&const i8>(&addr(%new[45]), 32)),
+		&(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+}
+
+; Publish only after independent intent registration under the coordinator.
+define i1 @rx_select(i32 %dir, ptr(%Guard) %a, ptr(%Guard) %b, ptr(&const i8) %new, i32 %stop) {
+	&try icmp ne ptr %a, %b
+	&try icmp ne ptr &(@rx_drained(%a)), null
+	&try icmp ne ptr &(@rx_drained(%b)), null
+	&ret @pair.replace(%dir, &z"selection", &(@slice.from<&const i8>(%new, 109)), %stop)
+}
+
+; Repeat publication barriers when retrying an uncertain visible rename.
+define i1 @rx_selection_sync(i32 %fd, i32 %dir) {
+	&try @file.sync(%fd)
+	&ret @file.sync(%dir)
+}
