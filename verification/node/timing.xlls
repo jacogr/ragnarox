@@ -10,8 +10,8 @@
 ; Keep the native voter and the signed history alive in separate host buffers.
 define i64 @rx_clock_size() { &ret &sizeof(%Live) }
 
-; Use the same signed branch for a same-set jump and an electorate replacement.
-define i1 @rx_prepare(&ref %Structural ~old, &ref %Live ~f, %Bytes %wire, i64 %head) {
+; Recover the original signing identity and its latest durable phase.
+define private i1 @rx_restore(&ref %Structural ~old, &ref %Live ~f) {
 	~f/chain = ~old/chain
 	~f/db = ~old/db
 	~f/snapshot/audits = ~old/snapshot/audits
@@ -24,7 +24,12 @@ define i1 @rx_prepare(&ref %Structural ~old, &ref %Live ~f, %Bytes %wire, i64 %h
 	}
 	@live.buffers(~f)
 	~f/position = 2
-	&try @vote.restore(~f, ~old/chain)
+	&ret @vote.restore(~f, ~old/chain)
+}
+
+; Use the same signed branch for a same-set jump and an electorate replacement.
+define i1 @rx_prepare(&ref %Structural ~old, &ref %Live ~f, %Bytes %wire, i64 %head) {
+	&try @rx_restore(~old, ~f)
 	&try @vote.jump(~f, ~old/chain, %wire)
 	&try @vote.recheck(~f)
 	&try @vote.ready(~f)
@@ -62,4 +67,47 @@ define i64 @rx_timing(&ref %Structural ~old, &ref %Live ~f, ptr(&const i8) %data
 	; Any other error is a test failure.
 	&if !%ok { &ret -2 }
 	&ret 0
+}
+
+; Restore through the real journal, including retained future manifests.
+define i1 @rx_support_open(&ref %Structural ~old, &ref %Live ~f) {
+	&try @rx_restore(~old, ~f)
+	&try @vote.recheck(~f)
+	&ret @vote.ready(~f)
+}
+
+; Return 1 at the stopped signer, 2 after full replay, 3 on early refusal.
+define i64 @rx_support_tick(&ref %Live ~f, i64 %elapsed, i1 %pending) {
+	~s: %EvidenceSession = zeroinitializer
+	~chain = ~f/chain
+	~f/retained/uncertain = %pending
+	%now = add i64 ~f/first, %elapsed
+	%ok = @vote.tick(~f, ~chain, 4, ~s, %now)
+	~f/retained/uncertain = false
+	; An acquisition reaches the deliberately stopped callback.
+	&if ~f/local/gate/waiting { &ret 1 }
+	; A malformed store must still report the usual failure.
+	&if !%ok { &ret -1 }
+	; Pending work inhibits the whole signing path.
+	&if %pending { &ret select i1 &(icmp ne i64 ~f/stamp, %now), i64 4, i64 -2 }
+	; A nondue tick cannot establish a negative result.
+	&if icmp ne i64 ~f/stamp, %now { &ret -3 }
+	&ret select i1 ~f/snapshot/replayed, i64 2, i64 3
+}
+
+; Restrict scratch for one call, then restore it before the next retry.
+define i64 @rx_support_fault(&ref %Live ~f, i64 %elapsed, i1 %ballot) {
+	%bytes = ~f/journal/session/ballots/bytes
+	%row = ~f/sign/store/row
+	; An incomplete manifest read must still fail the original refresh.
+	&if %ballot {
+		~f/journal/session/ballots/bytes/len = 0
+	; A failed local reservation read must fall through to full replay.
+	} &else {
+		~f/sign/store/row/len = 0
+	}
+	%result = @rx_support_tick(~f, %elapsed, false)
+	~f/journal/session/ballots/bytes = %bytes
+	~f/sign/store/row = %row
+	&ret %result
 }

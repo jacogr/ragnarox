@@ -14,7 +14,7 @@ from retained import HERE, ROOT, Voter, bind, build_library, packet, require
 from live import KEYS
 
 
-def build(out, level):
+def build(out, level, *, window=None):
     """Use the native voter with a fixed clock, disconnected transport and stopped signer."""
     source = (ROOT / "node/voter.xlls").read_text()
     # Redirect only the external effects of this isolated voting turn.
@@ -26,7 +26,14 @@ def build(out, level):
     # The independent structural fixture has its own live coordinator namespace.
     history = (ROOT / "verification/finality/live.xlls").read_text()
     (out / "structural.xlls").write_text(history.replace("%Live", "%Structural").replace("@live.", "@structural."))
-    image = build_library(out, HERE / "timing.xlls", ["-I", f"rx-clock={out}"],
+    flags = ["-I", f"rx-clock={out}"]
+    # The support comparison keeps the same isolated signer and six identities.
+    if window is not None:
+        flags.append("-Dnode_continuous")
+        # Only the extended owner tests the negative precommit shortcut.
+        if window:
+            flags.append("-Dnode_release_window")
+    image = build_library(out, HERE / "timing.xlls", flags,
                           level=level, libraries=(ROOT / "build/storage/sqlite3.o",))
     bind(image)
     ptr, size = c.c_void_p, c.c_uint64

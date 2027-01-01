@@ -738,3 +738,42 @@ A negative result followed by a connection change leaves three items
 to offer again, including one earlier success on the old connection.
 The primary attempts remain independent. These are deterministic
 scheduler counts. The stopped stores cannot measure actual send counts.
+
+### Checking insufficient precommit support
+
+Run `python3 -B verification/node/support.py` to compare ordinary replay
+with the release-window voter at O0 and O3. The extended path only
+defers an unsupported precommit after four communication bounds.
+Each eligible tick reads the current heads, authenticated authority,
+round and evidence again. It requires a unique completed local prevote
+matching the stored response and no current prevote GHOST.
+
+A voter adds at most one unit to any target. Counting both ranks of
+an equivocation and all unresolved targets overestimates support.
+Even importing every unresolved target cannot turn fewer than five
+authenticated wires into five supporting voters. New ballots can, so
+the owner never caches a refusal. A possible quorum, uncertain read
+or incomplete local binding goes through full replay. The ordinary
+refresh still propagates errors. This check grants no signing rights
+and leaves delivery, pending work, capacity checks and the signer
+gate on their existing paths.
+
+The repeated signed panel at
+`72f517dc50303f1b7aed6be1cedd4988a59e9853` included both the
+previous-round restore order and the support check. O3 finalized 61
+with 50 descendants after 11, 612 distinct votes and 74 admissions
+per owner. O0 reached best 61 on all six owners but finalized 48
+with 35 descendants. Slots 43 and 46 were siblings outside the
+finalized path. Admissions were 45, 48, 48, 47, 48 and 48.
+Neither the required descendant count nor the release threshold was
+met at O0. All six stores at each level reopened unchanged without
+signing. These results do not isolate the effect of either change.
+
+In the stopped O0 records, owner 0 lacked block 49 and the five
+round 23 prevotes targeting it. Owner 3 lacked block 51 and one
+round 24 prevote. All stores contained four round 24 precommits
+for 50. No selected donor path at shutdown contained 49 or 51.
+On separate copies, importing the signed block 51 and admitting the
+original prevote made owner 3 eligible to precommit 50. This offline
+check stopped before signing. The records cannot establish when a
+particular sibling or vote was requested during the run.
