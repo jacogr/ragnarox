@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Just-in-time external signing requests for the local GRANDPA voter.
@@ -128,23 +128,35 @@ define i1 @signing.record(&const %Chain ~chain, &const %Store ~s, %VotingSnapsho
 	&ret true
 }
 
-; Verify a stored completed step against an exact accepted target after
-; restart. Historical evidence alone never grants signing authority.
-define i1 @signing.completed(&const %Chain ~chain, &const %Store ~s, %ProofContext %context, i64 %round,
+; Reconstruct the historical intent and authenticate the exact stored reply.
+; The returned signature borrows the caller's store row until the next read.
+define ?%Bytes @signing.response(&const %Chain ~chain, &const %Store ~s, %ProofContext %context, i64 %round,
 		i64 %voter, i8 %phase, i64 %target, &ref %SigningSpace ~space) {
-	&try @proof.allowed(~chain, %context, %target)
+	; Historical evidence must belong to this set's authorized branch.
+	&if !@proof.allowed(~chain, %context, %target) { &ret(none) }
 	~item: %SignedVote = zeroinitializer
 	~item/voter = %voter
 	~item/vote/phase = %phase
 	~item/vote/round = %round
-	~item/vote/target = &try(success) @chain.target(~chain, %target)
+	~item/vote/target = &try @chain.target(~chain, %target)
 	~intent: %VoteIntent
 	~message: %Bytes
-	&try @signing.intent(~chain, %context, ~item, ~space, ~intent, ~message)
-	%stored = &try(success) @storage.vote.read(~chain/config, ~s, zeroinitializer, ~intent, ~space/store)
-	&try icmp eq i8 %stored/status, &ReservationStatus::Complete
+	; Derive both digests before touching the local reservation.
+	&if !@signing.intent(~chain, %context, ~item, ~space, ~intent, ~message) { &ret(none) }
+	%stored = &try @storage.vote.read(~chain/config, ~s, zeroinitializer, ~intent, ~space/store)
+	; Absent, pending and refused intents have no usable signature.
+	&if icmp ne i8 %stored/status, &ReservationStatus::Complete { &ret(none) }
 	~item/signature = %stored/signed
-	&ret @finality.verify(~chain/config, %context/set, ~item, ~space/message)
+	; An intact row checksum cannot replace signature verification.
+	&if !@finality.verify(~chain/config, %context/set, ~item, ~space/message) { &ret(none) }
+	&ret ~item/signature
+}
+
+; Completion is a historical check only and never grants signing authority.
+define i1 @signing.completed(&const %Chain ~chain, &const %Store ~s, %ProofContext %context, i64 %round,
+		i64 %voter, i8 %phase, i64 %target, &ref %SigningSpace ~space) {
+	&try(success) @signing.response(~chain, ~s, %context, %round, %voter, %phase, %target, ~space)
+	&ret true
 }
 
 ; Take a single publication decision after the coordinator has drained
