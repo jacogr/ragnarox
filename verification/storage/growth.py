@@ -97,7 +97,7 @@ def manifest_versions(refs, targets):
     return versions
 
 
-def read_pass(source, refs, path, run):
+def read_pass(source, refs, path, run, observer=None):
     """Use one reset policy, target sequence and independent oracle for every reader."""
     versions = path.versions
     # Keep the first target fixed across growth points. Shuffle all remaining versions.
@@ -109,13 +109,21 @@ def read_pass(source, refs, path, run):
     samples, cpu, peak = [], 0, 0
     # No reader may consult a cached path or a preloaded oracle map.
     for i in [first, *order]:
+        # Optional tracing must leave the original lookup interval intact.
+        if observer is not None:
+            observer.start()
         start, tick = perf_counter_ns(), process_time_ns()
         path.recover(run, i)
         path.materialize()
         cpu += process_time_ns() - tick
         samples.append(perf_counter_ns() - start)
         peak = max(peak, path.used.value)
-        path.verify(capture(source, i, refs[i]))
+        # Collect the trace after stopping the clock, then run the same oracle.
+        if observer is not None:
+            observer.finish(source, refs, path, i, samples[-1])
+        # Ordinary growth workers need no instrumentation.
+        else:
+            path.verify(capture(source, i, refs[i]))
     path_buffers = sum(c.sizeof(x) for x in (path.path, path.cells, path.storage, path.edits, path.rows,
                                              path.wire, path.used))
     return dict(lookup_ns=samples[0], first_hash=versions[first].target[:32].hex(), read_ns=sum(samples), read_cpu_ns=cpu,

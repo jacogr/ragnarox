@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Matched signed-block and posterior payload transactions on two real stores."""
@@ -31,6 +31,11 @@ def library(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Compile both adapters into one bridge using the pinned SQLite object."""
     lib = verify.build_library(out, source, [], level=level,
                                libraries=(BUILD / "storage/sqlite3.o",))
+    return bind_library(lib)
+
+
+def bind_library(lib):
+    """Bind the same native ABI for fresh builds and reused verification images."""
     size, ptr, flag = c.c_uint64, c.c_void_p, c.c_bool
     lib.rx_run_size.restype = lib.rx_row_size.restype = size
     lib.rx_open.argtypes = [ptr, flag, flag, c.c_int, ptr, size, ptr, ptr, size, ptr, size]

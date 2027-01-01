@@ -453,3 +453,8 @@ It still requires metadata scans and additional retained space. Missing
 and lost cases paid full replay costs. The remaining pass took several
 seconds on every route, so the first-read improvement alone does not
 establish faster sustained reads or justify changing the deployed store.
+
+The [verified read profile](../verification/storage/READ_PROFILE.md)
+separates the remaining pass into native read, verification, reconstruction
+and materialization costs. It also reports the separate oracle cost and
+compares traced readers with unmodified controls.
