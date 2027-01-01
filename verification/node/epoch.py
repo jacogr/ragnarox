@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Sign and replay a Tiny epoch boundary with different staging and pending keys."""
@@ -43,8 +43,8 @@ def fixture(path):
     return header, state, members, record + digest(record)
 
 
-def exercise(path, level):
-    """Cross from the final slot of epoch zero to the first slot of epoch one."""
+def sequence(path, level, slots=(11, 12, 24, 25)):
+    """Sign the sparse Tiny boundary sequence with the scheduled public keys."""
     srs = path / "stf/safrole/zcash-srs-2-11-uncompressed.bin"
     srs.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / "vendor/ark-vrf/data/srs/bls12-381-srs-2-11-uncompressed-zcash.bin", srs)
@@ -53,25 +53,47 @@ def exercise(path, level):
     require(engine.start(header, state) == header[32:64], "wrong initial root")
     (path / "author").mkdir()
     signer = linked(path / "author", path, level, 6)
-    fields = [record]
-    # The genesis fallback schedule assigns slot eleven to identity zero.
-    for slot in (11, 12):
+    frames = {0: (header, header, engine.root, state)}
+    # Resolve each author from the preceding state, including reordered positions.
+    for slot in slots:
         history = engine.state[key(6)][:64]
-        author = 0 if slot == 11 else draw(history[32:], 0, 6)
+        contest = engine.state[key(4)]
+        # At a boundary the new schedule starts with the prior pending roster.
+        if slot % 12 == 0:
+            start = 1 + 336 * draw(history[32:], 0, 6)
+        # Within the epoch C(4) contains the actual fallback keys after the ring.
+        else:
+            schedule = 1 + 6 * 336 + 144
+            require(contest[schedule] == 1, "expected a fallback schedule")
+            start = schedule + 1 + 32 * (slot % 12)
+        author = [m[:32] for m in members].index(contest[start:start + 32])
         wire = propose(signer, engine, 6, slot, members[author][:32], author)
         expected = bytes(2)
         # GP header.tex commits both entropy values and ordered public key pairs.
-        if slot == 12:
+        if slot % 12 == 0:
             pairs = b"".join(members[i][:64] for i in (1, 0, 2, 3, 4, 5))
             expected = bytes([1]) + history + bytes([6]) + pairs + bytes(1)
         require(wire[100:100 + len(expected)] == expected, "epoch marker mismatch")
         after, root = engine.step(wire, slot)
         require(root == commitment(list(after.items())), "posterior root mismatch")
-        require(after[key(9)] == after[key(8)] == state[key(8)], "active keys changed")
+        require(after[key(9)] == state[key(8)], "unexpected previous roster")
+        require(after[key(8)] == state[key(8 if slot < 24 else 7)], "wrong active roster")
         pending = state[key(8 if slot == 11 else 7)]
         require(after[key(4)].startswith(pending), "wrong pending roster")
-        fields.extend((wire, root))
+        frames[slot] = (wire, engine.headers[0], root, after)
         print(level, slot, root.hex())
+    return record, members, frames
+
+
+def exercise(path, level):
+    """Keep the original first-boundary policy checks independent of later slots."""
+    record, members, frames = sequence(path, level, (11, 12))
+    state, after = frames[0][3], frames[12][3]
+    fields = [record]
+    # The verifier accepts each signed wire and its independently checked root.
+    for slot in (11, 12):
+        wire, _, root, _ = frames[slot]
+        fields.extend((wire, root))
     fields.extend((b"RXN1" + bytes(1) + anchor(), b"RXN1" + bytes(1) + record))
     (path / "node").mkdir()
     image = verify.build_library(path / "node", Path(__file__).with_suffix(".xlls"), [],

@@ -1,0 +1,148 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Separate test executable. No authoring, signing or external state injection.
+&import <unistd.h> { @read, @write }
+&import <string.h> { @strlen }
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:writer> { @writer.from }
+&import <rx-types:keys> { @validator.key.write }
+&import <lib:str> { @str.equal }
+&import <lib:reader> { %Reader, @reader.from, @reader.le32, @reader.take, @reader.empty }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:sqlite> { @sqlite.open, @sqlite.reopen, @sqlite.close }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.start }
+&import <rx-node:archive> { @node.initialize, @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-node:heads> { @node.finalized }
+&import <rx-node:localchain> { %Branch, @branch.start, @branch.restore, @branch.receive, @branch.heads }
+&import <rx-node:voter> { @vote.jump }
+&import <rx-node:public> { @public.setup }
+
+; Length-prefix complete wires so each signed transition sees exactly its input.
+define private ?%Bytes @frame(&ref %Reader ~r) {
+	%n = &try @reader.le32(~r)
+	&ret &try @reader.take(~r, &(zext i32 %n to i64))
+}
+
+; Replay the actual signed prefix and apply the outgoing round-two proof.
+define private i1 @prefix(&ref %Branch ~b, &ref %Chain ~chain, &ref %Reader ~r) {
+	; Genesis is already present. The three signed blocks end at slot 24.
+	&while icmp ult i64 ~chain/count, 4 {
+		%wire = &try(success) @frame(~r)
+		%parent = sub i64 ~chain/count, 1
+		%ok = &try(success) @branch.receive(~b, ~chain, %wire, %parent, 156)
+		&try %ok
+	}
+	%proof = &try(success) @frame(~r)
+	&try @reader.empty(~r)
+	&try @vote.jump(~b/live, ~chain, %proof)
+	&try @branch.heads(~b)
+	&ret @node.finalized(~chain, ~b/best, ~b/live/chain/finalized, ~b/heads)
+}
+
+; Verify the retained duties after every later parent read and arena teardown.
+define private i1 @inspect(&ref %Branch ~b, &const %Chain ~chain) {
+	&try icmp eq i64 ~chain/finalized, 3
+	&try icmp eq i32 ~chain/entries/data[3]/slot, 24
+	&try icmp eq i64 ~b/live/snapshot/context/set/id, 1
+	&try icmp eq i64 ~b/live/snapshot/state/round, 1
+	&try icmp eq i64 ~b/best, &(sub i64 ~chain/count, 1)
+	%own = ~b/validators[&(zext i8 ~b/position to i64)]/ed/bytes
+	~data: [2016 x i8]
+	~i: i64 = 0
+	; Report the retained prior roster in scheduling order for independent comparison.
+	&while icmp ult i64 ~i, ~b/best {
+		%view = ~b/observations[~i]/view/block/validators
+		%local = ~b/observations[~i]/local/validator
+		&try icmp eq i64 %view/len, 6
+		&try icmp ult i64 %local, 6
+		&try @str.equal(%own, %view/data[%local]/ed/bytes)
+		~j: i64 = 0
+		~w = @writer.from(@slice.from(&addr(~data[0]), 2016))
+		; Re-encode every field while the parent scratch holds a different state.
+		&while icmp ult i64 ~j, 6 {
+			&try @validator.key.write(~w, %view/data[~j])
+			~j = add i64 ~j, 1
+		}
+		&try icmp eq i64 ~w/pos, 2016
+		&try icmp eq i64 &(@write(1, &addr(~data[0]), 2016)), 2016
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 &(@write(1, ~b/heads/best/root/data, 32)), 32
+}
+
+; Each invocation owns its branch until every borrowed descriptor is released.
+define private i1 @exercise(&const %Store ~db, &const %Start ~start, i1 %init, &ref %Reader ~r) {
+	; Bind a new archive to its immutable identity before any signed work.
+	&if %init { &try @node.initialize(~db, ~start) }
+	&try @node.recover.at(~db, ~start, true, 156)
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%b = @arena.alloc<%Branch>(~arena, 1)
+	&try icmp ne ptr %b, null
+	call void @llvm.memset.p0.i64(ptr %b, i8 0, i64 &sizeof(%Branch), i1 false)
+	~entries: [65 x %ChainEntry]
+	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
+		~start/block/target/root, @slice.from(&addr(~entries[0]), 65))
+	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
+	&try @branch.restore(%b[0], ~chain, 156)
+	; Reopen the finalized prefix before accepting its first child.
+	&if %init {
+		&try @prefix(%b[0], ~chain, ~r)
+	; Empty input performs recovery alone.
+	} &else &if !@reader.empty(~r) {
+		&try icmp eq i64 ~chain/count, 4
+		%child = &try(success) @frame(~r)
+		&try @reader.empty(~r)
+		%ok = &try(success) @branch.receive(%b[0], ~chain, %child, 3, 156)
+		&try %ok
+	}
+	&ret @inspect(%b[0], ~chain)
+}
+
+; Distinguish an explicit initialization from a strict reopen.
+define private ?%Store @database(%Bytes %path, i1 %init) {
+	; A missing archive during replay is a failed test.
+	&if %init { &ret &try @sqlite.open(%path) }
+	&ret &try @sqlite.reopen(%path)
+}
+
+; Accept at most a pinned configuration, three bounded blocks and one proof.
+define private i1 @run(%Bytes %path) {
+	&try @public.setup()
+	~data: [32768 x i8]
+	~n: i64 = 0
+	; EOF terminates the bounded request and short reads preserve all bytes.
+	&while icmp ult i64 ~n, 32768 {
+		%got = @read(0, &addr(~data[~n]), &(sub i64 32768, ~n))
+		&try icmp sge i64 %got, 0
+		; Only a clean EOF ends a complete input.
+		&if icmp eq i64 %got, 0 { &break }
+		~n = add i64 ~n, %got
+	}
+	&try icmp ult i64 ~n, 32768
+	~r = @reader.from(@slice.from<&const i8>(&addr(~data[0]), ~n))
+	%mode = &try(success) @reader.le32(~r)
+	&try icmp ule i32 %mode, 1
+	%init = icmp eq i32 %mode, 1
+	~rows: %GenesisRows
+	%config = &try(success) @frame(~r)
+	~start = &try(success) @node.config(%config, ~rows)
+	~db = &try(success) @database(%path, %init)
+	%result = @exercise(~db, ~start, %init, ~r)
+	&try @sqlite.close(~db)
+	&ret %result
+}
+
+; Keep this test entry point outside the node executable.
+define i32 @main(i32 %argc, ptr(ptr(&const i8)) %argv) {
+	; A single absolute database path is required.
+	&if icmp ne i32 %argc, 2 { &ret 2 }
+	%length = add i64 &(@strlen(%argv[1])), 1
+	%ok = @run(@slice.from<&const i8>(%argv[1], %length))
+	&ret select i1 %ok, i32 0, i32 1
+}

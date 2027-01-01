@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Build the Google QUICHE loopback adapter from the repository root.
 set -euo pipefail
@@ -7,7 +7,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 root="$PWD/build/network"
 target=librx_transport.so
 # The executable and verification library share the pinned Bazel package.
-if [[ ${1:-} == node || ${1:-} == sign ]]; then
+if [[ ${1:-} == node || ${1:-} == boundary || ${1:-} == sign ]]; then
     target=ragnarox
 fi
 git submodule update --init --checkout vendor/quiche
@@ -66,6 +66,10 @@ if [[ $target == ragnarox ]]; then
     if [[ $1 == sign ]]; then
         output=sign
         object=sign
+    # Never install the offline boundary probe as the normal node.
+    elif [[ $1 == boundary ]]; then
+        output=boundary-probe
+        object=boundary
     # Keep a public fixture object separate from the normal listener build.
     elif [[ ${2:-} == public-tiny ]]; then
         object=node-public-tiny
