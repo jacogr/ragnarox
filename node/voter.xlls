@@ -15,17 +15,17 @@
 &import <rx-storage:backend> { %Store }
 &import <rx-storage:heads> { %HeadsSpace, @storage.heads }
 &import <rx-storage:ballots> { %BallotHash, @storage.ballots }
-&import <rx-chain:history> { %Chain, @chain.find }
+&import <rx-chain:history> { %Chain, @chain.find, @chain.target }
 &import <rx-chain:selection> { %ChainRank }
 &import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.append }
 &import <rx-finality:session> { @session.open, @session.view }
 &import <rx-finality:coordinator> { %VotingInputs, @voting.snapshot, @voting.queue, @voting.drain }
-&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.completed, @signing.reserve, @signing.record, @signing.release }
+&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.response, @signing.completed, @signing.reserve, @signing.record, @signing.release }
 &import <rx-finality:admission> { @admission.vote, @admission.packet }
 &import <rx-finality:proof> { %ProofSpace, %FinalityProof, @proof.encode, @proof.catchup }
-&import <rx-finality:vote> { %SignedVote, @finality.encode, @finality.decode }
+&import <rx-finality:vote> { %SignedVote, @voter.threshold, @finality.encode, @finality.decode }
 &import <rx-finality:support> { %VoteWeight }
-&import <rx-finality:tally> { %VotePair }
+&import <rx-finality:tally> { %VotePair, @finality.same }
 &import <rx-finality:build> { @proof.build }
 &import <rx-finality:apply> { %FinalityInputs, %LocalSteps, %DecisionSpace, @decision.start, @decision.next, @decision.apply }
 &import <rx-finality:replay> { %ReplaySpace, @finality.replay }
@@ -171,6 +171,54 @@ define i1 @vote.admit(&ref %Live ~f, ptr(&const i8) %input, i64 %length) {
 	&ret @admission.vote(~f/chain, ~f/db, %heads, %session/context, %wire, ~f/journal/session/ballots)
 }
 
+; Only the extended owner may defer a provably unsupported precommit.
+&cfg(define = "node_release_window") {
+	; Called immediately after live.refresh, before the signing snapshot.
+	; Count every authenticated prevote wire, including unresolved targets
+	; and both ranks of an equivocation. Each voter contributes at most one
+	; unit on any branch, so this overestimate survives any target import.
+	define private i1 @vote.insufficient(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior) {
+		&try icmp eq i8 %phase, 2
+		&try icmp eq i8 ~f/phase, 2
+		&try @vote.ready(~f)
+		&try icmp eq i64 ~f/voter, %voter
+		&try icmp eq i64 ~f/prevote, %prior
+		&try ~f/snapshot/heads/eligible
+		%state = ~f/snapshot/state
+		&try icmp ne i64 %state/bound, 0
+		&try icmp uge i64 &(udiv i64 %state/elapsed, %state/bound), 4
+		&try icmp eq i64 %state/round, ~f/retained/current
+		&try !%state/previous/unsafe
+		&try !%state/current/unsafe
+		&try icmp eq i64 %state/current/ghost, -1
+		%context = ~f/snapshot/context
+		&try icmp eq i64 %context/set/id, ~f/retained/set
+		&try icmp ult i64 %voter, %context/set/keys/len
+		%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads,
+			%context/set, %state/round, ~f/journal/session/ballots)
+		&try icmp ult i64 %items/votes/len, &(@voter.threshold(%context/set/keys/len))
+		; Require the exact completed local prevote in the counted set.
+		~found: i1 = false
+		~i: i64 = 0
+		; Uncertain or conflicting local state takes the ordinary path.
+		&while icmp ult i64 ~i, %items/votes/len {
+			%item = %items/votes/data[~i]
+			; Other identities already contribute to the upper bound.
+			&if icmp eq i64 %item/voter, %voter {
+				&try !~found
+				&try icmp ult i64 %prior, ~f/chain/count
+				%target = &try(success) @chain.target(~f/chain, %prior)
+				&try @finality.same(%item/vote/target, %target)
+				%sig = &try(success) @signing.response(~f/chain, ~f/db, %context, %state/round, %voter, 1, %prior, ~f/sign)
+				&try @str.equal(%item/signature, %sig)
+				~found = true
+			}
+			~i = add i64 ~i, 1
+		}
+		&ret ~found
+	}
+}
+
 ; The independent signer checks the exact request against its own bytes.
 define i64 @vote.begin(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior, &ref %Bytes ~out) {
 	; Even a completable round needs a current reservation timestamp.
@@ -179,6 +227,14 @@ define i64 @vote.begin(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior, &ref %B
 	&if ~f/local/gate/waiting { &ret 0 }
 	; A setup problem is never a successful refusal.
 	&if !@live.refresh(~f) { &ret -1 }
+	; An inconclusive read or possible quorum always reaches full replay.
+	&cfg(define = "node_release_window") {
+		; This negative answer grants no signing or publication rights.
+		&if @vote.insufficient(~f, %voter, %phase, %prior) {
+			~f/snapshot/replayed = false
+			&ret 0
+		}
+	}
 	%input = @live.inputs(~f, %prior)
 	; Recalculate under the active signing identity.
 	&if %view = @voting.snapshot(~f/chain, ~f/db, %input, %voter, %phase, ~f/journal, ~f/sign) {
