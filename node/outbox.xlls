@@ -4,7 +4,15 @@
 &import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <rx-node:capacity> { %TinyBallot }
 
-%Sending = &struct { cursor: i64, ticket: i64, generation: i64, previous: i64, retry: i64, attempts: i64, proof: i1, sync: i1, size: i64, packet: [4096 x i8] }
+; Durable delivery ranges belong only to the extended signing experiment.
+&cfg(define = "node_release_window") {
+	&import <rx-node:backlog> { %Backlog, @backlog.advance }
+	%Lag = &alias %Backlog
+}
+; The original transport has no durable delivery range.
+&cfg(define != "node_release_window") { %Lag = &alias i8 }
+
+%Sending = &struct { cursor: i64, ticket: i64, generation: i64, previous: i64, retry: i64, attempts: i64, proof: i1, sync: i1, lag: %Lag, size: i64, packet: [4096 x i8] }
 
 ; A full start at slot one can release 48 ballots before the first change.
 &cfg(define = "node_continuous") {
@@ -37,7 +45,18 @@ define void @send.done(&ref %Sending ~q) {
 		~q/size = 0
 	; A ballot has a single ordered slot in the outgoing queue.
 	} &else {
-		~q/cursor = add i64 ~q/cursor, 1
+		; Retiring a demoted release cannot skip the resident successor.
+		&cfg(define = "node_release_window") {
+			; The range is always older than every resident ballot.
+			&if icmp ne i64 ~q/lag/first, 0 {
+				@backlog.advance(~q/lag)
+			; Ordinary releases retain their original cursor behavior.
+			} &else {
+				~q/cursor = add i64 ~q/cursor, 1
+			}
+		}
+		; Existing images only have resident ballots.
+		&cfg(define != "node_release_window") { ~q/cursor = add i64 ~q/cursor, 1 }
 	}
 	~q/ticket = 0
 	~q/attempts = 0
