@@ -42,10 +42,11 @@ This conservative check costs a full journal walk per decision.
 Use `@finality.replay` for every restart. It independently verifies each
 retained signature during decode and tally. After activation,
 `@finality.warm` walks the same journal and checks every authority prefix,
-proof, link and round. It may reuse a signature check only between the
-local ballot read and its immediate tally for a Tiny Commit or Next.
+proof, link and round. It may reuse a local signature check during the
+immediate tally for a Tiny Commit or Next. It may compare a freshly read
+Commit ballot with a verified ballot from the immediately newer Next.
 Catch-up, external inputs and the public `@finality.tally` keep independent
-verification. Reopening or visiting the same round again starts fresh.
+verification. Every invocation starts fresh.
 
 Direct calls to `@voting.snapshot`, `@decision.next`, `@decision.attempt`
 and `@vote.build` use the warm historical walk. This includes
@@ -57,7 +58,7 @@ verification. The two unsuccessful draft paths in `@vote.decide` also
 use the warm walk. Restore, repair and finalized segment reads keep
 `@finality.replay`.
 
-For a six-position Tiny electorate, `@tally.stored` owns a private arena
+For a six-position Tiny electorate, the stored tally owns a private arena
 for one read and both phases. Each successful decode copies its original
 RXGV1 bytes and all six ordered keys before another store callback.
 Only successful transaction completion publishes the complete copy to
@@ -74,14 +75,29 @@ chain and authority data immutable and provide disjoint buffers as above.
 Overlap between message scratch and ballot bytes disables reuse. This
 does not make destructive aliasing valid.
 
-The optional arena holds at most 24 records of 2 length bytes, 192 key
+The walk attempts a second, independent allocation once, at the first
+eligible warm Tiny Next. Before writing any header hash or returning to
+the store, it copies the verified wire and ordered keys into that arena.
+Only a successful Next can publish the complete copy. The next older
+link consumes it or discards it. Reuse requires a same-set Commit whose
+independently verified compact proof names the cursor round. Every local row
+is read and parsed again. Exact wire and ordered key equality can save
+only that row's signature verification. An equivocation that covers a
+third target cannot authorize it. A Commit never seeds a subsequent link.
+
+The walk checks that the backend returned a prefix at the requested
+address and that the scratch descriptors remain stable through finish.
+Overlapping hash, retained row, ballot descriptor, proof or key buffers
+disable adjacent reuse. Sequential message scratch sharing is supported.
+
+Each optional arena holds at most 24 records of 2 length bytes, 192 key
 bytes and 2,318 wire bytes each. The 60,288-byte payload plus the
 24-byte arena header on 64-bit targets is allocated off stack and
-released on every exit. The two phases consume the same allocation.
-There is no per-history or per-validator stack array for this copy.
-Full and unknown profiles allocate no copy. Zero capacity, failed
-allocation, a short copy or an oversized wire uses full verification
-for the whole batch. A partial copy cannot supply even the first hit.
+released on every exit. Both phases share each allocation.
+Full and unknown profiles allocate neither copy. A failed allocation,
+a short copy or an oversized wire disables that copy for the whole
+batch. The other arena remains independent. A partial copy cannot
+supply even the first hit.
 
 ## Deliver, evaluate and apply
 
@@ -153,7 +169,12 @@ catch-up after timeout, local-only conflicting evidence, reopened halts
 and signing with overlapping identities after a key reorder.
 
 The status fixture compares independent, warm and independent replay
-on reused scratch. Run `python3 -B verification/storage/transactions.py`
+on reused scratch. The adjacent Commit and Next case compares failures
+and clean retries after callback mutations, destination substitution,
+overlap and short mandatory buffers. Separate compiler probes check that
+neither inclusion nor selective import can expose the private verifier.
+
+Run `python3 -B verification/storage/transactions.py`
 for the paired ballot fixture. It checks read and finish mutations,
 failed finish, conflicting pairs, disabled and reordered keys, overlapping
 and short message scratch, and zero, partial and exact copy capacity.

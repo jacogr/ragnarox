@@ -3,17 +3,18 @@
 
 ; Retain up to two authenticated targets per position and phase. A round
 ; manifest counts the expected immutable rows independently of delivery order.
-&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <lib:writer> { %Writer, @writer.from, @writer.byte, @writer.le16, @writer.le64 }
 &import <lib:reader> { %Reader, @reader.from, @reader.take, @reader.byte, @reader.empty }
 &import <lib:hashing/blake2b> { %Blake2b256, @blake2b.init, @blake2b.update, @blake2b.finish }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
 &import <rx-types:config> { %Config }
-&import <rx-finality:vote> { %Electorate, %SignedVote, @voter.valid, @finality.decode, @vote.same, %BallotMessages }
+&import <rx-finality:vote> { %Electorate, %SignedVote, @finality.decode, @vote.same, %BallotMessages }
 &import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
 &import <rx-storage:catalog> { %Catalog, @catalog.write, @catalog.payload, @catalog.seal }
 &import <rx-storage:heads> { %Heads, %HeadsSpace, @heads.read, @heads.match }
+&import <rx-finality:replay> { @verified.storage.ballots.copy }
 
 %BallotHash = &alias [32 x i8]
 %BallotSpace = &struct {
@@ -24,7 +25,7 @@
 
 ; Use identical addressing on read and write, with one key per rank
 ; within a voter and phase. The store catalog fixes the genesis hash.
-define private i1 @ballot.key(&const %Manifest ~m, i64 %slot, i8 %rank, &ref [20 x i8] ~buf) {
+define i1 @ballot.key(&const %Manifest ~m, i64 %slot, i8 %rank, &ref [20 x i8] ~buf) {
 	~w = @writer.from(@slice.from<i8>(&addr(~buf[0]), 20))
 	&try @bytes.write.fixed(~w, 17, &(@slice.from<&const i8>(&addr(~m/id[0]), 17)))
 	&try @writer.le16(~w, &(trunc i64 %slot to i16))
@@ -48,7 +49,8 @@ define private i1 @ballot.profile(%Electorate %set, &const %Manifest ~m, &ref [4
 }
 
 ; Keep missing manifests distinct from corrupt or incompatible records.
-define private i1 @ballot.open(&const %Store ~s, %Electorate %set, i64 %round, &ref %Manifest ~m) {
+define i1 @ballot.open(&const %Store ~s, %Electorate %set, i64 %round, &ref %Manifest ~m) {
+	&try icmp ule i64 %set/keys/len, 1023
 	&try icmp ne i64 %round, 0
 	~m = zeroinitializer
 	~w = @writer.from(@slice.from<i8>(&addr(~m/id[0]), 17))
@@ -92,7 +94,7 @@ define private i1 @ballot.save(&const %Store ~s, %Electorate %set, &const %Manif
 }
 
 ; Require the signed address to match the row, including the phase.
-define private i1 @ballot.address(%SignedVote %v, i64 %n, i64 %round, &ref i64 ~slot) {
+define i1 @ballot.address(%SignedVote %v, i64 %n, i64 %round, &ref i64 ~slot) {
 	&try icmp eq i64 %v/vote/round, %round
 	&try icmp ne i8 %v/vote/phase, 0
 	~slot = %v/voter
@@ -103,7 +105,7 @@ define private i1 @ballot.address(%SignedVote %v, i64 %n, i64 %round, &ref i64 ~
 
 ; Match the caller's accepted snapshot without requiring local voting
 ; eligibility. A halted voter still needs to retain signed evidence.
-define private i1 @ballot.snapshot(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
+define i1 @ballot.snapshot(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
 		&ref %HeadsSpace ~space, &ref %Catalog ~catalog) {
 	~live: %Heads
 	&try @heads.read(%cfg, ~s, ~space, ~catalog, ~live)
@@ -163,83 +165,6 @@ define i1 @storage.ballot(%Config %cfg, &const %Store ~s, %Heads %expected, %Ele
 	&ret @store.finish(~s, %ok)
 }
 
-; Capture the original verified bytes before any further store callback.
-; A short optional buffer disables reuse for the entire round.
-define private i1 @ballot.copy(&ref %Writer ~copy, %Electorate %set, %Bytes %wire) {
-	&try icmp eq i64 %set/keys/len, 6
-	&try icmp ule i64 %wire/len, 2318
-	&try @writer.le16(~copy, &(trunc i64 %wire/len to i16))
-	~i: i64 = 0
-	; A callback may change the ordered key backing between two reads.
-	&while icmp ult i64 ~i, 6 {
-		&try @bytes.write.fixed(~copy, 32, %set/keys/data[~i]/bytes)
-		~i = add i64 ~i, 1
-	}
-	&ret @bytes.write.fixed(~copy, %wire/len, %wire)
-}
-
-; Load one phase in voter order. Each decoded vote borrows its own
-; retained wire and its own reconstructed signed header hash.
-define private i1 @ballot.phase(%Config %cfg, &const %Store ~s, %Electorate %set, i64 %round,
-		&const %Manifest ~m, i64 %start, &ref %BallotSpace ~free, &ref %Slice(%SignedVote) ~out, &ref %Writer ~copy) {
-	%cap = add i64 ~out/len, 0
-	~out/len = 0
-	~slot = %start
-	; Scan the whole phase, including absent entries, so a dropped
-	; manifest cannot silently turn surviving evidence into an empty set.
-	&while icmp ult i64 ~slot, &(add i64 %start, %set/keys/len) {
-		~rank: i8 = 0
-		; Both positions must agree with the independent count.
-		&while icmp ult i8 ~rank, 2 {
-			~key: [20 x i8]
-			&try @ballot.key(~m, ~slot, ~rank, ~key)
-			%id = @slice.from<&const i8>(&addr(~key[0]), 20)
-			%row = &try(success) @store.read(~s, %id, ~free/bytes)
-			&try icmp eq i1 %row/found, &(icmp ult i8 ~rank, ~m/counts[~slot])
-			; Never return a partial tally when storage or scratch is short.
-			&if %row/found {
-				&try icmp ult i64 ~out/len, %cap
-				&try icmp ne i64 ~free/hashes/len, 0
-				%item = &try(success) @finality.decode(%cfg, %set, %row/value, ~free/hashes/data[0])
-				; The optional mirror never grants admission or changes a refusal.
-				&if icmp ne i64 ~copy/bytes/len, 0 {
-					; Discard every partial capture before reading another row.
-					&if !@ballot.copy(~copy, %set, %row/value) { ~copy = zeroinitializer }
-				}
-				~actual: i64
-				&try @ballot.address(%item, %set/keys/len, %round, ~actual)
-				&try icmp eq i64 ~actual, ~slot
-				; The two rows must demonstrate genuinely distinct targets.
-				&if icmp ne i8 ~rank, 0 {
-					%last = sub i64 ~out/len, 1
-					&try !@vote.same(~out/data[%last]/vote/target, %item/vote/target)
-				}
-				~out/data[~out/len] = %item
-				~out/len = add i64 ~out/len, 1
-				~free/bytes = &try(success) @slice.sub(~free/bytes, %row/value/len, &(sub i64 ~free/bytes/len, %row/value/len))
-				~free/hashes = &try(success) @slice.sub(~free/hashes, 1, &(sub i64 ~free/hashes/len, 1))
-			}
-			~rank = add i8 ~rank, 1
-		}
-		~slot = add i64 ~slot, 1
-	}
-	&ret true
-}
-
-; Recover both phases in one consistent transaction, regardless of the
-; current local signing round. The caller must combine them before adoption.
-define private i1 @ballot.recover(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
-		i64 %round, &ref %BallotSpace ~space, &ref %BallotMessages ~out, &ref %Writer ~copy) {
-	~catalog: %Catalog
-	&try @ballot.snapshot(%cfg, ~s, %expected, %set, ~space/heads, ~catalog)
-	~m: %Manifest
-	&try @ballot.open(~s, %set, %round, ~m)
-	~free = ~space
-	~out = ~space/messages
-	&try @ballot.phase(%cfg, ~s, %set, %round, ~m, 0, ~free, ~out/votes, ~copy)
-	&ret @ballot.phase(%cfg, ~s, %set, %round, ~m, %set/keys/len, ~free, ~out/commits, ~copy)
-}
-
 ; Publish evidence only after every exact signed statement has verified.
 define ?%BallotMessages @storage.ballots(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
 		i64 %round, &ref %BallotSpace ~space) {
@@ -251,16 +176,5 @@ define ?%BallotMessages @storage.ballots(%Config %cfg, &const %Store ~s, %Heads 
 ; and tally buffers. Publish a complete copy only after transaction finish.
 define ?%BallotMessages @storage.ballots.copy(%Config %cfg, &const %Store ~s, %Heads %expected, %Electorate %set,
 		i64 %round, &ref %BallotSpace ~space, %Slice(i8) %dst, &ref %Bytes ~saved) {
-	~saved = zeroinitializer
-	~copy = @writer.from(%dst)
-	; Validate geometry even for a round with no recorded votes.
-	&if !@voter.valid(%cfg, %set) { &ret(none) }
-	; Require a consistent heads revision throughout recovery.
-	&if !@store.begin(~s, false) { &ret(none) }
-	~out: %BallotMessages
-	%ok = @ballot.recover(%cfg, ~s, %expected, %set, %round, ~space, ~out, ~copy)
-	; Roll back on any inconsistency or short buffer.
-	&if !@store.finish(~s, %ok) { &ret(none) }
-	~saved = @slice.from<&const i8>(~copy/bytes/data, ~copy/pos)
-	&ret ~out
+	&ret &try @verified.storage.ballots.copy(%cfg, ~s, %expected, %set, %round, ~space, %dst, ~saved)
 }

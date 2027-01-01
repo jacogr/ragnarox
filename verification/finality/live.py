@@ -10,6 +10,7 @@ from hashlib import blake2b
 from pathlib import Path
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -101,6 +102,7 @@ def bind(image):
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
         ("next", c.c_int64, [size, c.c_uint8, ptr]),
         ("segment", c.c_int64, [size, c.c_uint8, ptr, size]),
+        ("pair", c.c_bool, [size, c.c_bool]),
         ("status", c.c_bool, [size, size, size]),
         ("close", c.c_bool, []),
         ("vote", c.c_bool, [data, size]),
@@ -623,6 +625,18 @@ def exercise(image, directory):
             v.send(signed(5))
         v.record()
         v.release(not move)
+        # Keep the electorate unchanged and commit before advancing the cursor.
+        if not move:
+            # Both local phases must still be checked in the older link.
+            for voter in range(5):
+                v.send(signed(voter, 2, 1))
+            v.apply(2, packet(head=1), precommit=1)
+            v.apply(1, precommit=1)
+            v.status(1, 0, 2)
+            # Exercise later reads, finish, changed buffers and mandatory shortages.
+            for fault in range(14):
+                accept = fault in (0, 3, 7, 10, 11, 12, 13)
+                require(image.rx_live_pair(v.obj, fault, accept), f"adjacent replay {fault}")
         v.close()
 
     v = Voter(image, directory / "suppressed")
@@ -677,8 +691,33 @@ def exercise(image, directory):
     v.close()
 
 
+def private_replay():
+    """Reject consumers of the private comparison through both module paths."""
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+        source = Path(directory) / "consumer.xlls"
+        # Cover both comparison and consumption, including the immediate tally.
+        for symbol in ("@replay.walk", "@replay.decode", "@replay.same", "@replay.round.stored",
+                       "@tally.phase", "@round.finish"):
+            # Inclusion grants wider access than a selective public import.
+            for directive in ("&include <rx-finality:replay>",
+                              f"&import <rx-finality:replay> {{ {symbol} }}"):
+                source.write_text(
+                    "; Copyright (c) 2026, 2027 ragnarox contributors\n"
+                    "; SPDX-License-Identifier: MIT OR Apache-2.0\n"
+                    f"{directive}\n"
+                    "; Attempt to expose a private verifier to another caller.\n"
+                    f"define ptr @probe() {{ &ret {symbol} }}\n"
+                )
+                result = subprocess.run([ROOT / "tools/native-xllc", "check", source], cwd=ROOT,
+                                        capture_output=True, text=True)
+                require(result.returncode and "private_access" in result.stderr
+                        and symbol in result.stderr, f"{directive} {symbol}")
+
+
+
 def main():
     """Run the same externally signed cases at both levels."""
+    private_replay()
     names = ("beefy", "finality", "storage", "chain", "types", "codecs", "audit", "stf",
              "work", "assurance", "guarantee", "erasure", "merkle", "pvm", "lib/crypto")
     imports = [arg for path in names for arg in ("-I", f"rx-{Path(path).name}={path}")]

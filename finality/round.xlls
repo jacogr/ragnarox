@@ -6,13 +6,14 @@
 &import <lib:slice> { %Slice, %Bytes, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <rx-chain:history> { %Chain, @chain.ancestor, @chain.find, @chain.target }
-&import <rx-finality:vote> { %SignedVote, @voter.threshold, %BallotMessages }
-&import <rx-finality:tally> { %PhaseSpace, %PhaseTally, @finality.tally, @tally.stored }
+&import <rx-finality:vote> { %SignedVote, %BallotMessages }
+&import <rx-finality:tally> { %PhaseSpace, %PhaseTally }
 &import <rx-storage:backend> { %Store }
 &import <rx-storage:heads> { %Heads }
 &import <rx-storage:ballots> { %BallotSpace }
 &import <rx-finality:proof> { %ProofContext, %ProofSpace, @proof.allowed, @proof.catchup, @proof.commit }
 &import <rx-finality:support> { %PhaseSupport }
+&import <rx-finality:replay> { @verified.round.observe, @verified.round.stored }
 
 %RoundView = &struct {
 	unsafe: i1, ghost: i64, estimate: i64, candidate: i64, completable: i1
@@ -121,7 +122,7 @@ define i1 @round.scoped(&const %Chain ~chain, %ProofContext %context, %Slice(%Si
 }
 
 ; Once the first change has been finalized only its successor set is active.
-define private i1 @round.active(&const %Chain ~chain, %ProofContext %context) {
+define i1 @round.active(&const %Chain ~chain, %ProofContext %context) {
 	&try @proof.allowed(~chain, %context, ~chain/finalized)
 	; The new set owns its base even when that base changed the electorate.
 	&if icmp eq i64 ~chain/finalized, %context/base { &ret true }
@@ -132,56 +133,14 @@ define private i1 @round.active(&const %Chain ~chain, %ProofContext %context) {
 ; arrays for each phase. Neither phase may overwrite the other's evidence.
 define ?%RoundEvidence @round.observe(&const %Chain ~chain, %ProofContext %context, i64 %round,
 		%Slice(%SignedVote) %votes, %Slice(%SignedVote) %commits, %VoterRoundSpace %space) {
-	; Even an empty round must be rooted at an authorized finalized prefix.
-	&if !@round.active(~chain, %context) { &ret(none) }
-	~out: %RoundEvidence = zeroinitializer
-	~out/votes = &try @finality.tally(~chain, %context/set, %round, 1, %votes, %space/votes)
-	~out/commits = &try @finality.tally(~chain, %context/set, %round, 2, %commits, %space/commits)
-	&ret &try @round.finish(~chain, %context, %votes, %commits, ~out)
+	&ret &try @verified.round.observe(~chain, %context, %round, %votes, %commits, %space)
 }
 
 ; Warm replay alone can consume a newly authenticated stored round. The
 ; combined operation owns the read, coverage check and both phase tallies.
 define ?%RoundEvidence @round.stored(&const %Chain ~chain, &const %Store ~s, %Heads %heads, %ProofContext %context,
 		i64 %round, %BallotMessages %packet, &ref %BallotSpace ~ballots, %VoterRoundSpace %space, i64 %budget) {
-	%t = &try @tally.stored(~chain, ~s, %heads, %context/set, %round, %packet,
-		~ballots, %space/votes, %space/commits, %budget)
-	; Recheck the authorized base after all store callbacks have returned.
-	&if !@round.active(~chain, %context) { &ret(none) }
-	~out: %RoundEvidence = zeroinitializer
-	~out/votes = %t/votes
-	~out/commits = %t/commits
-	&ret &try @round.finish(~chain, %context, %t/items/votes, %t/items/commits, ~out)
-}
-
-; Apply exactly the same scope, equivocation and support rules to both paths.
-define private ?%RoundEvidence @round.finish(&const %Chain ~chain, %ProofContext %context,
-		%Slice(%SignedVote) %votes, %Slice(%SignedVote) %commits, &ref %RoundEvidence ~out) {
-	; A scoped alternate posterior stays unresolved. It has only potential
-	; weight until a conflicting signed vote establishes equivocation.
-	; Both phases must stay within the authorized set interval.
-	&if !@round.scoped(~chain, %context, %votes) { &ret(none) }
-	; Include dissenting precommits as well as supporting votes.
-	&if !@round.scoped(~chain, %context, %commits) { &ret(none) }
-	%n = %context/set/keys/len
-	~i: i64 = 0
-	; The same equivocator can appear in both phases.
-	&while icmp ult i64 ~i, %n {
-		%a = icmp ne i64 ~out/votes/voters/data[~i]/second, -1
-		%b = icmp ne i64 ~out/commits/voters/data[~i]/second, -1
-		~out/offenders = add i64 ~out/offenders, &(zext i1 &(or i1 %a, %b) to i64)
-		~i = add i64 ~i, 1
-	}
-	; Retain the signed evidence indices but withhold every round decision.
-	&if icmp ugt i64 ~out/offenders, &(sub i64 %n, &(@voter.threshold(%n))) {
-		~out/view/unsafe = true
-		~out/view/ghost = -1
-		~out/view/estimate = -1
-		~out/view/candidate = -1
-		&ret ~out
-	}
-	~out/view = &try @round.evaluate(~chain, ~out/votes/result, ~out/commits/result)
-	&ret ~out
+	&ret &try @verified.round.stored(~chain, ~s, %heads, %context, %round, %packet, ~ballots, %space, %budget)
 }
 
 %RoundMessages = &alias %BallotMessages

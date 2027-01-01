@@ -7,14 +7,14 @@
 &import <rx-beefy:posterior> { %BeefyPosterior }
 &import <rx-types:statehistory> { %RecentBlock }
 &import <rx-merkle:mmr> { %Peak }
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny }
 &import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
 &import <rx-types:staterecord> { %StateEntry }
 &import <rx-trie:root> { %Entry }
 &import <rx-storage:record> { %StoredBlock }
 &import <rx-storage:blocks> { %StoreSpace, @storage.import }
-&import <rx-storage:backend> { %Store }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.read, @store.finish }
 &import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
 &import <rx-storage:ballots> { %BallotHash, @storage.ballots }
@@ -330,6 +330,137 @@ define i64 @rx_live_apply_target(&ref %Live ~f, i8 %mode, i64 %voter, ptr(&const
 	%jump = icmp eq i8 %mode, 3
 	%ok = @decision.apply(~f/chain, ~f/db, ~inputs, ~local, %wire, %jump, ~space)
 	&ret zext i1 %ok to i64
+}
+
+; Disturb a real Next/Commit pair without touching the durable database.
+%ReplayFault = &struct { db: %Store, space: ptr(%ReplaySpace), fault: i64, rounds: i64, first: ptr(i8), length: i64 }
+
+; Keep the transaction sequence of the underlying SQLite store.
+define private i1 @pair.begin(ptr %ctx, i1 %write) {
+	~f: ptr(%ReplayFault) = getelementptr %ReplayFault, ptr %ctx, i64 0
+	&try !%write
+	&ret @store.begin(~f[0]/db, false)
+}
+
+; Change a signature only after its original decode.
+define private void @pair.flip(&ref %ReplayFault ~f) {
+	%n = sub i64 ~f/length, 1
+	~f/first[%n] = xor i8 ~f/first[%n], 1
+	&ret
+}
+
+; Each phase still reads both ranks, including absent entries.
+define private i1 @pair.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~row) {
+	~f: ptr(%ReplayFault) = getelementptr %ReplayFault, ptr %ctx, i64 0
+	; Mutate Next after completion, when reading the older journal entry.
+	&if and i1 &(icmp eq i64 ~f[0]/fault, 3), &(icmp eq i64 ~f[0]/rounds, 1) {
+		@pair.flip(~f[0])
+		~f[0]/fault = 0
+		~f[0]/length = 0
+	}
+	; A later callback can invalidate the first retained vote.
+	&if and i1 &(icmp eq i64 ~f[0]/fault, 1), &(icmp ne i64 ~f[0]/length, 0) {
+		@pair.flip(~f[0])
+		~f[0]/fault = 0
+	}
+	~row = &try(success) @store.read(~f[0]/db, %key, %dst)
+	; Limit substitutions to the first present ballot of each transaction.
+	&if !~row/found { &ret true }
+	; Skip catalog, journal and manifest reads.
+	&if icmp ne i64 %key/len, 20 { &ret true }
+	; Capture a borrowed pointer only for the test callback.
+	&if icmp eq i64 ~f[0]/length, 0 {
+		~f[0]/first = %dst/data
+		~f[0]/length = ~row/value/len
+		; Return identical bytes from a different destination.
+		&if icmp eq i64 ~f[0]/fault, 12 {
+			~i: i64 = 0
+			&try icmp ule i64 ~row/value/len, 512
+			; Use the otherwise idle single-row ballot scratch.
+			&while icmp ult i64 ~i, ~row/value/len {
+				~f[0]/space[]/session/ballots/row/data[~i] = ~row/value/data[~i]
+				~i = add i64 ~i, 1
+			}
+			~row/value = @slice.from<&const i8>(~f[0]/space[]/session/ballots/row/data, ~row/value/len)
+		}
+		; A fresh invalid signature in Commit must fail even after a valid Next.
+		&if icmp eq i64 ~f[0]/rounds, 1 {
+			; Do not alter the original SQLite value.
+			&if icmp eq i64 ~f[0]/fault, 4 { @pair.flip(~f[0]) }
+			; A failed older read cannot fall back to the prior transaction.
+			&if icmp eq i64 ~f[0]/fault, 5 { &ret false }
+		}
+	}
+	&ret true
+}
+
+; A failing finish or changed descriptor must never promote partial state.
+define private i1 @pair.end(ptr %ctx, i1 %ok) {
+	~f: ptr(%ReplayFault) = getelementptr %ReplayFault, ptr %ctx, i64 0
+	&try @store.finish(~f[0]/db, %ok)
+	; Journal transactions carry no ballot pointer.
+	&if icmp eq i64 ~f[0]/length, 0 { &ret true }
+	~f[0]/rounds = add i64 ~f[0]/rounds, 1
+	; Mutate the first signature only at transaction completion.
+	&if icmp eq i64 ~f[0]/fault, 2 { @pair.flip(~f[0]) }
+	; Shorten the caller descriptor without touching the returned rows.
+	&if icmp eq i64 ~f[0]/fault, 7 { ~f[0]/space[]/session/ballots/bytes/len = 12000 }
+	; Keep the previous pointer through the next journal read for this case.
+	&if icmp ne i64 ~f[0]/fault, 3 { ~f[0]/length = 0 }
+	&ret icmp ne i64 ~f[0]/fault, 6
+}
+
+; Compare a fresh cold walk and warm walk, then retry with clean storage.
+define i1 @rx_live_pair(&ref %Live ~f, i64 %fault, i1 %accept) {
+	&try @live.refresh(~f)
+	%sets = @slice.from(&addr(~f/sets[0]), 5)
+	%flags = @slice.from(&addr(~f/flags[0]), 5)
+	~wrapped: %Store = zeroinitializer
+	~wrapped/begin = @pair.begin
+	~wrapped/read = @pair.read
+	~wrapped/end = @pair.end
+	%key = ~f/keys[0][0]/bytes
+	; Put one identical key in the unused ballot suffix.
+	&if icmp eq i64 %fault, 13 {
+		~k: i64 = 0
+		; Preserve every key byte while changing its backing range.
+		&while icmp ult i64 ~k, 32 {
+			~f/data[&(add i64 8192, ~k)] = %key/data[~k]
+			~k = add i64 ~k, 1
+		}
+		~f/keys[0][0]/bytes = @slice.from<&const i8>(&addr(~f/data[8192]), 32)
+	}
+	~i: i64 = 0
+	; Each traversal sees the same disposable descriptors and callbacks.
+	&while icmp ult i64 ~i, 2 {
+		~space = ~f/journal
+		~test: %ReplayFault = zeroinitializer
+		~test/db = ~f/db
+		~test/fault = %fault
+		~test/space = &addr(~space)
+		~wrapped/ctx = bitcast ptr &addr(~test) to ptr
+		; Preserve mandatory proof and tally scratch failures.
+		&if icmp eq i64 %fault, 8 { ~space/proof/scratch/len = 1 }
+		; Shrink the second phase separately.
+		&if icmp eq i64 %fault, 9 { ~space/session/work/commits/scratch/len = 1 }
+		; A hash range crossing unused retained bytes must disable reuse.
+		&if icmp eq i64 %fault, 10 {
+			%p: ptr(%BallotHash) = bitcast ptr &addr(~f/data[8192]) to ptr
+			~space/session/ballots/hashes = @slice.from(%p, 24)
+		}
+		; Share proof scratch only with an unused suffix of the ballot workspace.
+		&if icmp eq i64 %fault, 11 { ~space/proof/scratch = @slice.from(&addr(~f/data[8192]), 512) }
+		; The reference ignores every optional arena.
+		&if icmp eq i64 ~i, 0 {
+			&try icmp eq i1 %accept, &(@finality.replay(~f/chain, ~wrapped, ~f/snapshot/heads, %sets, %flags, ~space))
+		; A warm traversal must observe the same outcome.
+		} &else {
+			&try icmp eq i1 %accept, &(@finality.warm(~f/chain, ~wrapped, ~f/snapshot/heads, %sets, %flags, ~space))
+		}
+		~i = add i64 ~i, 1
+	}
+	~f/keys[0][0]/bytes = %key
+	&ret @finality.warm(~f/chain, ~f/db, ~f/snapshot/heads, %sets, %flags, ~f/journal)
 }
 
 ; Compare the durable anchor, active selector and round after reopening.
