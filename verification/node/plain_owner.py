@@ -25,6 +25,8 @@ def bind(path):
     ptr, n = c.c_void_p, c.c_uint64
     lib.rx_arm.argtypes = [n, c.c_int]
     lib.rx_arm.restype = None
+    lib.rx_nonroot.argtypes = [c.c_int]
+    lib.rx_nonroot.restype = c.c_bool
     lib.rx_plain_row.restype = n
     lib.rx_plain.argtypes = [c.c_int, ptr, n, c.c_bool, ptr, n, ptr, n, ptr, n, ptr, n, ptr]
     lib.rx_plain.restype = c.c_bool
@@ -80,6 +82,13 @@ def exercise(path, work):
     staging = len(log) - 426
     root = work / "data"
     root.mkdir(mode=0o700)
+    # Exercise only the identity predicate. Darwin's /tmp may resolve under /private.
+    for name in ("/", "/.", "/tmp/..", "/tmp/../..", root):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            require(lib.rx_nonroot(fd) == (not os.path.samefile(name, "/")), name)
+        finally:
+            os.close(fd)
     native = root / "native"
     db = native / "db"
     target = work / "target"
