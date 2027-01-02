@@ -1,0 +1,111 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline extended-owner test. No native endpoint may be opened.
+&import <unistd.h> { @write }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-node:owned> { &HistoryBudget, &PathBudget, @history.reserve }
+&import <rx-node:driver> { %Driver, @driver.history, @driver.stop }
+&import <rx-node:voter> { @live.buffers }
+
+&import <rx-network:transport> { %NetConfig, @transport.bind }
+
+; Return a stable test token for the standard listener and fail the local one.
+define ptr @rx_net_bind(ptr(&const %NetConfig) %config) {
+	; The token is only compared and cleared, never dereferenced.
+	&if icmp eq i64 %config[0]/port, 1024 { &ret inttoptr i64 1 to ptr }
+	&ret null
+}
+
+; Model the adapter clearing the bound slot after the second listener fails.
+define void @rx_net_shutdown(ptr(ptr) %slot) {
+	%slot[0] = null
+	&ret
+}
+
+; Each attempt owns even the blocks acquired before an interrupted allocation.
+define private i1 @attempt(i64 %budget, i64 %path, i1 %expected, &ref i64 ~charge) {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%net = @arena.alloc<%Driver>(~arena, 1)
+	&try icmp ne ptr %net, null
+	call void @llvm.memset.p0.i64(ptr %net, i8 0, i64 &sizeof(%Driver), i1 false)
+	~left = %budget
+	~scratch = %path
+	%ok = @driver.history(%net[0], ~arena, ~left, ~scratch)
+	&try icmp eq i1 %ok, %expected
+	; No path can be published after failure in either budget.
+	&if !%ok {
+		&try icmp eq ptr %net[0]/path/ranks/data, null
+		&try icmp eq i64 %net[0]/path/bans/len, 0
+		@arena.destroy(~arena)
+		&ret icmp eq ptr ~arena/head, null
+	}
+	~charge = sub i64 %budget, ~left
+	&try icmp eq i64 ~scratch, 0
+	&try icmp eq i8 %net[0]/grid/marks[64], 0
+	&try icmp eq i8 %net[0]/branch/records[64][65535], 0
+	&try !%net[0]/branch/live/flags[64]
+	&try icmp ne ptr %net[0]/path/ranks/data, %net[0]/branch/choice/ranks/data
+	&try icmp ne ptr %net[0]/path/ranks/data, %net[0]/branch/live/ranks
+	&try icmp ne ptr %net[0]/branch/choice/ranks/data, %net[0]/branch/live/ranks
+	@live.buffers(%net[0]/branch/live)
+	&try icmp eq ptr %net[0]/branch/live/journal/session/work/commits/weights/data, &addr(%net[0]/branch/live/weights[65])
+	&try icmp eq ptr %net[0]/branch/live/journal/session/work/votes/weights/data, %net[0]/branch/live/weights
+	; Reject a second publication even with a fresh allowance.
+	~left = &HistoryBudget
+	~scratch = &PathBudget
+	&try !@driver.history(%net[0], ~arena, ~left, ~scratch)
+	&try icmp eq i64 ~left, &HistoryBudget
+	~config: %NetConfig = zeroinitializer
+	~config/port = 1024
+	&try @transport.bind(%net[0]/grid/standard, ~config)
+	~config/port = 1025
+	&try !@transport.bind(%net[0]/grid/local, ~config)
+	&try icmp ne ptr %net[0]/grid/standard/owner, null
+	@driver.stop(%net[0])
+	&try icmp eq ptr %net[0]/grid/local/owner, null
+	&try icmp eq ptr %net[0]/grid/standard/owner, null
+	&ret true
+}
+
+; Reach the last allocation in each budget and interrupt after the first array.
+define private i1 @budgets() {
+	~cost: i64 = 0
+	&try @attempt(&HistoryBudget, &PathBudget, true, ~cost)
+	%exact = add i64 ~cost, 0
+	&try @attempt(%exact, &PathBudget, true, ~cost)
+	&try icmp eq i64 ~cost, %exact
+	&try @attempt(&(sub i64 %exact, 1), &PathBudget, false, ~cost)
+	&try @attempt(%exact, &(sub i64 &PathBudget, 1), false, ~cost)
+	&try @attempt(8192, &PathBudget, false, ~cost)
+	~report: [3 x i64]
+	~report[0] = &sizeof(%Driver)
+	~report[1] = %exact
+	~report[2] = &PathBudget
+	&ret icmp eq i64 &(@write(1, &addr(~report[0]), 24)), 24
+}
+
+; Reject zero, multiplication and header overflow before touching the arena.
+define private i1 @sizes() {
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	~left: i64 = 9223372036854775807
+	&try(none) @history.reserve<<32 x i32>>(~arena, ~left, 1)
+	&try(none) @history.reserve<i8>(~arena, ~left, 0)
+	&try(none) @history.reserve<i64>(~arena, ~left, 9223372036854775807)
+	&try(none) @history.reserve<i8>(~arena, ~left, 9223372036854775807)
+	&try icmp eq i64 ~left, 9223372036854775807
+	&try icmp eq ptr ~arena/head, null
+	%p = &try(success) @history.reserve<i64>(~arena, ~left, 1)
+	&try icmp eq i64 &(and i64 &(ptrtoint ptr %p to i64), 7), 0
+	&ret icmp eq i64 %p[0], 0
+}
+
+; Emit driver size and both independent charges only after the checks pass.
+define i32 @main() {
+	; Reject bad arithmetic before allocating an owner.
+	&if !@sizes() { &ret 1 }
+	&ret select i1 &(@budgets()), i32 0, i32 1
+}

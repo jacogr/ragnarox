@@ -1,6 +1,7 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:owned> { %History, %Children, %Choice, &HistoryLimit, &ChildLimit }
 &import <rx-node:recover> { %Recovery, @recover.open }
 &import <rx-node:columns> { %Columns, @columns.open, @columns.restore, @columns.release, @columns.body }
 &import <rx-node:report> { %Retained, @retained.open }
@@ -46,10 +47,10 @@
 ; Retain the exact admitted public Tiny records in stable, process-owned storage.
 
 %Branch = &struct {
-	recovery: %Recovery, columns: %Columns, live: %Live, online: i1, journal: i1, traced: i64, reports: [64 x %Retained], execution: %Execution,
+	recovery: %Recovery, columns: %Columns, live: %Live, online: i1, journal: i1, choice: %Choice, traced: i64, reports: %Children(%Retained), execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
-	records: [65 x [65536 x i8]], wires: [65 x %Bytes], observations: [64 x %ChainAudit],
-	slots: [64 x [2 x %Candidate]], validators: [6 x %ValidatorKey],
+	records: %History([65536 x i8]), wires: %History(%Bytes), observations: %Children(%ChainAudit),
+	slots: %Children([2 x %Candidate]), validators: [6 x %ValidatorKey],
 	bestBuf: [4096 x i8], finalBuf: [4096 x i8], parent: [65536 x i8], links: [98304 x i8],
 	headers: [24 x %Bytes], rows: [144 x %StateEntry], entries: [144 x %Entry], order: [144 x i64],
 	replaying: i1, original: %Bytes, saved: [65536 x i8], production: %Production, audit: %AuditSpace, last: i32
@@ -204,13 +205,18 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %StoredBlock ~block, i64
 
 ; Recompute the best head against every authenticated branch.
 define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
-	~ranks: [65 x %ChainRank]
-	~ties: [65 x i64]
-	~bans: [128 x %Bytes]
 	~s: %SelectionSpace
-	~s/ranks = @slice.from(&addr(~ranks[0]), 65)
-	~s/ties = @slice.from(&addr(~ties[0]), 65)
-	~s/bans = @slice.from(&addr(~bans[0]), 128)
+	; Preserve stack-backed selection in the ordinary build.
+	&cfg(define != "node_history") {
+		~ranks: [65 x %ChainRank]
+		~ties: [65 x i64]
+		~bans: [128 x %Bytes]
+		~s/ranks = @slice.from(&addr(~ranks[0]), 65)
+		~s/ties = @slice.from(&addr(~ties[0]), 65)
+		~s/bans = @slice.from(&addr(~bans[0]), 128)
+	}
+	; Never share this space with the voter or a CE 128 request.
+	&cfg(define = "node_history") { ~s = ~b/choice }
 	%count = sub i64 ~chain/count, 1
 	~i: i64 = 0
 	; Audit perspectives use one clock for the entire decision.
@@ -245,7 +251,7 @@ define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %secon
 ; Every accepted fork consumes both a chain entry and a retained record.
 define private i1 @branch.room(&const %Chain ~chain) {
 	; The fixed record and audit buffers include space for 64 non-genesis entries.
-	&if icmp uge i64 ~chain/count, 65 { &ret false }
+	&if icmp uge i64 ~chain/count, &HistoryLimit { &ret false }
 	; A smaller caller-owned chain can run out before the record buffers.
 	&ret icmp ult i64 ~chain/count, ~chain/entries/len
 }
@@ -316,6 +322,8 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain,
 
 ; Bind an immutable genesis roster to the configured public identity.
 define i1 @branch.start(&ref %Branch ~b, &const %Store ~db, i8 %index, &const %Chain ~chain, &const %StoredBlock ~genesis) {
+	; No genesis authority may borrow a partially initialized voter.
+	&cfg(define = "node_history") { &try icmp eq i64 ~b/choice/ranks/len, &HistoryLimit }
 	&try icmp ult i8 %index, 6
 	~b/db = ~db
 	~b/live/db = ~db
@@ -420,7 +428,9 @@ define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 	%cfg = ~chain/config
 	%rev = ~b/heads/revision
 	%first = &try(success) @storage.history(%cfg, ~b/db, %rev, 0, ~index)
-	&try icmp ule i64 %first/count, 65
+	&try icmp ule i64 %first/count, &HistoryLimit
+	; A full prefix can reopen, but a short caller slice cannot start replay.
+	&try icmp ule i64 %first/count, ~chain/entries/len
 	; Create the cursor before any signed work. Later revisions require replay.
 	&if icmp eq i64 %rev, 1 {
 		&try icmp eq i64 %first/count, 1
@@ -625,5 +635,23 @@ define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, 
 		&try @writer.le64(~w, &(zext i1 ~b/reports[2]/valid to i64))
 		&try @writer.le64(~w, ~b/reports[2]/evidence/ownVote)
 		&ret icmp eq i64 &(@write(2, &addr(~buf[0]), 152)), 152
+	}
+}
+
+; Bind all borrowed arrays before publishing this owner.
+&cfg(define = "node_history") {
+	&import <rx-node:owned> { @history.reserve, @history.selection }
+	&import <rx-node:voter> { @history.voter }
+	; Allocate directly from the lifetime arena without moving accepted descriptors.
+	define i1 @history.branch(&ref %Branch ~owner, &ref %Arena ~arena, &ref i64 ~left) {
+		&try icmp eq ptr ~owner/reports, null
+		~owner/reports = &try(success) @history.reserve<%Retained>(~arena, ~left, &ChildLimit)
+		~owner/records = &try(success) @history.reserve<[65536 x i8]>(~arena, ~left, &HistoryLimit)
+		~owner/wires = &try(success) @history.reserve<%Bytes>(~arena, ~left, &HistoryLimit)
+		~owner/observations = &try(success) @history.reserve<%ChainAudit>(~arena, ~left, &ChildLimit)
+		~owner/slots = &try(success) @history.reserve<[2 x %Candidate]>(~arena, ~left, &ChildLimit)
+		&try @history.voter(~owner/live, ~arena, ~left)
+		; Publish the selection last. Its presence certifies complete branch backing.
+		&ret @history.selection(~arena, ~left, ~owner/choice)
 	}
 }

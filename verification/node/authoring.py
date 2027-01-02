@@ -24,16 +24,16 @@ def frame(data):
 
 def exercise(binary, root, pin, slot, prefix, limit, sibling=None):
     """Try the same proposal with exactly one free entry and with none."""
-    def run(directory, capacity, at=0, items=(), refused=False, seal=False, append=False):
+    def run(directory, capacity, at=0, items=(), refused=False, seal=False, append=False, short=False):
         """Reopen the owner and check callbacks separately from accepted entries."""
         path = directory / "node.sqlite"
         init = not path.exists()
         payload = struct.pack("<I", init) + frame(pin) + struct.pack("<II", capacity, at)
         result = subprocess.run([binary, path], input=payload + b"".join(map(frame, items)),
                                 capture_output=True, timeout=90)
-        # A failed arena allocation never starts the signer.
-        if capacity == 0:
-            require(result.returncode == 1 and not result.stdout, "allocation failure")
+        # Allocation failure and short restore both precede signing.
+        if capacity == 0 or short:
+            require(result.returncode == 1 and not result.stdout, "expected startup refusal")
             return
         require(result.returncode == 0 and len(result.stdout) >= 32, result.stderr[-64:])
         before, received, ok, after = struct.unpack("<4Q", result.stdout[-32:])
@@ -65,6 +65,8 @@ def exercise(binary, root, pin, slot, prefix, limit, sibling=None):
     require(int.from_bytes(key[-4:], "little") == slot, "wrong proposal slot")
     wire = value[145:-32]
     require(len(wire) > 297, "missing completed wire")
+    run(signed, limit - 1, short=True)
+    require(read_stopped(signed) == complete, "short restore changed rows")
     run(signed, limit)
     require(read_stopped(signed) == complete, "full reopen changed rows")
     run(seed, limit - 1, items=[wire], refused=True)

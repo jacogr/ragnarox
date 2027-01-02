@@ -3,6 +3,7 @@
 
 ; RXL1 carries two disjoint loopback port sets and the exact six public
 ; identity records produced by verification/network/identities.py.
+&import <rx-node:owned> { &HistoryLimit, %History }
 &import <lib:slice> { %Bytes, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <lib:hashing/blake2b> { @blake2b.256 }
@@ -20,7 +21,7 @@
 &import <rx-types:config> { @config.tiny }
 
 %Loopback = &struct {
-	session: %NetworkSession, chain: %Chain, entries: [65 x %ChainEntry], marks: [65 x i8], keys: [6 x %Bytes],
+	session: %NetworkSession, chain: %Chain, entries: %History(%ChainEntry), marks: %History(i8), keys: [6 x %Bytes],
 	ports: [12 x i64], peers: [5 x %NetIdentity], standard: %Endpoint, local: %Endpoint
 }
 
@@ -190,6 +191,11 @@ define private i1 @bind.profile(ptr(%EvidenceSession) %evidence, &ref %Endpoint 
 
 ; The caller zeroes the owner and closes it even on partial startup.
 define i1 @loopback.start(&ref %Loopback ~net, &const %Start ~start, %Bytes %input, ptr(%EvidenceSession) %evidence) {
+	; A partial grid must fail before binding the first endpoint.
+	&cfg(define = "node_history") {
+		&try icmp ne ptr ~net/entries, null
+		&try icmp ne ptr ~net/marks, null
+	}
 	&try icmp eq i64 %input/len, 2428
 	%tag = &try(success) @slice.sub(%input, 0, 4)
 	&try @str.equal(%tag, &s"RXL1")
@@ -202,8 +208,8 @@ define i1 @loopback.start(&ref %Loopback ~net, &const %Start ~start, %Bytes %inp
 	%hash = ~start/block/target/hash
 	&try @bind.profile(null, ~net/standard, ~config, %hash, false, ~net/ports[%index])
 	&try @rosters.start(~net/session/manager, ~start, ~net/keys, ~net/ports, 0)
-	~net/chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header, ~start/block/target/root, @slice.from(&addr(~net/entries[0]), 65))
-	&try @network.session.snapshot(~net/session, ~net/chain, @slice.from(&addr(~net/marks[0]), 65))
+	~net/chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header, ~start/block/target/root, @slice.from(&addr(~net/entries[0]), &HistoryLimit))
+	&try @network.session.snapshot(~net/session, ~net/chain, @slice.from(&addr(~net/marks[0]), &HistoryLimit))
 	; Hold the unpumped standard listener only in the two-process test.
 	&cfg(define = "node_cross") { &try @cross.start(~net, %index) }
 	&ret @bind.profile(%evidence, ~net/local, ~config, %hash, true, ~net/ports[&(add i64 %index, 6)])
@@ -240,4 +246,17 @@ define void @loopback.stop(&ref %Loopback ~net) {
 	@transport.shutdown(~net/local)
 	@transport.shutdown(~net/standard)
 	&ret
+}
+
+; Bind all borrowed arrays before publishing this owner.
+&cfg(define = "node_history") {
+	&import <rx-node:owned> { @history.reserve }
+	&import <lib:memory/arena> { %Arena }
+	; Allocate directly from the lifetime arena without moving accepted descriptors.
+	define i1 @history.loopback(&ref %Loopback ~owner, &ref %Arena ~arena, &ref i64 ~left) {
+		&try icmp eq ptr ~owner/entries, null
+		~owner/entries = &try(success) @history.reserve<%ChainEntry>(~arena, ~left, &HistoryLimit)
+		~owner/marks = &try(success) @history.reserve<i8>(~arena, ~left, &HistoryLimit)
+		&ret true
+	}
 }
