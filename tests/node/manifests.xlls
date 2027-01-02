@@ -1,9 +1,12 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
-&import <rx-node:manifests> { %ManifestRange, @manifest.range, @manifest.round }
+&import <lib:writer> { @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:backend> { %Store, %StoreFetch }
+&import <rx-node:manifests> { %ManifestRange, @manifest.range, @manifest.round, @manifest.next }
 
 ; Resume at the shortest successor, including a truncated key at a carry.
 &test "retained round ranges use byte order and trim both bounds" {
@@ -36,4 +39,81 @@
 	&try(none) @manifest.round(&s"L\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00", 1)
 	%max = &try(success) @manifest.round(&s"L\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF\FF", -1)
 	&try icmp eq i64 %max, -1
+}
+
+; Record each callback independently so a refusal cannot hide an extra close.
+%Probe = &struct { admit: i1, finish: i1, key: %Bytes, begins: i64, seeks: i64, commits: i64, aborts: i64 }
+
+; Accept only a read transaction.
+define private i1 @probe.begin(ptr %ctx, i1 %write) {
+	~p: ptr(%Probe) = getelementptr %Probe, ptr %ctx, i64 0
+	~p[0]/begins = add i64 ~p[0]/begins, 1
+	&try !%write
+	&ret ~p[0]/admit
+}
+
+; An empty fixture means exhaustion. A ranked orphan cannot fit in the destination.
+define private i1 @probe.seek(ptr %ctx, %Bytes %lower, %Bytes %upper, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%Probe) = getelementptr %Probe, ptr %ctx, i64 0
+	~p[0]/seeks = add i64 ~p[0]/seeks, 1
+	&try @str.equal(%lower, &s"L\00\00\00\00\00\00\00\00")
+	&try @str.equal(%upper, &s"L\00\00\00\00\00\00\00\01")
+	&try icmp eq i64 %dst/len, 17
+	%key = ~p[0]/key
+	~out/found = icmp ne i64 %key/len, 0
+	; Copy the entire key or fail the lookup.
+	&if ~out/found {
+		~w = @writer.from(%dst)
+		&try @bytes.write.fixed(~w, %key/len, %key)
+		~out/value = @slice.from<&const i8>(%dst/data, %key/len)
+	}
+	&ret true
+}
+
+; Distinguish an abort after lookup failure from a failed commit.
+define private i1 @probe.end(ptr %ctx, i1 %commit) {
+	~p: ptr(%Probe) = getelementptr %Probe, ptr %ctx, i64 0
+	; Count requested commits even when completion fails.
+	&if %commit {
+		~p[0]/commits = add i64 ~p[0]/commits, 1
+	; A failed seek must release the transaction exactly once.
+	} &else {
+		~p[0]/aborts = add i64 ~p[0]/aborts, 1
+	}
+	&ret ~p[0]/finish
+}
+
+; Neither a hit nor exhaustion is usable until its transaction succeeds.
+&test "manifest lookup closes exactly the reads it opens" {
+	~p: %Probe = zeroinitializer
+	~s: %Store = zeroinitializer
+	~s/ctx = bitcast ptr &addr(~p) to ptr
+	~s/begin = @probe.begin
+	~s/seek = @probe.seek
+	~s/end = @probe.end
+	&try(none) @manifest.next(~s, 0, 0)
+	&try icmp eq i64 ~p/begins, 1
+	&try icmp eq i64 ~p/seeks, 0
+	&try icmp eq i64 ~p/commits, 0
+	&try icmp eq i64 ~p/aborts, 0
+	~p/admit = true
+	&try(none) @manifest.next(~s, 0, 0)
+	~p/key = &s"L\00\00\00\00\00\00\00\00\00\01\00\00\00\00\00\00"
+	&try(none) @manifest.next(~s, 0, 0)
+	&try icmp eq i64 ~p/commits, 2
+	~p/finish = true
+	%round = &try(success) @manifest.next(~s, 0, 0)
+	&try icmp eq i64 %round, 256
+	~p/key = zeroinitializer
+	%empty = &try(success) @manifest.next(~s, 0, 0)
+	&try icmp eq i64 %empty, 0
+	~p/key = &s"L\00\00\00\00\00\00\00\00"
+	&try(none) @manifest.next(~s, 0, 0)
+	&try icmp eq i64 ~p/commits, 5
+	~p/key = &s"L\00\00\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00"
+	&try(none) @manifest.next(~s, 0, 0)
+	&try icmp eq i64 ~p/aborts, 1
+	&try icmp eq i64 ~p/commits, 5
+	&try icmp eq i64 ~p/begins, 7
+	&try icmp eq i64 ~p/seeks, 6
 }

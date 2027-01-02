@@ -7,7 +7,7 @@ import ctypes as c
 from pathlib import Path
 import tempfile
 
-from retained import HERE, ROOT, Voter, bind, build_library, jump, packet, quorum, require, signed
+from retained import HERE, ROOT, Voter, bind, build_library, jump, keys, packet, quorum, require, signed
 
 BUSY, ERROR, COVERED, VISITED, COMMIT, HANDOFF, STALE, EXTENDED = range(-2, 6)
 
@@ -154,6 +154,7 @@ def main():
             bind(image)
             image.rx_forward.argtypes = [c.c_void_p, c.POINTER(Pass), c.c_uint64]
             image.rx_forward.restype = c.c_int64
+            keys(image, out, Pass)
             churn(image, out)
             service(image, out)
             behind(image, out)

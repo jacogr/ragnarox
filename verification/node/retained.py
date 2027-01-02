@@ -14,7 +14,7 @@ from time import perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "verification/finality"))
-from live import Voter, bind, build_library, packet, require, signed
+from live import Voter, bind, build_library, packet, require, signed, stored_rows
 
 BUSY, ERROR, END, VISITED, COMMIT, HANDOFF, STALE = range(-2, 5)
 
@@ -139,7 +139,7 @@ def successive(image, out):
     v.close()
 
 
-def keys(image, out):
+def keys(image, out, cursor_type=Cursor):
     """Insert malformed keys only while the native writer is closed."""
     v = Voter(image, out / "keys")
     prefix = b"L" + bytes(8)
@@ -155,7 +155,7 @@ def keys(image, out):
         db.execute("insert into rx values (?,?)", (b"L" + bytes([1]) + bytes(8), b"x"))
         db.commit()
     v = Voter(image, v.path, False)
-    cursor = Cursor()
+    cursor = cursor_type()
     # The successor with its full eight-byte suffix is a valid round.
     for number in rounds:
         cursor.visit(v, VISITED, number)
@@ -168,12 +168,14 @@ def keys(image, out):
             db.execute("insert into rx values (?,?)", (key, b"x"))
             db.commit()
         v = Voter(image, v.path, False)
-        cursor = Cursor()
+        cursor = cursor_type()
         # Only the malformed successor sorts after the first valid round.
         if suffix == short:
             cursor.visit(v, VISITED, rounds[0])
+        before = stored_rows(v)
         cursor.visit(v, ERROR)
         v.close()
+        require(stored_rows(v) == before, "failed lookup changed durable rows")
         with closing(sqlite3.connect(v.path)) as db:
             db.execute("delete from rx where k=?", (key,))
             db.commit()
