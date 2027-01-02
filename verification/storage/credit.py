@@ -59,22 +59,22 @@ class Policy:
         free = (c.c_uint64 * 3)()
         return self.owner.lib.free(self.owner.p, free) and all(n <= x for n, x in zip(need, free))
 
-    def submit(self, rows, after, uncertain):
+    def submit(self, rows, after):
         """An ambiguous finish ends all permission to submit on this owner."""
         self.state = "fenced"
-        staged = self.owner.put(rows, fail=uncertain)
+        staged, committed = self.owner.attempt(rows)
         require(staged == len(rows), "unexpected partial staging")
         # Never turn an uncertain outcome into a successful response.
-        if uncertain:
+        if not committed:
             return False
         self.state = after
         return True
 
-    def reserve(self, uncertain=False):
+    def reserve(self):
         """Prepay the worst completion before the first durable write."""
         need = total(cost(self.intent), self.bound)
         return (not self.probe and self.state == "empty" and self.fits(need)
-                and self.submit(self.intent, "acquired", uncertain))
+                and self.submit(self.intent, "acquired"))
 
     def recover(self, batches):
         """Reconstruct only pending or complete from the independently pinned prefix."""
@@ -102,9 +102,9 @@ class Policy:
         # Reopened pending work remains charged even without a completion right.
         if self.state in ("pending", "acquired"):
             need = total(need, self.bound)
-        return self.fits(need) and self.submit(rows, self.state, False)
+        return self.fits(need) and self.submit(rows, self.state)
 
-    def complete(self, intent, rows, uncertain=False):
+    def complete(self, intent, rows):
         """Compare a later opaque reply to independent fixture bytes before staging."""
         charge = cost(rows)
         return (not self.probe and self.state == "acquired" and tuple(intent) == self.intent
@@ -113,7 +113,7 @@ class Policy:
                 and all(x <= y for x, y in zip(charge, self.bound))
                 and (len(rows) == 1 or charge == self.bound)
                 and self.fits(charge) and matches(self.intent, rows)
-                and self.submit(rows, "complete", uncertain))
+                and self.submit(rows, "complete"))
 
 
 def inspect(owner, batches):
@@ -189,7 +189,7 @@ def faults(lib, root, intent, reply):
                 batches.append(intent)
             prior = expected(batches)[0]
             require(lib.fault(owner.p, lost), "arm cut")
-            ok = gate.complete(intent, reply, uncertain=True) if completing else gate.reserve(uncertain=True)
+            ok = gate.complete(intent, reply) if completing else gate.reserve()
             require(not ok and gate.state == "fenced", "ambiguous result")
             require(not lib.begin(owner.p, False) and not lib.begin(owner.p, True), "native fence")
             require(not gate.compete(CLOCK), "policy fence")

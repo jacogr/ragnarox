@@ -168,6 +168,12 @@ class Owner:
 
     def put(self, rows, fail=False, stale=False):
         """Attempt one physical transaction with the supplied operation order."""
+        staged, committed = self.attempt(rows, stale)
+        require(committed != fail, "finish")
+        return staged
+
+    def attempt(self, rows, stale=False):
+        """Return the actual publication outcome without assuming a fault location."""
         require(self.lib.begin(self.p, True), "begin")
         # A stale finish must not affect a replacement's active writer.
         if stale:
@@ -179,8 +185,7 @@ class Owner:
             if not self.lib.put(self.p, key, len(key), value, len(value), replace):
                 break
             staged += 1
-        require(self.lib.finish(self.p, True) != fail, "finish")
-        return staged
+        return staged, self.lib.finish(self.p, True)
 
     def verify(self, visible):
         """Read back all surviving distinct keys, including final replacements."""
