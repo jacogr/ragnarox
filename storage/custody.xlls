@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Apply one authorized custody operation and publish a fresh serving view.
@@ -8,7 +8,7 @@
 	@custody.split, @custody.audited, @custody.release }
 &import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.read, @store.write }
 &import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read }
-&import <rx-storage:time> { @time.advance }
+&import <rx-storage:time> { %TimePlan, @time.plan, @time.advance }
 &import <rx-storage:link> { @link.key }
 &import <rx-storage:column> { %ColumnSpace, @archive.identity, @archive.pack, @archive.unpack }
 &import <rx-storage:obligations> { @duties.pack, @duties.unpack }
@@ -77,14 +77,17 @@ define private i1 @custody.change(&ref %Custody ~out, &const %CustodyTarget ~tar
 	&ret @custody.audited(~out, ~change/origin)
 }
 
-; Keep the shared clock, column and all fork duties in one transaction.
-define private i1 @custody.update(&const %Store ~s, &const %CustodyTarget ~target, &const %CustodyChange ~change,
-		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out, &ref i1 ~absent) {
+; A custody clock belongs to an initialized chain.
+define private i1 @custody.catalog(&const %Store ~s, &const %CustodyTarget ~target) {
 	~buf: %CatalogBytes
 	~m: %Catalog
 	&try @catalog.read(~target/cfg, ~s, ~buf, ~m)
-	&try icmp ne i64 ~m/count, 0
-	&try @time.advance(~s, ~clock/last)
+	&ret icmp ne i64 ~m/count, 0
+}
+
+; Resolve the authenticated column and duties after checking the clock.
+define private i1 @custody.rows(&const %Store ~s, &const %CustodyTarget ~target, &const %CustodyChange ~change,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out, &ref i1 ~absent) {
 	~digest: [32 x i8]
 	&try @archive.identity(~target, ~digest)
 	%id = @slice.from<&const i8>(&addr(~digest[0]), 32)
@@ -105,6 +108,39 @@ define private i1 @custody.update(&const %Store ~s, &const %CustodyTarget ~targe
 	}
 	@custody.release(~out, ~clock)
 	&ret true
+}
+
+; Keep the shared clock, column and all fork duties in one transaction.
+define private i1 @custody.update(&const %Store ~s, &const %CustodyTarget ~target, &const %CustodyChange ~change,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %Custody ~out, &ref i1 ~absent) {
+	&try @custody.catalog(~s, ~target)
+	&try @time.advance(~s, ~clock/last)
+	&ret @custody.rows(~s, ~target, ~change, ~clock, ~space, ~out, ~absent)
+}
+
+; Inspect only a fixed Read. Neither a candidate nor a double miss escapes.
+define private i1 @custody.plan(&const %Store ~s, &const %CustodyTarget ~target,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space, &ref %TimePlan ~plan) {
+	&try @custody.catalog(~s, ~target)
+	~plan = &try(success) @time.plan(~s, ~clock/last)
+	~change: %CustodyChange = zeroinitializer
+	~change/action = &CustodyAction::Read
+	~candidate: %Custody
+	~absent: i1 = false
+	&ret @custody.rows(~s, ~target, ~change, ~clock, ~space, ~candidate, ~absent)
+}
+
+; Use fresh disjoint scratch and authenticated time. The result predicts
+; only the clock effect of load. It grants no serving or acquisition right.
+define ?%TimePlan @storage.custody.inspect(&const %Store ~s, &const %CustodyTarget ~target,
+		&const %CustodyClock ~clock, &ref %CustodySpace ~space) {
+	; No writer is needed to classify this snapshot.
+	&if !@store.begin(~s, false) { &ret(none) }
+	~plan: %TimePlan
+	%ok = @custody.plan(~s, ~target, ~clock, ~space, ~plan)
+	; Discard the result on failed validation or finish.
+	&if !@store.finish(~s, %ok) { &ret(none) }
+	&ret ~plan
 }
 
 ; Callers authenticate assignments, origin ancestry, completion and time.

@@ -13,7 +13,7 @@ from fixture_runner import build_library, workspace
 from fork_archive import damage, journal, seal
 from legacy import column
 from prefix import le
-from resident import Owner, bind, require
+from resident import Owner, bind, inventory, require
 from restart import PROFILE, read_native_stopped
 
 FULL = struct.pack("<IIIQQQQI", 341, 600, 16, 235000000, 23500000000, 47000000, 16450000000, 19200)
@@ -81,6 +81,7 @@ def run(lib, root, full, legacy):
     errors = []
     faults = []
     active = txs
+    snapshot = None
 
     def close(mode, writes):
         """Check the live fence, then compare the exact result under stopped locks."""
@@ -96,19 +97,34 @@ def run(lib, root, full, legacy):
     @Cycle
     def cycle(mode):
         """Change leases only after matching the preceding committed prefix."""
-        nonlocal active
+        nonlocal active, snapshot
         # A failed receipt or reopen must stop the native callback immediately.
         try:
+            # The pinned reader never installs a test publisher.
+            if mode == 11:
+                owner.close()
+                require(snapshot == inventory(root), "inspection changed evidence")
+                owner.open(journal(store_id, active)[0], identity=store_id, limits=LIMITS)
+                return True
             # There are no permitted writes during damage tests.
             writes = phases.pop(0) if phases else []
             close(mode, writes)
+            # Switch to an independent read-only lease at the exact confirmed tip.
+            if mode == 10:
+                snapshot = inventory(root)
+                owner.open(journal(store_id, active)[0], identity=store_id, inspect=True,
+                           limits=(*LIMITS[:2], 0))
+                return True
             # Exercise each missing or malformed half in its own private store.
             if mode >= 2:
                 require(not phases and not legacy and active is txs, "damage order")
                 faults.append(mode)
-                key = (b"C" if mode in (2, 4) else b"D") + column(full, False)[:32]
+                key = (b"T" if mode in (6, 8) else b"M")
+                # Column and duty names include the exact assignment digest.
+                if mode < 6:
+                    key = (b"C" if mode in (2, 4) else b"D") + column(full, False)[:32]
                 owner.root = root.parent / f"{root.name}-{mode}"
-                active = damage(owner.root, store_id, txs, key, None if mode < 4 else bytes(1))
+                active = damage(owner.root, store_id, txs, key, None if mode in (2, 3, 6, 7) else bytes(1))
             # Reopen the original after a cold transition or a negative control.
             else:
                 owner.root = root
@@ -128,9 +144,9 @@ def run(lib, root, full, legacy):
     if errors:
         raise errors[0]
     require(ok and active is txs, (full, legacy, "fixture", len(txs)))
-    require(faults == ([] if legacy else [2, 3, 4, 5]), "damage cases")
+    require(faults == ([] if legacy else list(range(2, 10))), "damage cases")
     require(len(phases) == int(legacy), "checkpoints")
-    close(0, phases.pop() if legacy else [])
+    close(0, phases.pop() if legacy else [[clock(2**63 - 1)], [clock(2**63)]])
 
 
 def exercise(level="-O3"):

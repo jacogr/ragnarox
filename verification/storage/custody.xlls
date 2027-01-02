@@ -2,23 +2,123 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:writer> { %Writer, @writer.from }
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <rx-types:config> { @config.tiny, @config.full }
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
 &import <rx-assurance:column> { %Column, %CustodyRow, %CustodyTarget, @column.legacy, @column.complete }
 &import <rx-assurance:retention> { %Custody, %Obligation, %CustodyClock, @custody.holds, @custody.row, @custody.audit }
 &import <rx-assurance-tests:column> { @column.case }
 &import <rx-storage:column> { %ColumnSpace, @archive.pack, @archive.unpack }
-&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.finish }
 &include "resident.xlls"
-&import <rx-storage:time> { @time.write }
+&import <rx-storage:time> { @time.write, &TimePlan::Same, &TimePlan::Advance }
+&import <rx-network:custody> { @ce137.reopen }
 &import <rx-storage:catalog> { %Catalog, @catalog.write, @catalog.seal }
 &import <rx-storage:custody> { %CustodySpace, %CustodyChange,
-	&CustodyAction::Read, &CustodyAction::Attach, &CustodyAction::Split, &CustodyAction::Audited, @storage.custody, @storage.custody.load }
+	&CustodyAction::Read, &CustodyAction::Attach, &CustodyAction::Split, &CustodyAction::Audited, @storage.custody, @storage.custody.load, @storage.custody.inspect }
 
 ; The synchronous column callback borrows this stationary context only
 ; during @column.case. The host refreshes the same probe on each reopen.
 %Case = &struct { owner: ptr(%Probe), cycle: ptr(i1 (i8)) }
+
+%ClockTrace = &struct { db: %Store, readers: i8, writers: i8, reads: i8, writes: i8, ends: i8, fault: i8 }
+
+; Count requested modes even when the owner denies promotion.
+define private i1 @trace.begin(ptr %ctx, i1 %write) {
+	~p: ptr(%ClockTrace) = getelementptr %ClockTrace, ptr %ctx, i64 0
+	; An equal-second load must still acquire the writer.
+	&if %write {
+		~p[0]/writers = add i8 ~p[0]/writers, 1
+	; Clock inspection always requests a reader.
+	} &else {
+		~p[0]/readers = add i8 ~p[0]/readers, 1
+	}
+	&try icmp ne i8 ~p[0]/fault, 1
+	&ret @store.begin(~p[0]/db, %write)
+}
+
+; Refuse the D lookup after a valid clock decision.
+define private i1 @trace.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%ClockTrace) = getelementptr %ClockTrace, ptr %ctx, i64 0
+	~p[0]/reads = add i8 ~p[0]/reads, 1
+	; No early result may escape from the high-water comparison.
+	&if icmp eq i8 ~p[0]/fault, 2 { &try icmp ne i8 ~p[0]/reads, 3 }
+	%fn = ~p[0]/db/read
+	&ret %fn(~p[0]/db/ctx, %key, %dst, ~out)
+}
+
+; None of the traced calls may write even a single clock byte.
+define private i1 @trace.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	~p: ptr(%ClockTrace) = getelementptr %ClockTrace, ptr %ctx, i64 0
+	~p[0]/writes = add i8 ~p[0]/writes, 1
+	&ret false
+}
+
+; Suppress success only after releasing the real transaction.
+define private i1 @trace.end(ptr %ctx, i1 %ok) {
+	~p: ptr(%ClockTrace) = getelementptr %ClockTrace, ptr %ctx, i64 0
+	~p[0]/ends = add i8 ~p[0]/ends, 1
+	%fn = ~p[0]/db/end
+	&try %fn(~p[0]/db/ctx, %ok)
+	&ret icmp ne i8 ~p[0]/fault, 3
+}
+
+; Trace a single synchronous call with fresh counters.
+define private i1 @trace.clock(&const %Store ~db, &const %CustodyTarget ~t, &ref %CustodySpace ~space,
+		i64 %now, i8 %fault, i1 %load) {
+	~trace: %ClockTrace = zeroinitializer
+	~trace/db = ~db
+	~trace/fault = %fault
+	~s: %Store = zeroinitializer
+	~s/ctx = bitcast ptr &addr(~trace) to ptr
+	~s/begin = @trace.begin
+	~s/read = @trace.read
+	~s/write = @trace.write
+	~s/end = @trace.end
+	~clock: %CustodyClock
+	~clock/last = %now
+	; Only a real equal-second load may return the verified archive.
+	&if %load {
+		~out: %Custody
+		%held = &try(success) @storage.custody.load(~s, ~t, ~clock, ~space, ~out)
+		&try %held
+	; The inspector can return only the clock effect.
+	} &else &if icmp eq i8 %fault, 0 {
+		%plan = &try(success) @storage.custody.inspect(~s, ~t, ~clock, ~space)
+		&try icmp eq i8 %plan, &TimePlan::Advance
+	; A fault must suppress the decision.
+	} &else {
+		&try(none) @storage.custody.inspect(~s, ~t, ~clock, ~space)
+	}
+	&try icmp eq i8 ~trace/readers, &(zext i1 &(xor i1 %load, true) to i8)
+	&try icmp eq i8 ~trace/writers, &(zext i1 %load to i8)
+	&try icmp eq i8 ~trace/writes, 0
+	; A refused begin has neither reads nor a finish.
+	&if icmp eq i8 %fault, 1 {
+		&try icmp eq i8 ~trace/reads, 0
+		&ret icmp eq i8 ~trace/ends, 0
+	}
+	&try icmp eq i8 ~trace/ends, 1
+	%expected = select i1 &(icmp eq i8 %fault, 2), i8 3, i8 4
+	&ret icmp eq i8 ~trace/reads, %expected
+}
+
+; Check identical clock outcomes for an intact pair and a double miss.
+define private i1 @check.plan(&const %Store ~db, &const %CustodyTarget ~t, &ref %CustodySpace ~space, i64 %last) {
+	~clock: %CustodyClock
+	~clock/last = %last
+	%same = &try(success) @storage.custody.inspect(~db, ~t, ~clock, ~space)
+	&try icmp eq i8 %same, &TimePlan::Same
+	~clock/last = sub i64 %last, 1
+	&try(none) @storage.custody.inspect(~db, ~t, ~clock, ~space)
+	~fault: i8 = 0
+	; Compare success, failed begin, failed read and refused finish.
+	&while icmp ult i8 ~fault, 4 {
+		&try @trace.clock(~db, ~t, ~space, &(add i64 %last, 1), ~fault, false)
+		~fault = add i8 ~fault, 1
+	}
+	&ret true
+}
 
 ; A damaged column or duty must roll back time and preserve the sentinel.
 define private i1 @custody.broken(&const %Store ~db, &const %CustodyTarget ~t, &ref %CustodySpace ~space) {
@@ -26,6 +126,7 @@ define private i1 @custody.broken(&const %Store ~db, &const %CustodyTarget ~t, &
 	~clock/last = 2419400
 	~out: %Custody = zeroinitializer
 	~out/until = 42
+	&try(none) @storage.custody.inspect(~db, ~t, ~clock, ~space)
 	&try(none) @storage.custody.load(~db, ~t, ~clock, ~space, ~out)
 	&ret icmp eq i64 ~out/until, 42
 }
@@ -100,9 +201,10 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~clock/last = 500
 	&try(none) @storage.custody(~db, ~t, ~read, ~clock, ~storage)
 	~clock/last = 75
-	%missing = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	%missing = &try(success) @ce137.reopen(~db, ~t, %one, ~clock, ~storage, ~out)
 	&try !%missing
 	&try icmp eq i64 ~out/until, 42
+	&try @check.plan(~db, ~t, ~storage, 75)
 	~clock/last = 74
 	&try(none) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
 	; A lost commit reply cannot report even a double miss.
@@ -112,6 +214,8 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	&try %cycle(1)
 	~db = %owner[0]/store
 	&try icmp eq i64 ~out/until, 42
+	; Observe a possible advance before another transaction moves time further.
+	&try @check.plan(~db, ~t, ~storage, 76)
 	; An incomplete first delivery cannot create a duty or advance time.
 	~clock/last = 300
 	~change/delivery/received = false
@@ -125,6 +229,9 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~clock/last = 100
 	%attached = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try icmp eq i64 %attached/until, 2419300
+	; A previous plan to advance to 77 cannot override the new mark.
+	~clock/last = 77
+	&try(none) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
 	; An existing archive must not mask an incomplete new delivery.
 	~clock/last = 300
 	~change/origin = %two
@@ -152,12 +259,20 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~change/origin = %two
 	%oneLeft = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try icmp eq i64 %oneLeft/open, 1
-	&try %cycle(0)
+	; A pinned zero-staging reader can validate but cannot publish.
+	&try %cycle(10)
+	&try @check.plan(%owner[0]/store, ~t, ~storage, 101)
+	&try %cycle(11)
+	&try @trace.clock(%owner[0]/store, ~t, ~storage, 101, 0, true)
 	~db = %owner[0]/store
 	~change/action = &CustodyAction::Read
 	~clock/last = 100
 	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	~clock/last = 2419300
+	; An audited fork fails the origin check after committing T alone.
+	&try(none) @ce137.reopen(~db, ~t, %two, ~clock, ~storage, ~out)
+	&try icmp eq i64 ~out/until, 42
+	&try @trace.clock(~db, ~t, ~storage, 2419300, 0, true)
 	~recovered = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try @custody.holds(~recovered, ~t, %three, ~clock)
 	&try !@custody.holds(~recovered, ~t, %two, ~clock)
@@ -166,6 +281,7 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~db = %owner[0]/store
 	~clock/last = 2419301
 	; Expired exports still leave a readable audit obligation.
+	&try(success) @storage.custody.inspect(~db, ~t, ~clock, ~storage)
 	%expiredFound = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
 	&try %expiredFound
 	&try(none) @custody.row(~out, 2, ~clock)
@@ -193,12 +309,14 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	&try(none) @custody.audit(~replayed)
 	&try(none) @custody.row(~replayed, 0, ~clock)
 	; A closed archive remains present. Failed reads never replace the view.
+	&try @check.plan(~db, ~t, ~storage, 2419302)
 	%closed = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
 	&try %closed
 	&try(none) @custody.audit(~out)
 	~out/until = 42
 	~short = ~storage
 	~short/data/len = 1
+	&try(none) @storage.custody.inspect(~db, ~t, ~clock, ~short)
 	&try(none) @storage.custody.load(~db, ~t, ~clock, ~short, ~out)
 	; Force a physical clock publication before suppressing the reply.
 	~clock/last = 2419303
@@ -207,11 +325,10 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	&try %cycle(1)
 	~db = %owner[0]/store
 	&try icmp eq i64 ~out/until, 42
-	; The host supplies four independent journals with a missing or
-	; malformed column or duty. Return to the intact store after each.
+	; The host supplies missing and malformed C, D, T and M rows. Return to the intact store after each.
 	~fault: i8 = 2
 	; An intact read after every fault distinguishes damage from setup failure.
-	&while icmp ult i8 ~fault, 6 {
+	&while icmp ult i8 ~fault, 10 {
 		&try %cycle(~fault)
 		&try @custody.broken(%owner[0]/store, ~t, ~storage)
 		&try %cycle(0)
@@ -220,7 +337,13 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 		&try icmp eq i64 ~out/until, 2419301
 		~fault = add i8 ~fault, 1
 	}
-	&ret true
+	; Cross the signed boundary in a disposable archive, then reject regression.
+	~clock/last = 9223372036854775807
+	&try(success) @storage.custody.load(%owner[0]/store, ~t, ~clock, ~storage, ~out)
+	&try @check.plan(%owner[0]/store, ~t, ~storage, 9223372036854775807)
+	~clock/last = 9223372036854775808
+	&try(success) @storage.custody.load(%owner[0]/store, ~t, ~clock, ~storage, ~out)
+	&ret @check.plan(%owner[0]/store, ~t, ~storage, 9223372036854775808)
 }
 
 ; Exercise one complete assigned column, including its proof-page row.
@@ -269,6 +392,7 @@ define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %Custo
 	~change/action = &CustodyAction::Read
 	; No automatic fallback, even with live duties in the original database.
 	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~s)
+	&try @check.plan(~db, ~old, ~s, 101)
 	~prior = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
 	&try icmp eq i64 ~prior/open, 2
 	&try icmp eq i64 ~prior/until, 2419301
