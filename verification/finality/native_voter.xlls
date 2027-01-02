@@ -1,0 +1,108 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline Tiny voter. Bind one fresh lease and one stationary voter per admission.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.seek, @store.write, @store.finish }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.inspect, @resident.close }
+&import <rx-storage:tip> { %StoreID, %Tip }
+&include "voter_core.xlls"
+
+; Bound the five small structural records, their indexes and subsequent journal mutations.
+%NativeVoter = &struct {
+	live: %Live, owner: %Resident, lease: %ResidentLease,
+	rows: [512 x %JournalRow], log: [1048576 x i8], staging: [1048576 x i8]
+}
+
+; The host keeps this zeroed allocation alive until every alias has been discarded.
+define i64 @rx_native_size() {
+	&ret &sizeof(%NativeVoter)
+}
+
+; The first field is the unchanged voter ABI. Never copy it after binding.
+define i1 @rx_native_open(&ref %NativeVoter ~v, i32 %fd, i1 %create, i1 %inspect,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %expected) {
+	@live.buffers(~v/live)
+	~space: %ResidentSpace = zeroinitializer
+	~space/log = @slice.from(&addr(~v/log[0]), 1048576)
+	~space/rows = @slice.from(&addr(~v/rows[0]), 512)
+	; A stopped snapshot can only inspect a previously admitted store.
+	&if %inspect {
+		&try !%create
+		&ret @resident.inspect(~v/owner, ~v/lease, %fd, %id[0], %expected[0], ~space, ~v/live/db)
+	}
+	~space/staging = @slice.from(&addr(~v/staging[0]), 1048576)
+	&ret @resident.open(~v/owner, ~v/lease, %fd, %create, %id[0], %expected[0], ~space, ~v/live/db)
+}
+
+; Separate admission from replay so even a failed replay gets a checked close.
+define i1 @rx_native_start(&ref %NativeVoter ~v, ptr(&const %Bytes) %fields, i1 %start) {
+	&ret @live.start(~v/live, %fields, %start)
+}
+
+; Capture only a quiescent controller head, never a tip read back from disk.
+define i1 @rx_native_head(&ref %NativeVoter ~v, ptr(%Tip) %out) {
+	&try icmp eq i8 ~v/owner/phase, 2
+	&try !~v/lease/session/active
+	&try !~v/lease/session/fenced
+	%out[0] = ~v/lease/session/head
+	&ret true
+}
+
+; Each triple carries the previous key extended by zero, the next key and its value.
+; The trailing lower bound must prove exhaustion, including for an empty database.
+define private i1 @native.match(&const %Store ~s, ptr(&const %Bytes) %fields, i64 %count) {
+	~buf: [8192 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 8192)
+	~i: i64 = 0
+	; Compare every exact key and value in one read transaction.
+	&while icmp ult i64 ~i, %count {
+		%at = mul i64 ~i, 3
+		%key = %fields[&(add i64 %at, 1)]
+		%next = &try(success) @store.seek(~s, %fields[%at], zeroinitializer, %dst)
+		&try %next/found
+		&try @str.equal(%next/value, %key)
+		%row = &try(success) @store.read(~s, %key, %dst)
+		&try %row/found
+		&try @str.equal(%row/value, %fields[&(add i64 %at, 2)])
+		~i = add i64 ~i, 1
+	}
+	%last = &try(success) @store.seek(~s, %fields[&(mul i64 %count, 3)], zeroinitializer, %dst)
+	&ret xor i1 %last/found, true
+}
+
+; Always end the transaction, including after a mismatch.
+define i1 @rx_native_match(&ref %NativeVoter ~v, ptr(&const %Bytes) %fields, i64 %count) {
+	&try @store.begin(~v/live/db, false)
+	%ok = @native.match(~v/live/db, %fields, %count)
+	&try @store.finish(~v/live/db, true)
+	&ret %ok
+}
+
+; Force a staging refusal or an uncertain publication independently of admission.
+define i1 @rx_native_fault(&ref %NativeVoter ~v, ptr(&const %Bytes) %fields, i1 %uncertain) {
+	&try @store.begin(~v/live/db, true)
+	%capacity = ~v/lease/session/staging/bytes/len
+	; No new mutation can fit in the remaining staging buffer.
+	&if !%uncertain { ~v/lease/session/staging/bytes/len = ~v/lease/session/staging/pos }
+	%staged = @store.write(~v/live/db, %fields[0], %fields[1], true)
+	~v/lease/session/staging/bytes/len = %capacity
+	; A staged mutation reaches the publisher but exceeds its replay limit.
+	&if %uncertain { ~v/owner/limit = 0 }
+	%committed = @store.finish(~v/live/db, true)
+	&try !%committed
+	&try icmp eq i1 %staged, %uncertain
+	&try icmp eq i1 ~v/lease/session/fenced, %uncertain
+	; A fenced writer cannot even start a read via the original adapter.
+	&if %uncertain { &try !@store.begin(~v/live/db, false) }
+	&ret true
+}
+
+; Check release independently of the preceding operation and test a retained alias.
+define i1 @rx_native_close(&ref %NativeVoter ~v) {
+	~alias = ~v/live/db
+	&try @resident.close(~v/owner)
+	&ret xor i1 &(@store.begin(~alias, false)), true
+}
