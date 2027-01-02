@@ -1,0 +1,78 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated clean handoff only. The controller owns fixed-size identity and tip buffers.
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <unistd.h> { @close }
+&import <rx-node:archive> { @node.initialize, @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:tip> { %StoreID, %Tip }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+
+; Validate raw mode before constructing an i1. Pin SHA-256 of the Tiny catalog geometry.
+define private i1 @fixture.identity(ptr(&const i8) %raw, &const %Start ~start, &ref %StoreID ~id) {
+	&try icmp eq i8 %raw[96], 0
+	&try @str.equal(~start/block/target/hash, &(@slice.from<&const i8>(&addr(%raw[32]), 32)))
+	%profile = @slice.from<&const i8>(&addr(%raw[64]), 32)
+	&try @str.equal(%profile, &s"\43\11\25\E7\EB\BE\F1\41\4D\F2\4B\3B\30\FF\26\DE\46\06\C2\DE\C0\5B\90\03\88\73\FB\C5\8A\75\EE\6D")
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/instance[0]), ptr %raw, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/genesis[0]), ptr &addr(%raw[32]), i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/profile[0]), ptr &addr(%raw[64]), i64 32, i1 false)
+	~id/light = false
+	&ret true
+}
+
+; An existing archive must verify without running initialization again.
+define private i1 @fixture.check(&const %Store ~db, &const %Start ~start, i1 %create) {
+	; Publish both genesis and the position binding only on explicit creation.
+	&if %create { &try @node.initialize(~db, ~start) }
+	&ret @node.recover.at(~db, ~start, false, 0)
+}
+
+; Distinguish invalid inputs, physical refusal, logical refusal and failed shutdown.
+define i64 @rx_native_start(i32 %parent, i1 %create, ptr(&const i8) %config, i64 %length,
+		ptr(&const i8) %raw, ptr(&const %Tip) %expected, i1 %fault, ptr(%Tip) %out) {
+	~slots: %GenesisRows
+	; Decode the independent configuration before touching the directory.
+	&if %decoded = @node.config(@slice.from<&const i8>(%config, %length), ~slots) {
+		~start = %decoded
+		~id: %StoreID
+		; Reject a different genesis, profile or archive mode before creation.
+		&if !@fixture.identity(%raw, ~start, ~id) { &ret 0 }
+		~log: [70000 x i8]
+		~stage: [70000 x i8]
+		~rows: [8 x %JournalRow]
+		~space: %ResidentSpace
+		~space/log = @slice.from(&addr(~log[0]), 70000)
+		~space/staging = @slice.from(&addr(~stage[0]), 70000)
+		~space/rows = @slice.from(&addr(~rows[0]), 8)
+		~owner: %Resident = zeroinitializer
+		~lease: %ResidentLease = zeroinitializer
+		~db: %Store
+		; Admission owns both locks and rejects unrecognized members.
+		&if !@resident.open(~owner, ~lease, %parent, %create, ~id, %expected[0], ~space, ~db) { &ret 1 }
+		%verified = @fixture.check(~db, ~start, %create)
+		%busy = or i1 ~lease/session/active, ~lease/session/fenced
+		; Close every admitted owner, including a physically valid but unusable archive.
+		&if or i1 %busy, &(xor i1 %verified, true) {
+			; Never mask a shutdown error as a successful negative control.
+			&if !@resident.close(~owner) { &ret 3 }
+			&ret 2
+		}
+		; Force a checked close failure without any intervening descriptor allocation.
+		&if %fault {
+			%ignored = @close(~owner/root)
+		}
+		; No other caller, callback or store copy can mutate this private session.
+		~candidate = ~lease/session/head
+		; Publish the owned copy only after terminal shutdown succeeds.
+		&if !@resident.close(~owner) { &ret 3 }
+		%out[0] = ~candidate
+		&ret 4
+	}
+	&ret 0
+}
