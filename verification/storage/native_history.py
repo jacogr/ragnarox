@@ -40,6 +40,7 @@ def exercise(level="-O3"):
         def cycle(mode):
             """Capture callback errors for propagation outside the native stack."""
             nonlocal completed
+            # Check this prefix before releasing the next lease to the fixture.
             try:
                 txs = prefixes[completed]
                 prior = len(prefixes[completed - 1]) if completed else 0

@@ -38,10 +38,10 @@ def catalog(count, revision, best, eligible, finalized=GENESIS, observed=0):
 
 
 def imports(left, *, third=False):
-    """Build the three import transactions and ordered targets without native code."""
+    """Encode genesis, two siblings and an optional fourth block descending from left."""
     transactions, targets = [], []
-    # The genesis clock and immutable block, link and index precede the catalog upsert.
     values = (b"genesis", left, b"right") + ((b"third",) if third else ())
+    # The genesis clock and immutable block, link and index precede the catalog upsert.
     for slot, value in enumerate(values):
         root = tree({bytes(31): value})[0]
         # Genesis has neither a transition sealer nor an extrinsic suffix.
