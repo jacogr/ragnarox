@@ -18,7 +18,8 @@ import time
 
 from client import connect, query
 from observe import stalled
-from query import check_stopped, identity, tip
+from query import check_stopped, identity
+from prefix import tip
 
 ROOT = Path(__file__).resolve().parents[2]
 
