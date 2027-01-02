@@ -167,3 +167,24 @@ signing restart. Missing and altered work both leave six announcements
 without judgments or a selected release. Their identical outcomes do
 not identify which input the controller supplied. Use the single-owner
 check for partial traces and other fixtures with the same release.
+
+## Isolated native journal fixture
+
+Run `python3 -B verification/storage/test_native_stopped.py` after setup.
+The test builds disposable journal bytes using Python and exercises
+`read_native_stopped(directory, store_id=..., trusted_tip=...)` separately
+from the SQLite command line above. The caller must wait for owner exit,
+supply a private directory under trusted parents and provide independent
+immutable bytes for the full-mode StoreID and the exact RXT1 head.
+The caller owns trust provisioning and the binding to the expected
+instance, genesis, profile and validator position. Never take the expected
+head from the directory under inspection.
+
+The reader takes nonblocking exclusive locks on the directory and then
+`db/lock`. It accepts only the empty gate, log and tip inside `db`.
+It verifies the complete journal up to exact EOF, including overwritten
+rows. Even an empty log needs its own explicitly trusted generation-zero
+tip. Pending files and later generations fail. No files are repaired.
+The resulting byte map can be passed to the separate logical checks in
+`inspect`. Journal verification alone cannot authorize signing or detect
+rollback of both the archive and the caller's trusted inputs.
