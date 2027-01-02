@@ -7,9 +7,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 The node opens only the public [Tiny report
 branch genesis](../network/VALIDATORS.md#signed-report-branch). The
-native executable owns the writer and optionally pumps two loopback
-listeners with authenticated JAMNP-S greetings. The ordinary build
-accepts genesis catalogs. The explicit public Tiny signing build can
+ordinary executable holds an exclusive archive lock and can run two loopback
+listeners with authenticated JAMNP-S greetings. It initializes a native genesis archive and
+reopens it read-only. The explicit public Tiny signing build can
 produce and import signed blocks, replay its archive and participate in
 the [six-process local network](PANEL.md).
 
@@ -42,34 +42,32 @@ and the configuration under the operator's control. Do not move or
 replace files while the node runs. Public test positions are reproducible
 by anyone and unsuitable for production.
 
-The `init` command exclusively creates `node.sqlite`. It exits only
-after checking the initial rows and closing the store. A failed
-initialization may leave a partial directory. Preserve that directory
-for inspection and use a fresh directory for a new fixture. The `run`
-command requires the existing archive. It prints `ready` after
-recovery. Send SIGINT or SIGTERM, wait for exit status zero, then use
-the same `run` command to reopen. Both commands take a nonblocking
-exclusive lock on the directory before opening SQLite and release it
-after SQLite closes. Every writer must cooperate with that lock.
+The ordinary `init` command creates a private `native/` child and writes
+the genesis archive under `native/db/`. It exits only after checking
+the initial rows and closing the store. A failed initialization may
+leave a partial directory. Preserve that directory for inspection and
+use a fresh directory for a new fixture. The `run` command requires an
+existing complete archive. It prints `ready` after read-only recovery.
+Send SIGINT or SIGTERM, wait for exit status zero, then use the same
+`run` command to reopen. Both commands hold a nonblocking exclusive
+directory lock through archive shutdown. Use an absolute path without
+a trailing slash. The filesystem root and final symlinks are refused.
 
-### Temporary unsigned native build
+### Existing directories
 
-For the genesis-only native archive, start with the commands below.
-On a clean checkout, run the two Cargo commands and the `public.py`
-command from the build example above between the build and the lifecycle
-test. Skip fixture generation when `build/public-tiny` is already populated.
+Use separate data directories for ordinary and public fixture builds.
+The ordinary build refuses `node.sqlite` and its journal, WAL and SHM
+sidecars. The explicit public and recovery builds use SQLite and refuse
+any `native` entry, including a partial directory or dangling symlink.
+No command converts an archive or falls back to another format.
+Keep existing SQLite directories intact and retain the compatible
+executable for them. Initialize a separate directory for a new ordinary
+fixture. Never reuse an ordinary directory for signing.
 
-```sh
-make node-native-plain
-python3 -B verification/node/plain_lifecycle.py build/ragnarox-native-plain build/public-tiny
-```
-
-This separate executable uses the same CLI. Initialize a fresh private
-directory for each position. It creates `native/` and reopens it read-only.
-It refuses SQLite layouts and never converts an existing directory.
-Setup may still fetch the SQLite sources. The executable links neither
-SQLite nor the signing archive. The default and signed builds below
-continue to use SQLite.
+The native instance label and configuration binding check local
+consistency. They cannot detect a matching clone or rollback. The
+ordinary owner only accepts the two genesis transactions and cannot
+authorize signing.
 
 ## Identity and recovery
 
@@ -80,7 +78,7 @@ The record binds Tiny geometry, the exact genesis header and its
 trie root and state commitment in the header. The position selects the
 public validator at that ordered index.
 
-Initialization imports the anchor through the SQLite-backed `%Store`,
+Initialization imports the anchor through the selected `%Store`,
 then inserts the 32-byte BLAKE2b-256 digest of the complete configuration
 under the four-byte key `RXN1`. A missing marker fails recovery even if
 the initial block was committed. Reopening checks this binding, the
@@ -90,8 +88,9 @@ from configuration on restart.
 
 ## Optional loopback listeners
 
-The node build links the pinned Google QUICHE adapter, its BoringSSL
-dependency and SQLite directly into the executable. The build downloads
+The ordinary build links the pinned Google QUICHE adapter and its
+BoringSSL dependency without SQLite or the public signing archive.
+Setup may still fetch the SQLite sources. The build downloads
 and verifies Bazel as described in the [transport build guide](../network/transport/README.md).
 The separate verification library is unnecessary at runtime.
 
@@ -141,7 +140,7 @@ stream drained during the check. The ordinary executable omits this trace.
 The test requires all eighteen directed greetings on the Tiny grid.
 
 ```sh
-make setup storage-sqlite
+make setup
 tools/native-xllc build node/main.xlls -O3 -Dnode_trace --emit=obj -o build/node.o
 bash network/transport/build.sh node
 python3 -B verification/node/grid.py build/ragnarox build/public-tiny
@@ -161,10 +160,10 @@ build/ragnarox run "$PWD/build/node-0" build/public-tiny/0.rxn --mcp
 
 Configure the MCP client to invoke the same standalone executable with
 arguments `mcp` and the absolute directory. This stdio mode connects to
-the running owner and never opens SQLite. The owner steps the bounded
+the running owner and never opens the archive. The owner steps the bounded
 [query service](../mcp/README.md) with a fresh immutable head snapshot
 between commits.
-Shutdown closes the service before releasing the writer lock.
+Shutdown closes the service before releasing the archive lock.
 
 ```sh
 python3 -B verification/node/observer.py build/ragnarox build/public-tiny
@@ -230,11 +229,30 @@ BoringSSL verification has different acceptance rules and cannot override
 a consensus rejection. The fixture build initializes these providers before signing.
 
 
+### Archive compatibility checks
+
+With the public Tiny configurations prepared, preserve each executable
+before the next build replaces `build/ragnarox`. The recovery image uses
+the [proof-only build](PANEL.md) flags. The checks use disposable
+directories and no signing clock.
+
+```sh
+make node-public-tiny
+cp build/ragnarox build/public-node
+python3 -B verification/node/lifecycle.py build/public-node build/public-tiny --sqlite
+tools/native-xllc build node/main.xlls -O3 -Dnode_public_tiny -Dnode_recovery_only --emit=obj -o build/node-public-tiny.o
+bash network/transport/build.sh node public-tiny
+cp build/ragnarox build/recovery-node
+make node
+python3 -B verification/node/plain_lifecycle.py build/ragnarox build/public-tiny --public-images build/public-node build/recovery-node
+```
+
 ## Signed local operation
 
 The [six-process harness](PANEL.md) appends an LE64 Unix epoch in
 seconds to the 2,428-byte RXL1 layout before launching the owners.
-Only `make node-public-tiny` accepts this profile. Use the same
+Only `make node-public-tiny` accepts this profile for signing. Rebuild it
+after the compatibility checks and initialize a separate directory. Use the same
 `run DATA_DIR CONFIG --loopback LAYOUT --mcp` command as above.
 The timestamp and any extra fixture bytes are committed by their
 BLAKE2b-256 digest under `RXD1` in the data directory. Each owner

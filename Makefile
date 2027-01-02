@@ -21,8 +21,10 @@ check-bridges: setup
 	XLLC="$(XLLC)" tools/native-xllc check verification/node/combined.xlls
 	# Compile the opt-in driver without running the wall-clock scenarios.
 	XLLC="$(XLLC)" tools/native-xllc check node/main.xlls -Dnode_public_tiny
+	# Keep signed recovery imports independent of ordinary startup.
+	XLLC="$(XLLC)" tools/native-xllc check node/main.xlls -Dnode_public_tiny -Dnode_recovery_only
 	# Check unsigned native startup independently of the signed driver.
-	XLLC="$(XLLC)" tools/native-xllc check node/main.xlls -Dnode_native_plain
+	XLLC="$(XLLC)" tools/native-xllc check node/main.xlls
 
 check-release: check-bridges
 	XLLC="$(XLLC)" tools/native-xllc test tests -O3
@@ -57,17 +59,11 @@ verify-network-transport: setup network-transport
 	XLLC="$(XLLC)" python3 -B verification/network/adapter.py build/network/librx_transport.so verification/network/identities.py
 	XLLC="$(XLLC)" python3 -B verification/network/cross.py build/network/librx_transport.so verification/network/identities.py
 
-# Build the opt-in public Tiny node separately from routine checks.
+# Build the ordinary unsigned Tiny node separately from routine checks.
 .PHONY: node
-node: setup storage-sqlite
+node: setup
 	XLLC="$(XLLC)" tools/native-xllc build node/main.xlls -O3 --emit=obj -o build/node.o
 	bash network/transport/build.sh node
-
-# Keep the unsigned native archive build separate during migration.
-.PHONY: node-native-plain
-node-native-plain: setup
-	XLLC="$(XLLC)" tools/native-xllc build node/main.xlls -Dnode_native_plain -O3 --emit=obj -o build/node-native-plain.o
-	bash network/transport/build.sh node-native-plain
 
 # Link only public Tiny fixture identities into this explicitly selected build.
 .PHONY: node-public-tiny

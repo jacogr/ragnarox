@@ -14,6 +14,7 @@ import tempfile
 
 from native_start import GENESIS, GEOMETRY, ROOT, anchor, digest, expected, history, le, require, seal
 from faults import instrument
+from lifecycle import snapshot
 
 INSTANCE = digest(b"private disposable plain fixture")
 LEGACY = ("node.sqlite", "node.sqlite-journal", "node.sqlite-wal", "node.sqlite-shm")
@@ -31,23 +32,6 @@ def bind(path):
     lib.rx_plain.argtypes = [c.c_int, ptr, n, c.c_bool, ptr, n, ptr, n, ptr, n, ptr, n, ptr]
     lib.rx_plain.restype = c.c_bool
     return lib
-
-
-def snapshot(root):
-    """Preserve caller files, reserved names, socket inodes and link text on refusal."""
-    state = {}
-    # Never open a socket or follow an unrelated link.
-    for path in root.rglob("*"):
-        info = path.lstat()
-        value = None
-        # The link target is also checked independently outside the root.
-        if path.is_symlink():
-            value = os.readlink(path)
-        # Compare actual file contents including all native members.
-        elif path.is_file():
-            value = path.read_bytes()
-        state[path.relative_to(root)] = (info.st_ino, info.st_mode, value)
-    return state
 
 
 def invoke(lib, root, cfg, create, label, replay, rows, size, barrier=False, unfinished=False):

@@ -5,6 +5,7 @@
 
 import argparse
 from contextlib import closing, contextmanager
+import os
 from pathlib import Path
 import select
 import shutil
@@ -48,20 +49,32 @@ def running(command, stop):
                 child.kill()
 
 
+def snapshot(root):
+    """Preserve caller files, reserved names, socket inodes and link text on refusal."""
+    state = {}
+    # Never open a socket or follow an unrelated link.
+    for path in root.rglob("*"):
+        info = path.lstat()
+        value = None
+        # The link target is also checked independently outside the root.
+        if path.is_symlink():
+            value = os.readlink(path)
+        # Compare actual file contents including all native members.
+        elif path.is_file():
+            value = path.read_bytes()
+        state[path.relative_to(root)] = (info.st_ino, info.st_mode, value)
+    return state
+
+
 def rejected(command):
-    """Compare every directory entry and file byte across failed recovery."""
+    """Preserve both flat SQLite directories and nested native archives on refusal."""
     directory = command[2]
-
-    def contents():
-        """Include SQLite journals and any unexpected sibling files."""
-        return {p.name: p.read_bytes() for p in directory.iterdir()}
-
-    before = contents()
+    before = snapshot(directory)
     once(command, 1)
-    require(contents() == before, ("failed startup changed data", command))
+    require(snapshot(directory) == before, ("failed startup changed data", command))
 
 
-def check(binary, configs, path):
+def check_sqlite(binary, configs, path):
     """Compare every initial row and independently damage each archive component."""
     import sqlite3
 
@@ -123,17 +136,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("configs", type=Path)
+    parser.add_argument("--sqlite", action="store_true", help="test the explicit public Tiny image")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         runtime = Path(directory)
         binary = runtime / "ragnarox"
         shutil.copy(options.binary, binary)
+        # Run the ordinary lifecycle unless the caller explicitly selected the SQL fixture.
+        if not options.sqlite:
+            from plain_lifecycle import check
+            check(binary, options.configs, runtime)
+            print("unsigned native lifecycle passed")
+            return
         # Supply only the two public inputs needed to exercise identity binding.
         for name in ("0.rxn", "1.rxn"):
             shutil.copyfile(options.configs / name, runtime / name)
         data = runtime / "data"
         data.mkdir(mode=0o700)
-        check(binary, runtime, data)
+        check_sqlite(binary, runtime, data)
 
 
 # No child process is started by imports.
