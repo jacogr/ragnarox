@@ -1,0 +1,172 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Replay public wires in an isolated resident owner with no signing implementation.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:reader> { @reader.from, @reader.le32, @reader.take, @reader.empty }
+&import <lib:str> { @str.equal }
+&import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
+&import <llvm:memory> { @llvm.memset.p0.i64 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-chain:history> { %Chain, %ChainEntry, @chain.start, @chain.find, @chain.target }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:tip> { %StoreID, %Tip }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <rx-node:archive> { @node.initialize, @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-node:owned> { &HistoryBudget }
+&import <rx-node:localchain> { %Branch, @history.branch, @branch.start, @branch.restore, @branch.receive, @branch.author }
+
+; Observe every external Thin request including those made during restore.
+declare i64 @rx_attempts()
+
+; A full chain serves its history without admitting either a local or remote child.
+define private i1 @probe.full(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %next) {
+	%last = add i32 ~b/last, 0
+	&try @branch.author(~b, ~chain, 366)
+	&try icmp eq i32 ~b/last, %last
+	%parent = &try(success) @chain.find(~chain, @slice.from<&const i8>(%next/data, 32))
+	%accepted = &try(success) @branch.receive(~b, ~chain, %next, %parent, 480)
+	&try !%accepted
+	&ret icmp eq i64 ~chain/count, ~chain/entries/len
+}
+
+; Establish that missing backing fails before the identical eligible request reaches a VRF.
+define private i1 @probe.spare(&ref %Branch ~b, &ref %Chain ~chain, i1 %short) {
+	%last = add i32 ~b/last, 0
+	; A missing spare and no remaining credit terminate this owner.
+	&if %short {
+		~b/records/spare = null
+		~b/records/credit = 0
+		&try !@branch.author(~b, ~chain, 366)
+		&try icmp eq i32 ~b/last, %last
+		&ret icmp eq i64 &(@rx_attempts()), 0
+	}
+	&try icmp eq i64 &(@rx_attempts()), 0
+	&try @branch.author(~b, ~chain, 366)
+	&try icmp eq i32 ~b/last, 61
+	&try icmp eq i64 ~chain/count, 64
+	&ret icmp eq i64 &(@rx_attempts()), 1
+}
+
+; Compare the selected entry and durable head even when later siblings remain retained.
+define private i1 @probe.best(&const %Branch ~b, &const %Chain ~chain, i64 %index, i32 %slot) {
+	&try ~b/heads/eligible
+	&try icmp eq i64 ~b/best, %index
+	%target = &try(success) @chain.target(~chain, %index)
+	&try icmp eq i32 ~chain/entries/data[%index]/slot, %slot
+	&ret @str.equal(~b/heads/best/hash, %target/hash)
+}
+
+; Check every retained wire against the source after replay and all later admissions.
+define private i1 @probe.history(&const %Store ~db, &const %Start ~start, %Bytes %frames,
+		i64 %before, i64 %after, i64 %limit, i1 %short, &ref %Arena ~arena) {
+	&try @node.recover.at(~db, ~start, true, 480)
+	; The plain recovery path must never accept an advanced catalog.
+	&if icmp ugt i64 %before, 1 { &try !@node.recover.at(~db, ~start, false, 0) }
+	%b = @arena.alloc<%Branch>(~arena, 1)
+	&try icmp ne ptr %b, null
+	call void @llvm.memset.p0.i64(ptr %b, i8 0, i64 &sizeof(%Branch), i1 false)
+	~left: i64 = &HistoryBudget
+	&try @history.branch(%b[0], ~arena, ~left)
+	%entries = @arena.alloc<%ChainEntry>(~arena, %limit)
+	&try icmp ne ptr %entries, null
+	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
+		~start/block/target/root, @slice.from(%entries, %limit))
+	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
+	; A short chain slice must refuse the full archive before replaying a child.
+	&if icmp ult i64 %limit, %before {
+		&try !@branch.restore(%b[0], ~chain, 480)
+		&ret icmp eq i64 ~chain/count, 1
+	}
+	&try @branch.restore(%b[0], ~chain, 480)
+	&try icmp eq i64 ~chain/count, %before
+	~r = @reader.from(%frames)
+	~wires: [65 x %Bytes] = zeroinitializer
+	~i: i64 = 1
+	; Every parent must be present in the authenticated earlier prefix.
+	&while icmp ule i64 ~i, 64 {
+		%n = &try(success) @reader.le32(~r)
+		&try icmp uge i32 %n, 32
+		%wire = &try(success) @reader.take(~r, &(zext i32 %n to i64))
+		~wires[~i] = %wire
+		; Only a requested suffix is imported.
+		&if and i1 &(icmp uge i64 ~i, %before), &(icmp ult i64 ~i, %after) {
+			%parent = &try(success) @chain.find(~chain, @slice.from<&const i8>(%wire/data, 32))
+			%ok = &try(success) @branch.receive(%b[0], ~chain, %wire, %parent, 480)
+			&try %ok
+			; The dense prefix ends at slot 60 before the competing slot 43 arrives.
+			&if icmp eq i64 ~i, 50 { &try @probe.best(%b[0], ~chain, 50, 60) }
+			; Both slot-43 headers now exclude their respective descendants.
+			&if icmp eq i64 ~i, 51 { &try @probe.best(%b[0], ~chain, 32, 42) }
+		}
+		~i = add i64 ~i, 1
+	}
+	&try @reader.empty(~r)
+	&try icmp eq i64 ~chain/count, %after
+	&try @probe.best(%b[0], ~chain, 32, 42)
+	&try icmp eq i64 ~chain/finalized, 0
+	; Exercise capacity only on a fresh cold open with no new admissions.
+	&if icmp eq i64 %before, %after {
+		; The caller may supply a lower limit than the physical maximum.
+		&if icmp eq i64 %after, %limit {
+			&try @probe.full(%b[0], ~chain, ~wires[64])
+		; The only remaining case is one free slot with an eligible local author.
+		} &else {
+			&try @probe.spare(%b[0], ~chain, %short)
+		}
+	}
+	~i = 1
+	; Off-best siblings must survive reuse of the decode and proposal scratch.
+	&while icmp ult i64 ~i, %after {
+		&try @str.equal(%b[0]/wires[~i], ~wires[~i])
+		&try icmp eq ptr ~chain/entries/data[~i]/header/data, %b[0]/wires[~i]/data
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; One stationary owner per call. Check terminal close before exposing the new tip.
+define i1 @rx_native_history(i32 %fd, ptr(&const %StoreID) %id, ptr(&const %Tip) %expected,
+		ptr(&const i8) %config, i64 %length, ptr(&const i8) %data, i64 %n,
+		i64 %before, i64 %after, i64 %limit, i1 %short, ptr(%Tip) %out) {
+	&try icmp eq i64 %length, 15197
+	&try icmp eq i64 %n, 22406
+	&try icmp ule i64 %limit, 65
+	&try icmp ule i64 %after, 65
+	~slots: %GenesisRows
+	~start = &try(success) @node.config(@slice.from<&const i8>(%config, %length), ~slots)
+	&try @str.equal(~start/block/target/hash, &(@slice.from<&const i8>(&addr(%id[0]/genesis[0]), 32)))
+	~arena: %Arena = zeroinitializer
+	&defer @arena.destroy(~arena)
+	%log = @arena.alloc<i8>(~arena, 5000000)
+	%stage = @arena.alloc<i8>(~arena, 5000000)
+	%rows = @arena.alloc<%JournalRow>(~arena, 512)
+	&try icmp ne ptr %log, null
+	&try icmp ne ptr %stage, null
+	&try icmp ne ptr %rows, null
+	~space: %ResidentSpace
+	~space/log = @slice.from(%log, 5000000)
+	~space/staging = @slice.from(%stage, 5000000)
+	~space/rows = @slice.from(%rows, 512)
+	~owner: %Resident = zeroinitializer
+	~lease: %ResidentLease = zeroinitializer
+	~db: %Store
+	%create = icmp eq i64 %before, 1
+	&try @resident.open(~owner, ~lease, %fd, %create, %id[0], %expected[0], ~space, ~db)
+	~ok: i1 = true
+	; Only a new root imports the trusted genesis and position.
+	&if %create { ~ok = @node.initialize(~db, ~start) }
+	; Finish the owner even after an unexpected validation failure.
+	&if ~ok {
+		~ok = @probe.history(~db, ~start, @slice.from<&const i8>(%data, %n), %before, %after, %limit, %short, ~arena)
+	}
+	%busy = or i1 ~lease/session/active, ~lease/session/fenced
+	~candidate = ~lease/session/head
+	&try @resident.close(~owner)
+	&try ~ok
+	&try !%busy
+	%out[0] = ~candidate
+	&ret true
+}
