@@ -13,15 +13,25 @@ import tempfile
 
 from generation_copy import unchanged
 from order_checks import costs, invalid_journals, permutation
-from incremental import BUILD, digest, require
-from prefix import build, flip, le, tip
+from incremental import BUILD, bind_path, digest, require
+from matched import bind_library
+from payload import verify
+from prefix import bind_prefix, flip, le, tip
 from prefix_pair import directory
 from stream_writer import Stream, fresh, history, native, preflight, session
+
+
+def build(out, level, source, large=False):
+    """Compile the selected profile without changing ordinary project flags."""
+    flags = ["-Dstorage_runs"] if large else []
+    lib = verify.build_library(out, source, flags, level=level, libraries=(BUILD / "storage/sqlite3.o",))
+    return bind_prefix(bind_path(bind_library(lib)))
 
 
 def bind(lib, reuse=True, indexed=True):
     """Use the same image for initial publication, recovery and continuation."""
     ptr, size = c.c_void_p, c.c_uint64
+    lib.rx_stream_limit.restype = size
     lib.reuse, lib.indexed = reuse, indexed
     lib.rx_resume.argtypes = [ptr, c.c_int, ptr, ptr, ptr, size, ptr, ptr, size,
                               ptr, ptr, size, ptr, size, ptr, size, ptr, size, c.c_bool, c.c_bool, ptr]
@@ -251,6 +261,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--exhaustive", action="store_true")
     mode.add_argument("--linear", action="store_true")
+    parser.add_argument("--large", action="store_true")
     parser.add_argument("--tiny", type=Path)
     parser.add_argument("--full", type=Path)
     parser.add_argument("--worker", nargs=3)
@@ -263,8 +274,9 @@ def main():
         worker(args)
         return
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
-        image = build(Path(tmp), "-O" + args.level, Path(__file__).with_suffix(".xlls"))
+        image = build(Path(tmp), "-O" + args.level, Path(__file__).with_suffix(".xlls"), args.large)
         lib = bind(image, not args.exhaustive, not (args.linear or args.exhaustive))
+        require(lib.rx_stream_limit() == (4096 if args.large else 1024), "profile")
         permutation(lib)
         controls(lib)
         boundaries(lib)

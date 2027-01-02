@@ -52,6 +52,8 @@ def permutation(lib):
     lib.rx_order.argtypes = [ptr, size, size, ptr, size, ptr]
     lib.rx_order.restype = c.c_bool
 
+    limit = lib.rx_stream_limit()
+
     def query(keys, target, valid=True, width=None):
         """Supply bounded bytes and compare both the ordinal and the sort count."""
         data = b"".join(keys)
@@ -63,17 +65,17 @@ def permutation(lib):
         if valid:
             expected = keys.index(target) if target in keys else len(keys)
             require(out[0] == expected and out[1] == sort_cost(keys), "wrong permutation")
-            require(out[2] <= len(keys).bit_length() and out[3] == 2072, "lookup or workspace bound")
+            require(out[2] <= len(keys).bit_length() and out[3] == 24 + 2 * limit, "lookup or workspace bound")
 
-    keys = [i.to_bytes(32, "big") for i in range(1025)]
+    keys = [i.to_bytes(32, "big") for i in range(limit + 1)]
     # Vary only the low bytes and exercise empty, singleton, nonpower and full boundaries.
-    for n in (0, 1, 3, 7, 33, 999, 1024):
+    for n in (0, 1, 3, 7, 33, 999, 1024, limit - 1, limit):
         values = keys[:n:2] + keys[1:n:2][::-1]
         # Check both ends, an interior position and a miss above every candidate.
         for key in (keys[0], keys[n // 2], keys[max(0, n - 1)], keys[n]):
             query(values, key)
     query(keys, keys[0], False)
-    query(keys[:1023] + [keys[0]], keys[0], False)
+    query(keys[:limit - 1] + [keys[0]], keys[0], False)
     query(keys[:3], keys[0], False, 95)
     query(keys[:3], keys[0][:31])
     query(keys[:3], keys[0] + bytes(1))

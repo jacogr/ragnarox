@@ -1144,3 +1144,105 @@ export XLLC="$PWD/build/xllc"
 python3 -B verification/storage/runs.py --level 0
 python3 -B verification/storage/runs.py --level 3
 ```
+
+### Private stream with live sorted runs
+
+The verification-only `-Dstorage_runs` profile enables
+[live lookups](../verification/storage/live_runs.xlls). The ordinary
+writer keeps its 1,024 limit and original handle. The large profile tests
+4,096 positions with the same on-disk format. Neither profile changes
+node admission, signing or SQLite authority.
+
+One nonreentrant owner holds the exclusive journal gate. Reopen verifies
+the entire prefix using the selected admission policy. Build a fresh
+permutation from chronological targets under the fence before lending
+the first reader. A read searches the live runs, checks the exact
+location key and narrows the active bounded adapter to that one slot
+for its usual read and digest check. Restore both the count and slice
+even on failure. No caller may retain or mutate a borrowed descriptor
+after its owning session closes.
+
+Every append checks the candidate and independent successor header,
+prepares the entire suffix in private scratch and checks the signed
+parent, depth and prior root. Check the same handle, location and
+target buffers, limit, count and complete bound tip again before
+publication. The plan never crosses a call boundary. Fence before
+the physical tip and log checks. Keep the fence through log and tip
+publication, target and location writes, permutation installation,
+head and count updates and path advancement. The install requires
+no allocation, lookup or additional file I/O. Only then allow a new
+reader or release the receipt.
+
+The [boundary driver](../verification/storage/live_runs.py) constructs
+an independent stopped 4,094-version synthetic journal and publishes
+the next two real transactions. The last switches to an older branch.
+It checks old metadata, copied handles, a refused 4,097th put and every
+value and an equal number of absent keys. Counts below cover only the
+run search. Hits also undergo two exact location checks.
+
+| Versions | Runs | Hit comparisons | Miss comparisons | Last append position stores |
+| --- | ---: | ---: | ---: | ---: |
+| 4,095 | 12 | 236,861 | 281,713 | 2 |
+| 4,096 | 1 | 45,070 | 49,152 | 12,287 |
+
+Three workers exit after the durable append, after the first position
+store or just before clearing the fence. A fourth case returns failure
+with a partial permutation. It must leave the adapter, borrowed reader
+and writer unusable and return no receipt. Reject stale evidence and
+reconstruct all 4,096 versions in a new process from the exact published
+prefix, including every ordered state, range, wire and Gray Paper root.
+These exits supplement the resumed publication syscall cases.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/live_runs.py --level 3
+python3 -B verification/storage/resume_faults.py --level 3 --large
+python3 -B verification/storage/resume.py --level 3 --large \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/resume_counts.py --large \
+  --tiny build/incremental-tiny --full build/incremental-full
+```
+
+Omit `--large` on the resume drivers to check the default profile.
+Both builds check the exact sort capacity and one position beyond it.
+
+#### Live workspace on Darwin arm64
+
+The measured handle grows by 16,720 bytes. That includes 16,432 bytes
+of runs, staging and counters and 288 bytes of adapter, owner bindings,
+tip, probe count and padding. No separate heap allocation is needed
+for the permutation. Recovered keys remain pinned alongside new targets.
+
+| Named buffers in bytes at capacity | Default | Large |
+| --- | ---: | ---: |
+| Handle | 848 | 17,568 |
+| Locations and targets | 164,864 | 659,456 |
+| Handle plus locations and targets | 165,712 | 677,024 |
+| Fresh writer with shared scratch and path | 23,463,912 | 23,975,224 |
+| Resumed writer including packed keys | 23,496,680 | 24,106,296 |
+| Including admission inputs and counters | 23,670,086 | 24,798,870 |
+
+These budgets use the same 4 MiB transaction, 8 MiB caller path,
+65,536 cells of 160 bytes, 4,096 edits of 56 bytes and 152-byte path
+descriptor. Admission adds 169 bytes per accepted row, a 97-byte
+identity, 213-byte tip and five 64-bit results. The owner must bound
+path storage across appends. These totals exclude host oracles, views,
+allocator overhead, stack and OS buffers.
+
+The full live handle overlaps the admission sort. Its temporary order
+and merge array use 4,120 bytes by default or 16,408 bytes in the large
+build including the 24-byte descriptor. They are part of the stack
+footprint. A separate local probe called native resume three times per
+profile and level on the corresponding synthetic prefix at capacity.
+Each call used a fresh 2 MiB page-aligned pthread stack filled with
+0xA5. After join, the distance from the highest address to the first
+changed byte from the low end was identical across the three trials.
+
+| Observed touched stack in bytes | Default | Large |
+| --- | ---: | ---: |
+| -O0 | 140,400 | 146,544 |
+| -O3 | 72,424 | 78,568 |
+
+This high-water observation includes the thread wrapper and system
+calls. Untouched reserved bytes and stores equal to the fill byte can
+escape the probe. It does not bound other trie shapes or measure RSS.

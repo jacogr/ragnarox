@@ -15,8 +15,7 @@ import tempfile
 from faults import instrument
 from generation_copy import unchanged
 from incremental import BUILD, PathBuffer, require
-from prefix import build
-from resume import Resumed, bind, reject, seed
+from resume import Resumed, bind, build, reject, seed
 from stream_writer import history, recover
 
 
@@ -135,6 +134,7 @@ def main():
     """Compile the fault image and the separate clean recovery image in disposable storage."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--level", choices=("0", "3"), default="3")
+    parser.add_argument("--large", action="store_true")
     parser.add_argument("--reopen", nargs=4)
     args = parser.parse_args()
     # Workers have no path to the injection library or parent session.
@@ -145,10 +145,12 @@ def main():
     level = "-O" + args.level
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         folder = Path(tmp)
-        clean = build(folder, level, Path(__file__).with_name("resume.xlls"))
+        clean = build(folder, level, Path(__file__).with_name("resume.xlls"), args.large)
         image = instrument(folder, level, Path(__file__).with_suffix(".xlls"),
-                           (BUILD / "storage/sqlite3.o",), rename_owner="pair.replace")
+                           (BUILD / "storage/sqlite3.o",), rename_owner="pair.replace",
+                           flags=("-Dstorage_runs",) if args.large else ())
         lib = bind(c.CDLL(str(image)))
+        require(lib.rx_stream_limit() == (4096 if args.large else 1024), "fault profile")
         lib.rx_fault_arm.argtypes = [c.c_uint64, c.c_int]
         lib.rx_fault_arm.restype = None
         lib.rx_fault_finish.argtypes = [c.POINTER(c.c_uint64)]
