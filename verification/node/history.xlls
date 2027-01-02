@@ -8,6 +8,14 @@
 &import <rx-node:owned> { &HistoryBudget, &PathBudget, @history.reserve }
 &import <rx-node:driver> { %Driver, @driver.history, @driver.stop }
 &import <rx-node:voter> { @live.buffers }
+&import <rx-node:report> { %Payloads, @payloads.start, @payloads.ensure, @retained.open }
+&import <rx-node:localchain> { %Branch }
+&import <rx-stf:assurances> { %AssuranceOutcome, @assurances.resolve }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:statework> { %Assignment }
+&import <rx-audit:initial> { %AuditInput }
+&import <rx-audit:block> { %AuditBlock }
+&import <lib:slice> { @slice.from }
 
 &import <rx-network:transport> { %NetConfig, @transport.bind }
 
@@ -22,6 +30,63 @@ define ptr @rx_net_bind(ptr(&const %NetConfig) %config) {
 define void @rx_net_shutdown(ptr(ptr) %slot) {
 	%slot[0] = null
 	&ret
+}
+
+; A five-assurance body may still split three votes to two across live cores.
+define private i1 @payload.split(&ref %Branch ~branch) {
+	~assignments: [2 x %Assignment] = zeroinitializer
+	~assignments[0]/present = true
+	~assignments[1]/present = true
+	~assignments[1]/guarantee/report/core/value = 1
+	~votes: [2 x i64]
+	~votes[0] = 3
+	~votes[1] = 2
+	~next: [2 x %Assignment]
+	~out: %AssuranceOutcome = zeroinitializer
+	~out/assignments = @slice.from(&addr(~next[0]), 2)
+	~in: %AuditInput = zeroinitializer
+	~in/assignments = @slice.from(&addr(~assignments[0]), 2)
+	~block: %AuditBlock = zeroinitializer
+	~block/validators = @slice.from(&addr(~branch/validators[0]), 6)
+	~block/reports = @slice.from(&addr(~branch/slots[0][0]), 2)
+	&try @payloads.ensure(~branch/payloads)
+	%spare = ~branch/payloads/spare
+	%resolved = &try(success) @assurances.resolve(@config.tiny(), zeroinitializer, 6, 6,
+		~in/assignments, @slice.from(&addr(~votes[0]), 2), ~out)
+	~in/available = %resolved/available
+	&try icmp eq i64 ~in/available/len, 0
+	&try @retained.open(~branch/reports[0], ~block, ~in, zeroinitializer)
+	&try icmp eq ptr ~branch/reports[0]/bytes, null
+	&try icmp eq i64 ~branch/reports[0]/wire/len, 0
+	&try icmp eq ptr ~branch/payloads/spare, %spare
+	&ret icmp eq i64 ~branch/payloads/credit, 4147605
+}
+
+; Every transferred payload must survive later arena growth and failed requests.
+define private i1 @payload.capacity(&ref %Branch ~branch) {
+	&try icmp eq ptr ~branch/payloads/spare, null
+	&try icmp eq i64 ~branch/payloads/credit, 4213440
+	&try @payload.split(~branch)
+	~i: i64 = 0
+	; Transfer all 64 arrays, reusing the split-vote spare for the first.
+	&while icmp ult i64 ~i, 64 {
+		&try @payloads.ensure(~branch/payloads)
+		~branch/reports[~i]/bytes = ~branch/payloads/spare
+		~branch/payloads/spare = null
+		&try icmp eq i8 ~branch/reports[~i]/bytes[65738], 0
+		~branch/reports[~i]/bytes[65738] = trunc i64 ~i to i8
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~branch/payloads/credit, 0
+	&try !@payloads.ensure(~branch/payloads)
+	&try icmp eq ptr ~branch/payloads/spare, null
+	~i = 0
+	; Revisit every earlier child after allocation and exhaustion.
+	&while icmp ult i64 ~i, 64 {
+		&try icmp eq i8 ~branch/reports[~i]/bytes[65738], &(trunc i64 ~i to i8)
+		~i = add i64 ~i, 1
+	}
+	&ret true
 }
 
 ; Each attempt owns even the blocks acquired before an interrupted allocation.
@@ -50,6 +115,7 @@ define private i1 @attempt(i64 %budget, i64 %path, i1 %expected, &ref i64 ~charg
 	&try icmp ne ptr %net[0]/path/ranks/data, %net[0]/branch/choice/ranks/data
 	&try icmp ne ptr %net[0]/path/ranks/data, %net[0]/branch/live/ranks
 	&try icmp ne ptr %net[0]/branch/choice/ranks/data, %net[0]/branch/live/ranks
+	&try @payload.capacity(%net[0]/branch)
 	@live.buffers(%net[0]/branch/live)
 	&try icmp eq ptr %net[0]/branch/live/journal/session/work/commits/weights/data, &addr(%net[0]/branch/live/weights[65])
 	&try icmp eq ptr %net[0]/branch/live/journal/session/work/votes/weights/data, %net[0]/branch/live/weights
@@ -91,6 +157,11 @@ define private i1 @budgets() {
 define private i1 @sizes() {
 	~arena: %Arena = zeroinitializer
 	&defer @arena.destroy(~arena)
+	~pool: %Payloads = zeroinitializer
+	~short: i64 = 4213439
+	&try !@payloads.start(~pool, ~arena, ~short)
+	&try icmp eq i64 ~short, 4213439
+	&try icmp eq ptr ~pool/arena, null
 	~left: i64 = 9223372036854775807
 	&try(none) @history.reserve<<32 x i32>>(~arena, ~left, 1)
 	&try(none) @history.reserve<i8>(~arena, ~left, 0)

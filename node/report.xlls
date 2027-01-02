@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:writer> { @writer.from }
@@ -14,11 +14,50 @@
 &import <rx-network:retrieval> { @ce147.source, @ce136.report }
 &import <rx-types:digest> { %WorkDigest }
 
+; Keep inline storage in ordinary nodes. Only the extended owner splits payloads.
+&cfg(define != "node_history") {
+	%Payload = &alias [65739 x i8]
+	%Payloads = &alias i8
+}
+
+; All payload pointers borrow the nonmoving driver arena until shutdown.
+&cfg(define = "node_history") {
+	&import <lib:memory/arena> { %Arena }
+	&import <lib:size> { @size.bytes }
+	&import <rx-node:owned> { &ChildLimit, @history.charge, @history.reserve }
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	%Payload = &alias ptr(i8)
+	%Payloads = &struct { arena: ptr(%Arena), credit: i64, spare: %Payload }
+
+	; Deduct the maximum once, without allocating any empty report bodies.
+	define i1 @payloads.start(&ref %Payloads ~pool, &ref %Arena ~arena, &ref i64 ~left) {
+		&try icmp eq ptr ~pool/arena, null
+		%cost = &try(success) @history.charge<i8>(65739)
+		~maximum: i64
+		&try @size.bytes(&ChildLimit, %cost, ~maximum)
+		&try icmp ule i64 ~maximum, ~left
+		~left = sub i64 ~left, ~maximum
+		~pool/credit = ~maximum
+		~pool/arena = &addr(~arena)
+		&ret true
+	}
+
+	; The synchronous owner can have at most one unpublished candidate.
+	; A declined proposal holds no view and leaves the spare for the next call.
+	define i1 @payloads.ensure(&ref %Payloads ~pool) {
+		&try icmp ne ptr ~pool/arena, null
+		; Retrying or switching to an incoming sibling costs no additional credit.
+		&if icmp ne ptr ~pool/spare, null { &ret true }
+		~pool/spare = &try(success) @history.reserve<i8>(~pool/arena[0], ~pool/credit, 65739)
+		&ret true
+	}
+}
+
 ; Each stream receipt belongs to one peer and transport generation.
 %Delivery = &struct { local: i64, ticket: i64, confirmed: i1, retry: i64, remote: i64, acknowledged: i1, next: i64 }
 
 ; Retain the report and authenticated source positions across transition arena reuse.
-%Retained = &struct { wire: %Bytes, lookup: %Bytes, root: %Bytes, valid: i1, retry: i64, core: i64, sources: i8, bytes: [65739 x i8],
+%Retained = &struct { wire: %Bytes, lookup: %Bytes, root: %Bytes, valid: i1, retry: i64, core: i64, sources: i8, bytes: %Payload,
 	support: %Bytes, result: %Evaluation, evidence: %Statements, attempted: i1, judged: i1,
 	delivery: [6 x %Delivery] }
 
@@ -35,6 +74,8 @@ define i1 @retained.open(&ref %Retained ~out, &const %AuditBlock ~block,
 	; No deferred accumulation is supported by this single-report fixture.
 	&if icmp eq i64 ~input/available/len, 0 { &ret icmp eq i64 %accumulated/len, 0 }
 	&try icmp eq i64 ~input/available/len, 1
+	; Never form an address from absent backing, even on a completed retry.
+	&cfg(define = "node_history") { &try icmp ne ptr ~out/bytes, null }
 	%core = ~input/available/data[0]/core/value
 	&try icmp ult i64 %core, 2
 	&try ~block/reports/data[%core]/present
