@@ -1,0 +1,100 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable test image only. Arm after recovery and parent positioning.
+&include "resume.xlls"
+&import <unistd.h> { @write, @fsync }
+&import <stdio.h> { @renameat }
+&import <errno.h> { @errno_location, &EIO, &ENOSPC }
+
+%Injection = &struct { at: i64, events: i64, mode: i32, hit: i32, pending: i1 }
+@injection = private global %Injection zeroinitializer
+
+; Count only the attempted put, never fixture creation or recovery.
+define void @rx_fault_arm(i64 %at, i32 %mode) {
+	~s: ptr(%Injection) = @injection
+	~s[0] = zeroinitializer
+	~s[0]/at = %at
+	~s[0]/mode = %mode
+	&ret
+}
+
+; Report the actual injected outcome and disarm before any further calls.
+define i32 @rx_fault_finish(ptr(i64) %events) {
+	~s: ptr(%Injection) = @injection
+	%events[0] = ~s[0]/events
+	%hit = ~s[0]/hit
+	~s[0] = zeroinitializer
+	&ret %hit
+}
+
+; An unexpected syscall sequence must fail the driver's event checks.
+define private i32 @injection.next() {
+	~s: ptr(%Injection) = @injection
+	~s[0]/events = add i64 ~s[0]/events, 1
+	; No other operation may consume the selected fault.
+	&if icmp eq i64 ~s[0]/events, ~s[0]/at { &ret ~s[0]/mode }
+	&ret 0
+}
+
+; Mode 1 writes one real byte before the next write reports disk exhaustion.
+; Mode 2 exercises the same short write with a successful retry.
+define i64 @fault.write(i32 %fd, ptr(&const i8) %src, i64 %n) {
+	%mode = @injection.next()
+	~s: ptr(%Injection) = @injection
+	; Mode 6 leaves a valid unchanged tip and extent, isolating the writer fence.
+	&if icmp eq i32 %mode, 6 {
+		~s[0]/hit = 6
+		%full = @errno_location()
+		%full[0] = &ENOSPC
+		&ret -1
+	}
+	; A partial write injects ENOSPC on the following call.
+	&if ~s[0]/pending {
+		~s[0]/pending = false
+		~s[0]/hit = 1
+		%slot = @errno_location()
+		%slot[0] = &ENOSPC
+		&ret -1
+	}
+	; Require a multi-byte write so the caller must retry the remainder.
+	&if and i1 &(icmp ne i32 %mode, 0), &(icmp ugt i64 %n, 1) {
+		%done = @write(%fd, %src, 1)
+		; Never claim a simulated failure when the underlying short write failed.
+		&if icmp eq i64 %done, 1 {
+			~s[0]/pending = icmp eq i32 %mode, 1
+			~s[0]/hit = 2
+		}
+		&ret %done
+	}
+	&ret @write(%fd, %src, %n)
+}
+
+; Mode 3 refuses the selected file or directory barrier.
+define i32 @fault.sync(i32 %fd) {
+	; The descriptor remains real so later admission can repeat the barrier.
+	&if icmp eq i32 &(@injection.next()), 3 {
+		~s: ptr(%Injection) = @injection
+		~s[0]/hit = 3
+		%slot = @errno_location()
+		%slot[0] = &EIO
+		&ret -1
+	}
+	&ret @fsync(%fd)
+}
+
+; Mode 4 fails before replacement. Mode 5 loses the successful rename result.
+define i32 @fault.rename(i32 %a, ptr(&const i8) %src, i32 %b, ptr(&const i8) %dst) {
+	%mode = @injection.next()
+	; A real failure is distinct from a lost reply.
+	&if icmp ne i32 %mode, 4 {
+		%rc = @renameat(%a, %src, %b, %dst)
+		; Preserve every normal result and any underlying error.
+		&if or i1 &(icmp ne i32 %mode, 5), &(icmp ne i32 %rc, 0) { &ret %rc }
+	}
+	~s: ptr(%Injection) = @injection
+	~s[0]/hit = %mode
+	%slot = @errno_location()
+	%slot[0] = &EIO
+	&ret -1
+}

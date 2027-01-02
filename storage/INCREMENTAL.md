@@ -1036,3 +1036,44 @@ empty, singleton, nonpower, full and oversized permutations, shared
 prefixes, distant duplicates, malformed widths, replacements and
 self, future and unknown parents. These checks cover process recovery
 under the same local gate. No latency or physical I/O is measured.
+
+### Publication faults after admission
+
+The [offline driver](../verification/storage/resume_faults.py) builds two
+images. A scratch copy of expanded IR redirects the write, fsync and
+tip rename call sites to [test substitutes](../verification/storage/resume_faults.xlls).
+The second image has no redirects. A fresh process uses it to verify
+the observed store against independently generated synthetic history.
+
+Arm injection after a successful resumed delta, once before publishing
+the checkpoint at index 10 and separately before switching back to the
+other fork at index 12. Count the selected syscall and the actual total
+to detect a missed injection. Every case gets a new private store.
+
+| Result | Visible tip | Remaining evidence |
+| --- | --- | --- |
+| Clean put or successful short-write retry | New, acknowledged | Exact new log |
+| ENOSPC before any write | Old | Unchanged log, fresh writer can reopen |
+| ENOSPC after one header byte or one payload byte after the tag | Old | 1 or 215 extra bytes |
+| Log fsync EIO | Old | Complete unpublished row |
+| ENOSPC after the second temporary tip byte | Old | Complete row and two staged bytes |
+| Temporary tip fsync EIO or refused rename | Old | Complete row and complete staged tip |
+| Successful rename reported as failed, directory fsync EIO or lost final receipt | New, unacknowledged | Exact new log |
+
+Every failed call must return no receipt, fence the existing adapter and
+refuse further writes. The zero-progress case leaves the old tip and
+extent intact, so only the session fence blocks a valid retry.
+Check every byte of the log, tip and any staging
+file. Reopen all visible versions and compare their ordered maps, ranges,
+wires and Gray Paper roots. A visible new tip requires fresh evidence for
+that exact generation. A surplus tail blocks writer admission while the
+old prefix remains readable. Neither case permits repair or republication.
+
+These are syscall outcomes on a running local filesystem. The harness
+does not exhaust a real disk, interrupt power or establish device durability.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/resume_faults.py --level 0
+python3 -B verification/storage/resume_faults.py --level 3
+```

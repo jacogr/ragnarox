@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Interrupt a private worker at native publication boundaries and verify reopen."""
@@ -16,7 +16,8 @@ from checkpoint import BUILD
 from payload import verify
 
 
-def instrument(out, level, source=Path(__file__).resolve().with_suffix(".xlls"), libraries=()):
+def instrument(out, level, source=Path(__file__).resolve().with_suffix(".xlls"), libraries=(),
+               *, rename_owner="publication.stage"):
     """Redirect one call per named function in a scratch copy of expanded IR."""
     ir = out / "probe.ll"
     subprocess.run([verify.ROOT / "build/xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
@@ -24,7 +25,7 @@ def instrument(out, level, source=Path(__file__).resolve().with_suffix(".xlls"),
     # Restrict redirects to the production call sites, leaving shim calls real.
     for owner, original, substitute in (("file.write", "write", "write"),
                                          ("file.sync", "fsync", "sync"),
-                                         ("publication.stage", "renameat", "rename")):
+                                         (rename_owner, "renameat", "rename")):
         lines = [line for line in text.splitlines() if line.startswith("define ") and f"@{owner}(" in line]
         # Fail on tooling changes instead of silently missing a hook.
         if len(lines) != 1:
