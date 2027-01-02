@@ -1592,3 +1592,30 @@ new floor there may be no authorized intent. A separate authorization
 must precede the next dispatch. These process exits exercise recovery
 decisions without establishing controller durability or power-loss
 behavior.
+
+#### Signed Tiny sessions
+
+Run `python3 -B verification/storage/owner_tiny.py build/admit3 --level 0`
+and repeat with `--level 3` on the accepted Tiny STF captures. The
+[driver](../verification/storage/owner_tiny.py) pins the manifest, checks
+the capture files and derives stride-eight records from actual parents.
+The combined fork check collapses identical inputs to one anchor and
+998 new versions. The eight isolated stores each start with a durable
+anchor. Six families contribute 100 transitions each and two contribute
+200 each. All 1,000 packets must insert one new version apiece.
+
+A single trusted caller controls a separate private witness directory.
+It compares the persisted floor with the packet's prior RXU1, installs
+the full RXQ1 before dispatch and replaces it with the verified successor
+before counting an acknowledgment. Both replacements use the file and
+directory barriers. The caller excludes interleaving and substitution
+and binds the expected successor to the outstanding intent. The cut
+controls retry retained bytes on either side of the final store response.
+A damaged final packet remains outstanding. These are protocol checks
+under cooperative ownership, without a power-loss simulation.
+
+After checked finish, compare the complete journal, tip and unchanged
+base files. A fresh reader per store admits the final floor and walks
+every version in reverse order, including each anchor. Compare the wire,
+GP root, ordered map and inclusive ranges against the capture, including
+singleton and empty selections. This driver collects no timings.
