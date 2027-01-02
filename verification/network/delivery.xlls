@@ -1,62 +1,30 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Slot-two loopback application. Only authenticated transport identities and
 ; a locally imported posterior reach this boundary.
+&include "receipt.xlls"
 &import <lib:slice> { %Bytes, @slice.from }
-&import <lib:reader> { %Reader, @reader.from, @reader.empty }
 &import <lib:writer> { %Writer, @writer.from }
 &import <rx-codecs:bytes> { @bytes.write.fixed }
-&import <rx-codecs:fixed> { @fixed.write }
-&import <rx-types:config> { @config.tiny, @config.full }
-&import <rx-types:keys> { %ValidatorKey }
-&import <rx-types:digest> { %WorkDigest }
-&import <rx-types:statesafrole> { @state.validators.read }
-&import <rx-types:statework> { %Assignment, @state.assignments.read }
 &import <rx-assurance:column> { %CustodyTarget }
-&import <rx-assurance:collect> { %AssuranceHead }
-&import <rx-assurance:retention> { %Custody, %CustodyClock, %Obligation }
 &import <rx-erasure:field> { %ErasureField, @erasure.init }
+&import <rx-codecs:fixed> { @fixed.write }
+&import <rx-assurance:retention> { %Custody, %CustodyClock, %Obligation }
 &import <rx-types:item> { %WorkItem }
 &import <rx-work:bundle> { %BundleSpace }
-&import <rx-network:custody> { @ce137.target, @ce137.distribute, @ce137.attach, @ce137.reopen, @ce138.serve, @ce138.target, @ce138.accept }
+&import <rx-network:custody> { @ce137.target, @ce137.distribute, @ce137.attach, @ce137.reopen, @ce138.serve }
 &import <rx-network:retrieval> { @ce147.bundle }
-&import <rx-erasure:shards> { %IndexedChunk, @erasure.originals }
-&import <rx-work:recovery> { %RecoverySpace, @recovery.bundle }
-&import <rx-work:distribution> { %AuditShard, %DistributionSpace, %ShardPair }
+&import <rx-work:distribution> { %DistributionSpace, %ShardPair }
 &import <rx-network:validator> { @network.validator }
-&import <rx-network:shard> { %ShardTrace, @shard.request.write }
+&import <rx-network:shard> { @shard.request.write }
 &import <rx-network:shardcolumn> { %ColumnReply, %ColumnTrace }
-&import <rx-network:shardaudit> { %AuditReply }
 &import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
 &import <rx-types:assurance> { %Assurance, @assurances.stage }
 &import <rx-assurance:issue> { %Assurer, %AssuranceSpace, @assurance.request, @assurance.accept }
 &import <rx-network:assurance> { @ce141.write }
 &import <rx-network:inbox> { %AssuranceInbox, %AssuranceData, @inbox.assurance, @inbox.collect }
 &import <rx-storage:custody> { %CustodySpace }
-
-%Snapshot = &struct {
-	head: %AssuranceHead, active: [1023 x %ValidatorKey], assigned: [341 x %Assignment], items: [1 x %WorkDigest]
-}
-
-; Only the one-item, single-assignment branch enters this fixture.
-define private i1 @snapshot(i1 %full, ptr(&const %Bytes) %args, &ref %Snapshot ~s) {
-	~s/head/cfg = @config.tiny()
-	; Match the configured chain geometry before parsing its state.
-	&if %full { ~s/head/cfg = @config.full() }
-	~s/head/parent/bytes = %args[0]
-	&try icmp eq i64 ~s/head/parent/bytes/len, 32
-	~r: %Reader = @reader.from(%args[1])
-	~s/head/active = &try(success) @state.validators.read(~r, ~s/head/cfg, @slice.from(&addr(~s/active[0]), 1023))
-	&try @reader.empty(~r)
-	~r = @reader.from(%args[2])
-	~s/head/judged = &try(success) @state.assignments.read(~r, ~s/head/cfg, @slice.from(&addr(~s/assigned[0]), 341),
-		@slice.from(&addr(~s/items[0]), 1))
-	&try @reader.empty(~r)
-	&try ~s/assigned[1]/present
-	&try icmp eq i32 ~s/assigned[1]/timestamp/value, 2
-	&ret icmp eq i64 ~s/assigned[1]/guarantee/report/availability/segments, 0
-}
 
 ; Match the guarantor on either end of a CE 137 exchange.
 define private i1 @guarantor(&const %Snapshot ~s, i64 %v) {
@@ -69,13 +37,6 @@ define private i1 @guarantor(&const %Snapshot ~s, i64 %v) {
 		~i = add i64 ~i, 1
 	}
 	&ret false
-}
-
-; Recover the assignment's exact column from the authenticated identity.
-define private ?%CustodyTarget @target(&const %Snapshot ~s, %Bytes %owner) {
-	~scratch: [512 x i8]
-	&ret &try @ce138.target(~s/head/cfg, ~s/assigned[1], 1, ~s/head/active, %owner,
-		@slice.from(&addr(~scratch[0]), 512))
 }
 
 ; Pack the two nonempty return bodies into disjoint caller storage.
@@ -275,47 +236,6 @@ define i1 @rx_collect(i1 %full, ptr(&const %Bytes) %args, i64 %count, ptr(i8) %o
 	%votes = &try(success) @inbox.collect(~box, &(@slice.from(&addr(~sorted[0]), 1023)))
 	~w = @writer.from(@slice.from(%out, 111509))
 	&ret @assurances.stage(~w, ~s/head/cfg, %votes)
-}
-
-; Verify every shard under the historical sender position before accepting
-; partial availability. Only publish the bundle at the recovery threshold.
-define i1 @rx_recover(i1 %full, ptr(&const %Bytes) %args, i64 %count, ptr(i8) %out) {
-	~s: %Snapshot
-	&try @snapshot(%full, %args, ~s)
-	%need = &try(success) @erasure.originals(~s/head/active/len)
-	&try icmp ule i64 %count, %need
-	~paths: [342 x %ShardTrace]
-	~shards: [342 x %AuditShard]
-	~i: i64 = 0
-	; Pair each clean response with the request and its authenticated peer.
-	&while icmp ult i64 ~i, %count {
-		%at = add i64 3, &(mul i64 ~i, 4)
-		%peer = %args[%at]
-		~t = &try(success) @target(~s, %peer)
-		~response: %AuditReply
-		~response/bundle = %args[&(add i64 %at, 2)]
-		~response/justification = %args[&(add i64 %at, 3)]
-		~shards[~i] = &try(success) @ce138.accept(~t, %peer, %args[&(add i64 %at, 1)],
-			~response, @slice.from(&addr(~shards[0]), ~i), ~paths[~i])
-		; Even a valid proof must not count twice toward a partial set.
-		~repeat: %ShardTrace
-		&try(none) @ce138.accept(~t, %peer, %args[&(add i64 %at, 1)], ~response,
-			@slice.from(&addr(~shards[0]), &(add i64 ~i, 1)), ~repeat)
-		~i = add i64 ~i, 1
-	}
-	; A partial set is useful evidence but cannot release a bundle.
-	&if icmp ult i64 %count, %need { &ret true }
-	~field: %ErasureField
-	@erasure.init(~field)
-	~chunks: [342 x %IndexedChunk]
-	~padded: [684 x i8]
-	~space: %RecoverySpace
-	~space/chunks = @slice.from(&addr(~chunks[0]), %need)
-	~space/padded = @slice.from(&addr(~padded[0]), 684)
-	%wire = &try(success) @recovery.bundle(~s/head/cfg, ~field, ~s/assigned[1]/guarantee/report/availability,
-		@slice.from<&const %AuditShard>(&addr(~shards[0]), %need), ~space)
-	~w = @writer.from(@slice.from(%out, 265))
-	&ret @bytes.write.fixed(~w, 265, %wire)
 }
 
 ; CE 147 uses an erasure root and a directly checked complete bundle.
