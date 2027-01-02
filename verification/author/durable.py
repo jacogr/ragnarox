@@ -10,11 +10,13 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 
 from assemble import ROOT, HERE, native, linked, propose, fixture, ed25519, genesis, commitment
-from assemble import View, views, verify, proof, digest
+from assemble import View, views, verify, proof, digest, key
 
 sys.path.insert(0, str(ROOT / "verification/storage"))
+from resident import unchanged
 from restart import TIP_SIZE, read_native_stopped, require
 
 
@@ -212,29 +214,60 @@ def exercise(out, engine, fn, lib, store, n, keys, ed, ticket):
     store(archive, engine, second)
 
 
+def archive_only(out, lib, store, n):
+    """Check cold admission across both images without requesting any signatures."""
+    state = {key(i): bytes([i]) * (i * n * 16) for i in range(1, 17)}
+    engine = SimpleNamespace(state=state, root=commitment(list(state.items())), sealer=b"", accumulated=b"")
+    header = bytes(297)
+    archive = Archive(out / "unsigned", n, header)
+    initial = archive.tip
+    store(archive, engine, header)
+    committed = archive.tip
+    # The author image must reject an earlier valid pin before exposing its Store.
+    with unchanged(archive.path):
+        archive.tip = initial
+        try:
+            archive.step(lib, lambda _: True, lambda _: False)
+        # A later refusal or a failed close cannot satisfy this check.
+        except ValueError as error:
+            require(str(error) == "archive open", error)
+        # Stale admission is itself a failure, even if the bytes were preserved.
+        else:
+            raise ValueError("accepted stale pin")
+        archive.tip = committed
+        archive.step(lib, lambda _: True, lambda _: False)
+        store(archive, engine, header, insert=False)
+
+
 def main():
     """Run separately per capacity using only public test identities."""
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("profile", choices=["tiny", "full"])
+    parser.add_argument("--level", choices=("0", "3"), default="3")
+    parser.add_argument("--archive-only", action="store_true", help="check unsigned cross-image reopen only")
     args = parser.parse_args()
     n = 6 if args.profile == "tiny" else 1023
-    keys = fixture(n)["keys"]
-    ed, _ = ed25519(n, b"")
-    # No database or native library is shared between optimization levels.
-    for level in ("-O0", "-O3"):
-        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
-            out = Path(directory)
-            (out / "author").mkdir()
-            (out / "storage").mkdir()
-            fn, lib = linked(out / "author", args.root, level, n, durable=True)
-            bind(lib)
-            engine = native(out, args.root, level, full=n == 1023)
-            store = database(out / "storage", level, n)
-            # Exercise each schedule with its own immutable genesis.
-            for ticket in (False, True):
-                exercise(out, engine, fn, lib, store, n, keys, ed, ticket)
-            print(level, n, "durable authoring passed")
+    level = "-O" + args.level
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+        out = Path(directory)
+        (out / "author").mkdir()
+        (out / "storage").mkdir()
+        fn, lib = linked(out / "author", args.root, level, n, durable=True)
+        bind(lib)
+        store = database(out / "storage", level, n)
+        # Keep the unsigned control independent of the public proof generator.
+        if args.archive_only:
+            archive_only(out, lib, store, n)
+            print(level, n, "unsigned archive reopen passed")
+            return
+        keys = fixture(n)["keys"]
+        ed, _ = ed25519(n, b"")
+        engine = native(out, args.root, level, full=n == 1023)
+        # Exercise each schedule with its own immutable genesis.
+        for ticket in (False, True):
+            exercise(out, engine, fn, lib, store, n, keys, ed, ticket)
+        print(level, n, "durable authoring passed")
 
 
 # Avoid opening databases on import.

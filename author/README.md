@@ -167,10 +167,21 @@ The durable fixture opens a fresh native archive owner for each import,
 snapshot, reservation and completion. The controller checks the journal
 against the exact tip after close, including after a lost response, a
 malformed seal and a change of heads. It checks both sibling maps and
-their signed bytes after reopening.
+their signed bytes after reopening. The default is `-O3`. Use `--level 0`
+for a diagnostic build.
+
+To check only genesis import, stale tip refusal in the second library,
+and unchanged archives after reopening, use the unsigned control.
 
 ```sh
 make setup
+python3 -B verification/author/durable.py build/conformance tiny --archive-only
+python3 -B verification/author/durable.py build/conformance full --archive-only
+```
+
+For the complete public proposal schedules, run the signed fixture.
+
+```sh
 XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance tiny
 XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance full
 ```
