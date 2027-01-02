@@ -17,8 +17,10 @@ import subprocess
 import sys
 import tempfile
 
-from incremental import BUILD, PROFILE, bridge, require
+from incremental import BUILD, PROFILE, bind_path, require
 from incremental_faults import fixture
+from matched import bind_library
+from payload import verify
 from prefix import History, flip
 from prefix_pair import bind, directory, expected, locked
 from writer_restart import provision
@@ -294,7 +296,10 @@ def main():
     print("checking scoped reader drain", host.sysname, host.release, host.machine, "-O" + args.level, flush=True)
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         root = Path(tmp)
-        lib = native(bridge(root, "-O" + args.level, Path(__file__).with_suffix(".xlls")))
+        # Keep the shared path and store bindings without linking the comparison adapter.
+        image = verify.build_library(root, Path(__file__).with_suffix(".xlls"),
+                                     ["-Dstorage_native_only"], level="-O" + args.level)
+        lib = native(bind_path(bind_library(image)))
         versions, records, _ = fixture()
         hashes = [bytes(32)] + [versions[v.path[-2]].target[:32] for v in versions[1:]]
         h = History(root, versions, records, hashes, PROFILE)

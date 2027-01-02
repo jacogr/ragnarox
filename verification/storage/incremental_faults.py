@@ -9,7 +9,6 @@ from collections import defaultdict
 import ctypes as c
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -116,6 +115,8 @@ def controls(lib, native, directory):
             check(path, run, i, states)
     # Damage a committed child on an isolated SQLite copy of the experiment.
     if not native:
+        import sqlite3
+
         db = sqlite3.connect(directory / "rx.db")
         with db:
             db.execute("update rx set v=? where k=?", (records[2], versions[1].target[:32]))
