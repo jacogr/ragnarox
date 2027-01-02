@@ -5,7 +5,7 @@
 &import <time.h> { %Timespec, &CLOCK_MONOTONIC, @clock_gettime }
 &import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <lib:slice> { %Bytes, %Slice, @slice.from }
-&import <rx-storage:backend> { %Store, %StoreFetch }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.seek }
 
 declare i32 @sqlite3_libversion_number()
 declare i32 @sqlite3_open_v2(ptr(&const i8), ptr(ptr), i32, ptr)
@@ -219,6 +219,7 @@ define private ?%Store @sql.open(%Bytes %path, i1 %create) {
 	~s/read = @sql.read
 	~s/write = @sql.write
 	~s/end = @sql.end
+	~s/seek = @sql.seek
 	&ret ~s
 }
 
@@ -255,8 +256,13 @@ define ?%StoreFetch @sqlite.seek(&const %Store ~store, %Bytes %lower, %Bytes %up
 	&if icmp eq ptr ~store/ctx, null { &ret(none) }
 	; Only this backend supplies a SQLite connection.
 	&if icmp ne ptr ~store/read, @sql.read { &ret(none) }
+	&ret &try @store.seek(~store, %lower, %upper, %dst)
+}
+
+; Execute and finalize a single key query in the existing snapshot.
+define private i1 @sql.seek(ptr %db, %Bytes %lower, %Bytes %upper, %Slice(i8) %dst, &ref %StoreFetch ~out) {
 	; Require the caller's snapshot, as for a point lookup.
-	&if icmp ne i32 &(@sqlite3_get_autocommit(~store/ctx)), 0 { &ret(none) }
+	&if icmp ne i32 &(@sqlite3_get_autocommit(%db)), 0 { &ret false }
 	~sql: %Bytes = &s"SELECT k FROM rx WHERE k>=?1 ORDER BY k LIMIT 1"
 	; Keep both bounds directly usable by the primary key search.
 	&if icmp ne i64 %upper/len, 0 {
@@ -264,12 +270,9 @@ define ?%StoreFetch @sqlite.seek(&const %Store ~store, %Bytes %lower, %Bytes %up
 	}
 	~stmt: ptr = null
 	; No statement is owned on preparation failure.
-	&if icmp ne i32 &(@sqlite3_prepare_v2(~store/ctx, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0 { &ret(none) }
-	~out: %StoreFetch = zeroinitializer
+	&if icmp ne i32 &(@sqlite3_prepare_v2(%db, ~sql/data, &(trunc i64 ~sql/len to i32), &addr(~stmt), null)), 0 { &ret false }
 	%ok = @sql.range(~stmt, %lower, %upper, %dst, ~out)
 	; Release static bindings on all paths before publishing a result.
-	&if icmp ne i32 &(@sqlite3_finalize(~stmt)), 0 { &ret(none) }
-	; A short destination or failed step cannot mean end of range.
-	&if !%ok { &ret(none) }
-	&ret ~out
+	&if icmp ne i32 &(@sqlite3_finalize(~stmt)), 0 { &ret false }
+	&ret %ok
 }

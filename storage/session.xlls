@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Exclusive experimental session. The owner holds the stable store lock
@@ -44,6 +44,54 @@ define private i1 @journal.session.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, 
 	&try @bytes.write.fixed(~w, %value/len, %value)
 	~out/found = true
 	~out/value = @slice.from<&const i8>(%dst/data, %value/len)
+	&ret true
+}
+
+; A shorter prefix precedes every extension, including a zero byte.
+define private i1 @journal.less(%Bytes %a, %Bytes %b) {
+	~i: i64 = 0
+	; Compare bytes as unsigned until the first difference or either end.
+	&while and i1 &(icmp ult i64 ~i, %a/len), &(icmp ult i64 ~i, %b/len) {
+		; Length breaks ties only for equal prefixes.
+		&if icmp ne i8 %a/data[~i], %b/data[~i] { &ret icmp ult i8 %a/data[~i], %b/data[~i] }
+		~i = add i64 ~i, 1
+	}
+	&ret icmp ult i64 %a/len, %b/len
+}
+
+; Scan visible operations once. Replacements preserve key membership and
+; there are no tombstones. An empty key is a real candidate.
+define private i1 @journal.session.seek(ptr %ctx, %Bytes %lower, %Bytes %upper, %Slice(i8) %dst,
+		&ref %StoreFetch ~out) {
+	~s: ptr(%JournalSession) = getelementptr %JournalSession, ptr %ctx, i64 0
+	&try ~s[0]/active
+	&try !~s[0]/failed
+	&try !~s[0]/fenced
+	~best: %Bytes = %upper
+	~bounded: i1 = icmp ne i64 %upper/len, 0
+	~out = zeroinitializer
+	~i: i64 = 0
+	; Reduce the exclusive ceiling whenever an earlier key qualifies.
+	&while icmp ult i64 ~i, ~s[0]/index/count {
+		%key = ~s[0]/index/rows/data[~i]/key
+		~i = add i64 ~i, 1
+		; The lower bound itself is eligible.
+		&if @journal.less(%key, %lower) { &continue }
+		; The first actual match also bounds a previously unbounded search.
+		&if ~bounded {
+			; Never replace an equal key or cross the supplied end.
+			&if !@journal.less(%key, ~best) { &continue }
+		}
+		~best = %key
+		~bounded = true
+		~out/found = true
+	}
+	; Check capacity only for the true minimum. Never skip a malformed key.
+	&if ~out/found {
+		~w = @writer.from(%dst)
+		&try @bytes.write.fixed(~w, ~best/len, ~best)
+		~out/value = @slice.from<&const i8>(%dst/data, ~best/len)
+	}
 	&ret true
 }
 
@@ -93,6 +141,7 @@ define %Store @journal.session.adapter(&ref %JournalSession ~session) {
 	~store/read = @journal.session.read
 	~store/write = @journal.session.write
 	~store/end = @journal.session.end
+	~store/seek = @journal.session.seek
 	&ret ~store
 }
 
