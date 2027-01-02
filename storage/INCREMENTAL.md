@@ -1396,3 +1396,61 @@ It excludes the initial sequential journal pass and metadata reads.
 | Tiny | 39 / 79 | 88 / 2,709,409 | 40 / 782,558 |
 | Full fallback | 3 / 5 | 6 / 4,703,372 | 2 / 65,155 |
 | Full ticket | 3 / 5 | 6 / 4,704,572 | 2 / 65,155 |
+
+### Bounded native batch
+
+`verification/storage/owner_batch.xlls` is a private one-shot experiment.
+It accepts one independently authorized RXQ1 packet. The external owner
+must retain the prior RXU1 and identical outstanding packet through
+uncertainty and reply loss. There is no on-disk batch selector. A
+different outstanding intent or rollback above the independently
+acknowledged floor cannot in general be detected locally.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII RXQ1 |
+| 4 | 636 | Prior RXU1 |
+| 640 | 636 | Expected final RXU1 with the same identity and base |
+| 1,276 | 8 | Unsigned little-endian count m, 1 through 16 |
+| 1,284 | 414m | Each accepted row (169), prior root (32) and next RXT1 (213) |
+| 1,284 + 414m | Variable | Consecutive RXD1 values in table order |
+
+The caller supplies fresh zeroed scratch and disjoint input and output.
+Only the initial copy borrows the input. Check 1,699 through 8,396,516
+bytes before copying. The private snapshot must contain exactly the
+table and declared lengths, each 1 through 4,194,255 bytes, at most
+8 MiB combined. The path has its own 8 MiB bound. Require room for m
+after the prior count in 1,024 total rows before addition. Preflight
+checks the raw mode, row metadata and value digests, RXD1 envelope,
+wire hash, wire parent and prior root, exact intent headers, and final
+receipt before publication. For entry i starting at one, extend the
+prior commitment at suffix ordinal k + i. The base catalog and its
+owner remain unchanged.
+
+Under one stable gate the observed tip determines how many entries j
+already committed. Require the exact complete tip and EOF, reverify
+the base and the entire observed journal once, check the prior RXU1
+boundary, and compare the j outstanding published entries byte for
+byte. This includes j = m after a lost reply. Refuse all pending
+evidence and any tail. Repeat log sync, tip sync and checked close,
+then directory sync before continuation and at final release.
+
+Rebuild sorted runs once per call. Remaining deltas reuse their parent
+path or restore up to seven previous records on a switch. Checkpoints
+start from the empty map and still verify the signed parent and prior
+root. Validate the actual parent, edit stream, GP root and live path
+budget per entry. Fence before append, sync the log, exclusively stage
+and sync the tip, check close, rename and sync the directory. Read back
+the exact new extent and install the new index before continuing.
+There is no full prefix verification or catalog rewrite per update.
+
+An invalid late state transition can strand a complete prefix even when
+the packet passed preflight. There is no atomic rollback or per-entry
+acknowledgment. Old-tip tails and pending files also strand the fixture.
+Only a successful final check and checked close with the gate last
+release one RXU1. Retry the identical packet after any lost reply.
+
+This experiment performs full recovery on every batch. Repeating
+fixed-size batches over a growing chain therefore still incurs at least
+quadratic cumulative journal reads. A persistent session would need a
+separate lifetime and acknowledgment protocol.

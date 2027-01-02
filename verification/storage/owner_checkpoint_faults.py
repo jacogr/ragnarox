@@ -19,9 +19,9 @@ from payload import verify
 from prefix_pair import expected
 
 
-def instrument(folder, level, operation):
+def instrument(folder, level, operation, *, source=Path(__file__).with_suffix(".xlls")):
     """Leave the shim's own system calls real and redirect only the included code."""
-    source = Path(__file__).with_suffix(".xlls").resolve()
+    source = source.resolve()
     ir = folder / (operation + ".ll")
     subprocess.run([BUILD / "xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
     before, separator, rest = ir.read_text().partition("define i32 @fault." + operation + "(")
@@ -34,7 +34,7 @@ def instrument(folder, level, operation):
     mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
     library = folder / (operation + ".so")
     subprocess.run([clang, mode, "-fPIC", level, ir, BUILD / "storage/sqlite3.o", "-o", library], check=True)
-    lib = bind(c.CDLL(str(library)))
+    lib = c.CDLL(str(library))
     lib.rx_break.argtypes = [c.c_int]
     lib.rx_break.restype = None
     lib.rx_remaining.restype = c.c_int
@@ -80,7 +80,7 @@ def main():
         folder = Path(tmp)
         # Each operation family has a separate image and event count.
         for operation in ("close", "fsync"):
-            lib = instrument(folder, "-O" + args.level, operation)
+            lib = bind(instrument(folder, "-O" + args.level, operation))
             with tempfile.TemporaryDirectory(dir=folder) as base:
                 seed = Path(base)
                 inputs = provision(lib, seed, True)

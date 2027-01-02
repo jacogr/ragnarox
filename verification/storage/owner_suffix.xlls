@@ -40,7 +40,7 @@ define i64 @rx_suffix_size() {
 }
 
 ; Commit to the entire independent floor, even when there are no later rows.
-define private i1 @suffix.start(&const %SuffixReceipt ~r, &ref %Identity ~hash) {
+define i1 @suffix.start(&const %SuffixReceipt ~r, &ref %Identity ~hash) {
 	~buf: [388 x i8]
 	~w = @writer.from(@slice.from<i8>(&addr(~buf[0]), 388))
 	&try @bytes.write.fixed(~w, 9, &s"RXU1/base")
@@ -51,7 +51,7 @@ define private i1 @suffix.start(&const %SuffixReceipt ~r, &ref %Identity ~hash) 
 }
 
 ; The ordinal is one-based relative to the independently pinned base.
-define private i1 @suffix.extend(&ref %Identity ~hash, i64 %ordinal, %Bytes %row) {
+define i1 @suffix.extend(&ref %Identity ~hash, i64 %ordinal, %Bytes %row) {
 	~buf: [225 x i8]
 	~w = @writer.from(@slice.from<i8>(&addr(~buf[0]), 225))
 	&try @bytes.write.fixed(~w, 8, &s"RXU1/row")
@@ -64,7 +64,7 @@ define private i1 @suffix.extend(&ref %Identity ~hash, i64 %ordinal, %Bytes %row
 
 ; The immutable insertion key identifies the header. Hash the entire wire
 ; separately. Do not retain any slices into the disposable record buffer.
-define private i1 @suffix.row(&const %Location ~loc, %Bytes %value, ptr(i8) %out) {
+define i1 @suffix.row(&const %Location ~loc, %Bytes %value, ptr(i8) %out, %Bytes %expectedRoot) {
 	~digest: %Identity
 	@blake2b.256(%value, ~digest)
 	&try @restart.equal(~digest, ~loc/digest)
@@ -79,6 +79,11 @@ define private i1 @suffix.row(&const %Location ~loc, %Bytes %value, ptr(i8) %out
 	&try icmp uge i64 %size, 64
 	%wire = &try(success) @reader.take(~r, %size)
 	%parent = &try(success) @slice.sub(%wire, 0, 32)
+	; Batch intents independently bind the signed prior root even on retry.
+	&if icmp ne i64 %expectedRoot/len, 0 {
+		%prior = &try(success) @slice.sub(%wire, 32, 32)
+		&try @str.equal(%prior, %expectedRoot)
+	}
 	~wirehash: %Identity
 	@blake2b.256(%wire, ~wirehash)
 	~w = @writer.from(@slice.from<i8>(%out, 177))
@@ -120,7 +125,7 @@ define private i1 @suffix.verify(&ref %Suffix ~t, &const %SuffixReceipt ~r, i64 
 		&try @file.read(%fd, &(@slice.from<i8>(%value, ~loc/size)))
 		%start = add i64 217, &(mul i64 ~i, 177)
 		%dst = &addr(~t/catalog[%start])
-		&try @suffix.row(~loc, &(@slice.from<&const i8>(%value, ~loc/size)), %dst)
+		&try @suffix.row(~loc, &(@slice.from<&const i8>(%value, ~loc/size)), %dst, zeroinitializer)
 		%ordinal = add i64 &(sub i64 ~i, %b), 1
 		&try @suffix.extend(~hash, %ordinal, &(@slice.from<&const i8>(%dst, 177)))
 		~t/work[5] = add i64 ~t/work[5], 1
@@ -144,7 +149,7 @@ define private i1 @suffix.verify(&ref %Suffix ~t, &const %SuffixReceipt ~r, i64 
 }
 
 ; The on-disk owner must still select the independent base, even at k=0.
-define private i1 @suffix.locked(&ref %Suffix ~t, &const %SuffixReceipt ~r, i32 %owner, i64 %b, i64 %n) {
+define i1 @suffix.locked(&ref %Suffix ~t, &const %SuffixReceipt ~r, i32 %owner, i64 %b, i64 %n, i1 %keep) {
 	~current: %Owner
 	~receipt: %Loaded
 	&try @pair.load(%owner, &z"receipt", &(@slice.from<i8>(&addr(~current/magic[0]), 282)), ~receipt)
@@ -165,14 +170,15 @@ define private i1 @suffix.locked(&ref %Suffix ~t, &const %SuffixReceipt ~r, i32 
 		&(@slice.from(&addr(~t/locations[0]), %n)), &(@slice.from<i8>(&addr(~t/keys[0]), &(mul i64 %n, 32))),
 		&(@slice.from<i8>(&addr(~t/scratch[0]), 4194304)), ~t/s/pin, ~t/s/run/store, &addr(~order), ~t/work[2])
 	%ok = @suffix.verify(~t, ~r, %b, %n, ~order)
+	; Only a successfully admitted batch may keep this pin under the same gate.
+	&if and i1 %ok, %keep { &ret true }
 	%closed = @bounded.close(~t/s/pin)
 	&ret and i1 %ok, %closed
 }
 
-; Borrow the two directory descriptors and disjoint buffers. Return only
-; comparison bytes and counters after both pin and gate close successfully.
-define i1 @rx_suffix(ptr(%Suffix) %t, i32 %parent, i32 %owner, ptr(&const %SuffixReceipt) %r,
-		i64 %length, ptr(i8) %out, i64 %capacity, ptr(i64) %work) {
+; Bound the complete receipt before using it as a replay extent.
+define i1 @suffix.dimensions(ptr(%Suffix) %t, ptr(&const %SuffixReceipt) %r, i64 %length,
+		&ref i64 ~base, &ref i64 ~total) {
 	&try icmp eq i64 %length, 636
 	&try icmp eq i64 &sizeof(%SuffixReceipt), 636
 	&try icmp eq i64 &sizeof(%AcceptedRow), 169
@@ -193,10 +199,23 @@ define i1 @rx_suffix(ptr(%Suffix) %t, i32 %parent, i32 %owner, ptr(&const %Suffi
 	%extra = sub i64 %end, %start
 	&try icmp uge i64 %extra, &(mul i64 %k, 263)
 	&try icmp ule i64 %extra, &(mul i64 %k, 4194517)
+	~base = ~b
+	~total = %n
+	&ret true
+}
+
+; Borrow the two directory descriptors and disjoint buffers. Return only
+; comparison bytes and counters after both pin and gate close successfully.
+define i1 @rx_suffix(ptr(%Suffix) %t, i32 %parent, i32 %owner, ptr(&const %SuffixReceipt) %r,
+		i64 %length, ptr(i8) %out, i64 %capacity, ptr(i64) %work) {
+	~b: i64
+	~count: i64
+	&try @suffix.dimensions(%t, %r, %length, ~b, ~count)
+	%n = add i64 ~count, 0
 	%size = add i64 217, &(mul i64 %n, 177)
 	&try icmp uge i64 %capacity, %size
 	&try @rx_pair_lock(&addr(%t[0]/s/run), %parent)
-	%ok = @suffix.locked(%t[0], %r[0], %owner, ~b, %n)
+	%ok = @suffix.locked(%t[0], %r[0], %owner, ~b, %n, false)
 	%closed = @rx_pair_release(&addr(%t[0]/s/run))
 	&try and i1 %ok, %closed
 	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(%t[0]/catalog[0]), i64 %size, i1 false)
