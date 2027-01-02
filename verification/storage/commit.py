@@ -111,3 +111,15 @@ def exercise(lib, out):
     # Give each outcome an independent archive.
     for mode in ("release", "expire", "deny", "veto"):
         case(lib, out / f"{mode}.sqlite", mode)
+
+
+# Keep legacy commit checks explicit until the last SQLite consumer retires.
+if __name__ == "__main__":
+    from pathlib import Path
+    from fixture_runner import BUILD, build_library, workspace
+
+    with workspace() as directory:
+        out = Path(directory)
+        image = build_library(out, Path(__file__).with_suffix(".xlls"), [],
+                              level="-O3", libraries=(BUILD / "sqlite3.o",))
+        exercise(image, out)
