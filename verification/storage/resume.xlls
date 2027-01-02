@@ -3,13 +3,14 @@
 
 ; Verification only. Rebuild the live writer under the same exclusive lock
 ; used for subsequent appends. The host supplies independent accepted rows.
-&include "stream_writer.xlls"
+&include "ordered.xlls"
+&import <rx-storage:keyorder> { %KeyOrder }
 &import <lib:slice> { %Slice, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <lib:endian> { @load.le64 }
 &import <unistd.h> { @lseek }
 &import <rx-storage:tip> { %StoreID, %Tip, @tip.end, @tip.generation, @tip.bytes }
-&import <rx-storage:bounded> { %Location, @bounded.open }
+&import <rx-storage:bounded> { %Location, @bounded.open_ordered }
 &import <rx-storage:fileio> { @file.read }
 &import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.get, @delta.start }
 &import <rx-storage:arena> { %Cell }
@@ -19,11 +20,14 @@
 ; immutable insert per header, then independently reconstruct each lineage.
 define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows,
 		&const %Tip ~expected, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits,
-		i1 %reuse, ptr(i64) %work) {
+		i1 %reuse, ptr(&const %KeyOrder) %order, ptr(i64) %work) {
 	&try @str.equal(&(@tip.bytes(~s/pin/head)), &(@tip.bytes(~expected)))
 	&try icmp eq i64 ~s/pin/count, &(@tip.generation(~expected))
 	%fd = ~s/run/files/log
 	&try icmp eq i64 &(@lseek(%fd, 0, 2)), &(@tip.end(~expected))
+	%indexed = icmp ne ptr %order, null
+	~links: i64 = 0
+	~ancestors: i64 = 0
 	~state: %DeltaPath = zeroinitializer
 	~at: i64 = 0
 	~reads: i64 = 0
@@ -43,6 +47,12 @@ define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows
 		&try @restart.equal(~loc/digest, %rows[~i]/digest)
 		&try @str.equal(~loc/key, &(@slice.from<&const i8>(&addr(%rows[~i]/target/hash[0]), 32)))
 		~end = add i64 ~loc/offset, ~loc/size
+		~parent: i64 = 0
+		; Only earlier rows have passed target verification, regardless of sort order.
+		&if and i1 %indexed, &(icmp ne i64 ~i, 0) {
+			~parent = @ordered.parent(%order[0], %rows[~i]/parent, ~links)
+			&try icmp ult i64 ~parent, ~i
+		}
 		; Retain only the last verified path within this locked traversal.
 		%checkpoint = icmp eq i8 %rows[~i]/target/depth, 0
 		&if and i1 %reuse, %checkpoint {
@@ -55,22 +65,38 @@ define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows
 			; The next delta still verifies its depth, signed parent and prior root.
 			%continue = and i1 %reuse, &(and i1 %live, %same)
 			&if !%continue {
-				&try @restart.parents(~s/run/store, %rows, ~i, %path, %cells, %edits, ~state, ~at, ~reads)
+				; The ordered path has already resolved the immediate parent.
+				&if %indexed {
+					&try @ordered.restore(~s, %order[0], %rows, ~i, ~parent, %path, %cells,
+						%edits, ~state, ~at, ~reads, ~ancestors)
+				; Preserve the full scan as the differential oracle.
+				} &else {
+					&try @restart.parents(~s/run/store, %rows, ~i, %path, %cells, %edits, ~state, ~at, ~reads)
+				}
 				~bytes = add i64 ~bytes, ~at
 			}
 		}
 		%dst = &try(success) @slice.sub(%path, ~at, ~loc/size)
-		&try @delta.get(~s/run/store, ~state, %rows[~i]/target, %dst, %edits)
+		; The current ordinal is known after matching its complete location.
+		&if %indexed {
+			&try @ordered.get(~s, %rows, ~i, ~state, %dst, %edits)
+			&try @ordered.link(~s, ~i, ~parent, %rows[~i], ~state/wire)
+		; Check against the original reverse lookup and independent scan.
+		} &else {
+			&try @delta.get(~s/run/store, ~state, %rows[~i]/target, %dst, %edits)
+			&try @stream.link(~s, ~i, %rows[~i], ~state/wire)
+		}
 		~at = add i64 ~at, ~loc/size
 		~reads = add i64 ~reads, 1
 		~bytes = add i64 ~bytes, ~loc/size
-		&try @stream.link(~s, ~i, %rows[~i], ~state/wire)
 		~s/targets[~i] = %rows[~i]/target
 		~i = add i64 ~i, 1
 	}
 	&try icmp eq i64 ~end, &(@tip.end(~expected))
 	%work[0] = ~reads
 	%work[1] = ~bytes
+	%work[3] = ~links
+	%work[4] = ~ancestors
 	&ret true
 }
 
@@ -80,7 +106,8 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit,
 		ptr(&const %Tip) %expected, ptr(&const %AcceptedRow) %rows, i64 %count,
 		ptr(i8) %keys, ptr(i8) %scratch, i64 %capacity, ptr(i8) %path, i64 %length,
-		ptr(%Cell) %cells, i64 %n, ptr(%Change) %edits, i64 %max, i1 %reuse, ptr(i64) %work) {
+		ptr(%Cell) %cells, i64 %n, ptr(%Change) %edits, i64 %max, i1 %reuse, i1 %indexed, ptr(i64) %work) {
+	&try or i1 %reuse, &(xor i1 %indexed, true)
 	&try icmp eq i64 &sizeof(%AcceptedRow), 169
 	&try !%s[0]/pin/live
 	&try !%id[0]/light
@@ -96,8 +123,11 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 	%index = @slice.from(%locations, %limit)
 	%names = @slice.from<i8>(%keys, &(mul i64 %count, 32))
 	%space = @slice.from<i8>(%scratch, %capacity)
-	%ok = @bounded.open(%s[0]/run/files, %id[0], %expected[0], %index, %names, %space,
-		%s[0]/pin, %s[0]/run/store)
+	~sorted: %KeyOrder
+	~checks: i64 = 0
+	%order = select i1 %indexed, ptr &addr(~sorted), ptr null
+	%ok = @bounded.open_ordered(%s[0]/run/files, %id[0], %expected[0], %index, %names, %space,
+		%s[0]/pin, %s[0]/run/store, %order, ~checks)
 	; Replay failure owns only the gate.
 	&if !%ok {
 		@rx_pair_release(&addr(%s[0]/run))
@@ -107,9 +137,10 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 	%s[0]/targets = %targets
 	; After replay both descriptors must expire on any disagreement.
 	&if !@resume.verify(%s[0], %rows, %expected[0], &(@slice.from<i8>(%path, %length)),
-			&(@slice.from(%cells, %n)), &(@slice.from(%edits, %max)), %reuse, %work) {
+			&(@slice.from(%cells, %n)), &(@slice.from(%edits, %max)), %reuse, %order, %work) {
 		@rx_stream_close(%s)
 		&ret false
 	}
+	%work[2] = ~checks
 	&ret true
 }

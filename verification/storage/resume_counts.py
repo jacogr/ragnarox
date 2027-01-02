@@ -40,6 +40,26 @@ class SignedCase(Case):
         self.states, self.captures = None, source
 
 
+def comparisons(versions, policy, work):
+    """Separate the index comparison sources from common validation and view work."""
+    n = len(versions)
+    # Every direct location read still makes one exact key comparison.
+    if policy == "indexed":
+        return dict(sort=work[2], links=work[3], ancestors=work[4], locations=work[0])
+    pairs = n * (n - 1) // 2
+    reuse = policy == "linear"
+    duplicate = ancestry = 0
+    # The linear parent scan continues checking duplicates after the checkpoint is found.
+    for i, v in enumerate(versions):
+        # Reuse avoids the parent scan except at a nonconsecutive delta.
+        if reuse and (len(v.path) == 1 or v.path[-2] == i - 1):
+            continue
+        duplicate += i
+        ancestry += i - v.path[0]
+    return dict(replay=pairs, candidate=pairs, links=pairs, duplicate=duplicate, ancestors=ancestry,
+                locations=projected(versions, n, reuse)[2])
+
+
 def measure(lib, root, source, name):
     """Count only admission and check all views separately after scratch poisoning."""
     case = SignedCase(root, source, name)
@@ -62,16 +82,17 @@ def measure(lib, root, source, name):
     (disk / "tip").write_bytes(h.tips[-1])
     print(name, case.n, "log", end, "unique bytes", sum(v.size for v in h.versions))
     # Each pass uses a fresh pin, path and gate on exactly the same committed bytes.
-    for reuse in (False, True):
-        lib.reuse = reuse
+    for policy in ("exhaustive", "linear", "indexed"):
+        lib.reuse, lib.indexed = policy != "exhaustive", policy == "indexed"
         stream = Resumed(lib, case, case.n)
         require(stream.opened, "admission")
-        # Path checks use the accepted capture, independent of both replay policies.
+        # Path checks use the accepted capture, independent of all replay policies.
         try:
-            expected = projected(h.versions, case.n, reuse)
+            counts = comparisons(h.versions, policy, stream.work)
             case.paths(lib, h, stream.reader(), reversed(range(case.n)))
-            print(name, "reuse" if reuse else "exhaustive", "actual reads/bytes", *stream.work,
-                  "projected reads/bytes/comparisons", *expected, "path capacity", len(stream.path.storage))
+            print(name, policy, "reads/bytes", *stream.work[:2], "index comparisons", counts,
+                  "total", sum(counts.values()),
+                  "path capacity", len(stream.path.storage))
         # Never retain a descriptor or arena between policies.
         finally:
             require(lib.rx_stream_close(stream.handle), "release")

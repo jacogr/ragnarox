@@ -1,0 +1,110 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Admission-only permutation of contiguous immutable 32-byte keys.
+&import <lib:slice> { %Bytes, @slice.from }
+
+%KeyOrder = &struct { keys: %Bytes, count: i64, positions: [1024 x i16] }
+
+; One unsigned full-key comparison. Zero requires equality through byte 32.
+define private i32 @order.compare(ptr(&const i8) %a, ptr(&const i8) %b, &ref i64 ~checks) {
+	~checks = add i64 ~checks, 1
+	~i: i64 = 0
+	; An unequal byte fixes the order regardless of the remaining suffix.
+	&while icmp ult i64 ~i, 32 {
+		%a8 = %a[~i]
+		%b8 = %b[~i]
+		; Compare as unsigned bytes without signed overflow.
+		&if icmp ne i8 %a8, %b8 { &ret sub i32 &(zext i8 %a8 to i32), &(zext i8 %b8 to i32) }
+		~i = add i64 ~i, 1
+	}
+	&ret 0
+}
+
+; All positions are generated internally from the checked domain.
+define private ptr(&const i8) @order.key(&const %KeyOrder ~o, i64 %i) {
+	%at = zext i16 ~o/positions[%i] to i64
+	&ret &addr(~o/keys/data[&(mul i64 %at, 32)])
+}
+
+; Sort only ordinals, preserving chronological locations and borrowed bytes.
+; The output and packed keys must remain frozen together through the last lookup.
+define i1 @order.build(%Bytes %keys, i64 %count, &ref %KeyOrder ~o, &ref i64 ~checks) {
+	&try icmp ule i64 %count, 1024
+	&try icmp eq i64 %keys/len, &(mul i64 %count, 32)
+	~o/keys = %keys
+	~o/count = %count
+	~tmp: [1024 x i16]
+	~i: i64 = 0
+	; Begin with singleton runs in publication order.
+	&while icmp ult i64 ~i, %count {
+		~o/positions[~i] = trunc i64 ~i to i16
+		~i = add i64 ~i, 1
+	}
+	~width: i64 = 1
+	; Each pass merges adjacent runs, including a final short or unpaired run.
+	&while icmp ult i64 ~width, %count {
+		~i = 0
+		; Bound both runs independently before dereferencing any position.
+		&while icmp ult i64 ~i, %count {
+			%split = add i64 ~i, ~width
+			%past = add i64 %split, ~width
+			%mid = select i1 &(icmp ult i64 %split, %count), i64 %split, i64 %count
+			%end = select i1 &(icmp ult i64 %past, %count), i64 %past, i64 %count
+			~a: i64 = ~i
+			~b: i64 = %mid
+			; Emit exactly one initialized ordinal at each iteration.
+			&while icmp ult i64 ~i, %end {
+				~left: i1 = icmp eq i64 ~b, %end
+				; Compare only while both runs have candidates.
+				&if and i1 &(icmp ult i64 ~a, %mid), &(icmp ult i64 ~b, %end) {
+					%cmp = @order.compare(@order.key(~o, ~a), @order.key(~o, ~b), ~checks)
+					&try icmp ne i32 %cmp, 0
+					~left = icmp slt i32 %cmp, 0
+				}
+				; Consume the smaller candidate or drain the remaining run.
+				&if ~left {
+					~tmp[~i] = ~o/positions[~a]
+					~a = add i64 ~a, 1
+				; A consumed left run forces the right candidate.
+				} &else {
+					~tmp[~i] = ~o/positions[~b]
+					~b = add i64 ~b, 1
+				}
+				~i = add i64 ~i, 1
+			}
+		}
+		~i = 0
+		; Publish this pass only once every position has been written.
+		&while icmp ult i64 ~i, %count {
+			~o/positions[~i] = ~tmp[~i]
+			~i = add i64 ~i, 1
+		}
+		~width = mul i64 ~width, 2
+	}
+	&ret true
+}
+
+; Search a successfully built, immutable order. Return count on a miss.
+define i64 @order.find(&const %KeyOrder ~o, %Bytes %key, &ref i64 ~checks) {
+	; Never compare a truncated or oversized key.
+	&if icmp ne i64 %key/len, 32 { &ret ~o/count }
+	~lo: i64 = 0
+	~hi: i64 = ~o/count
+	; Exclude the midpoint after each nonmatching comparison.
+	&while icmp ult i64 ~lo, ~hi {
+		%mid = lshr i64 &(add i64 ~lo, ~hi), 1
+		%at = zext i16 ~o/positions[%mid] to i64
+		; Refuse an invalid ordinal before indexing the packed bytes.
+		&if icmp uge i64 %at, ~o/count { &ret ~o/count }
+		%cmp = @order.compare(@order.key(~o, %mid), %key/data, ~checks)
+		; Only exact equality can select a chronological position.
+		&if icmp eq i32 %cmp, 0 { &ret %at }
+		; A smaller candidate excludes the lower half.
+		&if icmp slt i32 %cmp, 0 {
+			~lo = add i64 %mid, 1
+		; A larger candidate excludes the upper half.
+		} &else { ~hi = %mid }
+	}
+	&ret ~o/count
+}
