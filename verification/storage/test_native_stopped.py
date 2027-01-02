@@ -78,9 +78,11 @@ class NativeStopped(unittest.TestCase):
             # Neither a new owner nor a direct writer may enter during capture.
             for path in (self.root, self.db / "lock"):
                 probe = os.open(path, os.O_RDONLY)
+                # A nonblocking exclusive probe must fail while capture holds the lock.
                 try:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Release even an unexpectedly acquired lock before the next check.
                 finally:
                     os.close(probe)
             data = read(fd, count)
