@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Offline replay of owner five's exact RXD1 CE 138 responses. Never sign."""
@@ -219,11 +219,10 @@ def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_
 
 
 def decoder(directory, level, fields):
-    """Use only the recovery entry point of the existing delivery bridge."""
-    path = directory / "delivery"
+    """Recover supplied frames without opening a store or linking the delivery adapter."""
+    path = directory / "receipt"
     path.mkdir()
-    lib = verify.build_library(path, HERE / "delivery.xlls", [], level=level,
-                               libraries=(ROOT / "build/storage/sqlite3.o",))
+    lib = verify.build_library(path, HERE / "receipt.xlls", [], level=level)
     lib.rx_recover.argtypes = [c.c_bool, c.POINTER(View), c.c_uint64, c.c_void_p]
     lib.rx_recover.restype = c.c_bool
 
