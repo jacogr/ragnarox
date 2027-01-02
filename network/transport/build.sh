@@ -14,10 +14,6 @@ case $object in
     '')
         [[ $# == 0 ]] || exit 2
         target=librx_transport.so ;;
-    # Never install the unsigned native trial over the default node.
-    node-native-plain)
-        [[ $# == 1 ]] || exit 2
-        output=ragnarox-native-plain ;;
     # Build the default listener unless the caller selects a fixture.
     node)
         # Only the public fixture uses the signed node object.
@@ -29,7 +25,7 @@ case $object in
     # Reject misspelled modes before touching the shared workspace.
     *) echo "Unknown transport build mode $object" >&2; exit 2 ;;
 esac
-# Only legacy executable modes accept the public signing archive.
+# Only explicit fixture modes accept the public signing archive.
 if (( $# > 1 )); then
     [[ $# == 2 && $2 == public-tiny ]] || exit 2
 fi
@@ -90,9 +86,9 @@ cp "$src"/{adapter.cc,engine.inc,exports.map,clock_local.h} quiche/rx/
 if [[ $target == ragnarox ]]; then
     cp "$root/../$object.o" quiche/rx/node.o
     # Select link inputs explicitly even when a previous build staged more files.
-    if [[ $object == node-native-plain ]]; then
+    if [[ $object == node ]]; then
         libs='[]'
-    # The default node and historical probes still use SQLite.
+    # Signed Tiny, recovery and historical probes still use SQLite.
     else
         cp "$root/../storage/sqlite3.o" quiche/rx/
         libs='["rx/sqlite3.o"]'

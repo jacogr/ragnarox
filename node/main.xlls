@@ -11,8 +11,11 @@
 &import <lib:reader> { @reader.from, @reader.le64, @reader.take }
 &import <lib:slice> { @slice.sub, %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
-; Retain the existing storage adapter for the current targets.
-&cfg(define != "node_native_plain") {
+; Only the public fixture and its recovery image can open a SQLite archive.
+&cfg(define = "node_public_tiny") {
+	&import <errno.h> { @errno_location, &ENOENT }
+	&import <fcntl.h> { &AT_SYMLINK_NOFOLLOW }
+	&import <sys/stat.h> { %Stat, @fstatat }
 	&import <lib:writer> { @writer.from }
 	&import <rx-codecs:bytes> { @bytes.write.fixed }
 	&import <rx-storage:sqlite> { @sqlite.open, @sqlite.reopen, @sqlite.close }
@@ -39,9 +42,9 @@
 }
 ; Normal builds have no signer symbols.
 &cfg(define = "node_public_tiny") {
+	&import <rx-node:archive> { @node.initialize, @node.recover.at }
 	&import <rx-node:public> { @public.setup }
 }
-&import <rx-node:archive> { @node.initialize, @node.recover.at }
 
 &import <rx-mcp:service> { %Service, @mcp.start, @mcp.step, @mcp.stop }
 &import <rx-mcp:stdio> { @mcp.stdio }
@@ -99,7 +102,7 @@ define private ?%Bytes @configuration(ptr(&const i8) %name, %Slice(i8) %buf) {
 }
 
 ; Only the existing adapter uses a pathname inside the data directory.
-&cfg(define != "node_native_plain") {
+&cfg(define = "node_public_tiny") {
 	; Require the caller's explicit absolute data directory. SQLite consumes the NUL.
 	define private ?%Bytes @database(ptr(&const i8) %dir, %Slice(i8) %buf) {
 		%len = @strlen(%dir)
@@ -194,9 +197,6 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 	; Initialize embedded verification parameters before opening any listeners.
 	&cfg(define = "node_public_tiny") {
 		&try @public.setup()
-	}
-	; The native owner initializes and verifies before entering this callback.
-	&cfg(define != "node_native_plain") {
 		; Init and run both verify the committed rows.
 		&if %init { &try @node.initialize(~db, ~start) }
 	}
@@ -207,28 +207,24 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 	&if icmp ne ptr %overlay, null {
 		~input = &try(success) @configuration(%overlay, @slice.from(&addr(~buf[0]), 4097))
 	}
-	; The existing targets perform their own archive and clock validation.
-	&cfg(define != "node_native_plain") {
-		~live: i1 = false
+	; The public driver checks its archive and clock before serving.
+	&cfg(define = "node_public_tiny") {
 		; An explicit clock selects signed recovery in the fixture image.
-		&cfg(define = "node_public_tiny") { ~live = icmp uge i64 ~input/len, 2436 }
+		%live = icmp uge i64 ~input/len, 2436
 		~ceiling: i64 = 0
-		; Only a timestamped custody fixture can have nonzero persisted time.
-		&cfg(define = "node_public_tiny") {
-			; Read the epoch and profile without changing the persistent clock.
-			&if icmp uge i64 ~input/len, 2440 {
-				%meta = &try(success) @slice.sub(~input, 2428, 12)
-				~reader = @reader.from(%meta)
-				%epoch = &try(success) @reader.le64(~reader)
-				%tag = &try(success) @reader.take(~reader, 4)
-				; The driver validates the entire immutable layout before readiness.
-				&if @str.equal(%tag, &s"RXD1") {
-					&try icmp sgt i64 %epoch, 0
-					~ceiling = &try(success) @driver.seconds(%epoch)
-				}
+		; Read the epoch and profile without changing the persistent clock.
+		&if icmp uge i64 ~input/len, 2440 {
+			%meta = &try(success) @slice.sub(~input, 2428, 12)
+			~reader = @reader.from(%meta)
+			%epoch = &try(success) @reader.le64(~reader)
+			%tag = &try(success) @reader.take(~reader, 4)
+			; The driver validates the entire immutable layout before readiness.
+			&if @str.equal(%tag, &s"RXD1") {
+				&try icmp sgt i64 %epoch, 0
+				~ceiling = &try(success) @driver.seconds(%epoch)
 			}
 		}
-		&try @node.recover.at(~db, ~start, ~live, ~ceiling)
+		&try @node.recover.at(~db, ~start, %live, ~ceiling)
 		; Initialization is a one-shot operation.
 		&if %init { &ret true }
 	}
@@ -274,8 +270,8 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 	&ret ~ok
 }
 
-; Keep the original locked startup path for non-native builds.
-&cfg(define != "node_native_plain") {
+; Keep the existing SQLite startup path only for the public driver.
+&cfg(define = "node_public_tiny") {
 	; Require an existing SQLite header on run. Never turn a truncated file
 	; into a newly initialized database as a side effect of reopening it.
 	define private i1 @existing(i32 %fd) {
@@ -291,9 +287,18 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 		&ret &try @sqlite.open(%path)
 	}
 
+	; An interrupted store or dangling link also reserves the native name.
+	define private i1 @native.absent(i32 %fd) {
+		~info: %Stat
+		&try icmp eq i32 &(@fstatat(%fd, &z"native", &addr(~info), &AT_SYMLINK_NOFOLLOW)), -1
+		%error = @errno_location()
+		&ret icmp eq i32 %error[0], &ENOENT
+	}
+
 	; Lock the directory, leaving SQLite its own file locking protocol.
 	define private i1 @locked(i32 %fd, %Bytes %path, &const %Start ~start, i1 %init, ptr(&const i8) %overlay, ptr(&const i8) %bundle, %Bytes %observer) {
 		&try icmp eq i32 &(@flock(%fd, &(or i32 &LOCK_EX, &LOCK_NB))), 0
+		&try @native.absent(%fd)
 		%file = @archive(%path, %init)
 		&try icmp sge i32 %file, 0
 		~valid = %init
@@ -309,7 +314,7 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 }
 
 ; Native ownership is available only in the ordinary listener image.
-&cfg(define = "node_native_plain") {
+&cfg(define != "node_public_tiny") {
 	&import <rx-storage:plain> { %PlainBounds, @plain.bounds }
 	&import <rx-storage:resident> { %ResidentSpace }
 	&import <rx-storage:journal> { %JournalRow }
@@ -317,12 +322,10 @@ define private i1 @serve(&const %Store ~db, &const %Start ~start, i1 %init, ptr(
 
 	%OrdinaryOptions = &struct { overlay: ptr(&const i8), observer: %Bytes }
 
-	; Never supply an ordinary owner to either a signed or a recovery image.
-	&cfg(define != "node_public_tiny") {
-		; A recovery-only driver needs its own replay and authority checks.
-		&cfg(define != "node_recovery_only") {
-			&import <rx-node:ordinary> { @ordinary.owner }
-		}
+	; A recovery-only build must select the public driver. Withhold the
+	; required owner import so an orphan recovery define fails compilation.
+	&cfg(define != "node_recovery_only") {
+		&import <rx-node:ordinary> { @ordinary.owner }
 	}
 
 	; Use OS randomness for a new local instance label only on explicit init.
@@ -378,7 +381,7 @@ define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, p
 	~file: [65537 x i8]
 	%input = &try(success) @configuration(%name, @slice.from(&addr(~file[0]), 65537))
 	; Build a SQLite filename only when that adapter is selected.
-	&cfg(define != "node_native_plain") {
+	&cfg(define = "node_public_tiny") {
 		~rows: %GenesisRows
 		~start = &try(success) @node.config(%input, ~rows)
 		~buf: [4096 x i8]
@@ -386,7 +389,7 @@ define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, p
 	}
 
 	; Preserve the absolute bounded directory requirement without constructing a filename.
-	&cfg(define = "node_native_plain") {
+	&cfg(define != "node_public_tiny") {
 		%length = @strlen(%dir)
 		&try icmp uge i64 %length, 2
 		&try icmp ule i64 %length, 4083
@@ -398,11 +401,11 @@ define private i1 @launch(ptr(&const i8) %dir, ptr(&const i8) %name, i1 %init, p
 	%fd = call i32 (ptr, i32, ...) @open(ptr %dir, i32 %flags)
 	&try icmp sge i32 %fd, 0
 	; Native run borrows the descriptor without acquiring a second outer lock.
-	&cfg(define = "node_native_plain") {
+	&cfg(define != "node_public_tiny") {
 		%ok = @node.ordinary(%fd, %input, %init, %overlay, %observer)
 	}
 	; Select the original adapter entirely at compile time.
-	&cfg(define != "node_native_plain") {
+	&cfg(define = "node_public_tiny") {
 		%ok = @locked(%fd, %path, ~start, %init, %overlay, %bundle, %observer)
 	}
 

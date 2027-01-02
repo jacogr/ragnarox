@@ -194,7 +194,9 @@ including the pairs with no application traffic.
 ## Crossed dials in two standalone processes
 
 Generate the [public Tiny configurations](../node/README.md#build-and-exercise)
-and build a separate diagnostic listener for each optimization level.
+and build a separate unsigned native listener for each optimization level.
+The crossed-dial diagnostic uses the ordinary archive and leaves the
+signed stall fixture below on its own build path.
 
 ```sh
 for level in 0 3; do
@@ -206,8 +208,8 @@ done
 make node
 ```
 
-The controller starts validators zero and one with separate SQLite
-directories. After manager startup it waits through the five-second dial
+The controller starts validators zero and one with separate native
+archives. After manager startup it waits through the five-second dial
 delay. Both owners must report an outstanding outbound handle before
 either pumps its socket. Only the diagnostic build reads scheduling
 commands from stdin and writes binary records around the ready line.
