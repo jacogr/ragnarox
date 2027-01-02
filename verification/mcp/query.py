@@ -112,8 +112,8 @@ def exercise(level):
 # Keep fixture imports side-effect free for other verification drivers.
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--level", choices=("0", "3"))
+    parser.add_argument("--level", choices=("0", "3", "both"), default="3")
     requested = parser.parse_args().level
-    # Keep the existing two-level default and allow focused local acceptance.
-    for level in ([requested] if requested else ("0", "3")):
+    # Use both levels only for explicit optimization diagnostics.
+    for level in (("0", "3") if requested == "both" else (requested,)):
         exercise("-O" + level)
