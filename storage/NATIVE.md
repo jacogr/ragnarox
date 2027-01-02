@@ -659,3 +659,51 @@ authority. This digest alone establishes neither freshness nor permission
 to sign. No startup or writer uses the helper here. Run
 `python3 -B verification/storage/purpose.py` for independent byte and
 chain checks with synthetic bindings.
+
+### Ordinary Tiny genesis inspection
+
+[plain.open](plain.xlls) is an isolated existing-only reader for the
+ordinary unsigned two-transaction archive. The caller locks the outer
+data directory, validates the configuration and supplies a dedicated
+native directory descriptor. Keep the outer lock until checked shutdown.
+The reader holds its own native directory lock and the stable database
+gate. It opens members read-only, repeats the log and directory barriers
+and refuses unsupported barriers. Failure leaves the archive untouched.
+There is no writer transition or publisher.
+
+Use the canonical RXB1 length R and bare header length H from the trusted
+configuration. The 65,536-byte input includes five RXN1 bytes. The
+512-byte link includes 96 bytes of root, record digest and checksum.
+Check 0 < H ≤ 416 and H ≤ R ≤ 65,531 before allocation with
+`plain.bounds`. The two transactions use these exact widths.
+
+| Operation | Encoded bytes |
+| --- | ---: |
+| T | 58 |
+| B | R + 50 |
+| H | H + 146 |
+| I at zero | 99 |
+| M (sole upsert) | 223 |
+| RXN1 in a separate transaction | 53 |
+
+Exclusive initialization needs six rows, R + H + 629 staging bytes
+and R + H + 1,055 replay bytes including two headers. Preflight all
+three before creating files. Existing-only inspection uses the same
+six rows and replay budget with zero staging. The maximum replay
+allocation is 67,002 bytes. A suffix, additional operation or changed
+boundary fails admission. No larger allocation can extend this format.
+
+Supply the expected genesis, RXN1 binding, canonical record and header
+for the duration of open. The local instance is a consistency label.
+A coherent older or cloned matching store is indistinguishable. This
+path provides neither freshness nor signing authority. Keep the
+controller-pinned fixture separate. The node still verifies logical
+history and configuration before serving requests. Pin disjoint replay
+and row buffers through checked close and keep the single-use lease
+alive until all copies of the read interface have been discarded.
+
+Run `python3 -B verification/storage/plain.py` for the offline controls.
+The default fixture fills the maximum physical widths with synthetic
+bytes. It does not assert node validity. With the public fixture
+binaries already built, add `--public` to repeat the checks with the
+canonical public anchor.
