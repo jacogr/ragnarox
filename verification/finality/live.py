@@ -6,35 +6,22 @@
 import ctypes as c
 from contextlib import closing
 from functools import cache
-from hashlib import blake2b
 from pathlib import Path
 import sqlite3
 import struct
 import subprocess
-import sys
 import tempfile
 
 from vote import ROOT, views, message, build_library
 from edkeys import ed25519
+from structural import BELT, PEAKS, digest, fixture_key, fork
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(1, str(ROOT / "verification/chain"))
-from signed import commitment
-
-
-def digest(data):
-    """Hash exact header or state bytes independently of the native code."""
-    return blake2b(data, digest_size=32).digest()
-
-
 KEYS = ed25519(6, b"")[0]
 # Structural BLS fields have distinct bytes at every position. They are
 # decoder inputs only. No signing or enrollment uses these synthetic keys.
 ROSTERS = []
 HISTORIES = []
-# OpenSSL Keccak-256 of ASCII peak followed by octets 0 through 63.
-BELT = bytes.fromhex("ef40ec5ce7167a71a56697757bd4ccdec43eb8485d09928ced272976c9a7b733")
-PEAKS = [bytes(32), BELT, bytes([2])*32, BELT, bytes([4])*32]
 CHAPTERS = []
 ROOTS = []
 HEADERS = []
@@ -47,22 +34,13 @@ def configure(key, keys=KEYS):
     # Retain no targets or roster views from a prior fixture.
     for values in (HEADERS, ROOTS, CHAPTERS, ROSTERS, HISTORIES):
         values.clear()
-    # The changed electorate swaps two positions, retaining all six identities.
-    for slot, parent in enumerate((0, 0, 0, 1, 3)):
-        positions = range(6) if slot < 3 else (0, 2, 1, 3, 4, 5)
-        roster = [key(slot, i) for i in positions]
-        ROSTERS.append(b"".join(roster))
-        chapter = bytes([6]) + b"".join(bytes(32) + keys[i*32:i*32+32] + bls + bytes(128)
-                                        for i, bls in zip(positions, roster))
+    # Keep borrowed lists current for existing consumers after a roster change.
+    for header, root, chapter, roster, history in fork(key, keys):
+        HEADERS.append(header)
+        ROOTS.append(root)
         CHAPTERS.append(chapter)
-        prefix = digest(HEADERS[parent]) + ROOTS[parent] if slot else bytes(64)
-        HEADERS.append(prefix + bytes(32) + struct.pack("<I", slot) + bytes(197))
-        # Slots one and three have equal superpeaks with different belts and keys.
-        belt = b"\x02\x01" + bytes(range(32)) + b"\x01" + bytes(range(32, 64)) if slot == 3 else b"\x01\x01" + PEAKS[slot]
-        record = digest(HEADERS[-1]) + PEAKS[slot] + bytes(32) + struct.pack("<I", slot) + bytes(1)
-        history = b"\x01" + record + belt if slot else bytes(2)
+        ROSTERS.append(roster)
         HISTORIES.append(history)
-        ROOTS.append(commitment([(bytes([3]) + bytes(30), history), (bytes([8]) + bytes(30), chapter)]))
     FIELDS = views(*(v for i, h in enumerate(HEADERS)
                      for v in (h + (bytes(8) if i else b""), ROOTS[i], CHAPTERS[i], HISTORIES[i])))
 
@@ -74,11 +52,6 @@ def signed(voter, phase=1, target=3, *, number=1, election=0, alternate=False):
     raw = message(digest(HEADERS[0]), election, number, phase, voter,
                   HEADERS[target], bytes(32) if alternate else ROOTS[target])
     return raw + ed25519(1, raw, first=key)[1]
-
-
-def fixture_key(slot, index):
-    """Provide distinct structural BLS bytes for each entry."""
-    return bytes([16*slot + index + 1])*144
 
 
 configure(fixture_key)
