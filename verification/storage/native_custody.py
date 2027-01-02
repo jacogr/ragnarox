@@ -97,6 +97,7 @@ def run(lib, root, full, legacy):
     def cycle(mode):
         """Change leases only after matching the preceding committed prefix."""
         nonlocal active
+        # A failed receipt or reopen must stop the native callback immediately.
         try:
             # There are no permitted writes during damage tests.
             writes = phases.pop(0) if phases else []
