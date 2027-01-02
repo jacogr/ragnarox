@@ -189,7 +189,7 @@ def faults(lib, root, intent, reply):
                 batches.append(intent)
             prior = expected(batches)[0]
             require(lib.fault(owner.p, lost), "arm cut")
-            ok = gate.complete(intent, reply) if completing else gate.reserve()
+            ok = gate.complete(intent, reply, uncertain=True) if completing else gate.reserve(uncertain=True)
             require(not ok and gate.state == "fenced", "ambiguous result")
             require(not lib.begin(owner.p, False) and not lib.begin(owner.p, True), "native fence")
             require(not gate.compete(CLOCK), "policy fence")
