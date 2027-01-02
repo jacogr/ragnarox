@@ -34,6 +34,12 @@ def library(out, level, source=Path(__file__).with_suffix(".xlls")):
     return bind_library(lib)
 
 
+def native_library(out, level, source, *, flags=()):
+    """Build the journal fixture without importing or linking the SQLite adapter."""
+    lib = verify.build_library(out, source, ["-Dstorage_native_only", *flags], level=level)
+    return bind_library(lib)
+
+
 def bind_library(lib):
     """Bind the same native ABI for fresh builds and reused verification images."""
     size, ptr, flag = c.c_uint64, c.c_void_p, c.c_bool

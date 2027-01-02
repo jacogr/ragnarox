@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from growth import capture, combine
-from incremental import BUILD, FULL, PROFILE, PathBuffer, bridge, plan, require
+from incremental import BUILD, FULL, PROFILE, PathBuffer, native_bridge, plan, require
 from incremental_faults import check, fixture
 from prefix import History, flip
 from prefix_pair import attempt, bind, directory, expected, locked
@@ -304,7 +304,7 @@ def main():
         return
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         root = Path(tmp)
-        lib = bind_restart(bridge(root, "-O" + args.level, Path(__file__).with_suffix(".xlls")))
+        lib = bind_restart(native_bridge(root, "-O" + args.level, Path(__file__).with_suffix(".xlls")))
         controls(lib, root)
         # Tiny exercises a checkpoint after the common genesis.
         if args.tiny:

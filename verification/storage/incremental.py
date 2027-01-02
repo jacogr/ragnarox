@@ -20,6 +20,7 @@ from time import perf_counter_ns, process_time_ns
 
 from admission import BUILD, FULL, PROFILE, latency, library, load, natural, opened, prepare, restore, tree, written
 from arena import Row
+from matched import native_library
 from payload import sweep
 
 SIZE = c.c_uint64
@@ -92,6 +93,11 @@ def plan(directory, records, stride, staging, read=load):
 def bridge(out, level, source=Path(__file__).with_suffix(".xlls")):
     """Compile the native path and both existing transactional adapters."""
     return bind_path(library(out, level, source))
+
+
+def native_bridge(out, level, source, *, flags=()):
+    """Bind the same path operations for journal-only fixtures."""
+    return bind_path(native_library(out, level, source, flags=flags))
 
 
 def bind_path(lib):
