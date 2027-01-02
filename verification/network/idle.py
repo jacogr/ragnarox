@@ -1,7 +1,7 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Observe actual QUICHE idle loss, new greetings and request-level sibling refusal."""
+"""Check idle reconnects or maintained validator dials with real QUICHE timers."""
 
 import argparse
 from contextlib import ExitStack
@@ -10,9 +10,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from adapter import Endpoint, PROTOCOLS, ROOT, U, build_library, fixtures, library, require, view
+from adapter import ERROR, Endpoint, PROTOCOLS, ROOT, U, build_library, fixtures, library, require, view
 from manager import Node, driver, settle
 from up import ACCEPT, REJECT, HEADER, bridge, poll
+
+REQUIRED_DIAL = 15
 
 
 # Bind only the extra observations and competing-branch fixture.
@@ -37,8 +39,51 @@ def now(start):
     return 200 + int((time.monotonic()-start)*1000)
 
 
-# Require every old parent to retire and every directed greeting to return.
-def quiet(nodes, lib, probe, start, level):
+# Neither a protocol index nor a pinned peer alone authorizes maintenance.
+def refuse_profiles(image, records):
+    own, peer = records[:2]
+    # Exercise builder at both indices, reversed standard, evidence and malformed names.
+    for names, index in ((PROTOCOLS, 1), (PROTOCOLS[::-1], 0), (PROTOCOLS[::-1], 1),
+                         ((b"ragnarox-local/1/" + b"0"*64,), 0), ((b"jamnp-s/1/0123456g",), 0)):
+        ep = Endpoint(image, own, [peer], names)
+        try:
+            require(ep.call(REQUIRED_DIAL, ep.port, index, peer[0]).status == ERROR, "invalid required dial")
+        finally:
+            ep.shutdown()
+
+
+# Exchange complete CE 128 pages on an off-grid pair in both directions.
+def exchange(nodes, lib, probe, start):
+    left, right = nodes[0], nodes[3]
+    wire = HEADER + bytes(7)
+    pair = {left.key: right.key, right.key: left.key}
+    pending = set(pair)
+    # Both directions must be available before any new application traffic.
+    for n in (left, right):
+        require(lib.rx_fetch(n.owner, c.byref(view(pair[n.key]))), "idle off-grid fetch")
+    deadline = time.monotonic() + 5
+    # Bound the time for both responses to arrive.
+    while pending:
+        require(time.monotonic() < deadline, "idle exchange deadline")
+        # Service all six managers so unrelated idle generations stay live.
+        for n in nodes:
+            event = poll(lib, n, now(start), 50, True)
+            # Only complete frames have a token to consume.
+            if not event:
+                continue
+            peer, token, kind, response, _, body = event
+            require(kind == 128 and pair.get(n.key) == peer, "unexpected idle traffic")
+            # Verify the selected child and consume each response once.
+            if response:
+                require(n.key in pending and body == wire and lib.rx_ack(n.owner, token, ACCEPT), "idle reply")
+                pending.remove(n.key)
+            # Serve the request from the other peer with the selected child.
+            else:
+                require(probe.rx_selected(n.owner, token, c.byref(view(wire))), "idle request")
+
+
+# Require either stable maintained generations or complete generic reconnection.
+def quiet(nodes, lib, probe, start, level, maintain):
     edges = {(a.key, b.key) for i, a in enumerate(nodes) for j, b in enumerate(nodes)
              if i != j and (i//2 == j//2 or i%2 == j%2)}
     pins = [(n, i, peer) for n in nodes for i, peer in enumerate(k for k in n.ports if k != n.key)]
@@ -46,7 +91,7 @@ def quiet(nodes, lib, probe, start, level):
     # The manager has connected, but the session has yet to reconcile any lane.
     for n, i, k in pins:
         require(not probe.rx_admitted(n.owner, c.byref(view(k))), "unreconciled parent")
-    disconnected = False
+    disconnected = exchanged = False
     losses, seen, again = {}, set(), set()
     idle = None
     # Keep servicing the provider while the entire grid is application-idle.
@@ -84,6 +129,7 @@ def quiet(nodes, lib, probe, start, level):
                 require(admitted == handle, "unstable live generation")
             # Record the first lost generation even if replacement is immediate.
             if handle != original[key]:
+                require(not maintain, "lost maintained parent")
                 require(idle is not None, "unstable startup")
                 losses.setdefault(key, t-idle)
         # The next greeting changes locally without sending a keepalive.
@@ -92,6 +138,16 @@ def quiet(nodes, lib, probe, start, level):
             # Copy the new snapshot without touching any stream.
             for n in nodes:
                 require(probe.rx_refresh(n.owner), "refresh")
+        # Exercise the former client/server idle gap, leaving the other links quiet.
+        if maintain and idle is not None and t-idle >= 30000 and not exchanged:
+            require(t-idle < 33000, "missed idle window")
+            exchange(nodes, lib, probe, start)
+            exchanged = True
+        # The remaining idle parents must survive both adjusted timers.
+        if maintain and exchanged and t-idle >= 35000:
+            require(not losses and not again and not disconnected, "maintained churn")
+            print(level, "retained", len(original), "directions and delivered both pages", flush=True)
+            return original, pins
         # Cover the full nominal timeout and both role-specific adjustments.
         if idle is not None and t-idle >= 35000 and len(losses) == 30 and again == edges:
             current = {(n.key, k): probe.rx_generation(n.owner, i) for n, i, k in pins}
@@ -126,6 +182,7 @@ def siblings(nodes, lib, probe, start, current, pins):
     while not (refused and delivered and len(notices) == 3 and not lib.rx_pending_page(bad.owner, target)):
         require(time.monotonic() < deadline, "sibling deadline")
         # Drive all six participants even after the first rejection.
+        # Service all six managers so unrelated idle generations stay live.
         for n in nodes:
             event = poll(lib, n, now(start), 50, True)
             # A partial stream has no actionable request.
@@ -157,7 +214,7 @@ def siblings(nodes, lib, probe, start, current, pins):
 
 
 # Use the same public pins and actual provider as the node.
-def run(path, adapter, records, stack, level):
+def run(path, adapter, records, stack, level, maintain):
     image = library(path, adapter, level)
     # Keep the three linked fixture images independent.
     for name in ("manager", "standard", "idle"):
@@ -165,6 +222,9 @@ def run(path, adapter, records, stack, level):
     mgr = driver(path/"manager", adapter, level)
     lib = bridge(path/"standard", adapter, level)
     probe = extra(path/"idle", adapter, level)
+    # Only the native maintained control requires the additional operation.
+    if maintain:
+        refuse_profiles(image, records)
     eps = []
     # Bind all listeners before publishing their ports.
     for own in records:
@@ -177,10 +237,13 @@ def run(path, adapter, records, stack, level):
     # Post all accepts before consuming any packet.
     for node in nodes:
         require(node.roster(sets, 100) and lib.rx_snapshot(node.owner), "init")
+        # Generic managers stay on Dial even with a standard protocol and valid pins.
+        if maintain:
+            require(mgr.rx_maintain(node.owner), "enable maintenance")
         node.step(100, 5, False)
     settle(nodes, sets, 200)
     start = time.monotonic()
-    current, pins = quiet(nodes, lib, probe, start, level)
+    current, pins = quiet(nodes, lib, probe, start, level, maintain)
     siblings(nodes, lib, probe, start, current, pins)
 
 
@@ -189,13 +252,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adapter", type=Path)
     parser.add_argument("identities", type=Path)
+    parser.add_argument("--maintain", action="store_true", help="require stable validator links across idle")
     args = parser.parse_args()
     records = fixtures(args.identities, range(6))
     # Never carry a socket or timer between optimization levels.
     for level in ("-O0", "-O3"):
         with TemporaryDirectory(dir=ROOT/"build") as directory, ExitStack() as stack:
-            run(Path(directory), args.adapter, records, stack, level)
-            print(level, "idle reconnect and sibling rejection passed", flush=True)
+            run(Path(directory), args.adapter, records, stack, level, args.maintain)
+            print(level, "idle and sibling rejection passed", flush=True)
 
 
 # Imports must not start a listener.

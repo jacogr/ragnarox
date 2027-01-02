@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -145,7 +145,7 @@ python3 -B verification/network/idle.py build/network/librx_transport.so verific
 ```
 
 [Both roles](transport/engine.inc) offer a 30-second idle timeout.
-The provider disables synthetic keepalives. At the pinned revision
+Ordinary dials leave client keepalive disabled. At the pinned revision
 QUICHE uses the lower nonzero timeout and adjusts the client deadline
 down by one second and the server deadline up by three seconds.
 A peer close can arrive before either local deadline. Pumping a socket
@@ -161,6 +161,35 @@ the selected child. No link may change during those two requests.
 A quiet startup can therefore overlap the first block with reconnects.
 Refresh snapshots on accepted changes and consume new greetings even
 if no announcement arrived.
+
+## Maintained validator links
+
+The signed Tiny driver opts its standard manager into
+[RequiredDial](transport/ABI.md#commands-and-replies). Both keys must
+belong to the active validator union, including off-grid pairs. The
+pinned QUICHE client schedules a PING after 15 seconds of inactivity.
+Normal traffic and retransmission processing take precedence. Roster
+removal cancels a pending dial or closes its parent through the existing
+manager turns. Closing the engine releases its alarms. Equal-preference
+duplicates still lose to a live incumbent.
+
+Plain listeners, recovery probes, builders and the separate local evidence
+profile retain ordinary idle behavior. Keepalive can prevent an idle gap
+between client and server retirement. It cannot restore a lost peer or
+retry a pending query. Keep pumping both endpoints and respect the original
+exchange deadline.
+
+Run the additional controls with the same provider and public identities.
+
+```sh
+python3 -B verification/network/manager.py build/network/librx_transport.so verification/network/identities.py --maintain
+python3 -B verification/network/idle.py build/network/librx_transport.so verification/network/identities.py --maintain
+```
+
+The manager control repeats crossed dials, stale closes and roster changes.
+The idle control requests a page in both directions on one off-grid pair
+after 30 seconds. All 30 directed handles must survive at least 35 seconds,
+including the pairs with no application traffic.
 
 ## Crossed dials in two standalone processes
 

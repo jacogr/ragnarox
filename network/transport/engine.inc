@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ragnarox contributors
+// Copyright (c) 2026, 2027 ragnarox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Ragnarök contributors
 // Derived from Ragnarök 0298134 native/quic/transport_bridge.cc and .h.
@@ -254,6 +254,7 @@ std::once_flag logging;
 
 // Callback storage outlives every session and stream in this owner.
 struct rq_transport {
+  bool required_client = false;
   bool server = false;
   Clock clock;
   QuicConfig config;
@@ -489,8 +490,11 @@ public:
     }
     QuicSession::OnCryptoFrame(frame);
   }
-  // Allow idle connections to expire without synthetic keepalives.
-  bool ShouldKeepConnectionAlive() const override { return false; }
+  // QUICHE owns the client PING timer. Its lifetime follows this authenticated dial.
+  bool ShouldKeepConnectionAlive() const override {
+    return owner->required_client && authenticated && !close_pending && !retired &&
+           !owner->destroying;
+  }
   // Publish the role-specific authentication result.
   void OnTlsHandshakeComplete() override;
   // Let QUICHE finish close processing before retiring the peer.

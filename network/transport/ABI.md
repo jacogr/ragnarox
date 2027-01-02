@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -63,6 +63,15 @@ handle names a local stream, independent of its QUIC ID.
 | 12 | Reset | Stream | Application code below 2^62 | Ready |
 | 13 | Stop | Stream | Application code below 2^62 | Ready |
 | 14 | Close | Any handle | — | Ready |
+| 15 | RequiredDial | Remote loopback port | Index zero and 32-byte key input | Ready with pending link handle |
+
+The native provider supports RequiredDial for a required validator pair
+on the standard `jamnp-s/1/` profile with eight lowercase hex digits.
+Only the signed driver's standard manager requests it. It enables QUICHE
+client keepalive after authentication until close or retirement. A pin
+or a protocol match alone cannot opt in. Ordinary Dial remains the default
+and works without this extension. Both operations use the same handshake,
+polling, flow control and cancellation rules.
 
 Replies contain u64 status, value, initiator flag and a 32-byte peer key.
 Statuses in order from zero are Error, Pending, Ready, Connected, Stream,
