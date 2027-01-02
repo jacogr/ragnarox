@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Offline replay of owner five's exact RXD1 CE 138 responses. Never sign."""
@@ -13,7 +13,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage"))
 from audit_replay import TRACE, TARGET, VALID, checked
@@ -25,7 +25,14 @@ from shardproof import digest, prove, recover, require
 
 
 def manifest(path, copies=None):
-    """Check all required capture files, reading just the known fixture paths."""
+    """Preserve the historical archive and optional regression-copy interface."""
+    archives, _ = historical(path, copies)
+    return archives
+
+
+def historical(path, copies=None):
+    """Read the fixed SQLite fixture once and keep its verified diagnostic bytes."""
+    diagnostics = {}
     required = {"5.raw", "5.err", "shards.json", "receipts.json", "lifecycle.json", "bundle",
                 "layout", "epoch", "report.json", "stopped/node.sqlite", "partial/node.sqlite", "5/node.sqlite"}
     found = set()
@@ -42,13 +49,14 @@ def manifest(path, copies=None):
             # Other files are the stopped controller's diagnostic outputs.
             else:
                 data = file.read_bytes()
+                diagnostics[name] = data
             require(name not in found and sha256(data).hexdigest() == expected, name)
             # Regression inputs must use these same locked archive bytes.
             if copies is not None:
                 copies[name] = data
             found.add(name)
     require(found == required, "missing capture checksums")
-    return archives
+    return archives, MappingProxyType(diagnostics)
 
 
 def history(rows, level):
@@ -106,9 +114,9 @@ def evidence(rows, fields, audit):
     raise ValueError("missing local judgment")
 
 
-def raw_events(path):
+def raw_events(members):
     """Separate the captured application frames from interleaved head samples."""
-    wire = (path / "5.raw").read_bytes()
+    wire = members["5.raw"]
     head = bytearray()
     events, frames = [], []
     pos = stamp = revision = 0
@@ -133,8 +141,8 @@ def raw_events(path):
             require(33 <= size <= 427 and pos + size <= len(wire), "captured proof extent")
             frames.append((peer, request, chunk, wire[pos:pos+size]))
             pos += size
-    require(pos == len(wire) and head == (path / "5.err").read_bytes(), "head trace")
-    require(events == json.loads((path / "shards.json").read_text()), "shard trace")
+    require(pos == len(wire) and head == members["5.err"], "head trace")
+    require(events == json.loads(members["shards.json"].decode()), "shard trace")
     return events, frames, [(t, r) for t, r, *_ in TRACE.iter_unpack(head)]
 
 
@@ -178,10 +186,10 @@ def timeline(samples, life, stopped, partial, rows, assurers):
     require(bounded == launches.keys(), "unverified peer timing")
 
 
-def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_rev, stopped, rows):
+def captures(members, assurers, root, lookup, owner, vote_index, vote_rev, partial_rev, stopped, rows):
     """Match every JSON receipt to the binary trace and its authenticated coordinate."""
-    events, frames, samples = raw_events(path)
-    receipts = json.loads((path / "receipts.json").read_text())
+    events, frames, samples = raw_events(members)
+    receipts = json.loads(members["receipts.json"].decode())
     require(len(receipts) == len(frames) == 5, "receipt count")
     require([e[2] for e in events] == [138]*5 + [139, 145], "recovery order")
     require([e[6] for e in events] == [1, 2, 1, 2, 3, 3, 3], "per-process threshold")
@@ -205,7 +213,7 @@ def captures(path, assurers, root, lookup, owner, vote_index, vote_rev, partial_
     require(events[5][3] == events[6][3] == owner.hex(), "execution owner")
     require(events[5][1] < vote_rev == events[6][1], "release revision")
     require(len({event[7] for event in events[2:5]}) == 3, "distinct recovery coordinates")
-    life = json.loads((path / "lifecycle.json").read_text())
+    life = json.loads(members["lifecycle.json"].decode())
     require([item[0] for item in life] == [1, 2, 0, 3, 4, 5, 5, 5, 4, 0, 3], "recovery schedule")
     timeline(samples, life, stopped, partial_rev, rows, assurers)
     require(all(start <= ready for _, start, ready in life) and
@@ -321,12 +329,20 @@ def evaluate(lib, prefix, service, bundle, local):
 
 
 def replay(path, level):
-    """Validate the stopped archive chain and replay the recorded responses offline."""
-    archives = manifest(path)
+    """Keep the original directory command specific to historical captures."""
+    archives, members = historical(path)
+    return replay_inputs(archives, members, level)
+
+
+def replay_inputs(archives, members, level):
+    """Validate the stopped chain and responses using only previously verified inputs."""
+    # The shared audit adapter also accepts paths for older panel callers.
+    trace = members["5.err"]
+    require(type(trace) is bytes, "frozen trace")
     stopped = checkpoint(archives["stopped"], level)
     prior, rows = archives["partial"], archives["5"]
     partial = checked(prior, level, archives["stopped"], None)
-    final = checked(rows, level, prior, path / "5.err")
+    final = checked(rows, level, prior, trace)
     require(partial["signing"] == {240: "complete", 145: "absent"} and
             partial["quorum_revision"] is None, "premature local vote or quorum")
     require(final["signing"][145] == "complete" and final["best"] == final["finalized"] == TARGET.hex(),
@@ -338,16 +354,16 @@ def replay(path, level):
     require(None not in (quorum, selected, finalized) and quorum < selected <= finalized,
             "missing or premature observed heads")
     fields, service, canonical, assurers, signed = history(rows, level)
-    layout = (path / "layout").read_bytes()
-    require(layout[:4] == b"RXL1" and layout[2428:2436] == struct.pack("<Q", int((path / "epoch").read_text())),
+    layout = members["layout"]
+    require(layout[:4] == b"RXL1" and layout[2428:2436] == struct.pack("<Q", int(members["epoch"].decode())),
             "layout or epoch")
     require(layout[2436:] == b"RXD1" + struct.pack("<H", len(signed)) + signed + bytes(2), "guarantee input")
-    require((path / "bundle").read_bytes() == canonical, "canonical package")
+    require(members["bundle"] == canonical, "canonical package")
     root = fields[7][36:68]
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         lib = audit_library(Path(directory), "-O" + level)
         prefix, vote, index, revision = evidence(rows, fields, lib)
-        frames, lead = captures(path, assurers, root, service[6], fields[8], index, revision,
+        frames, lead = captures(members, assurers, root, service[6], fields[8], index, revision,
                                 partial["revision"], stopped, rows)
         decode = decoder(Path(directory), "-O" + level, fields)
         bundle = reconstruct(decode, root, assurers, frames, canonical)
