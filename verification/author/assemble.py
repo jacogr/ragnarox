@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Build externally sealed public fixtures and reimport through the signed STF."""
@@ -22,17 +22,16 @@ def linked(directory, root, level, n, *, durable=False):
     imports = [x for path in paths for x in ("-I", f"rx-{Path(path).name}={path}")]
     imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
     libraries = (bander.build(),)
-    # Durable checks use the optional local object and storage adapter.
+    # Only the durable fixture imports the native archive owner.
     if durable:
         imports.extend(["-Dauthor_store", "-I", "rx-storage=storage", "-I", f"rx-fixture={HERE}"])
-        libraries += (ROOT / "build/storage/sqlite3.o",)
     lib = verify.build_library(directory, HERE / "assemble.xlls", imports,
                                level=level, libraries=libraries)
     bander.initialize(lib, root, n)
     fn = lib.rx_assemble
-    fn.argtypes = [c.c_bool, c.c_uint32, c.c_uint64, c.c_uint64, c.POINTER(View), c.c_void_p]
+    fn.argtypes = [c.c_bool, c.c_uint32, c.c_uint64, c.c_uint64, c.POINTER(View), c.c_void_p, c.c_void_p]
     fn.restype = c.c_uint64
-    return fn
+    return (fn, lib) if durable else fn
 
 
 def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False, guard=None):
@@ -43,9 +42,9 @@ def propose(fn, engine, n, slot, public, index, entries=b"", *, negatives=False,
     fields += [entries, b"", b"", b""]
     out = c.create_string_buffer(131072)
 
-    def call(phase, parts, seconds=slot * 6):
+    def call(phase, parts, seconds=slot * 6, *, owner=None):
         """Rebuild from the immutable snapshot at each provider boundary."""
-        size = fn(n == 1023, slot, seconds, phase, views(*parts), out)
+        size = fn(n == 1023, slot, seconds, phase, views(*parts), out, owner)
         return out.raw[:size]
 
     def request(phase):

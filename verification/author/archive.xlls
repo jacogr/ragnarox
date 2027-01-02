@@ -1,0 +1,42 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One zeroed, stationary host allocation per operation. Neither library
+; retains a Store or shares its callbacks with the other image.
+&import <lib:slice> { @slice.from }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <rx-storage:tip> { %StoreID, %Tip }
+
+; Allow three 4 MiB records plus links, indexes and all five proposal
+; mutations. One operation stages at most one import or one proposal.
+%Archive = &struct {
+	owner: %Resident, lease: %ResidentLease, store: %Store,
+	rows: [32 x %JournalRow], log: [14680064 x i8], staging: [5242880 x i8]
+}
+
+; Keep the large replay and staging areas off the native stack.
+define i64 @rx_author_size() {
+	&ret &sizeof(%Archive)
+}
+
+; Borrow the directory descriptor only for this admission.
+define i1 @rx_author_open(ptr(%Archive) %p, i32 %fd, i1 %create,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %expected) {
+	~space: %ResidentSpace
+	~space/log = @slice.from(&addr(%p[0]/log[0]), 14680064)
+	~space/staging = @slice.from(&addr(%p[0]/staging[0]), 5242880)
+	~space/rows = @slice.from(&addr(%p[0]/rows[0]), 32)
+	&ret @resident.open(%p[0]/owner, %p[0]/lease, %fd, %create, %id[0], %expected[0], ~space, %p[0]/store)
+}
+
+; Return a tip only after a checked close, including after a refused operation.
+define i1 @rx_author_close(ptr(%Archive) %p, ptr(%Tip) %out) {
+	%busy = or i1 %p[0]/lease/session/active, %p[0]/lease/session/fenced
+	~candidate = %p[0]/lease/session/head
+	&try @resident.close(%p[0]/owner)
+	&try xor i1 %busy, true
+	%out[0] = ~candidate
+	&ret true
+}

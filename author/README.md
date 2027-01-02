@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -163,13 +163,27 @@ which borrow the row workspace. A historical read does not authorize
 signing or publication. Always check the live selection and pass recovered
 bytes through ordinary signed import before use.
 
-Run the SQLite fixture after building the optional object. It reopens
-the database at each step, including after a lost response, a malformed
-seal and a change of heads. It also checks both sibling maps and their
-signed bytes after reopening.
+The durable fixture opens a fresh native archive owner for each import,
+snapshot, reservation and completion. The controller checks the journal
+against the exact tip after close, including after a lost response, a
+malformed seal and a change of heads. It checks both sibling maps and
+their signed bytes after reopening. The default is `-O3`. Use `--level 0`
+for a diagnostic build.
+
+Both modes require the [linked verification setup](#verification), including
+the conformance SRS and the locked Cargo dependencies for offline builds.
+To check only genesis import, stale tip refusal in the second library,
+and unchanged archives after reopening, use the unsigned control.
 
 ```sh
-make storage-sqlite
+make setup
+python3 -B verification/author/durable.py build/conformance tiny --archive-only
+python3 -B verification/author/durable.py build/conformance full --archive-only
+```
+
+For the complete public proposal schedules, run the signed fixture.
+
+```sh
 XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance tiny
 XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance full
 ```
