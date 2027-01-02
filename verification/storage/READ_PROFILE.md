@@ -115,8 +115,10 @@ the sign in both pairs. There is no stable overhead estimate to subtract.
 The 153.31 ms Tiny 79 control is retained. Two observations cannot
 establish tail behavior.
 
-Use the same [signed captures](../../storage/INCREMENTAL.md), pinned SQLite
-object and compiler as the startup study. Run preparation separately.
+The original study linked the pinned SQLite object. Current preparation
+builds both images from one native-only expansion. Use the same
+[signed captures](../../storage/INCREMENTAL.md) and compiler as the startup
+study. Run preparation separately in a fresh image directory.
 The final command is the measured panel.
 
 ```sh

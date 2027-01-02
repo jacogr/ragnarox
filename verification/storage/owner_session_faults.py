@@ -20,9 +20,9 @@ from time import monotonic
 
 from generation_copy import inventory, unchanged
 from incremental import BUILD, require
+from matched import expand_native, link_native
 from owner_batch import packet_for, provision
 from owner_session import call, compare, expired, fixed, native
-from payload import verify
 from prefix_pair import directory, locked
 from resume import build
 from stream_writer import history
@@ -45,7 +45,7 @@ def instrument(folder, level):
     """Redirect only expanded call sites. Preserve every shim's real syscall."""
     ir = folder / "faults.ll"
     source = Path(__file__).with_suffix(".xlls").resolve()
-    subprocess.run([BUILD / "xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
+    expand_native(source, ir)
     text = ir.read_text()
     before, marker, after = text.partition("define i32 @trial_close(")
     require(marker and "call i32 @close(" in after, "close wrapper")
@@ -78,11 +78,7 @@ def instrument(folder, level):
     patch("batch.put", install, install.replace("@runs.install(", "@trial_install(").replace("i32 0)", "i32 %stop)"))
     patch("batch.put", "@check.point(i32 %stop, i32 9)", "@trial_installed(i32 %stop, i32 9)")
     ir.write_text(text)
-    image = folder / "faults.so"
-    clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
-    mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    subprocess.run([clang, mode, "-fPIC", level, ir, BUILD / "storage/sqlite3.o", "-o", image], check=True)
-    return bind(image)
+    return bind(link_native(ir, level))
 
 
 @dataclass(frozen=True)

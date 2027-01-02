@@ -24,6 +24,7 @@ from checkpoint import BUILD, latency, restore, written
 from packing import tree
 from payload import sweep, traces, transitions, verify
 
+NATIVE_FLAGS = ("-Dstorage_native_only",)
 PROFILE = sha256(struct.pack("<IIIQQQQI", 2, 12, 3, 50000000, 1000000000, 10000000, 20000000, 32)).digest()
 
 
@@ -36,8 +37,22 @@ def library(out, level, source=Path(__file__).with_suffix(".xlls")):
 
 def native_library(out, level, source, *, flags=()):
     """Build the journal fixture without importing or linking the SQLite adapter."""
-    lib = verify.build_library(out, source, ["-Dstorage_native_only", *flags], level=level)
+    lib = verify.build_library(out, source, (*NATIVE_FLAGS, *flags), level=level)
     return bind_library(lib)
+
+
+def expand_native(source, ir, *, compiler=BUILD / "xllc"):
+    """Expand the same journal-only fixture before applying verification hooks."""
+    subprocess.run([compiler, "expand", source, *NATIVE_FLAGS, "-o", ir], cwd=verify.ROOT, check=True)
+
+
+def link_native(ir, level):
+    """Link a control or instrumented expansion without adapter objects."""
+    clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
+    mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
+    image = ir.with_suffix(".so")
+    subprocess.run([clang, mode, "-fPIC", level, ir, "-o", image], check=True)
+    return image
 
 
 def bind_library(lib):

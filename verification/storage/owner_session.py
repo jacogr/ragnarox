@@ -9,17 +9,14 @@ import ctypes as c
 import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tempfile
 
 from generation_copy import inventory, unchanged
 from incremental import BUILD, require
 from live_runs import fixture
-from matched import bind_library
+from matched import bind_library, expand_native, link_native
 from owner_batch import bind, invoke, packet_for, prefix, provision
 from owner_suffix import recover
-from payload import verify
 from prefix import flip, le
 from prefix_pair import directory, expected
 from resume import Resumed, build
@@ -46,7 +43,7 @@ def instrument(folder, level, *, metadata=False):
         source = source.with_name("owner_identity_checks.xlls")
         redirects.extend([("i32", "fstat", "metadata_stat"), ("i32", "fstatat", "metadata_statat")])
     ir = folder / "session.ll"
-    subprocess.run([BUILD / "xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
+    expand_native(source, ir)
     text = ir.read_text()
     # Leave each shim's own syscall real, including the gate close.
     for kind, name, shim in redirects:
@@ -57,10 +54,7 @@ def instrument(folder, level, *, metadata=False):
         require(separator and end and call in wrapper and call in before + after, "missing syscall")
         text = before.replace(call, redirect) + separator + wrapper + end + after.replace(call, redirect)
     ir.write_text(text)
-    clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
-    mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    library = folder / "session.so"
-    subprocess.run([clang, mode, "-fPIC", level, ir, BUILD / "storage/sqlite3.o", "-o", library], check=True)
+    library = link_native(ir, level)
     lib = native(c.CDLL(str(library)))
     lib.session_bytes.restype = c.c_uint64
     lib.session_guard.argtypes = [c.c_void_p]

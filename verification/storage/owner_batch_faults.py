@@ -6,25 +6,22 @@
 
 import argparse
 import ctypes as c
-import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tempfile
 
 from generation_copy import unchanged
 from incremental import BUILD, require
+from matched import expand_native, link_native
 from owner_batch import bind, invoke, packet_for, provision, reject, success
 from owner_checkpoint_faults import instrument
-from payload import verify
 from stream_writer import history
 
 
 def overwrite(folder, level, source):
     """Poison every host byte after preflight in a disposable expanded image."""
     ir = folder / "freeze.ll"
-    subprocess.run([BUILD / "xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
+    expand_native(source, ir)
     text = ir.read_text()
     start = text.index("define i1 @rx_batch(")
     lock = text.index("call i1 @rx_pair_lock(", start)
@@ -32,10 +29,7 @@ def overwrite(folder, level, source):
     position = text.rindex("\n", start, lock) + 1
     poison = "\tcall void @batch_poison(ptr %src, i64 %length)\n"
     ir.write_text(text[:position] + poison + text[position:])
-    clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
-    mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    library = folder / "freeze.so"
-    subprocess.run([clang, mode, "-fPIC", level, ir, BUILD / "storage/sqlite3.o", "-o", library], check=True)
+    library = link_native(ir, level)
     lib = bind(c.CDLL(str(library)))
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         root = Path(tmp)

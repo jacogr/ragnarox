@@ -6,16 +6,13 @@
 
 import argparse
 import ctypes as c
-import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tempfile
 
 from incremental import BUILD, require
+from matched import expand_native, link_native
 from owner_checkpoint import bind, finish, invoke, provision, refuse
-from payload import verify
 from prefix_pair import expected
 
 
@@ -23,17 +20,14 @@ def instrument(folder, level, operation, *, source=Path(__file__).with_suffix(".
     """Leave the shim's own system calls real and redirect only the included code."""
     source = source.resolve()
     ir = folder / (operation + ".ll")
-    subprocess.run([BUILD / "xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
+    expand_native(source, ir)
     before, separator, rest = ir.read_text().partition("define i32 @fault." + operation + "(")
     shim, end, after = rest.partition("\n}")
     original = "call i32 @" + operation + "("
     require(separator and end and original in before + after and original in shim, "missing call site")
     redirect = "call i32 @fault." + operation + "("
     ir.write_text(before.replace(original, redirect) + separator + shim + end + after.replace(original, redirect))
-    clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
-    mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    library = folder / (operation + ".so")
-    subprocess.run([clang, mode, "-fPIC", level, ir, BUILD / "storage/sqlite3.o", "-o", library], check=True)
+    library = link_native(ir, level)
     lib = c.CDLL(str(library))
     lib.rx_break.argtypes = [c.c_int]
     lib.rx_break.restype = None
