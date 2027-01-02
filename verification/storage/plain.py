@@ -4,6 +4,7 @@
 
 """Offline existing-only checks for the ordinary Tiny genesis archive."""
 
+import argparse
 import ctypes as c
 import fcntl
 from hashlib import sha256
@@ -13,10 +14,10 @@ import sys
 import tempfile
 
 from purpose import ROOT, TINY, profile
-from resident import build_library, digest, require
+from resident import build_library, digest, le, require
 
 sys.path.insert(0, str(ROOT / "verification/node"))
-from native_start import GENESIS, anchor, contents, expected, history
+from native_start import anchor, contents, expected, history, seal
 
 
 def bounds(lib):
@@ -30,18 +31,31 @@ def bounds(lib):
         require(not lib.rx_bounds(r, h, out) and list(out) == [66576, 67002, 6], "invalid width")
 
 
-def check(lib, root):
-    """Use a real public anchor, independently serialized operations and local instance."""
+def synthetic():
+    """Exercise exact maximum physical widths without node signer build dependencies."""
+    header = bytes(range(208)) * 2
+    genesis = digest(header)
+    record = seal(b"RXB1" + TINY[:8] + genesis + bytes(65531 - 44 - 32))
+    index = b"I" + le(0)
+    catalog = b"RXM1" + TINY + le(1) + le(1) + le(0) + genesis * 3 + b"\x01"
+    rows = [(b"T", seal(le(0)), False), (b"B" + genesis, record, False),
+            (b"H" + genesis, seal(bytes(32) + record[-32:] + header), False),
+            (index, seal(index + genesis), False), (b"M", seal(catalog), True)]
+    return record, rows, [(b"RXN1", digest(b"RXN1\0" + record), False)]
+
+
+def check(lib, root, fixture):
+    """Verify independently serialized operations with a locally held instance."""
     ptr, size = c.c_void_p, c.c_uint64
     run = lib.rx_plain
     run.argtypes = [c.c_int, ptr, ptr, ptr, size, ptr, size, size, size, c.c_bool]
     run.restype = c.c_int64
-    record = anchor()
+    record, rows, marker = fixture
     config = b"RXN1\0" + record
     binding = digest(config)
-    rows, marker = expected(config)
     header = rows[2][1][64:-32]
-    identity = digest(b"instance") + GENESIS + profile(TINY, 1, binding) + bytes(1)
+    genesis = digest(header)
+    identity = digest(b"instance") + genesis + profile(TINY, 1, binding) + bytes(1)
     head, log = history(identity, [rows, marker])
     require(len(log) == len(record) + len(header) + 1055, "exact size")
     db = root / "db"
@@ -51,7 +65,7 @@ def check(lib, root):
         before = contents(root)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            result = run(fd, GENESIS, pin, record, len(record), header, len(header), capacity, count, fault)
+            result = run(fd, genesis, pin, record, len(record), header, len(header), capacity, count, fault)
         finally:
             os.close(fd)
         require(result == int(want) and before == contents(root), ("admission", result, want))
@@ -122,11 +136,20 @@ def check(lib, root):
 
 # Run only disposable local fixtures with optimized code.
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--public", action="store_true", help="also use the built public node fixture")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         folder = Path(directory)
         library = build_library(folder, Path(__file__).with_suffix(".xlls"), [], level="-O3")
         bounds(library)
         archive = folder / "native"
         archive.mkdir()
-        check(library, archive)
+        check(library, archive, synthetic())
+        # Only the public anchor generator requires the node fixture binaries.
+        if args.public:
+            real = folder / "public"
+            real.mkdir()
+            record = anchor()
+            check(library, real, (record, *expected(b"RXN1\0" + record)))
     print("verified plain Tiny bounds, read-only lifecycle and exact two-transaction replay")

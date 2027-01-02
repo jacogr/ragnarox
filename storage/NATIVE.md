@@ -703,3 +703,7 @@ and row buffers through checked close and keep the single-use lease
 alive until all copies of the read interface have been discarded.
 
 Run `python3 -B verification/storage/plain.py` for the offline controls.
+The default fixture fills the maximum physical widths with synthetic
+bytes. It does not assert node validity. With the public fixture
+binaries already built, add `--public` to repeat the checks with the
+canonical public anchor.
