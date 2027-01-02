@@ -1619,3 +1619,73 @@ base files. A fresh reader per store admits the final floor and walks
 every version in reverse order, including each anchor. Compare the wire,
 GP root, ordered map and inclusive ranges against the capture, including
 singleton and empty selections. This driver collects no timings.
+
+#### One acknowledgment per Tiny transition
+
+Run the offline correctness panel with
+`python3 -B verification/storage/comparison.py build/admit3 --output build/check0 --level 0`
+and repeat with a fresh output directory and `--level 3`. Use the same
+pinned SQLite object and accepted manifest as the signed session driver.
+The untimed panel challenges checkpoint ancestry, malformed commits and
+an extra SQLite key. SQLite remains authoritative. No production path
+uses the witness or accepts these verification receipts.
+
+Only for the authorized local comparison, append `--measure` to an
+optimized invocation with a fresh output directory. Keep the entire
+directory, including the native image, plan, immutable packet inputs and
+raw samples. Use `python3 -B verification/storage/comparison_report.py DIR`
+to reduce a completed cycle. Stop on any failure. Preserve incomplete
+output without replacing individual observations.
+
+Each of the six permutations runs all three adapters. One arm in a round
+covers eight independent family stores in sorted order. The 18 arm runs
+use 144 fresh ingestion processes and 18,000 new commits. Every family
+starts from its own durable anchor and external RXU1. Input preparation,
+seed creation, process startup, borrowed directory descriptors, buffer
+allocation and packet staging are outside the clock. The ingestion
+interval spans the first intent through checked finish, including loop
+overhead and gaps. Add the eight intervals for the arm total.
+
+Each sample spans the prior-floor check and durable RXQ1 installation,
+engine dispatch and checked outcome, then durable RXU1 replacement.
+The two witness operations are common protocol overhead. Engine time
+includes the adapter call, packet validation and necessary copies. The
+first commit includes opening and admitting the anchor. Separate eight
+first commits from 992 steady commits. Record native admission reads and
+ancestor restores separately. SQLite and the resident journal retain the
+verified path until checkpoint reset. Both preflight the wire's parent
+and root against that path before committing, including checkpoint edges.
+An ordinary adapter uses one disjoint copy of the record in its path.
+The session expires packet scratch and restores the required ancestors.
+
+SQLite reopens its preseeded database with FULL and fullfsync. Its
+immutable insert must change exactly one row and commit. RXU1 is the
+external logical history receipt derived from the accepted packet.
+SQLite has no native RXT1. The resident adapter also checks its exact
+journal head and index count. The incremental session returns its own
+verified receipt and physical write count. The comparison matches
+acknowledgment boundaries without assuming equivalent repair guarantees.
+
+On the same completed store, separate fresh processes run ordinary open,
+full admission and independent verification in that order. OS caches may
+be warm. Both read intervals start with the same external floor check.
+Ordinary open includes mandatory journal replay and session validation.
+Full admission verifies every expected signed version, including SQLite
+population and journal bounds. Reuse mandatory session replay. Report
+cumulative time to readiness and to the first materialized ordered view
+of the last depth-seven target, checking each target-path record.
+The final untimed worker compares every wire, map, root and range to
+signed captures. All phases require checked close.
+
+Raw stamps contain monotonic wall and process CPU nanoseconds. Each
+ingest sample records start, installed intent, checked engine response,
+durable floor, restored ancestor count, physical inserts, packet length
+and initial admission reads. Use nearest ranks (ceiling of fraction times
+count), maxima and within-round numerator / denominator ratios on raw
+values. Process peak RSS in bytes includes the interpreter, staged inputs,
+preallocated scratch and idle buffers. Report the largest family peak,
+alongside allocation sizes. Process write deltas around each phase use
+Darwin proc_pid_rusage or Linux write_bytes, with null for unavailable
+counters. These include the common witness during ingestion and may
+reflect delayed writeback. Report cumulative intent and floor payload
+bytes separately from final logical file lengths and physical I/O.
