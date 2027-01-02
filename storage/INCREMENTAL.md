@@ -1283,3 +1283,57 @@ catalog hashing and unpacking remain linear. Admission still reads the
 whole journal, sorts keys in O(N log N), and reconstructs every state
 with bounded ancestor replay on branch switches. The optional live
 runs also rebuild from all N rows.
+
+### One acknowledged checkpoint
+
+`verification/storage/owner_checkpoint.xlls` is a private native
+experiment on stopped fixtures in trusted private directories. The
+caller retains the same independent 1,075-byte intent through reply
+loss, together with the exact accepted RXD1 bytes. It contains the
+97-byte identity, prior RXO1, inactive expectation, intended RXT1,
+169-byte accepted row and 32-byte parent root. The inactive expectation
+is either an independent earlier RXO1 for the other slot or 282 zero
+bytes explicitly asserting that slot was never provisioned. Missing
+local files cannot establish this assertion. The caller provides a
+fresh zeroed trial workspace, a disjoint receipt output and a borrowed
+parent directory. Only a successful return releases the receipt.
+
+The native entry validates the raw identity mode, takes the stable
+journal gate, opens the owner and checks all three pending paths.
+Only ENOENT proves absence. Throughout, the prior selected slot must
+remain intact. The verifier authenticates its bounded catalog, checks
+the prior header in full ordered replay, verifies each reconstructed
+state and stages exactly one depth-zero checkpoint in memory. Its
+parent hash and prior root must match the signed wire and the actual
+depth-seven parent, even on a different fork. For an existing successor
+it also compares the exact staged header and payload at the prior end.
+The previous stale catalog is reconstructed from the verified prefix
+and the earlier authenticated header.
+
+| Exact journal tip and EOF | Receipt | Other slot | Permitted publication |
+| --- | --- | --- | --- |
+| Prior | Prior | Expected inactive | Append once, replace tip, catalog and receipt |
+| Successor | Prior | Expected inactive | Replace catalog and receipt |
+| Successor | Prior | Exact successor | Replace receipt |
+| Successor | Successor | Exact successor | None |
+
+Every other combination refuses before publication. In particular any
+old-tip tail, even the complete intended append, or any existing
+`db/pending`, `db/rxv.pending` or `owner/rxv.pending` strands the
+fixture. There is no truncation, unlink or repair. A failed operation
+can leave such evidence. Retries repeat log sync, then tip, catalog
+and receipt file and directory barriers in order. New files are
+exclusively created, synced and closed before rename. Final readback
+repeats classification under the gate. The owner closes before the
+journal descriptors and the gate closes last.
+
+The fixed workspace (24,214,304 bytes on the tested arm64 build)
+supports at most 1,024 total rows including the
+successor. It holds three bounded catalogs, unpacked rows, the replay
+index, targets, keys and the existing replay buffers. Successful calls
+perform two full verifications. Python only provisions fixtures, injects
+faults and compares outcomes against the external oracle. Run
+`owner_checkpoint.py --level 3` with optional signed `--tiny` captures
+and `owner_checkpoint_faults.py --level 3` from the verification
+directory, repeating with level 0. Process death and reported syscall
+failures exercise recovery decisions without simulating device power loss.

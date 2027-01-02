@@ -1,0 +1,295 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One independently accepted checkpoint. No host manifest or recovery choice.
+&include "resume.xlls"
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <lib:writer> { @writer.from, @writer.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %Tip, @tip.bytes, @tip.end, @tip.generation }
+&import <rx-storage:files> { @files.tip, @files.member }
+&import <rx-storage:fileio> { @file.read, @file.write, @file.sync }
+&import <rx-storage:bounded> { %Location, @bounded.open_ordered, @bounded.close }
+&import <rx-storage:keyorder> { %KeyOrder }
+&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.start, @delta.put }
+&import <rx-storage:arena> { %Cell }
+&import <rx-storage:changes> { %Change }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <unistd.h> { @lseek, @close }
+&import <fcntl.h> { @openat, &O_DIRECTORY, &O_CLOEXEC, &O_NOFOLLOW }
+&import <stdio.h> { @renameat }
+
+%Intent = &struct { raw: [97 x i8], prior: %Owner, stale: %Owner, next: %Tip, row: %AcceptedRow, root: %Identity }
+%Trial = &struct {
+	s: %Stream, rows: [1024 x %AcceptedRow], locations: [1024 x %Location],
+	targets: [1024 x %DeltaTarget], keys: [32768 x i8], cells: [65536 x %Cell],
+	edits: [4096 x %Change], path: [8388608 x i8], scratch: [4194304 x i8],
+	base: [181465 x i8], alternate: [181465 x i8], output: [181465 x i8],
+	catalog: %Bytes, payload: %Bytes, derived: %Owner, append: i1, rotate: i1, publish: i1
+}
+
+; The host supplies fresh zeroed scratch, independent of all file lengths.
+define i64 @rx_trial_size() {
+	&ret &sizeof(%Trial)
+}
+
+; Even a matching complete temporary file strands this experiment.
+define private i1 @check.absent(i32 %dir, ptr(&const i8) %name) {
+	~found: %Loaded
+	&try @pair.load(%dir, %name, zeroinitializer, ~found)
+	&ret xor i1 ~found/present, true
+}
+
+; Check the prior floor inside the chain even on a lost acknowledgment.
+define private i1 @check.replay(&ref %Trial ~t, &const %Intent ~q, &const %Tip ~head) {
+	%n = @tip.generation(~head)
+	~order: %KeyOrder
+	~sort: i64 = 0
+	~work: [5 x i64]
+	~t/s/targets = &addr(~t/targets[0])
+	&try @bounded.open_ordered(~t/s/run/files, ~t/s/id, ~q/prior/tip, &(@slice.from(&addr(~t/locations[0]), %n)),
+		&(@slice.from<i8>(&addr(~t/keys[0]), &(mul i64 %n, 32))), &(@slice.from<i8>(&addr(~t/scratch[0]), 4194304)),
+		~t/s/pin, ~t/s/run/store, &addr(~order), ~sort)
+	%ok = @resume.verify(~t/s, &addr(~t/rows[0]), ~head, &(@slice.from<i8>(&addr(~t/path[0]), 8388608)),
+		&(@slice.from(&addr(~t/cells[0]), 65536)), &(@slice.from(&addr(~t/edits[0]), 4096)),
+		true, &addr(~order), &addr(~work[0]))
+	%closed = @bounded.close(~t/s/pin)
+	&ret and i1 %ok, %closed
+}
+
+; Stage in memory from the empty checkpoint sentinel. The verified parent
+; can be on a different fork from the most recent journal publication.
+define private i1 @check.stage(&ref %Trial ~t, &const %Intent ~q, %Bytes %value, i64 %n) {
+	&try icmp eq i8 ~q/row/target/depth, 0
+	&try icmp eq i64 %value/len, &(@load.le64(&addr(~q/row/size[0])))
+	~digest: %Identity
+	@blake2b.256(%value, ~digest)
+	&try @restart.equal(~digest, ~q/row/digest)
+	~sink: %JournalSession = zeroinitializer
+	~one: %JournalRow
+	~sink/id = ~t/s/id
+	~sink/head = ~q/prior/tip
+	~sink/publisher/ctx = bitcast ptr &addr(~q/next) to ptr
+	~sink/publisher/commit = @restart.accept
+	~sink/index/rows = @slice.from(&addr(~one), 1)
+	~sink/staging = @writer.from(@slice.from<i8>(&addr(~t/scratch[0]), 4194304))
+	~store = @journal.session.adapter(~sink)
+	~state: %DeltaPath
+	&try @delta.start(&(@slice.from(&addr(~t/cells[0]), 65536)), ~state)
+	&try @delta.put(~store, ~state, ~q/row/target, %value, &(@slice.from(&addr(~t/edits[0]), 4096)))
+	&try @stream.link(~t/s, %n, ~q/row, ~state/wire)
+	%prior = &try(success) @slice.sub(~state/wire, 32, 32)
+	&try @str.equal(%prior, &(@slice.from<&const i8>(&addr(~q/root[0]), 32)))
+	~t/payload = @slice.from<&const i8>(&addr(~t/scratch[0]), ~sink/staging/pos)
+	&ret true
+}
+
+; Build the only permitted alternative from the authenticated prefix.
+define private i1 @check.derive(&ref %Trial ~t, &const %Intent ~q, i64 %n) {
+	~w = @writer.from(@slice.from<i8>(&addr(~t/output[0]), 181465))
+	&try @bytes.write.fixed(~w, 4, &s"RXV1")
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~q/next)))
+	%len = mul i64 %n, 177
+	&try @bytes.write.fixed(~w, %len, &(@slice.from<&const i8>(&addr(~t/base[217]), %len)))
+	&try @bytes.write.fixed(~w, 169, &(@slice.from<&const i8>(&addr(~q/row/target/hash[0]), 169)))
+	&try @writer.le64(~w, &(add i64 &(@tip.end(~q/prior/tip)), 262))
+	~t/catalog = @slice.from<&const i8>(&addr(~t/output[0]), ~w/pos)
+	~digest: %Identity
+	@blake2b.256(~t/catalog, ~digest)
+	&ret @pair.encode(&(xor i8 ~q/prior/slot, 1), ~q/next, ~digest, ~t/derived)
+}
+
+; Never infer a legitimate stale slot solely from local catalog bytes.
+define private i1 @check.inactive(&ref %Trial ~t, &const %Intent ~q, &const %Loaded ~other, i64 %n) {
+	~zero: %Owner = zeroinitializer
+	; An all-zero independent sentinel asserts the slot was never provisioned.
+	&if @str.equal(&(@pair.bytes(~q/stale)), &(@pair.bytes(~zero))) {
+		; Before rotation absence is mandatory. After it only the exact successor is present.
+		&if ~t/rotate { &ret xor i1 ~other/present, true }
+		&ret ~other/present
+	}
+	&try @pair.valid(~q/stale)
+	&try icmp eq i8 ~q/stale/slot, ~t/derived/slot
+	%k = @tip.generation(~q/stale/tip)
+	&try icmp ugt i64 %k, 0
+	&try icmp ult i64 %k, %n
+	%index = sub i64 %k, 1
+	%offset = sub i64 ~t/locations[%index]/offset, 262
+	%fd = ~t/s/run/files/log
+	&try icmp eq i64 &(@lseek(%fd, %offset, 0)), %offset
+	~header: %Tip
+	&try @file.read(%fd, &(@slice.from<i8>(&addr(~header[0]), 213)))
+	&try @str.equal(&(@tip.bytes(~header)), &(@tip.bytes(~q/stale/tip)))
+	; Reconstruct the previous catalog even if the successor has replaced it.
+	~w = @writer.from(@slice.from<i8>(&addr(~t/path[0]), 181465))
+	&try @bytes.write.fixed(~w, 4, &s"RXV1")
+	&try @bytes.write.fixed(~w, 213, &(@tip.bytes(~header)))
+	%len = mul i64 %k, 177
+	&try @bytes.write.fixed(~w, %len, &(@slice.from<&const i8>(&addr(~t/base[217]), %len)))
+	%bytes = @slice.from<&const i8>(&addr(~t/path[0]), ~w/pos)
+	~hash: %Identity
+	@blake2b.256(%bytes, ~hash)
+	&try @restart.equal(~hash, ~q/stale/digest)
+	; Once rotated the exact successor has already been compared in full.
+	&if !~t/rotate { &ret true }
+	&try ~other/present
+	&ret @str.equal(%bytes, ~other/data)
+}
+
+; Classify from scratch under the stable gate, including on final readback.
+define private i1 @check.plan(&ref %Trial ~t, &const %Intent ~q, %Bytes %value, i32 %owner) {
+	%dir = ~t/s/run/files/dir
+	&try @check.absent(%dir, &z"pending")
+	&try @check.absent(%dir, &z"rxv.pending")
+	&try @check.absent(%owner, &z"rxv.pending")
+	~n: i64
+	&try @rx_ack_count(&addr(~q/prior), 282, &addr(~n))
+	&try icmp ult i64 ~n, 1024
+	&try icmp eq i64 &(@tip.generation(~q/next)), &(add i64 ~n, 1)
+	%size = add i64 217, &(mul i64 ~n, 177)
+	~saved: %Loaded
+	&try @pair.load(%dir, &(@pair.name(~q/prior/slot)), &(@slice.from<i8>(&addr(~t/base[0]), %size)), ~saved)
+	&try @ack.unpack(&addr(~q/prior), ~n, ~saved, &addr(~t/rows[0]))
+	~t/rows[~n] = ~q/row
+	~head: %Tip
+	&try @files.tip(~t/s/run/files, ~head)
+	~t/append = @str.equal(&(@tip.bytes(~head)), &(@tip.bytes(~q/prior/tip)))
+	; Only the exact successor may already be visible.
+	&if !~t/append { &try @str.equal(&(@tip.bytes(~head)), &(@tip.bytes(~q/next))) }
+	&try @check.replay(~t, ~q, ~head)
+	&try @check.stage(~t, ~q, %value, ~n)
+	; Compare the staged bytes themselves before accepting an existing successor.
+	&if !~t/append {
+		%fd = ~t/s/run/files/log
+		%at = @tip.end(~q/prior/tip)
+		&try icmp eq i64 &(@lseek(%fd, %at, 0)), %at
+		&try @restart.match(%fd, &(@tip.bytes(~q/next)), 213)
+		&try @restart.match(%fd, ~t/payload, ~t/payload/len)
+	}
+	&try @check.derive(~t, ~q, ~n)
+	~other: %Loaded
+	&try @pair.load(%dir, &(@pair.name(~t/derived/slot)),
+		&(@slice.from<i8>(&addr(~t/alternate[0]), ~t/catalog/len)), ~other)
+	~t/rotate = true
+	; An exact successor slot is legal only after its journal tip.
+	&if ~other/present { ~t/rotate = xor i1 &(@str.equal(~other/data, ~t/catalog)), true }
+	&try @check.inactive(~t, ~q, ~other, ~n)
+	~current: %Owner
+	~receipt: %Loaded
+	&try @pair.load(%owner, &z"receipt", &(@slice.from<i8>(&addr(~current/magic[0]), 282)), ~receipt)
+	&try ~receipt/present
+	~t/publish = @str.equal(~receipt/data, &(@pair.bytes(~q/prior)))
+	; A changed owner must already commit to the entire derived pair.
+	&if !~t/publish {
+		&try !~t/rotate
+		&try @str.equal(~receipt/data, &(@pair.bytes(~t/derived)))
+	}
+	; Never append over an out-of-order catalog or receipt.
+	&if ~t/append { &try ~t/rotate }
+	&ret true
+}
+
+; Positive cuts terminate a disposable worker. Negative cuts return failure.
+define private i1 @check.point(i32 %stop, i32 %point) {
+	@pair.cut(%stop, %point)
+	&ret icmp ne i32 %stop, &(sub i32 0, %point)
+}
+
+; Create exclusively. Never unlink a pending file, even on a returned error.
+define private i1 @check.install(i32 %dir, ptr(&const i8) %name, ptr(&const i8) %pending,
+		%Bytes %bytes, i1 %replace, i32 %stop) {
+	; Publish only the missing step. A retry syncs the observed inode instead.
+	&if %replace {
+		%first = &try(success) @slice.sub(%bytes, 0, 1)
+		%rest = &try(success) @slice.sub(%bytes, 1, &(sub i64 %bytes/len, 1))
+		%fd = @files.member(%dir, %pending, true)
+		&try icmp sge i32 %fd, 0
+		~ok: i1 = @file.write(%fd, %first)
+		; Retain the single-byte fragment if this publication stops.
+		&if ~ok { ~ok = @check.point(%stop, 1) }
+		; A failed first write cannot be resumed by writing the remainder.
+		&if ~ok { ~ok = @file.write(%fd, %rest) }
+		; The file barrier precedes close and rename.
+		&if ~ok { ~ok = @file.sync(%fd) }
+		%closed = @close(%fd)
+		&try ~ok
+		&try icmp eq i32 %closed, 0
+		&try @check.point(%stop, 2)
+		&try icmp eq i32 &(@renameat(%dir, %pending, %dir, %name)), 0
+	; Existing exact evidence still needs its barriers after a lost reply.
+	} &else {
+		%existing = @files.member(%dir, %name, false)
+		&try icmp sge i32 %existing, 0
+		%synced = @file.sync(%existing)
+		%end = @close(%existing)
+		&try %synced
+		&try icmp eq i32 %end, 0
+	}
+	&try @check.point(%stop, 3)
+	&try @file.sync(%dir)
+	&ret @check.point(%stop, 4)
+}
+
+; Translate a signed global cut to a local boundary without changing its sign.
+define private i32 @check.cut(i32 %stop, i32 %base) {
+	%negative = icmp slt i32 %stop, 0
+	%index = select i1 %negative, i32 &(sub i32 0, %stop), i32 %stop
+	; A cut in an earlier stage cannot be triggered by a skipped retry step.
+	&if icmp ule i32 %index, %base { &ret 0 }
+	%local = sub i32 %index, %base
+	&ret select i1 %negative, i32 &(sub i32 0, %local), i32 %local
+}
+
+; Every retry repeats log, tip, catalog and owner barriers in that order.
+define private i1 @check.commit(&ref %Trial ~t, &const %Intent ~q, %Bytes %value, i32 %owner, i32 %stop) {
+	&try @check.plan(~t, ~q, %value, %owner)
+	%fd = ~t/s/run/files/log
+	%dir = ~t/s/run/files/dir
+	; The strict path has no truncation operation.
+	&if ~t/append {
+		&try icmp eq i64 &(@lseek(%fd, 0, 2)), &(@tip.end(~q/prior/tip))
+		&try @file.write(%fd, &(@tip.bytes(~q/next)))
+		&try @check.point(%stop, 1)
+		&try @file.write(%fd, ~t/payload)
+		&try @check.point(%stop, 2)
+	}
+	&try @file.sync(%fd)
+	&try @check.point(%stop, 3)
+	&try @check.install(%dir, &z"tip", &z"pending", &(@tip.bytes(~q/next)), ~t/append, &(@check.cut(%stop, 3)))
+	&try @check.install(%dir, &(@pair.name(~t/derived/slot)), &z"rxv.pending", ~t/catalog, ~t/rotate, &(@check.cut(%stop, 7)))
+	&try @check.install(%owner, &z"receipt", &z"rxv.pending", &(@pair.bytes(~t/derived)), ~t/publish, &(@check.cut(%stop, 11)))
+	&try @check.plan(~t, ~q, %value, %owner)
+	&try !~t/publish
+	&ret @check.point(%stop, 16)
+}
+
+; Borrow only the parent. Close the private owner and release the gate last.
+define i1 @rx_owner_checkpoint(ptr(%Trial) %t, i32 %parent, ptr(&const %Intent) %q, i64 %length,
+		ptr(&const i8) %record, i64 %size, i32 %stop, ptr(%Owner) %result) {
+	&try icmp eq i64 %length, 1075
+	&try icmp eq i64 &sizeof(%Intent), 1075
+	&try icmp eq i64 &sizeof(%AcceptedRow), 169
+	&try icmp ugt i64 %size, 0
+	&try icmp ule i64 %size, 4194255
+	&try @stream.identity(&addr(%q[0]/raw[0]), %t[0]/s/id)
+	&try @rx_pair_lock(&addr(%t[0]/s/run), %parent)
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%owner = call i32 (i32, ptr, i32, ...) @openat(i32 %parent, ptr &z"owner", i32 %flags)
+	~ok: i1 = false
+	; No receipt is returned after a failed owner open or close.
+	&if icmp sge i32 %owner, 0 {
+		~ok = @check.commit(%t[0], %q[0], &(@slice.from<&const i8>(%record, %size)), %owner, %stop)
+		%closed = @close(%owner)
+		~ok = and i1 ~ok, &(icmp eq i32 %closed, 0)
+	}
+	%released = @rx_pair_release(&addr(%t[0]/s/run))
+	&try and i1 ~ok, %released
+	&try @check.point(%stop, 17)
+	%result[0] = %t[0]/derived
+	&ret true
+}
