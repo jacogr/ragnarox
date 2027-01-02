@@ -1,0 +1,128 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable host controls. Only this fixture may substitute a publisher.
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.read, @store.seek, @store.finish }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %Publisher }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <unistd.h> { @close }
+
+%Probe = &struct {
+	owner: %Resident, store: %Store, stale: %Store, inner: %Publisher, calls: i64, tested: i1, fail: i1
+}
+
+; Match the actual native layouts without encoding ABI sizes in Python.
+define void @rx_resident_sizes(ptr(i64) %out) {
+	%out[0] = &sizeof(%Probe)
+	%out[1] = &sizeof(%ResidentLease)
+	%out[2] = &sizeof(%JournalRow)
+	&ret
+}
+
+; Never let the callback release or reopen an in-flight owner.
+define private i1 @probe.publish(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~p: ptr(%Probe) = getelementptr %Probe, ptr %ctx, i64 0
+	~p[0]/calls = add i64 ~p[0]/calls, 1
+	&try !@resident.close(~p[0]/owner)
+	~fresh: %ResidentLease = zeroinitializer
+	~other: %Store
+	%lease = ~p[0]/owner/lease
+	&try !@resident.open(~p[0]/owner, ~fresh, ~p[0]/owner/root, false,
+		%lease[0]/session/id, %lease[0]/session/head, zeroinitializer, ~other)
+	&try !~fresh/used
+	&try !@store.begin(~p[0]/store, true)
+	~p[0]/tested = true
+	&try !~p[0]/fail
+	%commit = ~p[0]/inner/commit
+	&ret %commit(~p[0]/inner/ctx, %old, %next, %payload)
+}
+
+; Retain the prior Store only on a successful new admission.
+define i1 @rx_resident_open(ptr(%Probe) %p, ptr(%ResidentLease) %lease, i32 %parent, i1 %create,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %expected,
+		ptr(i8) %log, i64 %capacity, ptr(%JournalRow) %rows, i64 %n, ptr(i8) %stage, i64 %m, i1 %fail) {
+	~space: %ResidentSpace
+	~space/log = @slice.from(%log, %capacity)
+	~space/rows = @slice.from(%rows, %n)
+	~space/staging = @slice.from(%stage, %m)
+	~candidate: %Store
+	&try @resident.open(%p[0]/owner, %lease[0], %parent, %create, %id[0], %expected[0], ~space, ~candidate)
+	%p[0]/stale = %p[0]/store
+	%p[0]/store = ~candidate
+	%p[0]/fail = %fail
+	%p[0]/calls = 0
+	%p[0]/tested = false
+	%p[0]/inner = %p[0]/owner/inner
+	%p[0]/owner/inner/ctx = bitcast ptr %p to ptr
+	%p[0]/owner/inner/commit = @probe.publish
+	&ret true
+}
+
+; A transaction blocks close even before its first write.
+define i1 @rx_resident_begin(ptr(%Probe) %p, i1 %write) {
+	&try @store.begin(%p[0]/store, %write)
+	&ret xor i1 &(@resident.close(%p[0]/owner)), true
+}
+
+; Staging must own copies of both arguments.
+define i1 @rx_resident_put(ptr(%Probe) %p, ptr(&const i8) %k, i64 %n, ptr(&const i8) %v, i64 %m, i1 %replace) {
+	&ret @store.write(%p[0]/store, &(@slice.from<&const i8>(%k, %n)), &(@slice.from<&const i8>(%v, %m)), %replace)
+}
+
+; Compare the most recent visible value after reopening.
+define i1 @rx_resident_get(ptr(%Probe) %p, ptr(&const i8) %k, i64 %n, ptr(&const i8) %v, i64 %m, ptr(i8) %dst) {
+	%row = &try(success) @store.read(%p[0]/store, @slice.from<&const i8>(%k, %n), @slice.from(%dst, %m))
+	&try %row/found
+	&ret @str.equal(%row/value, &(@slice.from<&const i8>(%v, %m)))
+}
+
+; Surface the actual adapter result without retrying an uncertain failure.
+define i1 @rx_resident_finish(ptr(%Probe) %p, i1 %commit) {
+	&ret @store.finish(%p[0]/store, %commit)
+}
+
+; Check fence, head, mutation count and exact number of physical dispatches.
+define i1 @rx_resident_state(ptr(%Probe) %p, ptr(&const %Tip) %head, i64 %n, i64 %calls, i1 %fenced) {
+	&try icmp eq i8 %p[0]/owner/phase, 2
+	%lease = %p[0]/owner/lease
+	&try icmp eq i1 %lease[0]/session/fenced, %fenced
+	&try icmp eq i64 %lease[0]/session/index/count, %n
+	&try icmp eq i64 %p[0]/calls, %calls
+	&try icmp eq i1 %p[0]/tested, &(icmp ne i64 %calls, 0)
+	&ret @str.equal(&(@tip.bytes(%lease[0]/session/head)), &(@tip.bytes(%head[0])))
+}
+
+; Exercise each stale callback, including while its replacement is active.
+define private i1 @probe.dead(&const %Store ~s) {
+	~buf: [32 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 32)
+	&try !@store.begin(~s, false)
+	&try !@store.begin(~s, true)
+	&try(none) @store.read(~s, &s"a", %dst)
+	&try(none) @store.seek(~s, zeroinitializer, zeroinitializer, %dst)
+	&try !@store.write(~s, &s"a", &s"wrong", true)
+	&try !@store.finish(~s, true)
+	&ret xor i1 &(@store.finish(~s, false)), true
+}
+
+; A stale copy must not commit, abort or poison its successor.
+define i1 @rx_resident_stale(ptr(%Probe) %p) {
+	&ret @probe.dead(%p[0]/stale)
+}
+
+; Consume a disposable root early only to force a real checked close failure.
+define i1 @rx_resident_close(ptr(%Probe) %p, i1 %fault) {
+	; The copied owner cannot consume any descriptors.
+	~copy = %p[0]/owner
+	&try !@resident.close(~copy)
+	; No intervening descriptor allocation is permitted in this fault case.
+	&if %fault { &try icmp eq i32 &(@close(%p[0]/owner/root)), 0 }
+	%ok = @resident.close(%p[0]/owner)
+	&try icmp ne i1 %ok, %fault
+	&try !@resident.close(%p[0]/owner)
+	&ret @probe.dead(%p[0]/store)
+}

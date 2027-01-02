@@ -520,3 +520,91 @@ each retained snapshot against the independently decoded source.
 This includes pending and completed signing records, evidence and custody
 deadlines when present. Byte equality does not establish signing authority
 or re-execute the transitions.
+
+## Isolated resident owner for #740
+
+[The fixture owner](resident.xlls) wraps the current resident journal.
+It is for isolated full-mode tests only. It has no signer, startup path,
+external authority or automatic repair. It accepts a dedicated private
+directory, an independently supplied store identity and one exact RXT1.
+An earlier authenticated tip is insufficient even when replay could
+accept the current tip as its descendant. No file in this fixture
+establishes freshness.
+
+Use one serialized caller, stable private names and cooperating writers.
+Open a fresh description of the supplied directory and take its exclusive
+nonblocking lock before inspecting the namespace. Only explicit creation
+with the correct initial tip can populate an empty directory. Hold this
+outer lock across the internal creation and reacquisition of the permanent
+gate. Require only `db` and exactly its empty `lock`, `log` and `tip` files.
+Verify types and single links, match the held directory, gate and log to
+their names and check exact EOF, tip and absence of pending evidence.
+Recheck before physical publication and after the final barrier. This is
+not protection against hostile namespace races, undetectable replacement
+while closed or overwrites of pinned data by an uncooperative writer.
+
+Supply a zeroed stationary owner, fresh zeroed lease and disjoint log,
+row and staging allocations. Retain all scratch until terminal cleanup.
+Every Store copy points to the original lease. Keep that lease allocated
+and stationary until the last such copy is gone. Never reset a used lease.
+Closing during a transaction or publisher callback refuses without
+consuming ownership. A failed publication fences further transactions
+but permits cleanup. Terminal close fences the lease first, consumes the
+gate and outer descriptor once and reports close failures. Discard a
+failed-close owner. A successfully released owner may open again with
+a different lease. No supported operation dereferences a retired lease's
+old scratch. Access through a dangling pointer remains invalid.
+
+### Capacity accounting
+
+Each physical mutation needs one index row and 17 bytes plus the full key
+and value in append staging. Committed staging remains pinned for the
+session. Replacements, including identical-length ones, consume new space.
+Each nonempty transaction adds another 213 bytes to the committed log.
+The initial replay allocation must accommodate the **resulting** log end
+after every acknowledged write. The session checks row and staging limits
+before publication. The checked successor computation refuses generation
+wrap or offsets above signed 64-bit range. The owner then checks that
+successor against the replay allocation before calling the file publisher.
+
+The [offline driver](../verification/storage/resident.py) exercises a
+synthetic envelope using the current Tiny buffer widths. The opaque
+values test capacity, not protocol validity. Each payload column gives
+bytes per transaction, including all mutation framing.
+
+| Transaction | Count | Mutations each | Key/value lengths in bytes | Payload |
+|---|---:|---:|---|---:|
+| Genesis | 1 | 5 | T 1/40, B 33/65536, H 33/512, I 9/73, M 1/205 | 66,528 |
+| RXN1 and RXD1 bindings | 2 | 1 | 4/32 | 53 |
+| Child import | 64 | 4 | B 33/65536, H 33/2262, I 9/73, M 1/205 | 68,220 |
+| Progress | 1 | 4 | F 1/117, RXGJ 12/4096, RXGF 4/76, M 1/205 | 4,580 |
+| Ranked ballot | 24 | 3 | rank 20/2318, manifest 17/93, M 1/205 | 2,705 |
+| Proposal reservation | 1 | 1 | 37/177 | 231 |
+| Proposal completion | 1 | 1 | 37/131072 | 131,126 |
+| Vote reservation | 1 | 2 | vote 50/182, watermark 33/91 | 390 |
+| Vote completion | 1 | 2 | vote 50/246, watermark 33/91 | 454 |
+
+The widths follow [genesis](../node/archive.xlls), the [driver](../node/driver.xlls),
+[history slots](../node/owned.xlls), [record space](../node/records.xlls),
+[Tiny headers and ballots](../node/capacity.xlls), [voter buffers](../node/voter.xlls)
+and [author scratch](../node/produce.xlls). A six-voter manifest uses
+49 prefix bytes, twelve counts and a 32-byte checksum. Two phases with
+two statements per voter permit 24 ranked rows. These independent upper
+bounds need not all be achievable simultaneously by a valid chain.
+
+The panel needs 345 physical rows, 4,634,415 staging bytes and 4,654,863
+replay bytes across 96 transactions. These are three separate allocations.
+A longer service lifetime, further rounds, repeated head updates, custody,
+audit, received messages and other operations require additional space
+under the same formula. No finite bound on all future replacements follows
+from the block count. Budget each additional transaction and reserve space
+for completion before any future signing integration. On exhaustion, stop
+admitting work, check cleanup and provision larger buffers for verified
+reopen. Never clear a pending operation, evict safety history or start
+an empty store to recover space.
+
+Run `python3 -B verification/storage/resident.py` with the project toolchain.
+It uses only disposable directories and an optimized native image.
+It checks each one-short limit against the last two-row transaction,
+exact and undersized replays, growth, lock contention, stale handles,
+publisher reentry, checked close and preservation of unexpected evidence.
