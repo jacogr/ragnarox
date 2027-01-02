@@ -5,12 +5,12 @@
 """Compare public Tiny node checkpoints offline, after the owner has stopped."""
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 import fcntl
 import json
 import os
 from pathlib import Path
-import sqlite3
+import stat
 import struct
 
 from packing import tree
@@ -19,10 +19,99 @@ from restart_votes import Electorates, audit, digest, preserve, require, sealed
 
 GENESIS = bytes.fromhex("a3911afe863a4743796d1c1cb162b49d3bc56a2c88bcab0304320588b84bedea")
 PROFILE = struct.pack("<IIIQQQQI", 2, 12, 3, 50000000, 1000000000, 10000000, 20000000, 32)
+TIP_SIZE = 213
+
+
+def replay_mutations(rows, payload):
+    """Apply one complete journal payload in wire order, including repeated replacements."""
+    at = 0
+
+    def field():
+        """Check each unsigned length against this transaction before slicing."""
+        nonlocal at
+        require(at + 8 <= len(payload), "short mutation length")
+        size, = struct.unpack_from("<Q", payload, at)
+        at += 8
+        require(size <= len(payload) - at, "short mutation field")
+        at += size
+        return payload[at-size:at]
+
+    # Tag one is an upsert. Tag zero is immutable even within one transaction.
+    while at < len(payload):
+        tag = payload[at]
+        at += 1
+        require(tag in (0, 1), "mutation tag")
+        key, value = field(), field()
+        require(tag or key not in rows, "duplicate insert")
+        rows[key] = value
+
+
+def replay_native(log, store_id, trusted_tip):
+    """Read only the exact externally pinned history and reconstruct every link."""
+    anchor = b"RXT1" + store_id + bytes(48) + digest(b"")
+    previous = anchor + digest(anchor)
+    generation = offset = 0
+    limit = os.fstat(log).st_size
+    require(limit == int.from_bytes(trusted_tip[109:117], "little"), "log extent")
+    rows = {}
+    # Every record must fit inside the trusted extent and authenticate its own end.
+    while offset < limit:
+        header = os.read(log, TIP_SIZE)
+        require(len(header) == TIP_SIZE, "short header")
+        require(sealed(header)[:101] == anchor[:101], "header identity")
+        number, end = struct.unpack_from("<QQ", header, 101)
+        require(number == generation + 1 and header[117:149] == previous[-32:], "header chain")
+        offset += TIP_SIZE
+        require(offset < end <= limit, "transaction extent")
+        payload = bytearray()
+        # Bound each system read independently of the unverified transaction length.
+        while offset < end:
+            part = os.read(log, min(end - offset, 1 << 20))
+            require(part, "short payload")
+            payload.extend(part)
+            offset += len(part)
+        require(digest(payload) == header[149:181], "payload digest")
+        replay_mutations(rows, bytes(payload))
+        previous, generation = header, number
+    require(previous == trusted_tip and not os.read(log, 1), "trusted head")
+    return rows
+
+
+def read_native_stopped(directory, *, store_id, trusted_tip):
+    """Inspect an isolated full store under a trusted parent with independently supplied pins."""
+    require(type(store_id) is bytes and len(store_id) == 97 and store_id[-1] == 0, "full store ID")
+    require(type(trusted_tip) is bytes and len(trusted_tip) == TIP_SIZE, "trusted tip length")
+    require(sealed(trusted_tip)[:101] == b"RXT1" + store_id, "trusted identity")
+    with ExitStack() as stack:
+        def acquire(name, parent=None, *, folder=False):
+            """Register every checked close before validating the descriptor."""
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(name, flags | (os.O_DIRECTORY if folder else 0), dir_fd=parent)
+            stack.callback(os.close, fd)
+            # Never admit a linked or special member, including the permanent gate.
+            if not folder:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "archive member")
+            return fd
+
+        # Exclude an outer owner first, then a direct journal writer. Release in reverse order.
+        owner = acquire(directory, folder=True)
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(set(os.listdir(owner)) == {"db"}, "owner inventory")
+        db = acquire("db", owner, folder=True)
+        gate = acquire("lock", db)
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.fstat(gate).st_size == 0, "nonempty gate")
+        require(set(os.listdir(db)) == {"lock", "log", "tip"}, "native inventory")
+        tip = acquire("tip", db)
+        require(os.read(tip, TIP_SIZE + 1) == trusted_tip, "tip mismatch")
+        return replay_native(acquire("log", db), store_id, trusted_tip)
 
 
 def read_stopped(directory, *, include_file=False):
     """Exclude the native owner before opening any database descriptor."""
+    import sqlite3
+
     lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     # Do not let an audit hold a shared SQLite lock against a running writer.
     try:
