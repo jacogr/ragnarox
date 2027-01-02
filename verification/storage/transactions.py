@@ -11,6 +11,7 @@ import race
 import ballots
 import legacy
 import commit
+import native_transactions
 
 
 def seed_archive(image, path, sql):
@@ -184,6 +185,7 @@ def custody():
 
 def main():
     """Exercise native contention, rollback, binary values and reopen."""
+    native_transactions.exercise("-O3")
     exercise("transactions.xlls", "rx_transactions")
     # Use a fresh pinned library for every commit fault matrix.
     for level in ("-O0", "-O3"):
