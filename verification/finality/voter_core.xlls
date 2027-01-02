@@ -1,0 +1,658 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Structural fork after block admission with exact Tiny active key chapters.
+&import <lib:str> { @str.equal }
+&import <rx-beefy:imports> { %ImportSpace, @beefy.next }
+&import <rx-beefy:posterior> { %BeefyPosterior }
+&import <rx-types:statehistory> { %RecentBlock }
+&import <rx-merkle:mmr> { %Peak }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <rx-types:config> { @config.tiny }
+&import <rx-types:keys> { %ValidatorKey, %Ed25519Key }
+&import <rx-types:staterecord> { %StateEntry }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %StoredBlock }
+&import <rx-storage:blocks> { %StoreSpace, @storage.import }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.read, @store.finish }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:ballots> { %BallotHash, @storage.ballots }
+&import <rx-chain:history> { %Chain, %ChainEntry, %AcceptedBlock, @chain.start, @chain.accept, @chain.target, @chain.find }
+&import <rx-chain:selection> { %ChainAudit, %ChainRank }
+&import <rx-audit:candidates> { %Candidate }
+&import <rx-finality:authority> { %Authority, %AuthoritySpace, @authority.append }
+&import <rx-finality:session> { @session.open, @session.view }
+&import <rx-finality:coordinator> { %VotingInputs, @voting.snapshot, @voting.queue, @voting.drain }
+&import <rx-finality:signing> { %SigningSession, %VotingSnapshot, %SigningSpace, @signing.reserve, @signing.record, @signing.release }
+&import <rx-finality:admission> { @admission.vote, @admission.packet }
+&import <rx-finality:proof> { %ProofSpace }
+&import <rx-finality:vote> { %SignedVote, @finality.encode }
+&import <rx-finality:support> { %VoteWeight }
+&import <rx-finality:tally> { %VotePair, @finality.same, @tally.stored, &BallotCopyLimit }
+&import <rx-finality:build> { @proof.build }
+&import <rx-finality:delayed> { @delayed.apply }
+&import <rx-finality:apply> { %FinalityInputs, %LocalSteps, %DecisionSpace, @decision.start, @decision.next, @decision.apply }
+&import <rx-finality:segment> { @finality.segment }
+&import <rx-finality:replay> { %ReplaySpace, @finality.replay, @finality.warm }
+
+%Live = &struct {
+	db: %Store, chain: %Chain, entries: [5 x %ChainEntry], sets: [5 x %Authority], flags: [5 x i1],
+	keys: [5 x [6 x %Ed25519Key]], validators: [6 x %ValidatorKey],
+	logs: [4 x %ChainAudit], reports: [4 x [2 x %Candidate]], ranks: [5 x %ChainRank], ties: [5 x i64],
+	heads: %HeadsSpace, buffers: [3200 x i8], progress: [4096 x i8], row: [512 x i8],
+	aux: [512 x i8], wire: [512 x i8], data: [12288 x i8], hashes: [24 x %BallotHash],
+	votes: [24 x %SignedVote], pairs: [12 x %VotePair], weights: [10 x %VoteWeight],
+	journal: %ReplaySpace, previous: [4096 x i8], packet: [40 x %SignedVote],
+	sign: %SigningSpace, snapshot: %VotingSnapshot, local: %SigningSession,
+	queue: [8 x %Bytes], intake: [4096 x i8], message: [512 x i8], voteRow: [256 x i8]
+}
+
+; Size all working memory for this native build.
+define i64 @rx_live_size() {
+	&ret &sizeof(%Live)
+}
+
+; Assign disjoint persistent buffers. Sequential calls share temporary bytes.
+define void @live.buffers(&ref %Live ~f) {
+	~f/heads/best = @slice.from(&addr(~f/buffers[0]), 400)
+	~f/heads/finalized = @slice.from(&addr(~f/buffers[400]), 400)
+	~f/journal/session/progress/heads/best = @slice.from(&addr(~f/buffers[800]), 400)
+	~f/journal/session/progress/heads/finalized = @slice.from(&addr(~f/buffers[1200]), 400)
+	~f/journal/session/progress/row = @slice.from(&addr(~f/progress[0]), 4096)
+	~f/journal/session/ballots/heads/best = @slice.from(&addr(~f/buffers[1600]), 400)
+	~f/journal/session/ballots/heads/finalized = @slice.from(&addr(~f/buffers[2000]), 400)
+	~f/journal/session/ballots/messages/votes = @slice.from(&addr(~f/votes[0]), 12)
+	~f/journal/session/ballots/messages/commits = @slice.from(&addr(~f/votes[12]), 12)
+	~f/journal/session/ballots/hashes = @slice.from(&addr(~f/hashes[0]), 24)
+	~f/journal/session/ballots/bytes = @slice.from(&addr(~f/data[0]), 12288)
+	~f/journal/session/ballots/row = @slice.from(&addr(~f/row[0]), 512)
+	~f/journal/session/scratch = @slice.from(&addr(~f/aux[0]), 512)
+	~f/journal/session/work/votes/voters = @slice.from(&addr(~f/pairs[0]), 6)
+	~f/journal/session/work/commits/voters = @slice.from(&addr(~f/pairs[6]), 6)
+	~f/journal/session/work/votes/weights = @slice.from(&addr(~f/weights[0]), 5)
+	~f/journal/session/work/commits/weights = @slice.from(&addr(~f/weights[5]), 5)
+	~f/journal/session/work/votes/scratch = ~f/journal/session/scratch
+	~f/journal/session/work/commits/scratch = ~f/journal/session/scratch
+	~f/journal/proof/prevotes = @slice.from(&addr(~f/packet[0]), 20)
+	~f/journal/proof/precommits = @slice.from(&addr(~f/packet[20]), 20)
+	~f/journal/proof/scratch = ~f/journal/session/scratch
+	~f/journal/alternate = @slice.from(&addr(~f/previous[0]), 4096)
+	~f/sign/store/heads/best = @slice.from(&addr(~f/buffers[2400]), 400)
+	~f/sign/store/heads/finalized = @slice.from(&addr(~f/buffers[2800]), 400)
+	~f/sign/store/row = @slice.from(&addr(~f/voteRow[0]), 256)
+	~f/sign/selection/ranks = @slice.from(&addr(~f/ranks[0]), 5)
+	~f/sign/selection/ties = @slice.from(&addr(~f/ties[0]), 5)
+	~f/sign/message = @slice.from(&addr(~f/message[0]), 512)
+	~f/sign/scratch = ~f/journal/session/scratch
+	~f/local/gate/items = @slice.from(&addr(~f/queue[0]), 8)
+	~f/local/gate/data = @slice.from(&addr(~f/intake[0]), 4096)
+	~f/snapshot/audits = @slice.from(&addr(~f/logs[0]), 4)
+	&ret
+}
+
+; Populate each signed header and posterior map from independent fields.
+define private i1 @live.fork(&ref %Live ~f, ptr(&const %Bytes) %fields) {
+	%cfg = @config.tiny()
+	~entry: [2 x %Entry]
+	~order: [2 x i64]
+	~space: %StoreSpace
+	~space/map/entries = @slice.from(&addr(~entry[0]), 2)
+	~space/map/order = @slice.from(&addr(~order[0]), 2)
+	~space/raw = ~f/journal/session/progress/row
+	~space/link = ~f/journal/session/ballots/row
+	~assignment: %AuthoritySpace
+	~assignment/map = ~space/map
+	~assignment/validators = @slice.from(&addr(~f/validators[0]), 6)
+	~i: i64 = 0
+	; Blocks 1 and 2 are siblings. Block 3 changes keys and 4 extends it.
+	&while icmp ult i64 ~i, 5 {
+		%at = mul i64 ~i, 4
+		~b: %StoredBlock = zeroinitializer
+		~b/wire = %fields[%at]
+		&try icmp uge i64 ~b/wire/len, 297
+		%header = @slice.from<&const i8>(~b/wire/data, 297)
+		%root = %fields[&(add i64 %at, 1)]
+		~row: [2 x %StateEntry] = zeroinitializer
+		~row[0]/key[0] = 3
+		~row[0]/value = %fields[&(add i64 %at, 3)]
+		~row[1]/key[0] = 8
+		~row[1]/value = %fields[&(add i64 %at, 2)]
+		~b/state = @slice.from<&const %StateEntry>(&addr(~row[0]), 2)
+		~b/parent = @slice.from<&const i8>(~b/wire/data, 32)
+		~b/slot/value = trunc i64 ~i to i32
+		; Initialize at the supplied trusted genesis only.
+		&if icmp eq i64 ~i, 0 {
+			~f/chain = &try(success) @chain.start(%cfg, %header, %root, @slice.from(&addr(~f/entries[0]), 5))
+		; Build complete audit views at every later slot.
+		} &else {
+			~b/sealer = &s"0123456789abcdefghijklmnopqrstuv"
+			~block: %AcceptedBlock = zeroinitializer
+			~block/header = %header
+			~block/root = %root
+			~block/sealer = ~b/sealer
+			%position = &try(success) @chain.accept(~f/chain, ~block)
+			&try icmp eq i64 %position, ~i
+			%j = sub i64 ~i, 1
+			~f/logs[%j]/view/block/slot = ~b/slot/value
+			~f/logs[%j]/view/block/hash = ~f/entries[~i]/hash
+			~f/logs[%j]/view/block/validators = @slice.from(&addr(~f/validators[0]), 6)
+			~f/logs[%j]/view/block/reports = @slice.from(&addr(~f/reports[%j][0]), 2)
+			~f/logs[%j]/local/header = @slice.from<&const i8>(&addr(~f/entries[~i]/hash[0]), 32)
+			~f/logs[%j]/local/now = 30
+		}
+		~b/target = &try(success) @chain.target(~f/chain, ~i)
+		&try @storage.import(%cfg, ~f/db, ~b, ~space)
+		~assignment/keys = @slice.from(&addr(~f/keys[~i][0]), 6)
+		&try @authority.append(~f/chain, ~i, ~b/target, ~b/state, ~assignment,
+			&(@slice.from(&addr(~f/sets[0]), 5)), &(@slice.from(&addr(~f/flags[0]), 5)))
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Supply the complete local observations for the current heads.
+define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
+	~input: %VotingInputs = zeroinitializer
+	~input/heads = ~f/snapshot/heads
+	~input/history = @slice.from(&addr(~f/sets[0]), 5)
+	~input/changes = @slice.from(&addr(~f/flags[0]), 5)
+	~input/audits = ~f/snapshot/audits
+	~input/elapsed = 40
+	~input/bound = 10
+	~input/prevote = %prior
+	&ret ~input
+}
+
+; Reconstruct the active session against current storage and retained ballots.
+define i1 @live.refresh(&ref %Live ~f) {
+	%h = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
+	~f/chain/finalized = &try(success) @chain.find(~f/chain, %h/finalized/hash)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %h, &(@slice.from(&addr(~f/sets[0]), 5)),
+		&(@slice.from(&addr(~f/flags[0]), 5)), ~f/journal/session)
+	~f/snapshot/heads = %h
+	~f/snapshot/context = %session/context
+	~f/snapshot/state = zeroinitializer
+	~f/snapshot/state/round = %session/round
+	~f/snapshot/state/elapsed = 40
+	~f/snapshot/state/bound = 10
+	~f/snapshot/state/current = &try(success) @session.view(~f/chain, ~f/db, %session, %session/round, ~f/journal/session)
+	; Recalculate the previous estimate even after process restart.
+	&if icmp ugt i64 %session/round, 1 {
+		~f/snapshot/state/previous = &try(success) @session.view(~f/chain, ~f/db, %session,
+			&(sub i64 %session/round, 1), ~f/journal/session)
+	}
+	&ret true
+}
+
+; Continue with the caller's store after binding buffers at their final address.
+; On reopen, duplicate imports must match without changing revision.
+define internal i1 @live.start(&ref %Live ~f, ptr(&const %Bytes) %fields, i1 %start) {
+	&try @live.fork(~f, %fields)
+	; Seed only once. Recovery must use the existing selector and journal.
+	&if %start {
+		%cfg = @config.tiny()
+		%old = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
+		~choice = %old
+		~choice/eligible = true
+		~choice/best = &try(success) @chain.target(~f/chain, 4)
+		&try @storage.select(%cfg, ~f/db, %old, ~choice, ~f/journal/session/progress/heads)
+		%ready = &try(success) @storage.heads(%cfg, ~f/db, ~f/heads)
+		~input: %FinalityInputs
+		~input/heads = %ready
+		~input/history = @slice.from(&addr(~f/sets[0]), 5)
+		~input/changes = @slice.from(&addr(~f/flags[0]), 5)
+		~input/audits = ~f/snapshot/audits
+		~decision: %DecisionSpace = zeroinitializer
+		~decision/journal = ~f/journal
+		~decision/signer = ~f/sign
+		&try @decision.start(~f/chain, ~f/db, ~input, ~decision)
+	}
+	&try @live.refresh(~f)
+	&ret @finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~f/journal)
+}
+
+; Deliver now or queue until the active signing callback finishes.
+define i1 @rx_live_vote(&ref %Live ~f, ptr(&const i8) %input, i64 %length) {
+	%wire = @slice.from<&const i8>(%input, %length)
+	; Keep the exact acquisition revision until the callback or timeout.
+	&if ~f/local/gate/waiting { &ret @voting.queue(~f/chain, ~f/snapshot, %wire, ~f/local) }
+	&try @live.refresh(~f)
+	&ret @admission.vote(~f/chain, ~f/db, ~f/snapshot/heads, ~f/snapshot/context, %wire, ~f/journal/session/ballots)
+}
+
+; The independent signer checks the exact request against its own bytes.
+define i64 @rx_live_begin(&ref %Live ~f, i64 %voter, i8 %phase, i64 %prior, &ref %Bytes ~out) {
+	; Avoid snapshot workspace reuse until the prior callback finishes.
+	&if ~f/local/gate/waiting { &ret 0 }
+	; A setup problem is never a successful refusal.
+	&if !@live.refresh(~f) { &ret -1 }
+	%input = @live.inputs(~f, %prior)
+	; Recalculate under the active signing identity.
+	&if %view = @voting.snapshot(~f/chain, ~f/db, %input, %voter, %phase, ~f/journal, ~f/sign) {
+		~f/snapshot = %view
+	; Refuse a missing or inconsistent snapshot.
+	} &else { &ret -1 }
+	; Only an acquired vote yields a request.
+	&if %request = @signing.reserve(~f/chain, ~f/db, ~f/snapshot, %voter, %phase, 10, 5, ~f/local, ~f/sign) {
+		~out = %request/message
+		&ret %request/token
+	}
+	&ret 0
+}
+
+; Record or time out without publishing.
+define i1 @rx_live_record(&ref %Live ~f, i64 %token, i64 %now, ptr(&const i8) %input, i64 %length) {
+	%response = @slice.from<&const i8>(%input, %length)
+	&ret @signing.record(~f/chain, ~f/db, ~f/snapshot, %token, %now, %response, ~f/local, ~f/sign)
+}
+
+; Drain queued valid inputs, reconstruct both phases and check publication.
+define i64 @rx_live_release(&ref %Live ~f, i64 %prior, &ref %Bytes ~out) {
+	; Preserve every queued statement through its durable admission.
+	&while icmp ne i64 ~f/local/gate/queued, 0 {
+		; A pending request must block release.
+		&if ~f/local/gate/waiting { &ret 0 }
+		; Every distinct ballot invalidates the preceding revision.
+		&if !@live.refresh(~f) { &ret -1 }
+		%input = @live.inputs(~f, %prior)
+		; A failed admission leaves the item available for retry.
+		&if !@voting.drain(~f/chain, ~f/db, %input, ~f/local, ~f/journal/session) { &ret -1 }
+	}
+	; Refresh after the final queued revision.
+	&if !@live.refresh(~f) { &ret -1 }
+	%fresh = @live.inputs(~f, %prior)
+	; The completed step must still be safe to publish.
+	&if %view = @voting.snapshot(~f/chain, ~f/db, %fresh, ~f/local/voter, ~f/local/phase, ~f/journal, ~f/sign) {
+		~f/snapshot = %view
+	; Setup errors must never satisfy suppression assertions.
+	} &else { &ret -1 }
+	; Authenticate and return the complete released wire.
+	&if %item = @signing.release(~f/chain, ~f/db, ~f/snapshot, ~f/local, ~f/sign) {
+		; Output is disjoint from the borrowed reservation bytes.
+		&if %wire = @finality.encode(~f/chain/config, ~f/snapshot/context/set, %item, @slice.from(&addr(~f/wire[0]), 512)) {
+			~out = %wire
+			&ret 1
+		}
+		&ret -1
+	}
+	&ret 0
+}
+
+; Callers recover the resulting cursor and heads from storage after every attempt.
+define i64 @rx_live_apply(&ref %Live ~f, i8 %mode, i64 %voter, ptr(&const i8) %input, i64 %length) {
+	&ret @rx_live_apply_target(~f, %mode, %voter, %input, %length, 3)
+}
+
+; A local precommit may select the base even after a deeper prevote.
+define i64 @rx_live_apply_target(&ref %Live ~f, i8 %mode, i64 %voter, ptr(&const i8) %input, i64 %length,
+		i64 %precommit) {
+	; No revision-changing operation may race a signing callback or drain.
+	&if ~f/local/gate/waiting { &ret 0 }
+	; Wait until all buffered evidence has been processed.
+	&if icmp ne i64 ~f/local/gate/queued, 0 { &ret 0 }
+	; A recorder must make the release decision first.
+	&if ~f/local/recorded { &ret 0 }
+	; Failure to refresh cannot count as a protocol refusal.
+	&if !@live.refresh(~f) { &ret -1 }
+	~inputs: %FinalityInputs
+	~inputs/heads = ~f/snapshot/heads
+	~inputs/history = @slice.from(&addr(~f/sets[0]), 5)
+	~inputs/changes = @slice.from(&addr(~f/flags[0]), 5)
+	~inputs/audits = ~f/snapshot/audits
+	~local: %LocalSteps = zeroinitializer
+	~local/voter = %voter
+	~local/prevote = 3
+	~local/precommit = %precommit
+	~space: %DecisionSpace
+	~space/journal = ~f/journal
+	~space/signer = ~f/sign
+	; Mode one requests ordinary progression after two recorded steps.
+	&if icmp eq i8 %mode, 1 {
+		%advanced = @decision.next(~f/chain, ~f/db, ~inputs, ~local, ~space)
+		&ret zext i1 %advanced to i64
+	}
+	%wire = @slice.from<&const i8>(%input, %length)
+	; Packet admission authenticates all lists before the first durable write.
+	&if icmp uge i8 %mode, 4 {
+		%retain = @admission.packet(~f/chain, ~f/db, ~inputs/heads, ~f/snapshot/context, %wire,
+			&(icmp eq i8 %mode, 5), ~space/journal/proof, &(@slice.from(&addr(~f/wire[0]), 512)), ~f/journal/session/ballots)
+		&ret zext i1 %retain to i64
+	}
+	%jump = icmp eq i8 %mode, 3
+	%ok = @decision.apply(~f/chain, ~f/db, ~inputs, ~local, %wire, %jump, ~space)
+	&ret zext i1 %ok to i64
+}
+
+; Disturb a real Next/Commit pair without touching the durable database.
+%ReplayFault = &struct { db: %Store, space: ptr(%ReplaySpace), fault: i64, rounds: i64, first: ptr(i8), length: i64 }
+
+; Keep the transaction sequence of the underlying store.
+define private i1 @pair.begin(ptr %ctx, i1 %write) {
+	~f: ptr(%ReplayFault) = getelementptr %ReplayFault, ptr %ctx, i64 0
+	&try !%write
+	&ret @store.begin(~f[0]/db, false)
+}
+
+; Change a signature only after its original decode.
+define private void @pair.flip(&ref %ReplayFault ~f) {
+	%n = sub i64 ~f/length, 1
+	~f/first[%n] = xor i8 ~f/first[%n], 1
+	&ret
+}
+
+; Each phase still reads both ranks, including absent entries.
+define private i1 @pair.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~row) {
+	~f: ptr(%ReplayFault) = getelementptr %ReplayFault, ptr %ctx, i64 0
+	; Mutate Next after completion, when reading the older journal entry.
+	&if and i1 &(icmp eq i64 ~f[0]/fault, 3), &(icmp eq i64 ~f[0]/rounds, 1) {
+		@pair.flip(~f[0])
+		~f[0]/fault = 0
+		~f[0]/length = 0
+	}
+	; A later callback can invalidate the first retained vote.
+	&if and i1 &(icmp eq i64 ~f[0]/fault, 1), &(icmp ne i64 ~f[0]/length, 0) {
+		@pair.flip(~f[0])
+		~f[0]/fault = 0
+	}
+	~row = &try(success) @store.read(~f[0]/db, %key, %dst)
+	; Limit substitutions to the first present ballot of each transaction.
+	&if !~row/found { &ret true }
+	; Skip catalog, journal and manifest reads.
+	&if icmp ne i64 %key/len, 20 { &ret true }
+	; Capture a borrowed pointer only for the test callback.
+	&if icmp eq i64 ~f[0]/length, 0 {
+		~f[0]/first = %dst/data
+		~f[0]/length = ~row/value/len
+		; Return identical bytes from a different destination.
+		&if icmp eq i64 ~f[0]/fault, 12 {
+			~i: i64 = 0
+			&try icmp ule i64 ~row/value/len, 512
+			; Use the otherwise idle single-row ballot scratch.
+			&while icmp ult i64 ~i, ~row/value/len {
+				~f[0]/space[]/session/ballots/row/data[~i] = ~row/value/data[~i]
+				~i = add i64 ~i, 1
+			}
+			~row/value = @slice.from<&const i8>(~f[0]/space[]/session/ballots/row/data, ~row/value/len)
+		}
+		; A fresh invalid signature in Commit must fail even after a valid Next.
+		&if icmp eq i64 ~f[0]/rounds, 1 {
+			; Do not alter the original stored value.
+			&if icmp eq i64 ~f[0]/fault, 4 { @pair.flip(~f[0]) }
+			; A failed older read cannot fall back to the prior transaction.
+			&if icmp eq i64 ~f[0]/fault, 5 { &ret false }
+		}
+	}
+	&ret true
+}
+
+; A failing finish or changed descriptor must never promote partial state.
+define private i1 @pair.end(ptr %ctx, i1 %ok) {
+	~f: ptr(%ReplayFault) = getelementptr %ReplayFault, ptr %ctx, i64 0
+	&try @store.finish(~f[0]/db, %ok)
+	; Journal transactions carry no ballot pointer.
+	&if icmp eq i64 ~f[0]/length, 0 { &ret true }
+	~f[0]/rounds = add i64 ~f[0]/rounds, 1
+	; Mutate the first signature only at transaction completion.
+	&if icmp eq i64 ~f[0]/fault, 2 { @pair.flip(~f[0]) }
+	; Shorten the caller descriptor without touching the returned rows.
+	&if icmp eq i64 ~f[0]/fault, 7 { ~f[0]/space[]/session/ballots/bytes/len = 12000 }
+	; Keep the previous pointer through the next journal read for this case.
+	&if icmp ne i64 ~f[0]/fault, 3 { ~f[0]/length = 0 }
+	&ret icmp ne i64 ~f[0]/fault, 6
+}
+
+; A standalone stored tally must count the silent position with or without
+; an immediate mirror. Both phases contain five signers and one disabled key.
+define i1 @rx_live_missing(&ref %Live ~f) {
+	&try @live.refresh(~f)
+	~i: i64 = 0
+	; Repeat with the same workspaces and independent verification first.
+	&while icmp ult i64 ~i, 2 {
+		%limit = select i1 &(icmp eq i64 ~i, 0), i64 0, i64 &BallotCopyLimit
+		%t = &try(success) @tally.stored(~f/chain, ~f/db, ~f/snapshot/heads,
+			~f/sets[0]/set, 1, zeroinitializer, ~f/journal/session/ballots,
+			~f/journal/session/work/votes, ~f/journal/session/work/commits, %limit)
+		&try icmp eq i64 %t/votes/counts/positions, 6
+		&try icmp eq i64 %t/commits/counts/positions, 6
+		&try icmp eq i64 %t/votes/counts/enabled, 5
+		&try icmp eq i64 %t/commits/counts/enabled, 5
+		&try icmp eq i64 %t/votes/voters/data[5]/first, -1
+		&try icmp eq i64 %t/commits/voters/data[5]/first, -1
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Compare a fresh cold walk and warm walk, then retry with clean storage.
+define i1 @rx_live_pair(&ref %Live ~f, i64 %fault, i1 %accept) {
+	&try @live.refresh(~f)
+	%sets = @slice.from(&addr(~f/sets[0]), 5)
+	%flags = @slice.from(&addr(~f/flags[0]), 5)
+	~wrapped: %Store = zeroinitializer
+	~wrapped/begin = @pair.begin
+	~wrapped/read = @pair.read
+	~wrapped/end = @pair.end
+	%key = ~f/keys[0][0]/bytes
+	; Put one identical key in the unused ballot suffix.
+	&if icmp eq i64 %fault, 13 {
+		~k: i64 = 0
+		; Preserve every key byte while changing its backing range.
+		&while icmp ult i64 ~k, 32 {
+			~f/data[&(add i64 8192, ~k)] = %key/data[~k]
+			~k = add i64 ~k, 1
+		}
+		~f/keys[0][0]/bytes = @slice.from<&const i8>(&addr(~f/data[8192]), 32)
+	}
+	~i: i64 = 0
+	; Each traversal sees the same disposable descriptors and callbacks.
+	&while icmp ult i64 ~i, 2 {
+		~space = ~f/journal
+		~test: %ReplayFault = zeroinitializer
+		~test/db = ~f/db
+		~test/fault = %fault
+		~test/space = &addr(~space)
+		~wrapped/ctx = bitcast ptr &addr(~test) to ptr
+		; Preserve mandatory proof and tally scratch failures.
+		&if icmp eq i64 %fault, 8 { ~space/proof/scratch/len = 1 }
+		; Shrink the second phase separately.
+		&if icmp eq i64 %fault, 9 { ~space/session/work/commits/scratch/len = 1 }
+		; A hash range crossing unused retained bytes must disable reuse.
+		&if icmp eq i64 %fault, 10 {
+			%p: ptr(%BallotHash) = bitcast ptr &addr(~f/data[8192]) to ptr
+			~space/session/ballots/hashes = @slice.from(%p, 24)
+		}
+		; Share proof scratch only with an unused suffix of the ballot workspace.
+		&if icmp eq i64 %fault, 11 { ~space/proof/scratch = @slice.from(&addr(~f/data[8192]), 512) }
+		; The reference ignores every optional arena.
+		&if icmp eq i64 ~i, 0 {
+			&try icmp eq i1 %accept, &(@finality.replay(~f/chain, ~wrapped, ~f/snapshot/heads, %sets, %flags, ~space))
+		; A warm traversal must observe the same outcome.
+		} &else {
+			&try icmp eq i1 %accept, &(@finality.warm(~f/chain, ~wrapped, ~f/snapshot/heads, %sets, %flags, ~space))
+		}
+		~i = add i64 ~i, 1
+	}
+	~f/keys[0][0]/bytes = %key
+	&ret @finality.warm(~f/chain, ~f/db, ~f/snapshot/heads, %sets, %flags, ~f/journal)
+}
+
+; Compare the durable anchor, active selector and round after reopening.
+define i1 @rx_live_status(&ref %Live ~f, i64 %anchor, i64 %set, i64 %round) {
+	&try @live.refresh(~f)
+	; Compare both directions of scratch reuse, including late unsafe evidence.
+	%sets = @slice.from(&addr(~f/sets[0]), 5)
+	%flags = @slice.from(&addr(~f/flags[0]), 5)
+	%reference = @finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, %sets, %flags, ~f/journal)
+	%warm = @finality.warm(~f/chain, ~f/db, ~f/snapshot/heads, %sets, %flags, ~f/journal)
+	&try icmp eq i1 %reference, %warm
+	&try icmp eq i1 %warm, &(@finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, %sets, %flags, ~f/journal))
+	&try icmp eq i64 ~f/chain/finalized, %anchor
+	&try icmp eq i64 ~f/snapshot/context/set/id, %set
+	&ret icmp eq i64 ~f/snapshot/state/round, %round
+}
+
+; Read the decision independently of proof encoding so a failed build cannot prove refusal.
+define i1 @rx_live_view(&ref %Live ~f, i64 %ghost, i64 %candidate, i1 %complete) {
+	&try @live.refresh(~f)
+	%view = ~f/snapshot/state/current
+	&try !%view/unsafe
+	&try icmp eq i64 %view/ghost, %ghost
+	&try icmp eq i64 %view/candidate, %candidate
+	&ret icmp eq i1 %view/completable, %complete
+}
+
+; Build a local justification from a fresh safe candidate. The receiving
+; side still decodes and verifies it before applying the decision.
+define i1 @rx_live_build(&ref %Live ~f, &ref %Bytes ~output) {
+	&try @live.refresh(~f)
+	&try @finality.replay(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~f/journal)
+	%context = ~f/snapshot/context
+	%round = ~f/snapshot/state/round
+	%items = &try(success) @storage.ballots(~f/chain/config, ~f/db, ~f/snapshot/heads, %context/set, %round, ~f/journal/session/ballots)
+	%view = ~f/snapshot/state/current
+	&try !%view/unsafe
+	&try icmp ne i64 %view/candidate, -1
+	~buffer: [7 x %SignedVote]
+	~space: %ProofSpace = zeroinitializer
+	~space/precommits = @slice.from(&addr(~buffer[0]), 7)
+	~space/scratch = ~f/journal/session/scratch
+	~output = &try(success) @proof.build(~f/chain, %context, %round, %view/candidate, %items/commits,
+		~f/journal/session/work/commits, ~space, ~f/journal/session/progress/row)
+	&ret true
+}
+
+; Return a negative status distinct from a fixture error for a denied read.
+define i64 @rx_live_segment(&ref %Live ~f, i64 %cursor, i8 %fault, ptr(i64) %out, i64 %capacity) {
+	; Setup must succeed even when the journal has become unsafe.
+	&if !@live.refresh(~f) { &ret -2 }
+	~after = ~f/snapshot/heads/finalized
+	; Refuse invalid fixture indices separately.
+	&if %known = @chain.target(~f/chain, %cursor) {
+		~after = %known
+	; A missing fixture cursor is a test error.
+	} &else { &ret -2 }
+	~heads = ~f/snapshot/heads
+	~zero: [32 x i8] = zeroinitializer
+	%wrong = @slice.from<&const i8>(&addr(~zero[0]), 32)
+	; Test each identity component separately.
+	&if icmp eq i8 %fault, 1 { ~after/root = %wrong }
+	; A matching digest cannot stand in for the supplied header.
+	&if icmp eq i8 %fault, 2 { ~after/header = %wrong }
+	; An unknown hash cannot be resolved.
+	&if icmp eq i8 %fault, 3 { ~after/hash = %wrong }
+	; A stale revision can have identical head commitments.
+	&if icmp eq i8 %fault, 4 { ~heads/revision = sub i64 ~heads/revision, 1 }
+	; Compare the returned revision and exact anchor before exposing indices.
+	&if %result = @finality.segment(~f/chain, ~f/db, ~heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~f/journal, ~after, @slice.from(%out, %capacity)) {
+		; Require the current revision even after a successful read.
+		&if icmp ne i64 %result/revision, ~f/snapshot/heads/revision { &ret -2 }
+		; The selected best head can extend the finalized handoff.
+		&if !@finality.same(%result/anchor, ~f/snapshot/heads/finalized) { &ret -2 }
+		&ret %result/indices/len
+	}
+	&ret -1
+}
+
+; Compare independent target, payload and roster fields.
+define private i1 @live.matches(&const %BeefyPosterior ~result, ptr(&const %Bytes) %fields) {
+	&try @str.equal(~result/target/header, %fields[0])
+	; Compare the hash independently of the borrowed header.
+	&try @str.equal(~result/target/hash, %fields[1])
+	; A header alone cannot identify its posterior.
+	&try @str.equal(~result/target/root, %fields[2])
+	; No byte outside the 41-byte message may be included.
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~result/message[0]), 41)), %fields[3])
+	; Include even the last key in the comparison.
+	&try icmp eq i64 ~result/validators/len, 6
+	~i: i64 = 0
+	; BLS fields vary independently of the Ed25519 voters.
+	&while icmp ult i64 ~i, 6 {
+		%key = @slice.from<&const i8>(&addr(%fields[4]/data[&(mul i64 ~i, 144)]), 144)
+		; The expected position is part of this fixture's local association.
+		&try @str.equal(~result/validators/data[~i]/bls/bytes, %key)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Compare the selected block's full posterior against independent fields.
+define i64 @rx_live_next(&ref %Live ~f, i64 %cursor, i8 %fault, ptr(&const %Bytes) %fields) {
+	; Setup errors must never count as a protocol refusal.
+	&if !@live.refresh(~f) { &ret -2 }
+	~after = ~f/snapshot/heads/finalized
+	; Require a cursor in the accepted prefix.
+	&if %known = @chain.target(~f/chain, %cursor) {
+		~after = %known
+	; An invalid fixture index is a test error.
+	} &else { &ret -2 }
+	~heads = ~f/snapshot/heads
+	~indices: [5 x i64]
+	~raw: [4096 x i8]
+	~links: [512 x i8]
+	~rows: [2 x %StateEntry]
+	~entries: [2 x %Entry]
+	~order: [2 x i64]
+	~blocks: [8 x %RecentBlock]
+	~peaks: [2 x %Peak]
+	~validators: [6 x %ValidatorKey]
+	~space: %ImportSpace = zeroinitializer
+	~space/journal = ~f/journal
+	~space/indices = @slice.from(&addr(~indices[0]), 5)
+	~space/snapshot/raw = @slice.from(&addr(~raw[0]), 4096)
+	~space/snapshot/links = @slice.from(&addr(~links[0]), 512)
+	~space/snapshot/slots = @slice.from(&addr(~rows[0]), 2)
+	~space/snapshot/map/entries = @slice.from(&addr(~entries[0]), 2)
+	~space/snapshot/map/order = @slice.from(&addr(~order[0]), 2)
+	~space/posterior/map = ~space/snapshot/map
+	~space/posterior/blocks = @slice.from(&addr(~blocks[0]), 8)
+	~space/posterior/peaks = @slice.from(&addr(~peaks[0]), 2)
+	~space/posterior/validators = @slice.from(&addr(~validators[0]), 6)
+	; The same heads with an older revision cannot authorize a read.
+	&if icmp eq i8 %fault, 1 { ~heads/revision = sub i64 ~heads/revision, 1 }
+	; Associate the same header with another posterior.
+	&if icmp eq i8 %fault, 2 { ~after/root = ~heads/finalized/root }
+	; Fail after the segment succeeds but before any posterior is available.
+	&if icmp eq i8 %fault, 3 { ~space/snapshot/raw/len = 1 }
+	~result: %BeefyPosterior
+	; An empty segment is distinct from a failed read.
+	&if %present = @beefy.next(~f/chain, ~f/db, ~heads, @slice.from(&addr(~f/sets[0]), 5),
+		@slice.from(&addr(~f/flags[0]), 5), ~after, ~space, ~result) {
+		; An empty result has no views to consume.
+		&if !%present { &ret 0 }
+		; A wrong posterior must never count as a protocol refusal.
+		&if !@live.matches(~result, %fields) { &ret -2 }
+		&ret 1
+	}
+	&ret -1
+}
+
+; Exercise historical decisions only after the external signer has drained.
+define i64 @rx_live_delayed(&ref %Live ~f, i64 %set, i64 %round, i64 %capacity) {
+	; Block outstanding callbacks.
+	&if ~f/local/gate/waiting { &ret -2 }
+	; Wait for release.
+	&if ~f/local/recorded { &ret -2 }
+	; Drain queued evidence first.
+	&if icmp ne i64 ~f/local/gate/queued, 0 { &ret -2 }
+	; Refresh selectors and authority from storage.
+	&if !@live.refresh(~f) { &ret -1 }
+	~inputs: %FinalityInputs
+	~inputs/heads = ~f/snapshot/heads
+	~inputs/history = @slice.from(&addr(~f/sets[0]), 5)
+	~inputs/changes = @slice.from(&addr(~f/flags[0]), 5)
+	~inputs/audits = ~f/snapshot/audits
+	~space: %DecisionSpace
+	~space/journal = ~f/journal
+	~space/signer = ~f/sign
+	~packet: [4096 x i8]
+	; Keep proof construction independent of replay scratch.
+	&if icmp ugt i64 %capacity, 4096 { &ret -1 }
+	; Return the exact decision outcome.
+	&if %result = @delayed.apply(~f/chain, ~f/db, ~inputs, %set, %round, ~space, @slice.from(&addr(~packet[0]), %capacity)) {
+		&ret zext i8 %result to i64
+	}
+	&ret -1
+}

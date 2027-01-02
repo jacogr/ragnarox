@@ -24,8 +24,9 @@ def build(out, level, *, window=None, instrument=None):
     (out / "voter.xlls").write_text(source)
     (out / "clock.xlls").write_text((HERE / "clock.xlls").read_text())
     # The independent structural fixture has its own live coordinator namespace.
-    history = (ROOT / "verification/finality/live.xlls").read_text()
-    (out / "structural.xlls").write_text(history.replace("%Live", "%Structural").replace("@live.", "@structural."))
+    for source_name, target_name in (("live.xlls", "structural.xlls"), ("voter_core.xlls", "voter_core.xlls")):
+        history = (ROOT / "verification/finality" / source_name).read_text()
+        (out / target_name).write_text(history.replace("%Live", "%Structural").replace("@live.", "@structural."))
     flags = ["-I", f"rx-clock={out}"]
     # The support comparison keeps the same isolated signer and six identities.
     if window is not None:
