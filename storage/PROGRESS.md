@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -67,7 +67,10 @@ Checksums detect damage. They cannot establish consensus or protect
 against restoring an obsolete database. After an uncertain commit,
 reload before making any further decision.
 
-Run `make storage-sqlite` and `python3 -B verification/storage/transactions.py`.
-The storage fixture uses opaque bytes to isolate atomicity, including a
-failure after selector and journal staging followed by a successful
-handoff and database reopen.
+After `make setup`, run `python3 -B verification/storage/native_progress.py`
+for the standalone native checks at `-O3`. Opaque proof bytes isolate
+atomicity, including rollback after selector and journal staging followed
+by a successful handoff and cold reopen. The host checks complete journal
+bytes and durable rows against an independent model. It also builds valid
+journals around missing or damaged application records to test refusal
+without changing the original store.
