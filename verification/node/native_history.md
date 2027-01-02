@@ -1,0 +1,58 @@
+<!--
+Copyright (c) 2026, 2027 ragnarox contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# Native Tiny history fixture
+
+Run `python3 -B verification/node/native_history.py` from the repository root
+with the native toolchain, vendored public SRS and offline verifier dependencies
+available. The test uses a new private directory. It links the Bandersnatch and
+BLS verifiers with fail-only author callbacks. No listener or signing provider
+is needed.
+
+## Public input
+
+`epoch.bin` contains 37,602 bytes. Its SHA-256 digest is
+`ce51c8f5b3842cbe17092681f06d606e71442402af825cfe1c4b4646e63d27ec`.
+The source is the stopped public Tiny slot-61 pair used by the
+[offline author probe](../../node/README.md). Only public input bytes are
+included. Each frame has a four-byte unsigned little-endian length and an
+unmodified payload. There are exactly 65 frames.
+
+To reproduce the selection from the original two stopped position-one
+archives, use their verified rows and the epoch grid genesis hash
+`161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b`.
+
+1. Require both genesis records at B plus the hash to agree. Emit that
+   15,192-byte RXB1 once, including its 19-entry posterior. The controller
+   supplies the RXN1 prefix and position two separately.
+2. Select the unique accepted H link per slot from the dense source for
+   slots 11–60 inclusive, then the second source for slots 43–56 inclusive.
+   Verify each link, header hash, record checksum and state commitment.
+   Emit only the decoded block wire from each corresponding B record.
+   The 58 ordinary wires are 304 bytes each and the six epoch wires are
+   753 bytes each. All end in seven zero bytes for the empty body.
+3. Check that the histories agree at 42 and diverge at 43. The dense
+   branch starts from genesis. On the second branch, 43 extends 41, 44
+   extends 42, 52 extends 50 and 53 extends 51. Every other child follows
+   the preceding slot of its source. Verify the digest and exact EOF.
+   A new timed run can select a different history.
+
+## Scope
+
+The controller keeps an exact tip outside the store between checked closes.
+On separate cold opens it exercises a caller limit of 64, missing backing
+with one available entry, and the same eligible slot with backing. One
+intercepted VRF request confirms that the last case reaches the author.
+The next distinct remote child refused at 64 is accepted with capacity 65.
+The subsequent full-store remote test deliberately uses a duplicate.
+Genesis occupies index 0. The dense slots 11–60 occupy indices 1–50,
+so index 32 is slot 42. The best head initially reaches slot 60.
+Index 51 introduces a conflicting slot 43. Both slot-43 headers and their
+descendants become ineligible while all remain retained. The best head
+returns to slot 42 and stays there on cold replay. Genesis remains finalized.
+A short restore must fail, while the full archive can reopen repeatedly.
+Every non-appending call preserves the physical journal and exact tip.
+This verifies offline history and capacity checks only. It grants no
+signing authority and makes no process-loss or readiness claim.
