@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -117,8 +117,8 @@ pruned. `Unavailable` includes a broken ancestry edge, incompatible genesis,
 failed read or finish, or a link exceeding the 4096-byte Tiny buffer.
 No failed lookup falls back to the current head.
 
-Run `make storage-sqlite` and `python3 -B verification/mcp/query.py` for the
-fork, revision change, nested transaction and reopen checks at both levels.
+After setup run `python3 -B verification/mcp/query.py --level 3` for native
+fork, revision change, nested transaction and exact-head reopen checks.
 
 ### State at exact targets
 

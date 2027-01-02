@@ -9,19 +9,47 @@
 &import <rx-trie:node> { %Key }
 &import <rx-chain:statequery> { %QuerySpace, %StatePage, @query.state }
 &import <rx-trie:root> { %Entry }
-&import <rx-storage:backend> { @store.begin, @store.finish }
+&import <rx-storage:backend> { %Store, @store.begin, @store.finish }
 &import <rx-storage:blocks> { %StoreSpace, @storage.import }
-&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
-&import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes }
+&import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
 &import <rx-storage-tests:fork_fixture> { %Fixture, @fixture.make }
 &import <rx-chain:query> { %QueryPage, @query.read, &QueryStatus::Ready, &QueryStatus::Busy,
 	&QueryStatus::Stale, &QueryStatus::Unknown, &QueryStatus::Unavailable, &QueryStatus::Invalid }
 
+; The three structural blocks, replacements and one extra service selection
+; fit in 64 physical rows and 32 KiB including all transaction headers.
+%ForkOwner = &struct {
+	owner: %Resident, lease: %ResidentLease, store: %Store,
+	log: [32768 x i8], staging: [32768 x i8], rows: [64 x %JournalRow]
+}
+
+; Each owner is stationary, initially zeroed and used for exactly one admission.
+define i1 @fork.open(&ref %ForkOwner ~f, i32 %parent, i1 %create, &const %StoreID ~id, &const %Tip ~head) {
+	~space: %ResidentSpace
+	~space/log = @slice.from(&addr(~f/log[0]), 32768)
+	~space/staging = @slice.from(&addr(~f/staging[0]), 32768)
+	~space/rows = @slice.from(&addr(~f/rows[0]), 64)
+	&ret @resident.open(~f/owner, ~f/lease, %parent, %create, ~id, ~head, ~space, ~f/store)
+}
+
+; Transfer the exact head only after successful work and checked release.
+define i1 @fork.close(&ref %ForkOwner ~f, i1 %ok, &ref %Tip ~head) {
+	%idle = xor i1 &(or i1 ~f/lease/session/active, ~f/lease/session/fenced), true
+	~next: %Tip = ~f/lease/session/head
+	&try @resident.close(~f/owner)
+	&try %idle
+	&try %ok
+	~head = ~next
+	&ret true
+}
+
 ; Advance the selected head while retaining a different locally observed sibling.
-define i1 @rx_query(ptr(&const i8) %file, i64 %length) {
-	%path = @slice.from<&const i8>(%file, %length)
+define private i1 @fork.exercise(&const %Store ~db, &const %StoreID ~id,
+		&ref %Fixture ~g, &ref %Fixture ~a, &ref %Fixture ~b, &ref %Heads ~pin, &ref %HeadsSpace ~read) {
 	%cfg = @config.tiny()
-	~db = &try(success) @sqlite.open(%path)
 	~raw: [1024 x i8]
 	~links: [1200 x i8]
 	~entry: %Entry
@@ -31,23 +59,18 @@ define i1 @rx_query(ptr(&const i8) %file, i64 %length) {
 	~space/link = @slice.from(&addr(~links[0]), 1200)
 	~space/map/entries = @slice.from(&addr(~entry), 1)
 	~space/map/order = @slice.from(&addr(~order), 1)
-	~g: %Fixture
-	~a: %Fixture
-	~b: %Fixture
 	&try @fixture.make(~g, zeroinitializer, zeroinitializer, 0, &s"genesis", ~space)
 	%genesis = ~g/block/target/hash
+	&try @str.equal(%genesis, &(@slice.from<&const i8>(&addr(~id/genesis[0]), 32)))
 	&try @fixture.make(~a, %genesis, ~g/block/target/root, 1, zeroinitializer, ~space)
 	&try @fixture.make(~b, %genesis, ~g/block/target/root, 2, &s"right", ~space)
 	&try @storage.import(%cfg, ~db, ~g/block, ~space)
 	&try @storage.import(%cfg, ~db, ~a/block, ~space)
 	&try @storage.import(%cfg, ~db, ~b/block, ~space)
-	~tmp: [1600 x i8]
-	~read: %HeadsSpace
+	~tmp: [800 x i8]
 	~write: %HeadsSpace
-	~read/best = @slice.from(&addr(~tmp[0]), 400)
-	~read/finalized = @slice.from(&addr(~tmp[400]), 400)
-	~write/best = @slice.from(&addr(~tmp[800]), 400)
-	~write/finalized = @slice.from(&addr(~tmp[1200]), 400)
+	~write/best = @slice.from(&addr(~tmp[0]), 400)
+	~write/finalized = @slice.from(&addr(~tmp[400]), 400)
 	~pin = &try(success) @storage.heads(%cfg, ~db, ~read)
 	~out: %QueryPage
 	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, zeroinitializer, 0, ~out)), &QueryStatus::Ready
@@ -89,8 +112,9 @@ define i1 @rx_query(ptr(&const i8) %file, i64 %length) {
 	&try @str.equal(@slice.from<&const i8>(&addr(~state/bytes[0]), ~state/size), &s"right")
 	; Nested attempts must leave the caller's transaction intact.
 	&try @store.begin(~db, false)
-	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 1, ~out)), &QueryStatus::Busy
+	%busy = @query.read(%cfg, ~db, %genesis, ~pin, %left, 1, ~out)
 	&try @store.finish(~db, true)
+	&try icmp eq i8 %busy, &QueryStatus::Busy
 	&try icmp eq i8 &(@query.read(%cfg, ~db, %left, ~pin, %left, 1, ~out)), &QueryStatus::Unavailable
 	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 17, ~out)), &QueryStatus::Invalid
 	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, zeroinitializer, 1, ~out)), &QueryStatus::Invalid
@@ -98,11 +122,35 @@ define i1 @rx_query(ptr(&const i8) %file, i64 %length) {
 	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 1, ~out)), &QueryStatus::Ready
 	&try ~out/more
 	&try icmp eq i64 ~out/count, 1
-	&try @sqlite.close(~db)
-	; Reopen the same chain, then inspect only owned output after shutdown.
-	~db = &try(success) @sqlite.open(%path)
-	&try icmp eq i8 &(@query.read(%cfg, ~db, %genesis, ~pin, %left, 16, ~out)), &QueryStatus::Ready
-	&try @sqlite.close(~db)
+	&ret true
+}
+
+; Reopen from the first lease's exact receipt. The pin borrows caller scratch
+; across close while the second query must return fully owned output.
+define i1 @rx_query(i32 %parent, ptr(&const %StoreID) %id, ptr(%Tip) %head) {
+	~first: %ForkOwner = zeroinitializer
+	~second: %ForkOwner = zeroinitializer
+	~initial: %Tip
+	&try @tip.initial(%id[0], ~initial)
+	&try @fork.open(~first, %parent, true, %id[0], ~initial)
+	~tmp: [800 x i8]
+	~read: %HeadsSpace
+	~read/best = @slice.from(&addr(~tmp[0]), 400)
+	~read/finalized = @slice.from(&addr(~tmp[400]), 400)
+	~pin: %Heads
+	~g: %Fixture
+	~a: %Fixture
+	~b: %Fixture
+	%ok = @fork.exercise(~first/store, %id[0], ~g, ~a, ~b, ~pin, ~read)
+	~expected: %Tip
+	&try @fork.close(~first, %ok, ~expected)
+	&try @fork.open(~second, %parent, false, %id[0], ~expected)
+	%genesis = ~g/block/target/hash
+	~out: %QueryPage
+	%status = @query.read(@config.tiny(), ~second/store, %genesis, ~pin, ~a/block/target/hash, 16, ~out)
+	~closed: %Tip
+	&try @fork.close(~second, &(icmp eq i8 %status, &QueryStatus::Ready), ~closed)
+	&try @str.equal(@tip.bytes(~expected), @tip.bytes(~closed))
 	~tmp = zeroinitializer
 	&try !~out/more
 	&try icmp eq i64 ~out/count, 2
@@ -113,5 +161,7 @@ define i1 @rx_query(ptr(&const i8) %file, i64 %length) {
 	&try @str.equal(@slice.from<&const i8>(&addr(~out/best/hash[0]), 32), ~b/block/target/hash)
 	&try @str.equal(@slice.from<&const i8>(&addr(~out/finalized/root[0]), 32), ~g/block/target/root)
 	&try @str.equal(@slice.from<&const i8>(&addr(~out/blocks[0]/root[0]), 32), ~a/block/target/root)
-	&ret @str.equal(@slice.from<&const i8>(&addr(~out/blocks[1]/hash[0]), 32), %genesis)
+	&try @str.equal(@slice.from<&const i8>(&addr(~out/blocks[1]/hash[0]), 32), %genesis)
+	%head[0] = ~closed
+	&ret true
 }

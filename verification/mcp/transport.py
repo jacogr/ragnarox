@@ -1,7 +1,7 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Run native transport checks on a structural SQLite fork outside routine CI."""
+"""Run transport checks on a structural native fork outside routine CI."""
 
 import argparse
 import asyncio
@@ -18,6 +18,7 @@ import time
 
 from client import connect, query
 from observe import stalled
+from query import check_stopped, identity, tip
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -128,12 +129,27 @@ async def moved(binary, directory, original):
             assert changed["changes"] == [{"key": "00" * 31, "before": b"right".hex(), "after": ""}]
 
 
-def handshake_deadline(binary, directory, database):
+@contextmanager
+def listener(args, directory, control):
+    """Supply external pins before the first tick and always reap the owned fixture."""
+    with subprocess.Popen(args, cwd=directory, env={"PATH": ""}, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write(control)
+            proc.stdin.flush()
+            yield proc
+        finally:
+            # Never signal a completed process or another listener sharing the path.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
+
+def handshake_deadline(binary, directory, database, control):
     """Drive exact accept-relative times with three independent sessions."""
     path = directory / "mcp.sock"
     args = [binary, "deadline", directory, database]
-    with subprocess.Popen(args, cwd=directory, env={"PATH": ""}, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as proc:
+    with listener(args, directory, control) as proc:
         def tick():
             """Run all queued traffic before inspecting any response."""
             proc.stdin.write(b"t")
@@ -141,43 +157,36 @@ def handshake_deadline(binary, directory, database):
             assert select.select([proc.stdout], [], [], 3)[0]
             assert proc.stdout.read(1) == b"t"
 
-        # Ensure failed checks cannot strand the fixture waiting for a tick.
-        try:
-            limit = time.monotonic() + 3
-            # The fixture binds before blocking on the first clock signal.
-            while not path.exists():
-                assert proc.poll() is None and time.monotonic() < limit
-                time.sleep(0.01)
-            init = frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},
-                         clientInfo={"name": "deadline", "version": "1"})
-            with peer(path) as early, peer(path) as halfway, peer(path) as ready:
-                early.sendall(frame("ping", 1))
-                halfway.sendall(init)
-                ready.sendall(init + frame("notifications/initialized"))
-                with early.makefile("rb") as a, halfway.makefile("rb") as b, ready.makefile("rb") as c:
-                    tick()
-                    # All three are accepted and can receive their first response at 0 ms.
-                    for stream in (a, b, c):
-                        assert "result" in json.loads(stream.readline())
-                    # Activity at 29999 ms must not renew an incomplete handshake.
-                    for sock in (early, halfway, ready):
-                        sock.sendall(frame("ping", 2))
-                    tick()
-                    # The deadline has not yet been reached for any session.
-                    for stream in (a, b, c):
-                        assert json.loads(stream.readline())["id"] == 2
-                    ready.sendall(frame("ping", 3))
-                    tick()
-                    assert json.loads(c.readline())["id"] == 3
-                    assert a.readline() == b"" and b.readline() == b""
-            proc.stdin.write(b"q")
-            proc.stdin.flush()
-            assert proc.wait(timeout=3) == 0
-        # Always release a blocked clock driver after a failed assertion.
-        finally:
-            # Leave normal shutdown status available to the caller.
-            if proc.poll() is None:
-                proc.terminate()
+        limit = time.monotonic() + 3
+        # The fixture binds before blocking on the first clock signal.
+        while not path.exists():
+            assert proc.poll() is None and time.monotonic() < limit
+            time.sleep(0.01)
+        init = frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},
+                     clientInfo={"name": "deadline", "version": "1"})
+        with peer(path) as early, peer(path) as halfway, peer(path) as ready:
+            early.sendall(frame("ping", 1))
+            halfway.sendall(init)
+            ready.sendall(init + frame("notifications/initialized"))
+            with early.makefile("rb") as a, halfway.makefile("rb") as b, ready.makefile("rb") as c:
+                tick()
+                # All three are accepted and can receive their first response at 0 ms.
+                for stream in (a, b, c):
+                    assert "result" in json.loads(stream.readline())
+                # Activity at 29999 ms must not renew an incomplete handshake.
+                for sock in (early, halfway, ready):
+                    sock.sendall(frame("ping", 2))
+                tick()
+                # The deadline has not yet been reached for any session.
+                for stream in (a, b, c):
+                    assert json.loads(stream.readline())["id"] == 2
+                ready.sendall(frame("ping", 3))
+                tick()
+                assert json.loads(c.readline())["id"] == 3
+                assert a.readline() == b"" and b.readline() == b""
+        proc.stdin.write(b"q")
+        proc.stdin.flush()
+        assert proc.wait(timeout=3) == 0
 
 
 def verify(source):
@@ -186,71 +195,73 @@ def verify(source):
         directory = Path(tmp)
         binary = Path(shutil.copy2(source, directory / "fixture"))
         path = directory / "mcp.sock"
-        database = directory / "test.sqlite"
-        env = {"PATH": ""}
+        database = directory / "owner"
+        database.mkdir(mode=0o700)
+        store_id = identity()
+        args = [binary, "init", directory, database]
+        # The child supplies the full-mode zero byte. Keep all other identity fields external.
+        init = subprocess.run(args, cwd=tmp, env={"PATH": ""}, timeout=5, input=store_id[:96],
+                              stdout=subprocess.PIPE, check=True)
+        head = check_stopped(database, store_id)
+        assert init.stdout == head
+        control = store_id[:96] + head
+        args[1] = "run"
+        # A stale external head must fail before a listener can start.
+        stale = store_id[:96] + tip(store_id, 0, 0, bytes(32), b"")
+        assert subprocess.run(args, cwd=tmp, env={"PATH": ""}, timeout=5, input=stale).returncode == 1
+        assert not path.exists()
         # Preserve unrelated files at the socket path during failed startup.
         path.write_text("keep")
-        args = [binary, "init", directory, database]
-        assert subprocess.run(args, cwd=tmp, env=env, timeout=5).returncode == 1
+        assert subprocess.run(args, cwd=tmp, env={"PATH": ""}, timeout=5, input=control).returncode == 1
         assert path.read_text() == "keep"
         path.unlink()
-        args[1] = "run"
         # Verify stale socket recovery after an abrupt stop.
         for restart in (False, True):
-            with subprocess.Popen(args, cwd=tmp, env=env) as proc:
-                # Exercise each listener only after a successful connection.
-                try:
-                    deadline = time.monotonic() + 3
-                    # A stale entry can exist before the new listener is live.
-                    while True:
-                        assert proc.poll() is None and time.monotonic() < deadline
-                        # Probe readiness without consuming the test session.
-                        try:
-                            with peer(path):
-                                break
-                        # Retry while the old socket is removed and the new one bound.
-                        except (FileNotFoundError, ConnectionRefusedError):
-                            time.sleep(0.01)
-                    heads = exercise(binary, directory)
-                    # Normal completion removes only the owned socket.
-                    if restart:
-                        assert heads == original
-                        assert proc.wait(timeout=12) == 0
-                        assert not path.exists()
-                    # Terminate the first run before service cleanup.
-                    else:
-                        original = heads
-                        proc.kill()
-                        proc.wait(timeout=3)
-                        assert path.exists()
-                # Clean up on both timeout and assertion failure.
-                finally:
-                    # Reap a failed test process without leaving the listener live.
-                    if proc.poll() is None:
-                        proc.terminate()
-        handshake_deadline(binary, directory, database)
-        args[1] = "move"
-        with subprocess.Popen(args, cwd=tmp, env=env) as proc:
-            # Observe the branch switch through the reopened service.
-            try:
-                # The fresh process must expose the same pathname on reopen.
+            with listener(args, directory, control) as proc:
                 deadline = time.monotonic() + 3
-                # Wait for the move fixture to bind after clean shutdown.
-                while not path.exists():
+                # A stale entry can exist before the new listener is live.
+                while True:
                     assert proc.poll() is None and time.monotonic() < deadline
-                    time.sleep(0.01)
-                asyncio.run(asyncio.wait_for(moved(binary, directory, original), 6))
-                assert proc.wait(timeout=12) == 0
-            # Release the fixture even if the SDK times out.
-            finally:
-                # Do not let a failed assertion strand a test process.
-                if proc.poll() is None:
-                    proc.terminate()
+                    # Probe readiness without consuming the test session.
+                    try:
+                        with peer(path):
+                            break
+                    # Retry while the old socket is removed and the new one bound.
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        time.sleep(0.01)
+                heads = exercise(binary, directory)
+                # Normal completion removes only the owned socket.
+                if restart:
+                    assert heads == original
+                    assert proc.wait(timeout=12) == 0
+                    assert not path.exists()
+                # Terminate the first run before service cleanup.
+                else:
+                    original = heads
+                    proc.kill()
+                    assert proc.wait(timeout=3) < 0
+                    assert path.exists()
+            assert check_stopped(database, store_id) == head
+        handshake_deadline(binary, directory, database, control)
+        args[1] = "move"
+        with listener(args, directory, control) as proc:
+            # The fresh process must expose the same pathname on reopen.
+            deadline = time.monotonic() + 3
+            # Wait for the move fixture to bind after clean shutdown.
+            while not path.exists():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            asyncio.run(asyncio.wait_for(moved(binary, directory, original), 6))
+            assert proc.wait(timeout=12) == 0
+            assert proc.stdout.read() == check_stopped(database, store_id, moved=True)
         print(source.name, "native SDK, fork, cancellation, unread replies and restart passed")
 
 
 # Compile fixtures independently so the client never needs a toolchain at runtime.
 if __name__ == "__main__":
+    # Assertions drive protocol messages as well as validating the replies.
+    if not __debug__:
+        raise RuntimeError("transport verification requires assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     verify(parser.parse_args().binary)
