@@ -1,0 +1,92 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Offline signed-history verification. An independent caller controls a
+; separately provisioned private witness directory outside the tested store.
+&include "owner_session.xlls"
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <rx-storage:fileio> { @file.sync }
+&import <rx-trie:node> { %Key }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:incremental> { %DeltaPath, @delta.view }
+&import <rx-storage:view> { %View, @view.range, @view.release }
+
+; Flush each newly populated directory through the supplied outer root.
+define i1 @tiny_sync(i32 %dir) {
+	&ret @file.sync(%dir)
+}
+
+; Publish the initial floor only in a freshly provisioned directory.
+define i1 @tiny_seed(i32 %dir, ptr(&const i8) %floor) {
+	&try @check.absent(%dir, &z"floor")
+	&try @check.absent(%dir, &z"pending")
+	&ret @check.install(%dir, &z"floor", &z"pending", &(@slice.from<&const i8>(%floor, 636)), true, 0)
+}
+
+; An outstanding packet or partial replacement never authorizes another.
+define i1 @tiny_floor(i32 %dir, ptr(&const i8) %expected) {
+	~raw: [636 x i8]
+	~current: %Loaded
+	&try @check.absent(%dir, &z"pending")
+	&try @pair.load(%dir, &z"floor", &(@slice.from<i8>(&addr(~raw[0]), 636)), ~current)
+	&try ~current/present
+	&ret @str.equal(~current/data, &(@slice.from<&const i8>(%expected, 636)))
+}
+
+; RXQ1 includes the complete prior receipt. Keep the packet frozen and
+; disjoint from scratch through the final acknowledgment.
+define i1 @tiny_intent(i32 %dir, ptr(&const i8) %src, i64 %n) {
+	&try icmp uge i64 %n, 1699
+	&try icmp ule i64 %n, 4195953
+	&try @str.equal(&(@slice.from<&const i8>(%src, 4)), &s"RXQ1")
+	&try icmp eq i64 &(@load.le64(&addr(%src[1276]))), 1
+	&try icmp eq i64 &(@load.le64(&addr(%src[1445]))), &(sub i64 %n, 1698)
+	&try @tiny_floor(%dir, &addr(%src[4]))
+	&ret @check.install(%dir, &z"floor", &z"pending", &(@slice.from<&const i8>(%src, %n)), true, 0)
+}
+
+; The caller must first observe one successful new commit for this intent.
+; One trusted caller binds expected to its frozen outstanding packet.
+; Exclude interleaving and substitution. This is no independent authority.
+define i1 @tiny_advance(i32 %dir, ptr(&const i8) %expected, ptr(&const i8) %actual) {
+	%receipt = @slice.from<&const i8>(%actual, 636)
+	&try @str.equal(%receipt, &(@slice.from<&const i8>(%expected, 636)))
+	&try @check.absent(%dir, &z"pending")
+	&ret @check.install(%dir, &z"floor", &z"pending", %receipt, true, 0)
+}
+
+; Keep the verified suffix reader under the gate until tiny_close.
+define ptr(%Run) @tiny_reader(ptr(%Suffix) %t, i32 %parent, i32 %owner, ptr(&const %SuffixReceipt) %r) {
+	~b: i64
+	~n: i64
+	; No reader is visible before successful dimension and gate checks.
+	&if !@suffix.dimensions(%t, %r, 636, ~b, ~n) { &ret null }
+	; Require fresh exclusive admission even after a successful writer finish.
+	&if !@rx_pair_lock(&addr(%t[0]/s/run), %parent) { &ret null }
+	; Failed suffix admission consumes its own candidate pin.
+	&if !@suffix.locked(%t[0], %r[0], %owner, ~b, ~n, true) {
+		@rx_pair_release(&addr(%t[0]/s/run))
+		&ret null
+	}
+	&ret &addr(%t[0]/s/run)
+}
+
+; Release the private pin first, then the original gate.
+define i1 @tiny_close(ptr(%Suffix) %t) {
+	&ret @rx_stream_close(&addr(%t[0]/s))
+}
+
+; Compare the native interval with independently chosen signed-map bounds.
+define i1 @tiny_range(ptr(&const %DeltaPath) %p, ptr(%Entry) %rows, i64 %n,
+		ptr(&const %Key) %low, ptr(&const %Key) %high, ptr(i64) %out) {
+	~view: %View
+	&try @delta.view(%p[0], &(@slice.from(%rows, %n)), ~view)
+	&defer @view.release(~view)
+	&try icmp eq i64 ~view/entries/len, %n
+	%span = &try(success) @view.range(~view, %low[0], %high[0])
+	%out[0] = %span/first
+	%out[1] = %span/past
+	&ret true
+}

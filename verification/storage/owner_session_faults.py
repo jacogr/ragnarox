@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -101,15 +102,40 @@ class Evidence:
         members = fixed(root)
         # Compare a pending file explicitly and exclude only its own inventory entry.
         if self.pending:
-            require((disk / "pending").read_bytes() == h.tips[self.count + 1][:self.pending], "pending")
             pending = members.pop("db/pending")
-            require(pending[3] == 1, "pending aliases")
+            require(stat.S_ISREG(pending[2]) and pending[3] == 1, "pending type or aliases")
+            require((disk / "pending").read_bytes() == h.tips[self.count + 1][:self.pending], "pending")
             # APFS counts the extra directory entry. Other filesystems can
             # leave the directory link count unchanged for a regular file.
             prior = stable["db"]
             require(members["db"][3] in (prior[3], prior[3] + 1), "pending link count")
             members["db"] = members["db"][:3] + (prior[3], members["db"][4])
         require(members == stable, ("owner, catalog or unexpected member", self))
+
+
+def symlink_control(folder):
+    """Refuse an external target even when it contains the exact expected tip."""
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        root = Path(tmp) / "store"
+        disk = root / "db"
+        disk.mkdir(parents=True)
+        h = history(root).old
+        end = int.from_bytes(h.tips[6][109:117], "little")
+        (disk / "log").write_bytes(h.log[:end])
+        (disk / "tip").write_bytes(h.tips[6])
+        stable = fixed(root)
+        target = Path(tmp) / "outside"
+        target.write_bytes(h.tips[7])
+        (disk / "pending").symlink_to(target)
+        # Reject the directory entry before reading through the symlink.
+        try:
+            Evidence(6, pending=213).check(root, h, stable)
+        # An unrelated refusal would leave the type check untested.
+        except ValueError as exc:
+            require(str(exc) == "pending type or aliases", "wrong symlink refusal")
+        # Following the target would accept its exact bytes.
+        else:
+            raise ValueError("accepted symlinked pending tip")
 
 
 def row_size(case, i):
@@ -425,6 +451,7 @@ def main():
     level = "-O" + args.level
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         folder = Path(tmp)
+        symlink_control(folder)
         clean = native(build(folder, level, Path(__file__).with_name("owner_session.xlls")))
         lib = instrument(folder, level)
         seeds = {stage: folder / stage for stage in ("cold", "lost", "warm")}
