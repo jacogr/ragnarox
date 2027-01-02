@@ -1077,3 +1077,70 @@ export XLLC="$PWD/build/xllc"
 python3 -B verification/storage/resume_faults.py --level 0
 python3 -B verification/storage/resume_faults.py --level 3
 ```
+
+### Isolated writer index at 4,096 positions
+
+The [native probe](../verification/storage/runs.xlls) and
+[driver](../verification/storage/runs.py) test a candidate index in
+memory. They do not change the writer or admit a larger durable log.
+The limit of 4,096 is a test point. The original writer stops at 1,024.
+
+Keep the chronological targets and location descriptors stationary.
+Each set bit of the published count represents one sorted interval
+of positions. Search newest to oldest by clearing one bit per interval
+and comparing all 32 key bytes when needed. A hit returns its original
+position. Search only existing positions when checking a parent or
+refusing a duplicate. Missing and malformed position results are distinct.
+
+Before installation, stage the singleton and merge it with every
+trailing run of equal width. The source on the left stays in the live
+index. Output goes into the plan and cannot overtake the staged right
+cursor. Discarding a plan leaves published bytes unchanged. The mock
+owner installs only the merged suffix before advancing its count.
+
+For width W of the installed suffix, preparation writes 2W − 1 positions
+and installation writes W. This includes in-place copies. Across 1,024
+appends the counters recorded 17,408 stores with a peak of 3,071 at one
+append. Across 4,096 appends they recorded 81,920 with a peak of 12,287.
+A power-of-two carry therefore still has linear worst-case movement.
+
+| Input order at 4,096 | Duplicate checks | Parent checks | Merge comparisons | Prefix probe comparisons |
+| --- | ---: | ---: | ---: | ---: |
+| Sorted | 137,216 | 151,579 | 24,576 | 288,819 |
+| Reverse | 159,744 | 133,210 | 24,576 | 270,439 |
+| Random digest | 140,368 | 136,305 | 43,925 | 273,545 |
+| Shuffled with 30 shared bytes | 140,385 | 136,518 | 43,964 | 273,757 |
+
+Every prefix from zero to 4,096 gets a miss and a parent query, including
+a second miss at zero. The native reverse reader used 12,589,056 comparisons
+on those probes. Looking up every retained key at the end used 45,070
+comparisons with runs and 8,390,656 with the reverse reader for each order.
+These are native comparison counts. Separately, the original writer's
+two comparisons per previous row would require 1,047,552 comparisons
+at 1,024 and a projected 16,773,120 at 4,096. This projection excludes
+root, wire and value checks.
+
+The native ABI reports 848 bytes for the stream handle, 64 per location
+and 97 per target. Include 8,192 bytes for live positions, 8,208 for the
+disjoint plan including its two descriptors and 32 for counters. The
+original 1,024-slot metadata occupies 165,712 bytes. Reserving both
+fixed run arrays raises it to 182,144 bytes. At 4,096 slots the projected
+linear metadata is 660,304 bytes and the run version uses 676,736 bytes.
+These are simultaneous buffer budgets including the ordinary stream
+handle. The mock uses only its arrays and host-owned count. Adding the
+existing 4 MiB transaction, 8 MiB path, 65,536 cells and 4,096 edits
+would give 23,974,784 bytes for those named buffers at 4,096. This
+excludes stack frames, host inputs, recovery keys, test oracles and
+process overhead. No RSS or timing measurement is implied.
+
+Both optimization levels check all key hits, frozen old bytes and
+borrowed addresses, unknown and forward parents, duplicates, abandoned
+plans, exact capacity and overflow. At boundary counts rebuild each
+interval independently by sorting chronological positions. Also replay
+all targets into fresh native buffers and compare the final permutation.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/runs.py --level 0
+python3 -B verification/storage/runs.py --level 3
+```
