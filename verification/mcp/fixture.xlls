@@ -1,27 +1,27 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
-; Disposable SQLite fork for testing the same protocol and transport modules
+; Disposable native fork for testing the same protocol and transport modules
 ; used by the node. No simulated consensus or network progress.
 &import <llvm:memory> { @llvm.memset.p0.i64 }
 &import <string.h> { @strlen }
-&import <unistd.h> { @read, @write }
+&import <unistd.h> { @read, @write, @close }
+&import <fcntl.h> { @open, &O_DIRECTORY, &O_NOFOLLOW, &O_CLOEXEC }
 &import <time.h> { %Timespec, @nanosleep }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-types:config> { @config.tiny }
-&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes }
 &import <rx-storage:heads> { %HeadsSpace, @storage.heads, @storage.select }
 &import <rx-storage:recovery> { %HistorySpace, @storage.history }
 &import <rx-mcp:service> { %Service, @mcp.start, @mcp.step, @mcp.stop }
 &import <rx-mcp:stdio> { @mcp.stdio }
-&import <rx-mcp-tests:query> { @rx_query }
+&import <rx-mcp-tests:query> { @rx_query, %ForkOwner, @fork.open, @fork.close }
 
 ; Open the fixture with the public read interfaces and run a finite schedule.
-define private i1 @fixture.run(%Bytes %dir, %Bytes %path, i1 %move, i1 %deadline) {
+define private i1 @fixture.run(%Bytes %dir, &const %Store ~db, i1 %move, i1 %deadline) {
 	%cfg = @config.tiny()
-	~db = &try(success) @sqlite.open(%path)
-	&defer @sqlite.close(~db)
 	~buf: [24576 x i8]
 	~read: %HeadsSpace
 	~read/best = @slice.from(&addr(~buf[0]), 4096)
@@ -81,6 +81,29 @@ define private i1 @fixture.run(%Bytes %dir, %Bytes %path, i1 %move, i1 %deadline
 	&ret true
 }
 
+; The parent sends the three full-mode identities in one small pipe frame.
+; A short transfer must fail before any store admission.
+define private i1 @fixture.command(i32 %parent, %Bytes %mode, %Bytes %dir, &ref %Tip ~out) {
+	~id: %StoreID = zeroinitializer
+	&try icmp eq i64 &(@read(0, &addr(~id/instance[0]), 32)), 32
+	&try icmp eq i64 &(@read(0, &addr(~id/genesis[0]), 32)), 32
+	&try icmp eq i64 &(@read(0, &addr(~id/profile[0]), 32)), 32
+	; Only initialization may create the private fork.
+	&if @str.equal(%mode, &s"init") { &ret @rx_query(%parent, &addr(~id), &addr(~out)) }
+	%move = @str.equal(%mode, &s"move")
+	%deadline = @str.equal(%mode, &s"deadline")
+	&try or i1 &(or i1 %move, %deadline), &(@str.equal(%mode, &s"run"))
+	~head: %Tip
+	&try icmp eq i64 &(@read(0, &addr(~head[0]), 213)), 213
+	~fork: %ForkOwner
+	&try @fork.open(~fork, %parent, false, ~id, ~head)
+	%ok = @fixture.run(%dir, ~fork/store, %move, %deadline)
+	&try @fork.close(~fork, %ok, ~out)
+	; A read-only service must leave the exact head unchanged.
+	&if !%move { &ret @str.equal(@tip.bytes(~out), @tip.bytes(~head)) }
+	&ret true
+}
+
 ; Match the node's mcp DATA_DIR entry point for independent SDK tests.
 define i32 @main(i32 %argc, ptr(ptr) %argv) {
 	; Refuse missing arguments before touching argv.
@@ -89,16 +112,22 @@ define i32 @main(i32 %argc, ptr(ptr) %argv) {
 	%dir = @slice.from<&const i8>(%argv[2], &(@strlen(%argv[2])))
 	; The SDK launches the same native binary in stdio mode.
 	&if @str.equal(%mode, &s"mcp") { &ret @mcp.stdio(%dir) }
-	; Fixture initialization and restart both take a test database path.
+	; Keep the listener pathname outside the exclusive journal directory.
 	&if icmp ne i32 %argc, 4 { &ret 1 }
-	%n = add i64 &(@strlen(%argv[3])), 1
-	; Only the first invocation creates the test fork.
-	&if @str.equal(%mode, &s"init") {
-		; Do not start a listener if the fork failed verification.
-		&if !@rx_query(%argv[3], %n) { &ret 1 }
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%fd = call i32 (ptr, i32, ...) @open(ptr %argv[3], i32 %flags)
+	; The parent creates the empty outer directory before starting the fixture.
+	&if icmp slt i32 %fd, 0 { &ret 1 }
+	~out: %Tip
+	%ok = @fixture.command(%fd, %mode, %dir, ~out)
+	; Even a successful listener cannot acknowledge a failed close.
+	&if icmp ne i32 &(@close(%fd)), 0 { &ret 1 }
+	; Never emit a receipt for a refused operation.
+	&if !%ok { &ret 1 }
+	; Return a new receipt only for the two commands that publish transactions.
+	&if or i1 &(@str.equal(%mode, &s"init")), &(@str.equal(%mode, &s"move")) {
+		; Require a complete receipt before reporting success.
+		&if icmp ne i64 &(@write(1, &addr(~out[0]), 213)), 213 { &ret 1 }
 	}
-	; Return failure for an unavailable database or unsafe listener.
-	&if @fixture.run(%dir, &(@slice.from<&const i8>(%argv[3], %n)), &(@str.equal(%mode, &s"move")),
-		&(@str.equal(%mode, &s"deadline"))) { &ret 0 }
-	&ret 1
+	&ret 0
 }

@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -105,24 +105,26 @@ build/mcp-env/bin/python verification/mcp/client.py build/ragnarox "$DATA_DIR" a
 
 ## Standalone transport fixture
 
-Run from the checkout root. The fixture uses a structural Tiny SQLite
+Run from the checkout root. The fixture uses a structural Tiny native
 fork and a finite polling loop. It tests the native modules in isolation
 from signed block production. The driver copies the binary to a clean
 directory, clears PATH and runs a second invocation in stdio mode. It
 checks local best-branch movement while a reader stalls. Finality in
-this structural fixture remains at genesis.
+this structural fixture remains at genesis. A fresh private owner directory
+holds only the native store. The driver supplies a random instance, the
+hash of the synthetic zero header and the Tiny profile digest. It rebuilds
+the expected journal and rows independently before trusting the closed
+receipt or reopening the fork. No signing authority is involved.
 
 ```sh
-make storage-sqlite
+make setup
 python3 -m venv build/mcp-env
 build/mcp-env/bin/python -m pip install -r verification/mcp/requirements.txt
-for level in 0 3; do
-  tools/native-xllc build verification/mcp/fixture.xlls \
-    -I rx-mcp-tests=verification/mcp -I rx-storage-tests=verification/storage \
-    -O"$level" --emit=obj -o build/mcp-fixture.o
-  clang build/mcp-fixture.o build/storage/sqlite3.o -o build/mcp-fixture
-  build/mcp-env/bin/python -B verification/mcp/transport.py build/mcp-fixture
-done
+tools/native-xllc build verification/mcp/fixture.xlls \
+  -I rx-mcp-tests=verification/mcp -I rx-storage-tests=verification/storage \
+  -O3 --emit=obj -o build/mcp-fixture.o
+clang build/mcp-fixture.o -o build/mcp-fixture
+build/mcp-env/bin/python -B verification/mcp/transport.py build/mcp-fixture
 ```
 
 ## Observe a running Tiny network
