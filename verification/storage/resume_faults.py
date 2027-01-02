@@ -30,13 +30,14 @@ class Boundary:
     calls: int
     published: bool
     pending: int = 0
-    partial: int = 0
+    partial: int | None = None
     acknowledged: bool = False
 
 
 CASES = (
     Boundary("clean", 0, 0, 9, True, acknowledged=True),
     Boundary("short-retry", 3, 2, 10, True, acknowledged=True),
+    Boundary("no-progress", 1, 6, 1, False, partial=0),
     Boundary("header-full", 1, 1, 2, False, partial=1),
     Boundary("payload-full", 3, 1, 4, False, partial=215),
     Boundary("log-sync", 4, 3, 4, False),
@@ -54,7 +55,7 @@ def verify_disk(h, index, boundary):
     disk = h.directory / "db"
     before = int.from_bytes(h.tips[index][109:117], "little")
     after = int.from_bytes(h.tips[index + 1][109:117], "little")
-    end = before + boundary.partial if boundary.partial else after
+    end = before + boundary.partial if boundary.partial is not None else after
     selected = index + int(boundary.published)
     require((disk / "log").read_bytes() == h.log[:end], ("extent", index, boundary.name))
     require((disk / "tip").read_bytes() == h.tips[selected], ("tip", index, boundary.name))
@@ -75,11 +76,11 @@ def reopen(library, folder, index, name):
     with unchanged(case.old.directory):
         verify_disk(case.old, index, boundary)
         recover(lib, case, count)
-        # A visible successor may have lost its acknowledgment. Never append it twice.
-        if boundary.published:
-            reject(lib, case, index)
+        # With no tail, only the exact visible tip may admit a fresh writer.
+        if boundary.published or boundary.partial == 0:
+            reject(lib, case, index if boundary.published else index + 1)
             stream = Resumed(lib, case, count)
-            require(stream.opened, "published reopen")
+            require(stream.opened, "exact reopen")
             # Verify every visible map through indexed admission too.
             try:
                 case.paths(lib, case.old, stream.reader(), reversed(range(count)))

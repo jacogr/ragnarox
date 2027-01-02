@@ -1053,6 +1053,7 @@ to detect a missed injection. Every case gets a new private store.
 | Result | Visible tip | Remaining evidence |
 | --- | --- | --- |
 | Clean put or successful short-write retry | New, acknowledged | Exact new log |
+| ENOSPC before any write | Old | Unchanged log, fresh writer can reopen |
 | ENOSPC after one header byte or one payload byte after the tag | Old | 1 or 215 extra bytes |
 | Log fsync EIO | Old | Complete unpublished row |
 | ENOSPC after the second temporary tip byte | Old | Complete row and two staged bytes |
@@ -1060,7 +1061,9 @@ to detect a missed injection. Every case gets a new private store.
 | Successful rename reported as failed, directory fsync EIO or lost final receipt | New, unacknowledged | Exact new log |
 
 Every failed call must return no receipt, fence the existing adapter and
-refuse further writes. Check every byte of the log, tip and any staging
+refuse further writes. The zero-progress case leaves the old tip and
+extent intact, so only the session fence blocks a valid retry.
+Check every byte of the log, tip and any staging
 file. Reopen all visible versions and compare their ordered maps, ranges,
 wires and Gray Paper roots. A visible new tip requires fresh evidence for
 that exact generation. A surplus tail blocks writer admission while the
