@@ -1,0 +1,47 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Reuse the host's syscall shims only in the verification image.
+&import <rx-probe:faults> { @rx_arm, @fault.sync, @fault.write, @fault.rename }
+&import <lib:slice> { @slice.from }
+&import <rx-node:ordinary> { @ordinary.owner, @ordinary.nonroot }
+&import <rx-node:genesis> { %Start }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.finish }
+&import <rx-storage:resident> { %ResidentSpace }
+&import <rx-storage:journal> { %JournalRow }
+
+; The observer receives only a checked read-only view after recovery.
+define private i1 @probe.ready(ptr %ctx, &const %Store ~s, &const %Start ~start) {
+	~seen: ptr(i64) = getelementptr i64, ptr %ctx, i64 0
+	~seen[0] = add i64 ~seen[0], 1
+	&try !@store.begin(~s, true)
+	&try @store.begin(~s, false)
+	; A negative control returns with a live read to exercise terminal cleanup.
+	&if icmp ne i64 ~seen[1], 0 { &ret false }
+	&try !@store.write(~s, &s"RXN1", zeroinitializer, true)
+	&try !@store.finish(~s, true)
+	&ret true
+}
+
+; Test aliases without ever attempting a lock or creation at the system root.
+define i1 @rx_nonroot(i32 %fd) {
+	&ret @ordinary.nonroot(%fd)
+}
+
+; Match the host allocations to the actual physical row size.
+define i64 @rx_plain_row() {
+	&ret &sizeof(%JournalRow)
+}
+
+; Borrow only independent, bounded arrays owned by the controller.
+define i1 @rx_plain(i32 %parent, ptr(&const i8) %config, i64 %n, i1 %create,
+		ptr(&const i8) %instance, i64 %length, ptr(i8) %log, i64 %capacity,
+		ptr(%JournalRow) %rows, i64 %count, ptr(i8) %stage, i64 %size, ptr(i64) %seen) {
+	~space: %ResidentSpace
+	~space/log = @slice.from(%log, %capacity)
+	~space/rows = @slice.from(%rows, %count)
+	~space/staging = @slice.from(%stage, %size)
+	%cfg = @slice.from<&const i8>(%config, %n)
+	%label = @slice.from<&const i8>(%instance, %length)
+	&ret @ordinary.owner(%parent, %cfg, %create, %label, ~space, @probe.ready, %seen)
+}
