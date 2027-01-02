@@ -1,0 +1,54 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Only the disposable expanded image redirects system calls.
+&include "owner_checkpoint.xlls"
+&import <unistd.h> { @close, @fsync }
+&import <errno.h> { @errno_location, &EIO }
+
+@fault.remaining = private global i32 0
+
+; One operation family is redirected in each image.
+define void @rx_break(i32 %at) {
+	store i32 %at, ptr @fault.remaining
+	&ret
+}
+
+; Count down from a large sentinel to enumerate all checked calls.
+define i32 @rx_remaining() {
+	%n = load i32, ptr @fault.remaining
+	&ret %n
+}
+
+; Zero after a hit allows cleanup to finish normally.
+define private i1 @fault.hit() {
+	%n = load i32, ptr @fault.remaining
+	; Fixture setup and all subsequent cleanup remain unmodified.
+	&if icmp eq i32 %n, 0 { &ret false }
+	%left = sub i32 %n, 1
+	store i32 %left, ptr @fault.remaining
+	&ret icmp eq i32 %left, 0
+}
+
+; Close the real descriptor before simulating a lost result.
+define i32 @fault.close(i32 %fd) {
+	%rc = @close(%fd)
+	; Never hide an underlying failure.
+	&if @fault.hit() {
+		%slot = @errno_location()
+		%slot[0] = &EIO
+		&ret -1
+	}
+	&ret %rc
+}
+
+; Fail a real file or directory barrier before the next publication.
+define i32 @fault.fsync(i32 %fd) {
+	; Retrying must repeat this exact barrier.
+	&if @fault.hit() {
+		%slot = @errno_location()
+		%slot[0] = &EIO
+		&ret -1
+	}
+	&ret @fsync(%fd)
+}
