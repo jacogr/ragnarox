@@ -427,12 +427,17 @@ slot range or authorize any new headers.
 
 ## Restoring retained rounds
 
-The standalone `@retained.restore` helper visits at most one SQLite
-ballot manifest per call. The live driver does not schedule it yet.
+The standalone `@retained.restore` helper visits at most one ballot
+manifest per call through the ordered lookup on `%Store`.
+The live driver does not schedule it yet.
 Use a single serialized writer after replay, signer drain and release.
 Supply fresh, disjoint decision inputs and scratch as described in
 [applying evidence](../finality/APPLY.md). Initialize a zero
 `%RoundCursor` for one store and keep it private to the pass.
+
+Both passes use `@manifest.next` to open a read transaction, seek one
+key and close the transaction before any decision. A failed seek aborts
+the read. A failed finish invalidates both hits and empty results.
 
 The bounds use the exact active set prefix and unsigned byte order.
 Round IDs are little-endian, so round 256 precedes round 1. Each seek
@@ -467,8 +472,8 @@ from the following signing reservation. Times exclude initial reopen.
 
 For one serialized writer with append-only ballot keys, `@forward.visit`
 can cover the manifests present at the start of a pass while later votes
-arrive. The live driver does not call it. Keep the stable revision API
-above for callers that require a single catalog revision.
+arrive. The live voter uses it in `@vote.recheck`. Keep the stable
+revision API above for callers that require a single catalog revision.
 
 Start after replay and signer drain with a zero `%ForwardPass` private
 to that store. The first successful call fixes the authority set and
