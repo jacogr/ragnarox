@@ -472,7 +472,7 @@ def reconcile(nodes, rows, lifetimes=None):
                 owners=stats, resources=usage.report(stats), elapsed=finished - start, longestRoundSeconds=longest)
 
 
-def audit(base, log, rotating=False):
+def stopped_nodes(base, rotating=False):
     """Only the stopped phase imports the storage and vote verifiers."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage"))
     from restart import agreement, compare, inspect, read_stopped
@@ -503,7 +503,12 @@ def audit(base, log, rotating=False):
             del prior
         nodes.append(node)
         del rows
-    evidence = agreement(nodes)
+    return nodes, agreement(nodes), all(closed)
+
+
+def audit(base, log, rotating=False):
+    """Report legacy synchronized or independent polls against stopped archives."""
+    nodes, evidence, compared = stopped_nodes(base, rotating)
     # Only replay observations once the stopped chain is agreed.
     with log.open() as stream:
         report = reconcile(nodes, map(json.loads, stream), resource_lifetimes(base))
@@ -511,7 +516,7 @@ def audit(base, log, rotating=False):
     for i, stat in enumerate(report["owners"]):
         stat["archiveBytes"] = (base / str(i) / "node.sqlite").stat().st_size
     report["stopped"] = evidence
-    report["comparedRestartSnapshots"] = all(closed)
+    report["comparedRestartSnapshots"] = compared
     return report
 
 
