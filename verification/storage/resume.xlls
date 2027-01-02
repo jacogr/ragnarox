@@ -11,18 +11,23 @@
 &import <rx-storage:tip> { %StoreID, %Tip, @tip.end, @tip.generation, @tip.bytes }
 &import <rx-storage:bounded> { %Location, @bounded.open }
 &import <rx-storage:fileio> { @file.read }
-&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.get }
+&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.get, @delta.start }
 &import <rx-storage:arena> { %Cell }
 &import <rx-storage:changes> { %Change }
 
 ; Generic replay admits replacements and multiple operations. Require one
 ; immutable insert per header, then independently reconstruct each lineage.
 define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows,
-		&const %Tip ~expected, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits) {
+		&const %Tip ~expected, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits,
+		i1 %reuse, ptr(i64) %work) {
 	&try @str.equal(&(@tip.bytes(~s/pin/head)), &(@tip.bytes(~expected)))
 	&try icmp eq i64 ~s/pin/count, &(@tip.generation(~expected))
 	%fd = ~s/run/files/log
 	&try icmp eq i64 &(@lseek(%fd, 0, 2)), &(@tip.end(~expected))
+	~state: %DeltaPath = zeroinitializer
+	~at: i64 = 0
+	~reads: i64 = 0
+	~bytes: i64 = 0
 	~end: i64 = 0
 	~i: i64 = 0
 	; Advancing by exact header, framing and value lengths excludes batching.
@@ -38,16 +43,35 @@ define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows
 		&try @restart.equal(~loc/digest, %rows[~i]/digest)
 		&try @str.equal(~loc/key, &(@slice.from<&const i8>(&addr(%rows[~i]/target/hash[0]), 32)))
 		~end = add i64 ~loc/offset, ~loc/size
-		~state: %DeltaPath
-		~at: i64
-		&try @restart.parents(~s/run/store, %rows, ~i, %path, %cells, %edits, ~state, ~at)
+		; Retain only the last verified path within this locked traversal.
+		%checkpoint = icmp eq i8 %rows[~i]/target/depth, 0
+		&if and i1 %reuse, %checkpoint {
+			&try @delta.start(%cells, ~state)
+			~at = 0
+		; On a switch or in exhaustive mode, reconstruct from the signed ancestry.
+		} &else {
+			%live = icmp ne i64 ~state/wire/len, 0
+			%same = @restart.equal(~state/target/hash, %rows[~i]/parent)
+			; The next delta still verifies its depth, signed parent and prior root.
+			%continue = and i1 %reuse, &(and i1 %live, %same)
+			&if !%continue {
+				&try @restart.parents(~s/run/store, %rows, ~i, %path, %cells, %edits, ~state, ~at, ~reads)
+				~bytes = add i64 ~bytes, ~at
+			}
+		}
 		%dst = &try(success) @slice.sub(%path, ~at, ~loc/size)
 		&try @delta.get(~s/run/store, ~state, %rows[~i]/target, %dst, %edits)
+		~at = add i64 ~at, ~loc/size
+		~reads = add i64 ~reads, 1
+		~bytes = add i64 ~bytes, ~loc/size
 		&try @stream.link(~s, ~i, %rows[~i], ~state/wire)
 		~s/targets[~i] = %rows[~i]/target
 		~i = add i64 ~i, 1
 	}
-	&ret icmp eq i64 ~end, &(@tip.end(~expected))
+	&try icmp eq i64 ~end, &(@tip.end(~expected))
+	%work[0] = ~reads
+	%work[1] = ~bytes
+	&ret true
 }
 
 ; Only locations, targets and the packed key array survive admission.
@@ -56,7 +80,7 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit,
 		ptr(&const %Tip) %expected, ptr(&const %AcceptedRow) %rows, i64 %count,
 		ptr(i8) %keys, ptr(i8) %scratch, i64 %capacity, ptr(i8) %path, i64 %length,
-		ptr(%Cell) %cells, i64 %n, ptr(%Change) %edits, i64 %max) {
+		ptr(%Cell) %cells, i64 %n, ptr(%Change) %edits, i64 %max, i1 %reuse, ptr(i64) %work) {
 	&try icmp eq i64 &sizeof(%AcceptedRow), 169
 	&try !%s[0]/pin/live
 	&try !%id[0]/light
@@ -83,7 +107,7 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 	%s[0]/targets = %targets
 	; After replay both descriptors must expire on any disagreement.
 	&if !@resume.verify(%s[0], %rows, %expected[0], &(@slice.from<i8>(%path, %length)),
-			&(@slice.from(%cells, %n)), &(@slice.from(%edits, %max))) {
+			&(@slice.from(%cells, %n)), &(@slice.from(%edits, %max)), %reuse, %work) {
 		@rx_stream_close(%s)
 		&ret false
 	}
