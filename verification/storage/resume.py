@@ -13,19 +13,16 @@ import tempfile
 
 from generation_copy import unchanged
 from order_checks import costs, invalid_journals, permutation
-from incremental import BUILD, bind_path, digest, require
-from matched import bind_library
-from payload import verify
-from prefix import bind_prefix, flip, le, tip
+from incremental import BUILD, digest, require
+from prefix import build as build_prefix, flip, le, tip
 from prefix_pair import directory
 from stream_writer import Stream, fresh, history, native, preflight, session
 
 
 def build(out, level, source, large=False):
     """Compile the selected profile without changing ordinary project flags."""
-    flags = ["-Dstorage_runs"] if large else []
-    lib = verify.build_library(out, source, flags, level=level, libraries=(BUILD / "storage/sqlite3.o",))
-    return bind_prefix(bind_path(bind_library(lib)))
+    flags = ("-Dstorage_runs",) if large else ()
+    return build_prefix(out, level, source, flags=flags)
 
 
 def bind(lib, reuse=True, indexed=True):

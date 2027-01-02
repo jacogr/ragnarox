@@ -14,13 +14,13 @@ from pathlib import Path
 import tempfile
 
 from growth import capture, combine, receipt
-from incremental import BUILD, FULL, PROFILE, PathBuffer, bridge, digest, opened, plan, require
+from incremental import BUILD, FULL, PROFILE, PathBuffer, digest, native_bridge, opened, plan, require
 from incremental_faults import check, fixture
 
 
-def build(out, level, source=Path(__file__).with_suffix(".xlls")):
+def build(out, level, source=Path(__file__).with_suffix(".xlls"), *, flags=()):
     """Compile the real RXD1 writer, catalog reader and selected path verifier together."""
-    return bind_prefix(bridge(out, level, source))
+    return bind_prefix(native_bridge(out, level, source, flags=flags))
 
 
 def bind_prefix(lib):

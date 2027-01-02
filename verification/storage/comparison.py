@@ -19,9 +19,9 @@ import tempfile
 from time import perf_counter_ns, process_time_ns
 
 from checkpoint import written
-from incremental import BUILD, PathBuffer, Version, digest, opened, require
+from incremental import BUILD, PathBuffer, Version, bridge, digest, opened, require
 from owner_tiny import MANIFEST, Tiny, bind, check_path, directory, manifest, provision_floor
-from resume import build
+from prefix import bind_prefix
 
 ARMS = ("sqlite", "resident", "session")
 PHASES = ("ingest", "ordinary", "full", "verify")
@@ -431,7 +431,8 @@ def run(args):
     families = sorted(manifest(args.source))
     orders = list(permutations(ARMS)) if args.measure else [ARMS]
     source = Path(__file__).with_suffix(".xlls")
-    lib = native(build(args.output, "-O"+args.level, source))
+    # The comparison still needs both transactional adapters in one image.
+    lib = native(bind_prefix(bridge(args.output, "-O"+args.level, source)))
     binary = Path(lib._name)
     plan = dict(platform=platform.platform(), python=sys.version, level=args.level, measure=args.measure,
                 binary=sha256(binary.read_bytes()).hexdigest(), manifest=MANIFEST, families=families,
