@@ -18,12 +18,15 @@
 &import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.put }
 &import <rx-storage:changes> { %Change }
 
+; Preserve the original handle in an ordinary build.
 &cfg(define != "storage_runs") {
 	%Stream = &struct { run: %Run, pin: %Bounded, id: %StoreID, targets: ptr(%DeltaTarget) }
 }
 ; The normal writer retains its original capacity and layout.
 define i64 @rx_stream_limit() {
+	; The private profile tests four times the original positions.
 	&cfg(define = "storage_runs") { &ret 4096 }
+	; The default writer retains its previous limit.
 	&cfg(define != "storage_runs") { &ret 1024 }
 }
 
@@ -55,6 +58,7 @@ define i1 @rx_stream_open(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id
 	}
 	%s[0]/id = %id[0]
 	%s[0]/targets = %targets
+	; Attach a fresh empty run index under the gate.
 	&cfg(define = "storage_runs") { @live.bind(%s[0]) }
 	&ret true
 }
@@ -65,6 +69,7 @@ define ptr(%Run) @rx_stream_reader(ptr(%Stream) %s) {
 	&if !%s[0]/pin/live { &ret null }
 	; Require fresh verified reopen after any uncertainty.
 	&if %s[0]/pin/fenced { &ret null }
+	; Check the exact owner before lending an indexed reader.
 	&cfg(define = "storage_runs") {
 		; An alias of the handle cannot lend the original owner's adapter.
 		&if !@live.valid(%s[0]) { &ret null }
@@ -114,6 +119,7 @@ define i1 @ordered.link(&const %Stream ~s, i64 %i, i64 %parent, &const %Accepted
 	&ret @str.equal(%root, &(@slice.from<&const i8>(&addr(%wire/data[32]), 32)))
 }
 
+; Build the run plan only for the large writer.
 &cfg(define = "storage_runs") {
 ; Plans never cross an API boundary. Check the exact owner and prefix again
 ; after staging and before the append rechecks the physical tip and extent.
@@ -135,6 +141,8 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	&try %s[0]/pin/live
 	&try !%s[0]/pin/active
 	&try !%s[0]/pin/fenced
+	; Reject a copied owner before using any candidate or path scratch.
+	&cfg(define = "storage_runs") { &try @live.valid(%s[0]) }
 	%index = %s[0]/pin/count
 	&try icmp ult i64 %index, %s[0]/pin/index/len
 	&try icmp eq i64 %index, &(@tip.generation(%s[0]/pin/head))
@@ -159,9 +167,11 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	~store = @journal.session.adapter(~sink)
 	~trial: %DeltaPath = %path[0]
 	&try @delta.put(~store, ~trial, %row[0]/target, %candidate, &(@slice.from(%edits, %max)))
+	; Keep the chronological scan as the default oracle.
 	&cfg(define != "storage_runs") {
 		&try @stream.link(%s[0], %index, %row[0], ~trial/wire)
 	}
+	; Validate the indexed plan before fencing and writing.
 	&cfg(define = "storage_runs") {
 		&try @live.prepare(%s[0], %index, %row[0], ~trial/wire)
 	}
@@ -171,6 +181,7 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	&try @restart.append(%s[0]/run/files, %s[0]/pin/head, ~sink/head, %payload, false, %stop)
 	; Model an uncertain result even when the new tip is already visible.
 	&if icmp eq i32 %stop, -1 { &ret false }
+	; Cut after durable append and before changing any live slot.
 	&cfg(define = "storage_runs") { @pair.cut(%stop, 10) }
 	%s[0]/targets[%index] = %row[0]/target
 	~location: %Location
@@ -179,6 +190,7 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	~location/offset = %offset
 	~location/size = %n
 	%s[0]/pin/index/data[%index] = ~location
+	; Install positions while the old adapter is still fenced.
 	&cfg(define = "storage_runs") {
 		@runs.install(%s[0]/runs, %s[0]/plan, %index, %s[0]/cost, %stop)
 		; An interrupted permutation must never be readable, even after tip publication.
@@ -188,6 +200,7 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	%s[0]/pin/count = add i64 %index, 1
 	%s[0]/pin/head = ~sink/head
 	%path[0] = ~trial
+	; Cut with the new head installed but no reader or receipt released.
 	&cfg(define = "storage_runs") { @pair.cut(%stop, 12) }
 	%s[0]/pin/fenced = false
 	@pair.cut(%stop, 9)
@@ -199,6 +212,7 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 define i1 @rx_stream_close(ptr(%Stream) %s) {
 	&try %s[0]/pin/live
 	&try !%s[0]/pin/active
+	; Refuse close through a copied indexed handle.
 	&cfg(define = "storage_runs") {
 		; Before binding, a failed admission still owns the original bounded adapter.
 		%ctx = %s[0]/run/store/ctx

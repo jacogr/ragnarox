@@ -129,8 +129,15 @@ def controls(lib, case):
             stream.handle = c.create_string_buffer(bytes(original))
             require(not lib.rx_stream_reader(stream.handle) and not lib.rx_stream_close(stream.handle),
                     "copied handle borrowed or released the original owner")
+            key = case.old.entries[0][:32]
+            buf = c.create_string_buffer(case.capacity)
+            out = (c.c_uint64 * 4)()
+            require(not lib.rx_live_query(stream.handle, key, buf, len(buf), out)
+                    and not any(out) and not any(bytes(buf)), "copied query")
             stream.put(4094, refuse=True)
             stream.handle = original
+            require(lib.rx_live_query(original, key, buf, len(buf), out) and out[0] and out[2]
+                    and buf[:out[1]] == case.records[0], "original query after copy")
             stream.path.reset()
         # Verify the original chronological slots before and after each installation.
         for i in (4094, 4095):
