@@ -1,0 +1,137 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Inspect an immutable Tiny genesis image. No filesystem, signer or driver.
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
+&import <lib:str> { @str.equal }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-types:config> { @config.tiny }
+&import <rx-node:archive> { @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.write, @store.finish }
+&import <rx-storage:purpose> { @purpose.matches }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes, @tip.end }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession, %Publisher, @journal.session.open }
+
+%Inspection = &struct { base: %Store, denied: i64, writes: i64, reads: i64, finishes: i64 }
+
+; Only read transactions can reach the journal.
+define private i1 @inspect.begin(ptr %ctx, i1 %write) {
+	~p: ptr(%Inspection) = getelementptr %Inspection, ptr %ctx, i64 0
+	; Count requests independently of direct write calls.
+	&if %write {
+		~p[0]/denied = add i64 ~p[0]/denied, 1
+		&ret false
+	}
+	&try @store.begin(~p[0]/base, false)
+	~p[0]/reads = add i64 ~p[0]/reads, 1
+	&ret true
+}
+
+; Delegate copying and absence handling to the real adapter.
+define private i1 @inspect.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%Inspection) = getelementptr %Inspection, ptr %ctx, i64 0
+	%fn = ~p[0]/base/read
+	&ret %fn(~p[0]/base/ctx, %key, %dst, ~out)
+}
+
+; Even a direct write during a read transaction must be unavailable.
+define private i1 @inspect.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	~p: ptr(%Inspection) = getelementptr %Inspection, ptr %ctx, i64 0
+	~p[0]/writes = add i64 ~p[0]/writes, 1
+	&ret false
+}
+
+; Include aborted reads when checking balanced transactions.
+define private i1 @inspect.end(ptr %ctx, i1 %commit) {
+	~p: ptr(%Inspection) = getelementptr %Inspection, ptr %ctx, i64 0
+	~p[0]/finishes = add i64 ~p[0]/finishes, 1
+	%fn = ~p[0]/base/end
+	&ret %fn(~p[0]/base/ctx, %commit)
+}
+
+; Any publication attempt fails the control, even if its caller ignores the failure.
+define private i1 @inspect.publish(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~called: ptr(i1) = getelementptr i1, ptr %ctx, i64 0
+	~called[0] = true
+	&ret false
+}
+
+; Accept raw mode only after checking the externally selected purpose and configuration.
+define private i1 @inspect.identity(&const %Start ~start, i8 %purpose, ptr(&const i8) %instance,
+		ptr(&const i8) %raw, &ref %StoreID ~id) {
+	%binding = @slice.from<&const i8>(&addr(~start/binding[0]), 32)
+	&try @purpose.matches(@config.tiny(), %purpose, %binding, @slice.from<&const i8>(%raw, 97))
+	&try @str.equal(@slice.from<&const i8>(%instance, 32), &(@slice.from<&const i8>(%raw, 32)))
+	&try @str.equal(~start/block/target/hash, &(@slice.from<&const i8>(&addr(%raw[32]), 32)))
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/instance[0]), ptr %instance, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/genesis[0]), ptr &addr(%raw[32]), i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/profile[0]), ptr &addr(%raw[64]), i64 32, i1 false)
+	~id/light = false
+	&ret true
+}
+
+; Report the first failing layer. The controller supplies independent identity and head pins.
+define i64 @rx_inspect(ptr(&const i8) %config, i64 %length, i8 %purpose, ptr(&const i8) %instance,
+		ptr(&const %Tip) %head, ptr(&const i8) %tip, ptr(&const i8) %data, i64 %n,
+		ptr(&const i8) %canonical, i64 %size) {
+	~slots: %GenesisRows
+	; No caller-selected archive can supply its own configuration.
+	&if %decoded = @node.config(@slice.from<&const i8>(%config, %length), ~slots) {
+		~start = %decoded
+		~id: %StoreID
+		; Decode the identity from the candidate header before checking its chain.
+		&if !@inspect.identity(~start, %purpose, %instance, &addr(%tip[4]), ~id) { &ret 1 }
+		%current = @slice.from<&const i8>(%tip, 213)
+		; A trusted ancestor does not authorize even a valid later generation.
+		&if !@str.equal(%current, &(@tip.bytes(%head[0]))) { &ret 2 }
+		; Ordinary journal replay allows staging beyond the tip. Inspection requires exact EOF.
+		&if icmp ne i64 %n, &(@tip.end(%head[0])) { &ret 3 }
+		%log = @slice.from<&const i8>(%data, %n)
+		~called: i1 = false
+		~publisher: %Publisher
+		~publisher/ctx = bitcast ptr &addr(~called) to ptr
+		~publisher/commit = @inspect.publish
+		~rows: [16 x %JournalRow]
+		~session: %JournalSession
+		~p: %Inspection = zeroinitializer
+		; Do not expose a store until all headers and mutations replay.
+		&if !@journal.session.open(~id, %head[0], %current, %log, @slice.from(&addr(~rows[0]), 16),
+				zeroinitializer, ~publisher, ~session, ~p/base) { &ret 3 }
+		~view: %Store = zeroinitializer
+		~view/ctx = bitcast ptr &addr(~p) to ptr
+		~view/begin = @inspect.begin
+		~view/read = @inspect.read
+		~view/write = @inspect.write
+		~view/end = @inspect.end
+		; Refuse writable admission without opening a base transaction.
+		&if @store.begin(~view, true) { &ret -1 }
+		; Only the begin counter should have changed.
+		&if icmp ne i64 ~p/denied, 1 { &ret -1 }
+		; No direct write should have occurred yet.
+		&if icmp ne i64 ~p/writes, 0 { &ret -1 }
+		; The independent direct write control runs inside a read transaction.
+		&if !@store.begin(~view, false) { &ret -1 }
+		; Refuse an overwrite of the binding without poisoning the underlying read.
+		&if @store.write(~view, &s"RXN1", zeroinitializer, true) { &ret -1 }
+		; A normal end proves the attempted mutation stayed outside the journal.
+		&if !@store.finish(~view, true) { &ret -1 }
+		; The write control must reach the rejecting callback.
+		&if icmp ne i64 ~p/writes, 1 { &ret -1 }
+		%ok = @node.recover.at(~view, ~start, false, 0)
+		; No node operation may request mutation or publication.
+		&if or i1 ~called, &(or i1 ~session/active, ~session/fenced) { &ret -1 }
+		; Only the two deliberate refusals may have occurred.
+		&if or i1 &(icmp ne i64 ~p/denied, 1), &(icmp ne i64 ~p/writes, 1) { &ret -1 }
+		; The node must have read the journal and released every transaction.
+		&if or i1 &(icmp ule i64 ~p/reads, 1), &(icmp ne i64 ~p/reads, ~p/finishes) { &ret -1 }
+		; A coherent chain may still contain the wrong position binding.
+		&if !%ok { &ret 4 }
+		; Only this fixture has exactly the six genesis mutations in two batches.
+		; Compare flags, keys, values and boundaries including all shadowed writes.
+		&if !@str.equal(%log, &(@slice.from<&const i8>(%canonical, %size))) { &ret 5 }
+		&ret 6
+	}
+	&ret 0
+}
