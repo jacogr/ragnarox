@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -45,9 +45,9 @@ Anyone can recreate these identities. Never use them outside a local test.
 
 ## Reproduce
 
-From the repository root on macOS or Linux, use Git, curl, shasum,
+From the repository root on macOS or Linux, use Git, curl, shasum, Python 3,
 Clang with C++20 support and the platform build tools. Verification
-also needs Python 3, Node.js and IPv6 loopback UDP access.
+also needs Node.js and IPv6 loopback UDP access.
 
 ```sh
 make network-transport
@@ -56,7 +56,9 @@ make verify-network-transport
 
 The [build script](build.sh) initializes the pinned `vendor/quiche`
 submodule, checks the SHA-256 of Bazel 8.2.1 and stages the upstream
-archive under `build/network/`. It adds our [target](target.bazel)
+archive under `build/network/`. A shared file lock serializes staging,
+linking and installation across transport and node targets.
+The script adds our [target](target.bazel)
 to the staged package to access QUICHE's private core target. The
 upstream checkout stays untouched. The first build downloads and
 compiles dependencies. Set `JOBS` to change the default of four jobs.

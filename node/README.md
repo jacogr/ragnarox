@@ -52,6 +52,25 @@ the same `run` command to reopen. Both commands take a nonblocking
 exclusive lock on the directory before opening SQLite and release it
 after SQLite closes. Every writer must cooperate with that lock.
 
+### Temporary unsigned native build
+
+For the genesis-only native archive, start with the commands below.
+On a clean checkout, run the two Cargo commands and the `public.py`
+command from the build example above between the build and the lifecycle
+test. Skip fixture generation when `build/public-tiny` is already populated.
+
+```sh
+make node-native-plain
+python3 -B verification/node/plain_lifecycle.py build/ragnarox-native-plain build/public-tiny
+```
+
+This separate executable uses the same CLI. Initialize a fresh private
+directory for each position. It creates `native/` and reopens it read-only.
+It refuses SQLite layouts and never converts an existing directory.
+Setup may still fetch the SQLite sources. The executable links neither
+SQLite nor the signing archive. The default and signed builds below
+continue to use SQLite.
+
 ## Identity and recovery
 
 The binary configuration is the four bytes `RXN1`, one unsigned public

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Check exclusive ownership and fail-closed restart in disposable directories."""
@@ -9,7 +9,6 @@ from pathlib import Path
 import select
 import shutil
 import signal
-import sqlite3
 import subprocess
 import tempfile
 
@@ -64,6 +63,8 @@ def rejected(command):
 
 def check(binary, configs, path):
     """Compare every initial row and independently damage each archive component."""
+    import sqlite3
+
     own, other = (configs / f"{i}.rxn" for i in (0, 1))
     db = path / "node.sqlite"
     init = [binary, "init", path, own]

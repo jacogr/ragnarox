@@ -5,11 +5,40 @@
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 root="$PWD/build/network"
-target=librx_transport.so
 # The executable and verification library share the pinned Bazel package.
-if [[ ${1:-} == node || ${1:-} == boundary || ${1:-} == sign ]]; then
-    target=ragnarox
+target=ragnarox
+object=${1:-}
+output=ragnarox
+case $object in
+    # Without a mode, build only the shared verification adapter.
+    '')
+        [[ $# == 0 ]] || exit 2
+        target=librx_transport.so ;;
+    # Never install the unsigned native trial over the default node.
+    node-native-plain)
+        [[ $# == 1 ]] || exit 2
+        output=ragnarox-native-plain ;;
+    # Build the default listener unless the caller selects a fixture.
+    node)
+        # Only the public fixture uses the signed node object.
+        if [[ ${2:-} == public-tiny ]]; then object=node-public-tiny; fi ;;
+    # Keep the offline boundary probe separate from the listener.
+    boundary) output=boundary-probe ;;
+    # The signing verifier also has its own installation path.
+    sign) output=sign ;;
+    # Reject misspelled modes before touching the shared workspace.
+    *) echo "Unknown transport build mode $object" >&2; exit 2 ;;
+esac
+# Only legacy executable modes accept the public signing archive.
+if (( $# > 1 )); then
+    [[ $# == 2 && $2 == public-tiny ]] || exit 2
 fi
+
+# All modes share the pinned source tree and Bazel output. Hold the lock on
+# this shell's open file description from checkout through final installation.
+mkdir -p "$root"
+exec 9>"$root/build.lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 git submodule update --init --checkout vendor/quiche
 pin=$(git rev-parse :vendor/quiche)
 vendor="$PWD/vendor/quiche"
@@ -24,7 +53,6 @@ case $platform in
     linux-x86_64) sha=7ff2b6a675b59a791d007c526977d5262ade8fa52efc8e0d1ff9e18859909fc0 ;;
     *) echo "Unsupported QUICHE build host $platform" >&2; exit 2 ;;
 esac
-mkdir -p "$root"
 cd "$root"
 bazel=bazel-8.2.1-$platform
 
@@ -60,53 +88,50 @@ cp "$src"/{adapter.cc,engine.inc,exports.map,clock_local.h} quiche/rx/
 
 # Stage native objects only for the standalone executable.
 if [[ $target == ragnarox ]]; then
-    output=ragnarox
-    object=node
-    # A standalone verification image must never replace the node executable.
-    if [[ $1 == sign ]]; then
-        output=sign
-        object=sign
-    # Never install the offline boundary probe as the normal node.
-    elif [[ $1 == boundary ]]; then
-        output=boundary-probe
-        object=boundary
-    # Keep a public fixture object separate from the normal listener build.
-    elif [[ ${2:-} == public-tiny ]]; then
-        object=node-public-tiny
-    fi
     cp "$root/../$object.o" quiche/rx/node.o
-    cp "$root/../storage/sqlite3.o" quiche/rx/
-    # Only the explicit Tiny fixture target includes signing code.
-    if [[ ${2:-} == public-tiny ]]; then
-        cp "$root/../node-public/release/librx_node_public.a" quiche/rx/
-        echo 'RX_NODE_LIBS = ["rx/librx_node_public.a"]' >> quiche/BUILD.bazel
-    # Regular builds must have no dependency on the signing archive.
+    # Select link inputs explicitly even when a previous build staged more files.
+    if [[ $object == node-native-plain ]]; then
+        libs='[]'
+    # The default node and historical probes still use SQLite.
     else
-        echo 'RX_NODE_LIBS = []' >> quiche/BUILD.bazel
+        cp "$root/../storage/sqlite3.o" quiche/rx/
+        libs='["rx/sqlite3.o"]'
+        # Only the explicit public fixture links the signing providers.
+        if [[ ${2:-} == public-tiny ]]; then
+            cp "$root/../node-public/release/librx_node_public.a" quiche/rx/
+            libs='["rx/sqlite3.o", "rx/librx_node_public.a"]'
+        fi
     fi
+    echo "RX_NODE_LIBS = $libs" >> quiche/BUILD.bazel
     cat "$src/node.bazel" >> quiche/BUILD.bazel
 fi
 
-"$root/$bazel" --nosystem_rc --nohome_rc --output_user_root="$root/cache" build \
-    --jobs="${JOBS:-4}" --local_resources=memory=4096 --repository_cache="$root/repositories" --disk_cache="$root/objects" \
-    --repo_env=BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 --repo_env=CC="$(command -v "${CC:-clang}")" \
-    --repo_env=CXX="$(command -v "${CXX:-clang++}")" --@com_google_googleurl//build_config:system_icu=0 \
-    -c opt "${flags[@]}" "//quiche:$target"
+# A waiting subshell retains the lock if the outer shell dies during the build.
+# Close it in Bazel itself so the persistent server cannot keep it indefinitely.
+(
+    "$root/$bazel" 9>&- --nosystem_rc --nohome_rc --output_user_root="$root/cache" build \
+        --jobs="${JOBS:-4}" --local_resources=memory=4096 --repository_cache="$root/repositories" --disk_cache="$root/objects" \
+        --repo_env=BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 --repo_env=CC="$(command -v "${CC:-clang}")" \
+        --repo_env=CXX="$(command -v "${CXX:-clang++}")" --@com_google_googleurl//build_config:system_icu=0 \
+        -c opt "${flags[@]}" "//quiche:$target"
+    exit $?
+)
 
 # Keep all build-time adapter paths out of the runtime dependency list.
 if [[ $target == ragnarox ]]; then
     image="bazel-bin/quiche/$target"
     # Inspect the linked dependencies with the host loader tools.
     if [[ $platform == darwin-* ]]; then
-        otool -L "$image" | tee "$root/$target.deps"
+        otool -L "$image" | tee "$root/$output.deps.tmp"
     # Linux reports missing dependencies alongside resolved paths.
     else
-        ldd "$image" | tee "$root/$target.deps"
+        ldd "$image" | tee "$root/$output.deps.tmp"
     fi
     # Reject unresolved libraries and shared transport, TLS or SQLite objects.
-    if grep -E 'not found|lib(rx_transport|ssl|crypto|sqlite3)[.]' "$root/$target.deps"; then exit 1; fi
+    if grep -E 'not found|lib(rx_transport|ssl|crypto|sqlite3)[.]' "$root/$output.deps.tmp"; then exit 1; fi
     cp "$image" "$root/../$output.tmp"
     chmod u+w "$root/../$output.tmp"
+    mv "$root/$output.deps.tmp" "$root/$output.deps"
     mv "$root/../$output.tmp" "$root/../$output"
     exit 0
 fi
