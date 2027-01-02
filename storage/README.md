@@ -420,8 +420,11 @@ Service them only under their original identity. RXC1 cannot be renewed,
 split again or counted toward a new assurance. Never fall back to RXC1
 on an RXC2 miss. Obtain a fresh verified delivery for RXC2 even if the
 numeric position is unchanged. No records are rewritten on upgrade.
-[Restart tests](../verification/storage/legacy.py) use frozen databases
-with two outstanding children each.
+Run `python3 -B verification/storage/native_custody.py` for Tiny and Full
+restart checks. The [frozen columns](../verification/storage/legacy.py)
+preserve RXC1 data from `0218dca` and RXC2 data from `69e245f`.
+The host reconstructs the original pair of outstanding child duties
+and checks both assignments through native cold reopens.
 
 * C stores the identity, variable-length audit chunk, segment root,
   outer path, audit chunk digest, then one variable-length shard and
