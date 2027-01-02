@@ -102,8 +102,14 @@ class Evidence:
         # Compare a pending file explicitly and exclude only its own inventory entry.
         if self.pending:
             require((disk / "pending").read_bytes() == h.tips[self.count + 1][:self.pending], "pending")
-            members.pop("db/pending")
-        require(members == stable, "owner, catalog or unexpected member")
+            pending = members.pop("db/pending")
+            require(pending[3] == 1, "pending aliases")
+            # APFS counts the extra directory entry. Other filesystems can
+            # leave the directory link count unchanged for a regular file.
+            prior = stable["db"]
+            require(members["db"][3] in (prior[3], prior[3] + 1), "pending link count")
+            members["db"] = members["db"][:3] + (prior[3], members["db"][4])
+        require(members == stable, ("owner, catalog or unexpected member", self))
 
 
 def row_size(case, i):
