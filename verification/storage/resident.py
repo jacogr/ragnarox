@@ -76,11 +76,16 @@ def workload():
         rank = (i//2).to_bytes(2, "little") + bytes([i%2])
         yield [(prefix+rank, bytes(2318), False), (prefix, bytes([i])*93, bool(i)),
                (b"M", bytes([i])*205, True)]
+    yield from reservation_pairs()
+
+
+def reservation_pairs():
+    """Opaque proposal and vote mutations with their actual key and value widths."""
     yield [(b"P"+bytes(36), bytes(177), False)]
     yield [(b"P"+bytes(36), bytes(131072), True)]
     # Finish with a multirow replacement to expose one-short partial publication.
-    yield [(b"V"+bytes(49), bytes(182), False), (b"W"+bytes(32), bytes(91), True)]
-    yield [(b"V"+bytes(49), b"s"*246, True), (b"W"+bytes(32), b"w"*91, True)]
+    yield [(b"G"+bytes(49), bytes(182), False), (b"W"+bytes(32), bytes(91), True)]
+    yield [(b"G"+bytes(49), b"s"*246, True), (b"W"+bytes(32), b"w"*91, True)]
 
 
 def bind(lib):
@@ -88,7 +93,8 @@ def bind(lib):
     ptr, size, flag = c.c_void_p, c.c_uint64, c.c_bool
     lib.rx_resident_sizes.argtypes = [ptr]
     lib.rx_resident_sizes.restype = None
-    signatures = dict(open=[ptr, ptr, c.c_int, flag, ptr, ptr, ptr, size, ptr, size, ptr, size, flag],
+    signatures = dict(fault=[ptr, flag], free=[ptr, ptr],
+                      open=[ptr, ptr, c.c_int, flag, ptr, ptr, ptr, size, ptr, size, ptr, size, flag],
                       begin=[ptr, flag], put=[ptr, ptr, size, ptr, size, flag], get=[ptr, ptr, size, ptr, size, ptr],
                       finish=[ptr, flag], state=[ptr, ptr, size, size, flag], stale=[ptr], close=[ptr, flag])
     # Each call returns an explicit acceptance or failure.
@@ -162,6 +168,12 @@ class Owner:
 
     def put(self, rows, fail=False, stale=False):
         """Attempt one physical transaction with the supplied operation order."""
+        staged, committed = self.attempt(rows, stale)
+        require(committed != fail, "finish")
+        return staged
+
+    def attempt(self, rows, stale=False):
+        """Return the actual publication outcome without assuming a fault location."""
         require(self.lib.begin(self.p, True), "begin")
         # A stale finish must not affect a replacement's active writer.
         if stale:
@@ -173,8 +185,7 @@ class Owner:
             if not self.lib.put(self.p, key, len(key), value, len(value), replace):
                 break
             staged += 1
-        require(self.lib.finish(self.p, True) != fail, "finish")
-        return staged
+        return staged, self.lib.finish(self.p, True)
 
     def verify(self, visible):
         """Read back all surviving distinct keys, including final replacements."""
