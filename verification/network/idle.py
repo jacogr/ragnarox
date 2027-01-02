@@ -62,9 +62,10 @@ def exchange(nodes, lib, probe, start):
     for n in (left, right):
         require(lib.rx_fetch(n.owner, c.byref(view(pair[n.key]))), "idle off-grid fetch")
     deadline = time.monotonic() + 5
-    # Keep every manager rotating during the two exchanges.
+    # Bound the time for both responses to arrive.
     while pending:
         require(time.monotonic() < deadline, "idle exchange deadline")
+        # Service all six managers so unrelated idle generations stay live.
         for n in nodes:
             event = poll(lib, n, now(start), 50, True)
             # Only complete frames have a token to consume.
@@ -76,6 +77,7 @@ def exchange(nodes, lib, probe, start):
             if response:
                 require(n.key in pending and body == wire and lib.rx_ack(n.owner, token, ACCEPT), "idle reply")
                 pending.remove(n.key)
+            # Serve the request from the other peer with the selected child.
             else:
                 require(probe.rx_selected(n.owner, token, c.byref(view(wire))), "idle request")
 
@@ -180,6 +182,7 @@ def siblings(nodes, lib, probe, start, current, pins):
     while not (refused and delivered and len(notices) == 3 and not lib.rx_pending_page(bad.owner, target)):
         require(time.monotonic() < deadline, "sibling deadline")
         # Drive all six participants even after the first rejection.
+        # Service all six managers so unrelated idle generations stay live.
         for n in nodes:
             event = poll(lib, n, now(start), 50, True)
             # A partial stream has no actionable request.
