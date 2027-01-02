@@ -37,14 +37,19 @@ def native(lib):
     return bind(bind_library(lib))
 
 
-def instrument(folder, level):
+def instrument(folder, level, *, metadata=False):
     """Count all returned read bytes and allow a lost real close result."""
+    redirects = [("i64", "read", "session_read"), ("i32", "close", "fault.close")]
     source = Path(__file__).with_name("owner_session_checks.xlls").resolve()
+    # The identity panel counts both metadata operations in one sequence.
+    if metadata:
+        source = source.with_name("owner_identity_checks.xlls")
+        redirects.extend([("i32", "fstat", "metadata_stat"), ("i32", "fstatat", "metadata_statat")])
     ir = folder / "session.ll"
     subprocess.run([BUILD / "xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
     text = ir.read_text()
     # Leave each shim's own syscall real, including the gate close.
-    for kind, name, shim in (("i64", "read", "session_read"), ("i32", "close", "fault.close")):
+    for kind, name, shim in redirects:
         before, separator, body = text.partition(f"define {kind} @{shim}(")
         wrapper, end, after = body.partition("\n}")
         call = f"call {kind} @{name}("

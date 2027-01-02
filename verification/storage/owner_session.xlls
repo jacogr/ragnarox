@@ -5,12 +5,13 @@
 ; Borrow the unchanged parent through terminal cleanup. No aliases, fork,
 ; descriptor manipulation, concurrent access or reuse of consumed storage.
 &include "owner_batch.xlls"
+&include "owner_identity.xlls"
 &import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <lib:slice> { @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
 &import <lib:endian> { @load.le64 }
-&import <rx-storage:tip> { @tip.bytes, @tip.generation }
-&import <rx-storage:files> { @files.member }
+&import <rx-storage:tip> { %Tip, @tip.bytes, @tip.generation }
+&import <rx-storage:files> { @files.member, @files.tip }
 &import <rx-storage:bounded> { @bounded.close }
 &import <fcntl.h> { @openat, &O_DIRECTORY, &O_CLOEXEC, &O_NOFOLLOW }
 &import <unistd.h> { @close }
@@ -19,7 +20,7 @@
 ; Only the gate survives a successful packet. The pin retains metadata only.
 %PacketSession = &struct {
 	phase: i8, self: ptr(i8), parent: i32, gate: i32, owner: i32,
-	ack: %SuffixReceipt, x: %Batch
+	ack: %SuffixReceipt, ids: %SessionIDs, x: %Batch
 }
 
 ; Supply fresh zeroed, stationary storage once per session.
@@ -93,16 +94,31 @@ define private i1 @packet.capture(&ref %Batch ~x, &const %SuffixReceipt ~ack,
 	&ret icmp eq i64 ~at, %length
 }
 
+; Cold admission verifies the observed prefix before the first append.
+; On success the packet owns the pin through the final identity checks.
+define private i1 @packet.cold(&ref %Batch ~x, i32 %owner, &const %SessionIDs ~ids) {
+	~actual: %Tip
+	&try @files.tip(~x/t/s/run/files, ~actual)
+	%generation = @tip.generation(~actual)
+	&try icmp uge i64 %generation, ~x/n
+	%j = sub i64 %generation, ~x/n
+	&try icmp ule i64 %j, ~x/m
+	&try @suffix.locked(~x/t, ~x/receipts[%j], %owner, ~x/b, %generation, true)
+	&try @objects.reader(~x/t/s/run/files/dir, ~x/t/s/pin/fd, ~ids)
+	&ret @batch.continue(~x, %owner, %j, 0, 0)
+}
+
 ; Separate file descriptions keep the bounded reader offset independent.
 ; The existing adapter and its locations are private to the same address.
-define private i1 @packet.warm(&ref %Batch ~x, i32 %owner) {
+define private i1 @packet.warm(&ref %Batch ~x, i32 %owner, &const %SessionIDs ~ids) {
 	&try !~x/t/s/pin/live
 	&try !~x/t/s/pin/active
 	&try !~x/t/s/pin/fenced
-	&try @batch.barriers(~x, %owner, 0)
 	~x/t/s/pin/fd = @files.member(~x/t/s/run/files/dir, &z"log", false)
 	&try icmp sge i32 ~x/t/s/pin/fd, 0
 	~x/t/s/pin/live = true
+	&try @objects.reader(~x/t/s/run/files/dir, ~x/t/s/pin/fd, ~ids)
+	&try @batch.barriers(~x, %owner, 0)
 	~i: i64 = 0
 	; The packet guard excludes every other reader through run installation.
 	&while icmp ult i64 ~i, ~x/m {
@@ -113,7 +129,8 @@ define private i1 @packet.warm(&ref %Batch ~x, i32 %owner) {
 }
 
 ; First admission alone may reconcile a partially committed packet.
-define private i1 @packet.apply(&ref %PacketSession ~s, ptr(&const i8) %src, i64 %length, i1 %first) {
+define private i1 @packet.apply(&ref %PacketSession ~s, ptr(&const i8) %src, i64 %length,
+		i1 %first, &ref %SessionIDs ~before) {
 	~s/x/t/s/run/files/dir = -1
 	~s/x/t/s/run/files/log = -1
 	~s/owner = -1
@@ -139,9 +156,21 @@ define private i1 @packet.apply(&ref %PacketSession ~s, ptr(&const i8) %src, i64
 	%owner = call i32 (i32, ptr, i32, ...) @openat(i32 ~s/parent, ptr &z"owner", i32 %flags)
 	~s/owner = %owner
 	&try icmp sge i32 ~s/owner, 0
-	; The one-shot locked path already checks its own pin close.
-	&if %first { &ret @batch.locked(~s/x, ~s/owner, 0, 0) }
-	&ret @packet.warm(~s/x, ~s/owner)
+	%db = add i32 ~s/x/t/s/run/files/dir, 0
+	%log = add i32 ~s/x/t/s/run/files/log, 0
+	&try @objects.observe(~s/parent, %db, %owner, ~s/gate, %log, ~before)
+	; The initial observation is provisional until the checked packet closes.
+	&if %first {
+		&try @packet.cold(~s/x, %owner, ~before)
+	; A matching tip alone cannot authorize a different observed log.
+	} &else {
+		&try @objects.same(~s/ids, ~before)
+		&try @packet.warm(~s/x, %owner, ~before)
+	}
+	~after: %SessionIDs
+	&try @objects.observe(~s/parent, %db, %owner, ~s/gate, %log, ~after)
+	&try @objects.same(~before, ~after)
+	&ret @objects.reader(%db, ~s/x/t/s/pin/fd, ~before)
 }
 
 ; Only the outer admitted call may release resources. Always attempt all
@@ -153,8 +182,9 @@ define private i1 @packet.run(&ref %PacketSession ~s, ptr(&const i8) %src, i64 %
 	~s/x/cost = zeroinitializer
 	~s/x/reads = 0
 	~s/x/writes = 0
-	~ok: i1 = @packet.apply(~s, %src, %length, %first)
-	; Cold admission consumes its pin even on a reported close failure.
+	~before: %SessionIDs
+	~ok: i1 = @packet.apply(~s, %src, %length, %first, ~before)
+	; Failed suffix admission has already consumed its own rejected pin.
 	&if ~s/x/t/s/pin/live {
 		%closed = @bounded.close(~s/x/t/s/pin)
 		~ok = and i1 ~ok, %closed
@@ -176,6 +206,8 @@ define private i1 @packet.run(&ref %PacketSession ~s, ptr(&const i8) %src, i64 %
 		@packet.drop(~s/gate)
 		&ret false
 	}
+	; Retain the pre-publication identities only on successful admission.
+	&if %first { ~s/ids = ~before }
 	~s/ack = ~s/x/receipts[~s/x/m]
 	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(~s/ack/magic[0]), i64 636, i1 false)
 	call void @llvm.memcpy.p0.p0.i64(ptr %work, ptr &addr(~s/x/t/work[0]), i64 56, i1 false)
