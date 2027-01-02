@@ -488,6 +488,30 @@ define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i6
 	&ret false
 }
 
+%RestoreRoute = &struct { count: i64, initial: i1 }
+
+; Classify the captured prefix without starting a cursor. The link is scratch.
+; Only the existing writer can validate and publish initial progress.
+define ?%RestoreRoute @branch.route(&const %Branch ~b, &const %Chain ~chain, &ref %HistorySpace ~index) {
+	%revision = ~b/heads/revision
+	%first = &try @storage.history(~chain/config, ~b/db, %revision, 0, ~index)
+	; Reject an unsupported prefix before replaying any child.
+	&if icmp ugt i64 %first/count, &HistoryLimit { &ret(none) }
+	; A full prefix can reopen, but a short caller slice cannot start replay.
+	&if icmp ugt i64 %first/count, ~chain/entries/len { &ret(none) }
+	~route: %RestoreRoute
+	~route/count = %first/count
+	~route/initial = icmp eq i64 %revision, 1
+	; An existing cursor may still have only one accepted record.
+	&if ~route/initial {
+		; Only eligible genesis may request a first cursor.
+		&if icmp ne i64 %first/count, 1 { &ret(none) }
+		; A pending choice cannot authorize initial progress.
+		&if !~b/heads/eligible { &ret(none) }
+	}
+	&ret ~route
+}
+
 ; Verify the entire signed history at the captured revision, in acceptance order.
 define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 	~link: [4096 x i8]
@@ -495,21 +519,16 @@ define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 	~index/link = @slice.from(&addr(~link[0]), 4096)
 	%cfg = ~chain/config
 	%rev = ~b/heads/revision
-	%first = &try(success) @storage.history(%cfg, ~b/db, %rev, 0, ~index)
-	&try icmp ule i64 %first/count, &HistoryLimit
-	; A full prefix can reopen, but a short caller slice cannot start replay.
-	&try icmp ule i64 %first/count, ~chain/entries/len
+	%route = &try(success) @branch.route(~b, ~chain, ~index)
 	; Create the cursor before any signed work. Later revisions require replay.
-	&if icmp eq i64 %rev, 1 {
-		&try icmp eq i64 %first/count, 1
-		&try ~b/heads/eligible
+	&if %route/initial {
 		%now = &try(success) @node.now()
 		&try @vote.start(~b/live, %now)
 		&ret @branch.heads(~b)
 	}
 	~b/replaying = true
 	; Every parent must already be in the local verified chain.
-	&while icmp ult i64 ~chain/count, %first/count {
+	&while icmp ult i64 ~chain/count, %route/count {
 		%i = add i64 ~chain/count, 0
 		%item = &try(success) @storage.history(%cfg, ~b/db, %rev, %i, ~index)
 		~s: %SnapshotSpace

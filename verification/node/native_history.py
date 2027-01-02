@@ -20,6 +20,7 @@ import bander
 from resident import build_library
 from restart import PROFILE, decode, digest, read_native_stopped, require, sealed
 
+HISTORY, INSPECT, START, OCCUPIED, LOST_REPLY, REPLAY = range(6)
 CAPTURE = "ce51c8f5b3842cbe17092681f06d606e71442402af825cfe1c4b4646e63d27ec"
 PIN = bytes.fromhex("161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b")
 
@@ -76,7 +77,7 @@ def library(out):
     shutil.copyfile(ROOT / "vendor/ark-vrf/data/srs/bls12-381-srs-2-11-uncompressed-zcash.bin", srs)
     bander.initialize(lib, out, 6)
     ptr, n = c.c_void_p, c.c_uint64
-    lib.rx_native_history.argtypes = [c.c_int, ptr, ptr, ptr, n, ptr, n, n, n, n, c.c_bool, c.c_bool, ptr]
+    lib.rx_native_history.argtypes = [c.c_int, ptr, ptr, ptr, n, ptr, n, n, n, n, c.c_bool, c.c_bool, c.c_uint8, ptr]
     lib.rx_native_history.restype = c.c_bool
     lib.rx_attempts.restype = n
     return lib
@@ -101,6 +102,69 @@ def verify(rows, config, blocks):
         require(actual == wire, "wire")
 
 
+def cursor(lib, root, config, frames):
+    """Distinguish a required start from replay at the same one-record count."""
+    from native_start import expected, history, le, seal
+
+    identity = os.urandom(32) + PIN + sha256(PROFILE).digest() + b"\0"
+    initial = [*expected(config, PIN), [(b"RXD1", digest(le(1)), False)]]
+    db = root / "db"
+    db.mkdir(parents=True, mode=0o700)
+    (db / "lock").touch(mode=0o600)
+    key = b"RXGJ" + le(2)
+
+    def install(batches):
+        """Install the independent pinned prefix only while the owner is stopped."""
+        tip, log = history(identity, batches)
+        (db / "log").write_bytes(log)
+        (db / "tip").write_bytes(tip)
+        return tip
+
+    def step(pin, scenario):
+        """Reopen with fresh buffers and check the returned tip even after a lost reply."""
+        inspect = scenario in (INSPECT, REPLAY)
+        prior = (db / "log").read_bytes()
+        result = c.create_string_buffer(213)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        # Bind this cursor attempt to the exact controller pin.
+        try:
+            ok = lib.rx_native_history(fd, identity, pin, config, len(config), frames, len(frames),
+                                       1, 1, 65, False, inspect, scenario, result)
+        # Release the borrowed descriptor before stopped-store validation.
+        finally:
+            os.close(fd)
+        require(ok and not lib.rx_attempts(), ("cursor", scenario))
+        # Neither inspection nor a refused writer may leave any appended data.
+        if inspect or scenario == OCCUPIED:
+            require(result.raw == pin and (db / "log").read_bytes() == prior, "cursor changed")
+        rows = read_native_stopped(root, store_id=identity, trusted_tip=result.raw)
+        return result.raw, rows
+
+    base = install(initial)
+    _, original = step(base, INSPECT)
+    pin, rows = step(base, START)
+    selector = sealed(rows[b"F"])
+    require(selector[:53] == b"RXGF1" + PIN + le(0) + le(1), "first electorate")
+    require(len(selector) == 85, "authority digest")
+    journal = sealed(rows[key])
+    require(journal == key + bytes(40) + selector[5:] + PIN + config[49:81] + b"\0", "start")
+    require(sealed(rows[b"RXGF"]) == b"RXGF" + le(2) + rows[key][-32:], "cursor tip")
+    catalog = sealed(original[b"M"])
+    require(rows[b"M"] == seal(catalog[:60] + le(2) + catalog[68:]), "cursor revision")
+    changes = [(k, rows[k], k == b"M") for k in (b"F", key, b"RXGF", b"M")]
+    tip, log = history(identity, initial + [changes])
+    require(pin == tip and (db / "log").read_bytes() == log, "cursor transaction")
+    step(pin, REPLAY)
+    # A reply lost after publication must reopen at the new tip without a second write.
+    again, restored = step(install(initial), LOST_REPLY)
+    require(again == tip and restored == rows and (db / "log").read_bytes() == log, "lost reply")
+    step(again, REPLAY)
+    # A plausible start route cannot authorize replacement of an occupied cursor key.
+    for occupied in (b"F", b"RXGF", key):
+        damaged = install(initial + [[(occupied, rows[occupied], False)]])
+        step(damaged, OCCUPIED)
+
+
 def exercise(lib, root, config, frames, blocks):
     """Reconstruct each prefix from disk with no retained owner or borrowed memory."""
     identity = os.urandom(32) + PIN + sha256(PROFILE).digest() + b"\0"
@@ -118,7 +182,7 @@ def exercise(lib, root, config, frames, blocks):
         # Borrow the directory descriptor for exactly one cold admission.
         try:
             ok = lib.rx_native_history(fd, identity, head, config, len(config), frames, len(frames),
-                                       before, after, limit, short, inspect, result)
+                                       before, after, limit, short, inspect, HISTORY, result)
         # Release the controller descriptor on all refusal paths too.
         finally:
             os.close(fd)
@@ -158,12 +222,13 @@ def main():
             # Capture diagnostics from both writable and inspection calls.
             try:
                 os.dup2(trace.fileno(), 2)
+                cursor(lib, out / "cursor", *capture[:2])
                 exercise(lib, root, *capture)
             # Restore the original diagnostic stream even on test failure.
             finally:
                 os.dup2(saved, 2)
                 os.close(saved)
-        print("-O3 native full history and capacity guards passed")
+        print("-O3 native cursor, full history and capacity guards passed")
 
 
 # Never open an archive merely by importing these checks.
