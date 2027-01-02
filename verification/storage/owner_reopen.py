@@ -15,8 +15,8 @@ from generation_copy import unchanged
 from incremental import BUILD, digest, require
 from prefix import flip, le
 from prefix_pair import attempt, directory, expected, locked, prepare, reseal
-from resume import bind, build, projected
-from stream_writer import history
+from resume import Resumed, bind, build, projected
+from stream_writer import Stream, history
 
 
 def native(lib):
@@ -86,6 +86,17 @@ def controls(lib, case, inputs, catalog, ack):
     for value in (0, lib.rx_stream_limit() + 1, 2**64 - 1):
         body = ack[:106] + le(value) + ack[114:-32]
         require(not lib.rx_ack_count(body + digest(body), 282, c.byref(c.c_uint64())), "ack count")
+    # The external mode byte must be canonical before any typed boolean load.
+    for mode in (1, 2, 254, 255):
+        invalid_id = h.identity[:-1] + bytes([mode])
+        reopen(lib, root, invalid_id, ack, untouched=True)
+        other = history(root)
+        other.old.identity = invalid_id
+        with unchanged(root):
+            require(not Resumed(lib, other, n).opened, "manifest mode")
+        with tempfile.TemporaryDirectory(dir=BUILD) as tmp, unchanged(Path(tmp)):
+            other.old.directory = Path(tmp)
+            require(not Stream(lib, other, n).opened, "fresh mode")
     reopen(lib, root, flip(h.identity, 0), ack)
     reopen(lib, root, h.identity, floor)
     with locked(lib, root):
