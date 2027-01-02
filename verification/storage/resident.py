@@ -223,6 +223,7 @@ def capacity(lib, root):
                 owner.open(head, limits=(len(log), n, 0))
                 owner.verify(visible)
                 owner.close()
+            require(len(visible) == 230, "distinct workload keys")
             # A larger fresh allocation can append without losing earlier rows.
             owner.open(head, limits=(len(log)+213+len(encode(SMALL)), n+2, len(encode(SMALL))))
             require(owner.put(SMALL, stale=True) == 2, "growth")
@@ -233,6 +234,37 @@ def capacity(lib, root):
             owner.verify(visible)
             owner.close()
     print("verified synthetic Tiny capacity", len(rows), total)
+
+
+def replacements(lib, root):
+    """Keep the live map byte-identical while exhausting physical capacity."""
+    owner = Owner(lib, root)
+    owner.open(create=True, limits=(15296, 64, 1664))
+    change = [(b"x", b"constant", True)]
+    payload = encode(change)
+    head, log = ZERO, bytearray()
+    # Each replacement commits in its own generation, even with no logical change.
+    for i in range(1, 65):
+        require(owner.put(change) == 1, "same-key publication")
+        head = tip(i, i*239, head[-32:], payload)
+        log.extend(head+payload)
+        require(lib.state(owner.p, head, i, i, False), "physical row count")
+        # Save a valid stale tip for the very same map.
+        if i == 1:
+            first = head
+    with unchanged(root):
+        require(owner.put(change, fail=True) == 0, "one live key exhausted capacity")
+        require(lib.state(owner.p, head, 64, 64, False), "replacement rollback")
+    owner.close()
+    require((root / "db/log").read_bytes() == log and len(log) == 15296, "replacement log")
+    with unchanged(root):
+        owner.open(first, limits=(15296, 64, 0), reject=True)
+        owner.open(head, limits=(15296, 63, 0), reject=True)
+        owner.open(head, limits=(15295, 64, 0), reject=True)
+        owner.open(head, limits=(15296, 64, 0))
+        owner.verify({b"x": b"constant"})
+        owner.close()
+    print("verified 64 transactions on one unchanged live key")
 
 
 def lifecycle(lib, root):
@@ -379,6 +411,9 @@ def main():
         evidence(lib, root, head)
         print("verified resident lifecycle and evidence")
         capacity(lib, folder)
+        fixed = folder / "fixed"
+        fixed.mkdir()
+        replacements(lib, fixed)
 
 
 # Never open stores on import.

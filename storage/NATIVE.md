@@ -609,3 +609,28 @@ It uses only disposable directories and an optimized native image.
 It checks each one-short limit against the last two-row transaction,
 exact and undersized replays, growth, lock contention, stale handles,
 publisher reentry, checked close and preservation of unexpected evidence.
+
+### Repeated keys and future file selection
+
+The 345 mutations above leave 230 distinct keys. The catalog alone
+accounts for 90 writes to one key. A separate control repeatedly stores
+the same eight bytes under a one-byte key in individual transactions.
+After N writes the map still has one entry, but it takes N rows, 26N
+bytes of uninterrupted staging and 239N bytes of log. At 64 writes this
+is 1,664 staging and 15,296 replay bytes. The next write fails at the
+configured limits. Reopen refuses the first tip despite identical logical
+contents. At 1,024 writes the same formula gives 26,624 staging and
+244,736 replay bytes.
+
+A future storage rotation must distinguish the logical snapshot from
+the selected physical files. [The split copy](compact.xlls) retains
+every shadowed non-payload operation, so copying alone does not bound
+this growth. Evaluate a verified snapshot and fresh journal with an
+explicit policy for retained obligations, safety history and replacements.
+Reuse the [handoff controls](../verification/storage/handoff.xlls) where
+applicable. Under a stable lock outside both candidates, validate and
+durably select the new file epoch against the exact old and new StoreID
+and RXT1 pairs. Reject stale owners even at the same state root. Keep
+the old files until readers drain and retire them in a separate step.
+Root equality cannot convey signing authority. No rotation, retention
+limit or new file format is implemented here.
