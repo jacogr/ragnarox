@@ -3,8 +3,14 @@
 
 """Exercise the unsigned native executable in disposable directories without listeners.
 
-Use the public Tiny configurations from node/README.md. From the repository root run
+From a clean checkout with the node/README.md build dependencies and Node.js run
+make setup
 make node-native-plain
+cargo fetch --locked --manifest-path lib/crypto/bandersnatch/Cargo.toml
+cargo build --release --locked --manifest-path lib/crypto/bls/Cargo.toml --target-dir build/bls --example public
+python3 -B verification/node/public.py build/public-tiny
+
+With the executable and public configurations already prepared run
 python3 -B verification/node/plain_lifecycle.py build/ragnarox-native-plain build/public-tiny
 """
 
