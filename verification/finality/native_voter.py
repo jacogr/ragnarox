@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 from structural import digest, fixture_key, fork
 from bandercheck import views
@@ -45,15 +46,16 @@ def bind(lib):
 def owner(lib, path, identity, tip, *, create=False, inspect=False, refuse=False):
     """Retain a fresh allocation through checked release even on assertion failure."""
     obj = c.create_string_buffer(lib.rx_native_size())
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    # Borrow the parent only during admission.
+    admitted = False
+    # Retire an admitted lease even if the borrowed descriptor fails to close.
     try:
-        admitted = lib.rx_native_open(obj, fd, create, inspect, identity, tip)
-    # The resident has its own file description.
-    finally:
-        os.close(fd)
-    # Always release even an unexpectedly admitted candidate.
-    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # Borrow the parent only during admission.
+        try:
+            admitted = lib.rx_native_open(obj, fd, create, inspect, identity, tip)
+        # The resident has its own file description.
+        finally:
+            os.close(fd)
         require(admitted != refuse, "resident admission")
         yield obj if admitted else None
     # A refused transaction is never evidence of a successful shutdown.
@@ -61,6 +63,29 @@ def owner(lib, path, identity, tip, *, create=False, inspect=False, refuse=False
         # Rejected candidates never yield a live lease.
         if admitted:
             require(lib.rx_native_close(obj), "close or stale alias")
+
+
+def descriptor_failure(lib, path, identity, head, stale):
+    """Propagate parent-close failure and retire only successfully admitted leases."""
+    close = os.close
+    failure = OSError("borrowed parent close")
+
+    def fail(fd):
+        """Consume the real descriptor before reporting the injected error."""
+        close(fd)
+        raise failure
+
+    # A stale pin refuses admission before the parent descriptor is released.
+    for pin, expected in ((head, 1), (stale, 0)):
+        with patch.object(lib, "rx_native_close", wraps=lib.rx_native_close) as release:
+            # Inject only at the host boundary, leaving native cleanup intact.
+            try:
+                with patch.object(os, "close", fail), owner(lib, path, identity, pin):
+                    raise ValueError("unexpected owner after descriptor failure")
+            # Preserve the original error instead of retrying an already consumed fd.
+            except OSError as exc:
+                require(exc is failure, "parent close error")
+            require(release.call_count == expected, "native close count")
 
 
 def controller(lib, obj):
@@ -131,6 +156,7 @@ def exercise(lib, path):
         require(lib.rx_live_status(obj, 0, 0, 1), "initial round")
         require(controller(lib, obj) == head, "status published")
     require(read_native_stopped(path, store_id=identity, trusted_tip=head) == rows, "stopped snapshot")
+    descriptor_failure(lib, path, identity, head, initial)
     other = bytes([identity[0] ^ 1]) + identity[1:]
     with owner(lib, path, other, head, refuse=True):
         pass
