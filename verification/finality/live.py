@@ -97,6 +97,7 @@ def bind(image):
     for name, result, args in (
         ("open", c.c_bool, [data, size, ptr, c.c_bool]),
         ("build", c.c_bool, [ptr]),
+        ("view", c.c_bool, [c.c_int64, c.c_int64, c.c_bool]),
         ("delayed", c.c_int64, [size, size, size]),
         ("apply_target", c.c_int64, [c.c_uint8, size, data, size, size]),
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
@@ -256,6 +257,108 @@ def network(image, directory):
     # No writer leaves a connection open.
     for v in voters:
         v.close()
+
+
+def stored_rows(v):
+    """Read the whole committed store between native calls, including after close."""
+    uri = Path(v.path.decode()).as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        return dict(db.execute("select k,v from rx"))
+
+
+def split_delivery(image, directory, right):
+    """Gate released ballots by identity in each phase of a six-position election."""
+    left = (0, 1, 2)
+    pins = left + right
+    label = f"3+{len(right)}"
+    writers = {i: Voter(image, directory / f"split-{label}-{i}") for i in pins}
+    released = {}
+    retained = {i: {} for i in pins}
+    proofs = {}
+
+    def send(i, phase, sources):
+        """Use only the original signer's copied release, including local delivery."""
+        for j in sources:
+            wire = released[phase, j]
+            writers[i].send(wire)
+            slot = (phase - 1) * 6 + j
+            retained[i][b"L" + struct.pack("<QQHB", 0, 1, slot, 0)] = wire
+
+    def barrier(i, phase, sources):
+        """Check exact durable voters, signing rights and the reconstructed round."""
+        v = writers[i]
+        context = f"{label} writer {i} phase {phase} sources {sources}"
+        rows = stored_rows(v)
+        ballots = {k: row for k, row in rows.items() if k.startswith(b"L") and len(k) == 20}
+        require(ballots == retained[i], f"{context} ballot identities")
+        # A duplicate cannot turn four distinct votes into a quorum or change a revision.
+        send(i, phase, sources[:1])
+        v.status(0, 0, 1)
+        quorum = len(sources) >= 5
+        complete = phase == 2 and quorum
+        ghost = 3 if phase == 2 or quorum else -1
+        require(image.rx_live_view(v.obj, ghost, 3 if complete else -1, complete), f"{context} view")
+        if phase == 1 and not quorum:
+            v.begin(i, 2, refused=True)
+        if phase == 2:
+            require(image.rx_live_build(v.obj, c.byref(v.output)) == complete, f"{context} proof gate")
+            if complete:
+                # The fifth supporter can differ by side. Proof order is always canonical.
+                prefix = b"RXGJ1" + digest(HEADERS[0]) + struct.pack("<QQ", 0, 1) + target(0) + target(3)
+                items = [struct.pack("<H", j) + target(3) + released[2, j][-64:] for j in sorted(sources)]
+                proofs[i] = v.output.read()
+                require(proofs[i] == prefix + struct.pack("<H", len(items)) + b"".join(items),
+                        f"{context} exact proof")
+        require(stored_rows(v) == rows, f"{context} changed rows")
+
+    # Every signer must release before any writer sees the other side's current phase.
+    for phase in (1, 2):
+        for i, v in writers.items():
+            v.begin(i, phase)
+            v.record()
+            v.release()
+            released[phase, i] = v.output.read()
+        # At exactly five prevotes every writer must already have released its precommit.
+        if phase == 2 and len(pins) == 6:
+            for i in pins:
+                other = right if i in left else left
+                send(i, 1, other[2:])
+        for count in (None, 4, 5):
+            for i in pins:
+                local, other = (left, right) if i in left else (right, left)
+                order = local + other
+                start = 0 if count is None else len(local) if count == 4 else 4
+                end = len(local) if count is None else count
+                send(i, phase, order[start:end])
+                barrier(i, phase, order[:end])
+
+    # The six-writer case also checks that a late supporter survives proof construction.
+    if len(pins) == 6:
+        for i in pins:
+            other = right if i in left else left
+            send(i, 2, other[2:])
+            barrier(i, 2, pins)
+
+    snapshots = {}
+    for i, v in writers.items():
+        v.apply(2, proofs[i], voter=i)
+        v.status(3, 1, 1)
+        rows = snapshots[i] = stored_rows(v)
+        commits = [row[197:-32] for k, row in rows.items() if k.startswith(b"RXGJ") and row[196] == 2]
+        require(commits == [proofs[i]], f"{label} writer {i} durable proof")
+        # Reservations bind the original signer even after positions one and two swap.
+        signer = KEYS[32*i:32*i+32]
+        signatures = {k: row[-96:-32] for k, row in rows.items() if k.startswith(b"G")}
+        expected = {b"G" + signer + struct.pack("<QQB", 0, 1, p): released[p, i][-64:] for p in (1, 2)}
+        require(signatures == expected, f"{label} writer {i} local signatures")
+        v.close()
+    # Shut down the entire cohort before reopening any independent database.
+    for i, v in writers.items():
+        require(stored_rows(v) == snapshots[i], f"{label} writer {i} shutdown")
+        recovered = Voter(image, Path(v.path.decode()), False)
+        recovered.status(3, 1, 1)
+        recovered.close()
+        require(stored_rows(recovered) == snapshots[i], f"{label} writer {i} recovery")
 
 
 def base_round(image, directory):
@@ -735,6 +838,8 @@ def main():
             delayed_refusals(image, out)
             finalize(image, out)
             network(image, out)
+            split_delivery(image, out, (3, 4))
+            split_delivery(image, out, (3, 4, 5))
             historical(image, out)
             print(level, "coordinator passed", flush=True)
 
