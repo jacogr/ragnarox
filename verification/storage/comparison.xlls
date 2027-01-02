@@ -1,0 +1,95 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. The caller supplies one accepted linear Tiny family.
+&include "owner_tiny.xlls"
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-storage:sqlite> { @sqlite.reopen }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes }
+&import <rx-storage:files> { @files.acquire_existing, @files.close }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:publication> { @publication.open }
+&import <rx-storage:incremental> { %DeltaPath }
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+
+; Retain the committed log and append buffer in disjoint allocations.
+define i1 @panel_open(ptr(%Run) %r, i1 %resident, i32 %parent, ptr(&const i8) %path, i64 %len,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %floor, ptr(%JournalRow) %rows, i64 %count,
+		ptr(i8) %log, i64 %n, ptr(i8) %stage, i64 %capacity) {
+	%r[0]/native = %resident
+	; An absent preseeded database must fail.
+	&if !%resident {
+		%r[0]/store = &try(success) @sqlite.reopen(&(@slice.from<&const i8>(%path, %len)))
+		&ret true
+	}
+	&try @files.acquire_existing(%parent, &s"db\00", %r[0]/files)
+	%ok = @publication.open(%r[0]/files, %id[0], %floor[0], &(@slice.from(%log, %n)),
+		&(@slice.from(%rows, %count)), &(@slice.from(%stage, %capacity)), %r[0]/session, %r[0]/store)
+	; Release the gate even when replay fails.
+	&if !%ok { @files.close(%r[0]/files) }
+	&ret %ok
+}
+
+; Match the actual journal generation and physical index occupancy.
+define i1 @panel_head(ptr(&const %Run) %r, ptr(&const %Tip) %tip, i64 %count) {
+	&try icmp eq i64 %r[0]/session/index/count, %count
+	&ret @str.equal(&(@tip.bytes(%r[0]/session/head)), &(@tip.bytes(%tip[0])))
+}
+
+; The caller holds the actual verified parent until this check succeeds.
+; Check checkpoint edges too, before resetting the path or committing.
+define i1 @panel_check(ptr(%Batch) %x, ptr(&const i8) %src, i64 %length,
+		ptr(&const %DeltaPath) %p, ptr(&const i8) %target, ptr(i8) %out) {
+	&try @batch.freeze(%x[0], %src, %length)
+	&try icmp eq i64 %x[0]/m, 1
+	&try @batch.preflight(%x[0])
+	~e: %BatchEntry = %x[0]/entries[0]
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~e/row/target/hash[0]), 97)),
+		&(@slice.from<&const i8>(%target, 97)))
+	&try @restart.equal(%p[0]/target/hash, ~e/row/parent)
+	&try @restart.equal(%p[0]/target/root, ~e/root)
+	%depth = add i8 %p[0]/target/depth, 1
+	&try icmp eq i8 ~e/row/target/depth, &(and i8 %depth, 7)
+	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(%x[0]/receipts[1]/magic[0]), i64 636, i1 false)
+	&ret true
+}
+
+; Perturb just one parent field on a disposable control path.
+define void @panel_damage(ptr(%DeltaPath) %p, i1 %root) {
+	; A bad root must fail even with a matching parent key.
+	&if %root {
+		%p[0]/target/root[0] = xor i8 %p[0]/target/root[0], 1
+	; A bad key must fail even with a matching prior root.
+	} &else {
+		%p[0]/target/hash[0] = xor i8 %p[0]/target/hash[0], 1
+	}
+	&ret
+}
+
+; Read back the successful cold replay counters without another admission.
+define void @panel_work(ptr(&const %Suffix) %s, ptr(i64) %out) {
+	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(%s[0]/work[0]), i64 56, i1 false)
+	&ret
+}
+
+; This check uses the same linked SQLite image and open private connection.
+declare i32 @sqlite3_prepare_v2(ptr, ptr(&const i8), i32, ptr(ptr), ptr)
+declare i32 @sqlite3_step(ptr)
+declare i64 @sqlite3_column_int64(ptr, i32)
+declare i32 @sqlite3_finalize(ptr)
+
+; Together with all distinct successful point reads, this excludes extra keys.
+define i1 @panel_count(ptr(%Run) %r, i64 %n) {
+	&try icmp eq i1 %r[0]/native, false
+	~stmt: ptr = null
+	&try icmp eq i32 &(@sqlite3_prepare_v2(%r[0]/store/ctx, &z"SELECT count(*) FROM rx", -1, &addr(~stmt), null)), 0
+	~ok: i1 = false
+	; No result may be accessed until SQLite supplies a row.
+	&if icmp eq i32 &(@sqlite3_step(~stmt)), 100 {
+		~ok = icmp eq i64 &(@sqlite3_column_int64(~stmt, 0)), %n
+		~ok = and i1 ~ok, &(icmp eq i32 &(@sqlite3_step(~stmt)), 101)
+	}
+	&try icmp eq i32 &(@sqlite3_finalize(~stmt)), 0
+	&ret ~ok
+}
