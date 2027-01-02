@@ -149,9 +149,14 @@ require binary keys and values. Insert-only writes explicitly ignore
 key conflicts and require one inserted row for success. An explicit
 rollback discards the entire transaction.
 
-After `make storage-sqlite`, run
-`python3 -B verification/storage/transactions.py`. This compiles the
-native adapter and uses a temporary database per optimization level.
+Run `python3 -B verification/storage/native_transactions.py` after
+`make setup` to check the native journal without SQLite. The standalone
+checks cover ordered reads, capacity limits, rollback, cold reopen and
+lost commit acknowledgments.
+
+For the combined suite, run `make storage-sqlite` followed by
+`python3 -B verification/storage/transactions.py`. The launcher uses
+temporary stores and builds all fixtures at `-O3` only.
 Checks include two competing writers, reader release, commit timeout,
 rollback denial, automatic rollback, rollback
 after a duplicate insert, read-only refusal, binary values, insufficient
