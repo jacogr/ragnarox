@@ -15,7 +15,8 @@ import tempfile
 from faults import instrument
 from generation_copy import unchanged
 from incremental import BUILD, PathBuffer, require
-from resume import Resumed, bind, build, reject, seed
+from matched import NATIVE_FLAGS
+from resume import Resumed, bind, build, profile_flags, reject, seed
 from stream_writer import history, recover
 
 
@@ -147,8 +148,7 @@ def main():
         folder = Path(tmp)
         clean = build(folder, level, Path(__file__).with_name("resume.xlls"), args.large)
         image = instrument(folder, level, Path(__file__).with_suffix(".xlls"),
-                           (BUILD / "storage/sqlite3.o",), rename_owner="pair.replace",
-                           flags=("-Dstorage_runs",) if args.large else ())
+                           rename_owner="pair.replace", flags=NATIVE_FLAGS + profile_flags(args.large))
         lib = bind(c.CDLL(str(image)))
         require(lib.rx_stream_limit() == (4096 if args.large else 1024), "fault profile")
         lib.rx_fault_arm.argtypes = [c.c_uint64, c.c_int]

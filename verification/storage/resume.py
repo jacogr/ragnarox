@@ -19,10 +19,14 @@ from prefix_pair import directory
 from stream_writer import Stream, fresh, history, native, preflight, session
 
 
+def profile_flags(large):
+    """Select the same stream capacity for the clean and interrupted writers."""
+    return ("-Dstorage_runs",) if large else ()
+
+
 def build(out, level, source, large=False):
     """Compile the selected profile without changing ordinary project flags."""
-    flags = ("-Dstorage_runs",) if large else ()
-    return build_prefix(out, level, source, flags=flags)
+    return build_prefix(out, level, source, flags=profile_flags(large))
 
 
 def bind(lib, reuse=True, indexed=True):

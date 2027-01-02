@@ -9,7 +9,6 @@ from collections import Counter, defaultdict
 import ctypes as c
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -19,7 +18,7 @@ from time import perf_counter_ns
 
 from growth import capture
 from incremental import BUILD, bind_path, latency, require
-from matched import bind_library
+from matched import bind_library, expand_native, link_native
 from prefix_pair import bind
 from reopen import bind_reader
 from startup import fixtures, study, verify_journal, worker
@@ -87,18 +86,14 @@ def instrument(text):
 
 
 def build(root):
-    """Compile both images from one expansion, with identical flags and SQLite object."""
+    """Compile both images from one expansion, with identical native flags."""
     source = Path(__file__).with_suffix(".xlls")
     control, traced = root / "control.ll", root / "traced.ll"
-    subprocess.run([BUILD.parent / "tools/native-xllc", "expand", source, "-o", control], check=True,
-                   cwd=BUILD.parent)
+    expand_native(source, control, compiler=BUILD.parent / "tools/native-xllc")
     traced.write_text(instrument(control.read_text()))
-    clang = os.environ.get("CLANG") or str(Path(os.environ.get("LLVM_BIN", "")) / "clang")
-    mode = "-dynamiclib" if sys.platform == "darwin" else "-shared"
     # Preserve the unmodified expansion as the paired control.
     for ir in (control, traced):
-        subprocess.run([clang, mode, "-O3", "-fPIC", ir, BUILD / "storage/sqlite3.o",
-                        "-o", ir.with_suffix(".so")], check=True)
+        link_native(ir, "-O3")
 
 
 def image_ids(root):
