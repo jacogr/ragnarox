@@ -36,7 +36,7 @@ class NativeStopped(unittest.TestCase):
         self.prefix = self.one + self.first
         self.second = operation(b"a\0", b"", True) + operation(b"a\0", b"last", True)
         self.head = self.append(self.second)
-        self.log = (self.db / "log").read_bytes()
+        self.log = self.prefix + self.head + self.second
         self.rows = {b"a\0": b"last", b"": b""}
 
     def append(self, payload, *, identity=None, number=2, previous=None, adjust=0):
@@ -51,10 +51,61 @@ class NativeStopped(unittest.TestCase):
         (self.db / "log").write_bytes(log)
         (self.db / "tip").write_bytes(head)
 
-    def read(self, head=None, identity=None):
+    def read(self, head=None, identity=None, *, include_files=False):
         """Supply the independently constructed expected identity and exact tip."""
         return read_native_stopped(self.root, store_id=self.identity if identity is None else identity,
-                                   trusted_tip=self.head if head is None else head)
+                                   trusted_tip=self.head if head is None else head,
+                                   include_files=include_files)
+
+    def test_snapshot(self):
+        """Check exact overwritten bytes, a zero-length gate and a pinned empty history."""
+        expected = {"db/lock": b"", "db/log": self.log, "db/tip": self.head}
+        sizes = {"db/lock": 0, "db/log": len(self.log), "db/tip": 213}
+        snapshot = self.read(include_files=True)
+        self.install(b"", self.zero)
+        self.assertEqual(snapshot, (self.rows, expected, sizes))
+        expected.update({"db/log": b"", "db/tip": self.zero})
+        sizes["db/log"] = 0
+        self.assertEqual(self.read(self.zero, include_files=True), ({}, expected, sizes))
+
+    def test_capture_reads(self):
+        """Require one pass over the tip and log while both locks exclude writers."""
+        read = os.read
+        observed = bytearray()
+
+        def guarded(fd, count):
+            """Probe lock exclusion independently at each descriptor read."""
+            # Neither a new owner nor a direct writer may enter during capture.
+            for path in (self.root, self.db / "lock"):
+                probe = os.open(path, os.O_RDONLY)
+                # A nonblocking exclusive probe must fail while capture holds the lock.
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Release even an unexpectedly acquired lock before the next check.
+                finally:
+                    os.close(probe)
+            data = read(fd, count)
+            observed.extend(data)
+            return data
+
+        with patch("restart.os.read", guarded):
+            self.read(include_files=True)
+        self.assertEqual(observed, self.head + self.log)
+
+    def test_capture_refusals(self):
+        """Never return a partial snapshot or fall back to another archive."""
+        with self.assertRaises(ValueError):
+            self.read(identity=bytes(97), include_files=True)
+        with self.assertRaises(ValueError):
+            self.read(self.one, include_files=True)
+        self.install(self.log[:-1] + b"!", self.head)
+        with self.assertRaisesRegex(ValueError, "payload digest"):
+            self.read(include_files=True)
+        self.install(self.log, self.head)
+        (self.root / "node.sqlite").touch()
+        with self.assertRaisesRegex(ValueError, "owner inventory"):
+            self.read(include_files=True)
 
     def test_exact_history(self):
         """Accept repeated upserts and only the explicitly pinned empty store."""
@@ -184,9 +235,12 @@ class NativeStopped(unittest.TestCase):
                 if len(seen) == fail + 1:
                     raise OSError("close failed")
 
-            with patch("restart.os.close", checked), self.assertRaisesRegex(OSError, "close failed"):
-                self.read()
-            self.assertEqual(len(set(seen)), 5)
+            # Neither rows nor a complete capture can escape a failed close.
+            for capture in (False, True):
+                seen.clear()
+                with patch("restart.os.close", checked), self.assertRaisesRegex(OSError, "close failed"):
+                    self.read(include_files=capture)
+                self.assertEqual(len(set(seen)), 5)
             self.assertEqual(self.read(), self.rows)
 
 

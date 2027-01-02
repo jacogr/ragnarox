@@ -46,7 +46,7 @@ def replay_mutations(rows, payload):
         rows[key] = value
 
 
-def replay_native(log, store_id, trusted_tip):
+def replay_native(log, store_id, trusted_tip, *, capture=None):
     """Read only the exact externally pinned history and reconstruct every link."""
     anchor = b"RXT1" + store_id + bytes(48) + digest(b"")
     previous = anchor + digest(anchor)
@@ -72,12 +72,16 @@ def replay_native(log, store_id, trusted_tip):
             offset += len(part)
         require(digest(payload) == header[149:181], "payload digest")
         replay_mutations(rows, bytes(payload))
+        # Retain exactly the verified wire bytes only for a requested snapshot.
+        if capture is not None:
+            capture.extend(header)
+            capture.extend(payload)
         previous, generation = header, number
     require(previous == trusted_tip and not os.read(log, 1), "trusted head")
     return rows
 
 
-def read_native_stopped(directory, *, store_id, trusted_tip):
+def read_native_stopped(directory, *, store_id, trusted_tip, include_files=False):
     """Inspect an isolated full store under a trusted parent with independently supplied pins."""
     require(type(store_id) is bytes and len(store_id) == 97 and store_id[-1] == 0, "full store ID")
     require(type(trusted_tip) is bytes and len(trusted_tip) == TIP_SIZE, "trusted tip length")
@@ -104,8 +108,19 @@ def read_native_stopped(directory, *, store_id, trusted_tip):
         require(os.fstat(gate).st_size == 0, "nonempty gate")
         require(set(os.listdir(db)) == {"lock", "log", "tip"}, "native inventory")
         tip = acquire("tip", db)
-        require(os.read(tip, TIP_SIZE + 1) == trusted_tip, "tip mismatch")
-        return replay_native(acquire("log", db), store_id, trusted_tip)
+        head = os.read(tip, TIP_SIZE + 1)
+        require(head == trusted_tip, "tip mismatch")
+        log = acquire("log", db)
+        # Ordinary audits stream the history without retaining a second copy.
+        if not include_files:
+            return replay_native(log, store_id, trusted_tip)
+
+        # The gate was checked empty. Capture the log during replay under both locks.
+        raw = bytearray()
+        rows = replay_native(log, store_id, trusted_tip, capture=raw)
+        members = {"db/lock": b"", "db/log": bytes(raw), "db/tip": head}
+        sizes = {name: len(data) for name, data in members.items()}
+        return rows, members, sizes
 
 
 def read_stopped(directory, *, include_file=False):

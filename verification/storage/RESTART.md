@@ -189,3 +189,10 @@ tip. Pending files and later generations fail. No files are repaired.
 The resulting byte map can be passed to the separate logical checks in
 `inspect`. Journal verification alone cannot authorize signing or detect
 rollback of both the archive and the caller's trusted inputs.
+
+For a disposable stopped capture, pass `include_files=True` to return
+`(rows, members, sizes)`. The `members` and `sizes` maps use the relative names `db/lock`,
+`db/log` and `db/tip`. Each size counts bytes in the corresponding raw
+member. The reader retains the verified bytes during replay under both
+locks. Use those bytes for checksums and copies. The default returns
+only rows and does not retain the complete log.
