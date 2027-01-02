@@ -145,6 +145,11 @@ class Owner:
     def open(self, head=ZERO, *, create=False, limits=(4096, 8, 1024), identity=IDENTITY,
              fault=False, reject=False, reuse=False):
         """Close the borrowed parent immediately to check descriptor independence."""
+        ok = self.try_open(head, create=create, limits=limits, identity=identity, fault=fault, reuse=reuse)
+        require(ok != reject, ("open", create, limits, reject))
+
+    def try_open(self, head, *, limits, identity, create=False, fault=False, reuse=False):
+        """Return the actual admission decision when competing for ownership."""
         n, count, m = limits
         lease = self.leases[-1] if reuse else c.create_string_buffer(self.lease_size)
         self.leases.append(lease)
@@ -156,10 +161,10 @@ class Owner:
         # The owner must use its own open file description.
         finally:
             os.close(fd)
-        require(ok != reject, ("open", create, limits, reject))
         # Never replace active storage on an unsuccessful second open.
         if ok:
             self.buffers = log, rows, stage
+        return ok
 
     def close(self, fault=False):
         """Check terminal cleanup before retiring all scratch storage."""

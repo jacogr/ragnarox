@@ -1,62 +1,75 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Independent signed Tiny deliveries against a reopened native fork."""
 
 import ctypes as c
-from hashlib import blake2b
 from pathlib import Path
 import sys
+
+from fork_archive import damage, GENESIS, journal, seal
+from history_model import selection
+from prefix import le
+from resident import Owner, bind, require
+from restart import digest, read_native_stopped
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "verification/finality"))
 from vote import View, views, message, ed25519
 
 
-def damage(image, path, sql):
-    """Apply one physical row mutation with the same linked SQLite engine."""
-    image.sqlite3_open.argtypes = [c.c_char_p, c.POINTER(c.c_void_p)]
-    image.sqlite3_exec.argtypes = [c.c_void_p, c.c_char_p, c.c_void_p, c.c_void_p, c.c_void_p]
-    image.sqlite3_changes.argtypes = image.sqlite3_close.argtypes = [c.c_void_p]
-    db = c.c_void_p()
-    # Setup failure cannot stand in for rejection of damaged evidence.
-    if image.sqlite3_open(path, c.byref(db)):
-        raise ValueError("cannot open test database")
-    # Require exactly one damaged row.
-    try:
-        # Keep deletion tests independent of the manifest codec.
-        if image.sqlite3_exec(db, sql.encode(), None, None, None) or image.sqlite3_changes(db) != 1:
-            raise ValueError(sql)
-    # Release the session before reopening through the public adapter.
-    finally:
-        # Require a clean close even after an unsuccessful mutation.
-        if image.sqlite3_close(db):
-            raise ValueError("cannot close test database")
-
-
-def exercise(image, path):
+def exercise(image, root, store_id, txs, left, limits):
     """Compare every delivery revision and the full surviving wire sequence."""
-    run = image.rx_ballots
-    run.argtypes = [c.c_char_p, *([c.c_uint64] * 5), c.c_bool, c.POINTER(View)]
+    lib = bind(image)
+    run = lib.rx_ballots
+    run.argtypes = [c.c_void_p, *([c.c_uint64] * 4), c.c_bool, c.POINTER(View)]
     run.restype = c.c_uint64
     keys = ed25519(6, b"")[0]
-    genesis = blake2b(bytes(297), digest_size=32).digest()
+    genesis = GENESIS
+    counts = {}
+
+    def call(path, script, args, append=None):
+        """Reopen at an independent tip and authenticate every resulting byte."""
+        owner = Owner(lib, path)
+        owner.open(journal(store_id, script)[0], identity=store_id, limits=limits)
+        result = run(owner.p, *args)
+        # Only the six first deliveries should publish.
+        if append:
+            script.append(append)
+        head, rows, log = journal(store_id, script)
+        require(lib.state(owner.p, head, sum(map(len, script)), int(bool(append)), False), "receipt")
+        owner.close()
+        require(read_native_stopped(path, store_id=store_id, trusted_tip=head) == rows, "ballot rows")
+        require((path / "db/log").read_bytes() == log, "ballot history")
+        return result
 
     def signed(phase, voter, root, number=9):
         """Keep the same signed header and vary the posterior root."""
         body = message(genesis, 17, number, phase, voter, bytes(297), bytes([root]) * 32)
         return body + ed25519(1, body, first=voter)[1]
 
-    def read(votes=(), commits=(), *, number=9, stale=False, cap=None, public=keys):
+    def read(votes=(), commits=(), *, number=9, stale=False, cap=None, public=keys, path=root, script=txs):
         """Read with exact byte capacity unless explicitly shortened."""
         wires = (*votes, *commits)
         size = sum(map(len, wires)) if cap is None else cap
-        return run(path, len(path) + 1, number, len(votes), len(commits), size, stale,
-                   views(public, genesis, *wires))
+        return call(path, script, (number, len(votes), len(commits), size, stale,
+                   views(public, genesis, *wires)))
 
-    def put(wire, stale=False):
+    def put(wire, stale=False, delivery=None):
         """Open, deliver and close without sharing a handle with the next call."""
-        return run(path, len(path) + 1, 0, 0, 0, 0, stale, views(keys, genesis, wire))
+        append = None
+        # The test script supplies slot and round independently of the decoded wire.
+        if delivery:
+            number, slot, revision = delivery
+            prefix = b"L" + le(17) + le(number)
+            ranks = counts.setdefault(number, bytearray(12))
+            key = prefix + slot.to_bytes(2, "little") + bytes([ranks[slot]])
+            replace = any(ranks)
+            ranks[slot] += 1
+            manifest = seal(prefix + digest(genesis + keys) + ranks)
+            append = [(key, wire, False), (prefix, manifest, replace),
+                      selection(revision, left, left, observed=4)]
+        return call(root, txs, (0, 0, 0, 0, stale, views(keys, genesis, wire)), append)
 
     def expect(actual, expected):
         """Keep checks active under optimized Python."""
@@ -66,7 +79,7 @@ def exercise(image, path):
 
     start = read()
     # A missing initial snapshot would make the rejection cases vacuous.
-    if not start or start == 2**64 - 1:
+    if start != 21:
         raise ValueError("cannot read empty round")
     a, b, extra = (signed(1, 0, root) for root in range(3))
     c1, c2 = signed(2, 5, 0), signed(2, 5, 1)
@@ -74,9 +87,11 @@ def exercise(image, path):
     expect(put(signed(0, 0, 0)), 0)
     expect(put(a, True), 0)
     # Retain the first two targets and ignore verified excess deliveries.
-    for wire, offset in ((late, 0), (c1, 1), (a, 2), (a, 3), (b, 3), (extra, 4),
-                         (c2, 4), (early, 5), (b, 6)):
-        expect(put(wire), start + offset)
+    for wire, offset, delivery in (
+            (late, 0, (10, 4, 22)), (c1, 1, (9, 11, 23)), (a, 2, (9, 0, 24)),
+            (a, 3, None), (b, 3, (9, 0, 25)), (extra, 4, None),
+            (c2, 4, (9, 11, 26)), (early, 5, (8, 3, 27)), (b, 6, None)):
+        expect(put(wire, delivery=delivery), start + offset)
     bad = extra[:-1] + bytes([extra[-1] ^ 1])
     expect(put(bad), 0)
     votes, commits = (a, b), (c1, c2)
@@ -87,17 +102,12 @@ def exercise(image, path):
     expect(read(votes, commits, cap=4 * len(a) - 1), 0)
     expect(read(votes, commits, public=keys[:32] + keys[64:96] + keys[32:64] + keys[96:]), 0)
 
-    file = Path(path.decode())
-    clean = file.read_bytes()
-    prefix = (b"L" + (17).to_bytes(8, "little") + (9).to_bytes(8, "little")).hex()
-    second = f"{prefix}000001"
-    # Test missing rows, missing counts, bad signatures and duplicate targets.
-    for sql in (f"DELETE FROM rx WHERE k=x'{second}'",
-                f"DELETE FROM rx WHERE k=x'{prefix}'",
-                f"UPDATE rx SET v=x'{bad.hex()}' WHERE k=x'{second}'",
-                f"UPDATE rx SET v=x'{a.hex()}' WHERE k=x'{second}'",
-                f"UPDATE rx SET v=x'{c1.hex()}' WHERE k=x'{second}'"):
-        damage(image, path, sql)
-        expect(read(votes, commits), 0)
-        file.write_bytes(clean)
+    prefix = b"L" + le(17) + le(9)
+    second = prefix + bytes([0, 0, 1])
+    # Cover missing rows and counts, invalid signatures, duplicates and wrong phases.
+    for index, (key, value) in enumerate(((second, None), (prefix, None), (second, bad),
+                                          (second, a), (second, c1))):
+        path = root.parent / f"ballot-{index}"
+        edits = damage(path, store_id, txs, key, value)
+        expect(read(votes, commits, path=path, script=edits), 0)
         expect(read(votes, commits), start + 6)

@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Structural fork fixtures exercise storage after the admission boundary.
-&import <rx-storage-tests:votes> { @votes.exercise }
+&include "votes.xlls"
 &import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
 &import <lib:slice> { %Bytes, @slice.from }
 &import <lib:str> { @str.equal }
@@ -16,7 +16,7 @@
 &import <rx-storage:snapshot> { %SnapshotSpace, @storage.snapshot }
 &import <rx-storage:backend> { %Store, @store.begin, @store.finish, @store.write }
 &import <rx-storage:catalog> { %CatalogBytes, %Catalog, @catalog.read }
-&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+
 
 &import <rx-storage:recovery> { %HistorySpace, @storage.history }
 &import <rx-storage:heads> { %Heads, %HeadsSpace, @storage.heads, @storage.select }
@@ -33,22 +33,11 @@
 &import <rx-assurance:issue> { %AssuranceRequest }
 &import <rx-stf:assurancecheck> { @assurances.message }
 
-declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
-declare i32 @sqlite3_busy_timeout(ptr, i32)
-
-; Simulate losing the commit acknowledgement after durable acquisition.
-define private i1 @lost.reply(ptr %db, i1 %commit) {
-	&try %commit
-	~sql: %Bytes = &s"COMMIT\00"
-	%rc = call i32 @sqlite3_exec(ptr %db, ptr ~sql/data, ptr null, ptr null, ptr null)
-	&ret false
-}
-
-; An import becomes visible at one revision and survives independent reopen.
-define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
-	%path = @slice.from<&const i8>(%file, %length)
+; The host checks the closed bytes and opens a fresh lease at each checkpoint.
+; Mode one denotes a lost acknowledgment and mode two the final release.
+define i1 @rx_history(ptr(%Probe) %owner, ptr(i1 (i8)) %cycle) {
 	%cfg = @config.tiny()
-	~s = &try(success) @sqlite.open(%path)
+	~s = %owner[0]/store
 	; A read cannot synthesize a missing clock or accept a malformed seal.
 	&try @store.begin(~s, true)
 	&try(none) @time.read(~s)
@@ -123,8 +112,8 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	%staged = &try(success) @time.read(~s)
 	&try icmp eq i64 %staged, 600
 	&try !@store.finish(~s, false)
-	&try @sqlite.close(~s)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	&try @store.begin(~db, true)
 	&try !@time.advance(~db, 499)
 	&try !@store.finish(~db, false)
@@ -229,17 +218,18 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	&try icmp eq i8 %missing/status, &ReservationStatus::Absent
 	&try !@storage.proposal.complete(%cfg, ~db, %selected, ~p, ~c/block/wire, ~sign)
 	; An uncertain commit confers no authority, even after retry.
-	~lost = ~db
-	~lost/end = @lost.reply
+	%owner[0]/lose = true
 	~other = ~p
 	~other/signer = &s"1123456789abcdefghijklmnopqrstuv"
-	&try(none) @storage.proposal(%cfg, ~lost, %selected, ~other, ~sign)
+	&try(none) @storage.proposal(%cfg, ~db, %selected, ~other, ~sign)
+	&try %cycle(1)
+	~db = %owner[0]/store
 	%uncertain = &try(success) @storage.proposal(%cfg, ~db, %selected, ~other, ~sign)
 	&try icmp eq i8 %uncertain/status, &ReservationStatus::Pending
 	%new = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
 	&try icmp eq i8 %new/status, &ReservationStatus::Acquired
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	%pending = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
 	&try icmp eq i8 %pending/status, &ReservationStatus::Pending
 	~unsigned[0] = xor i8 ~unsigned[0], 1
@@ -252,8 +242,8 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	~c/wire[296] = 9
 	&try !@storage.proposal.complete(%cfg, ~db, %selected, ~p, ~c/block/wire, ~sign)
 	~c/wire[296] = 0
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	%replay = &try(success) @storage.proposal(%cfg, ~db, %selected, ~p, ~sign)
 	&try icmp eq i8 %replay/status, &ReservationStatus::Complete
 	&try @str.equal(%replay/signed, ~c/block/wire)
@@ -292,8 +282,8 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	~inputs/row = ~space/raw
 	~e/received = 650
 	&try @storage.observe(%cfg, ~db, ~e, ~inputs)
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	~other/slot/value = 8
 	%denied = &try(success) @storage.proposal(%cfg, ~db, %changed, ~other, ~sign)
 	&try icmp eq i8 %denied/status, &ReservationStatus::Refused
@@ -359,8 +349,8 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	%acquired = &try(success) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Acquire, zeroinitializer, ~row)
 	&try icmp eq i8 %acquired/status, &ReservationStatus::Acquired
 	&try(none) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Complete, ~no, ~row)
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	~opposite = ~j
 	~opposite/message = &s"\6A\61\6D\5F\69\6E\76\61\6C\69\64\09\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
 	%refused = &try(success) @storage.judgment(%cfg, ~db, %rev, ~opposite, &StatementAction::Acquire, zeroinitializer, ~row)
@@ -382,8 +372,8 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	%reserved = &try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Acquire, zeroinitializer, ~row)
 	&try icmp eq i8 %reserved/status, &ReservationStatus::Acquired
 	&try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Complete, ~response, ~row)
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	%cached = &try(success) @storage.judgment(%cfg, ~db, %rev, ~j, &StatementAction::Read, zeroinitializer, ~row)
 	&try @str.equal(%cached/signed, ~yes)
 	~request/validator = 1
@@ -395,7 +385,7 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	%blocked = &try(success) @storage.assurance(%cfg, ~db, %rev, ~parent, ~request, &StatementAction::Acquire, zeroinitializer, ~row)
 	&try icmp eq i8 %blocked/status, &ReservationStatus::Refused
 	; Verify round reservations against the eligible reopened fork.
-	&try @votes.exercise(~db, %path, ~g/block/target/hash, @lost.reply)
+	&try @votes.exercise(~db, %owner, ~g/block/target/hash, %cycle)
 	~view: %SnapshotSpace
 	~view/map = ~space/map
 	~view/raw = ~space/raw
@@ -419,37 +409,33 @@ define i1 @rx_history(ptr(&const i8) %file, i64 %length) {
 	&try icmp eq i64 %right/ancestry/len, 1
 	&try @str.equal(%right/block/state/data[0]/value, &s"right")
 	%left = &try(success) @storage.snapshot(%cfg, ~db, ~c/block/target/hash, ~c/block/target/root, 8, ~view)
-	&try @sqlite.close(~db)
+	&try %cycle(2)
 	&try @str.equal(%left/block/state/data[0]/value, &s"third")
 	&try icmp eq i64 %left/ancestry/len, 3
 	&try @str.equal(%left/ancestry/data[0], ~c/block/target/header)
 	&try @str.equal(%left/ancestry/data[1], ~a/block/target/header)
 	&ret @str.equal(%left/ancestry/data[2], ~g/block/target/header)
 }
-%Worker = &struct { db: %Store, read: %HeadsSpace, buffers: [800 x i8], heads: %Heads }
 
-; Size the opaque worker storage for this native build.
-define i64 @rx_worker_size() {
-	&ret &sizeof(%Worker)
-}
-
-; Establish each connection before synchronizing the reservation race.
-define i1 @rx_worker_open(ptr(%Worker) %worker, ptr(&const i8) %file, i64 %length) {
-	%path = @slice.from<&const i8>(%file, %length)
-	%worker[0]/db = &try(success) @sqlite.open(%path)
-	; A competing BEGIN IMMEDIATE can briefly block even the winner's
-	; COMMIT. Allow bounded lock waits only on these test connections.
-	; Each worker still makes exactly one reservation attempt.
-	%rc = call i32 @sqlite3_busy_timeout(ptr %worker[0]/db/ctx, i32 2000)
-	&try icmp eq i32 %rc, 0
-	%worker[0]/read/best = @slice.from(&addr(%worker[0]/buffers[0]), 400)
-	%worker[0]/read/finalized = @slice.from(&addr(%worker[0]/buffers[400]), 400)
-	%worker[0]/heads = &try(success) @storage.heads(@config.tiny(), %worker[0]/db, %worker[0]/read)
-	&ret %worker[0]/heads/eligible
+; Each admitted worker reads heads from its own lease before one proposal attempt.
+define i8 @rx_attempt(ptr(%Probe) %owner) {
+	~db = %owner[0]/store
+	~read: %HeadsSpace
+	~buffers: [800 x i8]
+	~read/best = @slice.from(&addr(~buffers[0]), 400)
+	~read/finalized = @slice.from(&addr(~buffers[400]), 400)
+	%cfg = @config.tiny()
+	; Failed admission or an ineligible fork cannot stand in for Pending.
+	&if %heads = @storage.heads(%cfg, ~db, ~read) {
+		; Only an eligible caller can acquire a reservation.
+		&if !%heads/eligible { &ret 255 }
+		&ret @worker.propose(~db, %heads)
+	}
+	&ret 255
 }
 
 ; Each child exits without closing its session after the transaction.
-define i8 @rx_attempt(ptr(%Worker) %worker) {
+define private i8 @worker.propose(&const %Store ~db, %Heads %heads) {
 	%cfg = @config.tiny()
 	~tmp: [800 x i8]
 	~row: [256 x i8]
@@ -462,7 +448,7 @@ define i8 @rx_attempt(ptr(%Worker) %worker) {
 	~p/slot/value = 10
 	~p/digest = &s"0123456789abcdefghijklmnopqrstuv"
 	; The role sees an acquisition only after commit.
-	&if %out = @storage.proposal(%cfg, %worker[0]/db, %worker[0]/heads, ~p, ~space) {
+	&if %out = @storage.proposal(%cfg, ~db, %heads, ~p, ~space) {
 		&ret add i8 %out/status, 0
 	}
 	&ret 255

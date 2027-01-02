@@ -7,9 +7,8 @@ import ctypes as c
 from pathlib import Path
 
 from fixture_runner import invoke, native, workspace
-import race
+import native_history
 import native_progress
-import ballots
 import legacy
 import commit
 import native_transactions
@@ -94,15 +93,7 @@ def exercise(source, symbol):
         if symbol == "rx_transactions":
             incompatible(image, out, LEVEL)
             seek_archive(image, out)
-        path = invoke(image, source, symbol, out, LEVEL)
-        # Reuse the eligible fork left by the history fixture.
-        if symbol == "rx_history":
-            race.compete(image, path)
-            # Reopen the same fork with a separate finality bridge.
-            bridge = out / "ballots"
-            bridge.mkdir()
-            ballots.exercise(native(bridge, "ballots.xlls", LEVEL), path)
-            print(LEVEL, "signed ballots passed")
+        invoke(image, source, symbol, out, LEVEL)
         print(LEVEL, source, "passed")
 
 
@@ -139,7 +130,7 @@ def main():
     with workspace() as directory:
         out = Path(directory)
         commit.exercise(native(out, "commit.xlls", LEVEL), out)
-    exercise("history.xlls", "rx_history")
+    native_history.exercise(LEVEL)
     native_progress.exercise(LEVEL)
     custody()
 
