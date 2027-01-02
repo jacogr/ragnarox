@@ -71,14 +71,18 @@ class Stream:
 
     def __init__(self, lib, case, limit):
         """Use the host oracle only to allocate and check the test workload."""
+        self.allocate(lib, case, limit)
+        with directory(self.h.directory) as parent:
+            self.opened = lib.rx_stream_open(self.handle, parent, self.h.identity, self.locations, self.targets, limit)
+
+    def allocate(self, lib, case, limit):
+        """Share disjoint writer buffers between fresh and resumed sessions."""
         self.lib, self.case, self.h = lib, case, case.old
         self.handle = c.create_string_buffer(lib.rx_stream_size())
         self.locations = c.create_string_buffer(limit * lib.rx_location_bytes())
         self.targets = c.create_string_buffer(limit * 97)
         self.scratch = c.create_string_buffer(case.capacity)
         self.path = PathBuffer(lib, self.h.versions)
-        with directory(self.h.directory) as parent:
-            self.opened = lib.rx_stream_open(self.handle, parent, self.h.identity, self.locations, self.targets, limit)
 
     def reader(self):
         """Acquire the read-only adapter for this still-live session."""

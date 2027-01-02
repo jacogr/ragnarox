@@ -36,16 +36,10 @@ define i1 @restart.accept(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) 
 
 ; Locate the requested parent and prepare its complete checkpoint path.
 ; History rows are ordered by publication, which can alternate siblings.
-define private i1 @restart.stage(&const %Store ~reader, ptr(&const %AcceptedRow) %rows, i64 %last,
-		%Bytes %candidate, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits,
-		&ref %JournalSession ~sink) {
+define i1 @restart.parents(&const %Store ~reader, ptr(&const %AcceptedRow) %rows, i64 %last,
+		%Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits, &ref %DeltaPath ~state, &ref i64 ~at) {
 	%depth = zext i8 %rows[%last]/target/depth to i64
-	&try icmp ugt i64 %depth, 0
 	&try icmp ult i64 %depth, 8
-	&try icmp eq i64 %candidate/len, &(@load.le64(&addr(%rows[%last]/size[0])))
-	~hash: %Identity
-	@blake2b.256(%candidate, ~hash)
-	&try @restart.equal(~hash, %rows[%last]/digest)
 	~chain: [8 x i64]
 	~child: i64 = %last
 	~left: i64 = %depth
@@ -66,9 +60,8 @@ define private i1 @restart.stage(&const %Store ~reader, ptr(&const %AcceptedRow)
 		}
 	}
 	&try icmp eq i64 ~left, 0
-	~state: %DeltaPath
 	&try @delta.start(%cells, ~state)
-	~at: i64 = 0
+	~at = 0
 	; Keep disjoint value bytes pinned through the last arena edit.
 	&while icmp ult i64 ~i, %depth {
 		%index = ~chain[~i]
@@ -78,6 +71,23 @@ define private i1 @restart.stage(&const %Store ~reader, ptr(&const %AcceptedRow)
 		~at = add i64 ~at, %size
 		~i = add i64 ~i, 1
 	}
+	&ret true
+}
+
+; The one-shot intent must extend a nonempty path.
+define private i1 @restart.stage(&const %Store ~reader, ptr(&const %AcceptedRow) %rows, i64 %last,
+		%Bytes %candidate, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits,
+		&ref %JournalSession ~sink) {
+	%depth = zext i8 %rows[%last]/target/depth to i64
+	&try icmp ugt i64 %depth, 0
+	&try icmp ult i64 %depth, 8
+	&try icmp eq i64 %candidate/len, &(@load.le64(&addr(%rows[%last]/size[0])))
+	~hash: %Identity
+	@blake2b.256(%candidate, ~hash)
+	&try @restart.equal(~hash, %rows[%last]/digest)
+	~state: %DeltaPath
+	~at: i64
+	&try @restart.parents(~reader, %rows, %last, %path, %cells, %edits, ~state, ~at)
 	~store: %Store = @journal.session.adapter(~sink)
 	&ret @delta.put(~store, ~state, %rows[%last]/target, %candidate, %edits)
 }

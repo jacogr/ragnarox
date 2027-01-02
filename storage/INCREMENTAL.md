@@ -867,3 +867,44 @@ count of entries allocated for the largest record.
 | Tiny | 79 | 1,687,184 | 159,811 | 184,771 | 77 |
 | Full fallback | 5 | 2,418,151 | 2,286,580 | 2,351,686 | 16 |
 | Full ticket | 5 | 2,418,751 | 2,287,180 | 2,352,286 | 16 |
+
+### Resuming a nonempty stream
+
+The [resume probe](../verification/storage/resume.xlls) takes the exact
+independently expected RXT1 tip and one accepted row per generation.
+It holds the exclusive journal gate from replay through the last append.
+Generic journal replay can admit replacements and batches. This writer
+also checks each tag, key, value offset, size and digest against the
+single-insert layout and requires the log to end exactly at that tip.
+
+Before lending a reader, reconstruct every version from its own checkpoint.
+Check the signed wire digest and parent, previous root, checkpoint distance
+and Gray Paper state root even on branches outside the next write path.
+Copy the targets and retain 32 bytes per recovered key. Replay reuses the
+4 MiB transaction buffer, up to 8 MiB of pinned path records, 65,536 cells
+and 4,096 edits. The combined index still holds at most 1,024 versions.
+The host supplies the independent manifest and oracle outside these limits.
+This exhaustive check revisits ancestors and scans earlier keys.
+
+The [driver](../verification/storage/resume.py) destroys scratch contents
+before reading the recovered history. It checks ordered maps, inclusive
+ranges, singleton ranges, wires and roots again after continuation and
+after a separate reopen. Every successful put must preserve the entire
+earlier byte prefix. Controls include a resealed transaction with an
+incorrect state, an upsert, equal-root siblings, stale and future tips,
+insufficient scratch and a competing writer.
+
+Nine worker exits interrupt checkpoint publication after a resumed delta.
+Before rename, the old prefix remains readable and resume refuses to
+alter the unpublished tail. After rename, a new process requires the
+advanced tip and appends on both sides of the fork. This experiment
+neither repairs tails nor simulates power loss. It has no RXO1 owner,
+signing authority or production role.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/resume.py --level 0 \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/resume.py --level 3 \
+  --tiny build/incremental-tiny --full build/incremental-full
+```

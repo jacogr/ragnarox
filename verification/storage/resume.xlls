@@ -1,0 +1,91 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. Rebuild the live writer under the same exclusive lock
+; used for subsequent appends. The host supplies independent accepted rows.
+&include "stream_writer.xlls"
+&import <lib:slice> { %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <unistd.h> { @lseek }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.end, @tip.generation, @tip.bytes }
+&import <rx-storage:bounded> { %Location, @bounded.open }
+&import <rx-storage:fileio> { @file.read }
+&import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.get }
+&import <rx-storage:arena> { %Cell }
+&import <rx-storage:changes> { %Change }
+
+; Generic replay admits replacements and multiple operations. Require one
+; immutable insert per header, then independently reconstruct each lineage.
+define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows,
+		&const %Tip ~expected, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits) {
+	&try @str.equal(&(@tip.bytes(~s/pin/head)), &(@tip.bytes(~expected)))
+	&try icmp eq i64 ~s/pin/count, &(@tip.generation(~expected))
+	%fd = ~s/run/files/log
+	&try icmp eq i64 &(@lseek(%fd, 0, 2)), &(@tip.end(~expected))
+	~end: i64 = 0
+	~i: i64 = 0
+	; Advancing by exact header, framing and value lengths excludes batching.
+	&while icmp ult i64 ~i, ~s/pin/count {
+		%tag = add i64 ~end, 213
+		&try icmp eq i64 &(@lseek(%fd, %tag, 0)), %tag
+		~kind: i8
+		&try @file.read(%fd, &(@slice.from<i8>(&addr(~kind), 1)))
+		&try icmp eq i8 ~kind, 0
+		~loc: %Location = ~s/pin/index/data[~i]
+		&try icmp eq i64 ~loc/offset, &(add i64 %tag, 49)
+		&try icmp eq i64 ~loc/size, &(@load.le64(&addr(%rows[~i]/size[0])))
+		&try @restart.equal(~loc/digest, %rows[~i]/digest)
+		&try @str.equal(~loc/key, &(@slice.from<&const i8>(&addr(%rows[~i]/target/hash[0]), 32)))
+		~end = add i64 ~loc/offset, ~loc/size
+		~state: %DeltaPath
+		~at: i64
+		&try @restart.parents(~s/run/store, %rows, ~i, %path, %cells, %edits, ~state, ~at)
+		%dst = &try(success) @slice.sub(%path, ~at, ~loc/size)
+		&try @delta.get(~s/run/store, ~state, %rows[~i]/target, %dst, %edits)
+		&try @stream.link(~s, ~i, %rows[~i], ~state/wire)
+		~s/targets[~i] = %rows[~i]/target
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~end, &(@tip.end(~expected))
+}
+
+; Only locations, targets and the packed key array survive admission.
+; Caller supplies disjoint storage including 32 bytes per recovered key.
+define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
+		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit,
+		ptr(&const %Tip) %expected, ptr(&const %AcceptedRow) %rows, i64 %count,
+		ptr(i8) %keys, ptr(i8) %scratch, i64 %capacity, ptr(i8) %path, i64 %length,
+		ptr(%Cell) %cells, i64 %n, ptr(%Change) %edits, i64 %max) {
+	&try icmp eq i64 &sizeof(%AcceptedRow), 169
+	&try !%s[0]/pin/live
+	&try !%id[0]/light
+	&try icmp ugt i64 %count, 0
+	&try icmp eq i64 %count, &(@tip.generation(%expected[0]))
+	&try icmp ule i64 %count, %limit
+	&try icmp ule i64 %limit, 1024
+	&try icmp ule i64 %capacity, 4194304
+	&try icmp ule i64 %length, 8388608
+	&try icmp ule i64 %n, 65536
+	&try icmp ule i64 %max, 4096
+	&try @rx_pair_lock(&addr(%s[0]/run), %parent)
+	%index = @slice.from(%locations, %limit)
+	%names = @slice.from<i8>(%keys, &(mul i64 %count, 32))
+	%space = @slice.from<i8>(%scratch, %capacity)
+	%ok = @bounded.open(%s[0]/run/files, %id[0], %expected[0], %index, %names, %space,
+		%s[0]/pin, %s[0]/run/store)
+	; Replay failure owns only the gate.
+	&if !%ok {
+		@rx_pair_release(&addr(%s[0]/run))
+		&ret false
+	}
+	%s[0]/id = %id[0]
+	%s[0]/targets = %targets
+	; After replay both descriptors must expire on any disagreement.
+	&if !@resume.verify(%s[0], %rows, %expected[0], &(@slice.from<i8>(%path, %length)),
+			&(@slice.from(%cells, %n)), &(@slice.from(%edits, %max))) {
+		@rx_stream_close(%s)
+		&ret false
+	}
+	&ret true
+}
