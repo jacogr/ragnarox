@@ -263,6 +263,28 @@ the worst-case charge increases by 107 bytes per child on Darwin arm64.
 The actual charge grows only when the owner allocates a new payload.
 A spare counts as one allocation. Empty reports retain metadata only.
 
+The extended owner packs canonical RXB1 records into 65,536-byte chunks.
+Genesis uses its pinned bytes. Each eligible admission obtains a physical
+spare before signing or import, including after a sibling or a retry.
+A record fits entirely in the current tail or starts the spare. The owner
+never searches older tails. It copies only the encoded bytes and advances
+the tail immediately when the chain accepts the header. A full history
+can reopen without obtaining another spare. Any failure after possible
+publication ends the session and requires a cold reopen.
+
+Snapshot reads and encoding have separate 65,536-byte buffers. The driver
+also keeps separate parent and saved replay buffers of the same size.
+Replay compares the entire saved record. Import may reuse the encoding
+buffer after the stable copy. Decoding the stable bytes after import
+keeps accepted headers and wires valid through later appends.
+
+On Darwin arm64 the driver occupies 16,039,680 bytes. The fixed history
+charge is 989,648 bytes plus 131,264 for snapshot and encoding scratch.
+Each allocated chunk, including a spare, costs 65,632 budget bytes.
+The 64-chunk credit of 4,200,448 bytes and the report credit bring the
+maximum history charge to 9,534,800 bytes. Committed record bytes are
+the sum of accepted child record lengths, excluding slack and the spare.
+
 The owner handles one call at a time. The author checks the current body
 and acquires a spare before VRFs and reservation when a quorum is possible.
 Five assurances can split across cores and release nothing. In that case
@@ -302,6 +324,13 @@ for level in 0 3; do
   python3 -B verification/node/authoring.py build/boundary-probe
 done
 ```
+
+To compare retained wires with every archived child, add
+`-Dnode_history -Dnode_record_probe` to the author build and pass
+`--records` to the Python command. Add `--forks DENSE FORK` for two
+stopped slot-61 panels that diverge at slot 43. The probe checks the
+header pointers and reports the minimum and maximum lengths, committed
+bytes, occupied chunks and spare status at capacity.
 
 For the signed payload comparison, build the same author probe with
 `-Dnode_public_tiny -Dnode_author_probe -Dnode_report_probe` only, then

@@ -2,6 +2,7 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <rx-node:owned> { %History, %Children, %Choice, &HistoryLimit, &ChildLimit }
+&import <rx-node:records> { %Records }
 &import <rx-node:recover> { %Recovery, @recover.open }
 &import <rx-node:columns> { %Columns, @columns.open, @columns.restore, @columns.release, @columns.body }
 &import <rx-node:report> { %Retained, %Payloads, @retained.open }
@@ -49,7 +50,7 @@
 %Branch = &struct {
 	recovery: %Recovery, columns: %Columns, live: %Live, online: i1, journal: i1, choice: %Choice, payloads: %Payloads, traced: i64, reports: %Children(%Retained), execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
-	records: %History([65536 x i8]), wires: %History(%Bytes), observations: %Children(%ChainAudit),
+	records: %Records, wires: %History(%Bytes), observations: %Children(%ChainAudit),
 	slots: %Children([2 x %Candidate]), validators: [6 x %ValidatorKey],
 	bestBuf: [4096 x i8], finalBuf: [4096 x i8], parent: [65536 x i8], links: [98304 x i8],
 	headers: [24 x %Bytes], rows: [144 x %StateEntry], entries: [144 x %Entry], order: [144 x i64],
@@ -309,22 +310,34 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain,
 	~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
 	~s/map/order = @slice.from(&addr(~b/order[0]), 144)
 	~s/link = @slice.from(&addr(~b/links[0]), 4096)
-	~s/raw = @slice.from(&addr(~b/records[%i][0]), 65536)
-	%raw = &try(success) @record.encode(~chain/config, ~block, ~s/map, ~s/raw)
+	; Inline records already have stable addresses.
+	&cfg(define != "node_history") { ~s/raw = @slice.from(&addr(~b/records[%i][0]), 65536) }
+	; Keep encoding disjoint from the parent, snapshot and replay original.
+	&cfg(define = "node_history") { ~s/raw = @slice.from(~b/records/encoding, &RecordLimit) }
+	%encoded = &try(success) @record.encode(~chain/config, ~block, ~s/map, ~s/raw)
+	; Copy exactly the canonical bytes before storage.import reuses the output.
+	&cfg(define = "node_history") {
+		%staged = &try(success) @records.stage(~b/records, %encoded)
+		~raw = %staged/bytes
+	}
+	; Keep the normal inline import path unchanged.
+	&cfg(define != "node_history") { ~raw = %encoded }
 	; Compare the entire original record before accepting replayed facts.
 	&if ~b/replaying {
-		&try @str.equal(%raw, ~b/original)
+		&try @str.equal(~raw, ~b/original)
 	; Only newly accepted entries can extend the durable catalog.
 	} &else {
 		&try @storage.import(~chain/config, ~b/db, ~block, ~s)
 	}
-	%copy = &try(success) @record.decode(~chain/config, %raw, @slice.from(&addr(~b/rows[0]), 144), ~s/map)
+	%copy = &try(success) @record.decode(~chain/config, ~raw, @slice.from(&addr(~b/rows[0]), 144), ~s/map)
 	~accepted: %AcceptedBlock
 	~accepted/header = %copy/target/header
 	~accepted/root = %copy/target/root
 	~accepted/sealer = %copy/sealer
 	~accepted/accumulated = %copy/accumulated
 	%index = &try(success) @chain.accept(~chain, ~accepted)
+	; The chain now borrows these bytes even if a later consistency check fails.
+	&cfg(define = "node_history") { @records.commit(~b/records, %staged) }
 	&try icmp eq i64 %index, %i
 	~b/wires[%index] = %copy/wire
 	; Bind the exact admitted slot-two assignment to its retained bytes.
@@ -400,6 +413,8 @@ define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 		&if icmp ult i64 ~b/columns/inbox/count, 5 { &ret true }
 		~b/production/assurances = &try(success) @columns.body(~b/columns)
 	}
+	; Obtain physical backing before any author callback or durable reservation.
+	&cfg(define = "node_history") { &try @records.ensure(~b/records) }
 	; No receive can interleave until produce and accept return. Recheck every
 	; attempt because a sibling may have used an idle spare between calls.
 	&cfg(define = "node_history") {
@@ -426,6 +441,11 @@ define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i64 %index, i64 %seconds) {
 	; Refuse a new entry before reading a parent or touching the archive.
 	&if !@branch.room(~chain) { &ret false }
+	; Local allocation failure terminates the owner, including during replay.
+	&cfg(define = "node_history") {
+		; A bad candidate may leave a spare, never an accepted charge.
+		&if !@records.ensure(~b/records) { &ret(none) }
+	}
 	~parent = &try @branch.parent(~b, ~chain, %index)
 	~arena: %Arena = zeroinitializer
 	&defer @arena.destroy(~arena)
@@ -492,7 +512,10 @@ define i1 @branch.restore(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 		%i = add i64 ~chain/count, 0
 		%item = &try(success) @storage.history(%cfg, ~b/db, %rev, %i, ~index)
 		~s: %SnapshotSpace
-		~s/raw = @slice.from(&addr(~b/records[%i][0]), 65536)
+		; Ordinary restores use the next unused inline record.
+		&cfg(define != "node_history") { ~s/raw = @slice.from(&addr(~b/records[%i][0]), 65536) }
+		; A snapshot must never overwrite a previously admitted tail.
+		&cfg(define = "node_history") { ~s/raw = @slice.from(~b/records/snapshot, &RecordLimit) }
 		~s/slots = @slice.from(&addr(~b/rows[0]), 144)
 		~s/map/entries = @slice.from(&addr(~b/entries[0]), 144)
 		~s/map/order = @slice.from(&addr(~b/order[0]), 144)
@@ -689,6 +712,7 @@ define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, 
 &cfg(define = "node_history") {
 	&import <rx-node:owned> { @history.reserve, @history.selection }
 	&import <rx-node:voter> { @history.voter }
+	&import <rx-node:records> { &RecordLimit, @records.start, @records.ensure, @records.stage, @records.commit }
 	&import <rx-node:report> { @payloads.start, @payloads.ensure }
 	&import <rx-node:produce> { @fixture.mayRelease }
 	&import <llvm:memory> { @llvm.memset.p0.i64 }
@@ -696,7 +720,7 @@ define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, 
 	define i1 @history.branch(&ref %Branch ~owner, &ref %Arena ~arena, &ref i64 ~left) {
 		&try icmp eq ptr ~owner/reports, null
 		~owner/reports = &try(success) @history.reserve<%Retained>(~arena, ~left, &ChildLimit)
-		~owner/records = &try(success) @history.reserve<[65536 x i8]>(~arena, ~left, &HistoryLimit)
+		&try @records.start(~owner/records, ~arena, ~left)
 		~owner/wires = &try(success) @history.reserve<%Bytes>(~arena, ~left, &HistoryLimit)
 		~owner/observations = &try(success) @history.reserve<%ChainAudit>(~arena, ~left, &ChildLimit)
 		~owner/slots = &try(success) @history.reserve<[2 x %Candidate]>(~arena, ~left, &ChildLimit)

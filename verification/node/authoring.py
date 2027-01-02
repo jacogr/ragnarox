@@ -10,10 +10,12 @@ import shutil
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 
 from epochgrid import PIN, digest, fixture
 from panel import ROOT, read_stopped, require
+from restart import decode, read_stopped as read_records, sealed
 from siblings import block
 
 
@@ -22,7 +24,40 @@ def frame(data):
     return struct.pack("<I", len(data)) + data
 
 
-def exercise(binary, root, pin, slot, prefix, limit, sibling=None):
+def check_records(data, directory, count, attempted):
+    """Match the native owner's retained views and allocation against the archive."""
+    rows = read_records(directory)
+    wires = bytearray()
+    lengths = []
+    chunks = used = 0
+    spare = False
+    # Reconstruct placement in acceptance order, including off-best children.
+    for index in range(1, count):
+        target = sealed(rows[b"I" + struct.pack("<Q", index)])[9:]
+        link = sealed(rows[b"H" + target])
+        raw = rows[b"B" + target]
+        _, wire = decode(raw, link[64:], target, link[:32], False)
+        wires.extend(struct.pack("<Q", len(wire)) + wire)
+        require(0 < len(raw) <= 65536, "record length")
+        lengths.append(len(raw))
+        spare = True
+        # A rollover consumes the spare without replenishing it.
+        if not chunks or used + len(raw) > 65536:
+            chunks += 1
+            used = 0
+            spare = False
+        used += len(raw)
+    spare |= attempted
+    credit = (64 - chunks - int(spare)) * 65632
+    # Native release events precede this final length-delimited probe output.
+    expected = struct.pack("<4Q", credit, sum(lengths), used, spare) + wires
+    require(data.endswith(expected), ("record placement or retained wire", count))
+    # Report actual packing separately from the prepaid worst case.
+    if count == 65:
+        print("RXB1", min(lengths), max(lengths), sum(lengths), chunks, spare, file=sys.stderr)
+
+
+def exercise(binary, root, pin, slot, prefix, limit, sibling=None, *, records=False):
     """Try the same proposal with exactly one free entry and with none."""
     def run(directory, capacity, at=0, items=(), refused=False, seal=False, append=False, short=False):
         """Reopen the owner and check callbacks separately from accepted entries."""
@@ -40,6 +75,9 @@ def exercise(binary, root, pin, slot, prefix, limit, sibling=None):
         calls = [n for n, in struct.iter_unpack("<Q", result.stdout[:-32])]
         require(ok == 1 and after == before + int(append), ("author", before, after))
         require(received == (2**64 - 1 if refused else len(items)), "remote admission")
+        # A pending request can acquire backing without publishing a child.
+        if records:
+            check_records(result.stderr, directory, after, bool(at and capacity > before and not append))
         # A previously completed or pending request still reconstructs its two VRFs.
         if at and capacity > before:
             require(calls[:2] == [0, 0] and len(calls) == 2 + int(seal), calls)
@@ -75,6 +113,20 @@ def exercise(binary, root, pin, slot, prefix, limit, sibling=None):
     shutil.copytree(seed, remote)
     run(remote, limit, items=[wire])
     require(read_stopped(remote) == {k: v for k, v in complete.items() if k != key}, "remote import")
+    # Damage a disposable accepted record and require a closed, read-only failure.
+    if records:
+        damaged = root / "damaged"
+        shutil.copytree(signed, damaged)
+        target = sealed(complete[b"I" + struct.pack("<Q", limit - 1)])[9:]
+        block_key = b"B" + target
+        raw = complete[block_key]
+        with closing(sqlite3.connect(damaged / "node.sqlite")) as db:
+            db.execute("update rx set v=? where k=?", (raw[:-1] + bytes([raw[-1] ^ 1]), block_key))
+            db.commit()
+        snapshot = read_records(damaged)
+        require(snapshot != complete, "missing corruption")
+        run(damaged, limit, slot, short=True)
+        require(read_records(damaged) == snapshot, "failed recovery changed rows")
     # An additional older sibling can consume the last record before the author wakes.
     if sibling is not None:
         full = root / "full"
@@ -107,6 +159,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--forks", nargs=2, type=Path, metavar=("DENSE", "FORK"))
+    parser.add_argument("--records", action="store_true", help="check the node_record_probe stream")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         root = Path(directory)
@@ -116,7 +169,7 @@ def main():
         shutil.copyfile(ROOT / "vendor/ark-vrf/data/srs/bls12-381-srs-2-11-uncompressed-zcash.bin", srs)
         header, _, _, record = fixture(root)
         require(digest(header) == PIN, "anchor")
-        exercise(args.binary.resolve(), root, b"RXN1" + bytes([0]) + record, 11, [], 2)
+        exercise(args.binary.resolve(), root, b"RXN1" + bytes([0]) + record, 11, [], 2, records=args.records)
         print("short history author and recovery passed", flush=True)
         # These archived branches share slot 42 and diverge at 43.
         if args.forks:
@@ -126,7 +179,7 @@ def main():
             folder = root / "forks"
             folder.mkdir()
             exercise(args.binary.resolve(), folder, b"RXN1" + bytes([2]) + record,
-                     61, dense + forks[:-1], 65, forks[-1])
+                     61, dense + forks[:-1], 65, forks[-1], records=args.records)
             print("fork-filled last entry and recovery passed", flush=True)
 
 
