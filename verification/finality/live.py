@@ -278,6 +278,7 @@ def split_delivery(image, directory, right):
 
     def send(i, phase, sources):
         """Use only the original signer's copied release, including local delivery."""
+        # Index each phase by the original voter even when only five writers participate.
         for j in sources:
             wire = released[phase, j]
             writers[i].send(wire)
@@ -298,12 +299,14 @@ def split_delivery(image, directory, right):
         complete = phase == 2 and quorum
         ghost = 3 if phase == 2 or quorum else -1
         require(image.rx_live_view(v.obj, ghost, 3 if complete else -1, complete), f"{context} view")
+        # An insufficient prevote set must explicitly deny a signing reservation.
         if phase == 1 and not quorum:
             v.begin(i, 2, refused=True)
+        # Check proof availability separately from the native decision view.
         if phase == 2:
             require(image.rx_live_build(v.obj, c.byref(v.output)) == complete, f"{context} proof gate")
+            # The fifth supporter can differ by side. Proof order is always canonical.
             if complete:
-                # The fifth supporter can differ by side. Proof order is always canonical.
                 prefix = b"RXGJ1" + digest(HEADERS[0]) + struct.pack("<QQ", 0, 1) + target(0) + target(3)
                 items = [struct.pack("<H", j) + target(3) + released[2, j][-64:] for j in sorted(sources)]
                 proofs[i] = v.output.read()
@@ -313,6 +316,7 @@ def split_delivery(image, directory, right):
 
     # Every signer must release before any writer sees the other side's current phase.
     for phase in (1, 2):
+        # Copy each borrowed envelope before another operation can reuse its buffers.
         for i, v in writers.items():
             v.begin(i, phase)
             v.record()
@@ -320,10 +324,13 @@ def split_delivery(image, directory, right):
             released[phase, i] = v.output.read()
         # At exactly five prevotes every writer must already have released its precommit.
         if phase == 2 and len(pins) == 6:
+            # Supply only the outstanding prevote from the opposite group.
             for i in pins:
                 other = right if i in left else left
                 send(i, 1, other[2:])
+        # Finish local delivery everywhere before crossing the four- and five-voter barriers.
         for count in (None, 4, 5):
+            # Check every recipient before any writer receives the next distinct vote.
             for i in pins:
                 local, other = (left, right) if i in left else (right, left)
                 order = local + other
@@ -334,12 +341,14 @@ def split_delivery(image, directory, right):
 
     # The six-writer case also checks that a late supporter survives proof construction.
     if len(pins) == 6:
+        # Both groups must incorporate their missing sixth precommit in the rebuilt proof.
         for i in pins:
             other = right if i in left else left
             send(i, 2, other[2:])
             barrier(i, 2, pins)
 
     snapshots = {}
+    # Apply the locally built proof before capturing each writer's durable history.
     for i, v in writers.items():
         v.apply(2, proofs[i], voter=i)
         v.status(3, 1, 1)
