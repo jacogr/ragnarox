@@ -1,0 +1,206 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verification only. Immutable private namespace except for our own writes.
+; Borrow the unchanged parent through terminal cleanup. No aliases, fork,
+; descriptor manipulation, concurrent access or reuse of consumed storage.
+&include "owner_batch.xlls"
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <rx-storage:tip> { @tip.bytes, @tip.generation }
+&import <rx-storage:files> { @files.member }
+&import <rx-storage:bounded> { @bounded.close }
+&import <fcntl.h> { @openat, &O_DIRECTORY, &O_CLOEXEC, &O_NOFOLLOW }
+&import <unistd.h> { @close }
+
+; Phase 0 fresh, 1 exclusively executing, 2 between replies, 3 consumed.
+; Only the gate survives a successful packet. The pin retains metadata only.
+%PacketSession = &struct {
+	phase: i8, self: ptr(i8), parent: i32, gate: i32, owner: i32,
+	ack: %SuffixReceipt, x: %Batch
+}
+
+; Supply fresh zeroed, stationary storage once per session.
+define i64 @rx_session_size() {
+	&ret &sizeof(%PacketSession)
+}
+
+; Reject copied and nested calls before granting cleanup authority.
+define i1 @packet.ready(&const %PacketSession ~s) {
+	&try icmp eq i8 ~s/phase, 2
+	&try icmp eq ptr ~s/self, &addr(~s/phase)
+	&ret icmp sge i32 ~s/gate, 0
+}
+
+; Consume ownership first. Even a failed close must never be retried.
+define private i1 @packet.drop(&ref i32 ~slot) {
+	%fd = add i32 ~slot, 0
+	; A partial acquisition can leave any later slot empty.
+	&if icmp slt i32 %fd, 0 { &ret true }
+	~slot = -1
+	&ret icmp eq i32 &(@close(%fd)), 0
+}
+
+; A failed finish cannot retract earlier receipts or prove gate release.
+define i1 @rx_session_finish(ptr(%PacketSession) %s) {
+	&try @packet.ready(%s[0])
+	%s[0]/phase = 3
+	&ret @packet.drop(%s[0]/gate)
+}
+
+; Match the entire retained floor before interpreting the new packet.
+; Its dimensions were admitted already. Never parse caller identity over
+; the live stream or run suffix admission on a warm submission.
+define private i1 @packet.capture(&ref %Batch ~x, &const %SuffixReceipt ~ack,
+		ptr(&const i8) %src, i64 %length) {
+	&try icmp uge i64 %length, 1699
+	&try icmp ule i64 %length, 8396516
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~x/header/magic[0]), ptr %src, i64 %length, i1 false)
+	%packet = @slice.from<&const i8>(&addr(~x/header/magic[0]), %length)
+	&try @str.equal(&(@slice.from<&const i8>(%packet/data, 4)), &s"RXQ1")
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~x/header/prior/magic[0]), 636)),
+		&(@slice.from<&const i8>(&addr(~ack/magic[0]), 636)))
+	~x/n = @tip.generation(~ack/final)
+	&try icmp eq i64 ~x/n, ~x/t/s/pin/count
+	&try icmp ule i64 ~x/n, 1024
+	&try icmp eq i64 ~x/b, &(@tip.generation(~ack/base/tip))
+	&try icmp ule i64 ~x/b, ~x/n
+	&try @str.equal(&(@tip.bytes(~ack/final)), &(@tip.bytes(~x/t/s/pin/head)))
+	&try icmp eq ptr ~x/t/s/targets, &addr(~x/t/targets[0])
+	&try icmp eq ptr ~x/t/s/pin/index/data, &addr(~x/t/locations[0])
+	&try icmp eq i64 ~x/t/s/pin/index/len, 1024
+	&try icmp eq ptr ~x/t/s/run/store/ctx, &addr(~x/t/s/pin)
+	~x/m = @load.le64(&addr(~x/header/count[0]))
+	&try icmp ugt i64 ~x/m, 0
+	&try icmp ule i64 ~x/m, 16
+	&try icmp ule i64 ~x/m, &(sub i64 1024, ~x/n)
+	~at: i64 = add i64 1284, &(mul i64 ~x/m, 414)
+	&try icmp uge i64 %length, ~at
+	&try icmp ule i64 &(sub i64 %length, ~at), 8388608
+	~i: i64 = 0
+	; Each record must fit in this capture, even after a larger packet.
+	&while icmp ult i64 ~i, ~x/m {
+		%size = @load.le64(&addr(~x/entries[~i]/row/size[0]))
+		&try icmp ugt i64 %size, 0
+		&try icmp ule i64 %size, 4194255
+		&try icmp ule i64 %size, &(sub i64 %length, ~at)
+		~x/records[~i] = &try(success) @slice.sub(%packet, ~at, %size)
+		~at = add i64 ~at, %size
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~at, %length
+}
+
+; Separate file descriptions keep the bounded reader offset independent.
+; The existing adapter and its locations are private to the same address.
+define private i1 @packet.warm(&ref %Batch ~x, i32 %owner) {
+	&try !~x/t/s/pin/live
+	&try !~x/t/s/pin/active
+	&try !~x/t/s/pin/fenced
+	&try @batch.barriers(~x, %owner, 0)
+	~x/t/s/pin/fd = @files.member(~x/t/s/run/files/dir, &z"log", false)
+	&try icmp sge i32 ~x/t/s/pin/fd, 0
+	~x/t/s/pin/live = true
+	~i: i64 = 0
+	; The packet guard excludes every other reader through run installation.
+	&while icmp ult i64 ~i, ~x/m {
+		&try @batch.put(~x, ~i, 0)
+		~i = add i64 ~i, 1
+	}
+	&ret @batch.barriers(~x, %owner, ~x/m)
+}
+
+; First admission alone may reconcile a partially committed packet.
+define private i1 @packet.apply(&ref %PacketSession ~s, ptr(&const i8) %src, i64 %length, i1 %first) {
+	~s/x/t/s/run/files/dir = -1
+	~s/x/t/s/run/files/log = -1
+	~s/owner = -1
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	; Transfer the lock out of the three-descriptor acquisition immediately.
+	&if %first {
+		&try @batch.freeze(~s/x, %src, %length)
+		&try @batch.preflight(~s/x)
+		&try @rx_pair_lock(&addr(~s/x/t/s/run), ~s/parent)
+		~s/gate = ~s/x/t/s/run/files/lock
+		~s/x/t/s/run/files/lock = -1
+	; The gate remains held across both metadata checks and publication.
+	} &else {
+		&try @packet.capture(~s/x, ~s/ack, %src, %length)
+		&try @batch.preflight(~s/x)
+		%directory = call i32 (i32, ptr, i32, ...) @openat(i32 ~s/parent, ptr &z"db", i32 %flags)
+		~s/x/t/s/run/files/dir = %directory
+		&try icmp sge i32 ~s/x/t/s/run/files/dir, 0
+		~s/x/t/s/run/files/log = @files.member(~s/x/t/s/run/files/dir, &z"log", false)
+		&try icmp sge i32 ~s/x/t/s/run/files/log, 0
+		~s/x/t/s/run/files/live = true
+	}
+	%owner = call i32 (i32, ptr, i32, ...) @openat(i32 ~s/parent, ptr &z"owner", i32 %flags)
+	~s/owner = %owner
+	&try icmp sge i32 ~s/owner, 0
+	; The one-shot locked path already checks its own pin close.
+	&if %first { &ret @batch.locked(~s/x, ~s/owner, 0, 0) }
+	&ret @packet.warm(~s/x, ~s/owner)
+}
+
+; Only the outer admitted call may release resources. Always attempt all
+; remaining closes. No reader, path or record slice escapes the packet.
+define private i1 @packet.run(&ref %PacketSession ~s, ptr(&const i8) %src, i64 %length,
+		i1 %first, ptr(i8) %out, ptr(i64) %work) {
+	~s/phase = 1
+	~s/x/t/work = zeroinitializer
+	~s/x/cost = zeroinitializer
+	~s/x/reads = 0
+	~s/x/writes = 0
+	~ok: i1 = @packet.apply(~s, %src, %length, %first)
+	; Cold admission consumes its pin even on a reported close failure.
+	&if ~s/x/t/s/pin/live {
+		%closed = @bounded.close(~s/x/t/s/pin)
+		~ok = and i1 ~ok, %closed
+	}
+	~s/x/t/s/run/files/live = false
+	%owner = @packet.drop(~s/owner)
+	%log = @packet.drop(~s/x/t/s/run/files/log)
+	%dir = @packet.drop(~s/x/t/s/run/files/dir)
+	; Invalidate the arena and edit views logically. The next delta.start
+	; resets its sentinel and extent, without clearing the entire workspace.
+	~s/x/state = zeroinitializer
+	~s/x/used = 0
+	~s/x/records = zeroinitializer
+	~s/x/plan/base = 0
+	~s/x/plan/parent = 0
+	; An uncertain packet has no warm retry and no externally usable result.
+	&if !&(and i1 ~ok, &(and i1 %owner, &(and i1 %log, %dir))) {
+		~s/phase = 3
+		@packet.drop(~s/gate)
+		&ret false
+	}
+	~s/ack = ~s/x/receipts[~s/x/m]
+	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(~s/ack/magic[0]), i64 636, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr %work, ptr &addr(~s/x/t/work[0]), i64 56, i1 false)
+	%work[7] = ~s/x/reads
+	%work[8] = ~s/x/writes
+	%work[9] = ~s/x/cost/moves
+	~s/phase = 2
+	&ret true
+}
+
+; The independent owner retains the exact floor and outstanding packet
+; through response loss. A failed open consumes this fresh workspace.
+define i1 @rx_session_open(ptr(%PacketSession) %s, i32 %parent, ptr(&const i8) %src,
+		i64 %length, ptr(i8) %out, ptr(i64) %work) {
+	&try icmp eq i8 %s[0]/phase, 0
+	&try icmp eq ptr %s[0]/self, null
+	%s[0]/self = &addr(%s[0]/phase)
+	%s[0]/parent = %parent
+	%s[0]/gate = -1
+	&ret @packet.run(%s[0], %src, %length, true, %out, %work)
+}
+
+; Submit only after durable external advancement to the previous reply.
+define i1 @rx_session_submit(ptr(%PacketSession) %s, ptr(&const i8) %src, i64 %length,
+		ptr(i8) %out, ptr(i64) %work) {
+	&try @packet.ready(%s[0])
+	&ret @packet.run(%s[0], %src, %length, false, %out, %work)
+}

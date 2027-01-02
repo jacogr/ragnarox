@@ -1,0 +1,44 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable image only. No injected operation in the ordinary session.
+&include "owner_session.xlls"
+&include "owner_io_faults.xlls"
+&import <unistd.h> { @read }
+
+@packet.bytes = private global i64 0
+
+; Count actual positive read results, including metadata and short reads.
+define i64 @session_read(i32 %fd, ptr %dst, i64 %size) {
+	%n = @read(%fd, %dst, %size)
+	; Ignore EOF and error returns.
+	&if icmp sgt i64 %n, 0 {
+		%before = load i64, ptr @packet.bytes
+		%after = add i64 %before, %n
+		store i64 %after, ptr @packet.bytes
+	}
+	&ret %n
+}
+
+; Isolate one native call from fixture I/O and independent oracle reads.
+define i64 @session_bytes() {
+	%n = load i64, ptr @packet.bytes
+	store i64 0, ptr @packet.bytes
+	&ret %n
+}
+
+; Force the executing phase and challenge every entry before restoring it.
+; No nested call may read its null input, borrow cleanup or write output.
+define i32 @session_guard(ptr(%PacketSession) %s) {
+	; Only a genuinely live owner may run the guard challenge.
+	&if !@packet.ready(%s[0]) { &ret -1 }
+	%s[0]/phase = 1
+	%opened = @rx_session_open(%s, -1, null, 1699, null, null)
+	%submitted = @rx_session_submit(%s, null, 1699, null, null)
+	%finished = @rx_session_finish(%s)
+	; Detect phase changes even if the nested operation returned failure.
+	&if or i1 %opened, &(or i1 %submitted, %finished) { &ret -1 }
+	&if icmp ne i8 %s[0]/phase, 1 { &ret -1 }
+	%s[0]/phase = 2
+	&ret %s[0]/gate
+}
