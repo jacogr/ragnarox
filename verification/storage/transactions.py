@@ -5,29 +5,12 @@
 
 import ctypes as c
 from pathlib import Path
-import sys
-import tempfile
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT / "verification/trie"))
-from verify import build_library
+from fixture_runner import invoke, native, workspace
 import race
 import ballots
 import legacy
 import commit
-
-
-def native(out, source, level):
-    """Reuse the normal xllc and Clang flags with the pinned object."""
-    modules = ("finality", "storage", "chain", "types", "codecs", "assurance", "audit", "stf",
-               "work", "erasure", "merkle", "pvm", "guarantee", "lib/crypto")
-    imports = [arg for path in modules for arg in ("-I", f"rx-{Path(path).name}={path}")]
-    imports.extend(["-I", "vendor/xllc-bindings/bindings/libc"])
-    imports.extend(["-I", "rx-storage-tests=verification/storage"])
-    imports.extend(["-I", "rx-assurance-tests=tests/assurance"])
-    return build_library(out, HERE / source, imports, level=level,
-                         libraries=(ROOT / "build/storage/sqlite3.o",))
 
 
 def seed_archive(image, path, sql):
@@ -149,20 +132,14 @@ def exercise(source, symbol):
     """Run one native fixture with a fresh database for each level."""
     # Keep the two optimization levels independent.
     for level in ("-O0", "-O3"):
-        with tempfile.TemporaryDirectory(dir=ROOT / "build/storage") as directory:
+        with workspace() as directory:
             out = Path(directory)
             image = native(out, source, level)
             # Only the transaction fixture exports the schema refusal probe.
             if symbol == "rx_transactions":
                 incompatible(image, out, level)
                 seek_archive(image, out)
-            run = getattr(image, symbol)
-            run.argtypes = [c.c_char_p, c.c_uint64]
-            run.restype = c.c_bool
-            path = bytes(out / "test.sqlite")
-            # Include the single terminating byte supplied by ctypes.
-            if not run(path, len(path) + 1):
-                raise ValueError(f"{level} failed {source}")
+            path = invoke(image, source, symbol, out, level)
             # Check journal consistency independently of catalog integrity.
             if symbol == "rx_progress":
                 progress_partial(image, out)
@@ -182,7 +159,7 @@ def custody():
     """Give each geometry a separate database and the same verified column fixture."""
     # Repeat proof verification on both optimized and unoptimized builds.
     for level in ("-O0", "-O3"):
-        with tempfile.TemporaryDirectory(dir=ROOT / "build/storage") as directory:
+        with workspace() as directory:
             out = Path(directory)
             image = native(out, "custody.xlls", level)
             run = image.rx_custody
@@ -210,7 +187,7 @@ def main():
     exercise("transactions.xlls", "rx_transactions")
     # Use a fresh pinned library for every commit fault matrix.
     for level in ("-O0", "-O3"):
-        with tempfile.TemporaryDirectory(dir=ROOT / "build/storage") as directory:
+        with workspace() as directory:
             out = Path(directory)
             commit.exercise(native(out, "commit.xlls", level), out)
     exercise("history.xlls", "rx_history")
