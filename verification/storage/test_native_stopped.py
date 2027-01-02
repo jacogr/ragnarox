@@ -24,7 +24,8 @@ class NativeStopped(unittest.TestCase):
         """Publish two transactions with a binary key and an empty value."""
         tmp = tempfile.TemporaryDirectory(dir=BUILD)
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name) / "owner"
+        self.root.mkdir()
         self.db = self.root / "db"
         self.db.mkdir()
         (self.db / "lock").touch()
@@ -67,11 +68,13 @@ class NativeStopped(unittest.TestCase):
 
     def test_trust(self):
         """Refuse wrong identity fields, mode, old anchors and descendants."""
+        # Disagree independently on instance, genesis, profile and mode.
         for offset in (0, 32, 64, 96):
             changed = bytearray(self.identity)
             changed[offset] ^= 1
             with self.subTest(offset=offset), self.assertRaises(ValueError):
                 self.read(identity=bytes(changed))
+        # Challenge the external anchor without changing the files.
         for head in (b"", self.one, self.zero, self.head[:-1], self.head + b"x"):
             with self.subTest(size=len(head)), self.assertRaises(ValueError):
                 self.read(head)
@@ -81,11 +84,13 @@ class NativeStopped(unittest.TestCase):
 
     def test_extent(self):
         """Reject torn files, unpublished bytes and damage hidden by a later upsert."""
+        # Cover a missing extent, a short write, a tail and prior damage.
         for log in (b"", self.log[:-1], self.log + b"x", self.log[:213] + bytes(len(self.first))
                     + self.log[len(self.prefix):], bytes(213) + self.log[213:]):
             self.install(log, self.head)
             with self.assertRaises(ValueError):
                 self.read()
+        # Keep the trusted head fixed while damaging the tip file.
         for head in (b"", self.head[:-1], self.head + bytes(1)):
             self.install(self.log, head)
             with self.assertRaises(ValueError):
@@ -93,6 +98,7 @@ class NativeStopped(unittest.TestCase):
 
     def test_links(self):
         """Even a matching tip cannot authorize broken ancestry or an invalid extent."""
+        # Break one link or length at a time.
         for args in (dict(number=3), dict(previous=bytes(32)), dict(adjust=-1), dict(adjust=1)):
             head = self.append(self.second, **args)
             with self.subTest(args=args), self.assertRaises(ValueError):
@@ -107,14 +113,24 @@ class NativeStopped(unittest.TestCase):
     def test_mutations(self):
         """Reject duplicates within and across commits and malformed wire lengths."""
         insert = operation(b"key", b"value", False)
+        # Recompute the trusted head so invalid mutations reach replay.
         for payload in (b"", insert * 2, self.first, b"\x02" + insert[1:], insert[:-1],
                         insert + b"\0", b"\0" + le(2**64 - 1), b"\1" + le(0) + le(2**64 - 1)):
             head = self.append(payload)
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 self.read(head)
 
+    def test_ambiguous_owner(self):
+        """Refuse mixed layouts even when the native subtree is intact."""
+        legacy = self.root / "node.sqlite"
+        legacy.write_bytes(b"legacy")
+        with self.assertRaisesRegex(ValueError, "owner inventory"):
+            self.read()
+        self.assertEqual(legacy.read_bytes(), b"legacy")
+
     def test_inventory(self):
         """Do not follow aliases, open a FIFO for blocking IO or recover a pending tip."""
+        # An unrecognized entry and a known pending tip both preclude a clean read.
         for name in ("extra", "pending"):
             file = self.db / name
             file.write_bytes(self.head)
@@ -126,11 +142,13 @@ class NativeStopped(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.read()
         (self.db / "lock").write_bytes(b"")
+        # Challenge each required member without polluting the owner inventory.
         for name in ("lock", "tip", "log"):
             file = self.db / name
-            saved = file.rename(self.root / name)
+            saved = file.rename(self.root.parent / name)
             with self.assertRaises((ValueError, FileNotFoundError)):
                 self.read()
+            # Vary the alias or special file while keeping the expected name.
             for make in (lambda: file.symlink_to(saved), lambda: os.link(saved, file), lambda: os.mkfifo(file)):
                 make()
                 with self.assertRaises((ValueError, OSError)):
@@ -140,6 +158,7 @@ class NativeStopped(unittest.TestCase):
 
     def test_locks(self):
         """Reject contention at both boundaries and release all descriptors on error."""
+        # Hold one of the two locks independently for each refusal.
         for path in (self.root, self.db / "lock"):
             fd = os.open(path, os.O_RDONLY)
             try:
@@ -153,6 +172,7 @@ class NativeStopped(unittest.TestCase):
     def test_close(self):
         """A delayed close error invalidates the result without skipping later closes."""
         close = os.close
+        # Inject one failure at each close position in reverse acquisition order.
         for fail in range(5):
             seen = []
 

@@ -97,6 +97,7 @@ def read_native_stopped(directory, *, store_id, trusted_tip):
         # Exclude an outer owner first, then a direct journal writer. Release in reverse order.
         owner = acquire(directory, folder=True)
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(set(os.listdir(owner)) == {"db"}, "owner inventory")
         db = acquire("db", owner, folder=True)
         gate = acquire("lock", db)
         fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)

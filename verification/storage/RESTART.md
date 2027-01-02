@@ -180,8 +180,9 @@ The caller owns trust provisioning and the binding to the expected
 instance, genesis, profile and validator position. Never take the expected
 head from the directory under inspection.
 
-The reader takes nonblocking exclusive locks on the directory and then
-`db/lock`. It accepts only the empty gate, log and tip inside `db`.
+The reader locks the outer directory and requires its sole entry to be
+`db`. It then locks `db/lock`. Both locks are exclusive and nonblocking.
+Only the empty gate, log and tip are accepted inside `db`.
 It verifies the complete journal up to exact EOF, including overwritten
 rows. Even an empty log needs its own explicitly trusted generation-zero
 tip. Pending files and later generations fail. No files are repaired.
