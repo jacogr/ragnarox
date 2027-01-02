@@ -27,7 +27,7 @@
 ; Phase 0 idle, 1 opening or closing, 2 admitted, 3 publishing, 4 discarded.
 %Resident = &struct {
 	phase: i8, self: ptr(i8), root: i32, files: %Files, lease: ptr(%ResidentLease),
-	limit: i64, inner: %Publisher
+	limit: i64, inner: %Publisher, entry: %Bytes
 }
 
 ; Use a fresh file description for both locking and directory enumeration.
@@ -135,6 +135,36 @@ define private i1 @resident.exact(&const %Resident ~o, &const %Tip ~expected) {
 	&ret @str.equal(&(@tip.bytes(~tip)), &(@tip.bytes(~expected)))
 }
 
+; Recheck the immutable bytes captured by publication.open, before any
+; append. Later payloads live in staging and are outside this prefix.
+; The serialized controller must close on refusal. This grants no rights.
+define i1 @resident.recheck(&const %Resident ~o, &const %ResidentLease ~lease, &const %Tip ~expected) {
+	&try icmp eq i8 ~o/phase, 2
+	&try icmp eq ptr ~o/self, &addr(~o/phase)
+	&try icmp eq ptr ~o/lease, &addr(~lease)
+	&try ~lease/used
+	&try !~lease/session/active
+	&try !~lease/session/fenced
+	&try icmp ne ptr ~lease/session/publisher/commit, null
+	&try icmp eq i64 ~lease/session/staging/pos, 0
+	&try icmp eq i64 ~o/entry/len, &(@tip.end(~expected))
+	&try @str.equal(&(@tip.bytes(~lease/session/head)), &(@tip.bytes(~expected)))
+	&try @resident.exact(~o, ~expected)
+	&try icmp eq i64 &(@lseek(~o/files/log, 0, 0)), 0
+	~chunk: [1024 x i8]
+	~at: i64 = 0
+	; Compare every committed byte, including shadowed values and the final fragment.
+	&while icmp ult i64 ~at, ~o/entry/len {
+		%left = sub i64 ~o/entry/len, ~at
+		%n = select i1 &(icmp ult i64 %left, 1024), i64 %left, i64 1024
+		&try @file.read(~o/files/log, &(@slice.from<i8>(&addr(~chunk[0]), %n)))
+		%prior = @slice.from<&const i8>(&addr(~o/entry/data[~at]), %n)
+		&try @str.equal(%prior, &(@slice.from<&const i8>(&addr(~chunk[0]), %n)))
+		~at = add i64 ~at, %n
+	}
+	&ret @resident.exact(~o, ~expected)
+}
+
 ; tip.next has checked generation and signed offsets. The already staged
 ; rows and bytes fit. Require enough replay space for the whole new extent.
 define private i1 @resident.append(&ref %Resident ~o, %Bytes %old, %Bytes %next, %Bytes %payload) {
@@ -194,6 +224,7 @@ define private i1 @resident.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
 	~candidate: %Store
 	&try @publication.open(~o/files, ~id, ~expected, %space/log, %space/rows, %space/staging, ~lease/session, ~candidate)
 	&try @str.equal(&(@tip.bytes(~lease/session/head)), &(@tip.bytes(~expected)))
+	~o/entry = @slice.from<&const i8>(%space/log/data, &(@tip.end(~expected)))
 	~o/limit = %space/log/len
 	~o/inner = ~lease/session/publisher
 	~lease/session/publisher/ctx = bitcast ptr &addr(~o) to ptr
@@ -251,6 +282,19 @@ define private i1 @resident.read.begin(ptr %ctx, i1 %write) {
 	&ret %begin(%ctx, false)
 }
 
+; Only use a distinct reader session with no staging or publisher.
+define ?%Store @resident.reader(&ref %JournalSession ~s) {
+	; Never alias an active transaction or a writer through this adapter.
+	&if or i1 ~s/active, ~s/fenced { &ret(none) }
+	; A reader has neither a publication callback nor mutable staging.
+	&if icmp ne ptr ~s/publisher/commit, null { &ret(none) }
+	; Staging cannot be installed on a read-only session.
+	&if icmp ne i64 ~s/staging/bytes/len, 0 { &ret(none) }
+	~reader = @journal.session.adapter(~s)
+	~reader/begin = @resident.read.begin
+	&ret ~reader
+}
+
 ; Acquire the dedicated root and stable gate before sampling any local tip.
 define i1 @resident.lockedTip(&ref %Resident ~o, &ref %Tip ~tip) {
 	&try icmp eq i8 ~o/phase, 1
@@ -297,9 +341,8 @@ define i1 @resident.view(&ref %Resident ~o, &ref %ResidentLease ~lease,
 	&try @file.sync(~o/files/dir)
 	&try @resident.exact(~o, ~s/head)
 	~lease/session = ~s
+	~out = &try(success) @resident.reader(~lease/session)
 	~o/phase = 2
-	~out = @journal.session.adapter(~lease/session)
-	~out/begin = @resident.read.begin
 	&ret true
 }
 

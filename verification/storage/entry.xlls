@@ -1,0 +1,66 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One serialized offline operation over an already authorized writable owner.
+; Reuse the profile trace and the resident fixture's fault publisher.
+&include "binding.xlls"
+&import <rx-storage:backend> { @store.begin, @store.finish }
+&import <rx-storage:resident> { %ResidentLease, @resident.reader, @resident.recheck }
+&import <rx-storage:session> { %JournalSession }
+&import <rx-storage:tip> { %Tip, @tip.generation, @tip.end }
+
+; Expose the entry guard separately for lifetime and stale-owner controls.
+define i1 @rx_entry(ptr(%Probe) %p, ptr(&const %ResidentLease) %lease, ptr(&const %Tip) %head) {
+	~copy = %p[0]/owner
+	&try !@resident.recheck(~copy, %lease[0], %head[0])
+	&ret @resident.recheck(%p[0]/owner, %lease[0], %head[0])
+}
+
+; RXD1 is one 4-byte key and one 32-byte value plus 17 bytes of framing.
+define private i1 @handoff.space(ptr(%Probe) %p, &const %Tip ~head) {
+	~free: [3 x i64]
+	&try @rx_resident_free(%p, &addr(~free[0]))
+	&try icmp ne i64 &(@tip.generation(~head)), -1
+	&try icmp ule i64 &(@tip.end(~head)), 9223372036854775541
+	&try icmp uge i64 ~free[0], 266
+	&try icmp uge i64 ~free[1], 1
+	&ret icmp uge i64 ~free[2], 53
+}
+
+; Compare the old reader with a live writer without allowing it to end,
+; alter or poison the writer's empty transaction.
+define private i1 @handoff.stale(ptr(%Probe) %p) {
+	&try @store.begin(%p[0]/store, true)
+	%dead = @rx_resident_stale(%p)
+	&ret @store.finish(%p[0]/store, %dead)
+}
+
+; Inspect on an isolated read session and invalidate every copy before
+; returning to the held writer. No reader pointer escapes this call.
+define i1 @rx_handoff(ptr(%Probe) %p, ptr(%ResidentLease) %lease, ptr(&const %Tip) %head,
+		ptr(&const i8) %layout, i64 %n, i8 %fault, ptr(i64) %counts, ptr(i1 (i8)) %check) {
+	&try @rx_entry(%p, %lease, %head)
+	&try(none) @resident.reader(%lease[0]/session)
+	~session: %JournalSession = zeroinitializer
+	~session/id = %lease[0]/session/id
+	~session/head = %lease[0]/session/head
+	~session/index = %lease[0]/session/index
+	~probe: %Probe = zeroinitializer
+	~probe/store = &try(success) @resident.reader(~session)
+	%decision = @rx_binding(&addr(~probe), %layout, %n, 1, false, %fault, %counts)
+	~session/fenced = true
+	&try !~session/active
+	&try icmp ne i8 %decision, 0
+	&try %check(0)
+	&try @resident.recheck(%p[0]/owner, %lease[0], %head[0])
+	; A missing binding must fit before the first writer request.
+	&if icmp eq i8 %decision, 2 { &try @handoff.space(%p, %head[0]) }
+	%p[0]/stale = ~probe/store
+	%isolated = @handoff.stale(%p)
+	%p[0]/stale = zeroinitializer
+	&try %isolated
+	; The real writer always rereads RXD1 in its own transaction.
+	%ok = @rx_binding(%p, %layout, %n, 1, true, 0, &addr(%counts[5]))
+	&try icmp eq i8 %ok, 1
+	&ret %check(1)
+}
