@@ -1,0 +1,341 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; One native batch, one gate, one acknowledged outcome. All packet fields
+; are byte arrays. No externally borrowed value survives the initial copy.
+&include "owner_suffix.xlls"
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <lib:writer> { @writer.from, @writer.byte, @writer.le64 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %Tip, @tip.bytes, @tip.end, @tip.next, @tip.generation }
+&import <rx-storage:files> { @files.tip }
+&import <rx-storage:fileio> { @file.write, @file.sync }
+&import <rx-storage:bounded> { %Location, @bounded.close }
+&import <rx-storage:incremental> { %DeltaPath, @delta.start, @delta.put }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <unistd.h> { @lseek, @close }
+&import <fcntl.h> { @openat, &O_DIRECTORY, &O_CLOEXEC, &O_NOFOLLOW }
+
+%BatchHeader = &struct { magic: [4 x i8], prior: %SuffixReceipt, expected: %SuffixReceipt, count: [8 x i8] }
+%BatchEntry = &struct { row: %AcceptedRow, root: %Identity, next: %Tip }
+%Batch = &struct {
+	t: %Suffix, header: %BatchHeader, entries: [16 x %BatchEntry], values: [8388608 x i8],
+	records: [16 x %Bytes], receipts: [17 x %SuffixReceipt], b: i64, n: i64, m: i64,
+	runs: %Runs, plan: %RunPlan, cost: %RunCost, state: %DeltaPath, used: i64, reads: i64, writes: i64
+}
+
+define i64 @rx_batch_size() {
+	&ret &sizeof(%Batch)
+}
+
+; RXQ1 has a variable table followed by tightly packed values. Capture the
+; bounded packet once, then borrow values only from the frozen bytes.
+define private i1 @batch.freeze(&ref %Batch ~x, ptr(&const i8) %src, i64 %length) {
+	&try icmp eq i64 &sizeof(%BatchHeader), 1284
+	&try icmp eq i64 &sizeof(%BatchEntry), 414
+	&try icmp uge i64 %length, 1699
+	&try icmp ule i64 %length, 8396516
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~x/header/magic[0]), ptr %src, i64 %length, i1 false)
+	&try @str.equal(&(@slice.from<&const i8>(&addr(~x/header/magic[0]), 4)), &s"RXQ1")
+	~x/m = @load.le64(&addr(~x/header/count[0]))
+	&try icmp ugt i64 ~x/m, 0
+	&try icmp ule i64 ~x/m, 16
+	&try @suffix.dimensions(&addr(~x/t), &addr(~x/header/prior), 636, ~x/b, ~x/n)
+	&try icmp ule i64 ~x/m, &(sub i64 1024, ~x/n)
+	%start = add i64 1284, &(mul i64 ~x/m, 414)
+	&try icmp uge i64 %length, %start
+	&try icmp ule i64 &(sub i64 %length, %start), 8388608
+	%packet = @slice.from<&const i8>(&addr(~x/header/magic[0]), %length)
+	~at: i64 = %start
+	~i: i64 = 0
+	; No reference points outside the captured packet or into another record.
+	&while icmp ult i64 ~i, ~x/m {
+		%size = @load.le64(&addr(~x/entries[~i]/row/size[0]))
+		&try icmp ugt i64 %size, 0
+		&try icmp ule i64 %size, 4194255
+		&try icmp ule i64 %size, &(sub i64 %length, ~at)
+		~x/records[~i] = &try(success) @slice.sub(%packet, ~at, %size)
+		~at = add i64 ~at, %size
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~at, %length
+}
+
+; Build exactly one immutable insertion in the reusable transaction buffer.
+define private i1 @batch.payload(&ref %Batch ~x, i64 %i, &ref %Bytes ~out) {
+	~w = @writer.from(@slice.from<i8>(&addr(~x/t/scratch[0]), 4194304))
+	&try @writer.byte(~w, 0)
+	&try @writer.le64(~w, 32)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~x/entries[%i]/row/target/hash[0]), 32)))
+	&try @writer.le64(~w, ~x/records[%i]/len)
+	&try @bytes.write.fixed(~w, ~x/records[%i]/len, ~x/records[%i])
+	~out = @slice.from<&const i8>(&addr(~x/t/scratch[0]), ~w/pos)
+	&ret true
+}
+
+; Authenticate the entire declared sequence before touching any journal.
+; Edit semantics, actual parent lookup and GP validation occur per transition.
+define private i1 @batch.preflight(&ref %Batch ~x) {
+	~x/receipts[0] = ~x/header/prior
+	~i: i64 = 0
+	; Derive every possible recovery boundary, including the final lost reply.
+	&while icmp ult i64 ~i, ~x/m {
+		~entry: %BatchEntry = ~x/entries[~i]
+		~loc: %Location
+		~loc/key = @slice.from<&const i8>(&addr(~entry/row/target/hash[0]), 32)
+		~loc/offset = add i64 &(@tip.end(~x/receipts[~i]/final)), 262
+		~loc/size = ~x/records[~i]/len
+		~loc/digest = ~entry/row/digest
+		~row: [177 x i8]
+		&try @suffix.row(~loc, ~x/records[~i], &addr(~row[0]), &(@slice.from<&const i8>(&addr(~entry/root[0]), 32)))
+		&try @str.equal(&(@slice.from<&const i8>(&addr(~row[0]), 169)),
+			&(@slice.from<&const i8>(&addr(~entry/row/target/hash[0]), 169)))
+		~payload: %Bytes
+		&try @batch.payload(~x, ~i, ~payload)
+		%next = add i64 ~i, 1
+		~x/receipts[%next] = ~x/receipts[~i]
+		&try @tip.next(~x/t/s/id, ~x/receipts[~i]/final, ~payload, ~x/receipts[%next]/final)
+		&try @str.equal(&(@tip.bytes(~entry/next)), &(@tip.bytes(~x/receipts[%next]/final)))
+		%ordinal = add i64 &(sub i64 ~x/n, ~x/b), %next
+		~w = @writer.from(@slice.from<i8>(&addr(~x/receipts[%next]/count[0]), 8))
+		&try @writer.le64(~w, %ordinal)
+		&try @suffix.extend(~x/receipts[%next]/chain, %ordinal, &(@slice.from<&const i8>(&addr(~row[0]), 177)))
+		~i = %next
+	}
+	&ret @str.equal(&(@slice.from<&const i8>(&addr(~x/receipts[~x/m]/magic[0]), 636)),
+		&(@slice.from<&const i8>(&addr(~x/header/expected/magic[0]), 636)))
+}
+
+; Compare an already committed transition byte for byte, including its header.
+define private i1 @batch.match(&ref %Batch ~x, i64 %i) {
+	%fd = ~x/t/s/run/files/log
+	%at = @tip.end(~x/receipts[%i]/final)
+	&try icmp eq i64 &(@lseek(%fd, %at, 0)), %at
+	&try @restart.match(%fd, &(@tip.bytes(~x/entries[%i]/next)), 213)
+	~payload: %Bytes
+	&try @batch.payload(~x, %i, ~payload)
+	&ret @restart.match(%fd, ~payload, ~payload/len)
+}
+
+; Verify the independent floor in addition to the selected complete prefix.
+define private i1 @batch.floor(&ref %Batch ~x, i64 %j) {
+	%last = sub i64 ~x/n, 1
+	%fd = ~x/t/s/run/files/log
+	%at = sub i64 ~x/t/locations[%last]/offset, 262
+	&try icmp eq i64 &(@lseek(%fd, %at, 0)), %at
+	&try @restart.match(%fd, &(@tip.bytes(~x/header/prior/final)), 213)
+	~hash: %Identity
+	&try @suffix.start(~x/header/prior, ~hash)
+	~i: i64 = ~x/b
+	; Recompute the acknowledged boundary from the frozen admission rows.
+	&while icmp ult i64 ~i, ~x/n {
+		%pos = add i64 217, &(mul i64 ~i, 177)
+		%ordinal = add i64 &(sub i64 ~i, ~x/b), 1
+		&try @suffix.extend(~hash, %ordinal, &(@slice.from<&const i8>(&addr(~x/t/catalog[%pos]), 177)))
+		~i = add i64 ~i, 1
+	}
+	&try @restart.equal(~hash, ~x/header/prior/chain)
+	~i = 0
+	; An exact visible tip alone cannot skip checking any outstanding intent.
+	&while icmp ult i64 ~i, %j {
+		&try @batch.match(~x, ~i)
+		~i = add i64 ~i, 1
+	}
+	~i = 0
+	; Build the volatile run index once, including all previously durable entries.
+	&while icmp ult i64 ~i, ~x/t/s/pin/count {
+		&try @runs.prepare(~x/runs, ~x/t/s/targets, ~i, 1024, ~x/t/rows[~i]/target/hash,
+			~x/t/rows[~i]/parent, ~x/plan, ~x/cost)
+		@runs.install(~x/runs, ~x/plan, ~i, ~x/cost, 0)
+		~i = add i64 ~i, 1
+	}
+	~x/t/s/pin/index = @slice.from(&addr(~x/t/locations[0]), 1024)
+	~x/cost = zeroinitializer
+	&ret true
+}
+
+; Restore only the requested parent lineage. Existing path values borrow
+; either the frozen packet or the independent path buffer until reset.
+define private i1 @batch.position(&ref %Batch ~x, i64 %i) {
+	%cells = @slice.from(&addr(~x/t/cells[0]), 65536)
+	%depth = zext i8 ~x/entries[%i]/row/target/depth to i64
+	; A checkpoint consumes a fresh empty map, including on a branch switch.
+	&if icmp eq i64 %depth, 0 {
+		~x/used = 0
+		&ret @delta.start(%cells, ~x/state)
+	}
+	; A direct continuation can reuse the complete live path.
+	&if icmp ne i64 ~x/state/wire/len, 0 {
+		; Equality is the entire signed parent hash.
+		&if @restart.equal(~x/state/target/hash, ~x/entries[%i]/row/parent) { &ret true }
+	}
+	~chain: [7 x i64]
+	~cursor: i64 = ~x/plan/parent
+	~child: i64 = ~x/t/s/pin/count
+	~left: i64 = %depth
+	; Locate at most seven earlier records using the retained sorted runs.
+	&while icmp ne i64 ~left, 0 {
+		&try icmp ult i64 ~cursor, ~child
+		~left = sub i64 ~left, 1
+		&try icmp eq i64 &(zext i8 ~x/t/rows[~cursor]/target/depth to i64), ~left
+		~chain[~left] = ~cursor
+		~child = ~cursor
+		; Stop at the self-contained checkpoint.
+		&if icmp ne i64 ~left, 0 {
+			~cursor = @runs.find(~x/runs, ~x/t/s/targets, ~x/t/s/pin/count,
+				~x/t/rows[~child]/parent, ~x/cost/parent)
+		}
+	}
+	&try @delta.start(%cells, ~x/state)
+	~x/used = 0
+	%path = @slice.from<i8>(&addr(~x/t/path[0]), 8388608)
+	; Reconstruct in parent order without consulting unrelated rows.
+	&while icmp ult i64 ~left, %depth {
+		%ordinal = ~chain[~left]
+		%size = ~x/t/locations[%ordinal]/size
+		%dst = &try(success) @slice.sub(%path, ~x/used, %size)
+		&try @ordered.get(~x/t/s, &addr(~x/t/rows[0]), %ordinal, ~x/state, %dst,
+			&(@slice.from(&addr(~x/t/edits[0]), 4096)))
+		~x/used = add i64 ~x/used, %size
+		~x/reads = add i64 ~x/reads, 1
+		~left = add i64 ~left, 1
+	}
+	&ret true
+}
+
+; Match the physical tip and exact EOF without rescanning the prefix.
+define private i1 @batch.head(&ref %Batch ~x, &const %Tip ~expected) {
+	~actual: %Tip
+	&try @files.tip(~x/t/s/run/files, ~actual)
+	&try @str.equal(&(@tip.bytes(~actual)), &(@tip.bytes(~expected)))
+	&ret icmp eq i64 &(@lseek(~x/t/s/run/files/log, 0, 2)), &(@tip.end(~expected))
+}
+
+; Repeat barriers before continuation and again before releasing the batch.
+define private i1 @batch.barriers(&ref %Batch ~x, i32 %owner, i64 %j) {
+	%dir = ~x/t/s/run/files/dir
+	&try @check.absent(%dir, &z"pending")
+	&try @check.absent(%dir, &z"rxv.pending")
+	&try @check.absent(%owner, &z"rxv.pending")
+	~current: %Owner
+	~receipt: %Loaded
+	&try @pair.load(%owner, &z"receipt", &(@slice.from<i8>(&addr(~current/magic[0]), 282)), ~receipt)
+	&try ~receipt/present
+	&try @str.equal(~receipt/data, &(@pair.bytes(~x/header/prior/base)))
+	&try @batch.head(~x, ~x/receipts[%j]/final)
+	&try @file.sync(~x/t/s/run/files/log)
+	&ret @check.install(%dir, &z"tip", &z"pending", &(@tip.bytes(~x/receipts[%j]/final)), false, 0)
+}
+
+; The candidate must pass the ordinary RXD1 edit and GP path before append.
+define private i1 @batch.put(&ref %Batch ~x, i64 %i, i32 %stop) {
+	%at = ~x/t/s/pin/count
+	~entry: %BatchEntry = ~x/entries[%i]
+	&try @runs.prepare(~x/runs, ~x/t/s/targets, %at, 1024, ~entry/row/target/hash,
+		~entry/row/parent, ~x/plan, ~x/cost)
+	&try @batch.position(~x, %i)
+	&try icmp ule i64 ~x/records[%i]/len, &(sub i64 8388608, ~x/used)
+	~sink: %JournalSession = zeroinitializer
+	~one: %JournalRow
+	~sink/id = ~x/t/s/id
+	~sink/head = ~x/t/s/pin/head
+	~sink/publisher/ctx = bitcast ptr &addr(~entry/next) to ptr
+	~sink/publisher/commit = @restart.accept
+	~sink/index/rows = @slice.from(&addr(~one), 1)
+	~sink/staging = @writer.from(@slice.from<i8>(&addr(~x/t/scratch[0]), 4194304))
+	~store = @journal.session.adapter(~sink)
+	&try @delta.put(~store, ~x/state, ~entry/row/target, ~x/records[%i],
+		&(@slice.from(&addr(~x/t/edits[0]), 4096)))
+	&try @ordered.link(~x/t/s, %at, ~x/plan/parent, ~entry/row, ~x/state/wire)
+	~x/used = add i64 ~x/used, ~x/records[%i]/len
+	%offset = add i64 &(@tip.end(~x/t/s/pin/head)), 262
+	%fd = ~x/t/s/run/files/log
+	&try @batch.head(~x, ~x/t/s/pin/head)
+	~x/t/s/pin/fenced = true
+	&try @file.write(%fd, &(@tip.bytes(~entry/next)))
+	&try @check.point(%stop, 1)
+	&try @file.write(%fd, &(@slice.from<&const i8>(&addr(~x/t/scratch[0]), ~sink/staging/pos)))
+	&try @check.point(%stop, 2)
+	&try @file.sync(%fd)
+	&try @check.point(%stop, 3)
+	%relative = select i1 &(icmp slt i32 %stop, 0), i32 &(add i32 %stop, 3), i32 &(sub i32 %stop, 3)
+	%local = select i1 &(icmp eq i32 %stop, 0), i32 0, i32 %relative
+	&try @check.install(~x/t/s/run/files/dir, &z"tip", &z"pending", &(@tip.bytes(~entry/next)), true, %local)
+	&try @batch.head(~x, ~entry/next)
+	&try @batch.match(~x, %i)
+	&try @check.point(%stop, 8)
+	~x/t/rows[%at] = ~entry/row
+	~x/t/targets[%at] = ~entry/row/target
+	~x/t/locations[%at]/key = @slice.from<&const i8>(&addr(~x/t/targets[%at]/hash[0]), 32)
+	~x/t/locations[%at]/size = ~x/records[%i]/len
+	~x/t/locations[%at]/offset = %offset
+	~x/t/locations[%at]/digest = ~entry/row/digest
+	@runs.install(~x/runs, ~x/plan, %at, ~x/cost, 0)
+	&try @check.point(%stop, 9)
+	~x/t/s/pin/count = add i64 %at, 1
+	~x/t/s/pin/head = ~entry/next
+	~x/writes = add i64 ~x/writes, 1
+	~x/t/s/pin/fenced = false
+	&ret true
+}
+
+; Every error discards the whole in-memory session. A complete prefix may
+; remain durable without releasing any receipt or permitting a new intent.
+define private i1 @batch.continue(&ref %Batch ~x, i32 %owner, i64 %j, i64 %cut, i32 %stop) {
+	&try @batch.floor(~x, %j)
+	&try @batch.barriers(~x, %owner, %j)
+	~i: i64 = %j
+	; The caller cannot select a starting ordinal independently of the disk.
+	&while icmp ult i64 ~i, ~x/m {
+		%point = select i1 &(icmp eq i64 %cut, ~i), i32 %stop, i32 0
+		&try @batch.put(~x, ~i, %point)
+		~i = add i64 ~i, 1
+	}
+	&ret @batch.barriers(~x, %owner, ~x/m)
+}
+
+; Admit the observed complete prefix under exactly one stable lock.
+define private i1 @batch.locked(&ref %Batch ~x, i32 %owner, i64 %cut, i32 %stop) {
+	~actual: %Tip
+	&try @files.tip(~x/t/s/run/files, ~actual)
+	%generation = @tip.generation(~actual)
+	&try icmp uge i64 %generation, ~x/n
+	%j = sub i64 %generation, ~x/n
+	&try icmp ule i64 %j, ~x/m
+	&try @suffix.locked(~x/t, ~x/receipts[%j], %owner, ~x/b, %generation, true)
+	%ok = @batch.continue(~x, %owner, %j, %cut, %stop)
+	%closed = @bounded.close(~x/t/s/pin)
+	&ret and i1 %ok, %closed
+}
+
+; A fresh zeroed workspace and disjoint output are mandatory. Never return
+; the precomputed final receipt before durable verification and gate close.
+define i1 @rx_batch(ptr(%Batch) %x, i32 %parent, ptr(&const i8) %src, i64 %length,
+		i64 %cut, i32 %stop, ptr(i8) %out, ptr(i64) %work) {
+	&try @batch.freeze(%x[0], %src, %length)
+	&try @batch.preflight(%x[0])
+	&try @rx_pair_lock(&addr(%x[0]/t/s/run), %parent)
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%owner = call i32 (i32, ptr, i32, ...) @openat(i32 %parent, ptr &z"owner", i32 %flags)
+	~ok: i1 = false
+	; Every opened descriptor must close even when the packet cannot resume.
+	&if icmp sge i32 %owner, 0 {
+		~ok = @batch.locked(%x[0], %owner, %cut, %stop)
+		%closed = @close(%owner)
+		~ok = and i1 ~ok, &(icmp eq i32 %closed, 0)
+	}
+	%released = @rx_pair_release(&addr(%x[0]/t/s/run))
+	&try and i1 ~ok, %released
+	&try @check.point(%stop, 10)
+	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(%x[0]/receipts[%x[0]/m]/magic[0]), i64 636, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr %work, ptr &addr(%x[0]/t/work[0]), i64 56, i1 false)
+	%work[7] = %x[0]/reads
+	%work[8] = %x[0]/writes
+	%work[9] = %x[0]/cost/moves
+	&ret true
+}

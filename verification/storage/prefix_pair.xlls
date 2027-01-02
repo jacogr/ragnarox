@@ -232,3 +232,51 @@ define i1 @rx_pair(ptr(%Run) %run, ptr(%Run) %reader, ptr(%PrefixPin) %pin, i32 
 	%reader[0]/store = ~candidate/store
 	&ret true
 }
+
+; Even a matching complete temporary file strands this experiment.
+define i1 @check.absent(i32 %dir, ptr(&const i8) %name) {
+	~found: %Loaded
+	&try @pair.load(%dir, %name, zeroinitializer, ~found)
+	&ret xor i1 ~found/present, true
+}
+
+; Positive cuts terminate a disposable worker. Negative cuts return failure.
+define i1 @check.point(i32 %stop, i32 %point) {
+	@pair.cut(%stop, %point)
+	&ret icmp ne i32 %stop, &(sub i32 0, %point)
+}
+
+; Create exclusively. Never unlink a pending file, even on a returned error.
+define i1 @check.install(i32 %dir, ptr(&const i8) %name, ptr(&const i8) %pending,
+		%Bytes %bytes, i1 %replace, i32 %stop) {
+	; Publish only the missing step. A retry syncs the observed inode instead.
+	&if %replace {
+		%first = &try(success) @slice.sub(%bytes, 0, 1)
+		%rest = &try(success) @slice.sub(%bytes, 1, &(sub i64 %bytes/len, 1))
+		%fd = @files.member(%dir, %pending, true)
+		&try icmp sge i32 %fd, 0
+		~ok: i1 = @file.write(%fd, %first)
+		; Retain the single-byte fragment if this publication stops.
+		&if ~ok { ~ok = @check.point(%stop, 1) }
+		; A failed first write cannot be resumed by writing the remainder.
+		&if ~ok { ~ok = @file.write(%fd, %rest) }
+		; The file barrier precedes close and rename.
+		&if ~ok { ~ok = @file.sync(%fd) }
+		%closed = @close(%fd)
+		&try ~ok
+		&try icmp eq i32 %closed, 0
+		&try @check.point(%stop, 2)
+		&try icmp eq i32 &(@renameat(%dir, %pending, %dir, %name)), 0
+	; Existing exact evidence still needs its barriers after a lost reply.
+	} &else {
+		%existing = @files.member(%dir, %name, false)
+		&try icmp sge i32 %existing, 0
+		%synced = @file.sync(%existing)
+		%end = @close(%existing)
+		&try %synced
+		&try icmp eq i32 %end, 0
+	}
+	&try @check.point(%stop, 3)
+	&try @file.sync(%dir)
+	&ret @check.point(%stop, 4)
+}
