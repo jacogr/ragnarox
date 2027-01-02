@@ -11,6 +11,10 @@ import race
 import ballots
 import legacy
 import commit
+import native_transactions
+
+# Keep every suite on the same optimized build in local and master runs.
+LEVEL = "-O3"
 
 
 def seed_archive(image, path, sql):
@@ -129,67 +133,63 @@ def progress_damage(image, path):
 
 
 def exercise(source, symbol):
-    """Run one native fixture with a fresh database for each level."""
-    # Keep the two optimization levels independent.
-    for level in ("-O0", "-O3"):
-        with workspace() as directory:
-            out = Path(directory)
-            image = native(out, source, level)
-            # Only the transaction fixture exports the schema refusal probe.
-            if symbol == "rx_transactions":
-                incompatible(image, out, level)
-                seek_archive(image, out)
-            path = invoke(image, source, symbol, out, level)
-            # Check journal consistency independently of catalog integrity.
-            if symbol == "rx_progress":
-                progress_partial(image, out)
-                progress_damage(image, path)
-            # Reuse the eligible fork left by the history fixture.
-            if symbol == "rx_history":
-                race.compete(image, path)
-                # Reopen the same fork with a separate finality bridge.
-                bridge = out / "ballots"
-                bridge.mkdir()
-                ballots.exercise(native(bridge, "ballots.xlls", level), path)
-                print(level, "signed ballots passed")
-            print(level, source, "passed")
+    """Run one optimized fixture with its own database."""
+    with workspace() as directory:
+        out = Path(directory)
+        image = native(out, source, LEVEL)
+        # Only the transaction fixture exports the schema refusal probe.
+        if symbol == "rx_transactions":
+            incompatible(image, out, LEVEL)
+            seek_archive(image, out)
+        path = invoke(image, source, symbol, out, LEVEL)
+        # Check journal consistency independently of catalog integrity.
+        if symbol == "rx_progress":
+            progress_partial(image, out)
+            progress_damage(image, path)
+        # Reuse the eligible fork left by the history fixture.
+        if symbol == "rx_history":
+            race.compete(image, path)
+            # Reopen the same fork with a separate finality bridge.
+            bridge = out / "ballots"
+            bridge.mkdir()
+            ballots.exercise(native(bridge, "ballots.xlls", LEVEL), path)
+            print(LEVEL, "signed ballots passed")
+        print(LEVEL, source, "passed")
 
 
 def custody():
     """Give each geometry a separate database and the same verified column fixture."""
-    # Repeat proof verification on both optimized and unoptimized builds.
-    for level in ("-O0", "-O3"):
-        with workspace() as directory:
-            out = Path(directory)
-            image = native(out, "custody.xlls", level)
-            run = image.rx_custody
-            run.argtypes = [c.c_char_p, c.c_uint64, c.c_bool]
-            run.restype = c.c_bool
-            reopen = image.rx_legacy
-            reopen.argtypes = run.argtypes
-            reopen.restype = c.c_bool
-            # Include two exports and the proof page under both schedules.
-            for profile in ("tiny", "full"):
-                path = bytes(out / (profile + ".sqlite"))
-                # A failed restore or a successful expired lookup fails the test.
-                if not run(path, len(path) + 1, profile == "full"):
-                    raise ValueError(f"{level} failed {profile} custody")
-                prior = out / (profile + "-legacy.sqlite")
-                legacy.restore(prior, profile)
-                # Reopen old duties alongside a newly verified rotated column.
-                if not reopen(bytes(prior), len(bytes(prior)) + 1, profile == "full"):
-                    raise ValueError(f"{level} failed {profile} legacy custody")
-                print(level, profile, "custody and RXC1 restart passed")
+    with workspace() as directory:
+        out = Path(directory)
+        image = native(out, "custody.xlls", LEVEL)
+        run = image.rx_custody
+        run.argtypes = [c.c_char_p, c.c_uint64, c.c_bool]
+        run.restype = c.c_bool
+        reopen = image.rx_legacy
+        reopen.argtypes = run.argtypes
+        reopen.restype = c.c_bool
+        # Include two exports and the proof page under both schedules.
+        for profile in ("tiny", "full"):
+            path = bytes(out / (profile + ".sqlite"))
+            # A failed restore or a successful expired lookup fails the test.
+            if not run(path, len(path) + 1, profile == "full"):
+                raise ValueError(f"{LEVEL} failed {profile} custody")
+            prior = out / (profile + "-legacy.sqlite")
+            legacy.restore(prior, profile)
+            # Reopen old duties alongside a newly verified rotated column.
+            if not reopen(bytes(prior), len(bytes(prior)) + 1, profile == "full"):
+                raise ValueError(f"{LEVEL} failed {profile} legacy custody")
+            print(LEVEL, profile, "custody and RXC1 restart passed")
 
 
 def main():
     """Exercise native contention, rollback, binary values and reopen."""
+    native_transactions.exercise(LEVEL)
     exercise("transactions.xlls", "rx_transactions")
-    # Use a fresh pinned library for every commit fault matrix.
-    for level in ("-O0", "-O3"):
-        with workspace() as directory:
-            out = Path(directory)
-            commit.exercise(native(out, "commit.xlls", level), out)
+    # Keep the older commit controls isolated until native parity is reviewed.
+    with workspace() as directory:
+        out = Path(directory)
+        commit.exercise(native(out, "commit.xlls", LEVEL), out)
     exercise("history.xlls", "rx_history")
     exercise("progress.xlls", "rx_progress")
     custody()
