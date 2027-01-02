@@ -85,6 +85,7 @@ def transactions(lib, root):
     require(owner.put(rows) == 2, "initial insert")
     head = first(rows)
     with unchanged(root):
+        owner.verify({b"a": b"data", b"z": b""})
         require(lib.begin(owner.p, False), "read")
         other.open(head, reject=True)
         require(not lib.begin(owner.p, True), "nested")
@@ -96,6 +97,9 @@ def transactions(lib, root):
         require(owner.put([(b"c", b"x", False), rows[0]], fail=True) == 1, "poison rollback")
         require(lib.begin(owner.p, True), "explicit abort")
         require(lib.put(owner.p, b"blocked", 7, b"x", 1, False), "stage")
+        # A competing owner must not see the staged prefix or displace its writer.
+        other.open(head, reject=True)
+        require(not lib.begin(owner.p, False), "nested read")
         require(not lib.finish(owner.p, False), "abort writer")
         require(lib.state(owner.p, head, 2, 1, False), "unchanged prefix")
     update = [(b"a", b"next", True)]
