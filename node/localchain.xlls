@@ -213,8 +213,11 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %StoredBlock ~block, i64
 	&ret true
 }
 
-; Recompute the best head against every authenticated branch.
-define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
+%BranchChoice = &struct { index: i64, publish: i1 }
+
+; Use one observation time and fresh durable heads. No rank or target
+; borrows escape the decision and no new best is exposed to the driver.
+define ?%BranchChoice @branch.choice(&ref %Branch ~b, &const %Chain ~chain, i64 %seconds) {
 	~s: %SelectionSpace
 	; Preserve stack-backed selection in the ordinary build.
 	&cfg(define != "node_history") {
@@ -234,27 +237,42 @@ define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %secon
 		~b/observations[~i]/local/now = %seconds
 		~i = add i64 ~i, 1
 	}
-	%selection = &try(success) @chain.select(~chain, @slice.from(&addr(~b/observations[0]), %count), true, ~s)
-	%best = &try(success) @chain.latest(~chain, %selection)
-	&try @branch.heads(~b)
-	; Leave an unchanged durable head at its original revision.
+	%selection = &try @chain.select(~chain, @slice.from(&addr(~b/observations[0]), %count), true, ~s)
+	~result: %BranchChoice
+	~result/index = &try @chain.latest(~chain, %selection)
+	; A failed head read cannot establish that publication is unnecessary.
+	&if !@branch.heads(~b) { &ret(none) }
+	~result/publish = true
+	; An ineligible head always needs a new revision, even for the same hash.
 	&if ~b/heads/eligible {
-		%target = &try(success) @chain.target(~chain, %best)
-		; Check the posterior root before reusing a matching best hash.
+		%target = &try @chain.target(~chain, ~result/index)
+		; Reuse a matching identity only after checking its posterior root.
 		&if @str.equal(%target/hash, ~b/heads/best/hash) {
-			&try @str.equal(%target/root, ~b/heads/best/root)
-			~b/best = %best
-			&ret true
+			; Never repair an inconsistent root through selection.
+			&if !@str.equal(%target/root, ~b/heads/best/root) { &ret(none) }
+			~result/publish = false
 		}
 	}
+	&ret ~result
+}
+
+; Consume only a freshly recomputed choice, keeping the expected heads
+; in their own buffers through the checked compare and publication.
+define private i1 @branch.select(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
+	%result = &try(success) @branch.choice(~b, ~chain, %seconds)
+	; Leave an unchanged durable head at its original revision.
+	&if !%result/publish {
+		~b/best = %result/index
+		&ret true
+	}
 	~choice = ~b/heads
-	~choice/best = &try(success) @chain.target(~chain, %best)
+	~choice/best = &try(success) @chain.target(~chain, %result/index)
 	~choice/eligible = true
 	~space: %HeadsSpace
 	~space/best = @slice.from(&addr(~b/links[0]), 4096)
 	~space/finalized = @slice.from(&addr(~b/links[4096]), 4096)
 	&try @storage.select(~chain/config, ~b/db, ~b/heads, ~choice, ~space)
-	~b/best = %best
+	~b/best = %result/index
 	&ret @branch.heads(~b)
 }
 

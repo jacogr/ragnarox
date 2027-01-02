@@ -3,6 +3,7 @@
 
 """Replay 64 already-signed public Tiny children without a signing library."""
 
+import argparse
 import ctypes as c
 from hashlib import sha256
 import os
@@ -21,6 +22,7 @@ from resident import build_library
 from restart import PROFILE, decode, digest, read_native_stopped, require, sealed
 
 HISTORY, INSPECT, START, OCCUPIED, LOST_REPLY, REPLAY = range(6)
+CHOICE, STALE, INTERRUPT, SELECT, LOST_SELECTION, RELOAD, STABLE = range(6, 13)
 CAPTURE = "ce51c8f5b3842cbe17092681f06d606e71442402af825cfe1c4b4646e63d27ec"
 PIN = bytes.fromhex("161748ef07cec83b05dd71d3c6a3c599ccb5b9966e7f05daf58f0955def32f7b")
 
@@ -62,7 +64,7 @@ def fixture():
     return b"RXN1\x02" + raw, frames, blocks
 
 
-def library(out):
+def library(out, inline):
     """Link the verifier providers and fail-only stubs into an isolated bridge."""
     bls = ROOT / "build/bls"
     subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--manifest-path",
@@ -70,7 +72,10 @@ def library(out):
     suffix = "dylib" if sys.platform == "darwin" else "so"
     providers = (bander.build(), bls / "release" / ("librx_bls." + suffix), HERE / "native_history.c")
     flags = ["-Dnode_" + name for name in ("public_tiny", "epoch_grid", "continuous",
-                                           "continuous_long", "release_window", "history")]
+                                           "continuous_long", "release_window")]
+    # Use the same signed wires and checks for both branch storage layouts.
+    if not inline:
+        flags.append("-Dnode_history")
     lib = build_library(out, HERE / "native_history.xlls", flags, level="-O3", libraries=providers)
     srs = out / "stf/safrole/zcash-srs-2-11-uncompressed.bin"
     srs.parent.mkdir(parents=True)
@@ -122,7 +127,7 @@ def cursor(lib, root, config, frames):
 
     def step(pin, scenario):
         """Reopen with fresh buffers and check the returned tip even after a lost reply."""
-        inspect = scenario in (INSPECT, REPLAY)
+        inspect = scenario in (INSPECT, REPLAY, CHOICE, STABLE)
         prior = (db / "log").read_bytes()
         result = c.create_string_buffer(213)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
@@ -135,7 +140,7 @@ def cursor(lib, root, config, frames):
             os.close(fd)
         require(ok and not lib.rx_attempts(), ("cursor", scenario))
         # Neither inspection nor a refused writer may leave any appended data.
-        if inspect or scenario == OCCUPIED:
+        if inspect or scenario in (OCCUPIED, STALE):
             require(result.raw == pin and (db / "log").read_bytes() == prior, "cursor changed")
         rows = read_native_stopped(root, store_id=identity, trusted_tip=result.raw)
         return result.raw, rows
@@ -155,6 +160,14 @@ def cursor(lib, root, config, frames):
     tip, log = history(identity, initial + [changes])
     require(pin == tip and (db / "log").read_bytes() == log, "cursor transaction")
     step(pin, REPLAY)
+    # Preserve the exact eligible cursor state before testing selection.
+    prefix = initial + [changes]
+    step(pin, CHOICE)
+    pending = seal(catalog[:60] + le(3) + catalog[68:-1] + b"\0")
+    same = install(prefix + [[(b"M", pending, True)]])
+    step(same, CHOICE)
+    step(same, STALE)
+    selection(step, install, identity, prefix, db, frames)
     # A reply lost after publication must reopen at the new tip without a second write.
     again, restored = step(install(initial), LOST_REPLY)
     require(again == tip and restored == rows and (db / "log").read_bytes() == log, "lost reply")
@@ -165,7 +178,35 @@ def cursor(lib, root, config, frames):
         step(damaged, OCCUPIED)
 
 
-def exercise(lib, root, config, frames, blocks):
+def selection(step, install, identity, prefix, db, frames):
+    """Stop between import and selection and check both possible acknowledgement failures."""
+    from native_start import history, le, seal
+
+    interrupted, rows = step(install(prefix), INTERRUPT)
+    size, = struct.unpack_from("<I", frames)
+    wire = frames[4:4+size]
+    target = digest(wire[:-7])
+    catalog = b"RXM1" + PROFILE + le(2) + le(3) + le(0) + PIN * 3 + b"\0"
+    require(rows[b"M"] == seal(catalog), "interrupted catalog")
+    keys = (b"B" + target, b"H" + target, b"I" + le(1), b"M")
+    link = sealed(rows[keys[1]])
+    require(link[64:] == wire[:-7] and sealed(rows[keys[2]]) == keys[2] + target, "child link")
+    _, actual = decode(rows[keys[0]], link[64:], target, link[:32], False)
+    require(actual == wire, "interrupted wire")
+    imported = prefix + [[(k, rows[k], k == b"M") for k in keys]]
+    pin, log = history(identity, imported)
+    require(interrupted == pin and (db / "log").read_bytes() == log, "import only")
+    chosen = seal(catalog[:60] + le(4) + catalog[68:108] + target + PIN + b"\x01")
+    selected, committed = history(identity, imported + [[(b"M", chosen, True)]])
+    # Each fresh recovery starts from the same ineligible catalog at revision three.
+    for scenario in (SELECT, LOST_SELECTION, RELOAD):
+        tip, recovered = step(install(imported), scenario)
+        require(tip == selected and (db / "log").read_bytes() == committed, "one M commit")
+        require(recovered == {**rows, b"M": chosen}, "selection altered unrelated rows")
+        step(selected, STABLE)
+
+
+def exercise(lib, root, config, frames, blocks, inline):
     """Reconstruct each prefix from disk with no retained owner or borrowed memory."""
     identity = os.urandom(32) + PIN + sha256(PROFILE).digest() + b"\0"
     zero = b"RXT1" + identity + bytes(48) + digest(b"")
@@ -197,7 +238,9 @@ def exercise(lib, root, config, frames, blocks):
 
     step(1, 64)
     step(64, 64, 64)
-    step(64, 64, short=True)
+    # Only arena storage can model missing prepaid spare backing.
+    if not inline:
+        step(64, 64, short=True)
     step(64, 64, positive=True)
     step(64, 65)
     step(65, 65, 64)
@@ -210,12 +253,15 @@ def exercise(lib, root, config, frames, blocks):
 
 def main():
     """Keep the native archive and build output private to one invocation."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inline", action="store_true", help="use inline history and stack selection")
+    inline = parser.parse_args().inline
     capture = fixture()
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         out = Path(directory)
         root = out / "owner"
         root.mkdir(mode=0o700)
-        lib = library(out)
+        lib = library(out, inline)
         # Keep binary node_continuous_long diagnostics off the controller terminal.
         with (out / "heads.trace").open("wb") as trace:
             saved = os.dup(2)
@@ -223,12 +269,12 @@ def main():
             try:
                 os.dup2(trace.fileno(), 2)
                 cursor(lib, out / "cursor", *capture[:2])
-                exercise(lib, root, *capture)
+                exercise(lib, root, *capture, inline)
             # Restore the original diagnostic stream even on test failure.
             finally:
                 os.dup2(saved, 2)
                 os.close(saved)
-        print("-O3 native cursor, full history and capacity guards passed")
+        print("-O3 native cursor, selection, full history and capacity guards passed")
 
 
 # Never open an archive merely by importing these checks.
