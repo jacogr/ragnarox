@@ -23,12 +23,16 @@ def identity(view, pin, number):
 
 def advance(confirmed, sample, walk, stable):
     """Use exactly the same checkpoint admission rule during capture and replay."""
+    # A roster change breaks the shared observation window for every pin.
     if not stable:
         return "roster"
+    # Cleanup must finish strictly before the session deadline.
     if sample["exit"] >= sample["deadline"]:
         return "late"
+    # A complete proof cannot excuse a failed session exit.
     if sample["cleanup"] != "ok":
         return sample["cleanup"]
+    # Partial walks leave the last confirmed checkpoint intact.
     if walk.gap:
         return walk.gap
     check(walk.joined is not None, "missing proof")
@@ -43,8 +47,10 @@ async def watch(binary, base, log):
         # The watcher can precede the controller in a fresh directory.
         while not (base / ROSTER).exists():
             await asyncio.sleep(.1)
+        # Select a new complete roster for each gather.
         while True:
             view, start = snapshot(base)
+            # Record closure separately so a truncated last round cannot look complete.
             if view["finished"]:
                 print(encode(dict(version=VERSION, rounds=number, view=view, finished=start)), file=stream)
                 return
@@ -63,6 +69,7 @@ async def watch(binary, base, log):
             samples = [None] * 6
             # A protocol failure invalidates the transcript. Drain all sessions first.
             for result in results:
+                # Unexpected exceptions must prevent a successful terminal record.
                 if isinstance(result, BaseException):
                     raise result
                 sample, walk = result
@@ -78,11 +85,14 @@ async def watch(binary, base, log):
 def account(usage, owners, stable, counters, stats):
     """Measure deltas only within one unrecycled PID. Exclude boundary readings."""
     check(type(usage) is dict and usage.keys() <= {str(pid) for _, pid in filter(None, owners)}, "PID set")
+    # Attribute each reading to its original owner position.
     for pin, owner in enumerate(owners):
+        # No stable PID binding exists for an absent or changing roster.
         if not owner or not stable:
             continue
         pid = owner[1]
         reading = usage.get(str(pid))
+        # Count sampling losses without manufacturing a CPU baseline.
         if reading is None:
             stats[pin]["missingUsage"] += 1
             continue
@@ -108,8 +118,10 @@ def reconcile(nodes, rows, timeline):
     finished = anchor = common = None
     rounds = unanimous = boundary = 0
     latest = None
+    # Reconstruct every checkpoint in transcript order.
     for row in rows:
         check(finished is None and row["version"] == VERSION, "log order")
+        # The terminal snapshot closes the unsampled tail.
         if "finished" in row:
             # Only a final snapshot with every child closed can terminate a log.
             finished = row["finished"]
@@ -134,8 +146,10 @@ def reconcile(nodes, rows, timeline):
         account(row["usage"], view["owners"], stable, counters, stats)
         tips = []
         check(type(row["samples"]) is list and len(row["samples"]) == 6, "panel")
+        # Validate every pin even if another owner already missed the round.
         for pin, sample in enumerate(row["samples"]):
             stat = stats[pin]
+            # An absent position must have no session attributed to it.
             if view["owners"][pin] is None:
                 check(sample is None, "offline sample")
                 stat["gaps"]["offline"] += 1
@@ -147,6 +161,7 @@ def reconcile(nodes, rows, timeline):
             # Even discarded rounds contribute their returned metadata and tool counts.
             stat["attempts"].update(call["tool"] for call in sample["calls"])
             gap = advance(confirmed, sample, walk, stable)
+            # Keep failure counts separate from successful proof intervals.
             if gap:
                 stat["gaps"][gap] += 1
                 continue
@@ -158,6 +173,7 @@ def reconcile(nodes, rows, timeline):
             stat["maxGapSeconds"] = max(stat["maxGapSeconds"], walk.window[1] - prior[pin])
             prior[pin] = walk.window[1]
             recovered.setdefault(pid, walk.joined - life["ready"])
+            # Only eligible first pages can participate in agreement.
             if walk.observed["eligible"]:
                 tips.append(walk.observed["finalized"]["hash"])
         # Never combine replies from different rounds into a unanimous observation.
@@ -165,9 +181,11 @@ def reconcile(nodes, rows, timeline):
             unanimous += 1
             common = ranks[tips[0]]
             latest = [g for g, pid in view["owners"]]
+            # Freeze the initial common height so repeats never add distance.
             if anchor is None:
                 anchor = common
     check(finished is not None and anchor is not None, "incomplete synchronized evidence")
+    # Include the final interval without a new verified first page.
     for pin, stat in enumerate(stats):
         stat["maxGapSeconds"] = max(stat["maxGapSeconds"], finished - prior[pin])
     live = [block(nodes[0], k) for k in chain[anchor:common+1]]
@@ -205,15 +223,19 @@ def main():
     stopped = modes.add_parser("audit")
     stopped.add_argument("--rotating", action="store_true")
     stopped.add_argument("--minimum", type=int)
+    # Both phases must refer to the same controller files and transcript.
     for mode in (live, stopped):
         mode.add_argument("base", type=Path)
         mode.add_argument("log", type=Path)
     args = parser.parse_args()
+    # The observer can run while the controller owns the stores.
     if args.command == "watch":
         asyncio.run(watch(args.binary, args.base, args.log))
+    # Only the stopped command imports the archive verifiers.
     else:
         print(encode(audit(args.base, args.log, args.rotating, args.minimum)))
 
 
+# Keep argument parsing out of imported replay helpers.
 if __name__ == "__main__":
     main()

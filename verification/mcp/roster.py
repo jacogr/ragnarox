@@ -38,6 +38,7 @@ def decode(raw):
 
 def lines(stream):
     """Reject interrupted writes and bound memory per recorded round."""
+    # Require newline termination even on the last controller record.
     while raw := stream.readline(16 << 20):
         check(raw.endswith("\n"), "oversized or truncated line")
         yield decode(raw)
@@ -54,6 +55,7 @@ def locked(stream, mode):
     fcntl.flock(stream, mode)
     try:
         yield
+    # Release the reader or writer lock even after a malformed snapshot.
     finally:
         fcntl.flock(stream, fcntl.LOCK_UN)
 
@@ -88,8 +90,10 @@ class Publisher:
             if event == "spawn":
                 self.generation[pin] += 1
             generation = self.generation[pin] if pin is not None else None
+            # A spawn alone gives no authority to sample.
             if event == "ready":
                 self.owners[pin] = [generation, pid]
+            # Remove the assignment before the controller sends its signal.
             elif event == "withdraw":
                 self.owners[pin] = None
             value = dict(version=VERSION, run=self.run, seq=self.seq, owners=self.owners, finished=event == "finish")
@@ -112,6 +116,7 @@ class Timeline:
         self.generations = [0] * 6
         self.ready = [None] * 6
         self.run = None
+        # Process every event, including transitions between watcher samples.
         for record in records:
             self.append(record)
         check(self.events and self.events[-1]["event"] == "finish" and all(self.generations), "incomplete lifetime")
@@ -121,19 +126,24 @@ class Timeline:
         event, view = record["event"], record["snapshot"]
         before, after = record["before"], record["after"]
         check(instant(before) and instant(after) and before <= after, "controller clock")
+        # Publication brackets cannot overlap or follow closure.
         if self.events:
             last = self.events[-1]
             check(last["event"] != "finish" and last["after"] <= before, "controller order")
+        # The initial publication establishes the run identity.
         else:
             check(event == "start", "controller start")
             self.run = view["run"]
             check(uuid.UUID(hex=self.run).hex == self.run, "run ID")
         pin, pid, status = record["pin"], record["pid"], record["status"]
+        # Run boundaries require a completely vacant panel.
         if event in ("start", "finish"):
             check((event == "start") == (not self.events) and not any(self.current), "controller boundary")
             check(pin is pid is status is record["generation"] is None, "controller identity")
+        # Each process transition must identify one original position.
         else:
             check(type(pin) is int and pin in OWNERS and type(pid) is int and pid > 0, "identity")
+            # Recycled numbers would make historical resource samples ambiguous.
             if event == "spawn":
                 check(self.current[pin] is None and pid not in self.actors, "reused PID")
                 self.current[pin] = pid
@@ -148,10 +158,13 @@ class Timeline:
             # Failed shutdown records remain available but cannot certify a run.
             expected = {"signal": 15, "reap": 0, "closed": True}.get(event)
             check(encode(status) == encode(expected), "controller outcome")
+            # Only acknowledged readiness opens a sampling interval.
             if event == "ready":
                 self.ready[pin] = [record["generation"], pid]
+            # Withdrawal ends sampling while the process still occupies the pin.
             elif event == "withdraw":
                 self.ready[pin] = None
+            # Only verified closure permits the next generation to take the pin.
             elif event == "closed":
                 self.current[pin] = None
         expected = dict(version=VERSION, run=self.run, seq=len(self.events)+1,
@@ -165,5 +178,6 @@ class Timeline:
         check(type(seq) is int and 1 <= seq <= len(self.events) and instant(when), "snapshot index")
         item = self.events[seq-1]
         check(encode(view) == encode(item["snapshot"]) and item["after"] <= when, "snapshot mismatch")
+        # The next publication bounds the lifetime of this exact snapshot.
         if seq < len(self.events):
             check(when <= self.events[seq]["before"], "stale snapshot")
