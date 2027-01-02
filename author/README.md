@@ -170,6 +170,8 @@ malformed seal and a change of heads. It checks both sibling maps and
 their signed bytes after reopening. The default is `-O3`. Use `--level 0`
 for a diagnostic build.
 
+Both modes require the [linked verification setup](#verification), including
+the conformance SRS and the locked Cargo dependencies for offline builds.
 To check only genesis import, stale tip refusal in the second library,
 and unchanged archives after reopening, use the unsigned control.
 

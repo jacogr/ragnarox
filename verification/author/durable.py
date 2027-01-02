@@ -35,6 +35,7 @@ class Archive:
     """Carry the exact tip across independently linked images, never a Store."""
 
     def __init__(self, path, n, header):
+        """Bind one private fixture directory to its genesis and initial journal tip."""
         self.path = path
         path.mkdir(mode=0o700)
         profile = digest(b"author" + n.to_bytes(4, "little"))
@@ -226,6 +227,7 @@ def archive_only(out, lib, store, n):
     # The author image must reject an earlier valid pin before exposing its Store.
     with unchanged(archive.path):
         archive.tip = initial
+        # Require rejection at admission before running the callback.
         try:
             archive.step(lib, lambda _: True, lambda _: False)
         # A later refusal or a failed close cannot satisfy this check.
