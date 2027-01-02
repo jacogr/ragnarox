@@ -196,3 +196,36 @@ For a disposable stopped capture, pass `include_files=True` to return
 member. The reader retains the verified bytes during replay under both
 locks. Use those bytes for checksums and copies. The default returns
 only rows and does not retain the complete log.
+
+## Offline owner-five capture
+
+Run `python3 -B verification/storage/test_stopped_capture.py` after setup.
+The unsigned synthetic fixture exercises a private, stationary directory
+under trusted parents after all owners have closed. The historical
+SQLite replay command and its `SHA256SUMS` format remain separate.
+
+Call `stopped_capture.read_capture(root, pins=..., manifest_digest=...,
+max_bytes=...)` with three externally retained `(store_id, trusted_tip)`
+pairs keyed by `stopped`, `partial` and `5` (final), and the independent
+32-byte SHA-256 digest of `manifest`. The controller binds these inputs
+to owner five, its profile and each session before inspection. The same
+identity must persist and each later log must contain the entire earlier
+log as its prefix. A read-only session can repeat a head.
+
+The root contains the three phase directories, nine diagnostics and
+`manifest` only. The manifest begins with ASCII `ragnarox/owner-5/v1`
+and a single LF. Each entry consists of the ASCII relative name, NUL,
+an unsigned little-endian eight-byte length and 32 raw SHA-256 bytes.
+The 18 entries have this fixed order.
+
+1. For each phase above, in order, prefix `db/lock`, `db/log`, `db/tip`
+   with the phase name and a slash.
+2. Append `5.raw`, `5.err`, `shards.json`, `receipts.json`, `lifecycle.json`,
+   `bundle`, `layout`, `epoch` and `report.json`.
+
+`max_bytes` bounds the sum of those 18 lengths. The fixed-size manifest
+is checked separately. Budget additional memory for replay and row maps.
+The returned `archives` maps each phase to its rows. Use `members` for all
+subsequent byte inputs, including the `5.err` trace. Both mappings retain
+immutable data. This verifies capture integrity only. Signed history,
+diagnostic semantics and finality require their own checks.
