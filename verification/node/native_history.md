@@ -86,3 +86,17 @@ tip with one accepted record and require replay without another write.
 An occupied selector, progress tip or next journal key must defeat
 creation without changing the prior log. These are branch checks only.
 They grant no signing rights and do not start a driver.
+
+## Selection recovery
+
+Run the default command and repeat with `--inline` to cover both the
+arena and stack selection buffers. Only the arena has a removable spare.
+Both layouts inspect an eligible and an ineligible catalog with identical
+head identities, reject a matching hash with an inconsistent root, and
+refuse a stale head revision.
+
+The bridge stops after importing the first child by refusing the next
+writer transaction. Cold replay must publish only M, keeping finality
+at genesis. A lost commit reply and a failed reload after a successful
+commit both fail recovery. Check all three resulting journals against
+the same expected bytes and inspect each new tip without a second write.

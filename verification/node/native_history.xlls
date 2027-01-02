@@ -10,6 +10,7 @@
 &import <rx-types:config> { @config.tiny }
 &import <rx-chain:history> { %Chain, %ChainEntry, @chain.start, @chain.find, @chain.target }
 &import <rx-storage:backend> { %Store, %StoreFetch }
+&import <rx-storage:heads> { %HeadsSpace, @storage.select }
 &import <rx-storage:recovery> { %HistorySpace }
 &import <rx-node:profile> { @profile.inspect, &ProfileDecision::Match }
 &import <rx-storage:journal> { %JournalRow }
@@ -17,19 +18,28 @@
 &import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.inspect, @resident.close }
 &import <rx-node:archive> { @node.initialize, @node.recover.at }
 &import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
-&import <rx-node:owned> { &HistoryBudget }
-&import <rx-node:localchain> { %Branch, @history.branch, @branch.start, @branch.route, @branch.restore, @branch.receive, @branch.author }
+&import <rx-node:localchain> { %Branch, @branch.choice, @branch.start, @branch.route, @branch.restore, @branch.receive, @branch.author }
+
+; Inline branches need no history allocation.
+&cfg(define = "node_history") {
+	&import <rx-node:owned> { &HistoryBudget }
+	&import <rx-node:localchain> { @history.branch }
+}
 
 ; Observe every external Thin request including those made during restore.
 declare i64 @rx_attempts()
 
-%Scenario = &enum i8 { History, Inspect, Start, Occupied, LostReply, Replay }
-%Watch = &struct { base: %Store, begins: i64, writes: i64, failRead: i1, failEnd: i1, lost: i1, writing: i1 }
+%Scenario = &enum i8 { History, Inspect, Start, Occupied, LostReply, Replay,
+	Choice, Stale, Interrupt, Select, LostSelection, Reload, Stable }
+%Watch = &struct { base: %Store, begins: i64, writes: i64, failRead: i1, failEnd: i1, lost: i1, writing: i1,
+	stopSecond: i1, failReload: i1 }
 
 ; Count even refused write transactions on the read-only path.
 define private i1 @watch.begin(ptr %ctx, i1 %write) {
 	~p: ptr(%Watch) = getelementptr %Watch, ptr %ctx, i64 0
 	~p[0]/begins = add i64 ~p[0]/begins, &(zext i1 %write to i64)
+	; Stop after the import committed, before the next selection transaction.
+	&if and i1 %write, ~p[0]/stopSecond { &try icmp ne i64 ~p[0]/begins, 2 }
 	~p[0]/writing = %write
 	%fn = ~p[0]/base/begin
 	&ret %fn(~p[0]/base/ctx, %write)
@@ -66,7 +76,11 @@ define private i1 @watch.end(ptr %ctx, i1 %commit) {
 	&try %fn(~p[0]/base/ctx, %commit)
 	&try !~p[0]/failEnd
 	; Lose only the reply to a successful writable transaction.
-	&if ~p[0]/writing { &try !~p[0]/lost }
+	&if ~p[0]/writing {
+		&try !~p[0]/lost
+		; Only a committed change can arm the failure of the following reload.
+		~p[0]/failRead = and i1 %commit, ~p[0]/failReload
+	}
 	&ret true
 }
 
@@ -84,13 +98,16 @@ define private i1 @probe.full(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %next)
 ; Establish that missing backing fails before the identical eligible request reaches a VRF.
 define private i1 @probe.spare(&ref %Branch ~b, &ref %Chain ~chain, i1 %short) {
 	%last = add i32 ~b/last, 0
-	; A missing spare and no remaining credit terminate this owner.
-	&if %short {
-		~b/records/spare = null
-		~b/records/credit = 0
-		&try !@branch.author(~b, ~chain, 366)
-		&try icmp eq i32 ~b/last, %last
-		&ret icmp eq i64 &(@rx_attempts()), 0
+	; Only the arena variant has a spare that can be removed.
+	&cfg(define = "node_history") {
+		; A missing spare and no remaining credit terminate this owner.
+		&if %short {
+			~b/records/spare = null
+			~b/records/credit = 0
+			&try !@branch.author(~b, ~chain, 366)
+			&try icmp eq i32 ~b/last, %last
+			&ret icmp eq i64 &(@rx_attempts()), 0
+		}
 	}
 	&try icmp eq i64 &(@rx_attempts()), 0
 	&try @branch.author(~b, ~chain, 366)
@@ -156,6 +173,74 @@ define private i1 @probe.cursor(&ref %Branch ~b, &ref %Chain ~chain, &ref %Watch
 	&ret icmp eq i64 ~b/heads/revision, 2
 }
 
+; Inspect genesis with the same hash on both sides of the eligibility change.
+define private i1 @probe.choice(&ref %Branch ~b, &ref %Chain ~chain, i1 %stale) {
+	~b/best = -1
+	%choice = &try(success) @branch.choice(~b, ~chain, 480)
+	&try icmp eq i64 %choice/index, 0
+	&try icmp ne i1 %choice/publish, ~b/heads/eligible
+	&try icmp eq i64 ~b/best, -1
+	; An old revision must lose even if every target still matches.
+	&if %stale {
+		&try %choice/publish
+		~prior = ~b/heads
+		~prior/revision = sub i64 ~prior/revision, 1
+		~next = ~prior
+		~next/eligible = true
+		~space: %HeadsSpace
+		~space/best = @slice.from(&addr(~b/links[0]), 4096)
+		~space/finalized = @slice.from(&addr(~b/links[4096]), 4096)
+		&ret xor i1 &(@storage.select(~chain/config, ~b/db, ~prior, ~next, ~space)), true
+	}
+	; Keep the hash and substitute only the in-memory posterior commitment.
+	&if ~b/heads/eligible {
+		~chain/entries/data[0]/root = ~b/heads/best/hash
+		&try(none) @branch.choice(~b, ~chain, 480)
+		&try icmp eq i64 ~b/best, -1
+	}
+	&ret true
+}
+
+; Recover a real interrupted import using the same restore and selection as the driver.
+define private i1 @probe.selection(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %frames,
+		&ref %Watch ~watch, i8 %scenario) {
+	; Observe the decision without invoking any writer on the pinned inspection lease.
+	&if icmp eq i8 %scenario, &Scenario::Choice { &ret @probe.choice(~b, ~chain, false) }
+	; Directly exercise the storage comparison against a stale captured revision.
+	&if icmp eq i8 %scenario, &Scenario::Stale {
+		&try @probe.choice(~b, ~chain, true)
+		&try icmp eq i64 ~watch/begins, 1
+		&ret icmp eq i64 ~watch/writes, 0
+	}
+	; The first child import and best-head publication are separate transactions.
+	&if icmp eq i8 %scenario, &Scenario::Interrupt {
+		&try @branch.restore(~b, ~chain, 480)
+		~r = @reader.from(%frames)
+		%n = &try(success) @reader.le32(~r)
+		%wire = &try(success) @reader.take(~r, &(zext i32 %n to i64))
+		~watch/stopSecond = true
+		&try(none) @branch.receive(~b, ~chain, %wire, 0, 480)
+		&try icmp eq i64 ~watch/begins, 2
+		&ret icmp eq i64 ~watch/writes, 4
+	}
+	~watch/lost = icmp eq i8 %scenario, &Scenario::LostSelection
+	~watch/failReload = icmp eq i8 %scenario, &Scenario::Reload
+	%ok = @branch.restore(~b, ~chain, 480)
+	; Cold inspection after a committed M must not attempt a second publication.
+	&if icmp eq i8 %scenario, &Scenario::Stable {
+		&try %ok
+		&try icmp eq i64 ~b/heads/revision, 4
+		&ret @probe.best(~b, ~chain, 1, 11)
+	}
+	&try icmp eq i64 ~watch/begins, 1
+	&try icmp eq i64 ~watch/writes, 1
+	; A lost reply or failed reload leaves a durable head without readiness.
+	&if icmp ne i8 %scenario, &Scenario::Select { &ret xor i1 %ok, true }
+	&try %ok
+	&try icmp eq i64 ~b/heads/revision, 4
+	&ret @probe.best(~b, ~chain, 1, 11)
+}
+
 ; Check every retained wire against the source after replay and all later admissions.
 define private i1 @probe.history(&const %Store ~db, &const %Start ~start, %Bytes %frames,
 		i64 %before, i64 %after, i64 %limit, i1 %short, i1 %inspect, i8 %scenario,
@@ -166,13 +251,20 @@ define private i1 @probe.history(&const %Store ~db, &const %Start ~start, %Bytes
 	%b = @arena.alloc<%Branch>(~arena, 1)
 	&try icmp ne ptr %b, null
 	call void @llvm.memset.p0.i64(ptr %b, i8 0, i64 &sizeof(%Branch), i1 false)
-	~left: i64 = &HistoryBudget
-	&try @history.branch(%b[0], ~arena, ~left)
+	; Inline branches use their embedded record and selection storage.
+	&cfg(define = "node_history") {
+		~left: i64 = &HistoryBudget
+		&try @history.branch(%b[0], ~arena, ~left)
+	}
 	%entries = @arena.alloc<%ChainEntry>(~arena, %limit)
 	&try icmp ne ptr %entries, null
 	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
 		~start/block/target/root, @slice.from(%entries, %limit))
 	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
+	; Selection checks precede the full capacity controls and never call the author.
+	&if icmp uge i8 %scenario, &Scenario::Choice {
+		&ret @probe.selection(%b[0], ~chain, %frames, ~watch, %scenario)
+	}
 	; Cursor cases stop before offering any child or asking for a signature.
 	&if icmp ne i8 %scenario, &Scenario::History {
 		&ret @probe.cursor(%b[0], ~chain, ~watch, %scenario)
@@ -260,13 +352,14 @@ define i1 @rx_native_history(i32 %fd, ptr(&const %StoreID) %id, ptr(&const %Tip)
 	%create = and i1 %history, &(icmp eq i64 %before, 1)
 	~watch: %Watch = zeroinitializer
 	%prior = @rx_attempts()
-	; Cursor fixtures have their own stationary one-record prefix.
+	; Each focused case uses a dedicated archive and fixed admission mode.
 	&if !%history {
 		&try icmp eq i64 %before, 1
 		&try icmp eq i64 %after, 1
-		&try icmp ule i8 %scenario, &Scenario::Replay
+		&try icmp ule i8 %scenario, &Scenario::Stable
 		%reader = or i1 &(icmp eq i8 %scenario, &Scenario::Inspect), &(icmp eq i8 %scenario, &Scenario::Replay)
-		&try icmp eq i1 %reader, %inspect
+		%choice = or i1 &(icmp eq i8 %scenario, &Scenario::Choice), &(icmp eq i8 %scenario, &Scenario::Stable)
+		&try icmp eq i1 &(or i1 %reader, %choice), %inspect
 	; Keep the full replay and one-short controls restricted to the full fixture.
 	} &else &if %inspect {
 		&try icmp eq i64 %before, 65
@@ -283,7 +376,7 @@ define i1 @rx_native_history(i32 %fd, ptr(&const %StoreID) %id, ptr(&const %Tip)
 		&try @resident.open(~owner, ~lease, %fd, %create, %id[0], %expected[0], ~space, ~watch/base)
 	}
 	~db = ~watch/base
-	; Forward every inspected operation and each isolated cursor action.
+	; Forward every inspected operation and each isolated recovery action.
 	&if or i1 %inspect, &(xor i1 %history, true) {
 		~db/ctx = bitcast ptr &addr(~watch) to ptr
 		~db/begin = @watch.begin
@@ -304,7 +397,7 @@ define i1 @rx_native_history(i32 %fd, ptr(&const %StoreID) %id, ptr(&const %Tip)
 	&try @resident.close(~owner)
 	&try ~ok
 	&try !%busy
-	; No cursor decision may reach an author callback.
+	; No recovery decision may reach an author callback.
 	&if !%history { &try icmp eq i64 &(@rx_attempts()), %prior }
 	; Compare against the earlier positive spy baseline, not a fresh process.
 	&if %inspect {
