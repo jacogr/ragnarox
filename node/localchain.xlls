@@ -4,7 +4,7 @@
 &import <rx-node:owned> { %History, %Children, %Choice, &HistoryLimit, &ChildLimit }
 &import <rx-node:recover> { %Recovery, @recover.open }
 &import <rx-node:columns> { %Columns, @columns.open, @columns.restore, @columns.release, @columns.body }
-&import <rx-node:report> { %Retained, @retained.open }
+&import <rx-node:report> { %Retained, %Payloads, @retained.open }
 &import <rx-node:execution> { %Execution, @execution.evaluate }
 &import <rx-chain:history> { @chain.ancestor }
 &import <rx-node:localduty> { %Duty, @duty.issue, @duty.judge }
@@ -47,7 +47,7 @@
 ; Retain the exact admitted public Tiny records in stable, process-owned storage.
 
 %Branch = &struct {
-	recovery: %Recovery, columns: %Columns, live: %Live, online: i1, journal: i1, choice: %Choice, traced: i64, reports: %Children(%Retained), execution: %Execution,
+	recovery: %Recovery, columns: %Columns, live: %Live, online: i1, journal: i1, choice: %Choice, payloads: %Payloads, traced: i64, reports: %Children(%Retained), execution: %Execution,
 	read: %HeadsSpace, db: %Store, position: i8, bander: %Bytes, heads: %Heads, best: i64,
 	records: %History([65536 x i8]), wires: %History(%Bytes), observations: %Children(%ChainAudit),
 	slots: %Children([2 x %Candidate]), validators: [6 x %ValidatorKey],
@@ -190,6 +190,15 @@ define private i1 @branch.audit(&ref %Branch ~b, &const %StoredBlock ~block, i64
 	~b/audit/slots = @slice.from(&addr(~b/slots[%i][0]), 2)
 	~b/audit/scratch = @slice.from(&addr(~b/production/scratch[0]), 131072)
 	~audit = &try(success) @audit.open(%cfg, ~open, ~b/audit)
+	; Bind only the unpublished slot. The signer may already have completed.
+	&cfg(define = "node_history") {
+		; Empty entries keep their descriptor but never consume a spare.
+		&if and i1 ~b/online, &(icmp ne i64 ~open/available/len, 0) {
+			&try icmp eq ptr ~b/reports[%i]/bytes, null
+			&try icmp ne ptr ~b/payloads/spare, null
+			~b/reports[%i]/bytes = ~b/payloads/spare
+		}
+	}
 	; Restrict the single-report fixture to the explicit online profile.
 	&if ~b/online { &try @retained.open(~b/reports[%i], ~audit, ~open, ~block/accumulated) }
 	~b/observations[%i] = zeroinitializer
@@ -261,7 +270,27 @@ define private i1 @branch.accept(&ref %Branch ~b, &ref %Chain ~chain,
 		&const %StoredBlock ~block, i64 %seconds) {
 	%i = add i64 ~chain/count, 0
 	&try @branch.room(~chain)
-	&try @branch.audit(~b, ~block, &(sub i64 %i, 1))
+	%child = sub i64 %i, 1
+	; No borrowed view may survive a rejected staging attempt.
+	&if !@branch.audit(~b, ~block, %child) {
+		; Only this unaccepted row can point into the reusable spare.
+		&cfg(define = "node_history") {
+			~b/reports[%child] = zeroinitializer
+			~b/observations[%child] = zeroinitializer
+			~b/slots[%child] = zeroinitializer
+			~b/audit/slots = zeroinitializer
+			; The signer and validator never borrow these bytes.
+			&if icmp ne ptr ~b/payloads/spare, null {
+				call void @llvm.memset.p0.i64(ptr ~b/payloads/spare, i8 0, i64 65739, i1 false)
+			}
+		}
+		&ret false
+	}
+	; Transfer before any durable effect. Later failures require a cold reopen.
+	&cfg(define = "node_history") {
+		; Only a nonempty retained report consumes a buffer.
+		&if icmp ne ptr ~b/reports[%child]/bytes, null { ~b/payloads/spare = null }
+	}
 	; Reconcile local signatures before import or replay, independently of authorship.
 	&if and i1 ~b/columns/enabled, &(icmp eq i32 ~block/slot/value, 3) {
 		&try @columns.release(~b/columns, ~block/wire)
@@ -371,6 +400,17 @@ define i1 @branch.author(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds) {
 		&if icmp ult i64 ~b/columns/inbox/count, 5 { &ret true }
 		~b/production/assurances = &try(success) @columns.body(~b/columns)
 	}
+	; No receive can interleave until produce and accept return. Recheck every
+	; attempt because a sibling may have used an idle spare between calls.
+	&cfg(define = "node_history") {
+		; Only an online author publishes availability evidence.
+		&if ~b/online {
+			; This includes completed retries, before VRFs and reservation.
+			%possible = &try(success) @fixture.mayRelease(~b/production, %seconds)
+			; A possible quorum needs a spare even on a completed retry.
+			&if %possible { &try @payloads.ensure(~b/payloads) }
+		}
+	}
 	~b/last = %slot
 	~parent = &try(success) @branch.parent(~b, ~chain, ~b/best)
 	~arena: %Arena = zeroinitializer
@@ -412,6 +452,13 @@ define ?i1 @branch.receive(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %wire, i6
 			&if icmp ne i64 &(zext i32 ~block/slot/value to i64), ~chain/count { &ret false }
 			; A sibling cannot replace the retained assignment.
 			&if icmp ne i64 &(add i64 %index, 1), ~chain/count { &ret false }
+		}
+		; Validation determines actual availability on both import and replay.
+		&cfg(define = "node_history") {
+			; Local resource failure stops the owner without blaming the peer.
+			&if and i1 ~b/online, &(icmp ne i64 ~b/production/validation/derived/available/len, 0) {
+				&if !@payloads.ensure(~b/payloads) { &ret(none) }
+			}
 		}
 		; A rejected commit may have taken effect and requires a full reopen.
 		&if !@branch.accept(~b, ~chain, ~block, %seconds) { &ret(none) }
@@ -642,6 +689,9 @@ define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, 
 &cfg(define = "node_history") {
 	&import <rx-node:owned> { @history.reserve, @history.selection }
 	&import <rx-node:voter> { @history.voter }
+	&import <rx-node:report> { @payloads.start, @payloads.ensure }
+	&import <rx-node:produce> { @fixture.mayRelease }
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
 	; Allocate directly from the lifetime arena without moving accepted descriptors.
 	define i1 @history.branch(&ref %Branch ~owner, &ref %Arena ~arena, &ref i64 ~left) {
 		&try icmp eq ptr ~owner/reports, null
@@ -651,6 +701,7 @@ define ?i1 @branch.statement(&ref %Branch ~b, &ref %Chain ~chain, i64 %seconds, 
 		~owner/observations = &try(success) @history.reserve<%ChainAudit>(~arena, ~left, &ChildLimit)
 		~owner/slots = &try(success) @history.reserve<[2 x %Candidate]>(~arena, ~left, &ChildLimit)
 		&try @history.voter(~owner/live, ~arena, ~left)
+		&try @payloads.start(~owner/payloads, ~arena, ~left)
 		; Publish the selection last. Its presence certifies complete branch backing.
 		&ret @history.selection(~arena, ~left, ~owner/choice)
 	}

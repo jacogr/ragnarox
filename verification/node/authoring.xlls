@@ -19,6 +19,9 @@
 &cfg(define = "node_history") {
 	&import <rx-node:owned> { &HistoryBudget }
 	&import <rx-node:localchain> { @history.branch }
+	&import <rx-node:produce> { @fixture.mayRelease }
+	&import <rx-node:report> { @payloads.ensure }
+	&import <lib:str> { @str.equal }
 }
 &import <rx-node:localchain> { %Branch, @branch.start, @branch.restore, @branch.receive, @branch.author }
 &import <rx-node:public> { @public.setup }
@@ -53,9 +56,41 @@ define private i1 @exercise(&const %Store ~db, &const %Start ~start, i1 %init, &
 	&try icmp ne ptr %entries, null
 	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
 		~start/block/target/root, @slice.from(%entries, &(zext i32 %limit to i64)))
+	; Supply real public Tiny report bodies without changing the normal probe.
+	&cfg(define = "node_report_probe") {
+		%mode = &try(success) @reader.le32(~r)
+		%b[0]/online = icmp ne i32 %mode, 4
+		%b[0]/journal = icmp uge i32 %mode, 5
+		%b[0]/columns/enabled = icmp eq i32 %mode, 6
+		%b[0]/production/guarantee = &try(success) @frame(~r)
+		%b[0]/production/assurances = &try(success) @frame(~r)
+		; Exercise the owned allocator and the exact slot used by production.
+		&cfg(define = "node_history") {
+			; The large clock must select the same body as the saturating author.
+			&if icmp eq i32 %mode, 0 {
+				%possible = &try(success) @fixture.mayRelease(%b[0]/production, 25769803788)
+				&try %possible
+			}
+			; Exhaust allocation credit before cold replay or a remote import.
+			&if icmp eq i32 %mode, 1 { %b[0]/payloads/credit = 0 }
+		}
+	}
 	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
 	&try @branch.restore(%b[0], ~chain, 480)
 
+	; Model an idle spare between a local attempt and the next incoming block.
+	&cfg(define = "node_report_probe") {
+		; Only the extended owner has a separate payload budget.
+		&cfg(define = "node_history") {
+			; A previous refusal must not charge twice.
+			&if icmp eq i32 %mode, 2 {
+				&try @payloads.ensure(%b[0]/payloads)
+				%credit = add i64 %b[0]/payloads/credit, 0
+				&try @payloads.ensure(%b[0]/payloads)
+				&try icmp eq i64 %b[0]/payloads/credit, %credit
+			}
+		}
+	}
 	~received: i64 = 0
 	; Authenticate each fork and resolve its parent from the real signed header.
 	&while !@reader.empty(~r) {
@@ -71,11 +106,48 @@ define private i1 @exercise(&const %Store ~db, &const %Start ~start, i1 %init, &
 		}
 		~received = add i64 ~received, 1
 	}
+	; Simulate exhausted allocation after the incoming report took the spare.
+	&cfg(define = "node_report_probe") {
+		; Only the extended owner has a separate payload budget.
+		&cfg(define = "node_history") {
+			; The next attempt must reacquire before any signer callback.
+			&if icmp eq i32 %mode, 2 {
+				&try icmp eq ptr %b[0]/payloads/spare, null
+				%b[0]/payloads/credit = 0
+			}
+		}
+	}
 	~out: [4 x i64]
 	~out[0] = ~chain/count
 	~out[1] = ~received
 	~out[2] = zext i1 &(@branch.author(%b[0], ~chain, &(mul i64 &(zext i32 %slot to i64), 6))) to i64
 	~out[3] = ~chain/count
+	; Export the admitted report after transition scratch has gone out of scope.
+	&cfg(define = "node_report_probe") {
+		~stats: [3 x i64] = zeroinitializer
+		; Keep allocation accounting independent of the retained wire length.
+		&cfg(define = "node_history") {
+			; The alternate signed sibling must keep separate stable backing.
+			&if icmp eq i64 ~chain/count, 5 {
+				&try icmp ne ptr %b[0]/reports[2]/bytes, %b[0]/reports[3]/bytes
+				&try @str.equal(%b[0]/reports[2]/wire, %b[0]/reports[3]/wire)
+				&try @str.equal(%b[0]/reports[2]/support, %b[0]/reports[3]/support)
+				&try @str.equal(%b[0]/reports[2]/lookup, %b[0]/reports[3]/lookup)
+				&try @str.equal(%b[0]/reports[2]/root, %b[0]/reports[3]/root)
+			}
+			~stats[0] = %b[0]/payloads/credit
+			~stats[1] = zext i1 &(icmp ne ptr %b[0]/payloads/spare, null) to i64
+		}
+		~stats[2] = %b[0]/reports[2]/wire/len
+		; Capture every surviving alias for direct byte comparison.
+		&if icmp ne i64 ~stats[2], 0 {
+			&try icmp eq i64 &(@write(1, %b[0]/reports[2]/wire/data, ~stats[2])), ~stats[2]
+			&try icmp eq i64 &(@write(1, %b[0]/reports[2]/support/data, %b[0]/reports[2]/support/len)), %b[0]/reports[2]/support/len
+			&try icmp eq i64 &(@write(1, %b[0]/reports[2]/lookup/data, 32)), 32
+			&try icmp eq i64 &(@write(1, %b[0]/reports[2]/root/data, 32)), 32
+		}
+		&try icmp eq i64 &(@write(1, &addr(~stats[0]), 24)), 24
+	}
 	&ret icmp eq i64 &(@write(1, &addr(~out[0]), 32)), 32
 }
 

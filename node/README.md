@@ -246,17 +246,36 @@ without another seal and a pending one remains closed.
 The optional `-Dnode_history` build moves the same 65 entries, 64 child
 slots and their voting and network views into zeroed arrays in the
 driver arena. It leaves the slot schedule and record limits unchanged.
-The default build keeps inline arrays. The extended owner finishes
-allocation before binding a listener or opening a signing session.
-It releases all arrays after both listeners close, including on partial
-startup. CE 128 has separate selection scratch so an off-best request
-cannot overwrite live ranks or voting weights.
+The default build keeps inline arrays. The extended owner checks the
+full budget and allocates fixed arrays before binding a listener or
+opening a signing session. It releases all arrays after both listeners
+close, including on partial startup. CE 128 has separate selection
+scratch so an off-best request cannot overwrite live ranks or voting
+weights.
 
 Each array costs the larger of 4096 bytes and its checked payload plus
 96 bytes for the block header, alignment and rounding. The history
 ceiling is 10 MiB. CE 128 has an independent 12 KiB ceiling. The driver
-itself is separate. The offline probe writes three native 64-bit counts
-for driver size, history charges and path charges. These conservative
+itself is separate. History includes credit for all 64 possible report
+payloads at 65,835 bytes each (65,739 bytes plus overhead). This reserves
+4,213,440 bytes of the budget. Compared with the former retained array,
+the worst-case charge increases by 107 bytes per child on Darwin arm64.
+The actual charge grows only when the owner allocates a new payload.
+A spare counts as one allocation. Empty reports retain metadata only.
+
+The owner handles one call at a time. The author checks the current body
+and acquires a spare before VRFs and reservation when a quorum is possible.
+Five assurances can split across cores and release nothing. In that case
+the spare remains available. A pending or declined attempt leaves no
+borrow. An incoming sibling can take the spare between calls, so even a
+completed retry checks entry capacity and backing again. Import and replay
+use validated availability. Staging failure clears unpublished aliases.
+After transfer, report and evidence views live through shutdown. A failure
+after possible publication requires a cold reopen. Asynchronous signing
+would require separate ownership for each outstanding call.
+
+The offline probe writes three native 64-bit counts for driver size,
+maximum history charges and path charges. These conservative
 charges do not measure RSS.
 
 On Darwin, link the probe with dead stripping to isolate the simulated
@@ -282,6 +301,23 @@ for level in 0 3; do
   bash network/transport/build.sh boundary public-tiny
   python3 -B verification/node/authoring.py build/boundary-probe
 done
+```
+
+For the signed payload comparison, build the same author probe with
+`-Dnode_public_tiny -Dnode_author_probe -Dnode_report_probe` only, then
+again with `-Dnode_history`. Keep separate binaries. Use a stopped public
+Tiny report fixture with owner 3 and the original signed three slots.
+Append `--reopen` and paths to matching RXP1, RXA1, RXJ1 or RXD1 archives
+to check existing journals. The custody fixture advances only its sealed
+clock to 480 seconds, then reopens unchanged. An optional `--fault`
+binary can inject a null return on the first report allocation. For the
+pinned Darwin arm64 arena, use a private copy of the library under
+`build/` with `arena.grow` refusing the 65,768-byte block before realloc.
+Pass that library as `-I lib=build/fault-lib` when building the owned probe.
+Repeat at both optimization levels.
+
+```sh
+python3 -B verification/node/payloads.py "$archive" build/report-inline build/report-owned
 ```
 
 The default control uses a short chain slice and a fresh public genesis.
