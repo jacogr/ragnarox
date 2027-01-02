@@ -90,6 +90,16 @@ address and that the scratch descriptors remain stable through finish.
 Overlapping hash, retained row, ballot descriptor, proof or key buffers
 disable adjacent reuse. Sequential message scratch sharing is supported.
 
+For one eligible warm Tiny phase, a successful vote verification already
+establishes that its position is enabled. A local six-bit mask records each
+verified position once, including unresolved votes and equivocations.
+Missing positions still check the ordered keys independently. The tally
+finishes this count before writing weights. Its denominator remains six.
+Each phase checks voter and message buffers against the signed items, key
+descriptors and key bytes. Any overlap uses the original eager count.
+Cold walks and standalone tallies always count eagerly. No mask survives
+a phase or changes the signature, proof or completion checks.
+
 Each optional arena holds at most 24 records of 2 length bytes, 192 key
 bytes and 2,318 wire bytes each. The 60,288-byte payload plus the
 24-byte arena header on 64-bit targets is allocated off stack and

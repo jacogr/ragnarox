@@ -40,7 +40,7 @@ ROOTS = []
 HEADERS = []
 
 
-def configure(key):
+def configure(key, keys=KEYS):
     """Build fresh independent roots and votes for a supplied BLS key source."""
     global FIELDS
     signed.cache_clear()
@@ -52,7 +52,7 @@ def configure(key):
         positions = range(6) if slot < 3 else (0, 2, 1, 3, 4, 5)
         roster = [key(slot, i) for i in positions]
         ROSTERS.append(b"".join(roster))
-        chapter = bytes([6]) + b"".join(bytes(32) + KEYS[i*32:i*32+32] + bls + bytes(128)
+        chapter = bytes([6]) + b"".join(bytes(32) + keys[i*32:i*32+32] + bls + bytes(128)
                                         for i, bls in zip(positions, roster))
         CHAPTERS.append(chapter)
         prefix = digest(HEADERS[parent]) + ROOTS[parent] if slot else bytes(64)
@@ -76,7 +76,12 @@ def signed(voter, phase=1, target=3, *, number=1, election=0, alternate=False):
     return raw + ed25519(1, raw, first=key)[1]
 
 
-configure(lambda slot, index: bytes([16*slot + index + 1])*144)
+def fixture_key(slot, index):
+    """Provide distinct structural BLS bytes for each entry."""
+    return bytes([16*slot + index + 1])*144
+
+
+configure(fixture_key)
 
 
 class Output(c.Structure):
@@ -103,6 +108,7 @@ def bind(image):
         ("apply", c.c_int64, [c.c_uint8, size, data, size]),
         ("next", c.c_int64, [size, c.c_uint8, ptr]),
         ("segment", c.c_int64, [size, c.c_uint8, ptr, size]),
+        ("missing", c.c_bool, []),
         ("pair", c.c_bool, [size, c.c_bool]),
         ("status", c.c_bool, [size, size, size]),
         ("close", c.c_bool, []),
@@ -803,13 +809,38 @@ def exercise(image, directory):
     v.close()
 
 
+def missing_voter(image, directory):
+    """Compare cold and warm replay with a silent disabled sixth position."""
+    try:
+        # The last key duplicates an earlier signer or is the Safrole null key.
+        for label, last in (("duplicate", KEYS[:32]), ("null", b"\x02" + bytes(31))):
+            configure(fixture_key, KEYS[:160] + last)
+            v = Voter(image, directory / f"silent-{label}")
+            # Both local statements have five distinct authenticated positions.
+            for phase in (1, 2):
+                v.begin(0, phase)
+                v.record()
+                v.release()
+                # Retransmission cannot increase the enabled count.
+                for signer in (0, 1, 2, 3, 4, 4):
+                    v.send(signed(signer, phase))
+            v.apply(1)
+            v = v.reopen()
+            v.status(0, 0, 2)
+            require(image.rx_live_missing(v.obj), f"silent {label} standalone")
+            require(image.rx_live_pair(v.obj, 0, True), f"silent {label} replay")
+            v.close()
+    finally:
+        configure(fixture_key)
+
+
 def private_replay():
     """Reject consumers of the private comparison through both module paths."""
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         source = Path(directory) / "consumer.xlls"
         # Cover both comparison and consumption, including the immediate tally.
         for symbol in ("@replay.walk", "@replay.decode", "@replay.same", "@replay.round.stored",
-                       "@tally.phase", "@round.finish"):
+                       "@tally.phase", "@tally.disjoint", "@round.finish"):
             # Inclusion grants wider access than a selective public import.
             for directive in ("&include <rx-finality:replay>",
                               f"&import <rx-finality:replay> {{ {symbol} }}"):
@@ -850,6 +881,7 @@ def main():
             split_delivery(image, out, (3, 4))
             split_delivery(image, out, (3, 4, 5))
             historical(image, out)
+            missing_voter(image, out)
             print(level, "coordinator passed", flush=True)
 
 

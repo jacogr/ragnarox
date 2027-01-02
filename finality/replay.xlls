@@ -292,7 +292,7 @@ define private ?i64 @resolve(&const %Chain ~chain, %ChainTarget %target) {
 define ?%PhaseTally @verified.finality.tally(&const %Chain ~chain, %Electorate %set, i64 %round, i8 %phase,
 		%Slice(&const %SignedVote) %items, %PhaseSpace %space) {
 	~empty: %Reader = zeroinitializer
-	&ret &try @tally.phase(~chain, %set, %round, %phase, %items, %space, ~empty)
+	&ret &try @tally.phase(~chain, %set, %round, %phase, %items, %space, ~empty, false)
 }
 
 ; Only the private reader built by the combined store operation can hit.
@@ -327,8 +327,39 @@ define private i1 @tally.verify(%Config %cfg, %Electorate %set, %SignedVote %ite
 }
 
 ; Retain the same observation and support rules for either source.
+; Only the six Tiny voter pairs and the message scratch are written before
+; counting. Their byte extents must leave the entire electorate and all
+; signed item descriptors intact. Recheck each phase after store callbacks.
+define private i1 @tally.disjoint(%Config %cfg, %Electorate %set,
+		%Slice(&const %SignedVote) %items, %Slice(%VotePair) %voters, %Slice(i8) %scratch) {
+	&try @tally.tiny(%cfg, %set)
+	; Bound all typed multiplications before constructing byte ranges.
+	&try icmp eq i64 %voters/len, 6
+	&try icmp ule i64 %items/len, 12
+	%pairs = @replay.range(%voters)
+	%message = @replay.range(%scratch)
+	%keys = @replay.range(%set/keys)
+	%votes = @replay.range(%items)
+	&try !@slice.overlaps(%pairs, %message)
+	&try !@slice.overlaps(%pairs, %keys)
+	&try !@slice.overlaps(%pairs, %votes)
+	&try !@slice.overlaps(%message, %keys)
+	&try !@slice.overlaps(%message, %votes)
+	~i: i64 = 0
+	; An earlier key can disable a later duplicate even if it did not vote.
+	&while icmp ult i64 ~i, 6 {
+		%key = %set/keys/data[~i]/bytes
+		&try icmp eq i64 %key/len, 32
+		&try !@slice.overlaps(%pairs, %key)
+		&try !@slice.overlaps(%message, %key)
+		~i = add i64 ~i, 1
+	}
+	&ret true
+}
+
+; Each phase owns its verified positions until the first weight write.
 define private ?%PhaseTally @tally.phase(&const %Chain ~chain, %Electorate %set, i64 %round, i8 %phase,
-		%Slice(&const %SignedVote) %items, %PhaseSpace %space, &ref %Reader ~r) {
+		%Slice(&const %SignedVote) %items, %PhaseSpace %space, &ref %Reader ~r, i1 %walk) {
 	%n = %set/keys/len
 	; The denominator includes all positions, even disabled ones.
 	&if !@voter.valid(~chain/config, %set) { &ret(none) }
@@ -350,13 +381,20 @@ define private ?%PhaseTally @tally.phase(&const %Chain ~chain, %Electorate %set,
 	~out/voters = &try @slice.sub(%space/voters, 0, %n)
 	%weights = &try @slice.sub(%space/weights, 0, ~chain/count)
 	~i: i64 = 0
+	~local: i1 = false
+	; A standalone tally or a nonempty mirror alone cannot enable this path.
+	&if %walk { ~local = @tally.disjoint(~chain/config, %set, %items, ~out/voters, %space/scratch) }
+	~seen: i64 = 0
 	; Never let a previous invocation supply evidence or missing positions.
 	&while icmp ult i64 ~i, %n {
 		~out/voters/data[~i]/first = -1
 		~out/voters/data[~i]/second = -1
 		~out/voters/data[~i]/block = -1
-		; Only an enabled key can supply additional potential votes.
-		&if @voter.enabled(%set, ~i) { ~out/counts/enabled = add i64 ~out/counts/enabled, 1 }
+		; Preserve eager counting for independent or possibly aliased inputs.
+		&if !~local {
+			; Only an enabled key can supply additional potential votes.
+			&if @voter.enabled(%set, ~i) { ~out/counts/enabled = add i64 ~out/counts/enabled, 1 }
+		}
 		~i = add i64 ~i, 1
 	}
 	~i = 0
@@ -371,7 +409,22 @@ define private ?%PhaseTally @tally.phase(&const %Chain ~chain, %Electorate %set,
 		&if !@tally.verify(~chain/config, %set, %item, %space/scratch, ~r) { &ret(none) }
 		; Record only authenticated indices.
 		&if !@observe(%items, ~i, ~out/voters) { &ret(none) }
+		; Both verification paths checked this position with voter.enabled.
+		&if ~local { ~seen = or i64 ~seen, &(shl i64 1, %item/voter) }
 		~i = add i64 ~i, 1
+	}
+	; Count each authenticated voter once, including unresolved and conflicting
+	; votes. Missing positions still need the independent eligibility check.
+	&if ~local {
+		~i = 0
+		; Finish before weights or other work can change the key backing.
+		&while icmp ult i64 ~i, %n {
+			~enabled: i1 = icmp ne i64 &(and i64 ~seen, &(shl i64 1, ~i)), 0
+			; Silence gives no information about this key or its predecessors.
+			&if !~enabled { ~enabled = @voter.enabled(%set, ~i) }
+			~out/counts/enabled = add i64 ~out/counts/enabled, &(zext i1 ~enabled to i64)
+			~i = add i64 ~i, 1
+		}
 	}
 	~i = 0
 	; Each block begins with no direct singleton votes.
@@ -464,9 +517,11 @@ define private ?%StoredTally @replay.tally.stored(&const %Chain ~chain, &const %
 		; Retire the copy before either phase can overwrite retained wire bytes.
 		&if or i1 &(or i1 %a, %b), &(xor i1 &(@tally.tiny(~chain/config, %set)), true) { ~saved = zeroinitializer }
 	}
+	; Only an eligible warm journal walk owns a live adjacent workspace.
+	%walk = icmp ne ptr ~pair/owner, null
 	~r = @reader.from(~saved)
-	~out/votes = &try @tally.phase(~chain, %set, %round, 1, ~out/items/votes, %votes, ~r)
-	~out/commits = &try @tally.phase(~chain, %set, %round, 2, ~out/items/commits, %commits, ~r)
+	~out/votes = &try @tally.phase(~chain, %set, %round, 1, ~out/items/votes, %votes, ~r, %walk)
+	~out/commits = &try @tally.phase(~chain, %set, %round, 2, ~out/items/commits, %commits, ~r, %walk)
 	&ret ~out
 }
 
