@@ -1,0 +1,203 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Genesis-only Tiny owner. The caller pins the configuration and disjoint buffers.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <errno.h> { @errno_location, &ENOENT }
+&import <fcntl.h> { @openat, &O_DIRECTORY, &O_CLOEXEC, &O_NOFOLLOW, &AT_SYMLINK_NOFOLLOW }
+&import <sys/file.h> { @flock, &LOCK_EX, &LOCK_NB }
+&import <sys/stat.h> { %Stat, @fstatat, @fstat, @mkdirat, &S_IFMT, &S_IFDIR, &S_IFSOCK }
+&import <unistd.h> { @close, @geteuid }
+&import <rx-types:config> { @config.tiny }
+&import <rx-trie:root> { %Entry }
+&import <rx-storage:record> { %MapSpace, @record.encode }
+&import <rx-storage:backend> { %Store, @store.finish }
+&import <rx-storage:fileio> { @file.sync }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.end, @tip.generation }
+&import <rx-storage:purpose> { @purpose.profile }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <rx-storage:plain> { %PlainBounds, @plain.bounds, @plain.open, @plain.close }
+&import <rx-node:archive> { @node.initialize, @node.recover.at }
+&import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+
+; The synchronous reader must retire every borrowed copy before returning.
+%OrdinaryRead = &alias ptr(i1 (ptr, &const %Store, &const %Start))
+
+; A dangling link occupies a reserved name. Only ENOENT proves absence.
+define private i1 @ordinary.absent(i32 %dir, ptr(&const i8) %name) {
+	~info: %Stat
+	&try icmp ne i32 &(@fstatat(%dir, %name, &addr(~info), &AT_SYMLINK_NOFOLLOW)), 0
+	%error = @errno_location()
+	&ret icmp eq i32 %error[0], &ENOENT
+}
+
+; Match the existing private socket policy without connecting or unlinking.
+define private i1 @ordinary.private(&const %Stat ~info, i32 %kind) {
+	&try icmp eq i32 ~info/uid, &(@geteuid())
+	; Darwin mode_t is narrower than the common masks.
+	&cfg(os = "darwin") { %mode = zext i16 ~info/mode to i32 }
+	; Linux already supplies a full word.
+	&cfg(os = "linux") { %mode = add i32 ~info/mode, 0 }
+	&try icmp eq i32 &(and i32 %mode, &S_IFMT), %kind
+	&ret icmp eq i32 &(and i32 %mode, 63), 0
+}
+
+; Ignore caller-owned names. Reserve only the legacy archive and runtime paths.
+define private i1 @ordinary.layout(i32 %dir, i1 %create) {
+	&try @ordinary.absent(%dir, &z"node.sqlite")
+	&try @ordinary.absent(%dir, &z"node.sqlite-journal")
+	&try @ordinary.absent(%dir, &z"node.sqlite-wal")
+	&try @ordinary.absent(%dir, &z"node.sqlite-shm")
+	; A previous socket cannot authorize initializing an interrupted owner.
+	&if %create { &ret @ordinary.absent(%dir, &z"mcp.sock") }
+	~info: %Stat
+	; An optional socket stays untouched until the verified MCP owner starts.
+	&if icmp eq i32 &(@fstatat(%dir, &z"mcp.sock", &addr(~info), &AT_SYMLINK_NOFOLLOW)), 0 {
+		&ret @ordinary.private(~info, &S_IFSOCK)
+	}
+	%error = @errno_location()
+	&ret icmp eq i32 %error[0], &ENOENT
+}
+
+; Require the current private child name to identify the held directory.
+define private i1 @ordinary.child(i32 %dir, i32 %native) {
+	~named: %Stat
+	~held: %Stat
+	&try icmp eq i32 &(@fstatat(%dir, &z"native", &addr(~named), &AT_SYMLINK_NOFOLLOW)), 0
+	&try @ordinary.private(~named, &S_IFDIR)
+	&try icmp eq i32 &(@fstat(%native, &addr(~held))), 0
+	&try icmp eq &typeof(~held/dev) ~held/dev, ~named/dev
+	&ret icmp eq i64 ~held/ino, ~named/ino
+}
+
+; Check canonical encoding and every capacity before creating a directory.
+define private i1 @ordinary.preflight(&const %Start ~start, %Bytes %record, i1 %create,
+		%ResidentSpace %space, &ref %PlainBounds ~bounds) {
+	&try @plain.bounds(%record/len, ~start/block/target/header/len, ~bounds)
+	&try icmp uge i64 %space/log/len, ~bounds/replay
+	&try icmp uge i64 %space/rows/len, ~bounds/rows
+	; Run never borrows writer storage.
+	&if %create {
+		&try icmp uge i64 %space/staging/len, ~bounds/staging
+	; Reject a writer buffer on the read-only path.
+	} &else {
+		&try icmp eq i64 %space/staging/len, 0
+	}
+	~entries: [32 x %Entry]
+	~order: [32 x i64]
+	~map: %MapSpace
+	~map/entries = @slice.from(&addr(~entries[0]), 32)
+	~map/order = @slice.from(&addr(~order[0]), 32)
+	%raw = &try(success) @record.encode(@config.tiny(), ~start/block, ~map, %space/log)
+	&ret @str.equal(%raw, %record)
+}
+
+; Create the only writer on a fresh instance, then check both committed transactions.
+define private i1 @ordinary.init(i32 %native, &const %Start ~start, %Bytes %instance,
+		%Bytes %binding, %ResidentSpace %space, &const %PlainBounds ~bounds) {
+	~id: %StoreID
+	~id/light = false
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/instance[0]), ptr %instance/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/genesis[0]), ptr ~start/block/target/hash/data, i64 32, i1 false)
+	&try @purpose.profile(@config.tiny(), 1, %binding, ~id/profile)
+	~zero: %Tip
+	&try @tip.initial(~id, ~zero)
+	~owner: %Resident = zeroinitializer
+	~lease: %ResidentLease = zeroinitializer
+	~db: %Store
+	&try @resident.open(~owner, ~lease, %native, true, ~id, ~zero, %space, ~db)
+	~ok = @node.initialize(~db, ~start)
+	; Logical recovery must succeed before acknowledging a newly created store.
+	&if ~ok { ~ok = @node.recover.at(~db, ~start, false, 0) }
+	%generation = @tip.generation(~lease/session/head)
+	%end = @tip.end(~lease/session/head)
+	%count = add i64 ~lease/session/index/count, 0
+	&try @resident.close(~owner)
+	&try ~ok
+	&try icmp eq i64 %generation, 2
+	&try icmp eq i64 %end, ~bounds/replay
+	&ret icmp eq i64 %count, ~bounds/rows
+}
+
+; Only a fully verified, existing archive can reach the synchronous reader.
+define private i1 @ordinary.run(i32 %native, &const %Start ~start, %Bytes %record, %Bytes %binding,
+		%ResidentSpace %space, %OrdinaryRead %reader, ptr %ctx) {
+	~owner: %Resident = zeroinitializer
+	~lease: %ResidentLease = zeroinitializer
+	~db: %Store
+	&try @plain.open(~owner, ~lease, %native, ~start/block/target/hash, %binding,
+		%record, ~start/block/target/header, %space, ~db)
+	~ok = @node.recover.at(~db, ~start, false, 0)
+	; The reader must release all aliases even on failure.
+	&if ~ok { ~ok = %reader(%ctx, ~db, ~start) }
+	; An unfinished callback read must fail the operation without stranding either lock.
+	&if ~lease/session/active {
+		%ignored = @store.finish(~db, false)
+		~ok = false
+	}
+	&try @plain.close(~owner)
+	&ret ~ok
+}
+
+; Lock the outer directory once and pass an unlocked, dedicated child to storage.
+define private i1 @ordinary.locked(i32 %dir, &const %Start ~start, %Bytes %record, i1 %create,
+		%Bytes %instance, %ResidentSpace %space, %OrdinaryRead %reader, ptr %ctx) {
+	&try icmp eq i32 &(@flock(%dir, &(or i32 &LOCK_EX, &LOCK_NB))), 0
+	&try @ordinary.layout(%dir, %create)
+	~bounds: %PlainBounds
+	&try @ordinary.preflight(~start, %record, %create, %space, ~bounds)
+	; Only explicit init creates the child. A failed barrier leaves evidence.
+	&if %create {
+		&try icmp eq i64 %instance/len, 32
+		; Match Darwin's narrow mode argument.
+		&cfg(os = "darwin") {
+			%rc = call i32 @mkdirat(i32 %dir, ptr &z"native", i16 zeroext 448)
+			&try icmp eq i32 %rc, 0
+		}
+		; Linux takes a full word for the same private mode.
+		&cfg(os = "linux") {
+			&try icmp eq i32 &(@mkdirat(%dir, &z"native", 448)), 0
+		}
+		&try @file.sync(%dir)
+	; Existing-only operation requires a consumer and no new identity.
+	} &else {
+		&try icmp ne ptr %reader, null
+		&try icmp eq i64 %instance/len, 0
+	}
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%native = call i32 (i32, ptr, i32, ...) @openat(i32 %dir, ptr &z"native", i32 %flags)
+	&try icmp sge i32 %native, 0
+	%binding = @slice.from<&const i8>(&addr(~start/binding[0]), 32)
+	~ok = @ordinary.child(%dir, %native)
+	; Refuse substituted children before either storage operation.
+	&if ~ok {
+		; Initialization always closes without exposing the writer.
+		&if %create {
+			~ok = @ordinary.init(%native, ~start, %instance, %binding, %space, ~bounds)
+		; Run has no writable transition.
+		} &else {
+			~ok = @ordinary.run(%native, ~start, %record, %binding, %space, %reader, %ctx)
+		}
+	}
+	&try icmp eq i32 &(@close(%native)), 0
+	&ret ~ok
+}
+
+; Borrow the outer directory without taking over the caller's file description.
+; A fresh instance is supplied only for creation. All views expire on return.
+define i1 @ordinary.owner(i32 %parent, %Bytes %config, i1 %create, %Bytes %instance,
+		%ResidentSpace %space, %OrdinaryRead %reader, ptr %ctx) {
+	&try icmp ugt i64 %config/len, 5
+	&try icmp ule i64 %config/len, 65536
+	~slots: %GenesisRows
+	~start = &try(success) @node.config(%config, ~slots)
+	%record = &try(success) @slice.sub(%config, 5, &(sub i64 %config/len, 5))
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	%dir = call i32 (i32, ptr, i32, ...) @openat(i32 %parent, ptr &z".", i32 %flags)
+	&try icmp sge i32 %dir, 0
+	%ok = @ordinary.locked(%dir, ~start, %record, %create, %instance, %space, %reader, %ctx)
+	&try icmp eq i32 &(@close(%dir)), 0
+	&ret %ok
+}
