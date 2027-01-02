@@ -52,12 +52,18 @@ class Policy:
         self.owner, self.intent, self.probe = owner, tuple(intent), probe
         self.keys = tuple(k for k, _, _ in intent)
         self.bound = (131339, 1, 131126) if self.keys[0].startswith(b"P") else (667, 2, 454)
-        self.state = "empty"
+        self.lease = owner.leases[-1]
+        # Only a verified empty generation may start without cold classification.
+        self.state = "empty" if owner.lib.state(owner.p, ZERO, 0, 0, False) else "unverified"
 
     def fits(self, need):
         """Query the native counters on every admission, including after cold replay."""
         free = (c.c_uint64 * 3)()
-        return self.owner.lib.free(self.owner.p, free) and all(n <= x for n, x in zip(need, free))
+        # A stale empty view cannot spend against an intervening publication.
+        if self.state == "empty" and not self.owner.lib.state(self.owner.p, ZERO, 0, 0, False):
+            return False
+        return (self.lease is self.owner.leases[-1] and self.owner.lib.free(self.owner.p, free)
+                and all(n <= x for n, x in zip(need, free)))
 
     def submit(self, rows, after):
         """An ambiguous finish ends all permission to submit on this owner."""
@@ -78,7 +84,7 @@ class Policy:
 
     def recover(self, batches):
         """Reconstruct only pending or complete from the independently pinned prefix."""
-        require(self.state == "empty", "recovery state")
+        require(self.state == "unverified" and self.lease is self.owner.leases[-1], "recovery state")
         self.state = "fenced"
         inspect(self.owner, batches)
         relevant = [tx for tx in batches if any(k in self.keys for k, _, _ in tx)]
@@ -96,7 +102,7 @@ class Policy:
     def compete(self, rows):
         """Disallow aliasing either key, including W under a distinct G."""
         # RXJ1 state inspection and uncertain owners expose no writer.
-        if self.probe or self.state == "fenced" or any(k in self.keys for k, _, _ in rows):
+        if self.probe or self.state in ("unverified", "fenced") or any(k in self.keys for k, _, _ in rows):
             return False
         need = cost(rows)
         # Reopened pending work remains charged even without a completion right.
@@ -223,8 +229,10 @@ def slack(lib, root, intent, reply):
         owner = Owner(lib, Path(folder))
         owner.open(create=True, limits=room)
         gate = Policy(owner, intent)
+        earlier = Policy(owner, intent)
         require(gate.reserve(), "slack")
         with unchanged(owner.root):
+            require(not earlier.compete(CLOCK), "invalidated empty view")
             # Leave enough space for this competing pair to expose key conflicts.
             if len(intent) == 2:
                 other = [(b"G" + bytes([1]) * 49, intent[0][1], False), intent[1]]
@@ -233,6 +241,14 @@ def slack(lib, root, intent, reply):
         owner.close()
         head = expected([intent])[0]
         with unchanged(owner.root):
+            # Neither a stale warm policy nor an unclassified cold owner can spend credit.
+            owner.open(head, limits=cost(intent, reply))
+            require(not gate.complete(intent, reply), "retired lease")
+            cold = Policy(owner, intent)
+            require(not cold.compete(CLOCK) and not cold.reserve(), "unverified spend")
+            require(not cold.complete(intent, reply), "unverified completion")
+            require(cold.recover([intent]) and not cold.compete(CLOCK), "protected pending")
+            owner.close()
             # Each missing unit refuses writable recovery without losing the pending pair.
             for short in range(3):
                 exact = (*cost(intent, reply)[:2], cost(reply)[2])
@@ -248,6 +264,8 @@ def slack(lib, root, intent, reply):
             owner.close()
         owner.open(head, limits=room)
         cold = Policy(owner, intent)
+        with unchanged(owner.root):
+            require(not cold.compete(CLOCK) and not cold.reserve(), "unverified slack")
         require(cold.recover([intent]) and cold.compete(CLOCK), "permitted recovery clock")
         require(not cold.complete(intent, reply), "no restored acquisition")
         owner.close()
