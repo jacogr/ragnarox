@@ -1,0 +1,126 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Opt-in verification profile. One nonreentrant owner under the journal gate.
+&include "run_index.xlls"
+&cfg(define = "storage_runs") {
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.generation, @tip.bytes }
+&import <rx-storage:bounded> { %Bounded, %Location }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.finish, @store.read }
+&import <rx-storage:incremental> { %DeltaTarget }
+
+%Stream = &struct {
+	run: %Run, pin: %Bounded, id: %StoreID, targets: ptr(%DeltaTarget),
+	runs: %Runs, plan: %RunPlan, cost: %RunCost, raw: %Store, bound: %Tip,
+	slots: ptr(%Location), owner: ptr(%DeltaTarget), limit: i64, probes: i64
+}
+
+; Reject copied handles, substituted storage and stale prefixes.
+define i1 @live.valid(&const %Stream ~s) {
+	&try ~s/pin/live
+	&try !~s/pin/fenced
+	&try icmp eq ptr ~s/raw/ctx, &addr(~s/pin)
+	&try icmp eq ptr ~s/run/store/ctx, &addr(~s)
+	&try icmp eq ptr ~s/slots, ~s/pin/index/data
+	&try icmp eq ptr ~s/owner, ~s/targets
+	&try icmp eq i64 ~s/limit, ~s/pin/index/len
+	&try icmp ule i64 ~s/pin/count, ~s/limit
+	&try icmp eq i64 ~s/pin/count, &(@tip.generation(~s/bound))
+	&ret @str.equal(&(@tip.bytes(~s/bound)), &(@tip.bytes(~s/pin/head)))
+}
+
+; Delegate transaction lifetime to the original bounded pin.
+define private i1 @live.begin(ptr %ctx, i1 %write) {
+	~s: ptr(%Stream) = getelementptr %Stream, ptr %ctx, i64 0
+	&try @live.valid(~s[0])
+	&ret @store.begin(~s[0]/raw, %write)
+}
+
+; Select exactly one chronological location during the private read.
+define private i1 @live.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~s: ptr(%Stream) = getelementptr %Stream, ptr %ctx, i64 0
+	&try ~s[0]/pin/active
+	&try @live.valid(~s[0])
+	&try icmp eq i64 %key/len, 32
+	%hash = bitcast ptr %key/data to ptr
+	~id: ptr(&const %Identity) = getelementptr i8, ptr %hash, i64 0
+	%n = ~s[0]/pin/count
+	%at = @runs.find(~s[0]/runs, ~s[0]/targets, %n, ~id[0], ~s[0]/probes)
+	~out = zeroinitializer
+	; Only a complete miss establishes absence.
+	&if icmp eq i64 %at, %n { &ret true }
+	~s[0]/pin/fenced = true
+	&try icmp ult i64 %at, %n
+	%all = ~s[0]/pin/index
+	%one = &try(success) @slice.sub(%all, %at, 1)
+	&try @str.equal(%one/data[0]/key, %key)
+	~s[0]/pin/index = %one
+	~s[0]/pin/count = 1
+	~s[0]/pin/fenced = false
+	%fn = ~s[0]/raw/read
+	%ok = %fn(~s[0]/raw/ctx, %key, %dst, ~out)
+	; Restore both fields even when a short read or digest mismatch fenced the pin.
+	~s[0]/pin/index = %all
+	~s[0]/pin/count = %n
+	&ret and i1 %ok, ~out/found
+}
+
+; An error still has to release the original active transaction.
+define private i1 @live.end(ptr %ctx, i1 %ok) {
+	~s: ptr(%Stream) = getelementptr %Stream, ptr %ctx, i64 0
+	&ret @store.finish(~s[0]/raw, %ok)
+}
+
+; Bind this exact handle, target storage, index and verified generation.
+define void @live.bind(&ref %Stream ~s) {
+	~s/bound = ~s/pin/head
+	~s/owner = ~s/targets
+	~s/slots = ~s/pin/index/data
+	~s/limit = ~s/pin/index/len
+	~s/raw = ~s/run/store
+	~s/run/store/ctx = bitcast ptr &addr(~s) to ptr
+	~s/run/store/begin = @live.begin
+	~s/run/store/read = @live.read
+	~s/run/store/end = @live.end
+	~s/probes = 0
+	&ret
+}
+
+; Recovery never trusts a partially installed permutation from another process.
+define i1 @live.rebuild(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows) {
+	~s/pin/fenced = true
+	~i: i64 = 0
+	; All chronological targets have passed full admission before this phase.
+	&while icmp ult i64 ~i, ~s/pin/count {
+		~s/cost = zeroinitializer
+		&try @runs.prepare(~s/runs, ~s/targets, ~i, ~s/pin/index/len, ~s/targets[~i]/hash,
+			%rows[~i]/parent, ~s/plan, ~s/cost)
+		@runs.install(~s/runs, ~s/plan, ~i, ~s/cost, 0)
+		~i = add i64 ~i, 1
+	}
+	@live.bind(~s)
+	~s/pin/fenced = false
+	&ret true
+}
+
+; Test-only counters for a single exact hit or miss through the actual adapter.
+define i1 @rx_live_query(ptr(%Stream) %s, ptr(&const i8) %key, ptr(i8) %dst,
+		i64 %capacity, ptr(i64) %out) {
+	&try @store.begin(%s[0]/run/store, false)
+	%s[0]/probes = 0
+	~ok: i1 = false
+	; Use the ordinary transaction and end it even on a failed read.
+	&if %result = @store.read(%s[0]/run/store, &(@slice.from<&const i8>(%key, 32)),
+			&(@slice.from<i8>(%dst, %capacity))) {
+		%out[0] = %s[0]/probes
+		%out[1] = %result/value/len
+		%out[2] = zext i1 %result/found to i64
+		%out[3] = %s[0]/cost/moves
+		~ok = true
+	}
+	&ret @store.finish(%s[0]/run/store, ~ok)
+}
+}

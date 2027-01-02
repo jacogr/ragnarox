@@ -1,0 +1,152 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&include "writer_restart.xlls"
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:incremental> { %DeltaTarget }
+
+%Runs = &struct { positions: [4096 x i16] }
+%RunPlan = &struct { positions: [4096 x i16], base: i64, parent: i64 }
+%RunCost = &struct { duplicate: i64, parent: i64, merge: i64, moves: i64 }
+
+; Equality includes the final byte even on an arbitrarily long shared prefix.
+define private i32 @runs.compare(&const %Identity ~a, &const %Identity ~b, &ref i64 ~checks) {
+	~checks = add i64 ~checks, 1
+	~i: i64 = 0
+	; Unsigned ordering is determined by the first differing byte.
+	&while icmp ult i64 ~i, 32 {
+		; Widen before subtraction to preserve the sign.
+		&if icmp ne i8 ~a[~i], ~b[~i] {
+			&ret sub i32 &(zext i8 ~a[~i] to i32), &(zext i8 ~b[~i] to i32)
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret 0
+}
+
+; Each set bit in the owner count represents one sorted chronological
+; interval. Search newest first. Count means absent, -1 means invalid.
+define i64 @runs.find(&const %Runs ~runs, ptr(&const %DeltaTarget) %targets, i64 %count,
+		&const %Identity ~key, &ref i64 ~checks) {
+	; Never index a position outside the fixed workspace.
+	&if icmp ugt i64 %count, 4096 { &ret -1 }
+	~end: i64 = %count
+	; Clearing the lowest bit removes the newest remaining run.
+	&while icmp ne i64 ~end, 0 {
+		%base = and i64 ~end, &(sub i64 ~end, 1)
+		~lo: i64 = %base
+		~hi: i64 = ~end
+		; Discard the midpoint on every unequal comparison.
+		&while icmp ult i64 ~lo, ~hi {
+			%mid = lshr i64 &(add i64 ~lo, ~hi), 1
+			%at = zext i16 ~runs/positions[%mid] to i64
+			; Validate the ordinal against its own chronological interval.
+			&if or i1 &(icmp ult i64 %at, %base), &(icmp uge i64 %at, ~end) { &ret -1 }
+			%cmp = @runs.compare(%targets[%at]/hash, ~key, ~checks)
+			; Only a full match identifies a retained version.
+			&if icmp eq i32 %cmp, 0 { &ret %at }
+			; Exclude the smaller half.
+			&if icmp slt i32 %cmp, 0 {
+				~lo = add i64 %mid, 1
+			; Exclude the larger half.
+			} &else {
+				~hi = %mid
+			}
+		}
+		~end = %base
+	}
+	&ret %count
+}
+
+; Merge an untouched left run with the staged right run. Output begins
+; before the right cursor and can catch it only after consuming all left
+; entries. The one unpublished target is accessed through its own pointer.
+define private i1 @runs.merge(&const %Runs ~runs, ptr(&const %DeltaTarget) %targets,
+		i64 %count, &const %Identity ~key, i64 %base, i64 %mid,
+		&ref %RunPlan ~plan, &ref %RunCost ~cost) {
+	~a: i64 = %base
+	~b: i64 = %mid
+	~out: i64 = %base
+	; Every pass writes the entire merged interval, including in-place copies.
+	&while icmp ule i64 ~out, %count {
+		~left: i1 = icmp ugt i64 ~b, %count
+		; Compare only when both sides have a remaining candidate.
+		&if and i1 &(icmp ult i64 ~a, %mid), &(icmp ule i64 ~b, %count) {
+			%x = zext i16 ~runs/positions[~a] to i64
+			%y = zext i16 ~plan/positions[~b] to i64
+			&try icmp uge i64 %x, %base
+			&try icmp ult i64 %x, %mid
+			&try icmp uge i64 %y, %mid
+			&try icmp ule i64 %y, %count
+			~cmp: i32
+			; No caller-owned target slot changes during preparation.
+			&if icmp eq i64 %y, %count {
+				~cmp = @runs.compare(%targets[%x]/hash, ~key, ~cost/merge)
+			; Earlier staged ordinals refer to already published targets.
+			} &else {
+				~cmp = @runs.compare(%targets[%x]/hash, %targets[%y]/hash, ~cost/merge)
+			}
+			&try icmp ne i32 ~cmp, 0
+			~left = icmp slt i32 ~cmp, 0
+		}
+		; Copy from the immutable run or drain the staged suffix.
+		&if ~left {
+			~plan/positions[~out] = ~runs/positions[~a]
+			~a = add i64 ~a, 1
+		; The next right entry has not been overwritten.
+		} &else {
+			&try icmp ule i64 ~out, ~b
+			~plan/positions[~out] = ~plan/positions[~b]
+			~b = add i64 ~b, 1
+		}
+		~cost/moves = add i64 ~cost/moves, 1
+		~out = add i64 ~out, 1
+	}
+	&ret true
+}
+
+; All fallible index work uses preallocated, disjoint staging. Caller owns
+; a private verified index, immutable targets and the chronological count.
+define i1 @runs.prepare(&const %Runs ~runs, ptr(&const %DeltaTarget) %targets, i64 %count,
+		i64 %limit, &const %Identity ~key, &const %Identity ~parent, &ref %RunPlan ~plan, &ref %RunCost ~cost) {
+	&try icmp ule i64 %limit, 4096
+	&try icmp ult i64 %count, %limit
+	&try icmp eq i64 &(@runs.find(~runs, %targets, %count, ~key, ~cost/duplicate)), %count
+	~plan/parent = 0
+	; Genesis identity belongs to the enclosing writer. All other parents precede the child.
+	&if icmp ne i64 %count, 0 {
+		~plan/parent = @runs.find(~runs, %targets, %count, ~parent, ~cost/parent)
+		&try icmp ult i64 ~plan/parent, %count
+	}
+	~plan/positions[%count] = trunc i64 %count to i16
+	~cost/moves = add i64 ~cost/moves, 1
+	~base: i64 = %count
+	~width: i64 = 1
+	; Carry across exactly the trailing occupied sizes.
+	&while icmp ne i64 &(and i64 %count, ~width), 0 {
+		%start = sub i64 ~base, ~width
+		&try @runs.merge(~runs, %targets, %count, ~key, %start, ~base, ~plan, ~cost)
+		~base = %start
+		~width = mul i64 ~width, 2
+	}
+	~plan/base = ~base
+	&ret true
+}
+
+; Install only the prepared suffix with no further lookups or allocation.
+define void @runs.install(&ref %Runs ~runs, &const %RunPlan ~plan, i64 %count, &ref %RunCost ~cost, i32 %stop) {
+	~i: i64 = ~plan/base
+	; The owner must exclude readers until its new count is visible.
+	&while icmp ule i64 ~i, %count {
+		~runs/positions[~i] = ~plan/positions[~i]
+		~cost/moves = add i64 ~cost/moves, 1
+		; Interrupt a partial install only in the opt-in fault probe.
+		&if icmp eq i64 ~i, ~plan/base {
+			@pair.cut(%stop, 11)
+			; The caller models uncertainty by leaving the owner fenced.
+			&if icmp eq i32 %stop, -11 { &ret }
+		}
+		~i = add i64 ~i, 1
+	}
+	&ret
+}

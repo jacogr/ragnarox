@@ -13,8 +13,8 @@ from types import SimpleNamespace
 from generation_copy import Case
 from growth import capture, combine
 from incremental import BUILD, FULL, PROFILE, digest, plan, require, sweep
-from prefix import build, le, tip
-from resume import Resumed, bind, projected
+from prefix import le, tip
+from resume import Resumed, bind, build, projected
 from stream_writer import session
 
 
@@ -102,12 +102,13 @@ def measure(lib, root, source, name):
 def main():
     """Run the full signed comparison outside ordinary test discovery."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--large", action="store_true")
     parser.add_argument("--tiny", type=Path)
     parser.add_argument("--full", type=Path)
     args = parser.parse_args()
     require(args.tiny or args.full, "provide signed inputs")
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
-        lib = bind(build(Path(tmp), "-O3", Path(__file__).with_name("resume.xlls")))
+        lib = bind(build(Path(tmp), "-O3", Path(__file__).with_name("resume.xlls"), args.large))
         # Each independent history gets a separate temporary directory.
         for name, source in (("tiny", args.tiny), ("fallback", args.full), ("ticket", args.full)):
             # Allow the larger Tiny cohort to run separately from Full.

@@ -3,7 +3,7 @@
 
 ; Verification only. Keep an empty-store gate and an independent bounded
 ; reader through the last put. One immutable RXD1 value per publication.
-&include "writer_restart.xlls"
+&include "live_runs.xlls"
 &import <lib:slice> { %Bytes, @slice.from }
 &import <lib:writer> { @writer.from }
 &import <lib:endian> { @load.le64 }
@@ -18,7 +18,14 @@
 &import <rx-storage:incremental> { %DeltaTarget, %DeltaPath, @delta.put }
 &import <rx-storage:changes> { %Change }
 
-%Stream = &struct { run: %Run, pin: %Bounded, id: %StoreID, targets: ptr(%DeltaTarget) }
+&cfg(define != "storage_runs") {
+	%Stream = &struct { run: %Run, pin: %Bounded, id: %StoreID, targets: ptr(%DeltaTarget) }
+}
+; The normal writer retains its original capacity and layout.
+define i64 @rx_stream_limit() {
+	&cfg(define = "storage_runs") { &ret 4096 }
+	&cfg(define != "storage_runs") { &ret 1024 }
+}
 
 ; Use native layouts for the fixed handle and disjoint location array.
 define i64 @rx_stream_size() {
@@ -31,7 +38,7 @@ define i1 @rx_stream_open(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id
 		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit) {
 	&try icmp eq i64 &sizeof(%AcceptedRow), 169
 	&try icmp ugt i64 %limit, 0
-	&try icmp ule i64 %limit, 1024
+	&try icmp ule i64 %limit, &(@rx_stream_limit())
 	&try !%id[0]/light
 	&try !%s[0]/pin/live
 	~floor: %Tip
@@ -48,6 +55,7 @@ define i1 @rx_stream_open(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id
 	}
 	%s[0]/id = %id[0]
 	%s[0]/targets = %targets
+	&cfg(define = "storage_runs") { @live.bind(%s[0]) }
 	&ret true
 }
 
@@ -57,6 +65,10 @@ define ptr(%Run) @rx_stream_reader(ptr(%Stream) %s) {
 	&if !%s[0]/pin/live { &ret null }
 	; Require fresh verified reopen after any uncertainty.
 	&if %s[0]/pin/fenced { &ret null }
+	&cfg(define = "storage_runs") {
+		; An alias of the handle cannot lend the original owner's adapter.
+		&if !@live.valid(%s[0]) { &ret null }
+	}
 	&ret &addr(%s[0]/run)
 }
 
@@ -86,6 +98,33 @@ define i1 @stream.link(&const %Stream ~s, i64 %n, &const %AcceptedRow ~row, %Byt
 		~i = add i64 ~i, 1
 	}
 	&ret ~found
+}
+
+; The sorted replay proves uniqueness. Check the actual signed bytes and
+; predecessor independently even when the candidate starts a checkpoint.
+define i1 @ordered.link(&const %Stream ~s, i64 %i, i64 %parent, &const %AcceptedRow ~row, %Bytes %wire) {
+	; Genesis uses the ordinary store identity rule.
+	&if icmp eq i64 %i, 0 { &ret @stream.link(~s, 0, ~row, %wire) }
+	&try icmp ult i64 %parent, %i
+	%hash = @slice.from<&const i8>(&addr(~s/targets[%parent]/hash[0]), 32)
+	&try @str.equal(%hash, &(@slice.from<&const i8>(%wire/data, 32)))
+	%depth = add i8 ~s/targets[%parent]/depth, 1
+	&try icmp eq i8 ~row/target/depth, &(and i8 %depth, 7)
+	%root = @slice.from<&const i8>(&addr(~s/targets[%parent]/root[0]), 32)
+	&ret @str.equal(%root, &(@slice.from<&const i8>(&addr(%wire/data[32]), 32)))
+}
+
+&cfg(define = "storage_runs") {
+; Plans never cross an API boundary. Check the exact owner and prefix again
+; after staging and before the append rechecks the physical tip and extent.
+define i1 @live.prepare(&ref %Stream ~s, i64 %index, &const %AcceptedRow ~row, %Bytes %wire) {
+	&try @live.valid(~s)
+	~s/cost = zeroinitializer
+	&try @runs.prepare(~s/runs, ~s/targets, %index, ~s/limit, ~row/target/hash, ~row/parent, ~s/plan, ~s/cost)
+	&try @ordered.link(~s, %index, ~s/plan/parent, ~row, %wire)
+	&try icmp eq i64 ~s/pin/count, %index
+	&ret @live.valid(~s)
+}
 }
 
 ; The path owns the candidate bytes through its last read. The separate
@@ -120,13 +159,19 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	~store = @journal.session.adapter(~sink)
 	~trial: %DeltaPath = %path[0]
 	&try @delta.put(~store, ~trial, %row[0]/target, %candidate, &(@slice.from(%edits, %max)))
-	&try @stream.link(%s[0], %index, %row[0], ~trial/wire)
+	&cfg(define != "storage_runs") {
+		&try @stream.link(%s[0], %index, %row[0], ~trial/wire)
+	}
+	&cfg(define = "storage_runs") {
+		&try @live.prepare(%s[0], %index, %row[0], ~trial/wire)
+	}
 	%offset = add i64 &(@tip.end(%s[0]/pin/head)), 262
 	%payload = @slice.from<&const i8>(%scratch, ~sink/staging/pos)
 	%s[0]/pin/fenced = true
 	&try @restart.append(%s[0]/run/files, %s[0]/pin/head, ~sink/head, %payload, false, %stop)
 	; Model an uncertain result even when the new tip is already visible.
 	&if icmp eq i32 %stop, -1 { &ret false }
+	&cfg(define = "storage_runs") { @pair.cut(%stop, 10) }
 	%s[0]/targets[%index] = %row[0]/target
 	~location: %Location
 	~location/key = @slice.from<&const i8>(&addr(%s[0]/targets[%index]/hash[0]), 32)
@@ -134,10 +179,17 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 	~location/offset = %offset
 	~location/size = %n
 	%s[0]/pin/index/data[%index] = ~location
+	&cfg(define = "storage_runs") {
+		@runs.install(%s[0]/runs, %s[0]/plan, %index, %s[0]/cost, %stop)
+		; An interrupted permutation must never be readable, even after tip publication.
+		&if icmp eq i32 %stop, -11 { &ret false }
+		%s[0]/bound = ~sink/head
+	}
 	%s[0]/pin/count = add i64 %index, 1
 	%s[0]/pin/head = ~sink/head
-	%s[0]/pin/fenced = false
 	%path[0] = ~trial
+	&cfg(define = "storage_runs") { @pair.cut(%stop, 12) }
+	%s[0]/pin/fenced = false
 	@pair.cut(%stop, 9)
 	%receipt[0] = ~sink/head
 	&ret true
@@ -147,6 +199,11 @@ define i1 @rx_stream_put(ptr(%Stream) %s, ptr(%DeltaPath) %path, ptr(&const %Acc
 define i1 @rx_stream_close(ptr(%Stream) %s) {
 	&try %s[0]/pin/live
 	&try !%s[0]/pin/active
+	&cfg(define = "storage_runs") {
+		; Before binding, a failed admission still owns the original bounded adapter.
+		%ctx = %s[0]/run/store/ctx
+		&try or i1 &(icmp eq ptr %ctx, %s), &(icmp eq ptr %ctx, &addr(%s[0]/pin))
+	}
 	%ok = @bounded.close(%s[0]/pin)
 	%closed = @rx_pair_release(&addr(%s[0]/run))
 	&ret and i1 %ok, %closed

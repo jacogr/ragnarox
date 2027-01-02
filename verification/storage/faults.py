@@ -17,10 +17,10 @@ from payload import verify
 
 
 def instrument(out, level, source=Path(__file__).resolve().with_suffix(".xlls"), libraries=(),
-               *, rename_owner="publication.stage"):
+               *, rename_owner="publication.stage", flags=()):
     """Redirect one call per named function in a scratch copy of expanded IR."""
     ir = out / "probe.ll"
-    subprocess.run([verify.ROOT / "build/xllc", "expand", source, "-o", ir], cwd=verify.ROOT, check=True)
+    subprocess.run([verify.ROOT / "build/xllc", "expand", source, *flags, "-o", ir], cwd=verify.ROOT, check=True)
     text = ir.read_text()
     # Restrict redirects to the production call sites, leaving shim calls real.
     for owner, original, substitute in (("file.write", "write", "write"),
