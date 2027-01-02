@@ -115,9 +115,11 @@ def exercise(lib, root, config, frames, blocks):
         previous = log.read_bytes() if before == after else None
         result = c.create_string_buffer(213)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        # Borrow the directory descriptor for exactly one cold admission.
         try:
             ok = lib.rx_native_history(fd, identity, head, config, len(config), frames, len(frames),
                                        before, after, limit, short, inspect, result)
+        # Release the controller descriptor on all refusal paths too.
         finally:
             os.close(fd)
         attempts += int(positive)
@@ -153,9 +155,11 @@ def main():
         # Keep binary node_continuous_long diagnostics off the controller terminal.
         with (out / "heads.trace").open("wb") as trace:
             saved = os.dup(2)
+            # Capture diagnostics from both writable and inspection calls.
             try:
                 os.dup2(trace.fileno(), 2)
                 exercise(lib, root, *capture)
+            # Restore the original diagnostic stream even on test failure.
             finally:
                 os.dup2(saved, 2)
                 os.close(saved)
