@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Compare checkpoint intervals on the pinned Tiny payloads, outside CI."""
@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import random
 import resource
-import sqlite3
 import sys
 import tempfile
 from time import perf_counter_ns
@@ -185,6 +184,8 @@ def replay(db, records, trie):
 
 def run(directory, stride):
     """Use a fresh private destination and leave existing node databases untouched."""
+    import sqlite3
+
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         out = Path(tmp)
         file = out / "checkpoint.db"

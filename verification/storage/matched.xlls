@@ -1,10 +1,13 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Both paths share the same logical requests and one handle per family.
 &import <lib:slice> { %Bytes, @slice.from }
 &import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.read, @store.finish }
-&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+; Native verification needs only the resident journal.
+&cfg(define != "storage_native_only") {
+	&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+}
 &import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close }
 &import <rx-storage:tip> { %StoreID, %Tip, @tip.initial }
 &import <rx-storage:session> { %JournalSession }
@@ -31,10 +34,13 @@ define i1 @rx_open(ptr(%Run) %run, i1 %native, i1 %create, i32 %parent,
 		ptr(&const i8) %path, i64 %n, ptr(&const %StoreID) %id,
 		ptr(%JournalRow) %rows, i64 %count, ptr(i8) %buffer, i64 %capacity) {
 	%run[0]/native = %native
-	; Use the pinned SQLite implementation on an absolute path.
+	; Reject an unavailable adapter before touching the supplied path.
 	&if !%native {
-		%run[0]/store = &try(success) @sqlite.open(&(@slice.from<&const i8>(%path, %n)))
-		&ret true
+		&cfg(define = "storage_native_only") { &ret false }
+		&cfg(define != "storage_native_only") {
+			%run[0]/store = &try(success) @sqlite.open(&(@slice.from<&const i8>(%path, %n)))
+			&ret true
+		}
 	}
 	~floor: %Tip
 	&try @tip.initial(%id[0], ~floor)
@@ -94,5 +100,7 @@ define i1 @rx_fetch(ptr(%Run) %run, ptr(&const i8) %keys, ptr(i8) %block, i64 %n
 define i1 @rx_close(ptr(%Run) %run) {
 	; The lock remains held until this call.
 	&if %run[0]/native { &ret @files.close(%run[0]/files) }
-	&ret @sqlite.close(%run[0]/store)
+	; A foreign handle cannot belong to a native-only fixture.
+	&cfg(define = "storage_native_only") { &ret false }
+	&cfg(define != "storage_native_only") { &ret @sqlite.close(%run[0]/store) }
 }
