@@ -113,6 +113,16 @@ def exercise(binary, root, pin, slot, prefix, limit, sibling=None, *, records=Fa
     shutil.copytree(seed, remote)
     run(remote, limit, items=[wire])
     require(read_stopped(remote) == {k: v for k, v in complete.items() if k != key}, "remote import")
+    # An identical child with room must fail terminally without advancing the tail.
+    if records and not prefix:
+        duplicate = root / "duplicate"
+        shutil.copytree(seed, duplicate)
+        payload = struct.pack("<I", 0) + frame(pin) + struct.pack("<II", 3, 0) + frame(wire) * 2
+        retry = subprocess.run([binary, duplicate / "node.sqlite"], input=payload,
+                               capture_output=True, timeout=90)
+        require(retry.returncode == 0 and not retry.stdout, "duplicate refusal")
+        require(read_records(duplicate) == read_records(remote), "duplicate changed archive")
+        check_records(retry.stderr, duplicate, 2, True)
     # Damage a disposable accepted record and require a closed, read-only failure.
     if records:
         damaged = root / "damaged"
