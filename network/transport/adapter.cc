@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ragnarox contributors
+// Copyright (c) 2026, 2027 ragnarox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // One caller thread owns each endpoint, socket and QUICHE callback chain.
@@ -10,6 +10,7 @@
 #include <openssl/x509v3.h>
 #include <poll.h>
 #include <stdexcept>
+#include <string_view>
 #include <unistd.h>
 
 namespace {
@@ -51,6 +52,7 @@ enum {
   CLOSED,
   ACKNOWLEDGED
 };
+constexpr U RequiredDial = 15;
 enum { LINKS = 64, STREAMS = 256, CHUNK = 16384 };
 constexpr U HandshakeNs = U{HandshakeSeconds} * 1000000000;
 static_assert(sizeof(Config) == 104 && sizeof(Command) == 56 &&
@@ -593,11 +595,20 @@ Byte start(Node &n, const Command &c, Reply &r) {
     if (l.id)
       continue;
     // Only dialers supply a destination and start TLS immediately.
-    if (c.op == 3) {
+    if (c.op == 3 || c.op == RequiredDial) {
       // Validate port, protocol index and fixed-width peer key before use.
       if (!c.id || c.id > 65535 || c.arg >= n.names.size() ||
           !valid(c.src, 32) || c.src.n != 32)
         return 0;
+      // RequiredDial is explicit. Never extend a builder or local evidence connection.
+      if (c.op == RequiredDial) {
+        constexpr std::string_view prefix = "jamnp-s/1/";
+        const auto &name = n.names[c.arg];
+        // Require the standard profile and exactly eight lowercase genesis nibbles.
+        if (c.arg || !name.starts_with(prefix) || name.size() != prefix.size() + 8 ||
+            name.find_first_not_of("0123456789abcdef", prefix.size()) != Bytes::npos)
+          return 0;
+      }
       auto key = copy(c.src);
       // Require the requested key to appear in the configured pin set.
       if (std::none_of(n.pins.begin(), n.pins.end(),
@@ -608,6 +619,9 @@ Byte start(Node &n, const Command &c, Reply &r) {
       l.key = key;
       l.ctx = {&n, key};
       l.client = engine(n, l.ctx, false, c.arg);
+      // Set the policy before TLS starts. Each outgoing engine owns one dial.
+      if (l.client)
+        l.client->required_client = c.op == RequiredDial;
       // Roll back the provisional slot if the dial cannot start.
       if (!l.client || !rq_connect(l.client.get(), l.port)) {
         l = {};
@@ -895,7 +909,7 @@ Byte rx_net_call(Node *node, const Command *cmd, Reply *reply) try {
     return 1;
   }
   // Accept and dial create new IDs instead of addressing existing ones.
-  if (c.op == 2 || c.op == 3)
+  if (c.op == 2 || c.op == 3 || c.op == RequiredDial)
     return start(n, c, r);
   // Zero never identifies a live link or channel.
   if (!c.id)

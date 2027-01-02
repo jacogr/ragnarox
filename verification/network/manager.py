@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Drive seven independent Tiny connection owners on real IPv6 loopback sockets."""
@@ -28,7 +28,7 @@ def driver(path, adapter, level):
     ptr = c.c_void_p
     lib.rx_manager_size.restype = U
     # Keep host integers full-width even for intentionally invalid timestamps.
-    for name, args in (("init", [ptr, ptr, ptr, U]), ("roster", [ptr, ptr, ptr, c.c_uint32, U, U]),
+    for name, args in (("maintain", [ptr]), ("init", [ptr, ptr, ptr, U]), ("roster", [ptr, ptr, ptr, c.c_uint32, U, U]),
                        ("drop", [ptr, ptr, ptr, U]), ("step", [ptr, ptr, U, U, ptr, ptr])):
         fn = getattr(lib, "rx_" + name)
         fn.argtypes = args
@@ -134,7 +134,7 @@ def settle(nodes, sets, now):
 
 
 # Exercise caller timing, crossed dials, peer closure and atomic grid migration.
-def exercise(lib, image, records, stack):
+def exercise(lib, image, records, stack, maintain=False):
     """Use the same pinned listeners before and after the roster switch."""
     endpoints = []
     # Bind all listeners before encoding any roster metadata.
@@ -154,6 +154,9 @@ def exercise(lib, image, records, stack):
             require(not node.roster(old, 100, corrupt=bad), "bad destination")
         require(not node.roster([keys[:5]+[keys[0]]]*3, 100), "duplicate position")
         require(node.roster(old, 100), "initial roster")
+        # Repeat crossed dials, stale closes and removal with managed clients.
+        if maintain:
+            require(lib.rx_maintain(node.owner), "enable maintenance")
         require(not node.roster(old, 100), "second bootstrap")
         require(not node.step(100, 0), "zero budget")
         node.step(100, 1)
@@ -236,6 +239,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adapter", type=Path)
     parser.add_argument("identities", type=Path)
+    parser.add_argument("--maintain", action="store_true", help="maintain required validator dials")
     args = parser.parse_args()
     records = fixtures(args.identities, range(7))
     # Exercise both lowering levels against the same public identity records.
@@ -245,7 +249,7 @@ def main():
             image = library(path, args.adapter, level)
             child = path / "manager"
             child.mkdir()
-            exercise(driver(child, args.adapter, level), image, records, stack)
+            exercise(driver(child, args.adapter, level), image, records, stack, args.maintain)
             print(level, "connection manager passed", flush=True)
 
 
