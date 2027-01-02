@@ -40,17 +40,17 @@ def history(identity, batches):
     return head, log
 
 
-def expected(config):
+def expected(config, genesis=GENESIS):
     """Construct all six logical rows from the independent public genesis."""
     record = config[5:]
     root = record[44:76]
     header = bytes(32) + root + bytes(233)
-    require(digest(header) == record[12:44] == GENESIS, "genesis")
+    require(digest(header) == record[12:44] == genesis, "genesis")
     index = b"I" + le(0)
-    catalog = b"RXM1" + GEOMETRY + le(1) + le(1) + le(0) + GENESIS * 3 + b"\x01"
-    rows = [(b"T", seal(le(0)), False), (b"B" + GENESIS, record, False),
-            (b"H" + GENESIS, seal(root + record[-32:] + header), False),
-            (index, seal(index + GENESIS), False), (b"M", seal(catalog), True)]
+    catalog = b"RXM1" + GEOMETRY + le(1) + le(1) + le(0) + genesis * 3 + b"\x01"
+    rows = [(b"T", seal(le(0)), False), (b"B" + genesis, record, False),
+            (b"H" + genesis, seal(root + record[-32:] + header), False),
+            (index, seal(index + genesis), False), (b"M", seal(catalog), True)]
     return rows, [(b"RXN1", digest(config), False)]
 
 

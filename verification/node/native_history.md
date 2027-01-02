@@ -70,3 +70,19 @@ does not invoke either the author or remote admission controls.
 This exercises branch recovery with an external exact identity and tip.
 It bypasses driver startup, RXD1 binding and custody advancement. It cannot
 establish general signed readiness or permit any subsequent mutation.
+
+## Initial cursor
+
+A separate one-record archive uses the pinned epoch genesis, the RXN1
+binding and a matching RXD1 clock digest. A read-only check at revision
+one requests initial progress. It cannot authorize a write. Exercise
+failed reads and finishes, stale revision, ineligibility and short capacity
+before returning the lease. A writable reopen recomputes the decision,
+then publishes F, RXGJ for revision two, RXGF and M together. Compare
+the exact mutation order, sealed references, revision and complete log.
+
+A lost commit reply fails startup. Reopen the independently checked new
+tip with one accepted record and require replay without another write.
+An occupied selector, progress tip or next journal key must defeat
+creation without changing the prior log. These are branch checks only.
+They grant no signing rights and do not start a driver.
