@@ -1,0 +1,165 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Existing-only ordinary Tiny archive. Local consistency cannot exclude
+; a matching clone or rollback and conveys no signing authority.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:endian> { @load.le64 }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <rx-trie:node> { %Identity }
+&import <rx-types:config> { @config.tiny }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:files> { @files.inspect }
+&import <rx-storage:fileio> { @file.read, @file.sync }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes, @tip.generation, @tip.end }
+&import <rx-storage:journal> { %Journal, @journal.open }
+&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <rx-storage:purpose> { @purpose.matches }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace,
+	@resident.directory, @resident.current, @resident.exact, @resident.release, @resident.close }
+&import <sys/file.h> { @flock, &LOCK_EX, &LOCK_NB }
+&import <unistd.h> { @lseek }
+
+%PlainBounds = &struct { staging: i64, replay: i64, rows: i64 }
+
+; Subtract the five configuration bytes and 96 link overhead bytes from
+; the input and link limits before sizing either of the two transactions.
+define i1 @plain.bounds(i64 %record, i64 %header, &ref %PlainBounds ~out) {
+	&try icmp ugt i64 %header, 0
+	&try icmp ule i64 %header, 416
+	&try icmp uge i64 %record, %header
+	&try icmp ule i64 %record, 65531
+	~out/staging = add i64 &(add i64 %record, %header), 629
+	~out/replay = add i64 ~out/staging, 426
+	~out/rows = 6
+	&ret true
+}
+
+; Match the immutable block or link key against the trusted genesis hash.
+define private i1 @plain.key(%Bytes %key, i8 %tag, %Bytes %genesis) {
+	&try icmp eq i64 %key/len, 33
+	&try icmp eq i8 %key/data[0], %tag
+	&ret @str.equal(&(@slice.from<&const i8>(&addr(%key/data[1]), 32)), %genesis)
+}
+
+; journal.open verified both headers, every encoded length and tag, and
+; exact payload consumption. Require the initialization split and sole upsert.
+define private i1 @plain.layout(&const %Journal ~index, %Bytes %log, %Bytes %genesis,
+		%Bytes %binding, %Bytes %record, %Bytes %header) {
+	&try icmp eq i64 ~index/count, 6
+	%rows = ~index/rows/data
+	%split = sub i64 %log/len, 266
+	&try icmp eq i64 &(@load.le64(&addr(%log/data[109]))), %split
+	&try @str.equal(%rows[0]/key, &s"T")
+	&try icmp eq i64 %rows[0]/value/len, 40
+	&try @plain.key(%rows[1]/key, 66, %genesis)
+	&try @str.equal(%rows[1]/value, %record)
+	&try @plain.key(%rows[2]/key, 72, %genesis)
+	&try icmp eq i64 %rows[2]/value/len, &(add i64 %header/len, 96)
+	%wire = &try(success) @slice.sub(%rows[2]/value, 64, %header/len)
+	&try @str.equal(%wire, %header)
+	&try @str.equal(%rows[3]/key, &s"I\00\00\00\00\00\00\00\00")
+	&try icmp eq i64 %rows[3]/value/len, 73
+	&try @str.equal(%rows[4]/key, &s"M")
+	&try icmp eq i64 %rows[4]/value/len, 205
+	&try @str.equal(%rows[5]/key, &s"RXN1")
+	&try @str.equal(%rows[5]/value, %binding)
+	~at: i64 = 213
+	~i: i64 = 0
+	; The checked widths above bound each offset within the exact log.
+	&while icmp ult i64 ~i, 6 {
+		; Skip the second header before the final immutable marker.
+		&if icmp eq i64 ~i, 5 { ~at = add i64 ~at, 213 }
+		%tag = zext i1 &(icmp eq i64 ~i, 4) to i8
+		&try icmp eq i8 %log/data[~at], %tag
+		%size = add i64 %rows[~i]/key/len, %rows[~i]/value/len
+		~at = add i64 ~at, &(add i64 %size, 17)
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~at, %log/len
+}
+
+; Keep the session's active and fence checks. Its normal write callback
+; poisons a read transaction if a caller attempts a direct write.
+define private i1 @plain.begin(ptr %ctx, i1 %write) {
+	&try !%write
+	~s: ptr(%JournalSession) = getelementptr %JournalSession, ptr %ctx, i64 0
+	%adapter = @journal.session.adapter(~s[0])
+	%begin = %adapter/begin
+	&ret %begin(%ctx, false)
+}
+
+; Accept a local instance only under both locks. Reconstruct the chain
+; from generation zero before exposing even a read transaction.
+define private i1 @plain.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
+		%Bytes %genesis, %Bytes %binding, %Bytes %record, %Bytes %header,
+		%ResidentSpace %space, i64 %length, &ref %Store ~out) {
+	&try icmp eq i32 &(@flock(~o/root, &(or i32 &LOCK_EX, &LOCK_NB))), 0
+	&try @files.inspect(~o/root, &s"db\00", ~o/files)
+	~tip: %Tip
+	&try @resident.current(~o, ~tip)
+	&try icmp eq i64 &(@tip.end(~tip)), %length
+	&try icmp eq i64 &(@tip.generation(~tip)), 2
+	%raw = @slice.from<&const i8>(&addr(~tip[4]), 97)
+	&try @purpose.matches(@config.tiny(), 1, %binding, %raw)
+	~id: %StoreID = zeroinitializer
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/instance[0]), ptr &addr(~tip[4]), i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/genesis[0]), ptr %genesis/data, i64 32, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/profile[0]), ptr &addr(~tip[68]), i64 32, i1 false)
+	~floor: %Tip
+	&try @tip.initial(~id, ~floor)
+	&try icmp eq i64 &(@lseek(~o/files/log, 0, 0)), 0
+	&try @file.read(~o/files/log, &(@slice.from<i8>(%space/log/data, %length)))
+	%log = @slice.from<&const i8>(%space/log/data, %length)
+	~s: %JournalSession = zeroinitializer
+	&try @journal.open(~id, ~floor, &(@tip.bytes(~tip)), %log, %space/rows, ~s/index, ~s/head)
+	&try @plain.layout(~s/index, %log, %genesis, %binding, %record, %header)
+	&try @file.sync(~o/files/log)
+	&try @file.sync(~o/files/dir)
+	&try @resident.exact(~o, ~tip)
+	~s/id = ~id
+	~lease/session = ~s
+	~o/lease = &addr(~lease)
+	~o/phase = 2
+	~out = @journal.session.adapter(~lease/session)
+	~out/begin = @plain.begin
+	&ret true
+}
+
+; Borrow the directory and validated configuration only during open.
+; Pin the zeroed owner and disjoint replay buffers through close. Retain
+; the fresh zeroed single-use lease until all copies of Store are discarded.
+define i1 @plain.open(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent,
+		%Bytes %genesis, %Bytes %binding, %Bytes %record, %Bytes %header,
+		%ResidentSpace %space, &ref %Store ~out) {
+	&try icmp eq i8 ~o/phase, 0
+	&try !~lease/used
+	&try icmp eq i64 %genesis/len, 32
+	&try icmp eq i64 %binding/len, 32
+	~bounds: %PlainBounds
+	&try @plain.bounds(%record/len, %header/len, ~bounds)
+	&try icmp uge i64 %space/log/len, ~bounds/replay
+	&try icmp uge i64 %space/rows/len, ~bounds/rows
+	&try icmp eq i64 %space/staging/len, 0
+	~hash: %Identity
+	@blake2b.256(%header, ~hash)
+	&try @str.equal(%genesis, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+	~lease/used = true
+	~o/root = @resident.directory(%parent)
+	&try icmp sge i32 ~o/root, 0
+	~o/self = &addr(~o/phase)
+	~o/phase = 1
+	; Consume acquired descriptors without publishing a partial adapter.
+	&if !@plain.admit(~o, ~lease, %genesis, %binding, %record, %header, %space, ~bounds/replay, ~out) {
+		@resident.release(~o)
+		&ret false
+	}
+	&ret true
+}
+
+; Retry a busy close only after finishing the pending read.
+define i1 @plain.close(&ref %Resident ~o) {
+	&ret @resident.close(~o)
+}

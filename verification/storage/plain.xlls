@@ -1,0 +1,82 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable checks for existing-only read transactions.
+&import <lib:slice> { @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.seek, @store.write, @store.finish }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace }
+&import <rx-storage:plain> { %PlainBounds, @plain.bounds, @plain.open, @plain.close }
+&import <fcntl.h> { @fcntl, &F_GETFL }
+&import <unistd.h> { @close }
+
+; Return caller allocation widths before any filesystem access.
+define i1 @rx_bounds(i64 %r, i64 %h, ptr(%PlainBounds) %out) {
+	&ret @plain.bounds(%r, %h, %out[0])
+}
+
+; Inspect both open file descriptions while the native locks are held.
+define private i1 @probe.readonly(i32 %fd) {
+	%flags = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 &F_GETFL)
+	&ret icmp eq i32 &(and i32 %flags, 3), 0
+}
+
+; Distinguish clean rejection, admitted read and diagnostic failure.
+define i64 @rx_plain(i32 %fd, ptr(&const i8) %genesis, ptr(&const i8) %binding,
+		ptr(&const i8) %record, i64 %r, ptr(&const i8) %header, i64 %h,
+		i64 %capacity, i64 %count, i1 %fault) {
+	~owner: %Resident = zeroinitializer
+	~lease: %ResidentLease = zeroinitializer
+	~log: [67002 x i8]
+	~rows: [6 x %JournalRow]
+	~space: %ResidentSpace = zeroinitializer
+	~space/log = @slice.from(&addr(~log[0]), %capacity)
+	~space/rows = @slice.from(&addr(~rows[0]), %count)
+	~db: %Store = zeroinitializer
+	; Refusals must leave no callback, active owner or reachable publisher.
+	&if !@plain.open(~owner, ~lease, %fd, &(@slice.from(%genesis, 32)), &(@slice.from(%binding, 32)),
+			&(@slice.from(%record, %r)), &(@slice.from(%header, %h)), ~space, ~db) {
+		; Never leak a partial session pointer.
+		&if icmp ne ptr ~db/ctx, null { &ret -1 }
+		; Leave callback slots untouched too.
+		&if icmp ne ptr ~db/begin, null { &ret -1 }
+		; All ordinary rejections must release their locks.
+		&if icmp ne i8 ~owner/phase, 0 { &ret -1 }
+		&ret 0
+	}
+	%ok = @probe.check(~owner, ~lease, ~db, %binding, %fault)
+	&ret select i1 %ok, i64 1, i64 -1
+}
+
+; Exercise rejection during an active read and terminal close failure.
+define private i1 @probe.check(&ref %Resident ~owner, &ref %ResidentLease ~lease,
+		&const %Store ~db, ptr(&const i8) %binding, i1 %fault) {
+	&try @probe.readonly(~owner/files/lock)
+	&try @probe.readonly(~owner/files/log)
+	&try icmp eq ptr ~lease/session/publisher/commit, null
+	&try !@store.begin(~db, true)
+	&try @store.begin(~db, false)
+	&try !@plain.close(~owner)
+	&try !@store.begin(~db, false)
+	&try !@store.write(~db, &s"M", &s"x", true)
+	&try !@store.finish(~db, true)
+	&try @store.begin(~db, false)
+	~buf: [32 x i8]
+	%dst = @slice.from<i8>(&addr(~buf[0]), 32)
+	%row = &try(success) @store.read(~db, &s"RXN1", %dst)
+	&try %row/found
+	&try @str.equal(%row/value, &(@slice.from(%binding, 32)))
+	%hit = &try(success) @store.seek(~db, &s"R", &s"S", %dst)
+	&try %hit/found
+	&try @str.equal(%hit/value, &s"RXN1")
+	&try @store.finish(~db, true)
+	; Fault only this disposable owner after both transactions have drained.
+	&if %fault { &try icmp eq i32 &(@close(~owner/root)), 0 }
+	&try xor i1 &(@plain.close(~owner)), %fault
+	&try !@store.begin(~db, false)
+	&try !@store.begin(~db, true)
+	&try !@store.finish(~db, true)
+	&try !@plain.close(~owner)
+	&ret true
+}
