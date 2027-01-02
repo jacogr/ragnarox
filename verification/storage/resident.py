@@ -146,10 +146,10 @@ class Owner:
     def open(self, head=ZERO, *, create=False, limits=(4096, 8, 1024), identity=IDENTITY,
              fault=False, reject=False, reuse=False, inspect=False):
         """Close the borrowed parent immediately to check descriptor independence."""
-        ok = self.try_open(head, create=create, limits=limits, identity=identity, fault=fault, reuse=reuse)
+        ok = self.try_open(head, create=create, limits=limits, identity=identity, fault=fault, reuse=reuse, inspect=inspect)
         require(ok != reject, ("open", create, limits, reject))
 
-    def try_open(self, head, *, limits, identity, create=False, fault=False, reuse=False):
+    def try_open(self, head, *, limits, identity, create=False, fault=False, reuse=False, inspect=False):
         """Return the actual admission decision when competing for ownership."""
         n, count, m = limits
         lease = self.leases[-1] if reuse else c.create_string_buffer(self.lease_size)
