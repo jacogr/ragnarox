@@ -154,14 +154,22 @@ Run `python3 -B verification/storage/native_transactions.py` after
 checks cover ordered reads, capacity limits, rollback, cold reopen and
 lost commit acknowledgments.
 
+Run `python3 -B verification/storage/native_history.py` to check fork
+recovery, proposal and vote reservations, and signed ballots on a private
+native store. The host checks independently encoded journal prefixes at
+each cold reopen. Four processes contend for ownership. One acquires
+the reservation and exits without closing. The other three and a fresh
+process must each observe the pending reservation. The ballot fixtures
+use Node.js with the public test identities in
+`verification/validator/edkeys.py`.
+
 For the combined suite, run `make storage-sqlite` followed by
 `python3 -B verification/storage/transactions.py`. The launcher uses
 temporary stores and builds all fixtures at `-O3` only.
 Checks include two competing writers, reader release, commit timeout,
 rollback denial, automatic rollback, rollback
 after a duplicate insert, read-only refusal, binary values, insufficient
-space and reopen. The signed ballot fixtures use Node.js with the
-public test identities in `verification/validator/edkeys.py`.
+space and reopen.
 
 The independent [Verify storage](../.github/workflows/verify-storage.yml)
 workflow runs these checks on Linux x86-64 and ARM64 after each push to

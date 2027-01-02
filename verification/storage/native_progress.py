@@ -7,7 +7,7 @@ import ctypes as c
 from pathlib import Path
 
 from fixture_runner import build_library, workspace
-from fork_archive import GENESIS, catalog, identity, imports, journal, seal
+from fork_archive import GENESIS, catalog, damage, identity, imports, journal, seal
 from packing import tree
 from prefix import le, tip
 from resident import Owner, bind, require, unchanged
@@ -43,36 +43,9 @@ def script(seed):
 
 def damaged(lib, path, store_id, txs, key, remove, seed):
     """Keep the physical chain valid while changing exactly one logical key."""
-    edits = []
-    # Remove all revisions of an absent key to avoid exposing a predecessor.
-    for index, tx in enumerate(txs):
-        changes = []
-        # Preserve every unrelated byte, including operation flags and order.
-        for k, v, replace in tx:
-            # Partial initialization retains the other control row.
-            if k == key and remove:
-                continue
-            # Corrupt only the final version for the checksum cases.
-            if k == key and index == len(txs) - 1:
-                v = bytes(len(v))
-            changes.append((k, v, replace))
-        edits.append(changes)
-    head, rows, log = journal(store_id, edits)
-    _, expected, _ = journal(store_id, txs)
-    # Check the final map independently of the scripted edits.
-    if remove:
-        del expected[key]
-    # The damaged value keeps its valid physical length.
-    else:
-        expected[key] = bytes(len(expected[key]))
-    require(rows == expected, "damage scope")
-    path.mkdir()
-    db = path / "db"
-    db.mkdir()
-    (db / "lock").touch()
-    (db / "tip").write_bytes(head)
-    (db / "log").write_bytes(log)
-    require(read_native_stopped(path, store_id=store_id, trusted_tip=head) == rows, key)
+    _, rows, _ = journal(store_id, txs)
+    edits = damage(path, store_id, txs, key, None if remove else bytes(len(rows[key])))
+    head = journal(store_id, edits)[0]
     with unchanged(path):
         owner = Owner(lib, path)
         owner.open(head, identity=store_id, limits=LIMITS)
