@@ -4,6 +4,9 @@
 ; Verification only. Rebuild the live writer under the same exclusive lock
 ; used for subsequent appends. The host supplies independent accepted rows.
 &include "ordered.xlls"
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-trie:node> { %Identity }
 &import <rx-storage:keyorder> { %KeyOrder }
 &import <lib:slice> { %Slice, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
@@ -102,7 +105,7 @@ define private i1 @resume.verify(&ref %Stream ~s, ptr(&const %AcceptedRow) %rows
 
 ; Only locations, targets and the packed key array survive admission.
 ; Caller supplies disjoint storage including 32 bytes per recovered key.
-define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
+define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const i8) %raw,
 		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit,
 		ptr(&const %Tip) %expected, ptr(&const %AcceptedRow) %rows, i64 %count,
 		ptr(i8) %keys, ptr(i8) %scratch, i64 %capacity, ptr(i8) %path, i64 %length,
@@ -110,7 +113,9 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 	&try or i1 %reuse, &(xor i1 %indexed, true)
 	&try icmp eq i64 &sizeof(%AcceptedRow), 169
 	&try !%s[0]/pin/live
-	&try !%id[0]/light
+	~identity: %StoreID
+	&try @stream.identity(%raw, ~identity)
+	%id = &addr(~identity)
 	&try icmp ugt i64 %count, 0
 	&try icmp eq i64 %count, &(@tip.generation(%expected[0]))
 	&try icmp ule i64 %count, %limit
@@ -120,6 +125,16 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 	&try icmp ule i64 %n, 65536
 	&try icmp ule i64 %max, 4096
 	&try @rx_pair_lock(&addr(%s[0]/run), %parent)
+	&ret @resume.locked(%s, %id, %locations, %targets, %limit, %expected, %rows, %count,
+		%keys, %scratch, %capacity, %path, %length, %cells, %n, %edits, %max, %reuse, %indexed, %work)
+}
+
+; Both callers bound all arrays before entry. Consume the gate on failure.
+define private i1 @resume.locked(ptr(%Stream) %s, ptr(&const %StoreID) %id,
+		ptr(%Location) %locations, ptr(%DeltaTarget) %targets, i64 %limit,
+		ptr(&const %Tip) %expected, ptr(&const %AcceptedRow) %rows, i64 %count,
+		ptr(i8) %keys, ptr(i8) %scratch, i64 %capacity, ptr(i8) %path, i64 %length,
+		ptr(%Cell) %cells, i64 %n, ptr(%Change) %edits, i64 %max, i1 %reuse, i1 %indexed, ptr(i64) %work) {
 	%index = @slice.from(%locations, %limit)
 	%names = @slice.from<i8>(%keys, &(mul i64 %count, 32))
 	%space = @slice.from<i8>(%scratch, %capacity)
@@ -151,4 +166,78 @@ define i1 @rx_resume(ptr(%Stream) %s, i32 %parent, ptr(&const %StoreID) %id,
 	}
 	%work[2] = ~checks
 	&ret true
+}
+
+; Check before allocating any variable storage and repeat under the gate.
+define i1 @rx_ack_count(ptr(&const %Owner) %ack, i64 %length, ptr(i64) %out) {
+	&try icmp eq i64 %length, 282
+	&try icmp eq i64 &sizeof(%Owner), 282
+	&try @pair.valid(%ack[0])
+	%n = @tip.generation(%ack[0]/tip)
+	&try icmp ugt i64 %n, 0
+	&try icmp ule i64 %n, &(@rx_stream_limit())
+	%out[0] = %n
+	&ret true
+}
+
+; All inputs and scratch are disjoint. Only the authenticated snapshot
+; supplies rows, even if a pathname subsequently changes.
+define private i1 @ack.rows(&ref %Run ~run, i32 %owner, &const %StoreID ~id,
+		ptr(&const %Owner) %ack, i64 %length, i64 %count, ptr(i8) %cache, i64 %size,
+		ptr(%AcceptedRow) %rows) {
+	~n: i64
+	&try @rx_ack_count(%ack, %length, &addr(~n))
+	&try icmp eq i64 ~n, %count
+	&try icmp eq i64 %size, &(add i64 217, &(mul i64 %count, 177))
+	~saved: %Loaded
+	&try @pair.snapshot(~run, %owner, ~id, %ack, %cache, %size, ~saved)
+	~tip: %Tip = %ack[0]/tip
+	~digest: %Identity
+	@blake2b.256(~saved/data, ~digest)
+	&try @restart.equal(~digest, %ack[0]/digest)
+	%magic = &try(success) @slice.sub(~saved/data, 0, 4)
+	&try @str.equal(%magic, &s"RXV1")
+	%header = &try(success) @slice.sub(~saved/data, 4, 213)
+	&try @str.equal(%header, &(@tip.bytes(~tip)))
+	%end = @tip.end(~tip)
+	~at: i64 = 0
+	~i: i64 = 0
+	; Each bounded record must consume exactly one contiguous journal mutation.
+	&while icmp ult i64 ~i, %count {
+		%start = add i64 217, &(mul i64 ~i, 177)
+		%row = &try(success) @slice.sub(~saved/data, %start, 177)
+		%len = @load.le64(&addr(%row/data[161]))
+		&try icmp ugt i64 %len, 0
+		&try icmp ule i64 %len, 4194255
+		&try icmp uge i64 &(sub i64 %end, ~at), 262
+		%offset = add i64 ~at, 262
+		&try icmp eq i64 %offset, &(@load.le64(&addr(%row/data[169])))
+		&try icmp ule i64 %len, &(sub i64 %end, %offset)
+		~at = add i64 %offset, %len
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(%rows[~i]/target/hash[0]), ptr %row/data, i64 169, i1 false)
+		~i = add i64 ~i, 1
+	}
+	&ret icmp eq i64 ~at, %end
+}
+
+; The caller supplies exactly count locations, targets and rows, 32*count
+; key bytes and fixed replay buffers. A full index excludes further puts.
+define i1 @rx_ack(ptr(%Stream) %s, i32 %parent, i32 %owner, ptr(&const i8) %raw,
+		ptr(&const %Owner) %ack, i64 %length, i64 %count, ptr(i8) %cache, i64 %size,
+		ptr(%AcceptedRow) %rows, ptr(%Location) %locations, ptr(%DeltaTarget) %targets,
+		ptr(i8) %keys, ptr(i8) %scratch, ptr(i8) %path, ptr(%Cell) %cells, ptr(%Change) %edits,
+		ptr(i64) %work) {
+	&try icmp eq i64 &sizeof(%AcceptedRow), 169
+	&try !%s[0]/pin/live
+	~identity: %StoreID
+	&try @stream.identity(%raw, ~identity)
+	%id = &addr(~identity)
+	&try @rx_pair_lock(&addr(%s[0]/run), %parent)
+	; No other slot, manifest or publication path is available on failure.
+	&if !@ack.rows(%s[0]/run, %owner, %id[0], %ack, %length, %count, %cache, %size, %rows) {
+		@rx_pair_release(&addr(%s[0]/run))
+		&ret false
+	}
+	&ret @resume.locked(%s, %id, %locations, %targets, %count, &addr(%ack[0]/tip), %rows, %count,
+		%keys, %scratch, 4194304, %path, 8388608, %cells, 65536, %edits, 4096, true, true, %work)
 }
