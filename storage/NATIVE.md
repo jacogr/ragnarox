@@ -634,3 +634,28 @@ and RXT1 pairs. Reject stale owners even at the same state root. Keep
 the old files until readers drain and retire them in a separate step.
 Root equality cannot convey signing authority. No rotation, retention
 limit or new file format is implemented here.
+
+### Isolated standalone purpose profile
+
+For new standalone node stores only, [purpose.profile](purpose.xlls)
+derives a 32-byte SHA-256 digest from these 105 bytes in order.
+
+| Offset | Bytes | Value |
+| ---: | ---: | --- |
+| 0 | 24 | ASCII `ragnarox/node/profile/v1` without a terminator |
+| 24 | 1 | 1 for unsigned operation or 2 for signed operation |
+| 25 | 48 | Canonical little-endian catalog fields from trusted configuration, excluding `RXM1` |
+| 73 | 32 | Independent node-supplied BLAKE2b-256 binding of the complete RXN1 configuration |
+
+Use the same profile from generation zero. `purpose.matches` takes
+the 97 serialized StoreID bytes at RXT1 offsets 4 through 100. It checks
+only the profile and raw full mode byte zero, before Boolean conversion.
+There is no fallback to the generic migration digest. Existing stores
+and controlled startup fixtures retain their original identities.
+
+The caller still needs separate instance and genesis checks, exact replay,
+logical configuration and history checks, and any required external
+authority. This digest alone establishes neither freshness nor permission
+to sign. No startup or writer uses the helper here. Run
+`python3 -B verification/storage/purpose.py` for independent byte and
+chain checks with synthetic bindings.
