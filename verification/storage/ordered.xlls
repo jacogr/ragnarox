@@ -1,0 +1,100 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Admission-only lookups over the frozen chronological replay.
+&include "stream_writer.xlls"
+&import <lib:slice> { %Bytes, %Slice, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:keyorder> { %KeyOrder, @order.build, @order.find }
+&import <rx-storage:bounded> { %Bounded }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:incremental> { %DeltaPath, @delta.start, @delta.get }
+&import <rx-storage:arena> { %Cell }
+&import <rx-storage:changes> { %Change }
+
+; Expose the real sort and exact lookup for boundary and permutation tests.
+define i1 @rx_order(ptr(&const i8) %keys, i64 %length, i64 %count,
+		ptr(&const i8) %query, i64 %size, ptr(i64) %out) {
+	~o: %KeyOrder
+	~sort: i64 = 0
+	~find: i64 = 0
+	&try @order.build(&(@slice.from<&const i8>(%keys, %length)), %count, ~o, ~sort)
+	%out[0] = @order.find(~o, &(@slice.from<&const i8>(%query, %size)), ~find)
+	%out[1] = ~sort
+	%out[2] = ~find
+	%out[3] = &sizeof(%KeyOrder)
+	&ret true
+}
+
+; The chronological position is already known. Give the usual read adapter
+; one location, preserving its exact key, digest and file checks. A failure
+; ends admission immediately and the owning session closes the descriptor.
+define i1 @ordered.get(&const %Stream ~s, ptr(&const %AcceptedRow) %rows, i64 %at,
+		&ref %DeltaPath ~state, %Slice(i8) %dst, %Slice(%Change) %edits) {
+	&try icmp ult i64 %at, ~s/pin/count
+	~pin: %Bounded = ~s/pin
+	~pin/index = &try(success) @slice.sub(~pin/index, %at, 1)
+	~pin/count = 1
+	~reader: %Store = ~s/run/store
+	~reader/ctx = bitcast ptr &addr(~pin) to ptr
+	&ret @delta.get(~reader, ~state, %rows[%at]/target, %dst, %edits)
+}
+
+; Every successful parent lookup must point backward, including checkpoints.
+define i64 @ordered.parent(&const %KeyOrder ~o, &const %Identity ~parent, &ref i64 ~checks) {
+	&ret @order.find(~o, &(@slice.from<&const i8>(&addr(~parent[0]), 32)), ~checks)
+}
+
+; A branch change uses at most seven verified predecessors. Every parent
+; target and location below the current row has already passed admission.
+define i1 @ordered.restore(&const %Stream ~s, &const %KeyOrder ~o, ptr(&const %AcceptedRow) %rows,
+		i64 %i, i64 %parent, %Slice(i8) %path, %Slice(%Cell) %cells, %Slice(%Change) %edits,
+		&ref %DeltaPath ~state, &ref i64 ~at, &ref i64 ~reads, &ref i64 ~checks) {
+	%depth = zext i8 %rows[%i]/target/depth to i64
+	&try icmp ugt i64 %depth, 0
+	&try icmp ult i64 %depth, 8
+	~chain: [7 x i64]
+	~left: i64 = %depth
+	~child: i64 = %i
+	~cursor: i64 = %parent
+	; Refuse self, forward, missing and wrong-depth references before use.
+	&while icmp ne i64 ~left, 0 {
+		&try icmp ult i64 ~cursor, ~child
+		~left = sub i64 ~left, 1
+		&try icmp eq i64 &(zext i8 %rows[~cursor]/target/depth to i64), ~left
+		~chain[~left] = ~cursor
+		~child = ~cursor
+		; The checkpoint has no predecessor within this path.
+		&if icmp ne i64 ~left, 0 {
+			~cursor = @ordered.parent(~o, %rows[~child]/parent, ~checks)
+		}
+	}
+	&try @delta.start(%cells, ~state)
+	~at = 0
+	; Keep bytes pinned in order until the next reset or admission exit.
+	&while icmp ult i64 ~left, %depth {
+		%j = ~chain[~left]
+		%size = ~s/pin/index/data[%j]/size
+		%dst = &try(success) @slice.sub(%path, ~at, %size)
+		&try @ordered.get(~s, %rows, %j, ~state, %dst, %edits)
+		~reads = add i64 ~reads, 1
+		~at = add i64 ~at, %size
+		~left = add i64 ~left, 1
+	}
+	&ret true
+}
+
+; The sorted replay proves uniqueness. Check the actual signed bytes and
+; predecessor independently even when the candidate starts a checkpoint.
+define i1 @ordered.link(&const %Stream ~s, i64 %i, i64 %parent, &const %AcceptedRow ~row, %Bytes %wire) {
+	; Genesis uses the ordinary store identity rule.
+	&if icmp eq i64 %i, 0 { &ret @stream.link(~s, 0, ~row, %wire) }
+	&try icmp ult i64 %parent, %i
+	%hash = @slice.from<&const i8>(&addr(~s/targets[%parent]/hash[0]), 32)
+	&try @str.equal(%hash, &(@slice.from<&const i8>(%wire/data, 32)))
+	%depth = add i8 ~s/targets[%parent]/depth, 1
+	&try icmp eq i8 ~row/target/depth, &(and i8 %depth, 7)
+	%root = @slice.from<&const i8>(&addr(~s/targets[%parent]/root[0]), 32)
+	&ret @str.equal(%root, &(@slice.from<&const i8>(&addr(%wire/data[32]), 32)))
+}

@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Read-only historical generation with copied keys and on-demand values.
@@ -14,6 +14,8 @@
 &import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.next, @tip.bytes, @tip.end, @tip.generation }
 &import <rx-storage:files> { %Files, @files.tip, @files.member }
 &import <rx-storage:fileio> { @file.read, @file.sync }
+
+&import <rx-storage:keyorder> { %KeyOrder, @order.build }
 
 %Location = &struct { key: %Bytes, digest: %Identity, offset: i64, size: i64 }
 %Bounded = &struct {
@@ -35,7 +37,7 @@ define private i64 @bounded.find(&const %Bounded ~pin, %Bytes %key) {
 
 ; Copy keys before the transaction buffer is reused. Remember value offsets
 ; in the exact verified file and hash each value for subsequent admission.
-define private i1 @bounded.index(&ref %Bounded ~pin, %Bytes %payload, i64 %start) {
+define private i1 @bounded.index(&ref %Bounded ~pin, %Bytes %payload, i64 %start, i1 %unique) {
 	~r: %Reader = @reader.from(%payload)
 	; Each operation must fit entirely inside this verified payload.
 	&while !@reader.empty(~r) {
@@ -44,8 +46,15 @@ define private i1 @bounded.index(&ref %Bounded ~pin, %Bytes %payload, i64 %start
 		&try icmp ule i8 %tag, 1
 		%length = &try(success) @reader.le64(~r)
 		%key = &try(success) @reader.take(~r, %length)
-		; Recheck immutable-insert conflicts across generation boundaries.
-		&if icmp eq i8 %tag, 0 { &try icmp eq i64 &(@bounded.find(~pin, %key)), ~pin/count }
+		; Ordered replay checks all duplicates together before admission.
+		&if %unique {
+			&try icmp eq i8 %tag, 0
+			&try icmp eq i64 %length, 32
+		; Generic replay preserves replacement semantics across generations.
+		} &else {
+			; Only immutable insertion requires absence.
+			&if icmp eq i8 %tag, 0 { &try icmp eq i64 &(@bounded.find(~pin, %key)), ~pin/count }
+		}
 		%size = &try(success) @reader.le64(~r)
 		%offset = add i64 %start, ~r/pos
 		%value = &try(success) @reader.take(~r, %size)
@@ -63,7 +72,7 @@ define private i1 @bounded.index(&ref %Bounded ~pin, %Bytes %payload, i64 %start
 
 ; Replay sequentially under the admission lock, retaining no payload views.
 define private i1 @bounded.replay(&ref %Bounded ~pin, &const %StoreID ~id, &const %Tip ~floor,
-		&const %Tip ~tip, %Slice(i8) %scratch) {
+		&const %Tip ~tip, %Slice(i8) %scratch, i1 %unique) {
 	%limit = @tip.end(~tip)
 	&try icmp ule i64 %limit, 9223372036854775807
 	&try @tip.initial(~id, ~pin/head)
@@ -90,7 +99,7 @@ define private i1 @bounded.replay(&ref %Bounded ~pin, &const %StoreID ~id, &cons
 		~next: %Tip
 		&try @tip.next(~id, ~pin/head, %payload, ~next)
 		&try @str.equal(&(@tip.bytes(~header)), &(@tip.bytes(~next)))
-		&try @bounded.index(~pin, %payload, %start)
+		&try @bounded.index(~pin, %payload, %start, %unique)
 		~pin/head = ~next
 	}
 	&try icmp uge i64 &(@tip.generation(~pin/head)), %minimum
@@ -153,6 +162,15 @@ define private i1 @bounded.end(ptr %ctx, i1 %success) {
 define i1 @bounded.open(&const %Files ~files, &const %StoreID ~id, &const %Tip ~floor,
 		%Slice(%Location) %index, %Slice(i8) %keys, %Slice(i8) %scratch,
 		&ref %Bounded ~pin, &ref %Store ~store) {
+	~ignored: i64 = 0
+	&ret @bounded.open_ordered(~files, ~id, ~floor, %index, %keys, %scratch, ~pin, ~store, null, ~ignored)
+}
+
+; A non-null order selects immutable 32-byte keys only. Use fresh disjoint
+; output, discard it on failure and freeze its packed key storage on success.
+define i1 @bounded.open_ordered(&const %Files ~files, &const %StoreID ~id, &const %Tip ~floor,
+		%Slice(%Location) %index, %Slice(i8) %keys, %Slice(i8) %scratch,
+		&ref %Bounded ~pin, &ref %Store ~store, ptr(%KeyOrder) %order, &ref i64 ~checks) {
 	~tip: %Tip
 	&try @files.tip(~files, ~tip)
 	~candidate: %Bounded = zeroinitializer
@@ -160,7 +178,13 @@ define i1 @bounded.open(&const %Files ~files, &const %StoreID ~id, &const %Tip ~
 	~candidate/keys = @writer.from(%keys)
 	~candidate/fd = @files.member(~files/dir, &z"log", false)
 	&try icmp sge i32 ~candidate/fd, 0
-	~ok: i1 = @bounded.replay(~candidate, ~id, ~floor, ~tip, %scratch)
+	%unique = icmp ne ptr %order, null
+	~ok: i1 = @bounded.replay(~candidate, ~id, ~floor, ~tip, %scratch, %unique)
+	; Reject every duplicate before exposing either the pin or the adapter.
+	&if and i1 ~ok, %unique {
+		%packed = @slice.from<&const i8>(%keys/data, ~candidate/keys/pos)
+		~ok = @order.build(%packed, ~candidate/count, %order[0], ~checks)
+	}
 	; Repeat both barriers before admitting a previously uncertain commit.
 	&if ~ok { ~ok = @file.sync(~candidate/fd) }
 	; Require the current namespace to be stable too.

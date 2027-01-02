@@ -12,18 +12,19 @@ import sys
 import tempfile
 
 from generation_copy import unchanged
+from order_checks import costs, invalid_journals, permutation
 from incremental import BUILD, digest, require
 from prefix import build, flip, le, tip
 from prefix_pair import directory
 from stream_writer import Stream, fresh, history, native, preflight, session
 
 
-def bind(lib, reuse=True):
+def bind(lib, reuse=True, indexed=True):
     """Use the same image for initial publication, recovery and continuation."""
     ptr, size = c.c_void_p, c.c_uint64
-    lib.reuse = reuse
+    lib.reuse, lib.indexed = reuse, indexed
     lib.rx_resume.argtypes = [ptr, c.c_int, ptr, ptr, ptr, size, ptr, ptr, size,
-                              ptr, ptr, size, ptr, size, ptr, size, ptr, size, c.c_bool, ptr]
+                              ptr, ptr, size, ptr, size, ptr, size, ptr, size, c.c_bool, c.c_bool, ptr]
     lib.rx_resume.restype = c.c_bool
     return native(lib)
 
@@ -61,15 +62,17 @@ class Resumed(Stream):
         require(len(manifest) == count * 169 + 1 and len(header) == 214, "manifest dimensions")
         require(0 <= capacity <= len(self.scratch) and 0 <= length <= len(path.storage)
                 and 0 <= edits <= path.capacity, "scratch dimensions")
-        self.work = (c.c_uint64 * 2)()
+        self.work = (c.c_uint64 * 5)()
         with directory(self.h.directory) as parent:
             self.opened = lib.rx_resume(self.handle, parent, self.h.identity, self.locations, self.targets,
                                         case.n, header, manifest, count, self.keys, self.scratch, capacity,
                                         path.storage, length, path.cells, path.limit, path.edits, edits,
-                                        lib.reuse, self.work)
+                                        lib.reuse, lib.indexed, self.work)
         # Compare actual successful native reads to the independent path model.
         if self.opened:
-            require(tuple(self.work) == projected(self.h.versions, count, lib.reuse)[:2], "replay work")
+            require(tuple(self.work[:2]) == projected(self.h.versions, count, lib.reuse)[:2], "replay work")
+            expected = costs(self.h, count) if lib.indexed else (0, 0, 0)
+            require(tuple(self.work[2:]) == expected, "index comparisons")
         # No partial statistics may escape an unsuccessful traversal.
         else:
             require(not any(self.work), "partial work")
@@ -102,6 +105,7 @@ def controls(lib):
         case = history(Path(tmp))
         h, count = case.old, 11
         seed(lib, case, count)
+        invalid_journals(case, lambda n, **kw: reject(lib, case, n, **kw))
         reject(lib, case, count - 1)
         reject(lib, case, count + 1)
         reject(lib, case, count, expected=flip(h.tips[count], -1))
@@ -169,7 +173,7 @@ def boundaries(lib):
 def worker(args):
     """Rebuild all oracle data from fixtures in a process with no original handles."""
     library, folder, name = args.worker
-    lib = bind(c.CDLL(library), not args.exhaustive)
+    lib = bind(c.CDLL(library), not args.exhaustive, not (args.linear or args.exhaustive))
     case = history(Path(folder), name, args.captures)
     stream = Resumed(lib, case, args.count)
     require(stream.opened, "resume refused")
@@ -201,6 +205,9 @@ def extend(lib, case, count, name="fork", captures=None, stop=0):
     # Worker admission must use the same path policy as its parent.
     if not lib.reuse:
         cmd.append("--exhaustive")
+    # The previous reuse policy keeps the chronological scans.
+    elif not lib.indexed:
+        cmd.append("--linear")
     result = subprocess.run(cmd, close_fds=True, timeout=180)
     require(result.returncode == (77 if stop else 0), ("resume worker", count, stop, result.returncode))
 
@@ -241,7 +248,9 @@ def main():
     """Run only isolated offline correctness cases."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--level", choices=("0", "3"), default="3")
-    parser.add_argument("--exhaustive", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--exhaustive", action="store_true")
+    mode.add_argument("--linear", action="store_true")
     parser.add_argument("--tiny", type=Path)
     parser.add_argument("--full", type=Path)
     parser.add_argument("--worker", nargs=3)
@@ -254,7 +263,9 @@ def main():
         worker(args)
         return
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
-        lib = bind(build(Path(tmp), "-O" + args.level, Path(__file__).with_suffix(".xlls")), not args.exhaustive)
+        image = build(Path(tmp), "-O" + args.level, Path(__file__).with_suffix(".xlls"))
+        lib = bind(image, not args.exhaustive, not (args.linear or args.exhaustive))
+        permutation(lib)
         controls(lib)
         boundaries(lib)
         interrupted(lib)
@@ -266,7 +277,7 @@ def main():
         if args.full:
             exercise(lib, "fallback", 3, args.full)
             exercise(lib, "ticket", 3, args.full)
-    print("verified resumed writer", "reuse" if lib.reuse else "exhaustive", "-O" + args.level)
+    print("verified resumed writer", "indexed" if lib.indexed else "linear" if lib.reuse else "exhaustive", "-O" + args.level)
 
 
 # Only the explicit offline driver starts workers.

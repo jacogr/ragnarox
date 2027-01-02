@@ -911,7 +911,7 @@ python3 -B verification/storage/resume.py --level 3 \
 
 ### Counting repeated reads during resume
 
-The default admission keeps the last verified path only within one
+The linear reuse policy keeps the last verified path only within one
 locked traversal. A delta may continue it when the accepted parent
 hash matches the current target exactly. The decoder still checks
 depth, wire, prior root and resulting root. A checkpoint starts empty.
@@ -919,7 +919,7 @@ A switch restores the selected parent from its own checkpoint.
 Any failure discards the local path and closes the pin and gate.
 The first append after admission must position its own path.
 
-Use `--exhaustive` on the resume driver to reconstruct every path from
+Use `--linear` for that policy and `--exhaustive` on the resume driver to reconstruct every path from
 scratch. Both policies run the same refusal and interruption cases
 and exercise all thirteen synthetic prefix lengths. The separate
 [count driver](../verification/storage/resume_counts.py) constructs
@@ -975,3 +975,64 @@ both the candidate and the parent hash at each visit. Parent reconstruction
 separately visits 498,501 earlier rows in exhaustive mode and 3,902
 on switches with reuse. These are derived loop counts. No latency,
 physical I/O or deployment conclusion follows.
+
+### Indexed admission
+
+The default resume driver now uses [a sorted permutation](keyorder.xlls)
+only during admission. The generic bounded reader still supports upserts.
+The optional ordered replay accepts only immutable 32-byte inserts and
+copies every key into the existing packed buffer before sorting.
+Bottom-up merges compare unsigned bytes through the first difference.
+Two equal keys must eventually meet at the front of opposite runs.
+Equality aborts admission before either the pin or the store is exposed.
+
+The packed key bytes and permutation stay frozen under the gate. The
+sort moves only positions. The [verifier](../verification/storage/ordered.xlls)
+walks locations chronologically, requiring every resolved parent to
+precede its child. A miss returns the count, which fails that check.
+The current position and each resolved ancestor select a one-location
+view of the pinned descriptor. The normal bounded read still compares
+the exact key and checks the value digest. A failed read aborts admission
+and closes the owner. There is no second descriptor or surviving sorted
+index. Subsequent reads and puts use their original chronological index.
+
+At most 1,024 positions need 2,048 bytes of unsigned 16-bit ordinals.
+A temporary merge array adds 2,048 bytes during construction. These
+4,096 bytes exclude the 24-byte borrowed slice and count, scalar counters
+and fixed local descriptors. The seven-entry switch path takes 56 bytes.
+The existing packed keys use at most 32,768 bytes. No additional key or
+value copies persist. At most ten merge passes and eleven comparisons
+per binary search suffice at capacity.
+
+The signed count driver runs all three policies. It checks native sort
+and search counters against independently computed merge costs and
+midpoint depths. Scan counts follow the fixture paths and loop bounds.
+Each direct read accounts for one exact location comparison. Counts
+exclude common per-row checks of expected keys, wire fields, continuity
+and roots, and all post-admission work.
+
+| Tiny comparison source | Exhaustive | Linear reuse | Indexed reuse |
+| --- | ---: | ---: | ---: |
+| Replay duplicate scan | 498,501 | 498,501 | 0 |
+| Sorted construction | 0 | 0 | 8,715 |
+| Candidate duplicate scan | 498,501 | 498,501 | 0 |
+| Immediate parent | 498,501 | 498,501 | 8,967 |
+| Restoration duplicate scan | 498,501 | 3,902 | 0 |
+| Restoration ancestry | 29,528 | 3,902 | 18 |
+| Location keys | 2,280,479 | 508,489 | 1,008 |
+| Total | 4,304,011 | 2,011,796 | 18,708 |
+
+Both Full histories use 91 comparisons with exhaustive reconstruction
+and 56 with linear reuse. Indexed fallback uses nine sort comparisons,
+ten parent comparisons and six location comparisons. Ticket uses eight,
+nine and six respectively. Neither switch needs another ancestor lookup.
+All three histories retain the same logical reads and bytes as linear
+reuse under indexed admission.
+
+Run the resume driver with no mode flag, `--linear` and `--exhaustive`
+for the same refusal and continuation cases. The
+[order controls](../verification/storage/order_checks.py) include
+empty, singleton, nonpower, full and oversized permutations, shared
+prefixes, distant duplicates, malformed widths, replacements and
+self, future and unknown parents. These checks cover process recovery
+under the same local gate. No latency or physical I/O is measured.
