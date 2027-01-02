@@ -7,6 +7,7 @@ from contextlib import closing
 import ctypes as c
 from pathlib import Path
 import sqlite3
+import struct
 import tempfile
 
 from retained import HERE, ROOT, Voter, bind, build_library, packet, require, signed
@@ -91,6 +92,76 @@ def exercise(image, path):
     require(rows == [new], "expected exactly one original ballot after reopen")
 
 
+def three_peers(image, path):
+    """Interleave three authenticated hints for the same hidden structural block."""
+    v = Voter(image, path)
+    proof = packet(2, True, head=3)
+    v.apply(5, proof)
+    v.apply(3, proof)
+    v.status(3, 1, 1)
+    cache = (c.c_uint64 * ((image.rx_cache_size() + 7) // 8))()
+    # Peer identities stay fixed across the handoff. Original signer one now votes at two.
+    positions = {1: 2, 3: 3, 5: 5}
+    bodies = {peer: signed(slot, target=4, election=1) for peer, slot in positions.items()}
+    empty = (0, 0, 0)
+    lanes = [empty] * 6
+
+    def rows():
+        """Capture committed bytes between polls and across shutdown."""
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            return dict(db.execute("select k,v from rx"))
+
+    def poll(peer, token, now, action, attempts=0, last=0, *, walking=False, missing=True):
+        """Check the selected token and every untouched lane after this decision."""
+        body = bodies[peer]
+        actual = image.rx_poll(v.obj, cache, peer, token, body, len(body), now, walking, missing)
+        context = f"peer {peer} token {token} at {now}"
+        require(actual == action, f"{context} action {actual}, expected {action}")
+        lanes[peer] = empty if action in (REJECT, ADMIT) else (token, attempts, last)
+        # One peer's replacement, exhaustion or admission cannot clear another peer's hint.
+        for index, expected in enumerate(lanes):
+            require(image.rx_hint_matches(v.obj, cache, index, *expected), f"{context} lane {index}")
+
+    baseline = rows()
+    poll(1, 1, 1000, FETCH, 1, 1000)
+    poll(3, 2, 1001, WAIT, walking=True)
+    poll(5, 3, 1002, WAIT, walking=True)
+    poll(3, 2, 1100, FETCH, 1, 1100)
+    poll(1, 1, 1499, WAIT, 1, 1000)
+    poll(1, 1, 1500, FETCH, 2, 1500)
+    poll(3, 2, 1599, WAIT, 1, 1100)
+    poll(3, 2, 1600, FETCH, 2, 1600)
+    # A new token starts its own budget even inside the previous retry interval.
+    poll(3, 4, 1601, FETCH, 1, 1601)
+    poll(1, 1, 2000, FETCH, 3, 2000)
+    poll(3, 4, 2101, FETCH, 2, 2101)
+    poll(1, 1, 2499, WAIT, 3, 2000)
+    poll(1, 1, 2500, WAIT, 3, 2000, walking=True)
+    poll(1, 1, 2500, REJECT)
+    poll(5, 3, 2501, FETCH, 1, 2501)
+    poll(1, 5, 2502, FETCH, 1, 2502)
+    require(rows() == baseline, "missing-target hints changed durable state")
+
+    expected = {}
+    committed = baseline
+    # Expose the existing block to lookup while all three retry windows are still open.
+    for peer, token in ((3, 4), (5, 3), (1, 5)):
+        poll(peer, token, 2503, ADMIT, walking=True, missing=False)
+        require(rows() == committed, f"peer {peer} hint bypassed normal admission")
+        v.send(bodies[peer])
+        expected[b"L" + struct.pack("<QQHB", 1, 1, positions[peer], 0)] = bodies[peer]
+        committed = rows()
+        ballots = {k: row for k, row in committed.items() if len(k) == 20 and k.startswith(b"L")
+                   and k[1:9] == struct.pack("<Q", 1)}
+        require(ballots == expected, f"peer {peer} admitted voters")
+        v.send(bodies[peer])
+        require(rows() == committed, f"peer {peer} duplicate changed storage")
+    v = v.reopen()
+    v.status(3, 1, 1)
+    v.close()
+    require(rows() == committed, "three-peer recovery changed storage")
+
+
 def main():
     """Build the isolated bridge at both optimization levels."""
     # Keep the structural stores independent.
@@ -104,7 +175,10 @@ def main():
             image.rx_cache_size.restype = size
             image.rx_poll.argtypes = [ptr, ptr, size, size, c.c_char_p, size, size, c.c_bool, c.c_bool]
             image.rx_poll.restype = c.c_int64
+            image.rx_hint_matches.argtypes = [ptr, ptr, size, size, size, size]
+            image.rx_hint_matches.restype = c.c_bool
             exercise(image, out / "deferred")
+            three_peers(image, out / "three-peers")
             print(level, "deferred ballot handoff passed", flush=True)
 
 
