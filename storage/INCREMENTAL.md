@@ -1246,3 +1246,40 @@ changed byte from the low end was identical across the three trials.
 This high-water observation includes the thread wrapper and system
 calls. Untouched reserved bytes and stores equal to the fill byte can
 escape the probe. It does not bound other trie shapes or measure RSS.
+
+### Exact acknowledged reopen
+
+Run `verification/storage/owner_reopen.py --level 3` with the same
+`--tiny`, `--full` and optional `--large` inputs as the resume driver.
+This private reader requires the 97-byte store identity and the exact
+282-byte RXO1 retained independently after successful publication.
+The checksum alone cannot establish trust. Rolling back that independent
+input along with the store is outside this model. Admission assumes
+private directories, cooperative locking and disjoint caller buffers.
+
+Bound the receipt length, seal, slot and nonzero generation before
+allocating from it. Under the existing journal gate repeat these checks,
+match the actual receipt and tip byte for byte and verify the identity.
+Read only the selected RXV1 into a bounded buffer. Check its exact length
+and whole-file digest before interpreting even the first row. Copy rows
+from that snapshot while checking contiguous offsets and lengths through
+the exact tip end. Missing or inconsistent evidence fails closed. The
+existing manifest-backed pair reader retains its missing-cache fallback.
+
+Ordinary ordered admission still verifies the journal chain, exact EOF,
+immutable inserts, values, parent links, checkpoint paths, wires and GP
+roots. This assumes the owner's original acceptance of the signed inputs.
+The reader does no new signature validation. Its full index leaves no
+append capacity. Keep the gate until reader close. No file is published,
+truncated or repaired.
+
+For N versions the catalog costs 217 + 177N bytes and unpacked rows
+another 169N during admission. The retained index uses 161N bytes for
+locations and targets plus 32N key bytes and the profile handle. Add
+4 MiB transaction and 8 MiB path scratch, 65,536 cells, 4,096 edits
+and five 64-bit counters, excluding stack, allocator and host oracle.
+The independent history input is constant size. Internal storage and
+catalog hashing and unpacking remain linear. Admission still reads the
+whole journal, sorts keys in O(N log N), and reconstructs every state
+with bounded ancestor replay on branch switches. The optional live
+runs also rebuild from all N rows.
