@@ -1,0 +1,83 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Observe open objects in a controlled private namespace. These comparisons
+; cannot exclude replacement between calls or inode reuse after close.
+&import <sys/stat.h> { %Stat, @fstat, @fstatat, &S_IFMT, &S_IFREG, &S_IFDIR }
+&import <fcntl.h> { &AT_SYMLINK_NOFOLLOW }
+
+%ObjectID = &struct { dev: i64, ino: i64 }
+%SessionIDs = &struct { parent: %ObjectID, db: %ObjectID, owner: %ObjectID, gate: %ObjectID, log: %ObjectID }
+
+; Extract only supported fields after a successful metadata call.
+define private i1 @object.fields(&const %Stat ~info, i32 %kind, &ref %ObjectID ~id) {
+	; Widen Darwin mode and device fields without changing their bits.
+	&cfg(os = "darwin") {
+		%mode = zext i16 ~info/mode to i32
+		~id/dev = zext i32 ~info/dev to i64
+	}
+	; Both Linux profiles already use the full comparison widths.
+	&cfg(os = "linux") {
+		%mode = add i32 ~info/mode, 0
+		~id/dev = ~info/dev
+	}
+	&try icmp eq i32 &(and i32 %mode, &S_IFMT), %kind
+	; Directory link counts vary with filesystem and contents.
+	&if icmp eq i32 %kind, &S_IFREG {
+		&try icmp eq &typeof(~info/nlink) ~info/nlink, 1
+	}
+	~id/ino = ~info/ino
+	&ret true
+}
+
+; An inode number alone can be repeated across devices.
+define private i1 @object.same(&const %ObjectID ~a, &const %ObjectID ~b) {
+	&try icmp eq i64 ~a/dev, ~b/dev
+	&ret icmp eq i64 ~a/ino, ~b/ino
+}
+
+; The caller holds both descriptors throughout the comparison.
+define private i1 @object.named(i32 %dir, ptr(&const i8) %name, i32 %fd, i32 %kind, &ref %ObjectID ~id) {
+	~held: %Stat
+	~named: %Stat
+	~other: %ObjectID
+	&try icmp eq i32 &(@fstat(%fd, &addr(~held))), 0
+	&try icmp eq i32 &(@fstatat(%dir, %name, &addr(~named), &AT_SYMLINK_NOFOLLOW)), 0
+	&try @object.fields(~held, %kind, ~id)
+	&try @object.fields(~named, %kind, ~other)
+	&ret @object.same(~id, ~other)
+}
+
+; There is no independent name for the borrowed parent. Resolve db and
+; owner under that descriptor before checking either child of db.
+define internal i1 @objects.observe(i32 %parent, i32 %db, i32 %owner, i32 %gate, i32 %log, &ref %SessionIDs ~ids) {
+	~root: %Stat
+	&try icmp eq i32 &(@fstat(%parent, &addr(~root))), 0
+	&try @object.fields(~root, &S_IFDIR, ~ids/parent)
+	&try @object.named(%parent, &z"db", %db, &S_IFDIR, ~ids/db)
+	&try @object.named(%parent, &z"owner", %owner, &S_IFDIR, ~ids/owner)
+	&try !@object.same(~ids/parent, ~ids/db)
+	&try !@object.same(~ids/parent, ~ids/owner)
+	&try !@object.same(~ids/db, ~ids/owner)
+	&try @object.named(%db, &z"lock", %gate, &S_IFREG, ~ids/gate)
+	&try @object.named(%db, &z"log", %log, &S_IFREG, ~ids/log)
+	&try !@object.same(~ids/gate, ~ids/log)
+	&ret true
+}
+
+; Separate opens supply independent offsets. Equality of file identities
+; alone cannot establish that property.
+define internal i1 @objects.reader(i32 %db, i32 %reader, &const %SessionIDs ~ids) {
+	~id: %ObjectID
+	&try @object.named(%db, &z"log", %reader, &S_IFREG, ~id)
+	&ret @object.same(~id, ~ids/log)
+}
+
+; Never refresh the admitted baseline from the latest observed names.
+define internal i1 @objects.same(&const %SessionIDs ~a, &const %SessionIDs ~b) {
+	&try @object.same(~a/parent, ~b/parent)
+	&try @object.same(~a/db, ~b/db)
+	&try @object.same(~a/owner, ~b/owner)
+	&try @object.same(~a/gate, ~b/gate)
+	&ret @object.same(~a/log, ~b/log)
+}

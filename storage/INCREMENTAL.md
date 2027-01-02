@@ -1460,20 +1460,21 @@ separate lifetime and acknowledgment protocol.
 [The session](../verification/storage/owner_session.xlls) keeps the
 exclusive journal gate and the admitted index across RXQ1 packets. The
 one-shot batch remains a separate oracle. SQLite stays authoritative.
-Five verification helpers now have external linkage so the two entries
-can share their implementations. These are `batch.freeze`, `batch.preflight`,
-`batch.locked`, `batch.barriers` and `batch.put`. Their bodies and the
-one-shot entry are unchanged. No production interface is added.
+The two entries share four verification helpers with external linkage,
+`batch.freeze`, `batch.preflight`, `batch.barriers` and `batch.put`.
+Only the one-shot entry calls `batch.locked`. Their bodies are unchanged.
+The session splits cold admission before
+continuation to check both journal descriptors. It uses the unchanged
+`batch.continue` helper with internal linkage. No production interface
+is added.
 
 Use a controlled private namespace that is immutable except for the
 protocol's own publications. Keep the borrowed parent open and unchanged
 until finish or terminal cleanup returns. All writers must cooperate
 with the same gate. Exclude outside replacements, links, inode reuse,
 descriptor manipulation, fork, concurrent access and aliases to the
-owner. This experiment cannot detect substitution, including a
-byte-identical replacement of the gate or log. Damage to untouched
-history can escape until a read or a new admission. Broader use requires
-a separate review of descriptor and path identity checks.
+owner. The identity observations below leave these assumptions in place.
+Damage to untouched history can escape until a read or a new admission.
 
 Allocate one fresh zeroed workspace of `rx_session_size()` bytes at a
 stable address. Keep the packet, 636-byte output and ten 64-bit counters
@@ -1530,3 +1531,38 @@ then checks full suffix recovery and every fork after release. A
 disposable image counts bytes returned by reads independently of the
 session counters and loses the real gate close result after multiple
 acknowledgments. This is a process-level check only.
+
+#### Observed file identities
+
+[The native checks](../verification/storage/owner_identity.xlls) compare
+the borrowed parent descriptor, both directories, the held lock and both
+journal opens. The parent has no independent pathname. Check its
+directory type with `fstat`, then resolve `db` and `owner` underneath it.
+Use the checked `db` for `lock` and `log`. For each named object, require
+successful `fstat` and `fstatat` with `AT_SYMLINK_NOFOLLOW` while open.
+Require matching device and inode, expected masked type, three distinct
+directories and distinct lock and log files. Require a single link on
+both views of each regular file. Separate opens maintain independent
+journal offsets.
+
+Capture provisional identities before continuation. Compare the reader
+as soon as its pin is available, including on an already complete retry.
+Warm packets must match the initial successful observation. Repeat all
+comparisons after final barriers while every descriptor remains open.
+Retain the original identities only after all packet closes succeed.
+Any mismatch or metadata error consumes the session without a reply.
+A failed final comparison can leave the entire packet durable. The tip
+is deliberately replaced and still checked by its complete bytes.
+
+A changed identity can expose even a byte-identical replacement. These
+observations cannot detect inode reuse after the last close or guarantee
+that names stay fixed between checks. They cannot exclude a second
+writer through a replaced gate or repair the namespace.
+
+Run [the untimed identity controls](../verification/storage/owner_identity.py)
+at `--level 0` and `--level 3`. A disposable image interrupts each
+metadata call on fresh, lost-reply and warm packets. The driver also
+substitutes reader and writer metadata independently and holds original
+objects through controlled name changes, including missing lock and log
+names. It restores trusted fixtures
+before retrying the identical packet with a new owner.

@@ -1,0 +1,89 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable image only. Count descriptor and name lookups together so the
+; driver can interrupt either pass without changing session control flow.
+&include "owner_session_checks.xlls"
+&import <sys/stat.h> { %Stat, @fstat, @fstatat }
+&import <fcntl.h> { &AT_SYMLINK_NOFOLLOW }
+
+@metadata.at = private global i32 0
+@metadata.index = private global i32 0
+@metadata.action = private global i32 0
+@metadata.other = private global i32 -1
+@metadata.writer = private global i32 -1
+
+; Start a new independent observation for exactly one packet.
+define void @metadata_start(i32 %index, i32 %action, i32 %other) {
+	store i32 0, ptr @metadata.at
+	store i32 %index, ptr @metadata.index
+	store i32 %action, ptr @metadata.action
+	store i32 %other, ptr @metadata.other
+	store i32 -1, ptr @metadata.writer
+	&ret
+}
+
+; Assert the injected call was reached, including on unsuccessful packets.
+define i32 @metadata_calls() {
+	%n = load i32, ptr @metadata.at
+	&ret %n
+}
+
+; The zero index observes a clean run without injecting any error.
+define private i32 @metadata.next() {
+	%at = add i32 &(@metadata_calls()), 1
+	store i32 %at, ptr @metadata.at
+	%index = load i32, ptr @metadata.index
+	%mode = load i32, ptr @metadata.action
+	&ret select i1 &(icmp eq i32 %at, %index), i32 %mode, i32 0
+}
+
+; Change one valid result without interpreting uninitialized reserved fields.
+define private i32 @metadata.result(i32 %rc, ptr(%Stat) %info, i32 %action) {
+	; A real failure must never become a synthetic success.
+	&if icmp ne i32 %rc, 0 { &ret %rc }
+	; Vary just the device, preserving the inode.
+	&if icmp eq i32 %action, 2 {
+		%info[0]/dev = xor &typeof(%info[0]/dev) %info[0]/dev, 1
+	}
+	; Vary just the inode, preserving the device.
+	&if icmp eq i32 %action, 3 {
+		%info[0]/ino = xor i64 %info[0]/ino, 1
+	}
+	; Both the named and held regular file must reject aliases.
+	&if icmp eq i32 %action, 4 { %info[0]/nlink = 2 }
+	; An unexpected type cannot match even with identical identity fields.
+	&if icmp eq i32 %action, 5 { %info[0]/mode = 0 }
+	&ret 0
+}
+
+; Replace only one role's metadata source with an independently open file.
+define i32 @metadata_stat(i32 %fd, ptr(%Stat) %info) {
+	%action = @metadata.next()
+	; Return failure without filling in any fields.
+	&if icmp eq i32 %action, 1 { &ret -1 }
+	%at = @metadata_calls()
+	; Remember the writer at both the initial and final observation.
+	&if or i1 &(icmp eq i32 %at, 8), &(icmp eq i32 %at, 19) {
+		store i32 %fd, ptr @metadata.writer
+	}
+	; A second descriptor is required even when its identity must match.
+	&if or i1 &(icmp eq i32 %at, 10), &(icmp eq i32 %at, 21) {
+		%writer = load i32, ptr @metadata.writer
+		; Both roles must be open simultaneously during the observation.
+		&if icmp eq i32 %fd, %writer { &ret -1 }
+	}
+	%other = load i32, ptr @metadata.other
+	%actual = select i1 &(icmp eq i32 %action, 6), i32 %other, i32 %fd
+	&ret @metadata.result(&(@fstat(%actual, %info)), %info, %action)
+}
+
+; Every relative lookup must inspect the final name itself.
+define i32 @metadata_statat(i32 %dir, ptr(&const i8) %name, ptr(%Stat) %info, i32 %flags) {
+	%action = @metadata.next()
+	; Refuse accidental follow semantics even on an ordinary file.
+	&if icmp ne i32 %flags, &AT_SYMLINK_NOFOLLOW { &ret -1 }
+	; Leave the result uninitialized on injected failure.
+	&if icmp eq i32 %action, 1 { &ret -1 }
+	&ret @metadata.result(&(@fstatat(%dir, %name, %info, %flags)), %info, %action)
+}
