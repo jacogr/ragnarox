@@ -1,57 +1,65 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Frozen RXC1 files made before changing shard assignment.
+"""Frozen proof and shard data for independent native recovery checks.
 
-On 0218dca use verification/storage/custody.xlls through the first
-successful split at second 101. End check.column there with
-&ret @sqlite.close(~db). Run rx_custody on an empty path for each
-geometry and base64 encode zlib.compress(path.read_bytes(), 9).
-Both native optimization levels produced byte-identical databases.
+RXC1 comes from the two 0218dca archives retained in legacy.py at
+69e245f. RXC2 comes from the corresponding pristine rx_custody runs
+at 69e245f, before the native test migration. For each profile take
+the sole C value with its 32-byte identity and trailing digest intact,
+then encode zlib.compress(value, 9) as base64. Duties, catalog and time
+are encoded separately by native_custody.py.
 """
 
 import base64
 import zlib
 
 
-ARCHIVES = {
-    "tiny": (
-        "eNrt2n1IE2EcB/A75zJsmy3LCnp5xNIZS1uWEGY156jZdHaebW7zZcKisDTWTJMoZ1ipqb1ZmRgRWoYa"
-        "KYZZsKKB0FIT7Y8yCgkpDXpVULQyTaUMohf7o5fvh3s47u7h7ne/e3ju5bmIDcotZiPZlGTaZjATP2oq"
-        "RdPUGkIoiuKOljH0UHH8avl7uJRP8Sn+cGWXEmpoAgAAAAAAAIBv0NJOM4VC2jLfbIjfajSlmlIdZIxc"
-        "ysoJKw1SyokpVZRAgpSqIBLOKEKlTBRZL48S7xxZFaZiSVikUulN1Ap2nSqSJYxKrQgWkwiWUchY5+GX"
-        "ep4/xZ/K83cRCwaRbQAAAAAAGM+icQzLMAW75T9OT5tjFyffe3+lzOocYZhlW/nA/ZY6dq3Iqr16u+N7"
-        "243PF3zaHefHjkrT3AlH7lq/Oj628UZPdoPMbnBlXB9X7ReFNGQJ/KbEN2t5MzY3pnHDLEXLZBM9Ne23"
-        "Q8jm/Urgn099V4zI7/2ODh8952Jtm4rXratar6/MLU/hlBVKO90ZjcNoPTJQ/6wn98Ez3a6nhT27+2WP"
-        "7FTFzOVZixSTNJusHPXNFOKRJwhyV1mivFpJ08azte1HJUc8TuQXnOycIkidPC3mYFqRd0pSqUOO5EJJ"
-        "tVOnTupf3B7ORr801WqtdXHRdcszNc5/dzvmiDkCPWscXeqXsXurmq73OZXn5Pub+W2H6p0qeL4Z1ur6"
-        "Ja22rLRAC+Mo2OcZymhCJcM55o223PTX/SMpt58OGJ6lnzg1sr/Fkk9D5IT6PFZO/1x89IS3C2qity68"
-        "ZttTndGeHfJhS8bgScM5n7i5vnmFNnt+c3kgNX5MHwDgjzF2M8vUGPkt4Tqu9M4Bt7vb9Pfci7sGIk3n"
-        "PYTqrtKG5L5VxGegz+CZkt4dEN6buPTtldIiJTtXGKW3XT74vKPr1bw3Be8OI5sAAF/K1PCRBACA/7Fn"
-        "5eJKAQC+DAAAwEjP6owkAAD85p4Vz6wAAL/f2F9RJFFhTZDvXMB3ebJH3nusRXdpnbnlhZ5bc4Q74FW5"
-        "MljFf5h7vKK8aPaiFaLk+441ws7tmcJASnLmTc/0hF5b+yOkEgAAAAD+MR8Bl+hwJA=="
+COLUMNS = {
+    ("tiny", "RXC1"): (
+        "eNoT67/XUCVzSqf0yt+tK/ZxBSdKHLa5qXgoPN5dY1/UjpNPohhwgi4eBjIAK5xVGadh/Lf4iV4M88rt"
+        "t/x5Pkdv9I5Z27u6nHnFTMcXikERTFB1Cr+PPf/Se/N5dOWzmV9qfjnfPcWwRty0U8uTLSJtH3P4gXIF"
+        "5T4+J0X/xkj1ywrnwhZsfzDJcKLytP6p019w81VwCMV1VM3WLM9fytRtuHzJJvYX0Y5mcx8EhMS+K9oe"
+        "tW9nQuxO09YILoZRMApGwSgYBdQEsDK8NSKV91JANKvj6Xax87kxVxTnvvwdWrRMWTD85dIzpT/sFPR+"
+        "/0hUK2/4bB3wPc/o09als31CZAUjYw5v6Hj15OV7uY9T/0wYDc1RMApGwShABq0RvKOBMApGwSgYBaMl"
+        "6ygYBaNgFIyOCoyCUTAKRsEIbbuOzmiNglEwCkYBtUvW0TbrKBgFo2AUUBcwQmmFPM992a5lKrz8j+pc"
+        "v0++FL3Oo+TS2xjWLRNZf6uvtXHx573dO2XN6tmSWpYapTdYtgi+KGgVtGUwnPfxi0j298MP7gIAdJHa"
+        "4Q=="
     ),
-    "full": (
-        "eNoLDvTJLElVSMsvyk0sUTBmEGBgZGRwUFBgYGBgBWImBgRgBGIWND4hwMqgN3cGL0gx/xIGIBoFo2AU"
-        "jIJRMApGwSgYBaNgFIyCUTAKRgEOEMXILi4oyNgoX5KYlJNaVFFUweQc5OoY4qoQ4ujk46pQVKGRreDk"
-        "4++kEBDk6esYFKng7RqpUwYR8vMPUfAL9fHRVAj3DPHwDw1RCPIP93TRUQgOCfJ0DuECdeq5tzHwTODe"
-        "xq/D9380tEfBKBgFo2AUjIJRMApGwSgYbKAxgsWvqcglaUpT1zL5Cr6vD/qEtlaq/NzncCTzwjmdUx97"
-        "rk/bFXqnnJB86isVsHHMxNnKyPiPmVKXs58t4KrhLfKJ/nVFKDQmbG2FUffye2x6Dl9Ls5mP/tzv0JLL"
-        "4tcp40ypz5hUz+Uv5jt9ZY2uwVyltODC35t9F605GHSASTw/9JLZ7YhjDtacUBcprBK/0HckYqNanUsa"
-        "/z3PiPIjJ79cq7mVK3td5XvEb14uoAI3473+ryZZBd/Pfe9XZBGzYnfujm0cjbq5U3k2bvyt4q1wZPvq"
-        "0zfatk+4XOe79OPUkB9Xu3QKNux+zB0fIHBYwd+wQcFkb/mhdzwlqveb9KT9aot7DQLLhUz/7l8y/bZz"
-        "5MbYCS0KmyLPOnBYMhiJm07V/99et9vqYvyWeTcU3O1lWB2+81oGK+ib73z5uD0lQjSi0GzymxrT3h33"
-        "Jn07UjLV//3m958cf+YpbLj3odWTN1N7/n8Du/B7Hk1iZxfPuZa4oERd6Nu9q+V2HAo19+etEpT5omcU"
-        "cGjhrQNtieZ9cdu/PTy38abmzxrVx1+nKzDrKj+32bhrco6E8abXhutffXLykHt6ncfkVesW5Ve+Etpb"
-        "j2z5N78m4JnunLMVX4oW3tm+Y/rKe1MKM366tMuu2qUpynPqPiKeYRPHPEeOL5zGwijl39/y8DTPihqE"
-        "ChQOduXIBqLIwKaeFfR7Hh2dn35P0+n7xtnfGBu6InOvpvwruMeu+nLCj7g1zx+9nM3q96O7c4K14ATh"
-        "p1Yrrui4LpjjYRl0//SS0q9vt19aq8PMFxOSCjXtl3NI/cZzu3+wr+7uNyvhvdVzjH0Nj37Tvk3HDC4f"
-        "7qyybQxi4WtW8w2K8DUMBbogAuhoAaC2AxcY+cD6u7dWgObMD2ieBXunQaT+Cji/eCPmyhlJyy2MFMt/"
-        "Of9+TrrR+ZvnzXdwtCq5MHyyeDTpfG7RtLcSsxL7X21UAQDfD6Hl"
+    ("tiny", "RXC2"): (
+        "eNo7GfT2eJB1bHnBVq2keRyyLsfz6161mjw5F+RSrmkov/1hFANuwMhABmCCswyKpO4K/f5RHTTl+7uI"
+        "8yc4p6x1Fc9odfa/ufEoz1qu104wlQq75G9dC3mh/nK1mX3P5Zf9OQc0FubcWtN0Z4H7XG/9zbnSCi5P"
+        "p3x63vM/m+Ow61aF/MkB82R6b3OHhH3unLgn/bLKNYnpCTKr5apTytN5z5uWvguZton7q4/PTiGHhUFv"
+        "ZFc0OOa3RjCMglEwCkbBKKAqgJXhoyXsKBgFo2AUUBuMlqyjYBSMglEwWrKOglEwCkbBYAejowKjYBSM"
+        "glEw2nYdBaNgFIyC0ZJ1FIyCUTAKRiqALSdT4FE9ncX5vuGzpzVXxceSr4KNh9bcPRRa/v9KDecUl4Vx"
+        "kSkTfx+dI252fX/Pwrd17De9gt+0/y/4Lr8m1H67VO/855cAaYZ4ig=="
+    ),
+    ("full", "RXC1"): (
+        "eNpLmtLUtUy+gu/rgz6hrZUqP/c5HMm8cE7n1Mee69N2hd4pZ1I9l7+Y7/SVNboGc5XSggt/b/ZdtOZg"
+        "0AEm8fzQS2a3I445WHMyQIDCKvELfUciNqrVuaTx3/OMKD9y8su1mlu5stdVvkf85uUCKnAz3uv/apJV"
+        "8P3c935FFjErdufu2MbRqJs7lWfjxt8q3gpHtq8+faNt+4TLdb5LP04N+XG1S6dgw+7H3PEBAocV/A0b"
+        "FEz2lh96x1Oier9JT9qvtrjXILBcyPTv/iXTbztHboyd0KKwKfKsA4clg5G46VT9/+11u60uxm+Zd0PB"
+        "3V6G1eE7r2Wwgr75zpeP21MiRCMKzSa/qTHt3XFv0rcjJVP9329+/8nxZ57ChnsfWj15M7Xn/zewC7/n"
+        "0SR2dvGca4kLStSFvt27Wm7HoVBzf94qQZkvekYBhxbeOtCWaN4Xt/3bw3Mbb2r+rFF9/HW6ArOu8nOb"
+        "jbsm50gYb3ptuP7VJycPuafXeUxetW5RfuUrob31yJZ/82sCnunOOVvxpWjhne07pq+8N6Uw46dLu+yq"
+        "XZqiPKfuM8ABE5TmOXJ84TQWRin//paHp3lW1CBUoHCwK0c2EEWGERZ3+j2Pjs5Pv6fp9H3j7G+MDV2R"
+        "uVdT/hXcY1d9OeFH3Jrnj17OZvX70d05wVpwgvBTqxVXdFwXzPGwDLp/eknp17fbL60FAHqhAq8="
+    ),
+    ("full", "RXC2"): (
+        "eNprUpff+Wbp1+XPHjjPkSvq43df4subErlDZe85O5UavXV3mBgYfoTPltj1ZmGgbVfr83VvI7oXTwu9"
+        "c7djriDj9K9/cptyTnExQICCm4zt5ktcR0KjT719/HvikgO7PkoHny9fOv/zPItosd7jOgrPl1ldSf+t"
+        "sYD9/UEej09aHEnLu5t/h1qo/LWylT5jHt6mcK9urw9X2FXmuhOdU7Jcnn59HRnOoD9pnpLqFeOp3/ft"
+        "rlXw295v9dBT4+yaTXMN2LuOciX9mZ5alJrMf9/o9luGqZqrFUIyT5ctTZ/l8FhXRUn7pOCWGVuDru2O"
+        "eqM+9fp8ziNxRcYK3PNXa9qyL5XTe6ay89zfiznvHz+Tbq63V10c8uws60bjTQrJhloMn6NDM57aXql0"
+        "SeGf/c70n+b9hrA/CSp8me6B3/4oTOPKk35qpLny7JmUOo7bt7/zJwX0XTvYJOd82j3o0lexaAWRK6eU"
+        "Na685v+6T0Qzd4eHzNK6wFgfJ4/nHFWOATdWnd3qMO/Z/W1S+juZ73vUOIglN4U5726KdcyMS77f9U1M"
+        "a6PrMkIhTkg/DwMSYILSKIK4OSQqZ4RFfrnWFTvvdRuOmPhe6vu8eoJLD+teVdOMCYrdtYqHdqrMXlt8"
+        "7qvbz4RYsb+L9ZLz9h96dENEOW+ykE/Nv++7Dv5RM9EEAH8PAdA="
     ),
 }
 
 
-def restore(path, profile):
-    """Start each test with both outstanding fork obligations."""
-    path.write_bytes(zlib.decompress(base64.b64decode(ARCHIVES[profile], validate=True)))
+def column(full, legacy):
+    """Select the immutable packed column independently of the current assignment."""
+    encoded = COLUMNS["full" if full else "tiny", "RXC1" if legacy else "RXC2"]
+    return zlib.decompress(base64.b64decode(encoded, validate=True))

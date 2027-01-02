@@ -9,7 +9,7 @@ from pathlib import Path
 from fixture_runner import invoke, native, workspace
 import native_history
 import native_progress
-import legacy
+import native_custody
 import commit
 import native_transactions
 
@@ -97,31 +97,6 @@ def exercise(source, symbol):
         print(LEVEL, source, "passed")
 
 
-def custody():
-    """Give each geometry a separate database and the same verified column fixture."""
-    with workspace() as directory:
-        out = Path(directory)
-        image = native(out, "custody.xlls", LEVEL)
-        run = image.rx_custody
-        run.argtypes = [c.c_char_p, c.c_uint64, c.c_bool]
-        run.restype = c.c_bool
-        reopen = image.rx_legacy
-        reopen.argtypes = run.argtypes
-        reopen.restype = c.c_bool
-        # Include two exports and the proof page under both schedules.
-        for profile in ("tiny", "full"):
-            path = bytes(out / (profile + ".sqlite"))
-            # A failed restore or a successful expired lookup fails the test.
-            if not run(path, len(path) + 1, profile == "full"):
-                raise ValueError(f"{LEVEL} failed {profile} custody")
-            prior = out / (profile + "-legacy.sqlite")
-            legacy.restore(prior, profile)
-            # Reopen old duties alongside a newly verified rotated column.
-            if not reopen(bytes(prior), len(bytes(prior)) + 1, profile == "full"):
-                raise ValueError(f"{LEVEL} failed {profile} legacy custody")
-            print(LEVEL, profile, "custody and RXC1 restart passed")
-
-
 def main():
     """Exercise native contention, rollback, binary values and reopen."""
     native_transactions.exercise(LEVEL)
@@ -132,7 +107,7 @@ def main():
         commit.exercise(native(out, "commit.xlls", LEVEL), out)
     native_history.exercise(LEVEL)
     native_progress.exercise(LEVEL)
-    custody()
+    native_custody.exercise(LEVEL)
 
 
 # Other storage fixtures reuse the same pinned build.

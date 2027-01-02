@@ -102,7 +102,9 @@ def damage(path, store_id, txs, key, replacement):
             if k == key and index == last:
                 v = replacement
             changes.append((k, v, replace))
-        edits.append(changes)
+        # Native publication omits transactions emptied by the deletion.
+        if changes:
+            edits.append(changes)
     head, rows, log = journal(store_id, edits)
     _, expected, _ = journal(store_id, txs)
     # Check the final map independently of the scripted edits.

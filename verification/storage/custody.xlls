@@ -1,4 +1,4 @@
-; Copyright (c) 2026 ragnarox contributors
+; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 &import <lib:writer> { %Writer, @writer.from }
@@ -10,47 +10,33 @@
 &import <rx-assurance-tests:column> { @column.case }
 &import <rx-storage:column> { %ColumnSpace, @archive.pack, @archive.unpack }
 &import <rx-storage:backend> { %Store, @store.begin, @store.finish }
-&import <rx-storage:sqlite> { @sqlite.open, @sqlite.close }
+&include "resident.xlls"
 &import <rx-storage:time> { @time.write }
 &import <rx-storage:catalog> { %Catalog, @catalog.write, @catalog.seal }
 &import <rx-storage:custody> { %CustodySpace, %CustodyChange,
 	&CustodyAction::Read, &CustodyAction::Attach, &CustodyAction::Split, &CustodyAction::Audited, @storage.custody, @storage.custody.load }
 
-declare i32 @sqlite3_exec(ptr, ptr(&const i8), ptr, ptr, ptr)
+; The synchronous column callback borrows this stationary context only
+; during @column.case. The host refreshes the same probe on each reopen.
+%Case = &struct { owner: ptr(%Probe), cycle: ptr(i1 (i8)) }
 
-; Make a successful SQLite commit look uncertain to the caller.
-define private i1 @custody.uncertain(ptr %db, i1 %commit) {
-	&try %commit
-	~sql: %Bytes = &s"COMMIT\00"
-	%rc = call i32 @sqlite3_exec(ptr %db, ptr ~sql/data, ptr null, ptr null, ptr null)
-	&ret false
-}
-
-; Mutate only the disposable fixture, outside the load transaction.
-define private i1 @custody.sql(&const %Store ~db, %Bytes %sql) {
-	%rc = call i32 @sqlite3_exec(ptr ~db/ctx, ptr %sql/data, ptr null, ptr null, ptr null)
-	&ret icmp eq i32 %rc, 0
-}
-
-; Each broken pair must roll back its clock and leave the sentinel intact.
-define private i1 @custody.broken(&const %Store ~db, &const %CustodyTarget ~t, &ref %CustodySpace ~space, %Bytes %sql) {
-	&try @custody.sql(~db, %sql)
+; A damaged column or duty must roll back time and preserve the sentinel.
+define private i1 @custody.broken(&const %Store ~db, &const %CustodyTarget ~t, &ref %CustodySpace ~space) {
 	~clock: %CustodyClock
 	~clock/last = 2419400
 	~out: %Custody = zeroinitializer
 	~out/until = 42
 	&try(none) @storage.custody.load(~db, ~t, ~clock, ~space, ~out)
-	&try icmp eq i64 ~out/until, 42
-	&try @custody.sql(~db, &s"INSERT OR REPLACE INTO rx SELECT * FROM saved\00")
-	~clock/last = 2419303
-	%present = &try(success) @storage.custody.load(~db, ~t, ~clock, ~space, ~out)
-	&try %present
-	&ret icmp eq i64 ~out/until, 2419301
+	&ret icmp eq i64 ~out/until, 42
 }
 
 ; Exercise the archive with independent row and proof descriptors.
 define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %CustodyTarget ~reordered,
 		&const %CustodyTarget ~later, &const %CustodyTarget ~other) {
+	&try icmp eq i64 %path/len, &sizeof(%Case)
+	%ctx: ptr(&const %Case) = bitcast ptr %path/data to ptr
+	%owner = %ctx[0]/owner
+	%cycle = %ctx[0]/cycle
 	~t = ~col/target
 	%cfg = ~t/cfg
 	; Recover the complete column with disjoint row and path descriptors.
@@ -82,7 +68,7 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	%one = @slice.from<&const i8>(&addr(~fork[0]), 32)
 	%two = ~t/validators/data[~t/validator]/ed/bytes
 	%three = ~t/validators/data[0]/ed/bytes
-	~db = &try(success) @sqlite.open(%path)
+	~db = %owner[0]/store
 	~m: %Catalog = zeroinitializer
 	~m/genesis = %one
 	~m/count = 1
@@ -120,10 +106,11 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~clock/last = 74
 	&try(none) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
 	; A lost commit reply cannot report even a double miss.
-	~lost = ~db
-	~lost/end = @custody.uncertain
+	%owner[0]/lose = true
 	~clock/last = 76
-	&try(none) @storage.custody.load(~lost, ~t, ~clock, ~storage, ~out)
+	&try(none) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	&try %cycle(1)
+	~db = %owner[0]/store
 	&try icmp eq i64 ~out/until, 42
 	; An incomplete first delivery cannot create a duty or advance time.
 	~clock/last = 300
@@ -165,8 +152,8 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~change/origin = %two
 	%oneLeft = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try icmp eq i64 %oneLeft/open, 1
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	~change/action = &CustodyAction::Read
 	~clock/last = 100
 	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
@@ -175,8 +162,8 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	&try @custody.holds(~recovered, ~t, %three, ~clock)
 	&try !@custody.holds(~recovered, ~t, %two, ~clock)
 	&try(success) @custody.row(~recovered, 2, ~clock)
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	~clock/last = 2419301
 	; Expired exports still leave a readable audit obligation.
 	%expiredFound = &try(success) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
@@ -186,8 +173,8 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~expired = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try(none) @custody.row(~expired, 2, ~clock)
 	&try(success) @custody.audit(~expired)
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	~clock/last = 2419300
 	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	~clock/last = 2419301
@@ -196,8 +183,8 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~done = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
 	&try(none) @custody.audit(~done)
 	; Replaying a closed origin after reopen cannot renew an expired row.
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	~change/action = &CustodyAction::Attach
 	~clock/last = 2419302
 	~replayed = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~storage)
@@ -213,24 +200,38 @@ define private i1 @check.column(%Bytes %path, &const %Column ~col, &const %Custo
 	~short = ~storage
 	~short/data/len = 1
 	&try(none) @storage.custody.load(~db, ~t, ~clock, ~short, ~out)
-	~lost = ~db
-	~lost/end = @custody.uncertain
-	&try(none) @storage.custody.load(~lost, ~t, ~clock, ~storage, ~out)
+	; Force a physical clock publication before suppressing the reply.
+	~clock/last = 2419303
+	%owner[0]/lose = true
+	&try(none) @storage.custody.load(~db, ~t, ~clock, ~storage, ~out)
+	&try %cycle(1)
+	~db = %owner[0]/store
 	&try icmp eq i64 ~out/until, 42
-	; Preserve the original pair for each independent corruption exercise.
-	&try @custody.sql(~db, &s"CREATE TEMP TABLE saved AS SELECT * FROM rx WHERE substr(k,1,1) IN (x'43',x'44')\00")
-	&try @custody.broken(~db, ~t, ~storage, &s"DELETE FROM rx WHERE substr(k,1,1)=x'43'\00")
-	&try @custody.broken(~db, ~t, ~storage, &s"DELETE FROM rx WHERE substr(k,1,1)=x'44'\00")
-	&try @custody.broken(~db, ~t, ~storage, &s"UPDATE rx SET v=x'00' WHERE substr(k,1,1)=x'43'\00")
-	&try @custody.broken(~db, ~t, ~storage, &s"UPDATE rx SET v=x'00' WHERE substr(k,1,1)=x'44'\00")
-	&ret @sqlite.close(~db)
+	; The host supplies four independent journals with a missing or
+	; malformed column or duty. Return to the intact store after each.
+	~fault: i8 = 2
+	; An intact read after every fault distinguishes damage from setup failure.
+	&while icmp ult i8 ~fault, 6 {
+		&try %cycle(~fault)
+		&try @custody.broken(%owner[0]/store, ~t, ~storage)
+		&try %cycle(0)
+		%present = &try(success) @storage.custody.load(%owner[0]/store, ~t, ~clock, ~storage, ~out)
+		&try %present
+		&try icmp eq i64 ~out/until, 2419301
+		~fault = add i8 ~fault, 1
+	}
+	&ret true
 }
 
 ; Exercise one complete assigned column, including its proof-page row.
-define i1 @rx_custody(ptr(&const i8) %file, i64 %length, i1 %full) {
+define i1 @rx_custody(ptr(%Probe) %owner, ptr(i1 (i8)) %cycle, i1 %full) {
 	~field: %ErasureField
 	@erasure.init(~field)
-	%path = @slice.from<&const i8>(%file, %length)
+	~context: %Case
+	~context/owner = %owner
+	~context/cycle = %cycle
+	%bytes: ptr(&const i8) = bitcast ptr &addr(~context) to ptr
+	%path = @slice.from<&const i8>(%bytes, &sizeof(%Case))
 	; Run each validator geometry in its own newly created database.
 	&if %full { &ret @column.case(@config.full(), ~field, 1023, 2, %path, @check.column) }
 	&ret @column.case(@config.tiny(), ~field, 6, 2, %path, @check.column)
@@ -240,6 +241,10 @@ define i1 @rx_custody(ptr(&const i8) %file, i64 %length, i1 %full) {
 ; assignment, report, ordered keys and one of the old child origins.
 define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %CustodyTarget ~reordered,
 		&const %CustodyTarget ~later, &const %CustodyTarget ~other) {
+	&try icmp eq i64 %path/len, &sizeof(%Case)
+	%ctx: ptr(&const %Case) = bitcast ptr %path/data to ptr
+	%owner = %ctx[0]/owner
+	%cycle = %ctx[0]/cycle
 	~t = ~col/target
 	~old = @column.legacy(~t)
 	%left = ~t/validators/data[~t/validator]/ed/bytes
@@ -259,7 +264,7 @@ define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %Custo
 	~s/after = @slice.from(&addr(~after[0]), 256)
 	~clock: %CustodyClock
 	~clock/last = 102
-	~db = &try(success) @sqlite.open(%path)
+	~db = %owner[0]/store
 	~change: %CustodyChange = zeroinitializer
 	~change/action = &CustodyAction::Read
 	; No automatic fallback, even with live duties in the original database.
@@ -295,8 +300,8 @@ define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %Custo
 	&try(none) @storage.custody(~db, ~t, ~change, ~clock, ~copy)
 	~change/delivery = ~col
 	&try(success) @storage.custody(~db, ~t, ~change, ~clock, ~s)
-	&try @sqlite.close(~db)
-	~db = &try(success) @sqlite.open(%path)
+	&try %cycle(0)
+	~db = %owner[0]/store
 	; Completing the old left audit preserves both its sibling and the new hold.
 	~change/action = &CustodyAction::Audited
 	~remaining = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
@@ -316,9 +321,9 @@ define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %Custo
 	~change/origin = %right
 	~done = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
 	&try(none) @custody.audit(~done)
-	&try @sqlite.close(~db)
+	&try %cycle(0)
 	; Restart at the second deadline. Only the new audit remains.
-	~db = &try(success) @sqlite.open(%path)
+	~db = %owner[0]/store
 	~change/action = &CustodyAction::Read
 	~clock/last = 2419302
 	~closed = &try(success) @storage.custody(~db, ~old, ~change, ~clock, ~s)
@@ -326,14 +331,18 @@ define private i1 @check.legacy(%Bytes %path, &const %Column ~col, &const %Custo
 	~current = &try(success) @storage.custody(~db, ~t, ~change, ~clock, ~s)
 	&try(none) @custody.row(~current, 2, ~clock)
 	&try(success) @custody.audit(~current)
-	&ret @sqlite.close(~db)
+	&ret true
 }
 
 ; Reuse the same distribution and report bytes as the frozen RXC1 files.
-define i1 @rx_legacy(ptr(&const i8) %file, i64 %length, i1 %full) {
+define i1 @rx_legacy(ptr(%Probe) %owner, ptr(i1 (i8)) %cycle, i1 %full) {
 	~field: %ErasureField
 	@erasure.init(~field)
-	%path = @slice.from<&const i8>(%file, %length)
+	~context: %Case
+	~context/owner = %owner
+	~context/cycle = %cycle
+	%bytes: ptr(&const i8) = bitcast ptr &addr(~context) to ptr
+	%path = @slice.from<&const i8>(%bytes, &sizeof(%Case))
 	; Recover against the original population even if another profile is available.
 	&if %full { &ret @column.case(@config.full(), ~field, 1023, 2, %path, @check.legacy) }
 	&ret @column.case(@config.tiny(), ~field, 6, 2, %path, @check.legacy)
