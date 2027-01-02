@@ -8,6 +8,7 @@
 &import <rx-node:owned> { &HistoryBudget, &PathBudget, @history.reserve }
 &import <rx-node:driver> { %Driver, @driver.history, @driver.stop }
 &import <rx-node:voter> { @live.buffers }
+&import <rx-node:records> { @records.ensure, @records.stage, @records.commit }
 &import <rx-node:report> { %Payloads, @payloads.start, @payloads.ensure, @retained.open }
 &import <rx-node:localchain> { %Branch }
 &import <rx-stf:assurances> { %AssuranceOutcome, @assurances.resolve }
@@ -89,6 +90,68 @@ define private i1 @payload.capacity(&ref %Branch ~branch) {
 	&ret true
 }
 
+; Check exact byte placement with no dependence on the signed fixture lengths.
+define private i1 @records.boundaries(&ref %Branch ~branch) {
+	&try icmp eq ptr ~branch/records/spare, null
+	&try icmp eq ptr ~branch/records/tail, null
+	&try icmp eq i64 ~branch/records/committed, 0
+	&try icmp eq i64 ~branch/records/credit, 4200448
+	&try icmp ne ptr ~branch/records/encoding, ~branch/records/snapshot
+	&try icmp ne ptr ~branch/records/encoding, &addr(~branch/parent[0])
+	&try icmp ne ptr ~branch/records/snapshot, &addr(~branch/saved[0])
+	%source = ~branch/records/encoding
+	~raw = @slice.from<&const i8>(%source, 1)
+	&try(none) @records.stage(~branch/records, ~raw)
+	&try @records.ensure(~branch/records)
+	%initial = ~branch/records/spare
+	&try @records.ensure(~branch/records)
+	&try icmp eq ptr ~branch/records/spare, %initial
+	&try icmp eq i64 ~branch/records/credit, 4134816
+	~raw/len = 0
+	&try(none) @records.stage(~branch/records, ~raw)
+	~raw/len = 65537
+	&try(none) @records.stage(~branch/records, ~raw)
+	~raw/len = 1
+	%source[0] = 42
+	%first = &try(success) @records.stage(~branch/records, ~raw)
+	@records.commit(~branch/records, %first)
+	&try icmp eq ptr ~branch/records/spare, null
+	&try @records.ensure(~branch/records)
+	%spare = ~branch/records/spare
+	; A tentative rollover one byte past the remaining tail can be abandoned.
+	~raw/len = 65536
+	%source[0] = 77
+	%wide = &try(success) @records.stage(~branch/records, ~raw)
+	&try %wide/rollover
+	&try icmp eq ptr %wide/bytes/data, %spare
+	&try icmp eq i64 ~branch/records/committed, 1
+	~raw/len = 65535
+	%source[65534] = 81
+	%fit = &try(success) @records.stage(~branch/records, ~raw)
+	&try !%fit/rollover
+	@records.commit(~branch/records, %fit)
+	&try icmp eq ptr ~branch/records/spare, %spare
+	&try icmp eq i64 ~branch/records/used, 65536
+	; A maximum record consumes one new chunk. Fill all remaining chunks.
+	~raw/len = 65536
+	~i: i64 = 1
+	; Each rollover must consume exactly one prepaid allocation.
+	&while icmp ult i64 ~i, 64 {
+		&try @records.ensure(~branch/records)
+		%source[0] = trunc i64 ~i to i8
+		%next = &try(success) @records.stage(~branch/records, ~raw)
+		&try %next/rollover
+		@records.commit(~branch/records, %next)
+		~i = add i64 ~i, 1
+	}
+	&try !@records.ensure(~branch/records)
+	&try icmp eq i64 ~branch/records/credit, 0
+	&try icmp eq i64 ~branch/records/committed, 4194304
+	&try icmp eq i8 %first/bytes/data[0], 42
+	&try icmp eq i8 %fit/bytes/data[0], 77
+	&ret icmp eq i8 %fit/bytes/data[65534], 81
+}
+
 ; Each attempt owns even the blocks acquired before an interrupted allocation.
 define private i1 @attempt(i64 %budget, i64 %path, i1 %expected, &ref i64 ~charge) {
 	~arena: %Arena = zeroinitializer
@@ -110,7 +173,7 @@ define private i1 @attempt(i64 %budget, i64 %path, i1 %expected, &ref i64 ~charg
 	~charge = sub i64 %budget, ~left
 	&try icmp eq i64 ~scratch, 0
 	&try icmp eq i8 %net[0]/grid/marks[64], 0
-	&try icmp eq i8 %net[0]/branch/records[64][65535], 0
+	&try @records.boundaries(%net[0]/branch)
 	&try !%net[0]/branch/live/flags[64]
 	&try icmp ne ptr %net[0]/path/ranks/data, %net[0]/branch/choice/ranks/data
 	&try icmp ne ptr %net[0]/path/ranks/data, %net[0]/branch/live/ranks

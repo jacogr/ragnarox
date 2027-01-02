@@ -1,0 +1,85 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; The normal profile retains one inline RXB1 buffer per entry.
+&cfg(define != "node_history") {
+	%Records = &alias [65 x [65536 x i8]]
+}
+
+; Accepted records borrow immutable bytes from the driver arena. Only the
+; active tail and one unpublished spare are writable. No older tail is reused.
+&cfg(define = "node_history") {
+	&import <lib:memory/arena> { %Arena }
+	&import <lib:size> { @size.bytes }
+	&import <lib:slice> { %Bytes, @slice.from }
+	&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+	&import <rx-node:owned> { &ChildLimit, @history.charge, @history.reserve }
+
+	&const RecordLimit = 65536
+	%Records = &struct {
+		arena: ptr(%Arena), credit: i64, snapshot: ptr(i8), encoding: ptr(i8),
+		tail: ptr(i8), used: i64, spare: ptr(i8), committed: i64
+	}
+	%Tentative = &struct { bytes: %Bytes, rollover: i1, end: i64 }
+
+	; Prepay one worst-case chunk per child. Genesis has its own pinned bytes.
+	define i1 @records.start(&ref %Records ~pool, &ref %Arena ~arena, &ref i64 ~left) {
+		&try icmp eq ptr ~pool/arena, null
+		%unit = &try(success) @history.charge<i8>(&RecordLimit)
+		~maximum: i64
+		&try @size.bytes(&ChildLimit, %unit, ~maximum)
+		&try icmp ule i64 ~maximum, ~left
+		~left = sub i64 ~left, ~maximum
+		~pool/snapshot = &try(success) @history.reserve<i8>(~arena, ~left, &RecordLimit)
+		~pool/encoding = &try(success) @history.reserve<i8>(~arena, ~left, &RecordLimit)
+		~pool/credit = ~maximum
+		~pool/arena = &addr(~arena)
+		&ret true
+	}
+
+	; A sibling can consume a spare between attempts. Every eligible caller
+	; reacquires before signing or importing, never after filling the last slot.
+	define i1 @records.ensure(&ref %Records ~pool) {
+		&try icmp ne ptr ~pool/arena, null
+		; An abandoned proposal or a tail fit leaves this allocation intact.
+		&if icmp ne ptr ~pool/spare, null { &ret true }
+		~pool/spare = &try(success) @history.reserve<i8>(~pool/arena[0], ~pool/credit, &RecordLimit)
+		&ret true
+	}
+
+	; Stage exactly one record without advancing the tail. Only the synchronous
+	; owner may hold this result, until chain acceptance or terminal failure.
+	define ?%Tentative @records.stage(&const %Records ~pool, %Bytes %raw) {
+		; Never permit an empty record to alias the next one.
+		&if icmp eq i64 %raw/len, 0 { &ret(none) }
+		; A record cannot span chunks.
+		&if icmp ugt i64 %raw/len, &RecordLimit { &ret(none) }
+		; Check before subtracting even when a spare exists.
+		&if icmp ugt i64 ~pool/used, &RecordLimit { &ret(none) }
+		; Admission requires an actual worst-case buffer.
+		&if icmp eq ptr ~pool/spare, null { &ret(none) }
+		~out: %Tentative
+		%short = icmp ugt i64 %raw/len, &(sub i64 &RecordLimit, ~pool/used)
+		~out/rollover = or i1 %short, &(icmp eq ptr ~pool/tail, null)
+		%base = select i1 ~out/rollover, ptr ~pool/spare, ptr ~pool/tail
+		%offset = select i1 ~out/rollover, i64 0, i64 ~pool/used
+		%dst = getelementptr i8, ptr %base, i64 %offset
+		call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %raw/data, i64 %raw/len, i1 false)
+		~out/bytes = @slice.from<&const i8>(%dst, %raw/len)
+		~out/end = add i64 %offset, %raw/len
+		&ret ~out
+	}
+
+	; Commit immediately after chain.accept publishes the first borrowed views.
+	; Prepaid capacity bounds the cumulative byte count, including every fork.
+	define void @records.commit(&ref %Records ~pool, %Tentative %staged) {
+		; Abandon unused tail space only when this record has become permanent.
+		&if %staged/rollover {
+			~pool/tail = ~pool/spare
+			~pool/spare = null
+		}
+		~pool/used = %staged/end
+		~pool/committed = add i64 ~pool/committed, %staged/bytes/len
+		&ret
+	}
+}
