@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -536,7 +536,8 @@ Open a fresh description of the supplied directory and take its exclusive
 nonblocking lock before inspecting the namespace. Only explicit creation
 with the correct initial tip can populate an empty directory. Hold this
 outer lock across the internal creation and reacquisition of the permanent
-gate. Require only `db` and exactly its empty `lock`, `log` and `tip` files.
+gate. Require only `db` in the root. Its only members are `lock`, `log`
+and `tip`. Only `lock` must stay empty.
 Verify types and single links, match the held directory, gate and log to
 their names and check exact EOF, tip and absence of pending evidence.
 Recheck before physical publication and after the final barrier. This is
