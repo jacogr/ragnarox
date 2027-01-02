@@ -1,5 +1,5 @@
 <!--
-Copyright (c) 2026 ragnarox contributors
+Copyright (c) 2026, 2027 ragnarox contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
@@ -163,13 +163,14 @@ which borrow the row workspace. A historical read does not authorize
 signing or publication. Always check the live selection and pass recovered
 bytes through ordinary signed import before use.
 
-Run the SQLite fixture after building the optional object. It reopens
-the database at each step, including after a lost response, a malformed
-seal and a change of heads. It also checks both sibling maps and their
-signed bytes after reopening.
+The durable fixture opens a fresh native archive owner for each import,
+snapshot, reservation and completion. The controller checks the journal
+against the exact tip after close, including after a lost response, a
+malformed seal and a change of heads. It checks both sibling maps and
+their signed bytes after reopening.
 
 ```sh
-make storage-sqlite
+make setup
 XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance tiny
 XLLC="$PWD/build/xllc" python3 -B verification/author/durable.py build/conformance full
 ```
