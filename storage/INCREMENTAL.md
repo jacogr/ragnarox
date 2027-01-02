@@ -908,3 +908,70 @@ python3 -B verification/storage/resume.py --level 0 \
 python3 -B verification/storage/resume.py --level 3 \
   --tiny build/incremental-tiny --full build/incremental-full
 ```
+
+### Counting repeated reads during resume
+
+The default admission keeps the last verified path only within one
+locked traversal. A delta may continue it when the accepted parent
+hash matches the current target exactly. The decoder still checks
+depth, wire, prior root and resulting root. A checkpoint starts empty.
+A switch restores the selected parent from its own checkpoint.
+Any failure discards the local path and closes the pin and gate.
+The first append after admission must position its own path.
+
+Use `--exhaustive` on the resume driver to reconstruct every path from
+scratch. Both policies run the same refusal and interruption cases
+and exercise all thirteen synthetic prefix lengths. The separate
+[count driver](../verification/storage/resume_counts.py) constructs
+one stopped journal per signed history with the independent byte oracle.
+It reopens each journal under both policies and verifies every ordered
+map, range, wire and root again outside the counters.
+
+```sh
+export XLLC="$PWD/build/xllc"
+python3 -B verification/storage/resume.py --level 3 --exhaustive \
+  --tiny build/incremental-tiny --full build/incremental-full
+python3 -B verification/storage/resume_counts.py \
+  --tiny build/incremental-tiny --full build/incremental-full
+```
+
+The native counters cover successful `delta.get` calls and their RXD1
+value bytes during admission. Each policy first verifies the same
+complete RXT1 chain and indexes every mutation, then separately reads
+one tag per row and reconstructs every target at least once. These
+counts exclude initial sequential replay, tag reads and subsequent
+view checks. They describe logical work only. The driver predicts
+the same calls and bytes independently from the fixture path indices.
+
+On Darwin arm64 at -O3, actual calls and bytes matched the projections
+in every row. Eight Tiny families contributed 1,000 transitions and
+eight anchors. Comparing all repeated inputs left 999 distinct versions
+including genesis, with 123 checkpoints, 869 continuations and seven
+switches. Each Full history has five versions including its own anchor.
+
+| History | Policy | Reads | Value bytes | Projected reverse key comparisons |
+| --- | --- | ---: | ---: | ---: |
+| Tiny | Exhaustive | 4,473 | 937,803,339 | 2,280,479 |
+| Tiny | Reuse | 1,008 | 129,830,951 | 508,489 |
+| Full fallback | Exhaustive | 11 | 11,617,105 | 41 |
+| Full fallback | Reuse | 6 | 4,703,372 | 20 |
+| Full ticket | Exhaustive | 11 | 11,620,105 | 41 |
+| Full ticket | Reuse | 6 | 4,704,572 | 20 |
+
+The mandatory Tiny target pass reads 128,788,028 bytes. Ancestor reads
+fall from 3,474 (809,015,311 bytes) to nine (1,042,923 bytes). Each Full
+switch still needs the genesis checkpoint. Both policies use one path
+of 3,837,778 bytes for Tiny, 2,351,686 for fallback or 2,352,286 for ticket.
+The 8 MiB path ceiling, 4 MiB transaction ceiling, arena, edits, packed
+keys and 1,024-entry index bounds are unchanged. Only two 64-bit totals
+leave the traversal. No path survives admission.
+
+For an index of N entries a successful lookup at zero-based position j
+compares N − j keys. The Tiny target pass accounts for 499,500 such
+comparisons. Ancestors add 1,780,979 or 8,989. Separate work remains
+quadratic. Generic replay checks 498,501 older keys for duplicate
+inserts. The link check visits 498,501 earlier targets and compares
+both the candidate and the parent hash at each visit. Parent reconstruction
+separately visits 498,501 earlier rows in exhaustive mode and 3,902
+on switches with reuse. These are derived loop counts. No latency,
+physical I/O or deployment conclusion follows.

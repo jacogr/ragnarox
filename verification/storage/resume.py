@@ -18,13 +18,31 @@ from prefix_pair import directory
 from stream_writer import Stream, fresh, history, native, preflight, session
 
 
-def bind(lib):
+def bind(lib, reuse=True):
     """Use the same image for initial publication, recovery and continuation."""
     ptr, size = c.c_void_p, c.c_uint64
+    lib.reuse = reuse
     lib.rx_resume.argtypes = [ptr, c.c_int, ptr, ptr, ptr, size, ptr, ptr, size,
-                              ptr, ptr, size, ptr, size, ptr, size, ptr, size]
+                              ptr, ptr, size, ptr, size, ptr, size, ptr, size, c.c_bool, ptr]
     lib.rx_resume.restype = c.c_bool
     return native(lib)
+
+
+def projected(versions, count, reuse):
+    """Derive expected successful reads and reverse comparisons from fixture paths."""
+    reads = size = comparisons = 0
+    # Each current record is mandatory even when its ancestors remain pinned.
+    for i, version in enumerate(versions[:count]):
+        path = version.path
+        # The oracle uses path indices independent of the native hash comparison.
+        if reuse and len(path) > 1 and path[-2] == i - 1:
+            path = (i,)
+        # Bounded reads scan the complete verified index from newest to oldest.
+        for j in path:
+            reads += 1
+            size += versions[j].size
+            comparisons += count - j
+    return reads, size, comparisons
 
 
 class Resumed(Stream):
@@ -43,10 +61,18 @@ class Resumed(Stream):
         require(len(manifest) == count * 169 + 1 and len(header) == 214, "manifest dimensions")
         require(0 <= capacity <= len(self.scratch) and 0 <= length <= len(path.storage)
                 and 0 <= edits <= path.capacity, "scratch dimensions")
+        self.work = (c.c_uint64 * 2)()
         with directory(self.h.directory) as parent:
             self.opened = lib.rx_resume(self.handle, parent, self.h.identity, self.locations, self.targets,
                                         case.n, header, manifest, count, self.keys, self.scratch, capacity,
-                                        path.storage, length, path.cells, path.limit, path.edits, edits)
+                                        path.storage, length, path.cells, path.limit, path.edits, edits,
+                                        lib.reuse, self.work)
+        # Compare actual successful native reads to the independent path model.
+        if self.opened:
+            require(tuple(self.work) == projected(self.h.versions, count, lib.reuse)[:2], "replay work")
+        # No partial statistics may escape an unsuccessful traversal.
+        else:
+            require(not any(self.work), "partial work")
         # Reusing the arena or the mutation buffer must never damage an old index entry.
         for buffer in (manifest, header, self.scratch, path.storage, path.cells, path.edits):
             c.memset(buffer, 0x55, len(buffer))
@@ -119,10 +145,31 @@ def controls(lib):
             reject(lib, case, 1, rows=row, expected=header)
 
 
+def boundaries(lib):
+    """Check every synthetic prefix including both equal-root children and checkpoint sides."""
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        case = history(Path(tmp))
+        seed(lib, case, 1)
+        # Reopen at every generation so no previous writer can supply a path.
+        for count in range(1, case.n + 1):
+            stream = Resumed(lib, case, count)
+            require(stream.opened, ("prefix refused", count))
+            # Verify all existing states before committing the next single row.
+            try:
+                case.paths(lib, case.old, stream.reader(), reversed(range(count)))
+                # The last admission has a full index and no further candidate.
+                if count < case.n:
+                    stream.position(count)
+                    stream.put(count)
+            # All path and lock ownership ends at this boundary.
+            finally:
+                require(lib.rx_stream_close(stream.handle), "prefix release")
+
+
 def worker(args):
     """Rebuild all oracle data from fixtures in a process with no original handles."""
     library, folder, name = args.worker
-    lib = bind(c.CDLL(library))
+    lib = bind(c.CDLL(library), not args.exhaustive)
     case = history(Path(folder), name, args.captures)
     stream = Resumed(lib, case, args.count)
     require(stream.opened, "resume refused")
@@ -151,6 +198,9 @@ def extend(lib, case, count, name="fork", captures=None, stop=0):
     # Signed histories are derived from the same immutable capture set on each open.
     if captures:
         cmd.extend(["--captures", captures])
+    # Worker admission must use the same path policy as its parent.
+    if not lib.reuse:
+        cmd.append("--exhaustive")
     result = subprocess.run(cmd, close_fds=True, timeout=180)
     require(result.returncode == (77 if stop else 0), ("resume worker", count, stop, result.returncode))
 
@@ -191,6 +241,7 @@ def main():
     """Run only isolated offline correctness cases."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--level", choices=("0", "3"), default="3")
+    parser.add_argument("--exhaustive", action="store_true")
     parser.add_argument("--tiny", type=Path)
     parser.add_argument("--full", type=Path)
     parser.add_argument("--worker", nargs=3)
@@ -203,8 +254,9 @@ def main():
         worker(args)
         return
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
-        lib = bind(build(Path(tmp), "-O" + args.level, Path(__file__).with_suffix(".xlls")))
+        lib = bind(build(Path(tmp), "-O" + args.level, Path(__file__).with_suffix(".xlls")), not args.exhaustive)
         controls(lib)
+        boundaries(lib)
         interrupted(lib)
         exercise(lib, "fork", 3)
         # Include real signed checkpoint and branch transitions when available.
@@ -214,7 +266,7 @@ def main():
         if args.full:
             exercise(lib, "fallback", 3, args.full)
             exercise(lib, "ticket", 3, args.full)
-    print("verified resumed writer", "-O" + args.level)
+    print("verified resumed writer", "reuse" if lib.reuse else "exhaustive", "-O" + args.level)
 
 
 # Only the explicit offline driver starts workers.
