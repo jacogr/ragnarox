@@ -1,0 +1,101 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Verify the driver's transaction boundary without a listener or signer.
+&include "resident.xlls"
+&import <lib:slice> { %Slice, %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store, %StoreFetch, @store.begin, @store.write }
+&import <rx-node:profile> { &ProfileDecision::Match, &ProfileDecision::NeedsInitial, @profile.clock, @profile.ensure, @profile.inspect }
+
+; Compile the current adapter comparison only when explicitly selected.
+&cfg(define = "profile_sqlite") {
+	&import <rx-storage:sqlite> { @sqlite.open, @sqlite.reopen, @sqlite.close }
+
+	; Use the same probe handle for both backends.
+	define i1 @rx_binding_open(ptr(%Probe) %p, ptr(&const i8) %path, i64 %n, i1 %create) {
+		%name = @slice.from(%path, %n)
+		; Create the disposable seed only once.
+		&if %create {
+			%p[0]/store = &try(success) @sqlite.open(%name)
+		; Require the existing schema for all read and writer cases.
+		} &else {
+			%p[0]/store = &try(success) @sqlite.reopen(%name)
+		}
+		&ret true
+	}
+
+	; A leaked transaction or descriptor must not pass cleanup silently.
+	define i1 @rx_binding_close(ptr(%Probe) %p) {
+		&ret @sqlite.close(%p[0]/store)
+	}
+}
+
+%BindingTrace = &struct { base: %Store, counts: ptr(i64), fault: i8 }
+
+; Count reader and writer requests separately, including refused attempts.
+define private i1 @binding.begin(ptr %ctx, i1 %write) {
+	~p: ptr(%BindingTrace) = getelementptr %BindingTrace, ptr %ctx, i64 0
+	%i = zext i1 %write to i64
+	~p[0]/counts[%i] = add i64 ~p[0]/counts[%i], 1
+	&try icmp ne i8 ~p[0]/fault, 1
+	&ret @store.begin(~p[0]/base, %write)
+}
+
+; Inject a failed lookup independently of a successful miss.
+define private i1 @binding.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%BindingTrace) = getelementptr %BindingTrace, ptr %ctx, i64 0
+	~p[0]/counts[2] = add i64 ~p[0]/counts[2], 1
+	&try icmp ne i8 ~p[0]/fault, 2
+	%fn = ~p[0]/base/read
+	&ret %fn(~p[0]/base/ctx, %key, %dst, ~out)
+}
+
+; Refuse any replacement, even if the candidate digest happens to match.
+define private i1 @binding.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	~p: ptr(%BindingTrace) = getelementptr %BindingTrace, ptr %ctx, i64 0
+	~p[0]/counts[3] = add i64 ~p[0]/counts[3], 1
+	&try icmp ne i8 ~p[0]/fault, 3
+	&try !%replace
+	&try @str.equal(%key, &s"RXD1")
+	&ret @store.write(~p[0]/base, %key, %value, false)
+}
+
+; Lose the result only after the actual backend has finished.
+define private i1 @binding.end(ptr %ctx, i1 %commit) {
+	~p: ptr(%BindingTrace) = getelementptr %BindingTrace, ptr %ctx, i64 0
+	~p[0]/counts[4] = add i64 ~p[0]/counts[4], 1
+	%fn = ~p[0]/base/end
+	&try %fn(~p[0]/base/ctx, %commit)
+	&ret icmp ne i8 ~p[0]/fault, 4
+}
+
+; Match the validated suffix boundary in driver.start. No addresses are hashed.
+define i8 @rx_binding(ptr(%Probe) %p, ptr(&const i8) %layout, i64 %n, i64 %rev,
+		i1 %ensure, i8 %fault, ptr(i64) %counts) {
+	; The driver consumes the plain listener layout before this point.
+	&if %clock = @profile.clock(@slice.from(%layout, %n)) {
+		&ret @binding.run(%p[0]/store, %clock, %rev, %ensure, %fault, %counts)
+	}
+	&ret 0
+}
+
+; Interpose counters on the actual store and preserve its return values.
+define private i8 @binding.run(&const %Store ~base, %Bytes %clock, i64 %rev, i1 %ensure, i8 %fault, ptr(i64) %counts) {
+	~watch: %BindingTrace
+	~watch/base = ~base
+	~watch/counts = %counts
+	~watch/fault = %fault
+	~db: %Store = zeroinitializer
+	~db/ctx = bitcast ptr &addr(~watch) to ptr
+	~db/begin = @binding.begin
+	~db/read = @binding.read
+	~db/write = @binding.write
+	~db/end = @binding.end
+	; Report success only after the driver's checked transaction finish.
+	&if %ensure { &ret zext i1 &(@profile.ensure(~db, %rev, %clock)) to i8 }
+	%decision = @profile.inspect(~db, %rev, %clock)
+	; Expose the two successful decisions as distinct fixture codes.
+	&if icmp eq i8 %decision, &ProfileDecision::Match { &ret 1 }
+	&ret select i1 &(icmp eq i8 %decision, &ProfileDecision::NeedsInitial), i8 2, i8 0
+}

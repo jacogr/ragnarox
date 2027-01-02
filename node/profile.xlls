@@ -1,0 +1,67 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; The driver validates the complete clock suffix before calling this module.
+; Its digest excludes the replaceable transport addresses.
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-storage:backend> { %Store, @store.begin, @store.read, @store.write, @store.finish }
+
+%ProfileDecision = &enum i8 { Refused, Match, NeedsInitial }
+
+; Borrow the epoch and all following profile bytes, excluding the listener layout.
+define ?%Bytes @profile.clock(%Bytes %input) {
+	; The smallest bound profile contains just an eight-byte epoch.
+	&if icmp ult i64 %input/len, 2436 { &ret(none) }
+	&ret &try @slice.sub(%input, 2428, &(sub i64 %input/len, 2428))
+}
+
+; Classify a single snapshot. Only an actual miss at revision one permits
+; an initial insert. Keep the digest in caller-owned scratch.
+define private %ProfileDecision @profile.check(&const %Store ~db, i64 %revision, %Bytes %clock,
+		&ref [32 x i8] ~hash) {
+	; No valid initialized catalog has revision zero.
+	&if icmp eq i64 %revision, 0 { &ret &ProfileDecision::Refused }
+	@blake2b.256(%clock, ~hash)
+	~buf: [32 x i8]
+	; Distinguish a missing row from a failed or oversized read.
+	&if %prior = @store.read(~db, &s"RXD1", @slice.from(&addr(~buf[0]), 32)) {
+		; An interrupted startup may already have bound revision one.
+		&if %prior/found {
+			%expected = @slice.from<&const i8>(&addr(~hash[0]), 32)
+			; Never accept a prefix or replace a conflicting profile.
+			&if @str.equal(%expected, %prior/value) { &ret &ProfileDecision::Match }
+		; A later archive must already contain the binding.
+		} &else &if icmp eq i64 %revision, 1 {
+			&ret &ProfileDecision::NeedsInitial
+		}
+	}
+	&ret &ProfileDecision::Refused
+}
+
+; Report a plan only after checked read completion. Only Match is ready.
+define %ProfileDecision @profile.inspect(&const %Store ~db, i64 %revision, %Bytes %clock) {
+	; Inspection never requests a writer even for a missing genesis row.
+	&if !@store.begin(~db, false) { &ret &ProfileDecision::Refused }
+	~hash: [32 x i8]
+	%decision = @profile.check(~db, %revision, %clock, ~hash)
+	%ok = icmp ne i8 %decision, &ProfileDecision::Refused
+	; A failed finish invalidates both match and missing decisions.
+	&if !@store.finish(~db, %ok) { &ret &ProfileDecision::Refused }
+	&ret %decision
+}
+
+; Keep the driver's original transaction modes. Always recheck in this
+; transaction, never accept an earlier inspection as authority to write.
+define i1 @profile.ensure(&const %Store ~db, i64 %revision, %Bytes %clock) {
+	&try @store.begin(~db, &(icmp eq i64 %revision, 1))
+	~hash: [32 x i8]
+	%decision = @profile.check(~db, %revision, %clock, ~hash)
+	~ok: i1 = icmp eq i8 %decision, &ProfileDecision::Match
+	; Exactly one immutable insert can follow a verified initial miss.
+	&if icmp eq i8 %decision, &ProfileDecision::NeedsInitial {
+		~ok = @store.write(~db, &s"RXD1", &(@slice.from<&const i8>(&addr(~hash[0]), 32)), false)
+	}
+	&ret @store.finish(~db, ~ok)
+}
