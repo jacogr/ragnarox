@@ -707,3 +707,20 @@ The default fixture fills the maximum physical widths with synthetic
 bytes. It does not assert node validity. With the public fixture
 binaries already built, add `--public` to repeat the checks with the
 canonical public anchor.
+
+### Pinned full-history inspection
+
+`resident.inspect` requires the caller's independent full StoreID and
+exact tip on every open. Use zero staging and pin disjoint replay and
+row buffers until checked `resident.close`. Keep the single-use lease
+alive until all copies of the read interface have been discarded. The
+owner holds both native locks, verifies the complete journal from
+generation zero and checks the exact physical extent and namespace
+before and after synchronization. No writer or publisher is installed
+for inspection. A direct write poisons the active read transaction.
+
+The caller supplies trust and validates logical history before using
+any result. The ordinary Tiny path separately enforces unsigned purpose,
+configuration and exact initialization layout. Neither reader promotes
+to a writer. See the [full-history checks](../verification/node/native_history.md)
+for the scope of branch recovery.

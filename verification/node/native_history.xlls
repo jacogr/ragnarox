@@ -2,17 +2,17 @@
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
 ; Replay public wires in an isolated resident owner with no signing implementation.
-&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:reader> { @reader.from, @reader.le32, @reader.take, @reader.empty }
 &import <lib:str> { @str.equal }
 &import <lib:memory/arena> { %Arena, @arena.alloc, @arena.destroy }
 &import <llvm:memory> { @llvm.memset.p0.i64 }
 &import <rx-types:config> { @config.tiny }
 &import <rx-chain:history> { %Chain, %ChainEntry, @chain.start, @chain.find, @chain.target }
-&import <rx-storage:backend> { %Store }
+&import <rx-storage:backend> { %Store, %StoreFetch }
 &import <rx-storage:journal> { %JournalRow }
 &import <rx-storage:tip> { %StoreID, %Tip }
-&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.inspect, @resident.close }
 &import <rx-node:archive> { @node.initialize, @node.recover.at }
 &import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
 &import <rx-node:owned> { &HistoryBudget }
@@ -20,6 +20,45 @@
 
 ; Observe every external Thin request including those made during restore.
 declare i64 @rx_attempts()
+
+%Watch = &struct { base: %Store, begins: i64, writes: i64 }
+
+; Count even refused write transactions on the read-only path.
+define private i1 @watch.begin(ptr %ctx, i1 %write) {
+	~p: ptr(%Watch) = getelementptr %Watch, ptr %ctx, i64 0
+	~p[0]/begins = add i64 ~p[0]/begins, &(zext i1 %write to i64)
+	%fn = ~p[0]/base/begin
+	&ret %fn(~p[0]/base/ctx, %write)
+}
+
+; Forward reads to the actual inspection session.
+define private i1 @watch.read(ptr %ctx, %Bytes %key, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%Watch) = getelementptr %Watch, ptr %ctx, i64 0
+	%fn = ~p[0]/base/read
+	&ret %fn(~p[0]/base/ctx, %key, %dst, ~out)
+}
+
+; Preserve ordered lookup through the counter wrapper.
+define private i1 @watch.seek(ptr %ctx, %Bytes %lo, %Bytes %hi, %Slice(i8) %dst, &ref %StoreFetch ~out) {
+	~p: ptr(%Watch) = getelementptr %Watch, ptr %ctx, i64 0
+	%fn = ~p[0]/base/seek
+	&ret %fn(~p[0]/base/ctx, %lo, %hi, %dst, ~out)
+}
+
+; Direct mutation attempts count even if the caller ignores rejection.
+define private i1 @watch.write(ptr %ctx, %Bytes %key, %Bytes %value, i1 %replace) {
+	~p: ptr(%Watch) = getelementptr %Watch, ptr %ctx, i64 0
+	~p[0]/writes = add i64 ~p[0]/writes, 1
+	%fn = ~p[0]/base/write
+	&ret %fn(~p[0]/base/ctx, %key, %value, %replace)
+}
+
+; Preserve transaction termination and error semantics.
+define private i1 @watch.end(ptr %ctx, i1 %commit) {
+	~p: ptr(%Watch) = getelementptr %Watch, ptr %ctx, i64 0
+	%fn = ~p[0]/base/end
+	&ret %fn(~p[0]/base/ctx, %commit)
+}
 
 ; A full chain serves its history without admitting either a local or remote child.
 define private i1 @probe.full(&ref %Branch ~b, &ref %Chain ~chain, %Bytes %next) {
@@ -61,7 +100,7 @@ define private i1 @probe.best(&const %Branch ~b, &const %Chain ~chain, i64 %inde
 
 ; Check every retained wire against the source after replay and all later admissions.
 define private i1 @probe.history(&const %Store ~db, &const %Start ~start, %Bytes %frames,
-		i64 %before, i64 %after, i64 %limit, i1 %short, &ref %Arena ~arena) {
+		i64 %before, i64 %after, i64 %limit, i1 %short, i1 %inspect, &ref %Arena ~arena) {
 	&try @node.recover.at(~db, ~start, true, 480)
 	; The plain recovery path must never accept an advanced catalog.
 	&if icmp ugt i64 %before, 1 { &try !@node.recover.at(~db, ~start, false, 0) }
@@ -107,8 +146,11 @@ define private i1 @probe.history(&const %Store ~db, &const %Start ~start, %Bytes
 	&try icmp eq i64 ~chain/count, %after
 	&try @probe.best(%b[0], ~chain, 32, 42)
 	&try icmp eq i64 ~chain/finalized, 0
-	; Exercise capacity only on a fresh cold open with no new admissions.
-	&if icmp eq i64 %before, %after {
+	; Inspection never calls the local author or offers a remote child.
+	&if %inspect {
+		&try icmp eq i32 %b[0]/last, 60
+	; Preserve the original capacity controls on writable cold opens.
+	} &else &if icmp eq i64 %before, %after {
 		; The caller may supply a lower limit than the physical maximum.
 		&if icmp eq i64 %after, %limit {
 			&try @probe.full(%b[0], ~chain, ~wires[64])
@@ -130,7 +172,7 @@ define private i1 @probe.history(&const %Store ~db, &const %Start ~start, %Bytes
 ; One stationary owner per call. Check terminal close before exposing the new tip.
 define i1 @rx_native_history(i32 %fd, ptr(&const %StoreID) %id, ptr(&const %Tip) %expected,
 		ptr(&const i8) %config, i64 %length, ptr(&const i8) %data, i64 %n,
-		i64 %before, i64 %after, i64 %limit, i1 %short, ptr(%Tip) %out) {
+		i64 %before, i64 %after, i64 %limit, i1 %short, i1 %inspect, ptr(%Tip) %out) {
 	&try icmp eq i64 %length, 15197
 	&try icmp eq i64 %n, 22406
 	&try icmp ule i64 %limit, 65
@@ -141,32 +183,56 @@ define i1 @rx_native_history(i32 %fd, ptr(&const %StoreID) %id, ptr(&const %Tip)
 	~arena: %Arena = zeroinitializer
 	&defer @arena.destroy(~arena)
 	%log = @arena.alloc<i8>(~arena, 5000000)
-	%stage = @arena.alloc<i8>(~arena, 5000000)
 	%rows = @arena.alloc<%JournalRow>(~arena, 512)
 	&try icmp ne ptr %log, null
-	&try icmp ne ptr %stage, null
 	&try icmp ne ptr %rows, null
 	~space: %ResidentSpace
 	~space/log = @slice.from(%log, 5000000)
-	~space/staging = @slice.from(%stage, 5000000)
+	~space/staging = zeroinitializer
 	~space/rows = @slice.from(%rows, 512)
 	~owner: %Resident = zeroinitializer
 	~lease: %ResidentLease = zeroinitializer
 	~db: %Store
 	%create = icmp eq i64 %before, 1
-	&try @resident.open(~owner, ~lease, %fd, %create, %id[0], %expected[0], ~space, ~db)
+	~watch: %Watch = zeroinitializer
+	%prior = @rx_attempts()
+	; Only full stable replay and the one-short chain check may inspect.
+	&if %inspect {
+		&try icmp eq i64 %before, 65
+		&try icmp eq i64 %after, 65
+		&try @resident.inspect(~owner, ~lease, %fd, %id[0], %expected[0], ~space, ~watch/base)
+		~db/ctx = bitcast ptr &addr(~watch) to ptr
+		~db/begin = @watch.begin
+		~db/read = @watch.read
+		~db/seek = @watch.seek
+		~db/write = @watch.write
+		~db/end = @watch.end
+	; Writable controls retain their original backing.
+	} &else {
+		%stage = @arena.alloc<i8>(~arena, 5000000)
+		&try icmp ne ptr %stage, null
+		~space/staging = @slice.from(%stage, 5000000)
+		&try @resident.open(~owner, ~lease, %fd, %create, %id[0], %expected[0], ~space, ~db)
+	}
 	~ok: i1 = true
 	; Only a new root imports the trusted genesis and position.
 	&if %create { ~ok = @node.initialize(~db, ~start) }
 	; Finish the owner even after an unexpected validation failure.
 	&if ~ok {
-		~ok = @probe.history(~db, ~start, @slice.from<&const i8>(%data, %n), %before, %after, %limit, %short, ~arena)
+		~ok = @probe.history(~db, ~start, @slice.from<&const i8>(%data, %n), %before, %after, %limit, %short, %inspect, ~arena)
 	}
 	%busy = or i1 ~lease/session/active, ~lease/session/fenced
 	~candidate = ~lease/session/head
 	&try @resident.close(~owner)
 	&try ~ok
 	&try !%busy
+	; Compare against the earlier positive spy baseline, not a fresh process.
+	&if %inspect {
+		&try icmp eq i64 ~watch/begins, 0
+		&try icmp eq i64 ~watch/writes, 0
+		&try icmp eq i64 &(@rx_attempts()), %prior
+		&try icmp eq ptr ~lease/session/publisher/commit, null
+	}
 	%out[0] = ~candidate
 	&ret true
 }

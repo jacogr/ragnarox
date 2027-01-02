@@ -93,7 +93,8 @@ def bind(lib):
     ptr, size, flag = c.c_void_p, c.c_uint64, c.c_bool
     lib.rx_resident_sizes.argtypes = [ptr]
     lib.rx_resident_sizes.restype = None
-    signatures = dict(fault=[ptr, flag], free=[ptr, ptr],
+    signatures = dict(inspect=[ptr, ptr, c.c_int, ptr, ptr, ptr, size, ptr, size, ptr, size],
+                      fault=[ptr, flag], free=[ptr, ptr],
                       open=[ptr, ptr, c.c_int, flag, ptr, ptr, ptr, size, ptr, size, ptr, size, flag],
                       begin=[ptr, flag], put=[ptr, ptr, size, ptr, size, flag], get=[ptr, ptr, size, ptr, size, ptr],
                       finish=[ptr, flag], state=[ptr, ptr, size, size, flag], stale=[ptr], close=[ptr, flag])
@@ -143,7 +144,7 @@ class Owner:
         self.leases = []
 
     def open(self, head=ZERO, *, create=False, limits=(4096, 8, 1024), identity=IDENTITY,
-             fault=False, reject=False, reuse=False):
+             fault=False, reject=False, reuse=False, inspect=False):
         """Close the borrowed parent immediately to check descriptor independence."""
         ok = self.try_open(head, create=create, limits=limits, identity=identity, fault=fault, reuse=reuse)
         require(ok != reject, ("open", create, limits, reject))
@@ -157,7 +158,14 @@ class Owner:
         fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         # Admission borrows the parent only for the call.
         try:
-            ok = self.lib.open(self.p, lease, fd, create, identity, head, log, n, rows, count, stage, m, fault)
+            args = identity, head, log, n, rows, count, stage, m
+            # Inspection cannot create members or install a publisher.
+            if inspect:
+                require(not create and not fault, "inspection options")
+                ok = self.lib.inspect(self.p, lease, fd, *args)
+            # The original writable probe owns publication fault controls.
+            else:
+                ok = self.lib.open(self.p, lease, fd, create, *args, fault)
         # The owner must use its own open file description.
         finally:
             os.close(fd)
@@ -412,6 +420,48 @@ def evidence(lib, root, head):
     final.close()
 
 
+def inspection(lib, root):
+    """Use independent pins to distinguish coherent equal-sized forks."""
+    owner = Owner(lib, root)
+    payload = encode(SMALL)
+    length = 213 + len(payload)
+    head = tip(1, length, ZERO[-32:], payload)
+    limits = length, len(SMALL), 0
+    owner.open(create=True)
+    owner.put(SMALL)
+    owner.close()
+    with unchanged(root):
+        # Pin the complete ID, exact tip and sufficient physical scratch.
+        for pin, identity, space in ((ZERO, IDENTITY, limits), (head, bytes(97), limits),
+                                     (head, IDENTITY, (length - 1, 2, 0)),
+                                     (head, IDENTITY, (length, 1, 0)),
+                                     (head, IDENTITY, (length, 2, 1))):
+            owner.open(pin, identity=identity, limits=space, inspect=True, reject=True)
+        owner.open(head, limits=limits, inspect=True)
+        require(not lib.begin(owner.p, True) and lib.begin(owner.p, False), "read only")
+        require(not lib.put(owner.p, b"a", 1, b"x", 1, True), "direct write")
+        require(not lib.finish(owner.p, True), "poison")
+        owner.verify({k: v for k, v, _ in SMALL})
+        owner.close()
+        owner.open(head, limits=limits, inspect=True, reuse=True, reject=True)
+        owner.open(head, limits=limits, inspect=True)
+        require(lib.begin(owner.p, False) and lib.stale(owner.p), "stale inspection")
+        require(lib.finish(owner.p, True), "active read")
+        owner.close(fault=True)
+    other = encode([(b"a", b"other", False), SMALL[1]])
+    fork = tip(1, length, ZERO[-32:], other)
+    require(fork != head and len(other) == len(payload), "same-length fork")
+    (root / "db/log").write_bytes(fork + other)
+    (root / "db/tip").write_bytes(fork)
+    with unchanged(root):
+        fresh = Owner(lib, root)
+        fresh.open(head, limits=limits, inspect=True, reject=True)
+        fresh.open(fork, limits=limits, inspect=True)
+        fresh.verify({b"a": b"other"})
+        fresh.close()
+    print("verified pinned read-only inspection and same-length fork refusal")
+
+
 def main():
     """Run one native-only optimized fixture panel or the independent lock probe."""
     # The child has a separate owner and open file description.
@@ -430,6 +480,9 @@ def main():
         fixed = folder / "fixed"
         fixed.mkdir()
         replacements(lib, fixed)
+        pinned = folder / "pinned"
+        pinned.mkdir()
+        inspection(lib, pinned)
 
 
 # Never open stores on import.

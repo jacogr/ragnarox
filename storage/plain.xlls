@@ -11,16 +11,12 @@
 &import <rx-trie:node> { %Identity }
 &import <rx-types:config> { @config.tiny }
 &import <rx-storage:backend> { %Store }
-&import <rx-storage:files> { @files.inspect }
-&import <rx-storage:fileio> { @file.read, @file.sync }
-&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes, @tip.generation, @tip.end }
-&import <rx-storage:journal> { %Journal, @journal.open }
-&import <rx-storage:session> { %JournalSession, @journal.session.adapter }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.generation, @tip.end }
+&import <rx-storage:journal> { %Journal }
+&import <rx-storage:session> { %JournalSession }
 &import <rx-storage:purpose> { @purpose.matches }
 &import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace,
-	@resident.directory, @resident.current, @resident.exact, @resident.release, @resident.close }
-&import <sys/file.h> { @flock, &LOCK_EX, &LOCK_NB }
-&import <unistd.h> { @lseek }
+	@resident.start, @resident.lockedTip, @resident.replay, @resident.view, @resident.release, @resident.close }
 
 %PlainBounds = &struct { staging: i64, replay: i64, rows: i64 }
 
@@ -81,25 +77,13 @@ define private i1 @plain.layout(&const %Journal ~index, %Bytes %log, %Bytes %gen
 	&ret icmp eq i64 ~at, %log/len
 }
 
-; Keep the session's active and fence checks. Its normal write callback
-; poisons a read transaction if a caller attempts a direct write.
-define private i1 @plain.begin(ptr %ctx, i1 %write) {
-	&try !%write
-	~s: ptr(%JournalSession) = getelementptr %JournalSession, ptr %ctx, i64 0
-	%adapter = @journal.session.adapter(~s[0])
-	%begin = %adapter/begin
-	&ret %begin(%ctx, false)
-}
-
 ; Accept a local instance only under both locks. Reconstruct the chain
 ; from generation zero before exposing even a read transaction.
 define private i1 @plain.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
 		%Bytes %genesis, %Bytes %binding, %Bytes %record, %Bytes %header,
 		%ResidentSpace %space, i64 %length, &ref %Store ~out) {
-	&try icmp eq i32 &(@flock(~o/root, &(or i32 &LOCK_EX, &LOCK_NB))), 0
-	&try @files.inspect(~o/root, &s"db\00", ~o/files)
 	~tip: %Tip
-	&try @resident.current(~o, ~tip)
+	&try @resident.lockedTip(~o, ~tip)
 	&try icmp eq i64 &(@tip.end(~tip)), %length
 	&try icmp eq i64 &(@tip.generation(~tip)), 2
 	%raw = @slice.from<&const i8>(&addr(~tip[4]), 97)
@@ -108,24 +92,11 @@ define private i1 @plain.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
 	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/instance[0]), ptr &addr(~tip[4]), i64 32, i1 false)
 	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/genesis[0]), ptr %genesis/data, i64 32, i1 false)
 	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~id/profile[0]), ptr &addr(~tip[68]), i64 32, i1 false)
-	~floor: %Tip
-	&try @tip.initial(~id, ~floor)
-	&try icmp eq i64 &(@lseek(~o/files/log, 0, 0)), 0
-	&try @file.read(~o/files/log, &(@slice.from<i8>(%space/log/data, %length)))
+	~s: %JournalSession
+	&try @resident.replay(~o, ~id, ~tip, %space, ~s)
 	%log = @slice.from<&const i8>(%space/log/data, %length)
-	~s: %JournalSession = zeroinitializer
-	&try @journal.open(~id, ~floor, &(@tip.bytes(~tip)), %log, %space/rows, ~s/index, ~s/head)
 	&try @plain.layout(~s/index, %log, %genesis, %binding, %record, %header)
-	&try @file.sync(~o/files/log)
-	&try @file.sync(~o/files/dir)
-	&try @resident.exact(~o, ~tip)
-	~s/id = ~id
-	~lease/session = ~s
-	~o/lease = &addr(~lease)
-	~o/phase = 2
-	~out = @journal.session.adapter(~lease/session)
-	~out/begin = @plain.begin
-	&ret true
+	&ret @resident.view(~o, ~lease, ~s, ~out)
 }
 
 ; Borrow the directory and validated configuration only during open.
@@ -134,8 +105,6 @@ define private i1 @plain.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
 define i1 @plain.open(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent,
 		%Bytes %genesis, %Bytes %binding, %Bytes %record, %Bytes %header,
 		%ResidentSpace %space, &ref %Store ~out) {
-	&try icmp eq i8 ~o/phase, 0
-	&try !~lease/used
 	&try icmp eq i64 %genesis/len, 32
 	&try icmp eq i64 %binding/len, 32
 	~bounds: %PlainBounds
@@ -146,11 +115,7 @@ define i1 @plain.open(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent
 	~hash: %Identity
 	@blake2b.256(%header, ~hash)
 	&try @str.equal(%genesis, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
-	~lease/used = true
-	~o/root = @resident.directory(%parent)
-	&try icmp sge i32 ~o/root, 0
-	~o/self = &addr(~o/phase)
-	~o/phase = 1
+	&try @resident.start(~o, ~lease, %parent)
 	; Consume acquired descriptors without publishing a partial adapter.
 	&if !@plain.admit(~o, ~lease, %genesis, %binding, %record, %header, %space, ~bounds/replay, ~out) {
 		@resident.release(~o)

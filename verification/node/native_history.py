@@ -76,7 +76,7 @@ def library(out):
     shutil.copyfile(ROOT / "vendor/ark-vrf/data/srs/bls12-381-srs-2-11-uncompressed-zcash.bin", srs)
     bander.initialize(lib, out, 6)
     ptr, n = c.c_void_p, c.c_uint64
-    lib.rx_native_history.argtypes = [c.c_int, ptr, ptr, ptr, n, ptr, n, n, n, n, c.c_bool, ptr]
+    lib.rx_native_history.argtypes = [c.c_int, ptr, ptr, ptr, n, ptr, n, n, n, n, c.c_bool, c.c_bool, ptr]
     lib.rx_native_history.restype = c.c_bool
     lib.rx_attempts.restype = n
     return lib
@@ -108,7 +108,7 @@ def exercise(lib, root, config, frames, blocks):
     head = zero + digest(zero)
     attempts = 0
 
-    def step(before, after, limit=65, *, short=False, positive=False):
+    def step(before, after, limit=65, *, short=False, positive=False, inspect=False):
         """Check exact handoff and absence of even shadowed writes on refusal."""
         nonlocal attempts, head
         log = root / "db/log"
@@ -117,7 +117,7 @@ def exercise(lib, root, config, frames, blocks):
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             ok = lib.rx_native_history(fd, identity, head, config, len(config), frames, len(frames),
-                                       before, after, limit, short, result)
+                                       before, after, limit, short, inspect, result)
         finally:
             os.close(fd)
         attempts += int(positive)
@@ -137,6 +137,9 @@ def exercise(lib, root, config, frames, blocks):
     step(65, 65, 64)
     step(65, 65)
     step(65, 65)
+    step(65, 65, 64, inspect=True)
+    step(65, 65, inspect=True)
+    step(65, 65, inspect=True)
 
 
 def main():

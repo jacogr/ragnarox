@@ -3,13 +3,14 @@
 
 ; Isolated full-mode fixtures only. A single serialized caller supplies a
 ; dedicated private directory with stable names and an independent exact tip.
-&import <lib:slice> { %Bytes, %Slice }
+&import <lib:slice> { %Bytes, %Slice, @slice.from }
 &import <lib:str> { @str.equal }
 &import <rx-storage:backend> { %Store }
 &import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes, @tip.end }
-&import <rx-storage:journal> { %JournalRow }
-&import <rx-storage:session> { %JournalSession, %Publisher }
-&import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close, @files.tip }
+&import <rx-storage:journal> { %JournalRow, @journal.open }
+&import <rx-storage:session> { %JournalSession, %Publisher, @journal.session.adapter }
+&import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close, @files.tip, @files.inspect }
+&import <rx-storage:fileio> { @file.read, @file.sync }
 &import <rx-storage:publication> { @publication.open }
 &import <dirent.h> { %DIR, @fdopendir, @readdir, @closedir, &DirentNameOffset }
 &import <errno.h> { @errno_location, &ENOENT }
@@ -30,7 +31,7 @@
 }
 
 ; Use a fresh file description for both locking and directory enumeration.
-define i32 @resident.directory(i32 %parent) {
+define private i32 @resident.directory(i32 %parent) {
 	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
 	&ret call i32 (i32, ptr, i32, ...) @openat(i32 %parent, ptr &z".", i32 %flags)
 }
@@ -105,7 +106,7 @@ define private i1 @resident.member(i32 %dir, ptr(&const i8) %name, i32 %fd, i32 
 }
 
 ; Inspect member types and the locked namespace before reading the tip.
-define i1 @resident.current(&const %Resident ~o, &ref %Tip ~out) {
+define private i1 @resident.current(&const %Resident ~o, &ref %Tip ~out) {
 	%db = ~o/files/dir
 	&try @resident.member(~o/root, &z"db", %db, &S_IFDIR)
 	&try @resident.member(%db, &z"lock", ~o/files/lock, &S_IFREG)
@@ -128,7 +129,7 @@ define i1 @resident.current(&const %Resident ~o, &ref %Tip ~out) {
 }
 
 ; Match the entire checked header against the caller's expected version.
-define i1 @resident.exact(&const %Resident ~o, &const %Tip ~expected) {
+define private i1 @resident.exact(&const %Resident ~o, &const %Tip ~expected) {
 	~tip: %Tip
 	&try @resident.current(~o, ~tip)
 	&ret @str.equal(&(@tip.bytes(~tip)), &(@tip.bytes(~expected)))
@@ -194,7 +195,6 @@ define private i1 @resident.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
 	&try @publication.open(~o/files, ~id, ~expected, %space/log, %space/rows, %space/staging, ~lease/session, ~candidate)
 	&try @str.equal(&(@tip.bytes(~lease/session/head)), &(@tip.bytes(~expected)))
 	~o/limit = %space/log/len
-	~o/lease = &addr(~lease)
 	~o/inner = ~lease/session/publisher
 	~lease/session/publisher/ctx = bitcast ptr &addr(~o) to ptr
 	~lease/session/publisher/commit = @resident.commit
@@ -203,17 +203,24 @@ define private i1 @resident.admit(&ref %Resident ~o, &ref %ResidentLease ~lease,
 	&ret true
 }
 
-; Start with a zeroed owner and fresh zeroed lease. Borrow parent for this
-; call only. Keep all disjoint buffers pinned through checked close.
-define i1 @resident.open(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent, i1 %create,
-		&const %StoreID ~id, &const %Tip ~expected, %ResidentSpace %space, &ref %Store ~store) {
+; Consume a fresh lease and own a new directory description through close.
+define i1 @resident.start(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent) {
 	&try icmp eq i8 ~o/phase, 0
 	&try !~lease/used
 	~lease/used = true
 	~o/root = @resident.directory(%parent)
 	&try icmp sge i32 ~o/root, 0
 	~o/self = &addr(~o/phase)
+	~o/lease = &addr(~lease)
 	~o/phase = 1
+	&ret true
+}
+
+; Start with a zeroed owner and fresh zeroed lease. Borrow parent for this
+; call only. Keep all disjoint buffers pinned through checked close.
+define i1 @resident.open(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent, i1 %create,
+		&const %StoreID ~id, &const %Tip ~expected, %ResidentSpace %space, &ref %Store ~store) {
+	&try @resident.start(~o, ~lease, %parent)
 	; Discard failed candidates without returning any Store.
 	&if !@resident.admit(~o, ~lease, %create, ~id, ~expected, %space, ~store) {
 		@resident.release(~o)
@@ -232,4 +239,93 @@ define i1 @resident.close(&ref %Resident ~o) {
 	%lease[0]/session/fenced = true
 	~o/phase = 1
 	&ret @resident.release(~o)
+}
+
+; Keep the session's active and fence checks. Its normal write callback
+; poisons a read transaction if a caller attempts a direct write.
+define private i1 @resident.read.begin(ptr %ctx, i1 %write) {
+	&try !%write
+	~s: ptr(%JournalSession) = getelementptr %JournalSession, ptr %ctx, i64 0
+	%adapter = @journal.session.adapter(~s[0])
+	%begin = %adapter/begin
+	&ret %begin(%ctx, false)
+}
+
+; Acquire the dedicated root and stable gate before sampling any local tip.
+define i1 @resident.lockedTip(&ref %Resident ~o, &ref %Tip ~tip) {
+	&try icmp eq i8 ~o/phase, 1
+	&try !~o/files/live
+	&try icmp eq i32 &(@flock(~o/root, &(or i32 &LOCK_EX, &LOCK_NB))), 0
+	&try @files.inspect(~o/root, &s"db\00", ~o/files)
+	&ret @resident.current(~o, ~tip)
+}
+
+; Decode only the exact committed prefix into disjoint pinned space.
+; No adapter exists while the caller checks any additional layout rules.
+define i1 @resident.replay(&ref %Resident ~o, &const %StoreID ~id, &const %Tip ~tip,
+		%ResidentSpace %space, &ref %JournalSession ~s) {
+	&try icmp eq i8 ~o/phase, 1
+	&try ~o/files/live
+	&try !~id/light
+	&try icmp eq i64 %space/staging/len, 0
+	%length = @tip.end(~tip)
+	&try icmp ule i64 %length, %space/log/len
+	~floor: %Tip
+	&try @tip.initial(~id, ~floor)
+	&try icmp eq i64 &(@lseek(~o/files/log, 0, 0)), 0
+	&try @file.read(~o/files/log, &(@slice.from<i8>(%space/log/data, %length)))
+	%log = @slice.from<&const i8>(%space/log/data, %length)
+	~s = zeroinitializer
+	&try @journal.open(~id, ~floor, &(@tip.bytes(~tip)), %log, %space/rows, ~s/index, ~s/head)
+	~s/id = ~id
+	&ret true
+}
+
+; Finish both read-only admission paths after their own checks succeed.
+define i1 @resident.view(&ref %Resident ~o, &ref %ResidentLease ~lease,
+		&const %JournalSession ~s, &ref %Store ~out) {
+	&try icmp eq i8 ~o/phase, 1
+	&try icmp eq ptr ~o/self, &addr(~o/phase)
+	&try ~o/files/live
+	&try ~lease/used
+	&try icmp eq ptr ~o/lease, &addr(~lease)
+	&try !~s/active
+	&try !~s/fenced
+	&try icmp eq i64 ~s/staging/bytes/len, 0
+	&try icmp eq ptr ~s/publisher/commit, null
+	&try @file.sync(~o/files/log)
+	&try @file.sync(~o/files/dir)
+	&try @resident.exact(~o, ~s/head)
+	~lease/session = ~s
+	~o/phase = 2
+	~out = @journal.session.adapter(~lease/session)
+	~out/begin = @resident.read.begin
+	&ret true
+}
+
+; Compare the controller's complete tip before reconstructing from its ID.
+define private i1 @resident.pinned(&ref %Resident ~o, &ref %ResidentLease ~lease,
+		&const %StoreID ~id, &const %Tip ~expected, %ResidentSpace %space, &ref %Store ~out) {
+	~tip: %Tip
+	&try @resident.lockedTip(~o, ~tip)
+	&try @str.equal(&(@tip.bytes(~tip)), &(@tip.bytes(~expected)))
+	~s: %JournalSession
+	&try @resident.replay(~o, ~id, ~expected, %space, ~s)
+	&ret @resident.view(~o, ~lease, ~s, ~out)
+}
+
+; Inspect an existing full store under independent pins with no writer.
+; Follow the same lifetime and checked close rules as resident.open.
+define i1 @resident.inspect(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent,
+		&const %StoreID ~id, &const %Tip ~expected, %ResidentSpace %space, &ref %Store ~out) {
+	&try !~id/light
+	&try icmp eq i64 %space/staging/len, 0
+	&try icmp ule i64 &(@tip.end(~expected)), %space/log/len
+	&try @resident.start(~o, ~lease, %parent)
+	; Refuse all ambiguous evidence without exposing a partial Store.
+	&if !@resident.pinned(~o, ~lease, ~id, ~expected, %space, ~out) {
+		@resident.release(~o)
+		&ret false
+	}
+	&ret true
 }
