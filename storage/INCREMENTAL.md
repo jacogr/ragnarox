@@ -1566,3 +1566,29 @@ substitutes reader and writer metadata independently and holds original
 objects through controlled name changes, including missing lock and log
 names. It restores trusted fixtures
 before retrying the identical packet with a new owner.
+
+#### Session interruptions
+
+Run [the offline fault driver](../verification/storage/owner_session_faults.py)
+with `--level 0` and `--level 3`. Only a disposable expanded image
+redirects publication operations. A separate clean session image checks
+recovery. The synthetic fork starts with a three-row base and five
+committed rows. Acknowledging the sixth row precedes a warm six-entry
+packet spanning a run carry and a checkpoint. The next packet restores
+the other sibling.
+
+Compare each failure against independently predicted log, tip and pending
+bytes. A complete prefix permits only cold admission with the retained
+intent. An old-tip tail or pending file remains untouched. At the carry
+from seven to eight positions the test checks a single store, the
+remaining old positions, the fence and the old count and header before
+failing the disposable caller. Sweep close and fsync results separately
+from Darwin's additional device flush.
+
+The parent models the caller's independent floor and outstanding packet
+outside the worker and its store. Losing a reply or failing to record
+a delivered reply requires retrying the same packet. After recording the
+new floor there may be no authorized intent. A separate authorization
+must precede the next dispatch. These process exits exercise recovery
+decisions without establishing controller durability or power-loss
+behavior.

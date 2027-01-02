@@ -1,0 +1,186 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Disposable image only. Never change the session or the one-shot oracle.
+&include "owner_session.xlls"
+&import <unistd.h> { @close, @fsync, @write, @_exit }
+&import <stdio.h> { @renameat }
+&import <errno.h> { @errno_location, &EIO }
+&import <rx-storage:tip> { @tip.bytes }
+&import <lib:str> { @str.equal }
+
+%TrialFault = &struct {
+	family: i32, index: i32, action: i32, calls: i32, hits: i32, remainder: i32, partial: i1
+}
+@trial = private global %TrialFault zeroinitializer
+
+; Count only the packet under examination. Index zero is the clean baseline.
+define void @trial_arm(i32 %family, i32 %index, i32 %action) {
+	~s: ptr(%TrialFault) = @trial
+	~s[0] = zeroinitializer
+	~s[0]/family = %family
+	~s[0]/index = %index
+	~s[0]/action = %action
+	&ret
+}
+
+; Disarm before testing stale handles and fresh admission.
+define i32 @trial_end(ptr(i32) %calls) {
+	~s: ptr(%TrialFault) = @trial
+	%calls[0] = ~s[0]/calls
+	%hits = add i32 ~s[0]/hits, 0
+	@trial_arm(0, 0, 0)
+	&ret %hits
+}
+
+; An unrelated operation cannot consume the requested interruption.
+define private i32 @trial.next(i32 %family) {
+	~s: ptr(%TrialFault) = @trial
+	; Fixture work and unrelated families pass through.
+	&if icmp ne i32 %family, ~s[0]/family { &ret 0 }
+	~s[0]/calls = add i32 ~s[0]/calls, 1
+	; Continue counting cleanup after the injection.
+	&if icmp ne i32 ~s[0]/calls, ~s[0]/index { &ret 0 }
+	~s[0]/hits = add i32 ~s[0]/hits, 1
+	&ret ~s[0]/action
+}
+
+; Report a permanent error. Never accidentally retry a stale EINTR.
+define private i32 @trial.error() {
+	%slot = @errno_location()
+	%slot[0] = &EIO
+	&ret -1
+}
+
+; Lose only a real successful close result.
+define i32 @trial_close(i32 %fd) {
+	%rc = @close(%fd)
+	; An actual close error invalidates the fixture.
+	&if icmp ne i32 %rc, 0 { call void @_exit(i32 91) }
+	; Close all later descriptors normally.
+	&if icmp ne i32 &(@trial.next(1)), 0 { &ret @trial.error() }
+	&ret %rc
+}
+
+; Refuse the selected file or directory sync.
+define i32 @trial_sync(i32 %fd) {
+	; Failure occurs before the real barrier.
+	&if icmp ne i32 &(@trial.next(2)), 0 { &ret @trial.error() }
+	&ret @fsync(%fd)
+}
+
+; Count the additional Darwin device flush independently.
+&cfg(os = "darwin") {
+	&import <fcntl.h> { @fcntl, &F_FULLFSYNC }
+	; The disposable redirect is restricted to file.sync.
+	define i32 @trial_full(i32 %fd, i32 %op) {
+		; Trap a changed operation instead of counting the wrong call.
+		&if icmp ne i32 %op, &F_FULLFSYNC { call void @_exit(i32 92) }
+		; The preceding fsync has already returned success.
+		&if icmp ne i32 &(@trial.next(3)), 0 { &ret @trial.error() }
+		&ret call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 %op)
+	}
+}
+
+; Zero progress, a short write with successful retry, or a single byte
+; followed by EIO or zero progress on the remainder.
+define i64 @trial_write(i32 %fd, ptr %src, i64 %n) {
+	~s: ptr(%TrialFault) = @trial
+	%action = @trial.next(4)
+	; A successful one-byte prefix must be followed by the remaining write.
+	&if icmp ne i32 ~s[0]/remainder, 0 {
+		%mode = add i32 ~s[0]/remainder, 0
+		~s[0]/remainder = 0
+		; Mode three fails the retry with a permanent error.
+		&if icmp eq i32 %mode, 3 { &ret sext i32 &(@trial.error()) to i64 }
+		&ret 0
+	}
+	; Leave ordinary writes untouched.
+	&if icmp eq i32 %action, 0 { &ret @write(%fd, %src, %n) }
+	; A zero-progress refusal can leave the journal exactly unchanged.
+	&if icmp eq i32 %action, 1 { &ret 0 }
+	; A single-byte write has no shorter positive prefix.
+	&if icmp ule i64 %n, 1 { call void @_exit(i32 93) }
+	%rc = @write(%fd, %src, 1)
+	; Never infer a partial write from an unsuccessful call.
+	&if icmp ne i64 %rc, 1 { call void @_exit(i32 94) }
+	; Mode two leaves the next write alone.
+	&if icmp uge i32 %action, 3 { ~s[0]/remainder = %action }
+	&ret %rc
+}
+
+; Distinguish an unperformed rename from loss of the successful result.
+define i32 @trial_rename(i32 %dir, ptr(&const i8) %src, i32 %dst, ptr(&const i8) %name) {
+	%action = @trial.next(5)
+	; Preserve the complete pending tip.
+	&if icmp eq i32 %action, 1 { &ret @trial.error() }
+	%rc = @renameat(%dir, %src, %dst, %name)
+	; Hide success only when the replacement actually happened.
+	&if and i1 &(icmp eq i32 %action, 2), &(icmp eq i32 %rc, 0) { &ret @trial.error() }
+	&ret %rc
+}
+
+; The real -11 stop returns void after just the first position store.
+define void @trial_install(&ref %Runs ~runs, &const %RunPlan ~plan, i64 %count,
+		&ref %RunCost ~cost, i32 %stop) {
+	; Ordinary installation still uses the original zero stop.
+	&if icmp ne i32 %stop, -11 {
+		@runs.install(~runs, ~plan, %count, ~cost, 0)
+		&ret
+	}
+	~prior: %Runs = ~runs
+	%before = add i64 ~cost/moves, 0
+	@runs.install(~runs, ~plan, %count, ~cost, -11)
+	; Require a genuine eight-position carry with one installed position.
+	&if icmp ne i64 %count, 7 { call void @_exit(i32 95) }
+	; The carry must start at the first ordinal.
+	&if icmp ne i64 ~plan/base, 0 { call void @_exit(i32 96) }
+	; Count the actual stores even if the first value happens to be unchanged.
+	&if icmp ne i64 ~cost/moves, &(add i64 %before, 1) { call void @_exit(i32 97) }
+	; The installed slot must be the one selected by the real plan.
+	&if icmp ne i16 ~runs/positions[0], ~plan/positions[0] { call void @_exit(i32 98) }
+	~i: i64 = 1
+	~different: i1 = false
+	; Every remaining slot retains its old contents, including at least one
+	; that would have changed if the whole permutation had been installed.
+	&while icmp ule i64 ~i, %count {
+		; No later slot may be installed.
+		&if icmp ne i16 ~runs/positions[~i], ~prior/positions[~i] { call void @_exit(i32 99) }
+		~different = or i1 ~different, &(icmp ne i16 ~runs/positions[~i], ~plan/positions[~i])
+		~i = add i64 ~i, 1
+	}
+	~s: ptr(%TrialFault) = @trial
+	~s[0]/partial = ~different
+	&ret
+}
+
+; Explicitly stop the disposable caller before it can advance count or head.
+define i1 @trial_installed(i32 %stop, i32 %point) {
+	; Fail the disposable caller before publication of either count or head.
+	&if icmp eq i32 %stop, -11 { &ret false }
+	&ret @check.point(%stop, %point)
+}
+
+; Only warm puts are redirected. Positive stops terminate a worker.
+define i1 @trial_put(&ref %Batch ~x, i64 %i, i32 %unused) {
+	%action = @trial.next(6)
+	%partial = or i1 &(icmp eq i32 %action, -11), &(icmp eq i32 %action, 11)
+	%stop = select i1 %partial, i32 -11, i32 %action
+	%ok = @batch.put(~x, %i, %stop)
+	; Ordinary interruptions already use the native point checks.
+	&if !%partial { &ret %ok }
+	~s: ptr(%TrialFault) = @trial
+	; A missed stop or early failure must never masquerade as the requested cut.
+	&if or i1 %ok, &(xor i1 ~s[0]/partial, true) { call void @_exit(i32 100) }
+	; A borrowed reader must remain fenced.
+	&if !~x/t/s/pin/fenced { call void @_exit(i32 101) }
+	; The candidate has no visible ordinal yet.
+	&if icmp ne i64 ~x/t/s/pin/count, 7 { call void @_exit(i32 102) }
+	; Retain the complete previous header through the interrupted install.
+	&if !@str.equal(&(@tip.bytes(~x/t/s/pin/head)), &(@tip.bytes(~x/receipts[%i]/final))) {
+		call void @_exit(i32 103)
+	}
+	; Terminate only after validating the exact partial in-memory state.
+	&if icmp eq i32 %action, 11 { call void @_exit(i32 77) }
+	&ret false
+}
