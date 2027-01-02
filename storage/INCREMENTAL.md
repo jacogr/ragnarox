@@ -1337,3 +1337,62 @@ faults and compares outcomes against the external oracle. Run
 and `owner_checkpoint_faults.py --level 3` from the verification
 directory, repeating with level 0. Process death and reported syscall
 failures exercise recovery decisions without simulating device power loss.
+
+### Read-only suffix reconstruction
+
+`verification/storage/owner_suffix.py` compares a native reconstruction
+against a separately generated accepted catalog. Its worker receives a
+single independently trusted 636-byte RXU1 value as history evidence.
+No local file can replace it. The owner on disk must equal its embedded
+base receipt, and that receipt must select the exact original catalog.
+The journal and tip may have advanced to the independently accepted
+final tip. This private input has no durable writer.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII RXU1 |
+| 4 | 97 | Store identity with raw mode zero |
+| 101 | 282 | Entire base RXO1 including slot and seal |
+| 383 | 213 | Exact final RXT1 |
+| 596 | 8 | Little-endian unsigned suffix count k |
+| 604 | 32 | Ordered commitment Ck |
+
+Use BLAKE2b-256 over concatenated fields. Strings have no terminator.
+C0 hashes `RXU1/base`, the identity and the complete base receipt
+(388 bytes total). For i from 1 through k, Ci hashes `RXU1/row`,
+the previous commitment, LE64(i) and the exact 177-byte chronological
+RXV1 row (225 bytes total). With k zero the final tip must equal the
+base tip and the commitment must equal C0. There is no independent
+trust in a checksum supplied by the store.
+
+The native entry uses fixed buffers for 1,024 total rows and checks
+the remaining capacity before adding k. Under the stable gate it
+verifies the selected base snapshot, exact EOF, full transaction chain
+including the base header and unique insertion keys. It reads each
+suffix value into bounded scratch and compares the digest from replay
+before decoding RXD1. The key supplies the accepted header identity.
+The separate wire digest covers the complete wire. Only after matching
+Ck does it use the frozen additional rows for full parent, stride, wire
+and GP verification. The comparison catalog and counters are released
+only after checked pin and gate close. There is no fallback or repair.
+
+This experiment still reads the entire journal and rebuilds the ordered
+index and every state. Derivation adds k record reads, their exact value
+lengths, and k + 1 commitment hashes. Full replay counts include bounded
+ancestor restoration on switches. Internal row, catalog and index space
+scales with the configured capacity. The external receipt size is fixed.
+
+Both optimization levels produced identical comparison bytes and
+operation counts. The arm64 workspace was 23,851,112 bytes, excluding
+the caller's output and stack. The table separates value reads during
+state verification from additional value reads for suffix derivation.
+It excludes the initial sequential journal pass and metadata reads.
+
+| Fixture | Base / total | State reads / bytes | Additional reads / bytes |
+| --- | ---: | ---: | ---: |
+| Fork | 3 / 13 | 24 / 4,144 | 10 / 1,392 |
+| Fork, empty suffix | 13 / 13 | 24 / 4,144 | 0 / 0 |
+| Capacity | 1 / 1,024 | 1,038 / 142,216 | 1,023 / 139,288 |
+| Tiny | 39 / 79 | 88 / 2,709,409 | 40 / 782,558 |
+| Full fallback | 3 / 5 | 6 / 4,703,372 | 2 / 65,155 |
+| Full ticket | 3 / 5 | 6 / 4,704,572 | 2 / 65,155 |
