@@ -1,0 +1,107 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+&import <lib:slice> { %Bytes, @slice.from }
+&import <lib:str> { @str.equal }
+&import <lib:writer> { %Writer, @writer.from }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-storage:backend> { %Store, @store.begin, @store.write, @store.seek, @store.finish }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %Publisher, %JournalSession, @journal.session.open }
+
+; Retain the exact committed transaction for a separate cold replay.
+define private i1 @capture(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~w: ptr(%Writer) = getelementptr %Writer, ptr %ctx, i64 0
+	&try @bytes.write.fixed(~w[0], 213, %next)
+	&ret @bytes.write.fixed(~w[0], %payload/len, %payload)
+}
+
+; Exercise raw bounds against both staged records and the committed replay.
+define private i1 @ranges(&const %Store ~s) {
+	~buf: [17 x i8]
+	%dst = @slice.from(&addr(~buf[0]), 17)
+	%empty = &try(success) @store.seek(~s, zeroinitializer, zeroinitializer, zeroinitializer)
+	&try %empty/found
+	&try icmp eq i64 %empty/value/len, 0
+	%short = &try(success) @store.seek(~s, &s"L\00", &s"M", %dst)
+	&try %short/found
+	&try @str.equal(%short/value, &s"L\00")
+	&try icmp eq ptr %short/value/data, %dst/data
+	; Changing the destination cannot change the stored prefix.
+	~buf[0] = 0
+	%again = &try(success) @store.seek(~s, &s"L", &s"L\00\00", %dst)
+	&try @str.equal(%again/value, &s"L\00")
+	; The ranked orphan sorts first even though a shorter valid row follows.
+	&try(none) @store.seek(~s, &s"L\00\00", &s"M", %dst)
+	; The minimum can fit even when a larger, earlier insertion cannot.
+	%exact = &try(success) @store.seek(~s, &s"L\01", &s"M", %dst)
+	&try @str.equal(%exact/value, &s"L\01123456789012345")
+	&try(none) @store.seek(~s, &s"L\01", &s"M", @slice.from(&addr(~buf[0]), 16))
+	; Exclude the exact upper bound and treat inverted ranges as empty.
+	%end = &try(success) @store.seek(~s, &s"L\03", &s"M", zeroinitializer)
+	&try !%end/found
+	%equal = &try(success) @store.seek(~s, &s"M", &s"M", zeroinitializer)
+	&try !%equal/found
+	%inverted = &try(success) @store.seek(~s, &s"M", &s"L", zeroinitializer)
+	&try !%inverted/found
+	; Unsigned order distinguishes high bytes, prefixes and extensions.
+	%high = &try(success) @store.seek(~s, &s"\80", zeroinitializer, %dst)
+	&try @str.equal(%high/value, &s"\ff")
+	%past = &try(success) @store.seek(~s, &s"\ff\00", zeroinitializer, %dst)
+	&ret xor i1 %past/found, true
+}
+
+&test "ordered seeks preserve raw minima, transaction visibility and replay" {
+	~id: %StoreID = zeroinitializer
+	~zero: %Tip
+	&try @tip.initial(~id, ~zero)
+	~log: [1024 x i8]
+	~w = @writer.from(@slice.from<i8>(&addr(~log[0]), 1024))
+	~publisher: %Publisher
+	~publisher/ctx = bitcast ptr &addr(~w) to ptr
+	~publisher/commit = @capture
+	~session: %JournalSession
+	~s: %Store = zeroinitializer
+	~rows: [10 x %JournalRow]
+	~space: [512 x i8]
+	%index = @slice.from(&addr(~rows[0]), 10)
+	%stage = @slice.from(&addr(~space[0]), 512)
+	&try(none) @store.seek(~s, zeroinitializer, zeroinitializer, zeroinitializer)
+	&try @journal.session.open(~id, ~zero, &(@tip.bytes(~zero)), zeroinitializer, %index, %stage, ~publisher, ~session, ~s)
+	&try(none) @store.seek(~s, zeroinitializer, zeroinitializer, zeroinitializer)
+	&try @store.begin(~s, true)
+	%none = &try(success) @store.seek(~s, zeroinitializer, zeroinitializer, zeroinitializer)
+	&try !%none/found
+	&try @store.write(~s, &s"L\021234567890123456", &s"large", false)
+	&try @store.write(~s, &s"\ff", &s"high", false)
+	&try @store.write(~s, &s"M", &s"next", false)
+	&try @store.write(~s, &s"L\01123456789012345", &s"valid", false)
+	&try @store.write(~s, &s"L\00\ff123456789012345", &s"orphan", false)
+	&try @store.write(~s, &s"L\00", &s"prefix", false)
+	&try @store.write(~s, &s"L\00", &s"replaced", true)
+	&try @store.write(~s, zeroinitializer, &s"empty", false)
+	&try @ranges(~s)
+	&try @store.finish(~s, true)
+	; Neither an aborted insert nor a poisoned transaction is visible later.
+	&try @store.begin(~s, true)
+	&try @store.write(~s, &s"L", &s"abort", false)
+	&try !@store.finish(~s, false)
+	&try @store.begin(~s, true)
+	&try !@store.write(~s, &s"M", &s"conflict", false)
+	&try(none) @store.seek(~s, zeroinitializer, zeroinitializer, zeroinitializer)
+	&try !@store.finish(~s, true)
+	&try @store.begin(~s, false)
+	&try @ranges(~s)
+	&try @store.finish(~s, true)
+	; Rebuild from the independently pinned log without writer staging.
+	~cold: %JournalSession
+	~fresh: [8 x %JournalRow]
+	%bytes = @slice.from<&const i8>(&addr(~log[0]), ~w/pos)
+	&try @journal.session.open(~id, ~zero, &(@tip.bytes(~session/head)), %bytes,
+		&(@slice.from(&addr(~fresh[0]), 8)), zeroinitializer, ~publisher, ~cold, ~s)
+	&try @store.begin(~s, false)
+	&try @ranges(~s)
+	&try @store.finish(~s, true)
+	&try(none) @store.seek(~s, zeroinitializer, zeroinitializer, zeroinitializer)
+}

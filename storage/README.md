@@ -121,13 +121,23 @@ and the final disk synchronization can take longer. Extended errors,
 automatic rollback and exhausted retries follow the usual failure path.
 There is no global busy timeout or replay of caller writes.
 
-Within a caller-owned transaction, `@sqlite.seek(store, lower, upper, dst)`
+Within a caller-owned transaction, `@store.seek(store, lower, upper, dst)`
 copies the first key in unsigned byte order at or above `lower` and strictly
 below `upper`. An empty upper bound means no limit. The result uses the
 same absence and error conventions as `@store.read`. A hit borrows `dst`,
 which must be disjoint from both bounds. Treat the key as a lookup hint
-and verify the corresponding records before using them. The query uses
-the existing primary key and leaves no cursor open between calls.
+and verify the corresponding records before using them. Check transaction
+finish even on exhaustion. An unsupported adapter has a null seek callback
+and returns failure. A wrapper changing the context must install its own
+callback or clear it.
+
+SQLite uses its primary key and leaves no cursor open between calls.
+The resident journal scans the visible mutation prefix once per seek,
+including staged writes and replacements. Replacements retain membership.
+A pass over many manifests can therefore cost one full scan per manifest.
+No key shape is filtered. A short destination for the true minimum fails
+even if another key would fit. A malformed short successor is returned
+verbatim for rejection by the caller.
 
 The adapter owns the entire database. It accepts exactly one schema
 object, `CREATE TABLE rx(k BLOB PRIMARY KEY,v BLOB NOT NULL) WITHOUT ROWID, STRICT`.

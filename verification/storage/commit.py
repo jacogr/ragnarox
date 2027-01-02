@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Exercise COMMIT under reader contention using two pinned connections."""
@@ -23,7 +23,7 @@ def require(ok, detail):
 def case(lib, file, mode):
     """Count statement executions and check the only durable outcome."""
     path = bytes(file)
-    store = (c.c_void_p * 5)()
+    store = c.create_string_buffer(lib.rx_store_size())
     db = lib.rx_begin(path, len(path) + 1, store)
     require(db, "writer setup")
     reader = c.c_void_p()
@@ -88,7 +88,7 @@ def case(lib, file, mode):
     # A duplicate insert fails after open and acquisition of the writer lock.
     if ok:
         require(not lib.rx_begin(path, len(path) + 1, store), "duplicate setup")
-        require(not store[0], "failed setup retained writer")
+        require(not any(store.raw), "failed setup retained writer")
     require(lib.rx_reopen(path, len(path) + 1), "native reopen")
     with closing(sqlite3.connect(file)) as check:
         rows = check.execute("SELECT k,v FROM rx").fetchall()
@@ -97,6 +97,7 @@ def case(lib, file, mode):
 
 def exercise(lib, out):
     """Use one SQLite build for both sides of the shared lock."""
+    lib.rx_store_size.restype = c.c_uint64
     lib.rx_begin.argtypes = [c.c_char_p, c.c_uint64, c.c_void_p]
     lib.rx_begin.restype = c.c_void_p
     lib.rx_reopen.argtypes = [c.c_char_p, c.c_uint64]
