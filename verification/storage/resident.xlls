@@ -8,7 +8,7 @@
 &import <rx-storage:journal> { %JournalRow }
 &import <rx-storage:session> { %Publisher }
 &import <rx-storage:tip> { %StoreID, %Tip, @tip.bytes, @tip.end }
-&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.close }
+&import <rx-storage:resident> { %Resident, %ResidentLease, %ResidentSpace, @resident.open, @resident.inspect, @resident.close }
 &import <unistd.h> { @close }
 
 %Probe = &struct {
@@ -55,6 +55,7 @@ define i1 @rx_resident_fault(ptr(%Probe) %p, i1 %lost) {
 define i1 @rx_resident_free(ptr(%Probe) %p, ptr(i64) %out) {
 	&try icmp eq i8 %p[0]/owner/phase, 2
 	%lease = %p[0]/owner/lease
+	&try icmp ne ptr %lease[0]/session/publisher/commit, null
 	&try !%lease[0]/session/active
 	&try !%lease[0]/session/fenced
 	%end = @tip.end(%lease[0]/session/head)
@@ -83,6 +84,25 @@ define i1 @rx_resident_open(ptr(%Probe) %p, ptr(%ResidentLease) %lease, i32 %par
 	%p[0]/inner = %p[0]/owner/inner
 	%p[0]/owner/inner/ctx = bitcast ptr %p to ptr
 	%p[0]/owner/inner/commit = @probe.publish
+	&ret true
+}
+
+; Preserve the previous adapter across rejection. Expose no writable publisher.
+define i1 @rx_resident_inspect(ptr(%Probe) %p, ptr(%ResidentLease) %lease, i32 %parent,
+		ptr(&const %StoreID) %id, ptr(&const %Tip) %expected,
+		ptr(i8) %log, i64 %capacity, ptr(%JournalRow) %rows, i64 %n, ptr(i8) %stage, i64 %m) {
+	~space: %ResidentSpace
+	~space/log = @slice.from(%log, %capacity)
+	~space/rows = @slice.from(%rows, %n)
+	~space/staging = @slice.from(%stage, %m)
+	~candidate: %Store = zeroinitializer
+	; An accidental partial exposure turns a negative control into unexpected success.
+	&if !@resident.inspect(%p[0]/owner, %lease[0], %parent, %id[0], %expected[0], ~space, ~candidate) {
+		&ret or i1 &(icmp ne ptr ~candidate/ctx, null), &(icmp ne ptr ~candidate/begin, null)
+	}
+	&try icmp eq ptr %lease[0]/session/publisher/commit, null
+	%p[0]/stale = %p[0]/store
+	%p[0]/store = ~candidate
 	&ret true
 }
 

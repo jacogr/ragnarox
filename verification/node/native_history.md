@@ -56,3 +56,17 @@ A short restore must fail, while the full archive can reopen repeatedly.
 Every non-appending call preserves the physical journal and exact tip.
 This verifies offline history and capacity checks only. It grants no
 signing authority and makes no process-loss or readiness claim.
+
+## Pinned read-only branch replay
+
+Three additional cold calls use `resident.inspect` on the same full
+archive. The first rejects a 64-entry chain slice before importing any
+child. The remaining two restore all 65 records, including both forks,
+best slot 42 and maximum observed slot 60. They count attempted write
+transactions and direct writes separately and require both counts to be
+zero. The earlier intercepted author attempt is the baseline. Inspection
+does not invoke either the author or remote admission controls.
+
+This exercises branch recovery with an external exact identity and tip.
+It bypasses driver startup, RXD1 binding and custody advancement. It cannot
+establish general signed readiness or permit any subsequent mutation.
