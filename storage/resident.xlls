@@ -1,0 +1,225 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Isolated full-mode fixtures only. A single serialized caller supplies a
+; dedicated private directory with stable names and an independent exact tip.
+&import <lib:slice> { %Bytes, %Slice }
+&import <lib:str> { @str.equal }
+&import <rx-storage:backend> { %Store }
+&import <rx-storage:tip> { %StoreID, %Tip, @tip.initial, @tip.bytes, @tip.end }
+&import <rx-storage:journal> { %JournalRow }
+&import <rx-storage:session> { %JournalSession, %Publisher }
+&import <rx-storage:files> { %Files, @files.create, @files.acquire_existing, @files.close, @files.tip }
+&import <rx-storage:publication> { @publication.open }
+&import <dirent.h> { %DIR, @fdopendir, @readdir, @closedir, &DirentNameOffset }
+&import <errno.h> { @errno_location, &ENOENT }
+&import <fcntl.h> { @openat, &O_DIRECTORY, &O_CLOEXEC, &O_NOFOLLOW, &AT_SYMLINK_NOFOLLOW }
+&import <sys/file.h> { @flock, &LOCK_EX, &LOCK_NB }
+&import <sys/stat.h> { %Stat, @fstat, @fstatat, &S_IFMT, &S_IFREG, &S_IFDIR }
+&import <string.h> { @strcmp }
+&import <unistd.h> { @close, @lseek }
+
+; Keep each single-use lease stationary and alive until the last copy of
+; its Store is discarded. Reopening the owner requires a fresh lease.
+%ResidentLease = &struct { used: i1, session: %JournalSession }
+%ResidentSpace = &struct { log: %Slice(i8), rows: %Slice(%JournalRow), staging: %Slice(i8) }
+; Phase 0 idle, 1 opening or closing, 2 admitted, 3 publishing, 4 discarded.
+%Resident = &struct {
+	phase: i8, self: ptr(i8), root: i32, files: %Files, lease: ptr(%ResidentLease),
+	limit: i64, inner: %Publisher
+}
+
+; Use a fresh file description for both locking and directory enumeration.
+define private i32 @resident.directory(i32 %parent) {
+	%flags = or i32 &O_DIRECTORY, &(or i32 &O_CLOEXEC, &O_NOFOLLOW)
+	&ret call i32 (i32, ptr, i32, ...) @openat(i32 %parent, ptr &z".", i32 %flags)
+}
+
+; Bits 1, 2, 4 and 8 name db, lock, log and tip respectively.
+define private i1 @resident.names(ptr(%DIR) %stream, i8 %expected) {
+	~seen: i8 = 0
+	; Refuse unknown members, repeated names and partial scans.
+	&while true {
+		%slot = @errno_location()
+		%slot[0] = 0
+		%entry = @readdir(%stream)
+		; EOF is conclusive only if the directory read succeeded.
+		&if icmp eq ptr %entry, null {
+			&try icmp eq i32 %slot[0], 0
+			&ret icmp eq i8 ~seen, %expected
+		}
+		%name = &addr(%entry[&DirentNameOffset])
+		; Ignore only the two implicit links.
+		&if icmp eq i32 &(@strcmp(%name, &z".")), 0 { &continue }
+		; The parent is outside this inventory.
+		&if icmp eq i32 &(@strcmp(%name, &z"..")), 0 { &continue }
+		~bit: i8 = 0
+		; The outer directory contains only the native child.
+		&if icmp eq i32 &(@strcmp(%name, &z"db")), 0 { ~bit = 1 }
+		; The permanent gate is separate from the replaceable tip.
+		&if icmp eq i32 &(@strcmp(%name, &z"lock")), 0 { ~bit = 2 }
+		; The committed extent belongs to the single log.
+		&if icmp eq i32 &(@strcmp(%name, &z"log")), 0 { ~bit = 4 }
+		; No pending publication may substitute for this name.
+		&if icmp eq i32 &(@strcmp(%name, &z"tip")), 0 { ~bit = 8 }
+		&try icmp ne i8 ~bit, 0
+		&try icmp eq i8 &(and i8 ~seen, ~bit), 0
+		~seen = or i8 ~seen, ~bit
+	}
+	&ret false
+}
+
+; The stream owns its descriptor only after fdopendir succeeds.
+define private i1 @resident.inventory(i32 %dir, i8 %expected) {
+	%fd = @resident.directory(%dir)
+	&try icmp sge i32 %fd, 0
+	%stream = @fdopendir(%fd)
+	; Release the untransferred descriptor on allocation failure.
+	&if icmp eq ptr %stream, null {
+		@close(%fd)
+		&ret false
+	}
+	%ok = @resident.names(%stream, %expected)
+	&try icmp eq i32 &(@closedir(%stream)), 0
+	&ret %ok
+}
+
+; Verify the current name without following links. An independently
+; opened directory or file must still name the same device and inode.
+define private i1 @resident.member(i32 %dir, ptr(&const i8) %name, i32 %fd, i32 %kind) {
+	~named: %Stat
+	&try icmp eq i32 &(@fstatat(%dir, %name, &addr(~named), &AT_SYMLINK_NOFOLLOW)), 0
+	; Darwin exposes a narrower mode field.
+	&cfg(os = "darwin") { %mode = zext i16 ~named/mode to i32 }
+	; Linux already supplies a 32-bit mode.
+	&cfg(os = "linux") { %mode = add i32 ~named/mode, 0 }
+	&try icmp eq i32 &(and i32 %mode, &S_IFMT), %kind
+	; Reject aliases of any regular member, including the replaceable tip.
+	&if icmp eq i32 %kind, &S_IFREG { &try icmp eq &typeof(~named/nlink) ~named/nlink, 1 }
+	; The tip is opened independently for each exact byte comparison.
+	&if icmp slt i32 %fd, 0 { &ret true }
+	~held: %Stat
+	&try icmp eq i32 &(@fstat(%fd, &addr(~held))), 0
+	&try icmp eq &typeof(~held/dev) ~held/dev, ~named/dev
+	&ret icmp eq i64 ~held/ino, ~named/ino
+}
+
+; Refuse evidence that the underlying append helper could otherwise erase.
+define private i1 @resident.exact(&const %Resident ~o, &const %Tip ~expected) {
+	%db = ~o/files/dir
+	&try @resident.member(~o/root, &z"db", %db, &S_IFDIR)
+	&try @resident.member(%db, &z"lock", ~o/files/lock, &S_IFREG)
+	&try @resident.member(%db, &z"log", ~o/files/log, &S_IFREG)
+	&try @resident.member(%db, &z"tip", -1, &S_IFREG)
+	&try icmp eq i64 &(@lseek(~o/files/lock, 0, 2)), 0
+	~pending: %Stat
+	&try icmp eq i32 &(@fstatat(%db, &z"pending", &addr(~pending), &AT_SYMLINK_NOFOLLOW)), -1
+	%slot = @errno_location()
+	&try icmp eq i32 %slot[0], &ENOENT
+	&try @resident.inventory(~o/root, 1)
+	&try @resident.inventory(%db, 14)
+	~tip: %Tip
+	&try @files.tip(~o/files, ~tip)
+	&try @str.equal(&(@tip.bytes(~tip)), &(@tip.bytes(~expected)))
+	%end = @lseek(~o/files/log, 0, 2)
+	&try icmp sge i64 %end, 0
+	&ret icmp eq i64 %end, &(@tip.end(~expected))
+}
+
+; tip.next has checked generation and signed offsets. The already staged
+; rows and bytes fit. Require enough replay space for the whole new extent.
+define private i1 @resident.append(&ref %Resident ~o, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	%lease = ~o/lease
+	&try %lease[0]/session/fenced
+	&try @str.equal(%old, &(@tip.bytes(%lease[0]/session/head)))
+	&try icmp eq i64 %next/len, 213
+	~header: ptr(&const %Tip) = bitcast ptr %next/data to ptr
+	&try icmp ule i64 &(@tip.end(~header[0])), ~o/limit
+	&try @resident.exact(~o, %lease[0]/session/head)
+	%publish = ~o/inner/commit
+	&try %publish(~o/inner/ctx, %old, %next, %payload)
+	&ret @resident.exact(~o, ~header[0])
+}
+
+; Keep an explicit in-flight phase while journal.session.end has cleared
+; active. A failed return leaves the session fenced but permits cleanup.
+define private i1 @resident.commit(ptr %ctx, %Bytes %old, %Bytes %next, %Bytes %payload) {
+	~o: ptr(%Resident) = getelementptr %Resident, ptr %ctx, i64 0
+	&try icmp eq i8 ~o[0]/phase, 2
+	~o[0]/phase = 3
+	%ok = @resident.append(~o[0], %old, %next, %payload)
+	~o[0]/phase = 2
+	&ret %ok
+}
+
+; Always release the native gate before the dedicated outer lock.
+define private i1 @resident.release(&ref %Resident ~o) {
+	~o/phase = 4
+	~ok: i1 = true
+	; Failed acquisition may own only the outer directory.
+	&if ~o/files/live { ~ok = @files.close(~o/files) }
+	&try icmp eq i32 &(@close(~o/root)), 0
+	&try ~ok
+	~o = zeroinitializer
+	&ret true
+}
+
+; Initialization never adopts a preexisting directory or a noninitial tip.
+define private i1 @resident.admit(&ref %Resident ~o, &ref %ResidentLease ~lease, i1 %create,
+		&const %StoreID ~id, &const %Tip ~expected, %ResidentSpace %space, &ref %Store ~store) {
+	&try icmp eq i32 &(@flock(~o/root, &(or i32 &LOCK_EX, &LOCK_NB))), 0
+	&try !~id/light
+	&try icmp ule i64 &(@tip.end(~expected)), %space/log/len
+	; Hold the outer lock across creation and acquisition of the stable gate.
+	&if %create {
+		~initial: %Tip
+		&try @tip.initial(~id, ~initial)
+		&try @str.equal(&(@tip.bytes(~initial)), &(@tip.bytes(~expected)))
+		&try @resident.inventory(~o/root, 0)
+		&try @files.create(~o/root, &s"db\00", ~id)
+	}
+	&try @files.acquire_existing(~o/root, &s"db\00", ~o/files)
+	&try @resident.exact(~o, ~expected)
+	~candidate: %Store
+	&try @publication.open(~o/files, ~id, ~expected, %space/log, %space/rows, %space/staging, ~lease/session, ~candidate)
+	&try @str.equal(&(@tip.bytes(~lease/session/head)), &(@tip.bytes(~expected)))
+	~o/limit = %space/log/len
+	~o/lease = &addr(~lease)
+	~o/inner = ~lease/session/publisher
+	~lease/session/publisher/ctx = bitcast ptr &addr(~o) to ptr
+	~lease/session/publisher/commit = @resident.commit
+	~o/phase = 2
+	~store = ~candidate
+	&ret true
+}
+
+; Start with a zeroed owner and fresh zeroed lease. Borrow parent for this
+; call only. Keep all disjoint buffers pinned through checked close.
+define i1 @resident.open(&ref %Resident ~o, &ref %ResidentLease ~lease, i32 %parent, i1 %create,
+		&const %StoreID ~id, &const %Tip ~expected, %ResidentSpace %space, &ref %Store ~store) {
+	&try icmp eq i8 ~o/phase, 0
+	&try !~lease/used
+	~lease/used = true
+	~o/root = @resident.directory(%parent)
+	&try icmp sge i32 ~o/root, 0
+	~o/self = &addr(~o/phase)
+	~o/phase = 1
+	; Discard failed candidates without returning any Store.
+	&if !@resident.admit(~o, ~lease, %create, ~id, ~expected, %space, ~store) {
+		@resident.release(~o)
+		&ret false
+	}
+	&ret true
+}
+
+; Busy close is retryable. Once cleanup starts no stale Store can transact,
+; even if checked descriptor release fails or the owner is subsequently reused.
+define i1 @resident.close(&ref %Resident ~o) {
+	&try icmp eq i8 ~o/phase, 2
+	&try icmp eq ptr ~o/self, &addr(~o/phase)
+	%lease = ~o/lease
+	&try !%lease[0]/session/active
+	%lease[0]/session/fenced = true
+	~o/phase = 1
+	&ret @resident.release(~o)
+}
