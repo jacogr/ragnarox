@@ -168,8 +168,13 @@ for all four native suites. Each uses its own temporary stores at `-O3`.
 The launcher covers transactions, history and signed ballots, progress
 and custody without building SQLite.
 
+While the SQLite adapter remains supported, run `make storage-sqlite`
+and `python3 -B verification/storage/commit.py` separately to check
+commit retries, timeout, rollback denial and automatic rollback.
+These controls retire with the adapter.
+
 The independent [Verify storage](../.github/workflows/verify-storage.yml)
-workflow runs these checks on Linux x86-64 and ARM64 after each push to
+workflow runs the native checks on Linux x86-64 and ARM64 after each push to
 master.
 
 ## Accepted transition facts
