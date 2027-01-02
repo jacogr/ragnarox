@@ -1,0 +1,205 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Read-only comparison. RXU1 is supplied independently and never read from disk.
+&include "resume.xlls"
+&import <llvm:memory> { @llvm.memcpy.p0.p0.i64 }
+&import <lib:slice> { %Bytes, @slice.from, @slice.sub }
+&import <lib:str> { @str.equal }
+&import <lib:endian> { @load.le64 }
+&import <lib:reader> { @reader.from, @reader.byte, @reader.take }
+&import <lib:writer> { @writer.from, @writer.byte, @writer.le64 }
+&import <lib:hashing/blake2b> { @blake2b.256 }
+&import <rx-codecs:bytes> { @bytes.write.fixed }
+&import <rx-codecs:natural> { @natural.read }
+&import <rx-trie:node> { %Identity }
+&import <rx-storage:tip> { %Tip, @tip.bytes, @tip.end, @tip.generation }
+&import <rx-storage:catalog> { @catalog.payload }
+&import <rx-storage:bounded> { %Location, @bounded.open_ordered, @bounded.close }
+&import <rx-storage:keyorder> { %KeyOrder }
+&import <rx-storage:incremental> { %DeltaTarget }
+&import <rx-storage:arena> { %Cell }
+&import <rx-storage:changes> { %Change }
+&import <rx-storage:files> { @files.tip }
+&import <rx-storage:fileio> { @file.read }
+&import <unistd.h> { @lseek }
+
+%SuffixReceipt = &struct {
+	magic: [4 x i8], raw: [97 x i8], base: %Owner, final: %Tip, count: [8 x i8], chain: %Identity
+}
+%Suffix = &struct {
+	s: %Stream, rows: [1024 x %AcceptedRow], locations: [1024 x %Location],
+	targets: [1024 x %DeltaTarget], keys: [32768 x i8], cells: [65536 x %Cell],
+	edits: [4096 x %Change], path: [8388608 x i8], scratch: [4194304 x i8],
+	catalog: [181465 x i8], work: [7 x i64]
+}
+
+; All storage is fixed and independent of untrusted counts and file lengths.
+define i64 @rx_suffix_size() {
+	&ret &sizeof(%Suffix)
+}
+
+; Commit to the entire independent floor, even when there are no later rows.
+define private i1 @suffix.start(&const %SuffixReceipt ~r, &ref %Identity ~hash) {
+	~buf: [388 x i8]
+	~w = @writer.from(@slice.from<i8>(&addr(~buf[0]), 388))
+	&try @bytes.write.fixed(~w, 9, &s"RXU1/base")
+	&try @bytes.write.fixed(~w, 97, &(@slice.from<&const i8>(&addr(~r/raw[0]), 97)))
+	&try @bytes.write.fixed(~w, 282, &(@pair.bytes(~r/base)))
+	@blake2b.256(&(@slice.from<&const i8>(&addr(~buf[0]), ~w/pos)), ~hash)
+	&ret true
+}
+
+; The ordinal is one-based relative to the independently pinned base.
+define private i1 @suffix.extend(&ref %Identity ~hash, i64 %ordinal, %Bytes %row) {
+	~buf: [225 x i8]
+	~w = @writer.from(@slice.from<i8>(&addr(~buf[0]), 225))
+	&try @bytes.write.fixed(~w, 8, &s"RXU1/row")
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~hash[0]), 32)))
+	&try @writer.le64(~w, %ordinal)
+	&try @bytes.write.fixed(~w, 177, %row)
+	@blake2b.256(&(@slice.from<&const i8>(&addr(~buf[0]), ~w/pos)), ~hash)
+	&ret true
+}
+
+; The immutable insertion key identifies the header. Hash the entire wire
+; separately. Do not retain any slices into the disposable record buffer.
+define private i1 @suffix.row(&const %Location ~loc, %Bytes %value, ptr(i8) %out) {
+	~digest: %Identity
+	@blake2b.256(%value, ~digest)
+	&try @restart.equal(~digest, ~loc/digest)
+	%body = &try(success) @catalog.payload(%value)
+	~r = @reader.from(%body)
+	%magic = &try(success) @reader.take(~r, 4)
+	&try @str.equal(%magic, &s"RXD1")
+	%depth = &try(success) @reader.byte(~r)
+	&try icmp ult i8 %depth, 8
+	%root = &try(success) @reader.take(~r, 32)
+	%size = &try(success) @natural.read(~r)
+	&try icmp uge i64 %size, 64
+	%wire = &try(success) @reader.take(~r, %size)
+	%parent = &try(success) @slice.sub(%wire, 0, 32)
+	~wirehash: %Identity
+	@blake2b.256(%wire, ~wirehash)
+	~w = @writer.from(@slice.from<i8>(%out, 177))
+	&try @bytes.write.fixed(~w, 32, ~loc/key)
+	&try @bytes.write.fixed(~w, 32, %root)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~wirehash[0]), 32)))
+	&try @writer.byte(~w, %depth)
+	&try @bytes.write.fixed(~w, 32, %parent)
+	&try @bytes.write.fixed(~w, 32, &(@slice.from<&const i8>(&addr(~digest[0]), 32)))
+	&try @writer.le64(~w, ~loc/size)
+	&try @writer.le64(~w, ~loc/offset)
+	&ret icmp eq i64 ~w/pos, 177
+}
+
+; Replay has checked the exact chain, floor and immutable keys. Derive
+; only the additional rows, then authenticate before semantic admission.
+define private i1 @suffix.verify(&ref %Suffix ~t, &const %SuffixReceipt ~r, i64 %b, i64 %n,
+		&const %KeyOrder ~order) {
+	&try icmp eq i64 ~t/s/pin/count, %n
+	~hash: %Identity
+	&try @suffix.start(~r, ~hash)
+	%end = @tip.end(~r/final)
+	~at: i64 = @tip.end(~r/base/tip)
+	~i: i64 = %b
+	~t/work[5] = 0
+	~t/work[6] = 0
+	; Bound each seek and read against the remaining exact transaction extent.
+	&while icmp ult i64 ~i, %n {
+		~loc: %Location = ~t/locations[~i]
+		&try icmp uge i64 &(sub i64 %end, ~at), 262
+		&try icmp eq i64 ~loc/offset, &(add i64 ~at, 262)
+		&try icmp ugt i64 ~loc/size, 0
+		&try icmp ule i64 ~loc/size, 4194255
+		&try icmp ule i64 ~loc/size, &(sub i64 %end, ~loc/offset)
+		~at = add i64 ~loc/offset, ~loc/size
+		%fd = ~t/s/pin/fd
+		&try icmp eq i64 &(@lseek(%fd, ~loc/offset, 0)), ~loc/offset
+		%value = &addr(~t/scratch[0])
+		&try @file.read(%fd, &(@slice.from<i8>(%value, ~loc/size)))
+		%start = add i64 217, &(mul i64 ~i, 177)
+		%dst = &addr(~t/catalog[%start])
+		&try @suffix.row(~loc, &(@slice.from<&const i8>(%value, ~loc/size)), %dst)
+		%ordinal = add i64 &(sub i64 ~i, %b), 1
+		&try @suffix.extend(~hash, %ordinal, &(@slice.from<&const i8>(%dst, 177)))
+		~t/work[5] = add i64 ~t/work[5], 1
+		~t/work[6] = add i64 ~t/work[6], ~loc/size
+		~i = add i64 ~i, 1
+	}
+	&try icmp eq i64 ~at, %end
+	&try @restart.equal(~hash, ~r/chain)
+	~i = %b
+	; Copy from that exact authenticated snapshot, never a reopened catalog.
+	&while icmp ult i64 ~i, %n {
+		%pos = add i64 217, &(mul i64 ~i, 177)
+		call void @llvm.memcpy.p0.p0.i64(ptr &addr(~t/rows[~i]/target/hash[0]), ptr &addr(~t/catalog[%pos]), i64 169, i1 false)
+		~i = add i64 ~i, 1
+	}
+	call void @llvm.memcpy.p0.p0.i64(ptr &addr(~t/catalog[4]), ptr &addr(~r/final[0]), i64 213, i1 false)
+	~t/s/targets = &addr(~t/targets[0])
+	&ret @resume.verify(~t/s, &addr(~t/rows[0]), ~r/final, &(@slice.from<i8>(&addr(~t/path[0]), 8388608)),
+		&(@slice.from(&addr(~t/cells[0]), 65536)), &(@slice.from(&addr(~t/edits[0]), 4096)),
+		true, &addr(~order), &addr(~t/work[0]))
+}
+
+; The on-disk owner must still select the independent base, even at k=0.
+define private i1 @suffix.locked(&ref %Suffix ~t, &const %SuffixReceipt ~r, i32 %owner, i64 %b, i64 %n) {
+	~current: %Owner
+	~receipt: %Loaded
+	&try @pair.load(%owner, &z"receipt", &(@slice.from<i8>(&addr(~current/magic[0]), 282)), ~receipt)
+	&try ~receipt/present
+	&try @str.equal(~receipt/data, &(@pair.bytes(~r/base)))
+	~actual: %Tip
+	&try @files.tip(~t/s/run/files, ~actual)
+	&try @str.equal(&(@tip.bytes(~actual)), &(@tip.bytes(~r/final)))
+	&try icmp eq i64 &(@lseek(~t/s/run/files/log, 0, 2)), &(@tip.end(~actual))
+	~saved: %Loaded
+	%size = add i64 217, &(mul i64 %b, 177)
+	&try @pair.load(~t/s/run/files/dir, &(@pair.name(~r/base/slot)),
+		&(@slice.from<i8>(&addr(~t/catalog[0]), %size)), ~saved)
+	&try @ack.unpack(&addr(~r/base), %b, ~saved, &addr(~t/rows[0]))
+	~order: %KeyOrder
+	~t/work[2] = 0
+	&try @bounded.open_ordered(~t/s/run/files, ~t/s/id, ~r/base/tip,
+		&(@slice.from(&addr(~t/locations[0]), %n)), &(@slice.from<i8>(&addr(~t/keys[0]), &(mul i64 %n, 32))),
+		&(@slice.from<i8>(&addr(~t/scratch[0]), 4194304)), ~t/s/pin, ~t/s/run/store, &addr(~order), ~t/work[2])
+	%ok = @suffix.verify(~t, ~r, %b, %n, ~order)
+	%closed = @bounded.close(~t/s/pin)
+	&ret and i1 %ok, %closed
+}
+
+; Borrow the two directory descriptors and disjoint buffers. Return only
+; comparison bytes and counters after both pin and gate close successfully.
+define i1 @rx_suffix(ptr(%Suffix) %t, i32 %parent, i32 %owner, ptr(&const %SuffixReceipt) %r,
+		i64 %length, ptr(i8) %out, i64 %capacity, ptr(i64) %work) {
+	&try icmp eq i64 %length, 636
+	&try icmp eq i64 &sizeof(%SuffixReceipt), 636
+	&try icmp eq i64 &sizeof(%AcceptedRow), 169
+	&try @str.equal(&(@slice.from<&const i8>(&addr(%r[0]/magic[0]), 4)), &s"RXU1")
+	&try @stream.identity(&addr(%r[0]/raw[0]), %t[0]/s/id)
+	~b: i64
+	&try @rx_ack_count(&addr(%r[0]/base), 282, &addr(~b))
+	&try icmp ule i64 ~b, 1024
+	%k = @load.le64(&addr(%r[0]/count[0]))
+	&try icmp ule i64 %k, &(sub i64 1024, ~b)
+	%n = add i64 ~b, %k
+	&try icmp eq i64 %n, &(@tip.generation(%r[0]/final))
+	%start = @tip.end(%r[0]/base/tip)
+	%end = @tip.end(%r[0]/final)
+	&try icmp uge i64 %start, &(mul i64 ~b, 263)
+	&try icmp ule i64 %start, &(mul i64 ~b, 4194517)
+	&try icmp uge i64 %end, %start
+	%extra = sub i64 %end, %start
+	&try icmp uge i64 %extra, &(mul i64 %k, 263)
+	&try icmp ule i64 %extra, &(mul i64 %k, 4194517)
+	%size = add i64 217, &(mul i64 %n, 177)
+	&try icmp uge i64 %capacity, %size
+	&try @rx_pair_lock(&addr(%t[0]/s/run), %parent)
+	%ok = @suffix.locked(%t[0], %r[0], %owner, ~b, %n)
+	%closed = @rx_pair_release(&addr(%t[0]/s/run))
+	&try and i1 %ok, %closed
+	call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr &addr(%t[0]/catalog[0]), i64 %size, i1 false)
+	call void @llvm.memcpy.p0.p0.i64(ptr %work, ptr &addr(%t[0]/work[0]), i64 56, i1 false)
+	&ret true
+}
