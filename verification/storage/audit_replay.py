@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ragnarox contributors
+# Copyright (c) 2026, 2027 ragnarox contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Verify stopped public Tiny audit records for the single slot-three fixture."""
@@ -257,7 +257,10 @@ def checked(rows, level, prior, trace):
         # No signing intent or received evidence can predate this fixture.
         else:
             require(not any(k.startswith((b"NAE1", b"NAC1", b"NAS1")) for k in prior), "premature evidence")
-    return replay(rows, summary, level, trace.read_bytes() if trace is not None else None)
+    # Historical panel callers supply a path. Receipt replay already authenticated the bytes.
+    if trace is not None and not isinstance(trace, bytes):
+        trace = trace.read_bytes()
+    return replay(rows, summary, level, trace)
 
 
 # One stopped owner at a time, with optional evidence from a previous stop.
