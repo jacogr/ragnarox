@@ -243,6 +243,35 @@ Remote import refuses new blocks. A full archive can still reopen.
 With space available, a completed reservation permits revalidation
 without another seal and a pending one remains closed.
 
+The optional `-Dnode_history` build moves the same 65 entries, 64 child
+slots and their voting and network views into zeroed arrays in the
+driver arena. It leaves the slot schedule and record limits unchanged.
+The default build keeps inline arrays. The extended owner finishes
+allocation before binding a listener or opening a signing session.
+It releases all arrays after both listeners close, including on partial
+startup. CE 128 has separate selection scratch so an off-best request
+cannot overwrite live ranks or voting weights.
+
+Each array costs the larger of 4096 bytes and its checked payload plus
+96 bytes for the block header, alignment and rounding. The history
+ceiling is 10 MiB. CE 128 has an independent 12 KiB ceiling. The driver
+itself is separate. The offline probe writes three native 64-bit counts
+for driver size, history charges and path charges. These conservative
+charges do not measure RSS.
+
+On Darwin, link the probe with dead stripping to isolate the simulated
+listener failure from the native adapter. Repeat the author probe below
+with `-Dnode_history` added to its build command for the same signed inputs.
+
+```sh
+for level in 0 3; do
+  tools/native-xllc test tests/node/path.xlls -O$level -Dnode_history
+  tools/native-xllc build verification/node/history.xlls -O$level -Dnode_public_tiny -Dnode_history --emit=obj -o build/history.o
+  clang build/history.o -Wl,-dead_strip -o build/history
+  build/history > build/history.counts && od -An -tu8 build/history.counts
+done
+```
+
 Run the offline author probe after preparing the public Tiny build.
 It counts Thin calls, checks the last free entry and compares every
 SQLite row after refusal, allocation failure and cold recovery.

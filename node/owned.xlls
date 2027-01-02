@@ -1,0 +1,71 @@
+; Copyright (c) 2026, 2027 ragnarox contributors
+; SPDX-License-Identifier: MIT OR Apache-2.0
+
+; Genesis consumes one entry. Each child may contribute two exclusions.
+&const HistoryLimit = 65
+&const ChildLimit = 64
+&const BanLimit = 128
+
+; The normal build keeps the original fixed storage and stack scratch.
+&cfg(define != "node_history") {
+	%History = &alias<T> [65 x T]
+	%Children = &alias<T> [64 x T]
+	%Weights = &alias<T> [130 x T]
+	%Exclusions = &alias<T> [128 x T]
+	%Choice = &alias i8
+}
+
+; The extended Tiny owner reserves all backing before opening either listener.
+&cfg(define = "node_history") {
+	&import <lib:memory/arena> { %Arena, @arena.alloc }
+	&import <lib:size> { @size.bytes, @size.add }
+	&import <lib:slice> { %Bytes, @slice.from }
+	&import <llvm:memory> { @llvm.memset.p0.i64 }
+	&import <rx-chain:selection> { %ChainRank, %SelectionSpace }
+	%History = &alias<T> ptr(T)
+	%Children = &alias<T> ptr(T)
+	%Weights = &alias<T> ptr(T)
+	%Exclusions = &alias<T> ptr(T)
+	%Choice = &alias %SelectionSpace
+	&const HistoryBudget = 10485760
+	&const PathBudget = 12288
+
+	; Charge a fresh block per array, including the 24-byte header, rounding
+	; and worst-case padding for the arena's maximum supported alignment.
+	define<T> ?ptr(T) @history.reserve(&ref %Arena ~arena, &ref i64 ~left, i64 %count) {
+		; Never publish a zero-length array.
+		&if icmp eq i64 %count, 0 { &ret(none) }
+		; Honor the arena alignment limit.
+		&if icmp ugt i64 &alignof(T), 64 { &ret(none) }
+		~bytes: i64
+		; Reject element count overflow.
+		&if !@size.bytes(%count, &sizeof(T), ~bytes) { &ret(none) }
+		~total: i64
+		; Include the block overhead without wrapping.
+		&if !@size.add(~bytes, 96, ~total) { &ret(none) }
+		%cost = select i1 &(icmp ult i64 ~total, 4096), i64 4096, i64 ~total
+		; Reject a short budget before touching the arena.
+		&if icmp ugt i64 %cost, ~left { &ret(none) }
+		%p = @arena.alloc<T>(~arena, %count)
+		; Leave the charge unchanged if the allocator fails.
+		&if icmp eq ptr %p, null { &ret(none) }
+		call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 ~bytes, i1 false)
+		~left = sub i64 ~left, %cost
+		&ret %p
+	}
+
+	; Publish only a complete workspace. Each caller gets distinct arrays.
+	define i1 @history.selection(&ref %Arena ~arena, &ref i64 ~left, &ref %Choice ~out) {
+		&try icmp eq ptr ~out/ranks/data, null
+		&try icmp uge i64 &HistoryLimit, 2
+		&try icmp eq i64 &ChildLimit, &(sub i64 &HistoryLimit, 1)
+		&try icmp eq i64 &ChildLimit, &(udiv i64 &BanLimit, 2)
+		%ranks = &try(success) @history.reserve<%ChainRank>(~arena, ~left, &HistoryLimit)
+		%ties = &try(success) @history.reserve<i64>(~arena, ~left, &HistoryLimit)
+		%bans = &try(success) @history.reserve<%Bytes>(~arena, ~left, &BanLimit)
+		~out/ranks = @slice.from(%ranks, &HistoryLimit)
+		~out/ties = @slice.from(%ties, &HistoryLimit)
+		~out/bans = @slice.from(%bans, &BanLimit)
+		&ret true
+	}
+}

@@ -1,6 +1,7 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:owned> { &HistoryLimit, %History, %Weights, %Exclusions, &BanLimit }
 &import <rx-node:retained> { %ForwardPass, @forward.visit, &ForwardStatus::Stale, &ForwardStatus::Covered,
 	&ForwardStatus::Extended, &ForwardStatus::Handoff, &ForwardStatus::Committed }
 &import <rx-node:deferred> { %DeferredBallots, @deferred.reset }
@@ -65,16 +66,16 @@
 
 %Live = &struct {
 	deciding: i1, hints: %DeferredBallots,
-	bans: [128 x %Bytes], peers: [6 x i64], inactive: i1, retained: %RetainedRounds, attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
+	bans: %Exclusions(%Bytes), peers: [6 x i64], inactive: i1, retained: %RetainedRounds, attempted: i64, first: i64, tick: i64, stamp: i64, phase: i8, voter: i64,
 	position: i8, prevote: i64, precommit: i64, observed: [6 x i64],
 	active: %Outbox, delivery: %VoteDelivery,
 	packetBytes: [4096 x i8],
-	db: %Store, chain: %Chain, sets: [65 x %Authority], flags: [65 x i1],
-	keys: [65 x [6 x %Ed25519Key]], validators: [65 x [6 x %ValidatorKey]],
-	ranks: [65 x %ChainRank], ties: [65 x i64],
+	db: %Store, chain: %Chain, sets: %History(%Authority), flags: %History(i1),
+	keys: %History([6 x %Ed25519Key]), validators: %History([6 x %ValidatorKey]),
+	ranks: %History(%ChainRank), ties: %History(i64),
 	heads: %HeadsSpace, buffers: [8 x %TinyHead], progress: [4096 x i8], row: %TinyBallot,
 	aux: %TinyBallot, wire: %TinyBallot, data: %TinyVotes, hashes: [24 x %BallotHash],
-	votes: [24 x %SignedVote], pairs: [12 x %VotePair], weights: [130 x %VoteWeight],
+	votes: [24 x %SignedVote], pairs: [12 x %VotePair], weights: %Weights(%VoteWeight),
 	journal: %ReplaySpace, previous: [4096 x i8], packet: [40 x %SignedVote],
 	sign: %SigningSpace, snapshot: %VotingSnapshot, local: %SigningSession,
 	queue: [8 x %Bytes], intake: %TinyInbox, message: %TinyBallot, voteRow: [256 x i8]
@@ -98,8 +99,8 @@ define void @live.buffers(&ref %Live ~f) {
 	~f/journal/session/scratch = @slice.from(&addr(~f/aux[0]), &sizeof(%TinyBallot))
 	~f/journal/session/work/votes/voters = @slice.from(&addr(~f/pairs[0]), 6)
 	~f/journal/session/work/commits/voters = @slice.from(&addr(~f/pairs[6]), 6)
-	~f/journal/session/work/votes/weights = @slice.from(&addr(~f/weights[0]), 65)
-	~f/journal/session/work/commits/weights = @slice.from(&addr(~f/weights[65]), 65)
+	~f/journal/session/work/votes/weights = @slice.from(&addr(~f/weights[0]), &HistoryLimit)
+	~f/journal/session/work/commits/weights = @slice.from(&addr(~f/weights[&HistoryLimit]), &HistoryLimit)
 	~f/journal/session/work/votes/scratch = ~f/journal/session/scratch
 	~f/journal/session/work/commits/scratch = ~f/journal/session/scratch
 	~f/journal/proof/prevotes = @slice.from(&addr(~f/packet[0]), 20)
@@ -109,13 +110,13 @@ define void @live.buffers(&ref %Live ~f) {
 	~f/sign/store/heads/best = @slice.from(&addr(~f/buffers[6][0]), &sizeof(%TinyHead))
 	~f/sign/store/heads/finalized = @slice.from(&addr(~f/buffers[7][0]), &sizeof(%TinyHead))
 	~f/sign/store/row = @slice.from(&addr(~f/voteRow[0]), 256)
-	~f/sign/selection/ranks = @slice.from(&addr(~f/ranks[0]), 65)
-	~f/sign/selection/ties = @slice.from(&addr(~f/ties[0]), 65)
+	~f/sign/selection/ranks = @slice.from(&addr(~f/ranks[0]), &HistoryLimit)
+	~f/sign/selection/ties = @slice.from(&addr(~f/ties[0]), &HistoryLimit)
 	~f/sign/message = @slice.from(&addr(~f/message[0]), &sizeof(%TinyBallot))
 	~f/sign/scratch = ~f/journal/session/scratch
 	~f/local/gate/items = @slice.from(&addr(~f/queue[0]), 8)
 	~f/local/gate/data = @slice.from(&addr(~f/intake[0][0]), &sizeof(%TinyInbox))
-	~f/sign/selection/bans = @slice.from(&addr(~f/bans[0]), 128)
+	~f/sign/selection/bans = @slice.from(&addr(~f/bans[0]), &BanLimit)
 	&ret
 }
 
@@ -130,8 +131,8 @@ define private i64 @vote.elapsed(&const %Live ~f) {
 define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
 	~input: %VotingInputs = zeroinitializer
 	~input/heads = ~f/snapshot/heads
-	~input/history = @slice.from(&addr(~f/sets[0]), 65)
-	~input/changes = @slice.from(&addr(~f/flags[0]), 65)
+	~input/history = @slice.from(&addr(~f/sets[0]), &HistoryLimit)
+	~input/changes = @slice.from(&addr(~f/flags[0]), &HistoryLimit)
 	~input/audits = ~f/snapshot/audits
 	~input/elapsed = @vote.elapsed(~f)
 	~input/bound = 200
@@ -143,8 +144,8 @@ define private %VotingInputs @live.inputs(&ref %Live ~f, i64 %prior) {
 define i1 @live.refresh(&ref %Live ~f) {
 	%h = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
 	~f/chain/finalized = &try(success) @chain.find(~f/chain, %h/finalized/hash)
-	%session = &try(success) @session.open(~f/chain, ~f/db, %h, &(@slice.from(&addr(~f/sets[0]), 65)),
-		&(@slice.from(&addr(~f/flags[0]), 65)), ~f/journal/session)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %h, &(@slice.from(&addr(~f/sets[0]), &HistoryLimit)),
+		&(@slice.from(&addr(~f/flags[0]), &HistoryLimit)), ~f/journal/session)
 	~f/snapshot/heads = %h
 	~f/snapshot/context = %session/context
 	~f/snapshot/state = zeroinitializer
@@ -166,8 +167,8 @@ define i1 @vote.admit(&ref %Live ~f, ptr(&const i8) %input, i64 %length) {
 	; Keep the exact acquisition revision until the callback or timeout.
 	&if ~f/local/gate/waiting { &ret @voting.queue(~f/chain, ~f/snapshot, %wire, ~f/local) }
 	%heads = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
-	%session = &try(success) @session.open(~f/chain, ~f/db, %heads, @slice.from(&addr(~f/sets[0]), 65),
-		@slice.from(&addr(~f/flags[0]), 65), ~f/journal/session)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %heads, @slice.from(&addr(~f/sets[0]), &HistoryLimit),
+		@slice.from(&addr(~f/flags[0]), &HistoryLimit), ~f/journal/session)
 	&ret @admission.vote(~f/chain, ~f/db, %heads, %session/context, %wire, ~f/journal/session/ballots)
 }
 
@@ -290,8 +291,8 @@ define i64 @vote.release(&ref %Live ~f, i64 %prior, &ref %Bytes ~out) {
 ; Build the commit from authenticated ballots under the replayed electorate.
 define i1 @vote.build(&ref %Live ~f, &ref %Bytes ~output) {
 	&try @live.refresh(~f)
-	&try @finality.warm(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), 65),
-		@slice.from(&addr(~f/flags[0]), 65), ~f/journal)
+	&try @finality.warm(~f/chain, ~f/db, ~f/snapshot/heads, @slice.from(&addr(~f/sets[0]), &HistoryLimit),
+		@slice.from(&addr(~f/flags[0]), &HistoryLimit), ~f/journal)
 	&ret @vote.prepare.commit(~f, ~output)
 }
 
@@ -317,19 +318,19 @@ define i1 @vote.append(&ref %Live ~f, &const %Chain ~chain, i64 %i, %StoredBlock
 	~space: %AuthoritySpace
 	~space/map = %map
 	; Audit views borrow these descriptors and their immutable record bytes.
-	&try icmp ult i64 %i, 65
+	&try icmp ult i64 %i, &HistoryLimit
 	~space/validators = @slice.from(&addr(~f/validators[%i][0]), 6)
 	~space/keys = @slice.from(&addr(~f/keys[%i][0]), 6)
 	~f/chain = ~chain
-	&ret @authority.append(~chain, %i, %b/target, %b/state, ~space, @slice.from(&addr(~f/sets[0]), 65), @slice.from(&addr(~f/flags[0]), 65))
+	&ret @authority.append(~chain, %i, %b/target, %b/state, ~space, @slice.from(&addr(~f/sets[0]), &HistoryLimit), @slice.from(&addr(~f/flags[0]), &HistoryLimit))
 }
 
 ; Pair a fresh revision with the matching authority and audit history.
 define private ?%FinalityInputs @vote.inputs(&ref %Live ~f) {
 	~input: %FinalityInputs
 	~input/heads = &try @storage.heads(~f/chain/config, ~f/db, ~f/heads)
-	~input/history = @slice.from(&addr(~f/sets[0]), 65)
-	~input/changes = @slice.from(&addr(~f/flags[0]), 65)
+	~input/history = @slice.from(&addr(~f/sets[0]), &HistoryLimit)
+	~input/changes = @slice.from(&addr(~f/flags[0]), &HistoryLimit)
 	~input/audits = ~f/snapshot/audits
 	&ret ~input
 }
@@ -355,8 +356,8 @@ define i1 @vote.incoming(&ref %Live ~f, i8 %kind, %Bytes %body) {
 	&try !~f/local/recorded
 	&try icmp eq i64 ~f/local/gate/queued, 0
 	%before = &try(success) @storage.heads(~f/chain/config, ~f/db, ~f/heads)
-	%session = &try(success) @session.open(~f/chain, ~f/db, %before, @slice.from(&addr(~f/sets[0]), 65),
-		@slice.from(&addr(~f/flags[0]), 65), ~f/journal/session)
+	%session = &try(success) @session.open(~f/chain, ~f/db, %before, @slice.from(&addr(~f/sets[0]), &HistoryLimit),
+		@slice.from(&addr(~f/flags[0]), &HistoryLimit), ~f/journal/session)
 	~hash: [32 x i8]
 	%vote = &try(success) @finality.decode(~f/chain/config, %session/context/set, %body, ~hash)
 	; Reconsider a prior ballot even after a failed or uncertain write.
@@ -1139,4 +1140,26 @@ define i1 @vote.jump(&ref %Live ~f, &const %Chain ~chain, %Bytes %wire) {
 	~f/first = &try(success) @node.now()
 	~f/stamp = ~f/first
 	&ret true
+}
+
+; The branch publishes the completed voter only after the last allocation.
+&cfg(define = "node_history") {
+	&import <rx-node:owned> { @history.reserve }
+	&import <lib:size> { @size.bytes }
+	&import <lib:memory/arena> { %Arena }
+	; Keep both phase weight arrays contiguous and disjoint.
+	define i1 @history.voter(&ref %Live ~owner, &ref %Arena ~arena, &ref i64 ~left) {
+		&try icmp eq ptr ~owner/bans, null
+		~weights: i64
+		&try @size.bytes(&HistoryLimit, 2, ~weights)
+		~owner/bans = &try(success) @history.reserve<%Bytes>(~arena, ~left, &BanLimit)
+		~owner/sets = &try(success) @history.reserve<%Authority>(~arena, ~left, &HistoryLimit)
+		~owner/flags = &try(success) @history.reserve<i1>(~arena, ~left, &HistoryLimit)
+		~owner/keys = &try(success) @history.reserve<[6 x %Ed25519Key]>(~arena, ~left, &HistoryLimit)
+		~owner/validators = &try(success) @history.reserve<[6 x %ValidatorKey]>(~arena, ~left, &HistoryLimit)
+		~owner/ranks = &try(success) @history.reserve<%ChainRank>(~arena, ~left, &HistoryLimit)
+		~owner/ties = &try(success) @history.reserve<i64>(~arena, ~left, &HistoryLimit)
+		~owner/weights = &try(success) @history.reserve<%VoteWeight>(~arena, ~left, ~weights)
+		&ret true
+	}
 }

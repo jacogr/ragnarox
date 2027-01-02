@@ -1,6 +1,7 @@
 ; Copyright (c) 2026, 2027 ragnarox contributors
 ; SPDX-License-Identifier: MIT OR Apache-2.0
 
+&import <rx-node:owned> { %Choice, &HistoryLimit }
 &import <unistd.h> { @write }
 &import <lib:slice> { %Bytes, @slice.from, @slice.sub }
 &import <lib:str> { @str.equal }
@@ -29,7 +30,7 @@
 &import <rx-network:catchup> { %Trail, @trail.begin, @trail.query, @trail.page, @trail.block, @trail.committed }
 &import <rx-network:up0> { @up0.handshake, @up0.read, @up0.hint }
 &import <rx-storage:heads> { %HeadsSpace, @storage.heads }
-&import <rx-node:path> { @node.path }
+&import <rx-node:path> { @node.path, @node.path.select }
 &import <rx-network:blocks> { @blocks.request }
 &import <rx-chain:history> { @chain.find }
 &import <rx-types:block> { %BlockSlots }
@@ -59,10 +60,44 @@
 ; identity records produced by verification/network/identities.py.
 
 %Driver = &struct {
-	bundle: %Bytes, auditing: i1, journal: i1,
+	bundle: %Bytes, auditing: i1, journal: i1, path: %Choice,
 	evidence: %EvidenceSession,
 	resume: i64, drain: i64, branch: %Branch, epoch: i64, peer: [32 x i8], walk: %Trail, alternate: %Alternate, attempts: i64, retryAt: i64, asked: [37 x i8], staging: [262144 x i8],
 	grid: %Loopback, pages: %StateProbe
+}
+
+; Only the extended owner borrows history from the driver lifetime arena.
+&cfg(define = "node_history") {
+	&import <lib:memory/arena> { %Arena }
+	&import <rx-node:owned> { &BanLimit, @history.selection }
+	&import <rx-node:loopback> { @history.loopback }
+	&import <rx-node:localchain> { @history.branch }
+
+	; Leave the zero-initialized driver unpublished until both budgets succeed.
+	define i1 @driver.history(&ref %Driver ~net, &ref %Arena ~arena, &ref i64 ~left, &ref i64 ~scratch) {
+		&try icmp eq ptr ~net/grid/entries, null
+		&try @history.loopback(~net/grid, ~arena, ~left)
+		&try @history.branch(~net/branch, ~arena, ~left)
+		&ret @history.selection(~arena, ~scratch, ~net/path)
+	}
+}
+
+; Resolve a request without borrowing the live branch or signer selection.
+define private ?i64 @driver.path(&ref %Driver ~net, i64 %revision, %Bytes %body) {
+	%count = add i64 ~net/grid/chain/count, 0
+	; Genesis must be present before subtracting one.
+	&if icmp eq i64 %count, 0 { &ret(none) }
+	; Do not expose a longer slice than the owner allocated.
+	&if icmp ugt i64 %count, &HistoryLimit { &ret(none) }
+	%views = @slice.from(&addr(~net/branch/observations[0]), &(sub i64 %count, 1))
+	; Retain the original stack-backed path for ordinary drivers.
+	&cfg(define != "node_history") {
+		&ret &try @node.path(~net/grid/chain, %views, ~net/branch/heads, %revision, ~net/branch/best, %body)
+	}
+	; The extended driver owns a third disjoint selection space.
+	&cfg(define = "node_history") {
+		&ret &try @node.path.select(~net/grid/chain, %views, ~net/branch/heads, %revision, ~net/branch/best, %body, ~net/path)
+	}
 }
 
 ; Translate wall time to a slot clock only for the explicit public fixture.
@@ -82,7 +117,7 @@ define ?i64 @driver.seconds(i64 %epoch) {
 ; Refresh the driver before the next handshake, authoring pass or vote.
 define private i1 @driver.finalized(&ref %Driver ~net) {
 	&try @node.finalized(~net/grid/chain, ~net/branch/best, ~net/branch/live/chain/finalized, ~net/branch/heads)
-	&ret @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65))
+	&ret @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), &HistoryLimit))
 }
 
 ; Bind the fixture clock and extrinsics, leaving transport addresses replaceable.
@@ -101,6 +136,15 @@ define private i1 @driver.bind(&const %Store ~db, i64 %revision, %Bytes %profile
 
 ; The public test profile opts in by appending an explicit genesis timestamp.
 define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, &const %Store ~db) {
+	; Check completion before either the listener-only path or the profile binding.
+	&cfg(define = "node_history") {
+		&try icmp ne ptr ~net/grid/entries, null
+		&try icmp ne ptr ~net/grid/marks, null
+		&try icmp eq i64 ~net/branch/choice/ranks/len, &HistoryLimit
+		&try icmp eq i64 ~net/path/ranks/len, &HistoryLimit
+		&try icmp eq i64 ~net/path/ties/len, &HistoryLimit
+		&try icmp eq i64 ~net/path/bans/len, &BanLimit
+	}
 	~access = ~db
 	; Restrict the slow donor to proof-only owners on the empty public fixture.
 	&cfg(define = "node_stall") {
@@ -165,7 +209,7 @@ define i1 @driver.start(&ref %Driver ~net, &const %Start ~start, %Bytes %input, 
 	%bound = @driver.bind(~access, %rev, %clock)
 	&try @store.finish(~access, %bound)
 	&try @branch.restore(~net/branch, ~net/grid/chain, %seconds)
-	&try @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65))
+	&try @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), &HistoryLimit))
 	&try @rosters.start(~net/evidence/manager, ~start, ~net/grid/keys, ~net/grid/ports, 6)
 	; Maintain only signed standard validator links. Plain listeners and recovery probes use ordinary dials.
 	&cfg(define != "node_recovery_only") { ~net/grid/session/manager/keepalive = true }
@@ -487,15 +531,14 @@ define private i1 @node.delivery(&ref %Driver ~net, %NetworkEvent %e) {
 					&ret @network.session.ack(~net/grid/session, %e/token, &NetworkDecision::Defer)
 				}
 			}
-			%wires = @slice.from(&addr(~net/branch/wires[0]), ~net/grid/chain/count)
-			%views = @slice.from(&addr(~net/branch/observations[0]), &(sub i64 ~net/grid/chain/count, 1))
 			~read: %HeadsSpace
 			~buffer: [8192 x i8]
 			~read/best = @slice.from(&addr(~buffer[0]), 4096)
 			~read/finalized = @slice.from(&addr(~buffer[4096]), 4096)
 			%live = &try(success) @storage.heads(~net/grid/chain/config, ~net/branch/db, ~read)
 			; Resolve the authorized endpoint at the current committed revision.
-			&if %serve = @node.path(~net/grid/chain, %views, ~net/branch/heads, %live/revision, ~net/branch/best, %e/body) {
+			&if %serve = @driver.path(~net, %live/revision, %e/body) {
+				%wires = @slice.from(&addr(~net/branch/wires[0]), ~net/grid/chain/count)
 				; The session retains complete encoded blocks before the callback ends.
 				&if @network.session.reply(~net/grid/session, %e/token, ~net/grid/chain, %serve, %wires) { &ret true }
 			}
@@ -740,7 +783,7 @@ define private ?i64 @driver.normal(&ref %Driver ~net) {
 	; Forward only after signed validation and durable acceptance.
 	&if icmp ne i64 ~net/grid/chain/count, %before {
 		; Advertise only accepted history with refreshed leaves.
-		&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65)) { &ret(none) }
+		&if !@network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), &HistoryLimit)) { &ret(none) }
 		&try @network.session.announce(~net/grid/session, ~net/grid/chain, %before)
 	}
 	; Service even during evidence drain and staged walks before signing.
@@ -959,7 +1002,7 @@ define private %NetworkDecision @driver.ballot(&ref %Live ~f, i64 %peer, i64 %to
 		&try @loopback.start(~net/grid, ~start, %layout, &addr(~net/evidence))
 		&try @branch.start(~net/branch, ~db, ~start/index, ~net/grid/chain, ~start/block)
 		&try @branch.restore(~net/branch, ~net/grid/chain, 156)
-		&try @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), 65))
+		&try @network.session.snapshot(~net/grid/session, ~net/grid/chain, @slice.from(&addr(~net/grid/marks[0]), &HistoryLimit))
 		&try @rosters.start(~net/evidence/manager, ~start, ~net/grid/keys, ~net/grid/ports, 6)
 		&try @node.reserve.links(~net/grid/session/manager, ~net/grid/standard)
 		&ret @node.reserve.links(~net/evidence/manager, ~net/grid/local)

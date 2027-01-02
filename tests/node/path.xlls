@@ -12,7 +12,13 @@
 &import <rx-chain:selection> { %ChainAudit, %ChainRank, %SelectionSpace, @chain.select, @chain.latest }
 &import <rx-storage:heads> { %Heads }
 &import <rx-network:blocks> { %BlockQuery, @blocks.query, @blocks.path, @blocks.request, @blocks.reply }
-&import <rx-node:path> { @node.path }
+&import <rx-node:path> { @node.path, @node.path.select }
+
+; Exercise the owned request workspace alongside the existing stack selector.
+&cfg(define = "node_history") {
+	&import <lib:memory/arena> { %Arena, @arena.destroy }
+	&import <rx-node:owned> { &PathBudget, @history.selection }
+}
 
 ; Share caller-owned wires, linked entries and matching audit views across both endpoint tests.
 define private void @path.fixture(&ref [6 x %ChainEntry] ~entries, &ref [6 x %ValidatorKey] ~keys,
@@ -112,6 +118,36 @@ define private void @path.fixture(&ref [6 x %ChainEntry] ~entries, &ref [6 x %Va
 	&try icmp eq i64 %best, 2
 	&try !~ranks[3]/audited
 	~body[32] = 1
+	; Alternate the ordinary fast path and open selection while retaining strict ranks.
+	&cfg(define = "node_history") {
+		~arena: %Arena = zeroinitializer
+		&defer @arena.destroy(~arena)
+		~left: i64 = &PathBudget
+		~work: %SelectionSpace = zeroinitializer
+		&try @history.selection(~arena, ~left, ~work)
+		~short = ~work
+		~short/ranks/len = 5
+		&try(none) @node.path.select(~chain, %logs, ~heads, 17, 2, %ask, ~short)
+		~short = ~work
+		~short/ties/len = 5
+		&try(none) @node.path.select(~chain, %logs, ~heads, 17, 2, %request, ~short)
+		~short = ~work
+		~short/bans/len = 9
+		&try(none) @node.path.select(~chain, %logs, ~heads, 17, 2, %ask, ~short)
+		~turn: i64 = 0
+		; Both requests must agree with the inline selectors above.
+		&while icmp ult i64 ~turn, 3 {
+			%child = &try(success) @node.path.select(~chain, %logs, ~heads, 17, 2, %request, ~work)
+			&try icmp eq i64 %child, %tip
+			&try ~work/ranks/data[3]/viable
+			%ordinary = &try(success) @node.path.select(~chain, %logs, ~heads, 17, 2, %ask, ~work)
+			&try icmp eq i64 %ordinary, %end
+			&try !~ranks[3]/viable
+			%winner = &try(success) @chain.latest(~chain, %strict)
+			&try icmp eq i64 %winner, %best
+			~turn = add i64 ~turn, 1
+		}
+	}
 	; Unknown hashes, deeper descendants and pending siblings are unavailable.
 	~i = 4
 	&while icmp ule i64 ~i, 5 {

@@ -15,6 +15,11 @@
 &import <rx-chain:history> { %Chain, %ChainEntry, @chain.start, @chain.find }
 &import <rx-node:archive> { @node.initialize, @node.recover.at }
 &import <rx-node:genesis> { %Start, %GenesisRows, @node.config }
+; Use the same lifetime and allocation order as the extended branch.
+&cfg(define = "node_history") {
+	&import <rx-node:owned> { &HistoryBudget }
+	&import <rx-node:localchain> { @history.branch }
+}
 &import <rx-node:localchain> { %Branch, @branch.start, @branch.restore, @branch.receive, @branch.author }
 &import <rx-node:public> { @public.setup }
 
@@ -34,6 +39,11 @@ define private i1 @exercise(&const %Store ~db, &const %Start ~start, i1 %init, &
 	%b = @arena.alloc<%Branch>(~arena, 1)
 	&try icmp ne ptr %b, null
 	call void @llvm.memset.p0.i64(ptr %b, i8 0, i64 &sizeof(%Branch), i1 false)
+	; Finish allocation before starting the signer.
+	&cfg(define = "node_history") {
+		~left: i64 = &HistoryBudget
+		&try @history.branch(%b[0], ~arena, ~left)
+	}
 	%limit = &try(success) @reader.le32(~r)
 	%slot = &try(success) @reader.le32(~r)
 	&try icmp ule i32 %limit, 65
@@ -42,13 +52,10 @@ define private i1 @exercise(&const %Store ~db, &const %Start ~start, i1 %init, &
 	%entries = @arena.alloc<%ChainEntry>(~arena, %size)
 	&try icmp ne ptr %entries, null
 	~chain = &try(success) @chain.start(@config.tiny(), ~start/block/target/header,
-		~start/block/target/root, @slice.from(%entries, 65))
+		~start/block/target/root, @slice.from(%entries, &(zext i32 %limit to i64)))
 	&try @branch.start(%b[0], ~db, ~start/index, ~chain, ~start/block)
 	&try @branch.restore(%b[0], ~chain, 480)
 
-	; Limit only the offered slice, preserving all allocated storage.
-	&try icmp uge i64 &(zext i32 %limit to i64), ~chain/count
-	~chain/entries/len = zext i32 %limit to i64
 	~received: i64 = 0
 	; Authenticate each fork and resolve its parent from the real signed header.
 	&while !@reader.empty(~r) {

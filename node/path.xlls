@@ -11,6 +11,29 @@
 
 ; The owner supplies a single checked revision and the matching admitted history.
 define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads %heads, i64 %revision, i64 %best, %Bytes %body) {
+	~ranks: [65 x %ChainRank]
+	~ties: [65 x i64]
+	~bans: [128 x %Bytes]
+	~space: %SelectionSpace
+	~space/ranks = @slice.from(&addr(~ranks[0]), 65)
+	~space/ties = @slice.from(&addr(~ties[0]), 65)
+	~space/bans = @slice.from(&addr(~bans[0]), 128)
+	&ret &try @node.path.select(~chain, %audits, %heads, %revision, %best, %body, ~space)
+}
+
+; Both owners run the same selector. Reject short scratch even on the fast path.
+define ?i64 @node.path.select(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads %heads,
+		i64 %revision, i64 %best, %Bytes %body, %SelectionSpace %space) {
+	; Require a genesis entry.
+	&if icmp eq i64 ~chain/count, 0 { &ret(none) }
+	; Validate the caller-owned chain before indexing.
+	&if icmp ugt i64 ~chain/count, ~chain/entries/len { &ret(none) }
+	; Each entry requires an independent rank.
+	&if icmp ugt i64 ~chain/count, %space/ranks/len { &ret(none) }
+	; Selection may tie every entry.
+	&if icmp ugt i64 ~chain/count, %space/ties/len { &ret(none) }
+	; Each non-genesis audit can contribute two exclusions.
+	&if icmp ugt i64 &(sub i64 ~chain/count, 1), &(udiv i64 %space/bans/len, 2) { &ret(none) }
 	; An unpublished or superseded catalog is not a serving snapshot.
 	&if icmp eq i64 %revision, 0 { &ret(none) }
 	; Compare to the separately captured live revision.
@@ -42,14 +65,7 @@ define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads
 	&if !@chain.ancestor(~chain, ~chain/finalized, %parent) { &ret(none) }
 	; A deeper extension through best cannot use the direct-child exception.
 	&if and i1 &(icmp ne i64 %parent, %best), &(@chain.ancestor(~chain, %best, %start)) { &ret(none) }
-	~ranks: [65 x %ChainRank]
-	~ties: [65 x i64]
-	~bans: [128 x %Bytes]
-	~space: %SelectionSpace
-	~space/ranks = @slice.from(&addr(~ranks[0]), 65)
-	~space/ties = @slice.from(&addr(~ties[0]), 65)
-	~space/bans = @slice.from(&addr(~bans[0]), 128)
-	%strict = &try @chain.select(~chain, %audits, true, ~space)
+	%strict = &try @chain.select(~chain, %audits, true, %space)
 	%selected = &try @chain.latest(~chain, %strict)
 	; Recompute strict selection against this revision before serving either case.
 	&if icmp ne i64 %selected, %best { &ret(none) }
@@ -58,19 +74,19 @@ define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads
 		; Zero capacity authorizes no off-path block.
 		&if icmp eq i32 %q/maximum, 0 { &ret(none) }
 		; Strict viability propagates audits, bans and equivocations along the whole unfinalized path.
-		&if !~ranks[%start]/viable { &ret(none) }
+		&if !%space/ranks/data[%start]/viable { &ret(none) }
 		&ret %start
 	}
 	; An audited child of best must go through ordinary selection.
-	&if ~ranks[%start]/audited { &ret(none) }
+	&if %space/ranks/data[%start]/audited { &ret(none) }
 	; Separate scratch from the owner's selection. Never publish this result.
-	%open = &try @chain.select(~chain, %audits, false, ~space)
+	%open = &try @chain.select(~chain, %audits, false, %space)
 	; Banned finalized history requires operator intervention.
 	&if %open/conflict { &ret(none) }
 	; Require the full parent path to remain viable.
-	&if !~ranks[%start]/viable { &ret(none) }
+	&if !%space/ranks/data[%start]/viable { &ret(none) }
 	; A banned accumulation can never be served here.
-	&if ~ranks[%start]/forbidden { &ret(none) }
+	&if %space/ranks/data[%start]/forbidden { &ret(none) }
 	; Refuse a competing seal for this slot.
 	&if ~chain/entries/data[%start]/equivocation { &ret(none) }
 	~i: i64 = 1
@@ -79,7 +95,7 @@ define ?i64 @node.path(&const %Chain ~chain, %Slice(%ChainAudit) %audits, %Heads
 		%other = icmp ne i64 ~i, %start
 		%child = icmp eq i64 ~chain/entries/data[~i]/parent, %best
 		; Exclude every other viable direct child irrespective of score.
-		&if and i1 %other, &(and i1 %child, ~ranks[~i]/viable) { &ret(none) }
+		&if and i1 %other, &(and i1 %child, %space/ranks/data[~i]/viable) { &ret(none) }
 		~i = add i64 ~i, 1
 	}
 	&ret %start
