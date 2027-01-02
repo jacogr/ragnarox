@@ -187,3 +187,75 @@ time. Run the independent tests with the same SDK environment.
 ```sh
 build/mcp-env/bin/python -B verification/mcp/test_backfill.py
 ```
+
+## Synchronized first-page evidence (opt-in sync-page-v1)
+
+Use a fresh base on a single host with a shared monotonic clock and local
+file locking. This command has its own files and score. Existing milestone
+logs, independent walks and the default watcher retain their original rules.
+
+```sh
+sdk=build/mcp-env/bin/python
+observer=verification/mcp/coherent.py
+"$sdk" -B verification/mcp/test_coherent.py
+"$sdk" -B "$observer" watch "$base/ragnarox" "$base" "$log"
+# Separately, after shutdown and watcher completion
+"$sdk" -B "$observer" audit "$base" "$log" --minimum 206
+```
+
+The external controller must use one `roster.Publisher(base)` from
+`verification/mcp` for the whole run. It owns all process operations.
+For each pin 0–5, including each replacement, use the following order.
+
+1. Call `mark("spawn", pin, pid)` after launch. Call
+   `mark("ready", pin, pid)` only after a positive readiness check.
+2. Call `mark("withdraw", pin, pid)` **before** sending a signal. Record
+   the actual signal with `mark("signal", pin, pid, 15)`.
+3. Record `mark("reap", pin, pid, returncode)` after waiting and
+   `mark("closed", pin, pid, closed_ok)` after checking closure.
+   Only status zero and boolean true pass. In exceptional shutdown paths
+   still withdraw advertised PIDs, collect outcomes and log failures
+   (e.g. `mark("failure", pin, pid, message)`). Never fabricate a missing
+   transition. A failed or incomplete lifetime invalidates the run.
+4. Call `mark("finish")` once after all teardown. Stop the watcher manually
+   on a controller crash. Keep the final roster, ordered event log and
+   watcher log together. Do not edit, truncate or reuse them.
+
+Each transition atomically replaces `sync-page-v1.json` with six assignments
+or explicit absences and appends its bracket to `sync-page-v1.jsonl` under
+the same lock. Replay reconstructs every snapshot, rejects PID reuse and
+checks the observation times on both sides of each gather. A transition
+during a round excludes the entire round from progress and usage. Returned
+metadata still has to agree with the stopped journal, commitments and any
+catalog retained for that revision. No fallback to `processes.json` exists.
+
+Each selected owner has one five-second deadline from session entry through
+cleanup. The watcher cancels overdue work and excludes late exits, including
+cleanup overruns. SDK cancellation can take time to drain. The first
+unversioned ancestry page supplies both the observation interval and the
+metadata. Heads only selects the hash. Remaining pages use the first page's
+revision and descend to genesis or the prior verified checkpoint in this
+generation. A repeated tip requires a fresh depth-one page. A changed final,
+stale continuation or interrupted session gives no checkpoint. Every attempt
+records its selector, times and returned SDK text and parsed structured
+content or transport failure. A session is limited to 2 MiB of encoded calls.
+A malformed transcript fails replay.
+
+The score spans the first and last rounds in which all six eligible owners
+proved the same finalized hash. It counts parent edges, excluding the anchor,
+and reports skipped slots separately. Concurrent sampling does not establish
+simultaneous publication. Intervening blocks can be proved by ancestry
+without being individually sampled. With `--minimum`, require at least that
+many edges, a unanimous observation of the stopped tip in the final
+generations and a verified join for every lifetime. Use `--rotating` for
+rotating stopped verification. The ordinary stopped signing and restart
+checks apply.
+
+Per-owner gaps include the initial and trailing unsampled time. CPU deltas
+use the first and last available reading per PID, RSS is a sampled peak in
+KiB, and missing readings are counted. Ready-to-first-join measures proof
+latency, including sampling delay. These are recorded SDK and controller
+observations. Only `catalogued` reads have a retained exact catalog for
+selection and eligibility. The logs supply no independent native publication
+timestamps, process attestation, authenticated wire bytes or guarantee
+against deliberate rewriting. The watcher never opens a live database.
