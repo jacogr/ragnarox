@@ -180,6 +180,7 @@ class NativeStopped(unittest.TestCase):
                 """Release the real descriptor before simulating a reported failure."""
                 close(fd)
                 seen.append(fd)
+                # Report failure only on the selected close.
                 if len(seen) == fail + 1:
                     raise OSError("close failed")
 
@@ -189,5 +190,6 @@ class NativeStopped(unittest.TestCase):
             self.assertEqual(self.read(), self.rows)
 
 
+# Keep imports free of test execution.
 if __name__ == "__main__":
     unittest.main()
