@@ -1454,3 +1454,79 @@ This experiment performs full recovery on every batch. Repeating
 fixed-size batches over a growing chain therefore still incurs at least
 quadratic cumulative journal reads. A persistent session would need a
 separate lifetime and acknowledgment protocol.
+
+### Private native session across packets
+
+[The session](../verification/storage/owner_session.xlls) keeps the
+exclusive journal gate and the admitted index across RXQ1 packets. The
+one-shot batch remains a separate oracle. SQLite stays authoritative.
+Five verification helpers now have external linkage so the two entries
+can share their implementations. These are `batch.freeze`, `batch.preflight`,
+`batch.locked`, `batch.barriers` and `batch.put`. Their bodies and the
+one-shot entry are unchanged. No production interface is added.
+
+Use a controlled private namespace that is immutable except for the
+protocol's own publications. Keep the borrowed parent open and unchanged
+until finish or terminal cleanup returns. All writers must cooperate
+with the same gate. Exclude outside replacements, links, inode reuse,
+descriptor manipulation, fork, concurrent access and aliases to the
+owner. This experiment cannot detect substitution, including a
+byte-identical replacement of the gate or log. Damage to untouched
+history can escape until a read or a new admission. Broader use requires
+a separate review of descriptor and path identity checks.
+
+Allocate one fresh zeroed workspace of `rx_session_size()` bytes at a
+stable address. Keep the packet, 636-byte output and ten 64-bit counters
+disjoint from each other and the workspace. Never copy, move, reset or
+reuse an owner. No reader or view is lent to the caller.
+
+* `rx_session_open` takes the borrowed parent and first packet. It
+  performs full admission, including exact recovery of any visible
+  prefix of that same intent. Only this call rebuilds the sorted runs.
+* `rx_session_submit` requires the entire prior RXU1 to equal the last
+  reply. The independent owner must durably advance its floor before
+  submitting another packet. The native session cannot establish that
+  external durability. It checks the original base owner, pending names,
+  exact current tip and EOF under the held gate. Reopen separate log
+  descriptions for appending and reading. Keep chronological rows,
+  locations, keys, targets and runs in place. Drop path and record
+  borrows before the next capture. A first delta or branch switch
+  restores the signed parent path. A checkpoint starts empty and still
+  checks the signed hash, depth and root of its actual parent.
+* Both calls preserve the one-shot per-entry barriers, readback and
+  fenced installation. Release one RXU1 only after the final barriers
+  and checked closes of the reader, owner directory, log and database
+  directory. A failed admitted call consumes the session, attempts all
+  cleanup and leaves outputs untouched. The gate closes last once
+  acquisition has transferred ownership. If opening the initial log
+  fails inside acquisition, the existing helper closes the gate before
+  the directory. No publication has begun at that point. A copied,
+  nested or expired handle has no cleanup authority.
+* `rx_session_finish` consumes the owner and checks the gate close once.
+  A failure cannot revoke any acknowledged packet. Never retry a close
+  or infer release from an error. Isolate an uncertain owner and require
+  fresh exclusive admission before continuing.
+
+Keep the prior RXU1 and exact outstanding packet independently through
+reply loss and crashes before durable external advancement. Abandon any
+uncertain session. Cold-open the identical intent, including when every
+entry is already visible. After durable advancement use the new floor.
+Partial publication, stranded evidence and refusal rules are unchanged.
+
+The 1,024-row and one-shot packet and scratch limits still apply. Warm
+work includes the new transaction extents, up to seven predecessor
+records per entry and fixed-size metadata checks. Search across runs
+costs O(log² N) comparisons. A carry may move O(N) positions, amortized
+O(log N) per insert. No warm step copies the full index. The last three
+counters report predecessor reads, new entries and run position stores.
+The first seven admission counters are zero on warm success.
+
+Run [the untimed driver](../verification/storage/owner_session.py) with
+`--level 0` and `--level 3`, adding `--tiny` and `--full` capture paths
+for signed histories. Use `--oracle-source` to compile the original #733
+source with its sibling includes in a separate image. The driver compares
+identical packets on separate stores,
+then checks full suffix recovery and every fork after release. A
+disposable image counts bytes returned by reads independently of the
+session counters and loses the real gate close result after multiple
+acknowledgments. This is a process-level check only.
